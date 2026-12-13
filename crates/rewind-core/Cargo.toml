@@ -13,5 +13,11 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 walkdir = { workspace = true }
 
+# sha2 0.10 only uses the ARMv8 SHA-2 instructions when its `asm` feature is on; without it
+# aarch64 (Apple Silicon, Graviton) falls back to the ~6x slower portable compress256, which
+# dominated `eventHash` validation of large events.jsonl files. x86_64 already auto-detects SHA-NI.
+[target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
 [dev-dependencies]
 tempfile = "3.14"

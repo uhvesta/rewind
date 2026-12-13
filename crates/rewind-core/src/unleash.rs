@@ -6,8 +6,12 @@
 //!   writer->reader pollution graph pruning that preserves order-pollution victims.
 //! - Phase 2 (`ThompsonBanditAllocator`): Deterministic cost-normalized Thompson Sampling
 //!   backed by [`SplitMix64`].
-//! - Phase 3 (`QuarantineGate` & `rewind-proof/v1` Ranked Report): 5-gate zero-false-positive
-//!   quarantine evaluation and ranked proof report generation.
+//! - Phase 3 (`QuarantineGate` & `rewind-proof/v1` Ranked Report): 6-gate zero-false-positive
+//!   quarantine evaluation (the last gate checks every claim against stored runs) and ranked
+//!   proof report generation.
+//!
+//! Execution lives in [`hunt`] (probe loop over a [`hunt::ProbeExecutor`]) and test-class
+//! enumeration / risk profiling from class files in [`bytecode`].
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -18,7 +22,15 @@ use walkdir::WalkDir;
 
 use crate::capsule_v2::FlakeAxis;
 use crate::prng::SplitMix64;
-use crate::schema::OutcomeBreakdown;
+use crate::schema::{classify_outcome, OutcomeBreakdown, OutcomeClass};
+use crate::store::RunStore;
+
+pub mod bytecode;
+#[cfg(test)]
+mod fixtures;
+pub mod hunt;
+
+use self::hunt::FlakeCategory;
 
 // ---------------------------------------------------------------------------
 // Phase 0: DiscoveryManifest
@@ -1297,6 +1309,158 @@ pub struct FlakeCandidate {
     pub replay_verified: bool,
     pub culprit_loc: Option<String>,
     pub severity_score: f64,
+    /// Store run id of the passing counterfactual twin (`pass_twin_hash` must match it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_twin_run_id: Option<String>,
+    /// Store run id of the failing twin (`fail_twin_hash` must match it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_twin_run_id: Option<String>,
+    /// Store run id of the independent re-execution of the failing request
+    /// (`reproducible_event_hash` must match it and equal `fail_twin_hash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_run_id: Option<String>,
+    /// Flake category the hunter attributed this failure to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<FlakeCategory>,
+    /// Probe variant that exposed the failure (e.g. `tz=Pacific/Kiritimati`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    /// Seed of the failing probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    /// Failure message of the failing twin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    /// Targets of the failing request, in execution order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repro_targets: Vec<String>,
+    /// CLI flags that reproduce the failing request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repro_flags: Vec<String>,
+    /// Test that pollutes shared state before an order-dependent victim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polluter: Option<String>,
+    /// Module (test-class root) the test was found in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+}
+
+/// Verified facts about one stored run, used to check a candidate's claims against
+/// evidence instead of trusting them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunEvidence {
+    pub outcome: OutcomeClass,
+    pub event_hash: String,
+    pub target: String,
+}
+
+/// Source of [`RunEvidence`] (normally the run store).
+pub trait RunEvidenceSource {
+    fn lookup_run(&self, run_id: &str) -> Option<RunEvidence>;
+}
+
+impl RunEvidenceSource for BTreeMap<String, RunEvidence> {
+    fn lookup_run(&self, run_id: &str) -> Option<RunEvidence> {
+        self.get(run_id).cloned()
+    }
+}
+
+impl RunEvidenceSource for RunStore {
+    fn lookup_run(&self, run_id: &str) -> Option<RunEvidence> {
+        let id = run_id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let (record, _) = self.read_run_record(id).ok()?;
+        // A prefix match is not evidence for the claimed id.
+        if record.run_id != id {
+            return None;
+        }
+        Some(RunEvidence {
+            outcome: classify_outcome(&record),
+            event_hash: record.event_hash.clone(),
+            target: record.target.clone(),
+        })
+    }
+}
+
+/// Returns `true` when a run `target` (whitespace-separated `Class` / `Class#method` parts)
+/// executed the class that owns `test_id`.
+fn target_covers_test(target: &str, test_id: &str) -> bool {
+    let class = test_id.split('#').next().unwrap_or(test_id).trim();
+    if class.is_empty() {
+        return false;
+    }
+    target.split_whitespace().any(|part| {
+        part == test_id || part == class || part.split('#').next() == Some(class)
+    })
+}
+
+/// Checks every run id a candidate cites against `evidence`. Returns `Err(detail)` when any
+/// claim cannot be verified.
+fn verify_run_evidence(
+    candidate: &FlakeCandidate,
+    evidence: &dyn RunEvidenceSource,
+) -> std::result::Result<(), String> {
+    let fail_id = non_empty_trimmed(&candidate.fail_twin_run_id)
+        .ok_or_else(|| "no_run_evidence: failTwinRunId is missing".to_string())?;
+    let pass_id = non_empty_trimmed(&candidate.pass_twin_run_id)
+        .ok_or_else(|| "no_run_evidence: passTwinRunId is missing".to_string())?;
+    let replay_id = non_empty_trimmed(&candidate.replay_run_id)
+        .ok_or_else(|| "no_run_evidence: replayRunId is missing".to_string())?;
+    if fail_id == pass_id || fail_id == replay_id || pass_id == replay_id {
+        return Err("no_run_evidence: pass/fail/replay run ids must be distinct runs".to_string());
+    }
+    let check = |id: &str,
+                 role: &str,
+                 want: OutcomeClass,
+                 claimed_hash: Option<&str>|
+     -> std::result::Result<(), String> {
+        let ev = evidence
+            .lookup_run(id)
+            .ok_or_else(|| format!("no_run_evidence: {role} run {id} not found in the run store"))?;
+        if ev.outcome != want {
+            return Err(format!(
+                "no_run_evidence: {role} run {id} is {} (claimed {})",
+                ev.outcome, want
+            ));
+        }
+        match claimed_hash {
+            Some(h) if h == ev.event_hash => {}
+            _ => {
+                return Err(format!(
+                    "no_run_evidence: {role} run {id} eventHash {} does not match the claim",
+                    ev.event_hash
+                ))
+            }
+        }
+        if !target_covers_test(&ev.target, &candidate.test_id) {
+            return Err(format!(
+                "no_run_evidence: {role} run {id} target '{}' does not execute {}",
+                ev.target, candidate.test_id
+            ));
+        }
+        Ok(())
+    };
+    check(
+        fail_id,
+        "fail twin",
+        OutcomeClass::TargetFailure,
+        non_empty_trimmed(&candidate.fail_twin_hash),
+    )?;
+    check(
+        pass_id,
+        "pass twin",
+        OutcomeClass::TargetPass,
+        non_empty_trimmed(&candidate.pass_twin_hash),
+    )?;
+    check(
+        replay_id,
+        "replay",
+        OutcomeClass::TargetFailure,
+        non_empty_trimmed(&candidate.reproducible_event_hash),
+    )?;
+    Ok(())
 }
 
 /// Individual gate verification result within [`QuarantineDecision`].
@@ -1316,6 +1480,9 @@ pub struct QuarantineDecision {
     pub admitted: bool,
     pub gates: Vec<GateCheckResult>,
     pub rank_score: f64,
+    /// Short machine-readable rejection reason (`no_run_evidence`, or the first failed gate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_reason: Option<String>,
 }
 
 /// Top-level `rewind-proof/v1` ranked report emitted by Phase 3.
@@ -1332,40 +1499,53 @@ fn non_empty_trimmed(opt: &Option<String>) -> Option<&str> {
     opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// Evaluates all 5 zero-false-positive quarantine gates on `candidate`.
-pub fn evaluate_quarantine_gate(candidate: &FlakeCandidate) -> QuarantineDecision {
+/// Evaluates the zero-false-positive quarantine gates on `candidate`.
+///
+/// Every claim is checked against `evidence` (normally the run store): the fail twin, pass
+/// twin and replay runs must exist, have the claimed outcome classes and event hashes, and
+/// execute the candidate's test class. A candidate that cites no verifiable run is rejected
+/// with reason `no_run_evidence`.
+pub fn evaluate_quarantine_gate(
+    candidate: &FlakeCandidate,
+    evidence: &dyn RunEvidenceSource,
+) -> QuarantineDecision {
     let o = &candidate.outcomes;
-    let purity_passed = o.valid_runs() > 0
-        && o.target_failure > 0
+    // A flake needs at least one observed pass AND one observed failure, and no run whose
+    // outcome is invalid (it neither passed nor failed the target).
+    let purity_passed = o.target_pass >= 1
+        && o.target_failure >= 1
         && o.harness_error == 0
         && o.instrumentation_abort == 0
-        && o.environment_failure == 0;
+        && o.environment_failure == 0
+        && o.target_not_reached == 0;
     let purity_detail = if purity_passed {
         format!(
-            "valid_runs={} target_failure={} target_pass={} with zero harness/abort/env errors",
-            o.valid_runs(),
-            o.target_failure,
-            o.target_pass
+            "target_pass={} target_failure={} with zero invalid outcomes",
+            o.target_pass, o.target_failure
         )
     } else {
         format!(
-            "invalid outcome breakdown: valid_runs={} target_failure={} harness_error={} instrumentation_abort={} environment_failure={}",
-            o.valid_runs(),
+            "invalid outcome breakdown: target_pass={} target_failure={} harness_error={} instrumentation_abort={} environment_failure={} target_not_reached={}",
+            o.target_pass,
             o.target_failure,
             o.harness_error,
             o.instrumentation_abort,
-            o.environment_failure
+            o.environment_failure,
+            o.target_not_reached
         )
     };
 
     let pass_hash = non_empty_trimmed(&candidate.pass_twin_hash);
     let fail_hash = non_empty_trimmed(&candidate.fail_twin_hash);
+    let pass_run = non_empty_trimmed(&candidate.pass_twin_run_id);
+    let fail_run = non_empty_trimmed(&candidate.fail_twin_run_id);
     let twin_passed = candidate.has_counterfactual_twin_proof
-        && matches!((pass_hash, fail_hash), (Some(p), Some(f)) if p != f);
+        && matches!((pass_hash, fail_hash), (Some(p), Some(f)) if p != f)
+        && matches!((pass_run, fail_run), (Some(p), Some(f)) if p != f);
     let twin_detail = if twin_passed {
-        "distinct counterfactual pass and fail twin hashes verified".to_string()
+        "distinct counterfactual pass and fail twin hashes with evidence run ids".to_string()
     } else {
-        "missing counterfactual twin proof or pass/fail twin hashes are missing/identical"
+        "missing counterfactual twin proof, pass/fail twin hashes missing/identical, or twin run ids missing"
             .to_string()
     };
 
@@ -1376,12 +1556,22 @@ pub fn evaluate_quarantine_gate(candidate: &FlakeCandidate) -> QuarantineDecisio
         "minimal witness is missing or empty".to_string()
     };
 
-    let replay_passed =
-        candidate.replay_verified && non_empty_trimmed(&candidate.reproducible_event_hash).is_some();
+    let replay_hash = non_empty_trimmed(&candidate.reproducible_event_hash);
+    let replay_passed = candidate.replay_verified
+        && matches!((replay_hash, fail_hash), (Some(r), Some(f)) if r == f);
     let replay_detail = if replay_passed {
-        "deterministic replay verified with reproducible event hash".to_string()
+        "deterministic replay reproduced the fail twin's event hash".to_string()
     } else {
-        "replay_verified is false or reproducible_event_hash is missing".to_string()
+        "replay_verified is false or reproducible_event_hash is missing / differs from fail_twin_hash"
+            .to_string()
+    };
+
+    let (evidence_passed, evidence_detail) = match verify_run_evidence(candidate, evidence) {
+        Ok(()) => (
+            true,
+            "fail twin, pass twin and replay runs verified in the run store".to_string(),
+        ),
+        Err(detail) => (false, detail),
     };
 
     let culprit_passed = non_empty_trimmed(&candidate.culprit_loc).is_some();
@@ -1417,6 +1607,11 @@ pub fn evaluate_quarantine_gate(candidate: &FlakeCandidate) -> QuarantineDecisio
             passed: culprit_passed,
             detail: culprit_detail,
         },
+        GateCheckResult {
+            gate_name: "run_evidence".to_string(),
+            passed: evidence_passed,
+            detail: evidence_detail,
+        },
     ];
 
     let admitted = gates.iter().all(|g| g.passed);
@@ -1425,26 +1620,44 @@ pub fn evaluate_quarantine_gate(candidate: &FlakeCandidate) -> QuarantineDecisio
     } else {
         0.0
     };
+    let reject_reason = if admitted {
+        None
+    } else if !evidence_passed {
+        Some("no_run_evidence".to_string())
+    } else {
+        gates.iter().find(|g| !g.passed).map(|g| g.gate_name.clone())
+    };
 
     QuarantineDecision {
         test_id: candidate.test_id.clone(),
         admitted,
         gates,
         rank_score,
+        reject_reason,
     }
 }
 
-/// Evaluates all candidates through [`evaluate_quarantine_gate`] and constructs a
-/// deterministically ranked `rewind-proof/v1` report.
+/// Legacy entry point without a run store: every candidate's evidence is looked up in an
+/// empty source, so nothing is admitted (each rejection says `no_run_evidence`).
 pub fn build_ranked_proof_report(
     candidates: Vec<FlakeCandidate>,
     prune_report: PruneReport,
+) -> UnleashProofReport {
+    build_verified_proof_report(candidates, prune_report, &BTreeMap::<String, RunEvidence>::new())
+}
+
+/// Evaluates all candidates through [`evaluate_quarantine_gate`] against stored run
+/// evidence and constructs a deterministically ranked `rewind-proof/v1` report.
+pub fn build_verified_proof_report(
+    candidates: Vec<FlakeCandidate>,
+    prune_report: PruneReport,
+    evidence: &dyn RunEvidenceSource,
 ) -> UnleashProofReport {
     let mut admitted_flakes = Vec::new();
     let mut rejected_candidates = Vec::new();
 
     for candidate in candidates {
-        let decision = evaluate_quarantine_gate(&candidate);
+        let decision = evaluate_quarantine_gate(&candidate, evidence);
         if decision.admitted {
             admitted_flakes.push(candidate);
         } else {
@@ -1496,16 +1709,75 @@ mod tests {
                 environment_failure: 0,
                 harness_error: 0,
                 target_not_reached: 0,
+                step_budget_exhausted: 0,
             },
             has_counterfactual_twin_proof: true,
             pass_twin_hash: Some("hash-pass-aaa".to_string()),
             fail_twin_hash: Some("hash-fail-bbb".to_string()),
             minimal_witness: Some("switch@step=42:t1->t2".to_string()),
-            reproducible_event_hash: Some("evhash-1234".to_string()),
+            reproducible_event_hash: Some("hash-fail-bbb".to_string()),
             replay_verified: true,
             culprit_loc: Some("src/Counter.java:27".to_string()),
             severity_score,
+            pass_twin_run_id: Some(format!("{test_id}-pass")),
+            fail_twin_run_id: Some(format!("{test_id}-fail")),
+            replay_run_id: Some(format!("{test_id}-replay")),
+            category: None,
+            variant: None,
+            seed: None,
+            failure: None,
+            repro_targets: Vec::new(),
+            repro_flags: Vec::new(),
+            polluter: None,
+            module: None,
         }
+    }
+
+    /// Store-like evidence that backs every claim of the given candidates.
+    fn evidence_for(cands: &[&FlakeCandidate]) -> BTreeMap<String, RunEvidence> {
+        let mut ev = BTreeMap::new();
+        for c in cands {
+            let target = c.test_id.clone();
+            if let Some(id) = &c.fail_twin_run_id {
+                ev.insert(
+                    id.clone(),
+                    RunEvidence {
+                        outcome: OutcomeClass::TargetFailure,
+                        event_hash: c.fail_twin_hash.clone().unwrap_or_default(),
+                        target: target.clone(),
+                    },
+                );
+            }
+            if let Some(id) = &c.pass_twin_run_id {
+                ev.insert(
+                    id.clone(),
+                    RunEvidence {
+                        outcome: OutcomeClass::TargetPass,
+                        event_hash: c.pass_twin_hash.clone().unwrap_or_default(),
+                        target: target.clone(),
+                    },
+                );
+            }
+            if let Some(id) = &c.replay_run_id {
+                ev.insert(
+                    id.clone(),
+                    RunEvidence {
+                        outcome: OutcomeClass::TargetFailure,
+                        event_hash: c.reproducible_event_hash.clone().unwrap_or_default(),
+                        target,
+                    },
+                );
+            }
+        }
+        ev
+    }
+
+    fn failed_gates(d: &QuarantineDecision) -> Vec<&str> {
+        d.gates
+            .iter()
+            .filter(|g| !g.passed)
+            .map(|g| g.gate_name.as_str())
+            .collect()
     }
 
     #[test]
@@ -1839,91 +2111,92 @@ py_test(
     }
 
     #[test]
-    fn phase3_quarantine_gate_enforces_all_five_zero_fp_gates_and_ranks_report() {
-        // 1. Valid candidate passes all 5 gates
+    fn phase3_quarantine_gate_enforces_all_zero_fp_gates_and_ranks_report() {
+        // 1. Valid candidate backed by store evidence passes every gate
         let valid_high = make_passing_candidate("test_high", 9.5);
         let valid_low = make_passing_candidate("test_low", 4.0);
-        let decision = evaluate_quarantine_gate(&valid_high);
-        assert!(decision.admitted);
-        assert_eq!(decision.gates.len(), 5);
+        let ev = evidence_for(&[&valid_high, &valid_low]);
+        let decision = evaluate_quarantine_gate(&valid_high, &ev);
+        assert!(decision.admitted, "{:?}", decision.gates);
+        assert_eq!(decision.gates.len(), 6);
         assert!(decision.gates.iter().all(|g| g.passed));
+        assert_eq!(decision.reject_reason, None);
 
-        // 2. Failing each gate individually rejects with exact gate name
+        // 2. Failing each gate individually rejects with the exact gate name
         let mut bad_purity = make_passing_candidate("bad_purity", 5.0);
         bad_purity.outcomes.harness_error = 1;
-        let d_purity = evaluate_quarantine_gate(&bad_purity);
+        let d_purity = evaluate_quarantine_gate(&bad_purity, &evidence_for(&[&bad_purity]));
         assert!(!d_purity.admitted);
-        assert_eq!(
-            d_purity
-                .gates
-                .iter()
-                .filter(|g| !g.passed)
-                .map(|g| g.gate_name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["outcome_class_purity"]
-        );
+        assert_eq!(failed_gates(&d_purity), vec!["outcome_class_purity"]);
+
+        // Zero passes is not a flake (a deterministic failure), nor is a target_not_reached run.
+        let mut no_pass = make_passing_candidate("no_pass", 5.0);
+        no_pass.outcomes.target_pass = 0;
+        let d_no_pass = evaluate_quarantine_gate(&no_pass, &evidence_for(&[&no_pass]));
+        assert_eq!(failed_gates(&d_no_pass), vec!["outcome_class_purity"]);
+        let mut not_reached = make_passing_candidate("not_reached", 5.0);
+        not_reached.outcomes.target_not_reached = 1;
+        let d_nr = evaluate_quarantine_gate(&not_reached, &evidence_for(&[&not_reached]));
+        assert_eq!(failed_gates(&d_nr), vec!["outcome_class_purity"]);
 
         let mut bad_twin = make_passing_candidate("bad_twin", 5.0);
-        bad_twin.fail_twin_hash = bad_twin.pass_twin_hash.clone();
-        let d_twin = evaluate_quarantine_gate(&bad_twin);
+        bad_twin.pass_twin_hash = bad_twin.fail_twin_hash.clone();
+        let d_twin = evaluate_quarantine_gate(&bad_twin, &evidence_for(&[&bad_twin]));
         assert!(!d_twin.admitted);
-        assert_eq!(
-            d_twin
-                .gates
-                .iter()
-                .filter(|g| !g.passed)
-                .map(|g| g.gate_name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["counterfactual_twin_proof"]
-        );
+        assert_eq!(failed_gates(&d_twin), vec!["counterfactual_twin_proof"]);
 
         let mut bad_witness = make_passing_candidate("bad_witness", 5.0);
         bad_witness.minimal_witness = Some("   ".to_string());
-        let d_witness = evaluate_quarantine_gate(&bad_witness);
+        let d_witness = evaluate_quarantine_gate(&bad_witness, &evidence_for(&[&bad_witness]));
         assert!(!d_witness.admitted);
-        assert_eq!(
-            d_witness
-                .gates
-                .iter()
-                .filter(|g| !g.passed)
-                .map(|g| g.gate_name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["minimal_witness_present"]
-        );
+        assert_eq!(failed_gates(&d_witness), vec!["minimal_witness_present"]);
 
         let mut bad_replay = make_passing_candidate("bad_replay", 5.0);
         bad_replay.replay_verified = false;
-        let d_replay = evaluate_quarantine_gate(&bad_replay);
+        let d_replay = evaluate_quarantine_gate(&bad_replay, &evidence_for(&[&bad_replay]));
         assert!(!d_replay.admitted);
-        assert_eq!(
-            d_replay
-                .gates
-                .iter()
-                .filter(|g| !g.passed)
-                .map(|g| g.gate_name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["reproducible_event_hash"]
-        );
+        assert_eq!(failed_gates(&d_replay), vec!["reproducible_event_hash"]);
+
+        // A replay whose hash differs from the fail twin is not a reproduction.
+        let mut drift = make_passing_candidate("drift", 5.0);
+        drift.reproducible_event_hash = Some("hash-other".to_string());
+        let d_drift = evaluate_quarantine_gate(&drift, &evidence_for(&[&drift]));
+        assert_eq!(failed_gates(&d_drift), vec!["reproducible_event_hash"]);
 
         let mut bad_culprit = make_passing_candidate("bad_culprit", 5.0);
         bad_culprit.culprit_loc = None;
-        let d_culprit = evaluate_quarantine_gate(&bad_culprit);
+        let d_culprit = evaluate_quarantine_gate(&bad_culprit, &evidence_for(&[&bad_culprit]));
         assert!(!d_culprit.admitted);
+        assert_eq!(failed_gates(&d_culprit), vec!["structured_culprit_attribution"]);
+
+        // Claims that disagree with the store are rejected as no_run_evidence.
+        let lying = make_passing_candidate("lying", 5.0);
+        let mut ev_lying = evidence_for(&[&lying]);
+        ev_lying.get_mut("lying-fail").unwrap().event_hash = "sha256:real".to_string();
+        let d_lying = evaluate_quarantine_gate(&lying, &ev_lying);
+        assert_eq!(failed_gates(&d_lying), vec!["run_evidence"]);
+        assert_eq!(d_lying.reject_reason.as_deref(), Some("no_run_evidence"));
+        let mut ev_wrong_target = evidence_for(&[&lying]);
+        ev_wrong_target.get_mut("lying-pass").unwrap().target = "com.other.Test".to_string();
         assert_eq!(
-            d_culprit
-                .gates
-                .iter()
-                .filter(|g| !g.passed)
-                .map(|g| g.gate_name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["structured_culprit_attribution"]
+            failed_gates(&evaluate_quarantine_gate(&lying, &ev_wrong_target)),
+            vec!["run_evidence"]
+        );
+        let mut ev_pass_is_fail = evidence_for(&[&lying]);
+        ev_pass_is_fail.get_mut("lying-pass").unwrap().outcome = OutcomeClass::TargetFailure;
+        assert_eq!(
+            failed_gates(&evaluate_quarantine_gate(&lying, &ev_pass_is_fail)),
+            vec!["run_evidence"]
         );
 
         // 3. Ranked report sorts admitted descending by severity_score, partitions rejected,
         // and roundtrips cleanly via serde_json.
-        let report = build_ranked_proof_report(
+        let mut ev_all = evidence_for(&[&valid_low, &valid_high, &bad_culprit, &bad_purity]);
+        ev_all.extend(ev);
+        let report = build_verified_proof_report(
             vec![valid_low, bad_culprit, valid_high, bad_purity],
             PruneReport::default(),
+            &ev_all,
         );
         assert_eq!(report.schema_version, PROOF_REPORT_SCHEMA_VERSION);
         assert_eq!(
@@ -1946,5 +2219,61 @@ py_test(
         let json = serde_json::to_string(&report).unwrap();
         let parsed: UnleashProofReport = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, report);
+    }
+
+    /// A4:U03 regression: the hand-written candidate that used to be admitted as a proven
+    /// flake (no passes, five target_not_reached runs, arbitrary twin strings, no run ids).
+    #[test]
+    fn phase3_hand_written_candidate_without_run_evidence_is_rejected() {
+        let raw = r#"[{
+            "testId": "com.acme.DoesNotExist#nope",
+            "arm": "pos_schedule",
+            "axis": "thread_or_async_schedule_race",
+            "outcomes": {"targetPass": 0, "targetFailure": 1, "instrumentationAbort": 0,
+                         "environmentFailure": 0, "harnessError": 0, "targetNotReached": 5},
+            "hasCounterfactualTwinProof": true,
+            "passTwinHash": "a",
+            "failTwinHash": "b",
+            "minimalWitness": "w",
+            "reproducibleEventHash": "b",
+            "replayVerified": true,
+            "culpritLoc": "X.java:1",
+            "severityScore": 9.0
+        }]"#;
+        let cands: Vec<FlakeCandidate> = serde_json::from_str(raw).unwrap();
+        let no_runs: BTreeMap<String, RunEvidence> = BTreeMap::new();
+        let d = evaluate_quarantine_gate(&cands[0], &no_runs);
+        assert!(!d.admitted);
+        assert_eq!(d.reject_reason.as_deref(), Some("no_run_evidence"));
+        assert_eq!(
+            failed_gates(&d),
+            vec!["outcome_class_purity", "counterfactual_twin_proof", "run_evidence"]
+        );
+
+        // Even with clean outcome counts and run ids, ids absent from the store are rejected.
+        let mut forged = cands[0].clone();
+        forged.outcomes.target_pass = 3;
+        forged.outcomes.target_not_reached = 0;
+        forged.pass_twin_run_id = Some("deadbeef00000001".to_string());
+        forged.fail_twin_run_id = Some("deadbeef00000002".to_string());
+        forged.replay_run_id = Some("deadbeef00000003".to_string());
+        let store_dir = tempdir().unwrap();
+        let store = RunStore::new(store_dir.path().to_path_buf());
+        let d2 = evaluate_quarantine_gate(&forged, &store);
+        assert!(!d2.admitted);
+        assert_eq!(failed_gates(&d2), vec!["run_evidence"]);
+        assert!(d2.gates.last().unwrap().detail.starts_with("no_run_evidence"));
+
+        let report = build_verified_proof_report(cands.clone(), PruneReport::default(), &store);
+        assert!(report.admitted_flakes.is_empty());
+        assert_eq!(report.rejected_candidates.len(), 1);
+
+        // The store-less legacy entry point admits nothing either.
+        let legacy = build_ranked_proof_report(vec![forged], PruneReport::default());
+        assert!(legacy.admitted_flakes.is_empty());
+        assert_eq!(
+            legacy.rejected_candidates[0].reject_reason.as_deref(),
+            Some("no_run_evidence")
+        );
     }
 }

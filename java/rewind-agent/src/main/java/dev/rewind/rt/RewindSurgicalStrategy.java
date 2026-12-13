@@ -292,6 +292,12 @@ public final class RewindSurgicalStrategy {
         if (trimmed.startsWith("[")) {
             return parseJsonArray(trimmed);
         }
+        if (trimmed.startsWith("{")) {
+            // Object form written by `rewind slice-crash --output-bci-set`: {"breakpoints":[...], ...}
+            JsonParser p = new JsonParser(trimmed);
+            List<TargetBci> list = p.parseBreakpointsObject();
+            return list.isEmpty() ? TargetSpec.EMPTY : new TargetSpec(list);
+        }
         return parseCompactList(trimmed);
     }
 
@@ -316,14 +322,25 @@ public final class RewindSurgicalStrategy {
                 throw new IllegalArgumentException("Invalid TargetBci token (missing :ROLE): " + item);
             }
             String roleStr = item.substring(colon + 1).trim();
-            Role role = Role.parse(roleStr);
+            Role role;
+            try {
+                role = Role.parse(roleStr);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException(
+                        "Invalid TargetBci token (" + e.getMessage() + "): " + item, e);
+            }
             String beforeRole = item.substring(0, colon);
 
             int at = beforeRole.lastIndexOf('@');
             if (at <= 0 || at >= beforeRole.length() - 1) {
                 throw new IllegalArgumentException("Invalid TargetBci token (missing @bci): " + item);
             }
-            int bci = Integer.parseInt(beforeRole.substring(at + 1).trim());
+            int bci;
+            try {
+                bci = Integer.parseInt(beforeRole.substring(at + 1).trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Invalid TargetBci token (bci is not an integer): " + item, e);
+            }
             String sig = beforeRole.substring(0, at);
 
             int firstHash = sig.indexOf('#');
@@ -335,9 +352,14 @@ public final class RewindSurgicalStrategy {
             int secondHash = rest.indexOf('#');
             String methodName;
             String methodDesc;
+            // Descriptor separator: `Class#method#desc` (canonical) or `Class#method:desc`.
+            int descColon = rest.indexOf(":(");
             if (secondHash >= 0) {
                 methodName = rest.substring(0, secondHash);
                 methodDesc = rest.substring(secondHash + 1);
+            } else if (descColon > 0) {
+                methodName = rest.substring(0, descColon);
+                methodDesc = rest.substring(descColon + 1);
             } else {
                 methodName = rest;
                 methodDesc = "";
@@ -373,7 +395,12 @@ public final class RewindSurgicalStrategy {
             }
             while (true) {
                 skipWs();
-                out.add(parseObject());
+                try {
+                    out.add(parseObject());
+                } catch (IllegalArgumentException e) {
+                    throw new IllegalArgumentException(
+                            "Invalid TargetBci breakpoint #" + out.size() + ": " + e.getMessage(), e);
+                }
                 skipWs();
                 char c = peek();
                 if (c == ',') {
@@ -389,6 +416,44 @@ public final class RewindSurgicalStrategy {
                 } else {
                     throw new IllegalArgumentException("Expected ',' or ']' at pos " + pos);
                 }
+            }
+            return out;
+        }
+
+        /** `{"breakpoints":[...], <other keys ignored>}`; a missing `breakpoints` key is an error. */
+        List<TargetBci> parseBreakpointsObject() {
+            skipWs();
+            expect('{');
+            skipWs();
+            List<TargetBci> out = null;
+            if (peek() == '}') {
+                pos++;
+            } else {
+                while (true) {
+                    skipWs();
+                    String key = parseString();
+                    skipWs();
+                    expect(':');
+                    skipWs();
+                    if ("breakpoints".equals(key)) {
+                        out = parseArray();
+                    } else {
+                        skipValue();
+                    }
+                    skipWs();
+                    char c = peek();
+                    if (c == ',') {
+                        pos++;
+                    } else if (c == '}') {
+                        pos++;
+                        break;
+                    } else {
+                        throw new IllegalArgumentException("Expected ',' or '}' at pos " + pos);
+                    }
+                }
+            }
+            if (out == null) {
+                throw new IllegalArgumentException("TargetBci JSON object has no \"breakpoints\" array");
             }
             return out;
         }

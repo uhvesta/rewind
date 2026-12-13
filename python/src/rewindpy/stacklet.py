@@ -357,6 +357,7 @@ class StackletPool:
             and _orig.orig_active_count() <= 1
             and len(_orig.orig_enumerate()) <= 1
             and self._active_os_threads <= 1
+            and os_thread_count() == 1
         )
 
     def fork_checkpoint(
@@ -414,8 +415,54 @@ class StackletPool:
         self._hub_greenlet = None
 
 
+_PROC_PIDTASKINFO = 4
+_PROC_TASKINFO_SIZE = 96  # sizeof(struct proc_taskinfo)
+_PTI_THREADNUM_OFFSET = 84  # int32_t pti_threadnum
+_libproc: Any = None
+
+
+def os_thread_count() -> int | None:
+    """Number of OS threads in this process as the kernel sees them, or None if unknown.
+
+    ``threading`` only knows threads it started (or that registered via a dummy); threads started
+    with ``_thread.start_new_thread`` or by native code are invisible to it, so it cannot prove a
+    process is single-threaded before ``os.fork()``.
+    """
+    global _libproc
+    if sys.platform.startswith("linux"):
+        try:
+            with _orig.orig_builtins_open("/proc/self/status", "rb") as fp:
+                for line in fp:
+                    if line.startswith(b"Threads:"):
+                        return int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+        return None
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+
+            if _libproc is None:
+                _libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+            buf = ctypes.create_string_buffer(_PROC_TASKINFO_SIZE)
+            got = _libproc.proc_pidinfo(
+                os.getpid(), _PROC_PIDTASKINFO, ctypes.c_uint64(0), buf, _PROC_TASKINFO_SIZE
+            )
+            if got != _PROC_TASKINFO_SIZE:
+                return None
+            count = int.from_bytes(buf.raw[_PTI_THREADNUM_OFFSET:_PTI_THREADNUM_OFFSET + 4], "little")
+            return count if count > 0 else None
+        except Exception:
+            return None
+    return None
+
+
 def can_fork_mid_execution(pool: StackletPool | None = None) -> bool:
-    """Return True if process/pool currently has at most one active OS thread and supports fork."""
+    """Return True only if the process provably has one OS thread and supports fork.
+
+    Unknown OS thread counts (unsupported platform, probe failure) count as unsafe: the caller then
+    falls back to a cold run, which is slower but correct.
+    """
     if pool is not None:
         return pool.can_fork_mid_execution()
     return (
@@ -423,4 +470,5 @@ def can_fork_mid_execution(pool: StackletPool | None = None) -> bool:
         and hasattr(os, "fork")
         and _orig.orig_active_count() <= 1
         and len(_orig.orig_enumerate()) <= 1
+        and os_thread_count() == 1
     )

@@ -1,5 +1,6 @@
 mod protocol;
 mod tools;
+mod validate;
 
 use std::io::{self, BufRead, Write};
 

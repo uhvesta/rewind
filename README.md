@@ -37,17 +37,20 @@ rewind install-skills                                # Interactive human-only pl
 
 ---
 
-## 2. Always-On Low-Overhead Profiling & `capsule-v2` 7-Stage Reproduction
+## 2. Always-On Low-Overhead Profiling & Capsule Reproduction
 
-If you don't want deterministic scheduling active during everyday builds or CI, you can enable **observability-only, failure-only profiling** across Gradle, Maven, and pytest. Passing builds incur minimal overhead and write **zero files to disk** (all traces stay in an in-memory ring buffer and are discarded on pass). Whenever a task or test fails, Rewind flushes a self-contained failure capsule (`capsule-v2.bin` / `build/reports/rewind/capsule-v1.json`) capturing the exact launch spec, environment/classpath hashes, and lightweight trace so you can deterministically reproduce and localize the failure later.
+If you don't want deterministic scheduling active during everyday builds or CI, you can enable **observability-only, failure-only profiling** for Gradle and pytest (always-on Maven capture needs the Rewind Maven extension, which is not shipped yet; see below). Passing builds incur minimal overhead and write **zero files to disk** (all traces stay in an in-memory ring buffer and are discarded on pass). Whenever a task or test fails, Rewind flushes a self-contained failure capsule (`build/reports/rewind/capsule-v1.json`) capturing the exact launch spec, environment/classpath hashes, and lightweight trace so you can deterministically reproduce and localize the failure later.
 
-### Step 1: Turn on minimal-overhead profiling (Gradle, Maven, pytest)
+### Step 1: Turn on minimal-overhead profiling (Gradle, pytest)
 
 ```bash
-# Install failure-only always-on profiling across any ecosystem (zero disk writes on pass)
+# Install failure-only always-on profiling (zero disk writes on pass)
 rewind install-gradle --always-on                      # ~/.gradle/init.d/ (default: tier0)
-rewind install-maven --always-on                       # ~/.m2 / Maven extension hook
 rewind install-pytest --always-on                      # pytest plugin hook
+# Maven: the Rewind Maven extension (dev.rewind:rewind-maven-extension) is not shipped yet, so
+# `rewind install-maven --always-on` refuses and writes nothing unless that jar is already in your
+# local Maven repository. For Maven today: `rewind check` from the project root after
+# `mvn test-compile`, or `rewind import-failure --input target/surefire-reports/TEST-<Class>.xml`.
 
 # Inspect status or cleanly remove
 rewind install-gradle --status                         # Also --status on install-maven / install-pytest
@@ -79,33 +82,37 @@ rewind install-gradle
 
 ### Step 2: Import CI logs / JUnit XML (optional zero-install path)
 
-Already have a failing CI log or JUnit XML without always-on profiling installed? Synthesize an offline `capsule-v2.bin` (with `ExpectedSignature` and optional `FaultSpec`) directly:
+Already have a failing CI log or JUnit XML without always-on profiling installed? Synthesize an offline `capsule-v2.bin` failure anchor (failing test id, exception, message, stack frames; no launch inputs) plus an `ExpectedSignature` and, when one is inferred, a `FaultSpec`:
 
 ```bash
-rewind import-failure --ci-log ci-failure.log --out capsule-v2.bin --json
-rewind import-failure --junit-xml build/test-results/test/TEST-com.example.MyTest.xml --out capsule-v2.bin
+rewind import-failure --input ci-failure.log --out-capsule capsule-v2.bin --out-signature sig.json --json
+rewind import-failure --input build/test-results/test/TEST-com.example.MyTest.xml --out-capsule capsule-v2.bin
+rewind import-failure --log 'java.lang.AssertionError: boom' --out-capsule capsule-v2.bin   # inline text instead of --input
 ```
 
-### Step 3: Reproduce & localize with the `capsule-v2` 7-stage pipeline
+A JUnit XML report with several failures exports the first one and says so; pick another with `--select <N|TEST_ID>`.
 
-Hand any `capsule-v2.bin` (or `capsule-v1.json`) to `rewind repro`:
+### Step 3: Reproduce & localize with `rewind repro`
 
 ```bash
-# Automatically find and reproduce the latest capsule
+# Automatically find and reproduce the latest capsule-v1.json
 rewind repro --last
 
-# Or point to a specific capsule (captured or synthesized via import-failure)
-rewind repro path/to/capsule-v2.bin --seeds 200 --jobs 2
+# Or point to a specific capsule (capsule-v1.json, rewind-bazel-capsule.json, or an imported capsule-v2.bin)
+rewind repro path/to/capsule-v1.json --seeds 200 --jobs 2
+rewind repro capsule-v2.bin --dir path/to/project --seeds 200 --jobs 2
+rewind repro capsule-v2.bin --dir path/to/project --target com.example.MyTest#myTest   # when the log named no test
 ```
 
-`rewind repro` runs a **7-stage Flake-vs-Consistent pipeline** (also compatible with `capsule-v1.json`) without making you reconstruct classpaths or launch flags:
-1. **Environment parity check**: compares local OS, JDK/Python, CPU, and classpath hashes against the capsule and flags any `envMismatches`.
-2. **Infrastructure triage**: checks for OOM, port collisions, or network/tooling failures before blaming test logic.
-3. **Uninstrumented baseline & consistency check**: reruns the exact captured launch to separate deterministic failures from flakes (matching `ExpectedSignature` / `FaultSpec`).
-4. **Order probe**: checks whether test-order pollution explains the failure.
-5. **Sketch-guided schedule search**: feeds any captured `SyncSketchV1` into Rewind's deterministic scheduler up to `--seeds`.
-6. **Boundary / fault escalation**: applies any synthesized `FaultSpec` or boundary perturbations when default scheduling stays green.
-7. **Counterfactual causal proof**: runs `rewind prove` on a reproduced failure to emit a structured verdict (`deterministic_failure`, `flake_proven`, `flake_suspected`, `infrastructure`, or `inconclusive`) and ranked **`[PROVEN]`** vs **`[candidate]`** culprit source ranges.
+`rewind repro` runs a **6-stage pipeline**:
+0. **Environment parity check**: compares local OS, JDK, CPU, and classpath hashes against the capsule and flags any `envMismatches`.
+1. **Infrastructure triage**: checks for OOM, port collisions, or network/tooling failures before blaming test logic.
+2. **Uninstrumented reruns**: reruns the launch to separate deterministic failures from flakes.
+3. **Order probe and sketch-guided schedule search**: checks test-order pollution, then feeds any captured `SyncSketchV1` into Rewind's deterministic scheduler up to `--seeds`.
+4. **Counterfactual causal proof**: runs `rewind prove` on a reproduced failure to emit a structured verdict (`deterministic_failure`, `flake_proven`, `flake_suspected`, `infrastructure`, or `inconclusive`).
+5. **Culprit attribution**: ranked **`[PROVEN]`** vs **`[candidate]`** culprit source ranges.
+
+An imported `capsule-v2.bin` records no launch inputs. For a JVM test (`pkg.Class#method`) `repro` builds the launch locally (`--cp`, or the same Gradle/Maven/classpath resolution `rewind check` uses under `--dir`, and the local JDK) and runs the pipeline above, with the imported failure as the expected signature; nothing from the capsule is executed. When the target is unknown, is a pytest node id, or the classpath cannot be resolved, `repro` prints a diagnosis-only report (verdict `inconclusive`, reason `diagnosis_only: ...`) saying what is missing, with runnable `next` commands. A synthesized `FaultSpec` is not applied by `repro`; pass it to `rewind check --fault-spec`.
 
 **Next steps after `rewind repro`:**
 ```bash
@@ -113,7 +120,7 @@ rewind repro path/to/capsule-v2.bin --seeds 200 --jobs 2
 rewind where <RUN_ID> --step <STEP>
 
 # If local reruns stay green, audit all 7 control-plane checks against the capsule
-rewind why-no-repro <RUN_ID> --capsule capsule-v2.bin
+rewind why-no-repro <RUN_ID> --capsule capsule-v1.json   # any capsule format; fields it does not record are reported as such
 
 # After fixing the bug, verify the saved proof flips to FIXED
 rewind prove --verify <PROOF_JSON>
@@ -164,16 +171,26 @@ rewind verify-ic --dir . -- classes testClasses
 
 ## 5. Install the CLIs & Gradle Init Script
 
-**One-liner (installs `rewind`, `rewindjvm`, `rewindpy`, `rewind-mcp`, the JVM agent jar, and the Gradle plugin + init script into `~/.rewind`):**
+**One-liner** (needs `cargo`; `java` 17+ for the JVM/Gradle parts). It builds the JVM jars first, then all four binaries with `cargo build --locked --release` from the same checkout, and installs:
+
+| Where | What |
+| --- | --- |
+| `~/.local/bin/` (`REWIND_BIN_DIR`) | `rewind`, `rewindjvm`, `rewindpy`, `rewind-mcp` |
+| `~/.rewind/lib/` (`REWIND_HOME`) | `rewind-agent-all.jar`, `rewind-gradle-plugin.jar`, `rewind-diagnose-plugin.jar` |
+| `~/.rewind/gradle/` | `rewind-init.gradle.kts`, `rewind-diagnose-init.gradle.kts`, `rewind-profile-init.gradle.kts` (the same set `rewind install-gradle` writes) |
+| `~/.rewind/python/src/` | the `rewindpy` runtime, used when the target interpreter cannot import `rewindpy` itself |
+| `~/.rewind/env.sh` | exports `REWIND_HOME` and adds the bin dir to `PATH` |
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/uhvesta/rewind/main/install.sh | bash
 source ~/.rewind/env.sh
 ```
 
-*(Pass `--with-plugins` via `bash -s -- --with-plugins` to also install plugins for any detected Claude Code / Copilot CLI / Antigravity installations.)*
+Without `java` on `PATH` it installs a Python-only setup and says so. It writes nothing outside `REWIND_HOME` and `REWIND_BIN_DIR` (apart from cargo/Gradle build outputs and caches) and exits non-zero if any step fails; `bash install.sh --help` lists the overrides. From a checkout, `scripts/install_smoke_test.sh` installs into a throwaway `HOME` and checks the result.
 
-Or install the unified Rust CLI (or individual binaries) with Cargo:
+*(Pass `--with-plugins` via `bash -s -- --with-plugins` to also install plugins for any detected Claude Code / Copilot CLI / Antigravity installations; a failed plugin step is reported as a warning.)*
+
+Or install the unified Rust CLI (or individual binaries) with Cargo. Binaries built this way from a fresh clone embed no JVM agent or Gradle plugin jars, so JVM and Gradle commands need `install.sh` (or a local `java/` build before `cargo install --path`):
 
 ```bash
 cargo install --git https://github.com/uhvesta/rewind.git rewind-cli

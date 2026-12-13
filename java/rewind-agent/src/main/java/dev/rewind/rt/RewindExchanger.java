@@ -15,13 +15,16 @@ public class RewindExchanger<V> extends Exchanger<V> {
         final V item;
         V partnerItem;
         boolean matched;
+        // A2:JMM-11: each side's pre-exchange clock, acquired by its partner after a successful exchange.
+        long[] itemHb;
+        long[] partnerHb;
 
         Slot(V item) {
             this.item = item;
         }
     }
 
-    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final Condition cond = lock.newCondition();
     private Slot<V> activeSlot = null;
 
@@ -60,6 +63,8 @@ public class RewindExchanger<V> extends Exchanger<V> {
                 activeSlot = null;
                 partner.partnerItem = x;
                 partner.matched = true;
+                partner.partnerHb = RewindScheduler.snapshotAndBumpHbClock();
+                RewindScheduler.mergeHbClock(partner.itemHb);
                 cond.signalAll();
                 return partner.item;
             }
@@ -67,6 +72,7 @@ public class RewindExchanger<V> extends Exchanger<V> {
                 throw new TimeoutException();
             }
             Slot<V> mySlot = new Slot<>(x);
+            mySlot.itemHb = RewindScheduler.snapshotAndBumpHbClock();
             activeSlot = mySlot;
             try {
                 while (!mySlot.matched) {
@@ -85,10 +91,12 @@ public class RewindExchanger<V> extends Exchanger<V> {
                         cond.await();
                     }
                 }
+                RewindScheduler.mergeHbClock(mySlot.partnerHb);
                 return mySlot.partnerItem;
             } catch (InterruptedException ie) {
                 if (mySlot.matched) {
                     Thread.currentThread().interrupt();
+                    RewindScheduler.mergeHbClock(mySlot.partnerHb);
                     return mySlot.partnerItem;
                 }
                 throw ie;

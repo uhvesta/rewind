@@ -519,15 +519,26 @@ class RewindSession:
             _sota.set_sota_config(_sota_cfg)
         try:
             schedule_seed = self.seed
-            if (
-                self.parent_schedule_path is not None
-                and (
-                    self.mode == "replay"
-                    or (self.mode == "fork" and self.fork_from_step is not None and self.fork_from_step > 0)
+            # Read the parent inputs exactly once, into memory, BEFORE any output file is opened: the
+            # parent may be run_dir/schedule.bin or events.jsonl itself (same path, symlink or hard
+            # link), and opening the writers below truncates those files.
+            parent_schedule = None
+            parent_events_text: str | None = None
+            if self.parent_schedule_path is not None and self.mode in ("replay", "fork"):
+                parent_schedule = read_schedule_bin(self.parent_schedule_path)
+                if self.mode == "replay" or (self.fork_from_step is not None and self.fork_from_step > 0):
+                    schedule_seed = parent_schedule[0].seed
+                parent_events = (
+                    Path(self.parent_events_path)
+                    if self.parent_events_path is not None
+                    else Path(self.parent_schedule_path).with_name("events.jsonl")
                 )
-            ):
-                parent_hdr, _ = read_schedule_bin(self.parent_schedule_path)
-                schedule_seed = parent_hdr.seed
+                try:
+                    events_aliased = os.path.samefile(parent_events, self.run_dir / "events.jsonl")
+                except OSError:
+                    events_aliased = False
+                if events_aliased:
+                    parent_events_text = parent_events.read_text(encoding="utf-8")
             self._schedule_writer = ScheduleWriter(self.run_dir / "schedule.bin", seed=schedule_seed)
             defer_events = bool(self.pass_fast and self.mode in ("run", "check") and not self.debug)
             self._event_writer = EventWriter(self.run_dir / "events.jsonl", defer_write=defer_events)
@@ -543,6 +554,8 @@ class RewindSession:
                 project_root=self.project_root,
                 fork_from_step=self.fork_from_step,
                 parent_schedule_path=self.parent_schedule_path,
+                parent_schedule=parent_schedule,
+                parent_events_text=parent_events_text,
                 unmanaged_block_ms=self.unmanaged_block_ms,
                 exit_on_hang=self.exit_on_hang,
                 detect_external_io=self.detect_external_io,
@@ -643,6 +656,13 @@ class RewindSession:
             self.target_reached = True
             if not self.target_name and name:
                 self.target_name = name
+
+    def mark_target_not_reached(self, reason: str) -> None:
+        """Record that no target body ran (overrides earlier optimistic marks); reason names why."""
+        with _ACTIVE_SESSION_LOCK:
+            if self.target_reached is not None:
+                self.target_reached = False
+                self.target_name = reason
 
     def __exit__(self, exc_type: Any, exc_val: BaseException | None, exc_tb: Any) -> bool:
         leak_exc: AssertionError | None = None
@@ -806,11 +826,36 @@ class RewindSession:
 
     def run(self, fn: Callable[[], Any], write_result: bool = False) -> WorkerResult:
         """Execute fn() inside this RewindSession and return WorkerResult."""
+        import inspect
+
         self._fn_name = getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None)
+        unconsumed: str | None = None
         with self:
             self._record_target_module(fn)
-            fn()
+            ret = fn()
+            if inspect.iscoroutine(ret):
+                # An async target must really run under the scheduler, not be dropped un-awaited.
+                import asyncio
+
+                asyncio.run(ret)
+            elif inspect.isawaitable(ret) or inspect.isgenerator(ret) or inspect.isasyncgen(ret):
+                unconsumed = type(ret).__name__
+                if inspect.isgenerator(ret):
+                    ret.close()
         assert self.result is not None
+        if unconsumed is not None and self.result.status == "pass":
+            from .protocol import FailureInfo
+
+            # Nothing of the target body is known to have run: never report that as a pass.
+            self.result.status = "harness_error"
+            self.result.exit_code = 1
+            self.result.failure = FailureInfo(
+                kind="harness_error",
+                message=f"target {self._fn_name or fn!r} returned an un-consumed {unconsumed}; "
+                "RewindSession.run only drives coroutines (async def) to completion",
+            )
+            if self.result.target_reached:
+                self.result.target_reached = False
         if write_result:
             write_worker_result(self.run_dir / ".worker_result.json", self.result)
         if self.probe_outcome_path is not None and self.result is not None:

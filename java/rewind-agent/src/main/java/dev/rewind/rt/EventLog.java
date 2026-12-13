@@ -187,14 +187,46 @@ public final class EventLog implements AutoCloseable {
         writeBytes(SEP_END);
 
         int len = scratchPos;
-        if (out != null) {
-            out.write(scratch, 0, len);
-        } else if (deferredChunks != null) {
-            writeDeferred(scratch, 0, len);
-        }
+        // Hash first: the eventHash stays complete even when the file write fails (A2:REP-08).
         digest.update(scratch, 0, len);
         eventCount++;
         cachedHash = null;
+        if (out != null) {
+            try {
+                out.write(scratch, 0, len);
+            } catch (IOException e) {
+                abandonFileLocked(e);
+                throw e;
+            }
+        } else if (deferredChunks != null) {
+            writeDeferred(scratch, 0, len);
+        }
+    }
+
+    // A2:REP-08 / F-SYNC-47: first I/O error writing events.jsonl. Once set the file is truncated, further
+    // writes are dropped (the hash keeps going) and the run must be reported as not replayable.
+    private IOException firstIoError = null;
+
+    public synchronized IOException getFirstIoError() {
+        return firstIoError;
+    }
+
+    private void abandonFileLocked(IOException e) {
+        if (firstIoError == null) {
+            firstIoError = e;
+        }
+        OutputStream stream = out;
+        out = null;
+        deferredChunks = null;
+        currentChunk = null;
+        currentChunkPos = 0;
+        if (stream != null) {
+            try {
+                stream.close();
+            } catch (IOException ignored) {
+                // already failed; the first error is kept
+            }
+        }
     }
 
     public synchronized void materializeIfDeferred() throws IOException {
@@ -203,20 +235,25 @@ public final class EventLog implements AutoCloseable {
         }
         if (out == null && deferredChunks != null) {
             Path parent = path.getParent();
-            if (parent != null) {
-                Files.createDirectories(parent);
+            try {
+                if (parent != null) {
+                    Files.createDirectories(parent);
+                }
+                out = new BufferedOutputStream(Files.newOutputStream(path), 8192);
+                for (byte[] chunk : deferredChunks) {
+                    out.write(chunk);
+                }
+                if (currentChunk != null && currentChunkPos > 0) {
+                    out.write(currentChunk, 0, currentChunkPos);
+                }
+                deferredChunks = null;
+                currentChunk = null;
+                currentChunkPos = 0;
+                out.flush();
+            } catch (IOException e) {
+                abandonFileLocked(e);
+                throw e;
             }
-            out = new BufferedOutputStream(Files.newOutputStream(path), 8192);
-            for (byte[] chunk : deferredChunks) {
-                out.write(chunk);
-            }
-            if (currentChunk != null && currentChunkPos > 0) {
-                out.write(currentChunk, 0, currentChunkPos);
-            }
-            deferredChunks = null;
-            currentChunk = null;
-            currentChunkPos = 0;
-            out.flush();
         }
     }
 
@@ -226,7 +263,12 @@ public final class EventLog implements AutoCloseable {
 
     public synchronized void flush() throws IOException {
         if (!closed && out != null) {
-            out.flush();
+            try {
+                out.flush();
+            } catch (IOException e) {
+                abandonFileLocked(e);
+                throw e;
+            }
         }
     }
 
@@ -236,7 +278,8 @@ public final class EventLog implements AutoCloseable {
         }
         try {
             out.flush();
-        } catch (IOException ignored) {
+        } catch (IOException e) {
+            abandonFileLocked(e);
         }
     }
 
@@ -261,8 +304,15 @@ public final class EventLog implements AutoCloseable {
         if (out != null) {
             OutputStream stream = out;
             out = null;
-            stream.flush();
-            stream.close();
+            try {
+                stream.flush();
+                stream.close();
+            } catch (IOException e) {
+                if (firstIoError == null) {
+                    firstIoError = e;
+                }
+                throw e;
+            }
         }
     }
 

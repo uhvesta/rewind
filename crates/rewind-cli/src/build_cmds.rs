@@ -1,7 +1,7 @@
 //! Build root-cause, classpath audit, hermeticity, and git-bisect CLI handlers.
 #![allow(dead_code)]
 
-use crate::pointers::{attach_next_json, print_next_pointers};
+use crate::pointers::{attach_next_json, print_next_pointers, shell_quote_arg};
 use anyhow::Result;
 use clap::{Args, ValueEnum};
 use rewind_cli_common::cli::SnapshotCliArgs;
@@ -12,7 +12,9 @@ use rewind_core::build_snapshot::{
     audit_build_syscalls, AuditBuildSyscallsConfig, AuditBuildSyscallsReport, BuildSyscallFinding,
 };
 use rewind_core::classpath_audit::{
-    audit_classpath_with_options, discover_project_classpath, ClasspathAuditReport,
+    artifact_coordinates, audit_classpath_with_options, resolve_project_classpath,
+    ClasspathAuditReport, ClasspathAuditVerdict, ClasspathSource, ClasspathSourceKind,
+    EntryProblemKind, DUPLICATE_PAIR_SAMPLE_LIMIT,
 };
 use rewind_core::git_bisect::{
     bisect_change, check_history, BisectChangeConfig, BisectChangeReport, CheckHistoryConfig,
@@ -24,13 +26,17 @@ use rewind_core::input_fuzz::{
 };
 use rewind_core::verify_cache::{
     audit_relocatability, verify_build_cache, AuditRelocatabilityConfig,
-    AuditRelocatabilityReport, OutputArtifactDiff, VerifyCacheConfig, VerifyCacheReport,
+    AuditRelocatabilityReport, CacheRelocationVerdict, OutputArtifactDiff, VerifyCacheConfig,
+    VerifyCacheReport,
 };
 use rewind_core::verify_inputs::{
     diff_build_inputs, suggest_task_annotations, verify_task_inputs, DiffBuildInputsReport,
     SandboxMode, SuggestAnnotationsReport, VerifyInputsConfig, VerifyInputsReport,
 };
-use rewind_core::why_failed::{analyze_why_failed, WhyFailedReport};
+use rewind_core::why_failed::{
+    analyze_why_failed_with_options, debug_variant_to_snake_case,
+    FailureCause, WhyFailedBytecodeReport, WhyFailedOptions, WhyFailedReport,
+};
 use serde::Serialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -161,6 +167,14 @@ pub struct WhyFailedArgs {
     #[arg(long, value_name = "PATH")]
     pub log: Option<PathBuf>,
 
+    /// Also run the static bytecode lint (concurrency detectors and Gradle static checks) over
+    /// the project's compiled classes (`build/classes/**`). Findings are listed in their own
+    /// section (`concurrencyFindings` / `gradleStaticFindings` in JSON); they are not linked to
+    /// the failure and never change `status`. Off by default because it can be slow on large
+    /// projects; `rewind audit-bytecode` runs the same lint standalone.
+    #[arg(long)]
+    pub bytecode_lint: bool,
+
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
@@ -184,12 +198,178 @@ fn mentions_state_leak_or_order_signal(text: &str) -> bool {
     .any(|pat| lower.contains(pat))
 }
 
-fn build_why_failed_next_pointers(report: &WhyFailedReport) -> Vec<String> {
-    let mut next = vec![
-        "rewind bisect-tasks".to_string(),
-        "rewind audit-classpath".to_string(),
-        "rewind suggest-task-annotations".to_string(),
-    ];
+/// Path of the Layer 0 diagnose init script as `rewind install-gradle` lays it out, and whether
+/// it is already installed.
+fn diagnose_init_script_path() -> (String, bool) {
+    let home = std::env::var_os("REWIND_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rewind")));
+    match home {
+        Some(h) => {
+            let p = h.join("gradle/rewind-diagnose-init.gradle.kts");
+            let exists = p.is_file();
+            (p.to_string_lossy().into_owned(), exists)
+        }
+        None => ("~/.rewind/gradle/rewind-diagnose-init.gradle.kts".to_string(), false),
+    }
+}
+
+/// Commands that capture a failing build with the diagnose init script and analyse it.
+fn why_failed_capture_pointers(dir_q: &str, tasks: &[String]) -> Vec<String> {
+    let (init, installed) = diagnose_init_script_path();
+    let mut next = Vec::new();
+    if !installed {
+        next.push("rewind install-gradle".to_string());
+    }
+    let task_args = if tasks.is_empty() {
+        "build".to_string()
+    } else {
+        tasks.iter().map(|t| shell_quote_arg(t)).collect::<Vec<_>>().join(" ")
+    };
+    next.push(format!(
+        "cd {dir_q} && ./gradlew -I {} {task_args} 2>&1 | tee build.log",
+        shell_quote_arg(&init)
+    ));
+    next.push(format!("rewind why-failed --dir {dir_q} --log {dir_q}/build.log"));
+    next
+}
+
+fn build_why_failed_next_pointers(
+    report: &WhyFailedReport,
+    failure_causes: &[FailureCause],
+    log: Option<&Path>,
+) -> Vec<String> {
+    let dir_q = shell_quote_arg(&report.project_dir);
+    if report.status == "no_failures_found" {
+        return why_failed_capture_pointers(&dir_q, &[]);
+    }
+    let mut next: Vec<String> = Vec::new();
+    let push = |next: &mut Vec<String>, cmd: String| {
+        if !next.contains(&cmd) {
+            next.push(cmd);
+        }
+    };
+    // Root cause first: commands that act on the concrete cause of each failure.
+    for c in failure_causes {
+        let task = c.task_path.as_deref();
+        match (c.kind.as_str(), task) {
+            // Fix the first compiler error, then re-run the task (shuffled builds cannot help).
+            ("compilation", Some(t)) => push(
+                &mut next,
+                format!("cd {dir_q} && ./gradlew {}", shell_quote_arg(t)),
+            ),
+            ("dependency_not_found", Some(t)) => {
+                let coordinate = c
+                    .root_cause
+                    .as_deref()
+                    .and_then(|r| r.split_once("Could not find "))
+                    .map(|(_, rest)| rest.trim().trim_end_matches('.'))
+                    .filter(|rest| !rest.is_empty());
+                if let Some(coord) = coordinate {
+                    let ga: String = coord.split(':').take(2).collect::<Vec<_>>().join(":");
+                    // :compileTestJava -> testCompileClasspath, :app:compileJava -> compileClasspath
+                    let (proj, leaf) = t.rsplit_once(':').unwrap_or(("", t));
+                    let source_set = leaf
+                        .strip_prefix("compile")
+                        .and_then(|s| s.strip_suffix("Java").or_else(|| s.strip_suffix("Kotlin")))
+                        .unwrap_or("");
+                    let configuration = if source_set.is_empty() {
+                        "compileClasspath".to_string()
+                    } else {
+                        let mut ch = source_set.chars();
+                        let first = ch.next().map(|f| f.to_ascii_lowercase()).unwrap_or_default();
+                        format!("{first}{}CompileClasspath", ch.as_str())
+                    };
+                    let proj = if proj.is_empty() { String::new() } else { format!("{proj}:") };
+                    push(
+                        &mut next,
+                        format!(
+                            "cd {dir_q} && ./gradlew {proj}dependencyInsight --configuration {configuration} --dependency {}",
+                            shell_quote_arg(&ga)
+                        ),
+                    );
+                }
+            }
+            // A dead worker: its last output, not a re-run of shuffled builds.
+            ("worker_crash" | "test_worker_crash", Some(t)) => push(
+                &mut next,
+                format!("cd {dir_q} && ./gradlew {} --info", shell_quote_arg(t)),
+            ),
+            // Configuration-time failure: the full stack of the build-script error.
+            (_, None) => push(&mut next, format!("cd {dir_q} && ./gradlew help --stacktrace")),
+            _ => {}
+        }
+    }
+    for mp in &report.missing_producers {
+        if let Some(ref producer) = mp.producer_task {
+            push(
+                &mut next,
+                format!(
+                    "rewind check-build --dir {dir_q} --seeds 10 -- {} {}",
+                    shell_quote_arg(producer),
+                    shell_quote_arg(&mp.consumer_task)
+                ),
+            );
+        } else if mp.missing_kind == "class" || mp.missing_kind == "symbol" {
+            push(
+                &mut next,
+                format!(
+                    "rewind audit-classpath --dir {dir_q} --symbol {}",
+                    shell_quote_arg(&mp.missing_resource)
+                ),
+            );
+        } else if mp.missing_kind == "file" && !mp.ambiguous {
+            // No recorded output names the producer (Layer 0 records neither the outputs of
+            // tasks that did not run nor undeclared file reads): find the writer in the scripts.
+            let base = mp
+                .missing_resource
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&mp.missing_resource);
+            if !base.is_empty() {
+                push(
+                    &mut next,
+                    format!(
+                        "cd {dir_q} && grep -rn --include='*.gradle' --include='*.gradle.kts' --include='*.kt' --include='*.java' -e {} .",
+                        shell_quote_arg(base)
+                    ),
+                );
+            }
+        }
+    }
+    for sig in report.signatures.iter().filter(|s| s.id == "classpath_abi_linkage") {
+        push(
+            &mut next,
+            format!(
+                "rewind audit-classpath --dir {dir_q} --error {}",
+                shell_quote_arg(sig.matched_text.trim())
+            ),
+        );
+    }
+    if let Some(first) = report.first_changed_task.as_deref() {
+        if !report.failed_tasks.is_empty() && !report.failed_tasks.iter().any(|t| t == first) {
+            let mut tasks = vec![shell_quote_arg(first)];
+            tasks.extend(report.failed_tasks.iter().map(|t| shell_quote_arg(t)));
+            push(
+                &mut next,
+                format!("rewind bisect-tasks --dir {dir_q} --seeds 10 -- {}", tasks.join(" ")),
+            );
+        }
+    }
+    let has_hermeticity_evidence = report
+        .reports_read
+        .iter()
+        .any(|r| r == "hermeticity-report.json" || r == "cache-fingerprints.json")
+        && report.upstream_causal_chain.iter().any(|s| {
+            s.change_reasons.iter().any(|r| {
+                let lower = r.to_ascii_lowercase();
+                lower.contains("undeclared") || lower.contains("overlap")
+            })
+        });
+    if has_hermeticity_evidence {
+        push(&mut next, format!("rewind suggest-task-annotations --dir {dir_q}"));
+    }
     let has_order_leak = report
         .signatures
         .iter()
@@ -209,23 +389,55 @@ fn build_why_failed_next_pointers(report: &WhyFailedReport) -> Vec<String> {
             }
         }
     }
+    if next.is_empty() && log.is_none() {
+        // Nothing actionable from the reports alone: the console log usually holds the cause.
+        next.extend(why_failed_capture_pointers(&dir_q, &report.failed_tasks));
+    }
     next
 }
 
 fn write_why_failed_output(
-    report: &WhyFailedReport,
+    full: &WhyFailedBytecodeReport,
     next: &[String],
     json_mode: bool,
     out: &mut impl Write,
 ) -> Result<()> {
+    let report = &full.report;
     if json_mode {
-        return write_json_report(report, next, out);
+        let mut val = serde_json::to_value(report)?;
+        if let Some(obj) = val.as_object_mut() {
+            if !full.failure_causes.is_empty() {
+                obj.insert("failureCauses".into(), serde_json::to_value(&full.failure_causes)?);
+            }
+            if !full.crash_slices.is_empty() {
+                obj.insert("crashSlices".into(), serde_json::to_value(&full.crash_slices)?);
+            }
+            if full.bytecode_lint_ran {
+                obj.insert(
+                    "concurrencyFindings".into(),
+                    serde_json::to_value(&full.concurrency_findings)?,
+                );
+                obj.insert(
+                    "gradleStaticFindings".into(),
+                    serde_json::to_value(&full.gradle_static_findings)?,
+                );
+            }
+            if !full.bytecode_errors.is_empty() {
+                obj.insert("bytecodeErrors".into(), serde_json::to_value(&full.bytecode_errors)?);
+            }
+        }
+        return write_json_report(&val, next, out);
     }
     let mut o = Out::new(out);
     o.line(format_args!(
         "why-failed: status={} project={}",
         report.status, report.project_dir
     ))?;
+    if report.status == "no_failures_found" {
+        o.line(format_args!(
+            "no failure evidence: no failed task, failed test, failed failure-report.json or failure signature was found"
+        ))?;
+    }
     if !report.reports_read.is_empty() {
         o.line(format_args!("reports: {}", report.reports_read.join(", ")))?;
     }
@@ -234,6 +446,17 @@ fn write_why_failed_output(
             "failed tasks: {}",
             report.failed_tasks.join(", ")
         ))?;
+    }
+    for c in &full.failure_causes {
+        let label = c.task_path.as_deref().unwrap_or("<configuration>");
+        let cause = c.root_cause.as_deref().unwrap_or("(no concrete cause recorded)");
+        o.line(format_args!("root cause [{label}] ({}): {cause}", c.kind))?;
+        if let Some(ref w) = c.where_location {
+            o.line(format_args!("  where: {} {}", w.kind, w.display()))?;
+        }
+        for ce in &c.compiler_errors {
+            o.line(format_args!("  compiler error: {}", ce.display()))?;
+        }
     }
     if let Some(ref first) = report.first_changed_task {
         o.line(format_args!("first changed task: {first}"))?;
@@ -268,6 +491,12 @@ fn write_why_failed_output(
             mp.producer_task.as_deref().unwrap_or("<unknown>")
         ))?;
         o.line(format_args!("    evidence: {}", mp.evidence))?;
+        if mp.ambiguous {
+            o.line(format_args!(
+                "    ambiguous producer candidates: {}",
+                mp.producer_candidates.join(", ")
+            ))?;
+        }
         if let Some(ref fix) = mp.depends_on_fix {
             o.line(format_args!("    kotlin_fix: {fix}"))?;
         }
@@ -284,16 +513,56 @@ fn write_why_failed_output(
         o.line(format_args!("    remediation: {}", sig.remediation))?;
     }
     o.line(format_args!("summary: {}", report.summary))?;
+    if full.bytecode_lint_ran {
+        let total = full.concurrency_findings.len() + full.gradle_static_findings.len();
+        o.line(format_args!(
+            "bytecode lint ({total} findings; static hazards in compiled classes, not linked to the failure):"
+        ))?;
+        for f in &full.concurrency_findings {
+            let loc = match (&f.source_file, f.line) {
+                (Some(sf), Some(ln)) => format!("{sf}:{ln}"),
+                (Some(sf), None) => sf.clone(),
+                _ => format!("{}.{}@bci:{}", f.class_name, f.method_name, f.bci),
+            };
+            o.line(format_args!(
+                "  lint [{}] {loc}: {}",
+                debug_variant_to_snake_case(&f.kind),
+                f.description
+            ))?;
+        }
+        for f in &full.gradle_static_findings {
+            let loc = match (&f.source_file, f.line) {
+                (Some(sf), Some(ln)) => format!("{sf}:{ln}"),
+                (Some(sf), None) => sf.clone(),
+                _ => format!("{}.{}@bci:{}", f.class_name, f.method_name, f.bci),
+            };
+            o.line(format_args!(
+                "  lint [gradle_{}] {loc}: {}",
+                debug_variant_to_snake_case(&f.kind),
+                f.description
+            ))?;
+        }
+    }
+    for err in &full.bytecode_errors {
+        o.line(format_args!("bytecode error: {err}"))?;
+    }
     o.finish(next)
 }
 
 /// CLI handler for `rewind why-failed`.
 pub fn handle_why_failed(args: &WhyFailedArgs) -> Result<i32> {
-    let report = analyze_why_failed(&args.dir, args.log.as_deref())?;
-    let next = build_why_failed_next_pointers(&report);
+    let full = analyze_why_failed_with_options(
+        &args.dir,
+        args.log.as_deref(),
+        &WhyFailedOptions {
+            bytecode_lint: args.bytecode_lint,
+            ..WhyFailedOptions::default()
+        },
+    )?;
+    let next = build_why_failed_next_pointers(&full.report, &full.failure_causes, args.log.as_deref());
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    write_why_failed_output(&report, &next, args.json, &mut out)?;
+    write_why_failed_output(&full, &next, args.json, &mut out)?;
     Ok(0)
 }
 
@@ -324,20 +593,214 @@ pub struct AuditClasspathArgs {
     #[arg(long)]
     pub include_metadata: bool,
 
+    /// Accept a partial audit when some classpath entries are missing or unreadable (e.g. a
+    /// not-yet-built output directory). Without it, any such entry makes the result incomplete
+    /// (exit 2). A classpath with no readable entry is always exit 2.
+    #[arg(long)]
+    pub allow_missing: bool,
+
+    /// Text mode: also print every per-resource duplicate record (by default duplicates are
+    /// aggregated per winner/shadowed pair; `--json` always includes the full `duplicates` list).
+    #[arg(long)]
+    pub list_duplicates: bool,
+
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
 }
 
-fn resolve_classpath_entries(args: &AuditClasspathArgs) -> Vec<PathBuf> {
+fn resolve_classpath_entries(args: &AuditClasspathArgs) -> (Vec<PathBuf>, ClasspathSource) {
     if let Some(ref cp) = args.cp {
-        std::env::split_paths(cp)
+        let entries: Vec<PathBuf> = std::env::split_paths(cp)
             .filter(|p| !p.as_os_str().is_empty())
-            .collect()
+            .collect();
+        let source = ClasspathSource {
+            kind: ClasspathSourceKind::Explicit,
+            description: format!("explicit --cp ({} entries)", entries.len()),
+            cache_file: None,
+            task_path: None,
+            notes: Vec::new(),
+        };
+        (entries, source)
     } else {
         let dir = args.dir.as_deref().unwrap_or_else(|| Path::new("."));
-        discover_project_classpath(dir)
+        resolve_project_classpath(dir)
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClasspathBuildTool {
+    Gradle,
+    Maven,
+    Unknown,
+}
+
+fn detect_classpath_build_tool(
+    args: &AuditClasspathArgs,
+    report: &ClasspathAuditReport,
+) -> ClasspathBuildTool {
+    if report
+        .classpath_source
+        .as_ref()
+        .is_some_and(|s| s.kind == ClasspathSourceKind::CachedGradleProbe)
+    {
+        return ClasspathBuildTool::Gradle;
+    }
+    let project_dir = match (&args.cp, &args.dir) {
+        (_, Some(d)) => Some(d.as_path()),
+        (None, None) => Some(Path::new(".")),
+        (Some(_), None) => None,
+    };
+    if let Some(dir) = project_dir {
+        let has = |names: &[&str]| names.iter().any(|n| dir.join(n).is_file());
+        if has(&["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"]) {
+            return ClasspathBuildTool::Gradle;
+        }
+        if has(&["pom.xml"]) {
+            return ClasspathBuildTool::Maven;
+        }
+    }
+    let entries = report.classpath_entries.iter().map(|e| e.replace('\\', "/"));
+    let mut tool = ClasspathBuildTool::Unknown;
+    for e in entries {
+        if e.contains("/files-2.1/") {
+            return ClasspathBuildTool::Gradle;
+        }
+        if e.contains("/.m2/repository/") {
+            tool = ClasspathBuildTool::Maven;
+        }
+    }
+    tool
+}
+
+fn entry_file_name(entry: &str) -> &str {
+    Path::new(entry)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(entry)
+}
+
+/// Compute fix hints and runnable next pointers from the shadowing problems the audit proved.
+fn audit_classpath_guidance(
+    report: &ClasspathAuditReport,
+    tool: ClasspathBuildTool,
+) -> (Vec<String>, Vec<String>) {
+    // (winner, shadowed copy that is right, why) - resolutions first, then ABI-conflicting pairs.
+    let mut problems: Vec<(String, String, String)> = Vec::new();
+    for res in &report.resolutions {
+        if res.winner_has_member != Some(false) {
+            continue;
+        }
+        let (Some(winner), Some(good)) = (&res.winner_entry, res.entries_with_member.first())
+        else {
+            continue;
+        };
+        let member = res.query.member_name.as_deref().unwrap_or("the member");
+        problems.push((
+            winner.clone(),
+            good.clone(),
+            format!("lacks {}.{member}, which the shadowed copy has", res.query.class_name),
+        ));
+    }
+    for pair in report.duplicate_pairs.iter().filter(|p| p.abi_differ > 0) {
+        problems.push((
+            pair.winner_entry.clone(),
+            pair.shadowed_entry.clone(),
+            format!("has different members than the shadowed copy for {} class(es)", pair.abi_differ),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    problems.retain(|(w, s, _)| seen.insert((w.clone(), s.clone())));
+    problems.truncate(3);
+
+    let mut hints = Vec::new();
+    let mut next: Vec<String> = Vec::new();
+    let push = |next: &mut Vec<String>, cmd: String| {
+        if !next.contains(&cmd) {
+            next.push(cmd);
+        }
+    };
+    let task_path = report
+        .classpath_source
+        .as_ref()
+        .and_then(|s| s.task_path.clone());
+    for (winner, good, why) in &problems {
+        let (w_file, g_file) = (entry_file_name(winner), entry_file_name(good));
+        hints.push(format!(
+            "'{w_file}' wins and {why}: put '{g_file}' before '{w_file}' on the runtime classpath, or exclude '{w_file}'."
+        ));
+        push(
+            &mut next,
+            format!(
+                "rewind diff-artifacts {} {}",
+                shell_quote_arg(winner),
+                shell_quote_arg(good)
+            ),
+        );
+        let Some(w) = artifact_coordinates(winner) else {
+            continue;
+        };
+        let g = artifact_coordinates(good);
+        let target = g
+            .as_ref()
+            .filter(|g| g.name == w.name)
+            .and_then(|g| Some(format!("{}:{}:{}", g.group.as_deref()?, g.name, g.version.as_deref()?)));
+        let w_label = match &w.version {
+            Some(v) => format!("{}:{v}", w.name),
+            None => w.name.clone(),
+        };
+        match tool {
+            ClasspathBuildTool::Gradle => {
+                hints.push(match &target {
+                    Some(t) => format!(
+                        "Gradle: pin one version with a dependency constraint (`dependencies {{ constraints {{ implementation(\"{t}\") }} }}`) or `configurations.all {{ resolutionStrategy.force(\"{t}\") }}`, or exclude the dependency that brings {w_label}; `dependencyInsight` shows which one."
+                    ),
+                    None => format!(
+                        "Gradle: add a dependency constraint or `resolutionStrategy.force` that selects the right version, or exclude the dependency that brings {w_label}; `dependencyInsight` shows which one."
+                    ),
+                });
+                let (prefix, config) = match task_path.as_deref() {
+                    Some(t) => {
+                        let project = t.rsplit_once(':').map(|(p, _)| p).unwrap_or("");
+                        (
+                            format!("{project}:"),
+                            rewind_core::gradle::derive_runtime_classpath_config(t),
+                        )
+                    }
+                    None => (String::new(), "runtimeClasspath".to_string()),
+                };
+                push(
+                    &mut next,
+                    format!(
+                        "./gradlew {prefix}dependencyInsight --dependency {} --configuration {config}",
+                        shell_quote_arg(&w.name)
+                    ),
+                );
+            }
+            ClasspathBuildTool::Maven => {
+                hints.push(match &target {
+                    Some(t) => format!(
+                        "Maven: pin {t} in <dependencyManagement>, or add an <exclusion> for {} on the dependency that brings {w_label}.",
+                        w.name
+                    ),
+                    None => format!(
+                        "Maven: pin the right version in <dependencyManagement>, or add an <exclusion> on the dependency that brings {w_label}."
+                    ),
+                });
+                if let Some(group) = &w.group {
+                    push(
+                        &mut next,
+                        format!(
+                            "mvn dependency:tree -Dincludes={}",
+                            shell_quote_arg(&format!("{group}:{}", w.name))
+                        ),
+                    );
+                }
+            }
+            ClasspathBuildTool::Unknown => {}
+        }
+    }
+    (hints, next)
 }
 
 fn collect_classpath_queries(args: &AuditClasspathArgs) -> Vec<String> {
@@ -349,48 +812,153 @@ fn collect_classpath_queries(args: &AuditClasspathArgs) -> Vec<String> {
         .collect()
 }
 
-fn classpath_resolution_failed(report: &ClasspathAuditReport) -> bool {
-    report
-        .resolutions
-        .iter()
-        .any(|res| !res.class_found || res.winner_has_member == Some(false))
-}
-
-fn build_audit_classpath_next_pointers(report: &ClasspathAuditReport) -> Vec<String> {
-    let mut next = Vec::new();
-    if let Some(dup) = report.duplicates.iter().find(|d| d.bytes_differ) {
-        if let Some(shadowed) = dup.shadowed.first() {
-            next.push(format!(
-                "rewind diff-artifacts {} {}",
-                dup.winner.classpath_entry, shadowed.classpath_entry
-            ));
-        }
-    }
-    next.push("rewind why-failed".to_string());
-    if classpath_resolution_failed(report) || report.duplicates.iter().any(|d| d.bytes_differ) {
-        next.push("rewind check-build --seeds 10".to_string());
-    }
-    next
-}
-
 fn write_audit_classpath_output(
     report: &ClasspathAuditReport,
     next: &[String],
     json_mode: bool,
+    list_duplicates: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     if json_mode {
         return write_json_report(report, next, out);
     }
     let mut o = Out::new(out);
+    let verdict = report.verdict.unwrap_or_else(|| report.compute_verdict(false));
     o.line(format_args!(
-        "audit-classpath: entries={} resources={} duplicates={} resolutions={}",
+        "audit-classpath: verdict={} entries={} readable={} missing={} unreadable={} resources={} duplicates={} conflicting={} identical={} resolutions={}",
+        serde_json::to_value(verdict)?.as_str().unwrap_or("?"),
         report.entries_scanned,
+        report.readable_entries,
+        report.missing_entries,
+        report.unreadable_entries,
         report.resources_indexed,
         report.duplicates.len(),
+        report.conflicting_duplicates,
+        report.identical_duplicates,
         report.resolutions.len()
     ))?;
-    for dup in &report.duplicates {
+    if let Some(ref source) = report.classpath_source {
+        o.line(format_args!("classpath: {}", source.description))?;
+        if let Some(ref file) = source.cache_file {
+            o.line(format_args!("  cache: {file} ({} entries; listed in --json)", report.entries_scanned))?;
+        }
+        if source.kind == ClasspathSourceKind::HeuristicDiscovery {
+            for (idx, entry) in report.classpath_entries.iter().enumerate() {
+                o.line(format_args!("  [{idx}] {entry}"))?;
+            }
+        }
+        for note in &source.notes {
+            o.line(format_args!("  note: {note}"))?;
+        }
+    }
+    for p in &report.entry_problems {
+        match p.problem {
+            EntryProblemKind::Missing => {
+                o.line(format_args!("  missing [{}] {}", p.classpath_index, p.classpath_entry))?
+            }
+            EntryProblemKind::Unreadable => o.line(format_args!(
+                "  unreadable [{}] {}: {}",
+                p.classpath_index, p.classpath_entry, p.reason
+            ))?,
+        }
+    }
+    let unscanned = report.missing_entries + report.unreadable_entries;
+    match verdict {
+        ClasspathAuditVerdict::Unusable => o.line(format_args!(
+            "error: no readable classpath entry ({} given, {} missing, {} unreadable): nothing was audited",
+            report.entries_scanned, report.missing_entries, report.unreadable_entries
+        ))?,
+        ClasspathAuditVerdict::Incomplete => o.line(format_args!(
+            "INCOMPLETE: {unscanned} of {} entries were not scanned; results cover only the readable entries. Fix the classpath, or pass --allow-missing to accept a partial audit.",
+            report.entries_scanned
+        ))?,
+        _ if report.incomplete => o.line(format_args!(
+            "warning: partial audit accepted (--allow-missing): {unscanned} of {} entries were not scanned",
+            report.entries_scanned
+        ))?,
+        _ => {}
+    }
+    for res in &report.resolutions {
+        o.line(format_args!(
+            "resolution: {} (class_found={}, winner={}, winner_has_member={:?})",
+            res.query.raw,
+            res.class_found,
+            res.winner_entry.as_deref().unwrap_or("<none>"),
+            res.winner_has_member
+        ))?;
+        o.line(format_args!("  diagnosis: {}", res.diagnosis))?;
+        for occ in &res.occurrences {
+            let role = if occ.is_winner { "winner" } else { "shadowed" };
+            o.line(format_args!(
+                "  occurrence [{}] {} ({}) has_member={:?}",
+                occ.classpath_index, occ.classpath_entry, role, occ.has_member
+            ))?;
+        }
+    }
+    let samples = |names: &[String], total: usize| {
+        if total > names.len() {
+            format!("first {} of {total}: {}", names.len(), names.join(", "))
+        } else {
+            names.join(", ")
+        }
+    };
+    let conflicting: Vec<_> = report.duplicate_pairs.iter().filter(|p| p.abi_differ > 0).collect();
+    if !conflicting.is_empty() {
+        o.line(format_args!(
+            "conflicting duplicates (the winner shadows a copy with different members):"
+        ))?;
+        for p in conflicting {
+            o.line(format_args!(
+                "  [{}] {} shadows [{}] {}: {} of {} duplicate classes differ in members ({} differ in bytes, {} identical; {} other resources differ)",
+                p.winner_index, p.winner_entry, p.shadowed_index, p.shadowed_entry,
+                p.abi_differ, p.classes, p.classes_differ, p.identical_duplicates, p.resources_differ
+            ))?;
+            o.line(format_args!("    {}", samples(&p.abi_conflict_samples, p.abi_differ)))?;
+        }
+    }
+    let differing: Vec<_> = report
+        .duplicate_pairs
+        .iter()
+        .filter(|p| p.abi_differ == 0 && p.classes_differ + p.resources_differ > 0)
+        .collect();
+    if !differing.is_empty() {
+        o.line(format_args!(
+            "differing duplicates (bytes differ but members match; not a linkage conflict):"
+        ))?;
+        for p in differing {
+            let n = p.classes_differ + p.resources_differ;
+            o.line(format_args!(
+                "  [{}] {} shadows [{}] {}: {n} of {} duplicates differ in bytes ({} classes, {} resources), {} identical",
+                p.winner_index, p.winner_entry, p.shadowed_index, p.shadowed_entry,
+                p.duplicates, p.classes_differ, p.resources_differ, p.identical_duplicates
+            ))?;
+            o.line(format_args!("    {}", samples(&p.differing_samples, n)))?;
+        }
+    }
+    let identical: Vec<_> = report
+        .duplicate_pairs
+        .iter()
+        .filter(|p| p.identical_duplicates == p.duplicates)
+        .collect();
+    if !identical.is_empty() {
+        o.line(format_args!("identical duplicates (same bytes; not a linkage conflict):"))?;
+        for p in identical {
+            o.line(format_args!(
+                "  [{}] {} and [{}] {}: {} identical",
+                p.winner_index, p.winner_entry, p.shadowed_index, p.shadowed_entry, p.identical_duplicates
+            ))?;
+        }
+    }
+    if !report.duplicates.is_empty() && !list_duplicates {
+        o.line(format_args!(
+            "  ({} per-resource duplicate records: rerun with --list-duplicates, or see `duplicates` in --json; samples above show at most {DUPLICATE_PAIR_SAMPLE_LIMIT} per pair)",
+            report.duplicates.len()
+        ))?;
+    }
+    if list_duplicates && !report.duplicates.is_empty() {
+        o.line(format_args!("duplicates:"))?;
+    }
+    for dup in report.duplicates.iter().filter(|_| list_duplicates) {
         let kind = if dup.is_class { "class" } else { "resource" };
         o.line(format_args!(
             "  duplicate [{kind}] {} bytes_differ={} winner=[{}] {}",
@@ -418,40 +986,40 @@ fn write_audit_classpath_output(
             }
         }
     }
-    for res in &report.resolutions {
-        o.line(format_args!(
-            "  resolution: {} (class_found={}, winner={}, winner_has_member={:?})",
-            res.query.raw,
-            res.class_found,
-            res.winner_entry.as_deref().unwrap_or("<none>"),
-            res.winner_has_member
-        ))?;
-        o.line(format_args!("    diagnosis: {}", res.diagnosis))?;
-        for occ in &res.occurrences {
-            let role = if occ.is_winner { "winner" } else { "shadowed" };
-            o.line(format_args!(
-                "    occurrence [{}] {} ({}) has_member={:?}",
-                occ.classpath_index, occ.classpath_entry, role, occ.has_member
-            ))?;
-        }
+    for hint in &report.fix_hints {
+        o.line(format_args!("fix: {hint}"))?;
     }
     o.finish(next)
 }
 
-/// CLI handler for `rewind audit-classpath`.
-pub fn handle_audit_classpath(args: &AuditClasspathArgs) -> Result<i32> {
-    let entries = resolve_classpath_entries(args);
+/// Run the audit and attach source, verdict, fix hints and next pointers.
+fn run_audit_classpath(args: &AuditClasspathArgs) -> Result<(ClasspathAuditReport, Vec<String>)> {
+    let (entries, source) = resolve_classpath_entries(args);
     let queries = collect_classpath_queries(args);
-    let report = audit_classpath_with_options(&entries, &queries, args.include_metadata)?;
-    let next = build_audit_classpath_next_pointers(&report);
+    let mut report = audit_classpath_with_options(&entries, &queries, args.include_metadata)?;
+    report.classpath_source = Some(source);
+    let verdict = report.compute_verdict(args.allow_missing);
+    report.verdict = Some(verdict);
+    let (hints, next) = match verdict {
+        ClasspathAuditVerdict::Conflict => {
+            audit_classpath_guidance(&report, detect_classpath_build_tool(args, &report))
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
+    report.fix_hints = hints;
+    Ok((report, next))
+}
+
+/// CLI handler for `rewind audit-classpath`. Exit: 0 clean, 1 conflict, 2 incomplete/unusable.
+pub fn handle_audit_classpath(args: &AuditClasspathArgs) -> Result<i32> {
+    let (report, next) = run_audit_classpath(args)?;
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    write_audit_classpath_output(&report, &next, args.json, &mut out)?;
-    Ok(if classpath_resolution_failed(&report) {
-        1
-    } else {
-        0
-    })
+    write_audit_classpath_output(&report, &next, args.json, args.list_duplicates, &mut out)?;
+    Ok(report
+        .verdict
+        .unwrap_or(ClasspathAuditVerdict::Unusable)
+        .exit_code())
 }
 
 // ---------------------------------------------------------------------------
@@ -631,11 +1199,13 @@ pub struct VerifyCacheArgs {
     #[arg(long, default_value_t = 64, value_name = "N")]
     pub max_entries: usize,
 
-    /// Run cross-OS APFS vs Linux ext4 + TZ/LC_ALL/umask/path-depth matrix.
+    /// NOT SUPPORTED by verify-cache (rejected with exit 2): this command has no VM
+    /// execution path. Use `rewind audit-relocatability --vm-matrix` for the cross-OS matrix.
     #[arg(long)]
     pub vm_matrix: bool,
 
-    /// Lima/VM instance name for `--vm-matrix`.
+    /// NOT SUPPORTED by verify-cache (rejected with exit 2); see
+    /// `rewind audit-relocatability --vm-matrix --criu-vm <NAME>`.
     #[arg(long, value_name = "NAME")]
     pub criu_vm: Option<String>,
 
@@ -653,6 +1223,11 @@ fn build_verify_cache_next_pointers(report: &VerifyCacheReport) -> Vec<String> {
         vec![
             "rewind audit-relocatability".to_string(),
             "rewind ls".to_string(),
+        ]
+    } else if report.verdict == CacheRelocationVerdict::Inconclusive {
+        vec![
+            "rewind verify-cache --output-path <PATH> <cacheable-task>".to_string(),
+            "rewind audit-relocatability".to_string(),
         ]
     } else {
         vec![
@@ -674,9 +1249,18 @@ fn write_verify_cache_output(
     }
     let mut o = Out::new(out);
     o.line(format_args!(
-        "verify-cache: relocatable={} from_cache_observed={} embedded_absolute_path={}",
-        report.relocatable, report.from_cache_observed, report.embedded_absolute_path
+        "verify-cache: verdict={} relocatable={} from_cache_observed={} embedded_absolute_path={} cache_entries_stored={} compared_outputs={} identical_outputs={}",
+        serde_json::to_value(report.verdict)?.as_str().unwrap_or("?"),
+        report.relocatable,
+        report.from_cache_observed,
+        report.embedded_absolute_path,
+        report.cache_entries_stored,
+        report.compared_outputs,
+        report.identical_outputs
     ))?;
+    if let Some(ref reason) = report.verdict_reason {
+        o.line(format_args!("  reason: {reason}"))?;
+    }
     for run in &report.runs {
         let cached = if run.from_cache_tasks.is_empty() {
             "<none>".to_string()
@@ -699,6 +1283,12 @@ fn write_verify_cache_output(
 
 /// CLI handler for `rewind verify-cache`.
 pub fn handle_verify_cache(args: &VerifyCacheArgs) -> Result<i32> {
+    if let Some(msg) =
+        unsupported_vm_flags_error("verify-cache", args.vm_matrix, args.criu_vm.as_deref())
+    {
+        eprintln!("{msg}");
+        return Ok(2);
+    }
     let cfg = VerifyCacheConfig {
         project_dir: args.dir.clone(),
         tasks: default_tasks(&args.tasks),
@@ -711,7 +1301,31 @@ pub fn handle_verify_cache(args: &VerifyCacheArgs) -> Result<i32> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     write_verify_cache_output(&report, &next, args.json, &mut out)?;
-    Ok(if report.relocatable { 0 } else { 1 })
+    Ok(verify_cache_exit_code(&report))
+}
+
+/// `--vm-matrix` / `--criu-vm` are accepted by several build commands, but only
+/// `audit-relocatability` has a VM-matrix execution path. Refuse instead of silently running
+/// on the host (exit 2).
+fn unsupported_vm_flags_error(command: &str, vm_matrix: bool, criu_vm: Option<&str>) -> Option<String> {
+    let flag = if vm_matrix {
+        "--vm-matrix".to_string()
+    } else {
+        format!("--criu-vm {}", criu_vm?)
+    };
+    Some(format!(
+        "error: `rewind {command}` does not support {flag}: it has no VM execution path and would only run on this host. \
+         Run `rewind audit-relocatability --vm-matrix [--criu-vm <NAME>]` for the cross-OS relocatability matrix."
+    ))
+}
+
+/// 0 = relocatable, 1 = not relocatable / not reproducible, 2 = inconclusive (nothing proven).
+fn verify_cache_exit_code(report: &VerifyCacheReport) -> i32 {
+    match report.verdict {
+        CacheRelocationVerdict::Relocatable if report.relocatable => 0,
+        CacheRelocationVerdict::Inconclusive => 2,
+        _ => 1,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -899,11 +1513,13 @@ pub struct VerifyNormalizersArgs {
     #[arg(long, default_value_t = 64, value_name = "N")]
     pub max_entries: usize,
 
-    /// Run cross-OS APFS vs Linux ext4 + TZ/LC_ALL/umask/path-depth matrix.
+    /// NOT SUPPORTED by verify-normalizers (rejected with exit 2): this command has no VM
+    /// execution path. Use `rewind audit-relocatability --vm-matrix` for the cross-OS matrix.
     #[arg(long)]
     pub vm_matrix: bool,
 
-    /// Lima/VM instance name for `--vm-matrix`.
+    /// NOT SUPPORTED by verify-normalizers (rejected with exit 2); see
+    /// `rewind audit-relocatability --vm-matrix --criu-vm <NAME>`.
     #[arg(long, value_name = "NAME")]
     pub criu_vm: Option<String>,
 
@@ -963,6 +1579,12 @@ fn write_verify_normalizers_output(
 
 /// CLI handler for `rewind verify-normalizers`.
 pub fn handle_verify_normalizers(args: &VerifyNormalizersArgs) -> Result<i32> {
+    if let Some(msg) =
+        unsupported_vm_flags_error("verify-normalizers", args.vm_matrix, args.criu_vm.as_deref())
+    {
+        eprintln!("{msg}");
+        return Ok(2);
+    }
     let cfg = VerifyNormalizersConfig {
         project_dir: args.dir.clone(),
         tasks: default_tasks(&args.tasks),
@@ -1015,11 +1637,13 @@ pub struct FuzzInputsArgs {
     #[arg(long, default_value_t = 64, value_name = "N")]
     pub max_entries: usize,
 
-    /// Run cross-OS APFS vs Linux ext4 + TZ/LC_ALL/umask/path-depth matrix.
+    /// NOT SUPPORTED by fuzz-inputs (rejected with exit 2): this command has no VM
+    /// execution path. Use `rewind audit-relocatability --vm-matrix` for the cross-OS matrix.
     #[arg(long)]
     pub vm_matrix: bool,
 
-    /// Lima/VM instance name for `--vm-matrix`.
+    /// NOT SUPPORTED by fuzz-inputs (rejected with exit 2); see
+    /// `rewind audit-relocatability --vm-matrix --criu-vm <NAME>`.
     #[arg(long, value_name = "NAME")]
     pub criu_vm: Option<String>,
 
@@ -1086,6 +1710,12 @@ fn write_fuzz_inputs_output(
 
 /// CLI handler for `rewind fuzz-inputs`.
 pub fn handle_fuzz_inputs(args: &FuzzInputsArgs) -> Result<i32> {
+    if let Some(msg) =
+        unsupported_vm_flags_error("fuzz-inputs", args.vm_matrix, args.criu_vm.as_deref())
+    {
+        eprintln!("{msg}");
+        return Ok(2);
+    }
     let cfg = FuzzInputsConfig {
         project_dir: args.dir.clone(),
         tasks: default_tasks(&args.tasks),
@@ -1144,18 +1774,28 @@ pub struct AuditRelocatabilityArgs {
     pub tasks: Vec<String>,
 }
 
-fn build_audit_relocatability_next_pointers(report: &AuditRelocatabilityReport) -> Vec<String> {
-    if report.relocatable {
-        vec![
-            "rewind verify-cache".to_string(),
-            "rewind ls".to_string(),
-        ]
-    } else {
-        vec![
-            "rewind verify-cache".to_string(),
-            "rewind suggest-task-annotations".to_string(),
-            "rewind diff-artifacts".to_string(),
-        ]
+fn build_audit_relocatability_next_pointers(
+    report: &AuditRelocatabilityReport,
+    dir: &Path,
+    tasks: &[String],
+) -> Vec<String> {
+    let dir_arg = shell_quote_arg(&dir.to_string_lossy());
+    let task_args = tasks
+        .iter()
+        .map(|t| shell_quote_arg(t))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let verify_cache = format!("rewind verify-cache --dir {dir_arg} -- {task_args}");
+    match report.verdict {
+        CacheRelocationVerdict::Relocatable => vec![verify_cache, "rewind ls".to_string()],
+        CacheRelocationVerdict::Inconclusive => vec![
+            format!("rewind audit-relocatability --dir {dir_arg} --output-path <PATH> -- {task_args}"),
+            verify_cache,
+        ],
+        _ => vec![
+            format!("rewind suggest-task-annotations --dir {dir_arg}"),
+            verify_cache,
+        ],
     }
 }
 
@@ -1170,9 +1810,17 @@ fn write_audit_relocatability_output(
     }
     let mut o = Out::new(out);
     o.line(format_args!(
-        "audit-relocatability: relocatable={} embedded_absolute_path={} exit_codes=({}, {})",
-        report.relocatable, report.embedded_absolute_path, report.exit_code_a, report.exit_code_b
+        "audit-relocatability: verdict={} relocatable={} embedded_absolute_path={} compared_outputs={} exit_codes=({}, {})",
+        serde_json::to_value(report.verdict)?.as_str().unwrap_or("?"),
+        report.relocatable,
+        report.embedded_absolute_path,
+        report.compared_outputs,
+        report.exit_code_a,
+        report.exit_code_b
     ))?;
+    if let Some(ref reason) = report.verdict_reason {
+        o.line(format_args!("  reason: {reason}"))?;
+    }
     o.line(format_args!(
         "workspaces: {} vs {}",
         report.dir_a, report.dir_b
@@ -1210,11 +1858,20 @@ pub fn handle_audit_relocatability(args: &AuditRelocatabilityArgs) -> Result<i32
         criu_vm: args.criu_vm.clone(),
     };
     let report = audit_relocatability(&cfg)?;
-    let next = build_audit_relocatability_next_pointers(&report);
+    let next = build_audit_relocatability_next_pointers(&report, &args.dir, &cfg.tasks);
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     write_audit_relocatability_output(&report, &next, args.json, &mut out)?;
-    Ok(if report.relocatable { 0 } else { 1 })
+    Ok(audit_relocatability_exit_code(&report))
+}
+
+/// 0 = relocatable, 1 = path-dependent outputs, 2 = inconclusive (no outputs compared).
+fn audit_relocatability_exit_code(report: &AuditRelocatabilityReport) -> i32 {
+    match report.verdict {
+        CacheRelocationVerdict::Relocatable if report.relocatable => 0,
+        CacheRelocationVerdict::Inconclusive => 2,
+        _ => 1,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1533,11 +2190,13 @@ pub struct CheckHistoryArgs {
     #[arg(long, default_value_t = 64, value_name = "N")]
     pub max_entries: usize,
 
-    /// Run cross-OS APFS vs Linux ext4 + TZ/LC_ALL/umask/path-depth matrix.
+    /// NOT SUPPORTED by check-history (rejected with exit 2): this command has no VM
+    /// execution path. Use `rewind audit-relocatability --vm-matrix` for the cross-OS matrix.
     #[arg(long)]
     pub vm_matrix: bool,
 
-    /// Lima/VM instance name for `--vm-matrix`.
+    /// NOT SUPPORTED by check-history (rejected with exit 2); see
+    /// `rewind audit-relocatability --vm-matrix --criu-vm <NAME>`.
     #[arg(long, value_name = "NAME")]
     pub criu_vm: Option<String>,
 
@@ -1608,6 +2267,12 @@ fn write_check_history_output(
 
 /// CLI handler for `rewind check-history`.
 pub fn handle_check_history(args: &CheckHistoryArgs) -> Result<i32> {
+    if let Some(msg) =
+        unsupported_vm_flags_error("check-history", args.vm_matrix, args.criu_vm.as_deref())
+    {
+        eprintln!("{msg}");
+        return Ok(2);
+    }
     let cfg = CheckHistoryConfig {
         repo_dir: args.dir.clone(),
         rev: args.rev.clone(),
@@ -1821,28 +2486,175 @@ mod tests {
         let args = WhyFailedArgs {
             dir: dir.path().to_path_buf(),
             log: None,
+            bytecode_lint: false,
             json: false,
         };
         assert_eq!(handle_why_failed(&args).unwrap(), 0);
 
-        let report = analyze_why_failed(dir.path(), None).unwrap();
-        let next = build_why_failed_next_pointers(&report);
-        assert!(next.contains(&"rewind bisect-tasks".to_string()));
-        assert!(next.contains(&"rewind audit-classpath".to_string()));
-        assert!(next.contains(&"rewind suggest-task-annotations".to_string()));
+        let full =
+            analyze_why_failed_with_options(dir.path(), None, &WhyFailedOptions::default())
+                .unwrap();
+        let next = build_why_failed_next_pointers(&full.report, &full.failure_causes, None);
+        // No evidence-free generic pointers: the reports name only a failed task, so the next
+        // step is to capture the console log of that task and analyse it.
+        for bare in [
+            "rewind bisect-tasks",
+            "rewind audit-classpath",
+            "rewind suggest-task-annotations",
+        ] {
+            assert!(!next.iter().any(|c| c == bare), "bare pointer {bare}: {next:?}");
+        }
+        assert!(
+            next.iter()
+                .any(|c| c.contains("./gradlew -I ") && c.ends_with(":compileJava 2>&1 | tee build.log")),
+            "{next:?}"
+        );
+        assert!(
+            next.iter()
+                .any(|c| c.starts_with("rewind why-failed --dir ") && c.contains("--log ")),
+            "{next:?}"
+        );
 
         let mut text_buf = Vec::new();
-        write_why_failed_output(&report, &next, false, &mut text_buf).unwrap();
+        write_why_failed_output(&full, &next, false, &mut text_buf).unwrap();
         let text = String::from_utf8(text_buf).unwrap();
         assert!(text.contains("why-failed: status=failed"));
         assert!(text.contains(":compileJava"));
-        assert!(text.contains("next: rewind bisect-tasks"));
+        assert!(!text.contains("bytecode lint"));
 
         let mut json_buf = Vec::new();
-        write_why_failed_output(&report, &next, true, &mut json_buf).unwrap();
+        write_why_failed_output(&full, &next, true, &mut json_buf).unwrap();
         let parsed: Value = serde_json::from_slice(&json_buf).unwrap();
         assert_eq!(parsed["status"], "failed");
         assert!(!parsed["next"].as_array().unwrap().is_empty());
+        assert!(parsed.get("concurrencyFindings").is_none());
+    }
+
+    #[test]
+    fn why_failed_healthy_project_points_at_failure_capture_only() {
+        let dir = tempdir().unwrap();
+        let full =
+            analyze_why_failed_with_options(dir.path(), None, &WhyFailedOptions::default())
+                .unwrap();
+        assert_eq!(full.report.status, "no_failures_found");
+        let next = build_why_failed_next_pointers(&full.report, &full.failure_causes, None);
+        assert!(
+            next.iter()
+                .any(|c| c.contains("./gradlew -I ")
+                    && c.contains("rewind-diagnose-init.gradle.kts")
+                    && c.ends_with(" build 2>&1 | tee build.log")),
+            "{next:?}"
+        );
+        assert!(next.iter().all(|c| !c.starts_with("rewind bisect-tasks")
+            && !c.starts_with("rewind audit-classpath")
+            && !c.starts_with("rewind suggest-task-annotations")
+            && !c.starts_with("rewind audit-bytecode")));
+
+        let mut text_buf = Vec::new();
+        write_why_failed_output(&full, &next, false, &mut text_buf).unwrap();
+        let text = String::from_utf8(text_buf).unwrap();
+        assert!(text.contains("no failure evidence"), "{text}");
+
+        // Opt-in lint output goes to its own section/arrays and keeps status.
+        let mut linted = full.clone();
+        linted.bytecode_lint_ran = true;
+        let mut json_buf = Vec::new();
+        write_why_failed_output(&linted, &next, true, &mut json_buf).unwrap();
+        let parsed: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(parsed["status"], "no_failures_found");
+        assert!(parsed["concurrencyFindings"].as_array().unwrap().is_empty());
+        assert!(parsed["gradleStaticFindings"].as_array().unwrap().is_empty());
+        let mut text_buf = Vec::new();
+        write_why_failed_output(&linted, &next, false, &mut text_buf).unwrap();
+        let text = String::from_utf8(text_buf).unwrap();
+        assert!(text.contains("bytecode lint (0 findings"), "{text}");
+    }
+
+    #[test]
+    fn why_failed_pointers_follow_evidence_and_are_complete_commands() {
+        use rewind_core::why_failed::{CausalStep, MissingProducerHint};
+        let report = WhyFailedReport {
+            project_dir: "/w/app".to_string(),
+            status: "failed".to_string(),
+            reports_read: vec!["failure-report.json".into(), "hermeticity-report.json".into()],
+            failed_tasks: vec![":b:use".to_string()],
+            first_changed_task: Some(":a:gen".to_string()),
+            upstream_causal_chain: vec![CausalStep {
+                task_path: ":a:gen".into(),
+                order_index: 0,
+                outcome: "EXECUTED".into(),
+                changed: true,
+                is_first_changed: true,
+                failed: false,
+                change_reasons: vec!["undeclared output: build/gen/x".into()],
+                execution_reasons: vec![],
+            }],
+            missing_producers: vec![MissingProducerHint {
+                consumer_task: ":b:use".into(),
+                missing_resource: "a/build/gen/x".into(),
+                missing_kind: "file".into(),
+                producer_task: Some(":a:gen".into()),
+                evidence: "e".into(),
+                depends_on_fix: None,
+                groovy_fix: None,
+                producer_candidates: vec![],
+                ambiguous: false,
+            }],
+            signatures: vec![],
+            summary: "Failed tasks: :b:use".into(),
+        };
+        let next = build_why_failed_next_pointers(&report, &[], Some(Path::new("build.log")));
+        assert_eq!(
+            next,
+            vec![
+                "rewind check-build --dir /w/app --seeds 10 -- :a:gen :b:use".to_string(),
+                "rewind bisect-tasks --dir /w/app --seeds 10 -- :a:gen :b:use".to_string(),
+                "rewind suggest-task-annotations --dir /w/app".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn why_failed_pointers_act_on_the_root_cause_kind() {
+        let cause =|task: Option<&str>, kind: &str, root: &str| FailureCause {
+            task_path: task.map(str::to_string),
+            root_cause: Some(root.to_string()),
+            kind: kind.to_string(),
+            where_location: None,
+            compiler_errors: vec![],
+        };
+        let report = WhyFailedReport {
+            project_dir: "/w/app".to_string(),
+            status: "failed".to_string(),
+            reports_read: vec![],
+            failed_tasks: vec![":compileJava".into(), ":compileTestJava".into(), ":lib:compileJava".into()],
+            first_changed_task: None,
+            upstream_causal_chain: vec![],
+            missing_producers: vec![],
+            signatures: vec![],
+            summary: String::new(),
+        };
+        let causes = vec![
+                cause(Some(":compileJava"), "compilation", "/w/app/A.java:3: cannot find symbol"),
+                cause(Some(":compileTestJava"), "dependency_not_found", "Could not find org.hamcrest:hamcrest:99.9."),
+                cause(
+                    Some(":lib:compileJava"),
+                    "worker_crash",
+                    "Gradle Worker Daemon 1 of :lib:compileJava was terminated by SIGTERM (exit 143) after 910 s",
+                ),
+                cause(None, "script_evaluation", "Could not get unknown property 'x'"),
+        ];
+        let next = build_why_failed_next_pointers(&report, &causes, Some(Path::new("build.log")));
+        assert_eq!(
+            next,
+            vec![
+                "cd /w/app && ./gradlew :compileJava".to_string(),
+                "cd /w/app && ./gradlew dependencyInsight --configuration testCompileClasspath --dependency org.hamcrest:hamcrest".to_string(),
+                "cd /w/app && ./gradlew :lib:compileJava --info".to_string(),
+                "cd /w/app && ./gradlew help --stacktrace".to_string(),
+            ]
+        );
+        assert!(next.iter().all(|c| !c.contains("check-build")));
     }
 
     #[test]
@@ -1858,40 +2670,214 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        let ok_args = AuditClasspathArgs {
-            cp: Some(cp.clone()),
-            dir: None,
-            symbol: vec!["com.acme.Svc".to_string()],
-            error: Vec::new(),
-            include_metadata: false,
-            json: false,
-        };
+        let mut ok_args = audit_args(Some(cp.clone()), None);
+        ok_args.symbol = vec!["com.acme.Svc".to_string()];
         assert_eq!(handle_audit_classpath(&ok_args).unwrap(), 0);
 
-        let miss_args = AuditClasspathArgs {
-            cp: Some(cp),
-            dir: None,
-            symbol: vec!["com.acme.DoesNotExist".to_string()],
-            error: Vec::new(),
-            include_metadata: false,
-            json: false,
-        };
+        let mut miss_args = audit_args(Some(cp), None);
+        miss_args.symbol = vec!["com.acme.DoesNotExist".to_string()];
         assert_eq!(handle_audit_classpath(&miss_args).unwrap(), 1);
 
-        let report = rewind_core::classpath_audit::audit_classpath(
-            &[jar_a, jar_b],
-            &["com.acme.DoesNotExist".to_string()],
-        )
-        .unwrap();
+        let (report, next) = run_audit_classpath(&miss_args).unwrap();
         assert_eq!(report.duplicates.len(), 1);
         assert!(report.duplicates[0].bytes_differ);
-        let next = build_audit_classpath_next_pointers(&report);
-        let mut text_buf = Vec::new();
-        write_audit_classpath_output(&report, &next, false, &mut text_buf).unwrap();
-        let text = String::from_utf8(text_buf).unwrap();
+        // An absent class says nothing about the byte-different Svc copies: no unrelated pointers.
+        assert!(next.is_empty(), "{next:?}");
+        let text = audit_text(&report, &next, true);
         assert!(text.contains("duplicate [class] com/acme/Svc.class bytes_differ=true"));
         assert!(text.contains("shadowed:"));
-        assert!(text.contains("next: rewind diff-artifacts"));
+        assert!(text.contains("differing duplicates"));
+        assert!(!text.contains("why-failed") && !text.contains("check-build"));
+        assert!(!audit_text(&report, &next, false).contains("duplicate [class]"));
+    }
+
+    fn audit_args(cp: Option<String>, dir: Option<PathBuf>) -> AuditClasspathArgs {
+        AuditClasspathArgs {
+            cp,
+            dir,
+            symbol: Vec::new(),
+            error: Vec::new(),
+            include_metadata: false,
+            allow_missing: false,
+            list_duplicates: false,
+            json: false,
+        }
+    }
+
+    fn audit_text(report: &ClasspathAuditReport, next: &[String], list: bool) -> String {
+        let mut buf = Vec::new();
+        write_audit_classpath_output(report, next, false, list, &mut buf).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    /// Minimal valid `.class` (Java 17) declaring `methods` as `public void m()`.
+    fn tiny_class(name: &str, methods: &[&str]) -> Vec<u8> {
+        let mut cp: Vec<u8> = Vec::new();
+        let utf8 = |cp: &mut Vec<u8>, s: &str| {
+            cp.push(1);
+            cp.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            cp.extend_from_slice(s.as_bytes());
+        };
+        // #1 name, #2 Class(#1), #3 java/lang/Object, #4 Class(#3), #5 "()V", #6.. method names
+        utf8(&mut cp, name);
+        cp.extend_from_slice(&[7, 0, 1]);
+        utf8(&mut cp, "java/lang/Object");
+        cp.extend_from_slice(&[7, 0, 3]);
+        utf8(&mut cp, "()V");
+        for m in methods {
+            utf8(&mut cp, m);
+        }
+        let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 61];
+        out.extend_from_slice(&(6 + methods.len() as u16).to_be_bytes());
+        out.extend_from_slice(&cp);
+        out.extend_from_slice(&[0x00, 0x21, 0, 2, 0, 4, 0, 0, 0, 0]); // flags, this, super, ifaces, fields
+        out.extend_from_slice(&(methods.len() as u16).to_be_bytes());
+        for i in 0..methods.len() as u16 {
+            out.extend_from_slice(&[0, 1]);
+            out.extend_from_slice(&(6 + i).to_be_bytes());
+            out.extend_from_slice(&[0, 5, 0, 0]);
+        }
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    #[test]
+    fn audit_classpath_all_missing_entries_is_unusable_exit_2() {
+        let cp = std::env::join_paths(["/nonexistent/rewind/a.jar", "/nonexistent/rewind/b.jar"])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut args = audit_args(Some(cp), None);
+        assert_eq!(handle_audit_classpath(&args).unwrap(), 2);
+        args.allow_missing = true;
+        assert_eq!(handle_audit_classpath(&args).unwrap(), 2);
+
+        let (report, next) = run_audit_classpath(&args).unwrap();
+        assert!(next.is_empty());
+        let text = audit_text(&report, &next, false);
+        assert!(text.contains("verdict=unusable"), "{text}");
+        assert!(text.contains("missing [0] /nonexistent/rewind/a.jar"));
+        assert!(text.contains("missing [1] /nonexistent/rewind/b.jar"));
+        assert!(text.contains("error: no readable classpath entry"));
+        let mut json = Vec::new();
+        write_audit_classpath_output(&report, &next, true, false, &mut json).unwrap();
+        let json: Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(json["verdict"], "unusable");
+        assert_eq!(json["missingEntries"], 2);
+        assert_eq!(json["readableEntries"], 0);
+    }
+
+    #[test]
+    fn audit_classpath_missing_entry_is_incomplete_unless_allow_missing() {
+        let dir = tempdir().unwrap();
+        let jar = dir.path().join("a.jar");
+        fs::write(&jar, build_test_jar(&[("com/acme/Svc.class", b"v1")])).unwrap();
+        let missing = dir.path().join("build/classes/java/main");
+        let cp = std::env::join_paths([&jar, &missing])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut args = audit_args(Some(cp), None);
+        assert_eq!(handle_audit_classpath(&args).unwrap(), 2);
+        let (report, next) = run_audit_classpath(&args).unwrap();
+        let text = audit_text(&report, &next, false);
+        assert!(text.contains("verdict=incomplete"), "{text}");
+        assert!(text.contains("INCOMPLETE: 1 of 2 entries were not scanned"));
+        assert!(text.contains("--allow-missing"));
+
+        args.allow_missing = true;
+        assert_eq!(handle_audit_classpath(&args).unwrap(), 0);
+        let (report, next) = run_audit_classpath(&args).unwrap();
+        assert!(report.incomplete);
+        assert!(audit_text(&report, &next, false).contains("partial audit accepted"));
+    }
+
+    #[test]
+    fn audit_classpath_prints_resolution_first_and_aggregates_conflicting_pairs() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("api-1.0.jar");
+        let new = dir.path().join("api-2.0.jar");
+        let mut old_entries: Vec<(String, Vec<u8>)> =
+            vec![("com/acme/Api.class".into(), tiny_class("com/acme/Api", &["a"]))];
+        let mut new_entries: Vec<(String, Vec<u8>)> =
+            vec![("com/acme/Api.class".into(), tiny_class("com/acme/Api", &["a", "b"]))];
+        for i in 0..20 {
+            let name = format!("com/acme/C{i}");
+            old_entries.push((format!("{name}.class"), tiny_class(&name, &["x"])));
+            new_entries.push((format!("{name}.class"), tiny_class(&name, &["x", "y"])));
+        }
+        let as_refs = |v: &[(String, Vec<u8>)]| -> Vec<u8> {
+            let refs: Vec<(&str, &[u8])> =
+                v.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+            build_test_jar(&refs)
+        };
+        fs::write(&old, as_refs(&old_entries)).unwrap();
+        fs::write(&new, as_refs(&new_entries)).unwrap();
+        let cp = std::env::join_paths([&old, &new])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut args = audit_args(Some(cp), None);
+        args.error = vec!["java.lang.NoSuchMethodError: 'void com.acme.Api.b()'".to_string()];
+        assert_eq!(handle_audit_classpath(&args).unwrap(), 1);
+
+        let (report, next) = run_audit_classpath(&args).unwrap();
+        assert_eq!(report.conflicting_duplicates, 21);
+        assert_eq!(report.duplicate_pairs.len(), 1);
+        assert_eq!(report.duplicate_pairs[0].abi_differ, 21);
+        let text = audit_text(&report, &next, false);
+        let res_at = text.find("resolution: ").expect(&text);
+        let dup_at = text.find("conflicting duplicates").expect(&text);
+        assert!(res_at < dup_at, "{text}");
+        assert!(text.contains("Shadowing conflict"));
+        assert!(text.contains("21 of 21 duplicate classes differ in members"));
+        assert!(text.contains("first 5 of 21:"));
+        assert!(!text.contains("duplicate [class]"));
+        assert!(text.lines().count() <= 16, "{text}");
+        assert!(text.contains("fix: 'api-1.0.jar' wins and lacks com.acme.Api.b"));
+        assert!(text.contains("put 'api-2.0.jar' before 'api-1.0.jar'"));
+        assert_eq!(next.len(), 1, "{next:?}");
+        assert!(next[0].starts_with("rewind diff-artifacts "));
+
+        // In a Gradle project the standard fix and dependencyInsight are named.
+        fs::write(dir.path().join("build.gradle"), "").unwrap();
+        args.dir = Some(dir.path().to_path_buf());
+        let (report, next) = run_audit_classpath(&args).unwrap();
+        assert!(next.contains(
+            &"./gradlew dependencyInsight --dependency api --configuration runtimeClasspath"
+                .to_string()
+        ));
+        assert!(report.fix_hints.iter().any(|h| h.starts_with("Gradle: ")));
+    }
+
+    #[test]
+    fn audit_classpath_dir_identical_duplicates_are_clean_and_source_is_stated() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("build.gradle"), "").unwrap();
+        let classes = dir.path().join("build/classes/java/main");
+        fs::create_dir_all(classes.join("com/acme")).unwrap();
+        let cls = tiny_class("com/acme/Api", &["a"]);
+        fs::write(classes.join("com/acme/Api.class"), &cls).unwrap();
+        fs::create_dir_all(dir.path().join("build/libs")).unwrap();
+        fs::write(
+            dir.path().join("build/libs/app-1.0.jar"),
+            build_test_jar(&[("com/acme/Api.class", &cls)]),
+        )
+        .unwrap();
+        let args = audit_args(None, Some(dir.path().to_path_buf()));
+        assert_eq!(handle_audit_classpath(&args).unwrap(), 0);
+        let (report, next) = run_audit_classpath(&args).unwrap();
+        assert!(next.is_empty(), "{next:?}");
+        assert_eq!(report.identical_duplicates, 1);
+        assert_eq!(report.conflicting_duplicates, 0);
+        let text = audit_text(&report, &next, false);
+        assert!(text.contains("verdict=clean"), "{text}");
+        assert!(text.contains("heuristic discovery from build output directories"));
+        assert!(text.contains("not the resolved runtime classpath"));
+        assert!(text.contains("[0] ") && text.contains("[1] "));
+        assert!(text.contains("identical duplicates (same bytes; not a linkage conflict):"));
+        assert!(!text.contains("conflicting duplicates"));
+        assert!(!text.contains("next:"));
     }
 
     #[test]
@@ -1925,55 +2911,25 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        let default_args = AuditClasspathArgs {
-            cp: Some(cp.clone()),
-            dir: None,
-            symbol: Vec::new(),
-            error: Vec::new(),
-            include_metadata: false,
-            json: true,
-        };
+        let mut default_args = audit_args(Some(cp.clone()), None);
+        default_args.json = true;
         let mut default_buf = Vec::new();
-        let entries = resolve_classpath_entries(&default_args);
-        let default_report = audit_classpath_with_options(
-            &entries,
-            &collect_classpath_queries(&default_args),
-            default_args.include_metadata,
-        )
-        .unwrap();
-        write_audit_classpath_output(
-            &default_report,
-            &build_audit_classpath_next_pointers(&default_report),
-            true,
-            &mut default_buf,
-        )
-        .unwrap();
+        let (default_report, default_next) = run_audit_classpath(&default_args).unwrap();
+        write_audit_classpath_output(&default_report, &default_next, true, false, &mut default_buf)
+            .unwrap();
         let default_json: serde_json::Value = serde_json::from_slice(&default_buf).unwrap();
         assert_eq!(default_json["duplicates"].as_array().unwrap().len(), 1);
+        assert_eq!(default_json["duplicatePairs"].as_array().unwrap().len(), 1);
+        assert_eq!(default_json["classpathSource"]["kind"], "explicit");
 
-        let include_args = AuditClasspathArgs {
-            cp: Some(cp),
-            dir: None,
-            symbol: Vec::new(),
-            error: Vec::new(),
-            include_metadata: true,
-            json: true,
-        };
+        let mut include_args = audit_args(Some(cp), None);
+        include_args.include_metadata = true;
+        include_args.json = true;
         assert_eq!(handle_audit_classpath(&include_args).unwrap(), 0);
-        let include_report = audit_classpath_with_options(
-            &resolve_classpath_entries(&include_args),
-            &collect_classpath_queries(&include_args),
-            include_args.include_metadata,
-        )
-        .unwrap();
+        let (include_report, include_next) = run_audit_classpath(&include_args).unwrap();
         let mut include_buf = Vec::new();
-        write_audit_classpath_output(
-            &include_report,
-            &build_audit_classpath_next_pointers(&include_report),
-            true,
-            &mut include_buf,
-        )
-        .unwrap();
+        write_audit_classpath_output(&include_report, &include_next, true, false, &mut include_buf)
+            .unwrap();
         let include_json: serde_json::Value = serde_json::from_slice(&include_buf).unwrap();
         assert_eq!(include_json["duplicates"].as_array().unwrap().len(), 4);
     }
@@ -2129,7 +3085,7 @@ mod tests {
             }],
             summary: "Task :test failed".to_string(),
         };
-        let sig_next = build_why_failed_next_pointers(&sig_report);
+        let sig_next = build_why_failed_next_pointers(&sig_report, &[], None);
         assert!(sig_next.contains(&"rewind bisect-order".to_string()));
 
         let summary_report = WhyFailedReport {
@@ -2143,7 +3099,7 @@ mod tests {
             signatures: Vec::new(),
             summary: "Detected static mutation / state-leak across test execution".to_string(),
         };
-        let summary_next = build_why_failed_next_pointers(&summary_report);
+        let summary_next = build_why_failed_next_pointers(&summary_report, &[], None);
         assert!(summary_next.contains(&"rewind bisect-order".to_string()));
     }
 
@@ -2202,6 +3158,7 @@ mod tests {
                 suffix_only_runs: 2,
                 full_runs: 1,
                 total_clone_ms: 17,
+                ..Default::default()
             }),
         };
         let next = build_bisect_tasks_next_pointers(&report);
@@ -2295,6 +3252,9 @@ mod tests {
 
         let report = AuditRelocatabilityReport {
             relocatable: false,
+            verdict: CacheRelocationVerdict::NotRelocatable,
+            verdict_reason: None,
+            compared_outputs: 0,
             embedded_absolute_path: false,
             dir_a: "/tmp/a".to_string(),
             dir_b: "/tmp/b".to_string(),
@@ -2354,7 +3314,12 @@ mod tests {
                 summary: "2 cells checked".to_string(),
             }),
         };
-        let next = build_audit_relocatability_next_pointers(&report);
+        let next = build_audit_relocatability_next_pointers(
+            &report,
+            Path::new("/tmp/proj"),
+            &["assemble".to_string()],
+        );
+        assert!(next.contains(&"rewind verify-cache --dir /tmp/proj -- assemble".to_string()));
         let mut buf = Vec::new();
         write_audit_relocatability_output(&report, &next, false, &mut buf).unwrap();
         let text = String::from_utf8(buf).unwrap();
@@ -2486,5 +3451,106 @@ mod tests {
         assert_eq!(parsed["undeclaredReads"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["undeclaredWrites"].as_array().unwrap().len(), 1);
         assert!(!parsed["next"].as_array().unwrap().is_empty());
+    }
+
+    /// Mock Gradle project whose wrapper writes one fixed output and never hits the cache.
+    #[cfg(unix)]
+    fn mock_no_cache_project() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("settings.gradle"), "").unwrap();
+        let gradlew = dir.path().join("gradlew");
+        fs::write(
+            &gradlew,
+            "#!/bin/sh\nmkdir -p build/libs; echo fixed > build/libs/app.txt\necho '> Task :jar'\necho BUILD SUCCESSFUL\n",
+        )
+        .unwrap();
+        fs::set_permissions(&gradlew, fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn vm_flags_are_refused_with_exit_2_where_no_vm_path_exists() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Vc {
+            #[command(flatten)]
+            args: VerifyCacheArgs,
+        }
+        #[derive(Parser)]
+        struct Vn {
+            #[command(flatten)]
+            args: VerifyNormalizersArgs,
+        }
+        #[derive(Parser)]
+        struct Fi {
+            #[command(flatten)]
+            args: FuzzInputsArgs,
+        }
+        #[derive(Parser)]
+        struct Ch {
+            #[command(flatten)]
+            args: CheckHistoryArgs,
+        }
+
+        // A directory that does not exist: refusal must happen before any build is attempted.
+        let dir = "/nonexistent/rewind-vm-flag-test";
+        let vc = Vc::try_parse_from(["x", "--dir", dir, "--vm-matrix", "--criu-vm", "nosuchvm", "--", "build"]).unwrap();
+        assert_eq!(handle_verify_cache(&vc.args).unwrap(), 2);
+        let vn = Vn::try_parse_from(["x", "--dir", dir, "--criu-vm", "nosuchvm"]).unwrap();
+        assert_eq!(handle_verify_normalizers(&vn.args).unwrap(), 2);
+        let fi = Fi::try_parse_from(["x", "--dir", dir, "--vm-matrix"]).unwrap();
+        assert_eq!(handle_fuzz_inputs(&fi.args).unwrap(), 2);
+        let ch = Ch::try_parse_from(["x", "--dir", dir, "--vm-matrix"]).unwrap();
+        assert_eq!(handle_check_history(&ch.args).unwrap(), 2);
+
+        let msg = unsupported_vm_flags_error("verify-cache", true, Some("nosuchvm")).unwrap();
+        assert!(msg.contains("does not support --vm-matrix"));
+        assert!(msg.contains("rewind audit-relocatability --vm-matrix"));
+        let msg = unsupported_vm_flags_error("check-history", false, Some("lima")).unwrap();
+        assert!(msg.contains("--criu-vm lima"));
+        assert!(unsupported_vm_flags_error("fuzz-inputs", false, None).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_cache_without_cache_hit_is_inconclusive_exit_2() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: VerifyCacheArgs,
+        }
+
+        let proj = mock_no_cache_project();
+        let dir = proj.path().to_string_lossy().into_owned();
+        let parsed =
+            Wrap::try_parse_from(["verify-cache", "--dir", &dir, "--json", "--", "build"]).unwrap();
+        let code = handle_verify_cache(&parsed.args).unwrap();
+        assert_eq!(code, 2, "no FROM-CACHE hit must be inconclusive, not relocatable");
+
+        let report = verify_build_cache(&VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["build".to_string()],
+            output_paths: Vec::new(),
+            gradle_args: Vec::new(),
+            max_diff_entries: 8,
+        })
+        .unwrap();
+        assert_eq!(verify_cache_exit_code(&report), 2);
+        let mut json_buf = Vec::new();
+        write_verify_cache_output(&report, &[], true, &mut json_buf).unwrap();
+        let json: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(json["verdict"], "inconclusive");
+        assert_eq!(json["relocatable"], false);
+        assert_eq!(json["identicalOutputs"], 1);
+        assert_eq!(json["diffs"].as_array().unwrap().len(), 0);
+        let mut text_buf = Vec::new();
+        write_verify_cache_output(&report, &[], false, &mut text_buf).unwrap();
+        let text = String::from_utf8(text_buf).unwrap();
+        assert!(text.contains("verdict=inconclusive relocatable=false"));
+        assert!(text.contains("reason: no FROM-CACHE hit"));
     }
 }

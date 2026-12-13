@@ -746,11 +746,9 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
     if let Some(verify_path) = args.verify.as_deref() {
         let input_proof = CausalProof::read_proof_file(verify_path)?;
         let mut resolved_store: Option<RunStore> = None;
-        let verified = if matches!(
-            input_proof.verdict,
-            ProofVerdict::Fixed | ProofVerdict::Inconclusive | ProofVerdict::ProvenBuildCausal
-        ) || input_proof.build_evidence.is_some()
-        {
+        // Build proofs and proofs with nothing to re-execute need no store/adapter; every runtime
+        // proof (including FIXED / verification INCONCLUSIVE inputs) is re-executed.
+        let verified = if !rewind_core::prove::verify_needs_runtime(&input_proof) {
             verify_proof(None, None, &input_proof, None)?
         } else {
             let ref_id = args
@@ -1277,6 +1275,7 @@ mod tests {
             environment_failure: 2,
             harness_error: 1,
             target_not_reached: 4,
+            step_budget_exhausted: 0,
         };
         let bd_text = render_proof_human(&proof_with_bd, None);
         assert!(
@@ -1626,35 +1625,35 @@ is_fixed=0
 if [ -f "{fixed_marker}" ]; then
   is_fixed=1
 fi
+# Like a real worker: the decision at step 3 is recorded in schedule.bin (record index 2) and in a
+# complete branch_points.json, and forcedTid at step 3 is honoured.
+write_bp() {{
+  echo "{{\"schemaVersion\":\"rewind-branch-points/v1\",\"totalBranchPoints\":1,\"truncated\":false,\"branchPoints\":[{{\"step\":3,\"chosenTid\":$1,\"alternatives\":[$2],\"loc\":\"race.py:8\",\"op\":\"prep\"}}]}}" > "$run_dir/branch_points.json"
+}}
 if [ "$mode" = "replay" ] && [ -n "$parent_events" ] && [ -f "$parent_events" ]; then
   cp "$parent_events" "$run_dir/events.jsonl"
   if [ -n "$parent_sched" ] && [ -f "$parent_sched" ]; then
     cp "$parent_sched" "$run_dir/schedule.bin"
   fi
   if grep -q '"tid":"T1".*"step":3\|"step":3.*"tid":"T1"' "$run_dir/events.jsonl"; then
+    write_bp 1 0
+    echo '{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":4000}}' > "$run_dir/.worker_result.json"
+    exit 0
+  elif [ "$is_fixed" = "1" ]; then
+    write_bp 0 1
     echo '{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":4000}}' > "$run_dir/.worker_result.json"
     exit 0
   else
+    write_bp 0 1
     echo '{{"status":"fail","exitCode":1,"steps":4,"virtualTimeNs":4000,"failure":{{"kind":"assertion","message":"race","step":4,"thread":"T1","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
     exit 1
   fi
 fi
-is_pass=0
-if [ "$is_fixed" = "1" ] || {{ [ "$forced_step" = "3" ] && [ "$forced_tid" = "1" ]; }}; then
-  is_pass=1
+first=0
+if [ "$forced_step" = "3" ] && [ "$forced_tid" = "1" ]; then
+  first=1
 fi
-if [ "$is_pass" = "1" ]; then
-  cat > "$run_dir/events.jsonl" <<'EOF'
-{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
-{{"step":1,"t":1000,"tid":"T0","kind":"THREAD_CREATE","op":"thread.start","loc":"race.py:5","res":"T1","detail":""}}
-{{"step":2,"t":2000,"tid":"T0","kind":"STEP","op":"prep","loc":"race.py:8","res":"","detail":""}}
-{{"step":3,"t":3000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:12","res":"shared_x","detail":""}}
-{{"step":4,"t":4000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:21","res":"shared_x","detail":""}}
-EOF
-  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000" > "$run_dir/schedule.bin"
-  echo '{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":4000}}' > "$run_dir/.worker_result.json"
-  exit 0
-else
+if [ "$first" = "0" ] && [ "$is_fixed" = "1" ]; then
   cat > "$run_dir/events.jsonl" <<'EOF'
 {{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
 {{"step":1,"t":1000,"tid":"T0","kind":"THREAD_CREATE","op":"thread.start","loc":"race.py:5","res":"T1","detail":""}}
@@ -1662,7 +1661,32 @@ else
 {{"step":3,"t":3000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:12","res":"shared_x","detail":""}}
 {{"step":4,"t":4000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:21","res":"shared_x","detail":""}}
 EOF
-  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000" > "$run_dir/schedule.bin"
+  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000" > "$run_dir/schedule.bin"
+  write_bp 0 1
+  echo '{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":4000}}' > "$run_dir/.worker_result.json"
+  exit 0
+elif [ "$first" = "1" ]; then
+  write_bp 1 0
+  cat > "$run_dir/events.jsonl" <<'EOF'
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":1000,"tid":"T0","kind":"THREAD_CREATE","op":"thread.start","loc":"race.py:5","res":"T1","detail":""}}
+{{"step":2,"t":2000,"tid":"T0","kind":"STEP","op":"prep","loc":"race.py:8","res":"","detail":""}}
+{{"step":3,"t":3000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:12","res":"shared_x","detail":""}}
+{{"step":4,"t":4000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:21","res":"shared_x","detail":""}}
+EOF
+  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000" > "$run_dir/schedule.bin"
+  echo '{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":4000}}' > "$run_dir/.worker_result.json"
+  exit 0
+else
+  write_bp 0 1
+  cat > "$run_dir/events.jsonl" <<'EOF'
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":1000,"tid":"T0","kind":"THREAD_CREATE","op":"thread.start","loc":"race.py:5","res":"T1","detail":""}}
+{{"step":2,"t":2000,"tid":"T0","kind":"STEP","op":"prep","loc":"race.py:8","res":"","detail":""}}
+{{"step":3,"t":3000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:12","res":"shared_x","detail":""}}
+{{"step":4,"t":4000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:21","res":"shared_x","detail":""}}
+EOF
+  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000" > "$run_dir/schedule.bin"
   echo '{{"status":"fail","exitCode":1,"steps":4,"virtualTimeNs":4000,"failure":{{"kind":"assertion","message":"race","step":4,"thread":"T1","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
   exit 1
 fi
@@ -1766,6 +1790,7 @@ fi
         };
         store.write_run_record(&fail_dir, &rec).unwrap();
         let bp_file = BranchPointsFile {
+            total_branch_points: None, truncated: None,
             schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
             points: vec![BranchPoint {
                 step: 3,

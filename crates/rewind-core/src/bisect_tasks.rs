@@ -1088,6 +1088,13 @@ pub fn execute_gradle_with_task_control_options(
             if !has_max_workers_arg(gradle_args) {
                 cmd.arg("--max-workers=2");
             }
+            // Delete outputs left by an earlier run so a missing dependency cannot pass on them.
+            if !gradle_args
+                .iter()
+                .any(|a| a.starts_with("-Prewind.cleanStaleOutputs"))
+            {
+                cmd.arg("-Prewind.cleanStaleOutputs=true");
+            }
         }
 
         if let Some(seed) = task_order_seed {
@@ -2124,6 +2131,7 @@ exit 0
         assert!(logged.contains("--no-build-cache"));
         assert!(!logged.contains("--no-daemon"));
         assert!(logged.contains("--max-workers=2"));
+        assert!(logged.contains("-Prewind.cleanStaleOutputs=true"));
     }
 
     #[test]

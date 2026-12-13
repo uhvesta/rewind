@@ -12,8 +12,8 @@ use rewind_core::exhaustive::{execute_exhaustive_check, ExhaustiveConfig, Exhaus
 use rewind_core::fork_sweep::{execute_fork_sweep, ForkSweepConfig, ForkSweepResult};
 use rewind_core::guided::{execute_guided_check, GuidedReport};
 use rewind_core::runner::{
-    execute_check_batch_portfolio, execute_check_batch_with_prior, execute_single_run,
-    find_prior_failing_seed_strategies, write_junit_xml, CheckBatchResult, RunMode, RunRequest,
+    execute_check_batch_report, execute_single_run, find_prior_failing_runs, write_junit_xml,
+    CheckBatchProvenance, CheckBatchResult, RunMode, RunRequest,
     WorkerAdapter, DETERMINISTIC_PORTFOLIO,
 };
 use rewind_core::schema::{
@@ -103,6 +103,8 @@ struct CheckJsonOutput<'a> {
     confidence_bound_95: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recommended_verify_seeds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_budget_exhausted_note: Option<String>,
     #[serde(skip_serializing_if = "is_zero_u64")]
     unmanaged_threads_observed: u64,
     first_failure: Option<&'a RunRecord>,
@@ -138,6 +140,22 @@ pub fn count_zero_step_runs(records: &[RunRecord]) -> usize {
         .iter()
         .filter(|r| classify_outcome(r) != OutcomeClass::HarnessError && r.steps == 0)
         .count()
+}
+
+/// F-FRAME-01: `  first: <kind>: <message>` for the first run excluded as an environment failure
+/// (e.g. a wall-clock timeout naming the limit, the phase and where the worker was stuck).
+pub fn first_environment_failure_line(records: &[RunRecord]) -> Option<String> {
+    let rec = records
+        .iter()
+        .find(|r| classify_outcome(r) == OutcomeClass::EnvironmentFailure)?;
+    let f = rec.failure.as_ref()?;
+    Some(format!("  first: {}: {}", f.kind, f.message))
+}
+
+/// With no valid run and environment failures (wall timeouts, collisions), zero recorded steps say
+/// nothing about the managed boundary; the "threads may have run outside" guess would mislead.
+pub fn zero_steps_explained_by_environment(breakdown: &OutcomeBreakdown) -> bool {
+    breakdown.valid_runs() == 0 && breakdown.environment_failure > 0
 }
 
 /// Count runs that failed at the agent/worker harness boundary.
@@ -183,6 +201,8 @@ pub struct CheckOutcome {
     pub outcome_breakdown: OutcomeBreakdown,
     pub replayed_prior_failures: usize,
     pub replayed_prior_seeds: Vec<u64>,
+    /// Calibration run(s) and per-pair prior-failure re-run outcomes of the batch.
+    pub provenance: CheckBatchProvenance,
     pub confidence_bound_95: Option<f64>,
     pub recommended_verify_seeds: Option<u64>,
     pub unmanaged_threads_observed: u64,
@@ -220,6 +240,10 @@ pub fn execute_check_with_backend(
     args: &CheckArgs,
     backend: &dyn CliBackend,
 ) -> Result<CheckOutcome> {
+    crate::cli::validate_cli_strategy(
+        args.strategy,
+        args.perturbations.target_bci_set.as_deref(),
+    )?;
     let timeout_virtual_ns = parse_duration_ns(&args.timeout_virtual)?;
     let wall_timeout_ms = resolve_wall_timeout_ms(args.wall_timeout.as_deref())?;
     let effective_args = args.with_resolved_perturbations();
@@ -245,6 +269,12 @@ pub fn execute_check_with_backend(
     };
     let mut ctx = backend.resolve_for_check(&effective_args, timeout_virtual_ns)?;
     ctx.perturbations = resolved_perturbations;
+    // Never run (and report "passed") with a perturbation the runtime does not implement.
+    rewind_core::prng::perturbation_caps::enforce_runtime_capabilities(
+        &mut ctx.perturbations,
+        ctx.runtime,
+        effective_args.all_deterministic,
+    )?;
     let store = RunStore::new(resolve_store_dir(effective_args.store.as_deref()));
     let jobs = resolve_jobs(effective_args.jobs);
 
@@ -307,18 +337,17 @@ pub fn execute_check_with_backend(
         no_warm_pool: effective_args.no_warm_pool,
     };
 
-    let (batch, exhaustive, guided, replayed_prior_failures, replayed_prior_seeds) =
+    let (batch, exhaustive, guided, replayed_prior_failures, replayed_prior_seeds, provenance) =
         if matches!(
             effective_args.strategy,
-            CliStrategy::Exhaustive | CliStrategy::Trust
+            CliStrategy::Exhaustive
         ) {
+            // `--seeds` is the exhaustive run budget. The 256-run default for an omitted
+            // `--seeds` is applied at parse time (`CheckArgs::apply_seeds_source`), so a typed
+            // `--seeds 50` is honoured here.
             let cfg = ExhaustiveConfig {
                 max_preemptions: effective_args.max_preemptions,
-                max_runs: if effective_args.seeds == 50 {
-                    256
-                } else {
-                    effective_args.seeds as usize
-                },
+                max_runs: effective_args.seeds as usize,
                 keep_passing: effective_args.keep_passing,
                 jobs: Some(jobs),
                 branch_probe_seeds: 4,
@@ -329,7 +358,7 @@ pub fn execute_check_with_backend(
                 retained_passing: rep.retained_passing.clone(),
                 failed_runs: rep.failed_runs.clone(),
             };
-            (batch, Some(rep), None, 0, Vec::new())
+            (batch, Some(rep), None, 0, Vec::new(), CheckBatchProvenance::default())
         } else if effective_args.strategy == CliStrategy::Guided {
             let rep = execute_guided_check(
                 &store,
@@ -343,7 +372,7 @@ pub fn execute_check_with_backend(
                 retained_passing: rep.retained_passing.clone(),
                 failed_runs: rep.failed_runs.clone(),
             };
-            (batch, None, Some(rep), 0, Vec::new())
+            (batch, None, Some(rep), 0, Vec::new(), CheckBatchProvenance::default())
         } else {
             let portfolio = if effective_args.uses_deterministic_portfolio() {
                 Some(DETERMINISTIC_PORTFOLIO)
@@ -355,38 +384,41 @@ pub fn execute_check_with_backend(
                 && (effective_args.seeds > 1
                     || effective_args.replay_failures_first == Some(true));
 
-            if should_replay_prior {
-                let prior_pairs = find_prior_failing_seed_strategies(
+            let prior_runs = if should_replay_prior {
+                find_prior_failing_runs(
                     &store,
                     ctx.runtime,
                     &ctx.target,
                     effective_args.seeds as usize,
-                )?;
-                let replayed_count = prior_pairs.len();
-                let replayed_seeds: Vec<u64> = prior_pairs.iter().map(|(s, _)| *s).collect();
-                let batch = execute_check_batch_with_prior(
-                    &store,
-                    ctx.adapter.as_ref(),
-                    &template_req,
-                    effective_args.seeds,
-                    Some(jobs),
-                    effective_args.keep_passing,
-                    portfolio,
-                    &prior_pairs,
-                )?;
-                (batch, None, None, replayed_count, replayed_seeds)
+                )?
             } else {
-                let batch = execute_check_batch_portfolio(
-                    &store,
-                    ctx.adapter.as_ref(),
-                    &template_req,
-                    effective_args.seeds,
-                    Some(jobs),
-                    effective_args.keep_passing,
-                    portfolio,
-                )?;
-                (batch, None, None, 0, Vec::new())
-            }
+                Vec::new()
+            };
+            let report = execute_check_batch_report(
+                &store,
+                ctx.adapter.as_ref(),
+                &template_req,
+                effective_args.seeds,
+                Some(jobs),
+                effective_args.keep_passing,
+                portfolio,
+                &prior_runs,
+            )?;
+            let replayed_count = report.provenance.prior_failure_reruns.len();
+            let replayed_seeds: Vec<u64> = report
+                .provenance
+                .prior_failure_reruns
+                .iter()
+                .map(|r| r.seed)
+                .collect();
+            (
+                report.batch,
+                None,
+                None,
+                replayed_count,
+                replayed_seeds,
+                report.provenance,
+            )
         };
 
     if let Some(junit_path) = &args.junit_xml {
@@ -480,6 +512,7 @@ pub fn execute_check_with_backend(
         outcome_breakdown,
         replayed_prior_failures,
         replayed_prior_seeds,
+        provenance,
         confidence_bound_95,
         recommended_verify_seeds,
         unmanaged_threads_observed,
@@ -514,13 +547,19 @@ fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
         )?;
     }
 
-    Ok(if outcome.outcome_breakdown.target_failure == 0
-        && outcome.outcome_breakdown.invalid_runs() == 0
+    Ok(check_exit_code(&outcome.outcome_breakdown))
+}
+
+/// Exit code for a finished `check`: `0` only when no target failed, no run was invalid, and at
+/// least one valid run (`target_pass + target_failure`, pass-cache hits included) executed. A
+/// check where nothing valid ran is never reported as clean.
+pub fn check_exit_code(breakdown: &OutcomeBreakdown) -> i32 {
+    if breakdown.target_failure == 0 && breakdown.invalid_runs() == 0 && breakdown.valid_runs() > 0
     {
         0
     } else {
         1
-    })
+    }
 }
 
 fn write_strategy_summaries(
@@ -534,14 +573,26 @@ fn write_strategy_summaries(
             keep_writing = write_line_ignoring_broken_pipe(
                 out,
                 format_args!(
-                    "exhaustive (max_preemptions={}): explored={} pruned_equivalent={} pruned_bound={} exhaustive_proven={}",
+                    "exhaustive (max_preemptions={}): explored={} pruned_equivalent={} pruned_bound={} exhaustive_proven={} max_runs={} budget_exhausted={}",
                     ex.max_preemptions,
                     ex.explored,
                     ex.pruned_equivalent,
                     ex.pruned_preemption_bound,
                     ex.exhaustive_proven,
+                    ex.max_runs,
+                    ex.budget_exhausted,
                 ),
             )?;
+            if keep_writing && !ex.exhaustive_proven && !ex.coverage_gaps.is_empty() {
+                keep_writing = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "exhaustive coverage NOT certified: {} run(s) lack a complete decision manifest (first: {})",
+                        ex.coverage_gaps.len(),
+                        ex.coverage_gaps[0],
+                    ),
+                )?;
+            }
         }
     }
     if keep_writing {
@@ -593,14 +644,22 @@ fn write_clustering_summary(
     Ok(keep_writing)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_check_diagnostics(
     harness_error_runs: &[&RunRecord],
+    records: &[RunRecord],
     breakdown: &OutcomeBreakdown,
+    step_budget_note: Option<&str>,
     unmanaged_threads_observed: u64,
     unmanaged_thread_names: &[String],
     out: &mut impl Write,
     mut keep_writing: bool,
 ) -> Result<bool> {
+    if keep_writing {
+        if let Some(note) = step_budget_note {
+            keep_writing = write_line_ignoring_broken_pipe(out, format_args!("{note}"))?;
+        }
+    }
     let harness_error_count = breakdown.harness_error;
     if keep_writing && harness_error_count > 0 {
         keep_writing = write_line_ignoring_broken_pipe(
@@ -640,6 +699,11 @@ fn write_check_diagnostics(
                 breakdown.environment_failure
             ),
         )?;
+        if keep_writing {
+            if let Some(line) = first_environment_failure_line(records) {
+                keep_writing = write_line_ignoring_broken_pipe(out, format_args!("{line}"))?;
+            }
+        }
     }
     if keep_writing && breakdown.target_not_reached > 0 {
         keep_writing = write_line_ignoring_broken_pipe(
@@ -719,6 +783,7 @@ pub fn write_check_output_with_store(
     let (unmanaged_threads_observed, unmanaged_thread_names) =
         summarize_unmanaged_threads(&batch.records);
     let confidence_bound_95 = breakdown.confidence_bound_95(distinct);
+    let step_budget_note = rewind_core::schema::step_budget_exhausted_guidance(&batch.records);
     let recommended_verify_seeds_val = if failed_count > 0 {
         Some(recommended_verify_seeds(
             failed_count,
@@ -769,6 +834,7 @@ pub fn write_check_output_with_store(
             outcome_breakdown: breakdown,
             confidence_bound_95,
             recommended_verify_seeds: recommended_verify_seeds_val,
+            step_budget_exhausted_note: step_budget_note.clone(),
             unmanaged_threads_observed,
             first_failure,
             analysis,
@@ -885,7 +951,9 @@ pub fn write_check_output_with_store(
         }
         keep_writing = write_check_diagnostics(
             &harness_error_runs,
+            &batch.records,
             &breakdown,
+            step_budget_note.as_deref(),
             unmanaged_threads_observed,
             &unmanaged_thread_names,
             out,
@@ -913,7 +981,12 @@ pub fn write_check_output_with_store(
                 "{total} schedules ({distinct} distinct): {passed_count} passed, 0 failed{ci_note}{non_replayable_note}"
             ),
         )?;
-        if keep_writing && harness_error_count == 0 && distinct == 0 && zero_step_runs > 0 {
+        if keep_writing
+            && harness_error_count == 0
+            && distinct == 0
+            && zero_step_runs > 0
+            && !zero_steps_explained_by_environment(&breakdown)
+        {
             keep_writing = write_line_ignoring_broken_pipe(
                 out,
                 format_args!(
@@ -923,12 +996,20 @@ pub fn write_check_output_with_store(
         }
         keep_writing = write_check_diagnostics(
             &harness_error_runs,
+            &batch.records,
             &breakdown,
+            step_budget_note.as_deref(),
             unmanaged_threads_observed,
             &unmanaged_thread_names,
             out,
             keep_writing,
         )?;
+        if keep_writing {
+            if let Some(cnf) = rewind_core::triage::batch_class_not_found_target(&batch.records) {
+                keep_writing =
+                    write_line_ignoring_broken_pipe(out, format_args!("hint: {}", cnf.hint()))?;
+            }
+        }
         keep_writing = write_strategy_summaries(exhaustive, guided, out, keep_writing)?;
         if keep_writing {
             if let Some(why) = &why_no_repro {
@@ -1034,10 +1115,7 @@ pub fn execute_replay_with_backend(
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;
 
-    let identical = rec.status != RunStatus::Divergence
-        && rec.status != RunStatus::Error
-        && rec.status != RunStatus::HarnessError
-        && rec.event_hash == parent.event_hash;
+    let identical = replay_is_identical(&rec, parent);
 
     let parent_failure_step = parent
         .failure
@@ -1052,6 +1130,19 @@ pub fn execute_replay_with_backend(
         identical,
         store_dir: store.root().to_path_buf(),
     })
+}
+
+/// A replay is identical only when it reproduced the parent's outcome (same status, not a
+/// divergence/error/harness error) AND both traces carry the same NON-EMPTY event hash. An
+/// empty hash on either side means no trace was observed, which is never evidence of identity.
+pub fn replay_is_identical(rec: &RunRecord, parent: &RunRecord) -> bool {
+    rec.status != RunStatus::Divergence
+        && rec.status != RunStatus::Error
+        && rec.status != RunStatus::HarnessError
+        && rec.status == parent.status
+        && !rec.event_hash.is_empty()
+        && !parent.event_hash.is_empty()
+        && rec.event_hash == parent.event_hash
 }
 
 fn handle_replay(args: &ReplayArgs, backend: &dyn CliBackend) -> Result<i32> {
@@ -1168,6 +1259,9 @@ pub fn execute_fork_with_backend(
     parent_dir: PathBuf,
     from_step: u64,
 ) -> Result<ForkOutcome> {
+    if let Some(strategy) = args.strategy {
+        crate::cli::validate_cli_strategy(strategy, None)?;
+    }
     let (adapter, target_kind, preempt_on) = backend.resolve_for_existing(parent)?;
 
     let strategy: StrategyKind = args
@@ -1325,6 +1419,7 @@ pub fn execute_fork_sweep_with_backend(
     parent: &RunRecord,
     parent_dir: PathBuf,
 ) -> Result<ForkSweepOutcome> {
+    crate::cli::validate_cli_strategy(args.strategy, None)?;
     let (adapter, target_kind, preempt_on) = backend.resolve_for_existing(parent)?;
     let timeout_virtual_ns = match &args.timeout_virtual {
         Some(dur) => Some(parse_duration_ns(dur)?),
@@ -1413,6 +1508,9 @@ fn handle_fork_sweep(args: &ForkSweepArgs, backend: &dyn CliBackend) -> Result<i
             }
             if bd.target_not_reached > 0 {
                 notes.push(format!("target_not_reached={}", bd.target_not_reached));
+            }
+            if bd.step_budget_exhausted > 0 {
+                notes.push(format!("step_budget_exhausted={}", bd.step_budget_exhausted));
             }
             if !notes.is_empty() {
                 keep = write_line_ignoring_broken_pipe(
@@ -1554,33 +1652,19 @@ fn handle_events(args: &EventsArgs) -> Result<i32> {
         None => None,
     };
 
-    let (events, _) = store.read_run_events(&run_dir)?;
-    let filtered: Vec<CanonicalEvent> = events
-        .into_iter()
-        .filter(|ev| {
-            if let Some(from) = args.from {
-                if ev.step < from {
-                    return false;
-                }
-            }
-            if let Some(to) = args.to {
-                if ev.step > to {
-                    return false;
-                }
-            }
-            if let Some(ref tid) = args.thread {
-                if &ev.tid != tid {
-                    return false;
-                }
-            }
-            if let Some(kind) = kind_filter {
-                if ev.kind != kind {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
+    let keep = |ev: &CanonicalEvent| {
+        args.from.map_or(true, |from| ev.step >= from)
+            && args.to.map_or(true, |to| ev.step <= to)
+            && args.thread.as_ref().map_or(true, |tid| &ev.tid == tid)
+            && kind_filter.map_or(true, |kind| ev.kind == kind)
+    };
+    // Stream the log (same validation and errors as `read_run_events`), retaining only matches.
+    let mut filtered: Vec<CanonicalEvent> = Vec::new();
+    rewind_core::events::for_each_validated_event(&run_dir.join("events.jsonl"), |ev| {
+        if keep(&ev) {
+            filtered.push(ev);
+        }
+    })?;
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -1651,6 +1735,24 @@ fn write_audit_bytecode_output(
                 keep = write_line_ignoring_broken_pipe(
                     out,
                     format_args!("summary written to: {path}"),
+                )?;
+            }
+        }
+        if keep && report.incomplete {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "incomplete: {} class file(s) could not be parsed and were not analysed:",
+                    report.parse_failures.len()
+                ),
+            )?;
+            for pf in &report.parse_failures {
+                if !keep {
+                    break;
+                }
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!("  parse failure: {}: {}", pf.origin, pf.reason),
                 )?;
             }
         }
@@ -1727,15 +1829,21 @@ pub fn handle_audit_bytecode(args: &AuditBytecodeArgs) -> Result<i32> {
             roots.push(cp.clone());
         }
     }
-    if let Some(ref project_dir) = args.project_dir {
-        for r in rewind_core::classfile::gradle_static::discover_gradle_bytecode_roots(project_dir) {
-            if seen.insert(r.clone()) {
-                roots.push(r);
-            }
+    let discover_dir = match args.project_dir {
+        Some(ref project_dir) => Some(project_dir.clone()),
+        None if args.classpath.is_empty() && args.gradle => Some(std::env::current_dir()?),
+        None => None,
+    };
+    if let Some(ref project_dir) = discover_dir {
+        let discovered =
+            rewind_core::classfile::gradle_static::discover_gradle_bytecode_roots(project_dir);
+        if discovered.is_empty() {
+            anyhow::bail!(
+                "no compiled class roots found under '{}' (looked for build/classes, buildSrc, build-logic); build the project first (e.g. `./gradlew classes testClasses`) or pass --classpath <PATH>",
+                project_dir.display()
+            );
         }
-    } else if args.classpath.is_empty() && args.gradle {
-        let cwd = std::env::current_dir()?;
-        for r in rewind_core::classfile::gradle_static::discover_gradle_bytecode_roots(&cwd) {
+        for r in discovered {
             if seen.insert(r.clone()) {
                 roots.push(r);
             }
@@ -1766,7 +1874,22 @@ pub fn handle_audit_bytecode(args: &AuditBytecodeArgs) -> Result<i32> {
             .gradle_report
             .as_ref()
             .map_or(0, |g| g.findings.len());
-    Ok(if total_findings == 0 { 0 } else { 1 })
+    Ok(audit_bytecode_exit_code(total_findings, report.incomplete))
+}
+
+/// Exit code reported when `audit-bytecode` found nothing but could not parse every class.
+pub const AUDIT_BYTECODE_EXIT_INCOMPLETE: i32 = 3;
+
+/// `1` on findings (even if incomplete), `3` when finding-free but some class files could
+/// not be parsed, `0` only when every class file was analysed and nothing was found.
+fn audit_bytecode_exit_code(total_findings: usize, incomplete: bool) -> i32 {
+    if total_findings > 0 {
+        1
+    } else if incomplete {
+        AUDIT_BYTECODE_EXIT_INCOMPLETE
+    } else {
+        0
+    }
 }
 
 fn write_slice_crash_output(
@@ -1831,7 +1954,14 @@ fn write_slice_crash_output(
                 )?;
             }
         }
-        if keep {
+        if keep && result.target_bci_set.breakpoints.is_empty() {
+            let _ = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "no surgical breakpoints derived from the resolved frames; nothing to arm (no target-bci-set written)"
+                ),
+            )?;
+        } else if keep {
             let bci_arg = output_bci_set
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "<TARGET_BCI_JSON>".to_string());
@@ -1864,34 +1994,74 @@ pub fn handle_slice_crash(args: &SliceCrashArgs) -> Result<i32> {
     if args.classpath.is_empty() {
         anyhow::bail!("slice-crash requires at least one --classpath <PATH>");
     }
+    rewind_core::classfile::zip_scan::validate_classpath_entries(&args.classpath)?;
 
     let scan = rewind_core::classfile::zip_scan::scan_classpath(&args.classpath)?;
     let mut views = Vec::with_capacity(scan.classes.len());
+    let mut parse_failures = scan.invalid_classes.len();
     for lc in &scan.classes {
-        if let Ok(view) = rewind_core::classfile::parser::parse_class(&lc.bytes) {
-            views.push(view);
+        match rewind_core::classfile::parser::parse_class(&lc.bytes) {
+            Ok(view) => views.push(view),
+            Err(_) => parse_failures += 1,
         }
+    }
+    if views.is_empty() {
+        anyhow::bail!(
+            "no classes could be read from --classpath {} ({parse_failures} class file(s) failed to parse); nothing to slice against",
+            args.classpath
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
     let result = rewind_core::classfile::slicer::slice_crash_trace(&trace, &views)?;
 
-    if let Some(ref out_path) = args.output_bci_set {
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+    if result.resolved_frames.is_empty() {
+        let frames = &result.parsed_trace.frames;
+        if frames.is_empty() {
+            anyhow::bail!(
+                "no stack frames (`at Class.method(File.java:N)` lines) found in the stack trace; no target-bci-set written"
+            );
         }
-        let bci_json = serde_json::to_string_pretty(&result.target_bci_set)?;
-        std::fs::write(out_path, bci_json)?;
+        anyhow::bail!(
+            "none of the {} stack frame(s) could be found in the given --classpath ({} classes read): {}; pass the class directories/JARs that contain them. No target-bci-set written",
+            frames.len(),
+            views.len(),
+            frames
+                .iter()
+                .map(|f| match f.line_number {
+                    Some(line) => format!("{}.{}:{line}", f.class_name, f.method_name),
+                    None => format!("{}.{}", f.class_name, f.method_name),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
+
+    let has_breakpoints = !result.target_bci_set.breakpoints.is_empty();
+    let written = match args.output_bci_set {
+        Some(ref out_path) if has_breakpoints => {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let bci_json = serde_json::to_string_pretty(&result.target_bci_set)?;
+            std::fs::write(out_path, bci_json)?;
+            Some(out_path.as_path())
+        }
+        _ => None,
+    };
 
     {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
-        write_slice_crash_output(&result, args.output_bci_set.as_deref(), args.json, &mut out)?;
+        write_slice_crash_output(&result, written, args.json, &mut out)?;
     }
 
-    Ok(0)
+    Ok(if has_breakpoints { 0 } else { 1 })
 }
 
 #[cfg(test)]
@@ -1921,6 +2091,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn check_exit_code_seeds_zero_valid_runs_is_never_clean() {
+        // Nothing ran at all (e.g. a zero-seed request that slipped past parsing).
+        assert_eq!(check_exit_code(&OutcomeBreakdown::default()), 1);
+        // Only invalid runs: still non-zero, as before.
+        let only_not_reached = OutcomeBreakdown {
+            target_not_reached: 2,
+            ..OutcomeBreakdown::default()
+        };
+        assert_eq!(check_exit_code(&only_not_reached), 1);
+        // A failure stays non-zero.
+        let failed = OutcomeBreakdown {
+            target_pass: 3,
+            target_failure: 1,
+            ..OutcomeBreakdown::default()
+        };
+        assert_eq!(check_exit_code(&failed), 1);
+        // At least one valid pass (fresh or pass-cache hit) with nothing else is clean.
+        let one_pass = OutcomeBreakdown {
+            target_pass: 1,
+            ..OutcomeBreakdown::default()
+        };
+        assert_eq!(check_exit_code(&one_pass), 0);
     }
 
     struct EchoConfigAdapter;
@@ -2768,8 +2963,9 @@ cat > "$run_dir/events.jsonl" <<EOF
 {"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
 {"step":1,"t":1,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":"ok"}
 EOF
+printf 'RWSCHED-fake' > "$run_dir/schedule.bin"
 cat > "$run_dir/.worker_result.json" <<EOF
-{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":1,"failure":null}
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":1,"failure":null,"targetReached":true}
 EOF
 "#;
                 Ok(rewind_core::runner::WorkerCommand {
@@ -2993,6 +3189,24 @@ fi
         };
 
         // 1. Exhaustive strategy with `--max-preemptions 1` on a passing target.
+        // Like a real worker, record a complete (here: empty) decision manifest; without one
+        // exhaustive coverage must not be certified.
+        struct ManifestEchoAdapter;
+        impl WorkerAdapter for ManifestEchoAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<rewind_core::runner::WorkerCommand> {
+                std::fs::write(
+                    run_dir.join("branch_points.json"),
+                    r#"{"schemaVersion":"rewind-branch-points/v1","totalBranchPoints":0,"truncated":false,"branchPoints":[]}"#,
+                )?;
+                EchoConfigAdapter.build_command(req, run_dir, config_path)
+            }
+        }
+
         struct PassingBackend;
         impl CliBackend for PassingBackend {
             fn tool_name(&self) -> &'static str {
@@ -3014,7 +3228,7 @@ fi
                     timezone: DEFAULT_TIMEZONE.to_string(),
                     locale: DEFAULT_LOCALE.to_string(),
                     perturbations: args.resolved_perturbations(),
-                    adapter: Box::new(EchoConfigAdapter),
+                    adapter: Box::new(ManifestEchoAdapter),
                 })
             }
             fn resolve_for_existing(
@@ -3030,6 +3244,8 @@ fi
         let ex_outcome = execute_check_with_backend(&ex_args, &PassingBackend).unwrap();
         let ex_report = ex_outcome.exhaustive.as_ref().expect("exhaustive report");
         assert_eq!(ex_report.max_preemptions, 1);
+        // `--seeds` is the exhaustive budget as given (no 50 -> 256 rewrite here).
+        assert_eq!(ex_report.max_runs, 4);
         assert!(ex_report.explored >= 1);
         assert!(ex_report.exhaustive_proven);
         assert!(ex_outcome.guided.is_none());
@@ -3282,6 +3498,42 @@ fi
             matched_signature: None,
             perturbations: PerturbationConfig::default(),
         }
+    }
+
+    #[test]
+    fn wall_timeout_environment_failure_shows_first_reason_without_boundary_guess() {
+        let mut wt = make_test_run_record("wt", 0, RunStatus::Timeout, 0, "sha256:wt");
+        wt.exit_code = 124;
+        wt.failure = Some(rewind_core::schema::FailureInfo {
+            kind: "wall_timeout".to_string(),
+            message: "wall-clock timeout of 120000ms exceeded during setup (test framework discovery / class \
+                      loading; target not started) after 100000 scheduler steps; T1 \"main\" at \
+                      nonapi.io.github.classgraph.Scanner.scan(Scanner.java:1)"
+                .to_string(),
+            step: None,
+            thread: None,
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let batch = CheckBatchResult {
+            records: vec![wt],
+            retained_passing: vec![],
+            failed_runs: vec![],
+        };
+        let mut buf = Vec::new();
+        write_check_output(&batch, None, None, None, None, "rewind", false, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("1 environment failures"), "text: {text}");
+        assert!(
+            text.contains(
+                "\n  first: wall_timeout: wall-clock timeout of 120000ms exceeded during setup (test framework \
+                 discovery / class loading; target not started) after 100000 scheduler steps; T1 \"main\" at \
+                 nonapi.io.github.classgraph.Scanner.scan(Scanner.java:1)\n"
+            ),
+            "text: {text}"
+        );
+        assert!(!text.contains("threads may have run outside"), "text: {text}");
     }
 
     #[test]
@@ -3618,11 +3870,13 @@ EOF
         assert_eq!(outcome.replayed_prior_failures, 1);
         assert_eq!(outcome.replayed_prior_seeds, vec![42]);
         let executed = seen_default.lock().unwrap().clone();
+        // The canonical calibration run (0, Pct) always executes first (F-UX-07), then the
+        // prior pair and the remaining fresh seed.
         assert_eq!(
             executed,
             vec![
-                (42, StrategyKind::Starve),
                 (0, StrategyKind::Pct),
+                (42, StrategyKind::Starve),
                 (1, StrategyKind::Pct),
             ]
         );
@@ -3774,6 +4028,28 @@ EOF
             execute_replay_with_backend(&replay_args, &HarnessErrBackend, &store, parent, parent_dir)
                 .unwrap();
         assert!(!replay_outcome.identical);
+    }
+
+    #[test]
+    fn replay_identity_requires_same_status_and_non_empty_hash() {
+        let parent = make_test_run_record("p", 1, RunStatus::Fail, 8, "sha256:abc");
+        // Same status, same non-empty hash: identical.
+        let same = make_test_run_record("r1", 1, RunStatus::Fail, 8, "sha256:abc");
+        assert!(replay_is_identical(&same, &parent));
+        // Same hash but a different outcome is not a reproduction.
+        let passed = make_test_run_record("r2", 1, RunStatus::Pass, 8, "sha256:abc");
+        assert!(!replay_is_identical(&passed, &parent));
+        let timed_out = make_test_run_record("r3", 1, RunStatus::Timeout, 8, "sha256:abc");
+        assert!(!replay_is_identical(&timed_out, &parent));
+        // Empty hashes on both sides used to compare equal; no trace is not identity.
+        let parent_empty = make_test_run_record("p2", 1, RunStatus::Fail, 0, "");
+        let rec_empty = make_test_run_record("r4", 1, RunStatus::Fail, 0, "");
+        assert!(!replay_is_identical(&rec_empty, &parent_empty));
+        assert!(!replay_is_identical(&rec_empty, &parent));
+        assert!(!replay_is_identical(&same, &parent_empty));
+        // Different non-empty hash.
+        let other = make_test_run_record("r5", 1, RunStatus::Fail, 8, "sha256:def");
+        assert!(!replay_is_identical(&other, &parent));
     }
 
     #[test]
@@ -3959,6 +4235,56 @@ EOF
         );
         assert_eq!(zf_val["whyNoRepro"]["scheduleDiversity"]["validRuns"], 50);
         assert_eq!(zf_val["whyNoRepro"]["diagnostics"].as_array().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn check_output_class_not_found_target_prints_hint_and_classpath_next() {
+        let records: Vec<RunRecord> = (0..2)
+            .map(|i| {
+                let mut r = make_test_run_record(
+                    &format!("cnf{i}"),
+                    i,
+                    RunStatus::Fail,
+                    0,
+                    "sha256:cnf",
+                );
+                r.runtime = rewind_core::schema::RuntimeKind::Jvm;
+                r.target = "com.example.NopeTest#x".to_string();
+                r.target_reached = Some(false);
+                r.first_blocker = Some(rewind_core::schema::BlockerInfo {
+                    phase: "setup".to_string(),
+                    class_name: Some("com.example.NopeTest".to_string()),
+                    exception_type: Some("java.lang.ClassNotFoundException".to_string()),
+                    message: "com.example.NopeTest".to_string(),
+                    stack_top: None,
+                });
+                r
+            })
+            .collect();
+        let batch = rewind_core::runner::CheckBatchResult {
+            retained_passing: vec![],
+            failed_runs: vec![],
+            records,
+        };
+        let mut txt = Vec::new();
+        write_check_output(&batch, None, None, None, None, "rewindjvm", false, &mut txt).unwrap();
+        let txt = String::from_utf8(txt).unwrap();
+        assert!(txt.contains("2 target-not-reached runs"), "text: {txt}");
+        assert!(
+            txt.contains("hint: target class com.example.NopeTest is not on the resolved classpath ("),
+            "text: {txt}"
+        );
+        assert!(txt.contains("next: Compile the test classes"), "text: {txt}");
+
+        let mut json = Vec::new();
+        write_check_output(&batch, None, None, None, None, "rewindjvm", true, &mut json).unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let next = val["whyNoRepro"]["nextCommands"].as_array().unwrap();
+        assert!(next[0].as_str().unwrap().contains("Compile the test classes"));
+        assert_eq!(
+            next.last().unwrap().as_str().unwrap(),
+            "rewind triage -- com.example.NopeTest#x"
+        );
     }
 
     #[test]
@@ -4637,6 +4963,117 @@ EOF
     }
 
     #[test]
+    fn handle_audit_bytecode_rejects_missing_empty_inputs_and_flags_incomplete() {
+        let dir = TempDir::new();
+        let pkg = dir.path().join("cp/com/example");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let flaky_file = pkg.join("FlakyTask.class");
+        std::fs::write(&flaky_file, build_synthetic_test_class(true)).unwrap();
+        let args = |cp: Vec<PathBuf>| AuditBytecodeArgs {
+            classpath: cp,
+            gradle: true,
+            json: true,
+            ..AuditBytecodeArgs::default()
+        };
+
+        // A single .class file is analysed exactly like its directory.
+        assert_eq!(handle_audit_bytecode(&args(vec![flaky_file.clone()])).unwrap(), 1);
+        let single = rewind_core::classfile::audit_classpath(&[flaky_file], true, None, None)
+            .unwrap();
+        let whole =
+            rewind_core::classfile::audit_classpath(&[dir.path().join("cp")], true, None, None)
+                .unwrap();
+        assert_eq!(single.concurrency_findings, whole.concurrency_findings);
+        assert!(!single.concurrency_findings.is_empty());
+
+        // Missing path, empty directory, and empty --project-dir are errors, not exit 0.
+        let missing = dir.path().join("nonexistent/classes");
+        let err = handle_audit_bytecode(&args(vec![missing.clone()])).unwrap_err();
+        assert!(err.to_string().contains(&missing.display().to_string()));
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let err = handle_audit_bytecode(&args(vec![empty.clone()])).unwrap_err();
+        assert!(err.to_string().contains("no classes analysed"), "{err}");
+        let err = handle_audit_bytecode(&AuditBytecodeArgs {
+            project_dir: Some(empty),
+            ..AuditBytecodeArgs::default()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("build the project first"), "{err}");
+
+        // A clean class plus an unparsable one: incomplete, distinct exit code.
+        let mixed = dir.path().join("mixed/com/example");
+        std::fs::create_dir_all(&mixed).unwrap();
+        std::fs::write(mixed.join("CleanHelper.class"), build_synthetic_test_class(false))
+            .unwrap();
+        std::fs::write(mixed.join("Broken.class"), b"garbage").unwrap();
+        let mixed_args = AuditBytecodeArgs {
+            classpath: vec![dir.path().join("mixed")],
+            ..AuditBytecodeArgs::default()
+        };
+        assert_eq!(
+            handle_audit_bytecode(&mixed_args).unwrap(),
+            AUDIT_BYTECODE_EXIT_INCOMPLETE
+        );
+        assert_eq!(audit_bytecode_exit_code(2, true), 1);
+        assert_eq!(audit_bytecode_exit_code(0, false), 0);
+    }
+
+    #[test]
+    fn handle_slice_crash_audit_refuses_unresolved_frames_and_missing_classpath() {
+        let dir = TempDir::new();
+        let pkg = dir.path().join("classes/com/example");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("FlakyTask.class"), build_synthetic_test_class(true)).unwrap();
+        let trace_path = dir.path().join("crash.txt");
+        std::fs::write(
+            &trace_path,
+            "java.lang.NullPointerException\n\tat com.other.Missing.run(Missing.java:16)\n",
+        )
+        .unwrap();
+        let bci_set_path = dir.path().join("out/target-bci.json");
+        let slice = |cp: PathBuf| SliceCrashArgs {
+            classpath: vec![cp],
+            stack_trace_file: Some(trace_path.clone()),
+            stack_trace: None,
+            output_bci_set: Some(bci_set_path.clone()),
+            json: false,
+        };
+
+        let missing = dir.path().join("nonexistent");
+        let err = handle_slice_crash(&slice(missing.clone())).unwrap_err().to_string();
+        assert!(err.contains(&missing.display().to_string()), "{err}");
+
+        let err = handle_slice_crash(&slice(dir.path().join("classes")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("could not be found") && err.contains("com.other.Missing.run"),
+            "{err}"
+        );
+        assert!(!bci_set_path.exists(), "no target-bci-set may be written");
+
+        // Resolved frames with no breakpoints: no `next:` advice, nothing written.
+        let result = rewind_core::classfile::slicer::SliceResult {
+            parsed_trace: rewind_core::classfile::slicer::ParsedCrashTrace {
+                exception_type: None,
+                message: None,
+                npe_hint: None,
+                assertion_actual: None,
+                frames: Vec::new(),
+            },
+            resolved_frames: Vec::new(),
+            target_bci_set: Default::default(),
+            summary: "x".to_string(),
+        };
+        let mut buf = Vec::new();
+        write_slice_crash_output(&result, None, false, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(!text.contains("next: rewind check"), "{text}");
+        assert!(text.contains("nothing to arm"), "{text}");
+    }
+
+    #[test]
     fn handle_slice_crash_and_surgical_check_wire_conflict_sites_into_run_request() {
         use crate::cli::{CliCommand, RewindCli};
         use clap::Parser;
@@ -4749,18 +5186,171 @@ EOF
         let outcome = execute_check_with_backend(&check_args, &backend).unwrap();
         assert_eq!(outcome.batch.records.len(), 1);
         let rec = &outcome.batch.records[0];
-        assert_eq!(rec.strategy, StrategyKind::Conflict);
+        // The strategy that ran is what the record, its JSON (as emitted by `check --json`) and
+        // run.json say: surgical, never a silent `conflict` alias.
+        assert_eq!(rec.strategy.to_string(), "surgical");
+        assert_eq!(serde_json::to_value(rec).unwrap()["strategy"], "surgical");
 
         let store = RunStore::new(store_path);
         let (_, run_dir) = store.resolve_run(&rec.run_id).unwrap();
+        let run_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(run_dir.join("run.json")).unwrap())
+                .unwrap();
+        assert_eq!(run_json["strategy"], "surgical");
         let captured_cfg: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(run_dir.join("captured_config.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(captured_cfg["strategy"], "conflict");
+        // The worker config names `surgical`, which `RewindScheduler.Strategy.parse` maps to
+        // SURGICAL and rewindpy's protocol accepts.
+        assert_eq!(captured_cfg["strategy"], "surgical");
         assert_eq!(
             captured_cfg["conflictSites"],
             serde_json::json!(expected_sites)
         );
+    }
+
+    #[test]
+    fn check_rejects_perturbations_the_runtime_does_not_implement_before_running() {
+        use crate::cli::{CliCommand, RewindCli};
+        use clap::Parser;
+
+        #[derive(Clone, Debug, Args)]
+        struct EmptyExtra {}
+
+        struct JvmMock;
+        impl CliBackend for JvmMock {
+            fn tool_name(&self) -> &'static str {
+                "rewindjvm"
+            }
+            fn resolve_for_check(
+                &self,
+                args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                Ok(ResolvedRunContext {
+                    runtime: RuntimeKind::Jvm,
+                    runtime_version: "17".to_string(),
+                    target: "T#t".to_string(),
+                    target_kind: "junit".to_string(),
+                    preempt_on: "line".to_string(),
+                    inputs_hash: "sha256:test".to_string(),
+                    virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                    timezone: DEFAULT_TIMEZONE.to_string(),
+                    locale: DEFAULT_LOCALE.to_string(),
+                    perturbations: args.perturbations.to_config(),
+                    adapter: Box::new(EchoConfigAdapter),
+                })
+            }
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                unreachable!()
+            }
+        }
+
+        let dir = TempDir::new();
+        let store_path = dir.path().join("runs");
+        for flag in ["--cancel-chaos", "--fs-chaos", "--net-replay", "--propagate-children"] {
+            let cli = RewindCli::<EmptyExtra>::try_parse_from([
+                "rewindjvm",
+                "check",
+                "--seeds",
+                "2",
+                "--store",
+                store_path.to_str().unwrap(),
+                flag,
+                "--",
+                "T#t",
+            ])
+            .unwrap();
+            let CliCommand::Check(args) = cli.command else {
+                panic!("expected check");
+            };
+            let err = execute_check_with_backend(&args, &JvmMock)
+                .err()
+                .expect("unsupported flag must be rejected")
+                .to_string();
+            assert!(
+                err.starts_with(&format!("{flag} is not implemented for the jvm runtime")),
+                "{err}"
+            );
+        }
+        assert!(!store_path.exists(), "no run may start for a rejected flag");
+    }
+
+    #[test]
+    fn check_strategy_rejects_unimplemented_aliases_and_surgical_without_targets() {
+        use crate::cli::{CliCommand, RewindCli};
+        use clap::Parser;
+
+        #[derive(Clone, Debug, Args)]
+        struct EmptyExtra {}
+
+        struct NeverBackend;
+        impl CliBackend for NeverBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindjvm"
+            }
+            fn resolve_for_check(
+                &self,
+                args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                Ok(ResolvedRunContext {
+                    runtime: RuntimeKind::Jvm,
+                    runtime_version: "17".to_string(),
+                    target: "T#t".to_string(),
+                    target_kind: "junit".to_string(),
+                    preempt_on: "line".to_string(),
+                    inputs_hash: "sha256:test".to_string(),
+                    virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                    timezone: DEFAULT_TIMEZONE.to_string(),
+                    locale: DEFAULT_LOCALE.to_string(),
+                    perturbations: args.perturbations.to_config(),
+                    adapter: Box::new(EchoConfigAdapter),
+                })
+            }
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                unreachable!()
+            }
+        }
+
+        let dir = TempDir::new();
+        let store_path = dir.path().join("runs");
+        for (strategy, expected) in [
+            ("trust", "TruSt DPOR is not implemented by any worker"),
+            ("trust", "--strategy exhaustive"),
+            ("pos", "Partial Order Sampling is not implemented by the workers yet"),
+            ("pos", "previously ran `conflict`"),
+            ("surgical", "--strategy surgical requires --target-bci-set"),
+        ] {
+            let cli = RewindCli::<EmptyExtra>::try_parse_from([
+                "rewindjvm",
+                "check",
+                "--seeds",
+                "2",
+                "--store",
+                store_path.to_str().unwrap(),
+                "--strategy",
+                strategy,
+                "--",
+                "T#t",
+            ])
+            .unwrap();
+            let CliCommand::Check(args) = cli.command else {
+                panic!("expected check");
+            };
+            let err = execute_check_with_backend(&args, &NeverBackend)
+                .err()
+                .unwrap_or_else(|| panic!("--strategy {strategy} must be rejected"))
+                .to_string();
+            assert!(err.contains(expected), "{strategy}: {err}");
+        }
+        assert!(!store_path.exists(), "no run may start for a rejected strategy");
     }
 }

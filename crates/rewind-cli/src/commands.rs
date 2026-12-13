@@ -12,8 +12,8 @@ use rewind_cli_common::commands::{
 use rewind_core::cluster::cluster_runs;
 use rewind_core::events::format_event_summary;
 use rewind_core::gradle::{
-    run_gradle_check_build, run_gradle_diagnose_with_log, GradleCheckBuildParams,
-    GradleDiagnoseParams,
+    run_gradle_check_build_with_options, run_gradle_diagnose_with_log, CheckBuildOptions,
+    CheckBuildStatus, GradleCheckBuildParams, GradleDiagnoseParams,
 };
 use rewind_core::log_signatures::SignatureCategory;
 use rewind_core::prerequisites::{
@@ -52,7 +52,10 @@ pub struct DiagnoseArgs {
     #[arg(long, value_name = "PATH")]
     pub report: Option<PathBuf>,
 
-    /// Optional Gradle build/console log file to classify `[infra]` vs `[code]` signatures.
+    /// Optional Gradle build/console log file. Gradle's failure block (`* Where:`, `* What went
+    /// wrong:`) supplies the root cause and script location, and configuration-time failures
+    /// (which never produce `failure-report.json`) are reported from it; `[infra]` vs `[code]`
+    /// signatures are also classified.
     #[arg(long, value_name = "PATH")]
     pub log: Option<PathBuf>,
 
@@ -199,8 +202,8 @@ pub struct CheckBuildArgs {
     #[arg(long, default_value = ".", value_name = "PATH")]
     pub dir: PathBuf,
 
-    /// Number of task-order seeds to execute.
-    #[arg(long, default_value_t = 10, value_name = "N")]
+    /// Number of task-order seeds to execute (must be >= 1).
+    #[arg(long, default_value_t = 10, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     pub seeds: u64,
 
     /// Starting task-order seed.
@@ -226,6 +229,24 @@ pub struct CheckBuildArgs {
     /// Prioritize task pairs with detected file/I/O overlaps from hermeticity / BuildFS reports.
     #[arg(long)]
     pub targeted: bool,
+
+    /// Rewind init script (`rewind-init.gradle.kts`) to inject with `-I` so the build records
+    /// task order without applying `dev.rewind.jvm`. Default: skipped when the build applies the
+    /// plugin; otherwise `REWIND_GRADLE_INIT_SCRIPT`, `$REWIND_HOME/gradle/`, `~/.rewind/gradle/`,
+    /// next to this binary, or the copy embedded in this binary (extracted to the rewind cache).
+    #[arg(long, value_name = "PATH", conflicts_with = "no_init_script")]
+    pub init_script: Option<PathBuf>,
+
+    /// Never inject the rewind init script; rely on the build applying `dev.rewind.jvm` itself
+    /// (the run is reported `not_verified`, exit 2, when no task order is recorded).
+    #[arg(long)]
+    pub no_init_script: bool,
+
+    /// Keep outputs left by earlier seeds. By default every seed passes
+    /// `-Prewind.cleanStaleOutputs=true` so the plugin deletes the declared outputs of the scheduled
+    /// tasks first, and a missing task dependency cannot pass on a previous seed's leftovers.
+    #[arg(long)]
+    pub keep_stale_outputs: bool,
 
     /// Execute seeds concurrently in isolated copy-on-write workspace clones when `--jobs > 1`.
     #[arg(long)]
@@ -371,16 +392,84 @@ pub fn handle_diagnose(args: &DiagnoseArgs) -> Result<i32> {
         format!(" --dir {}", shell_quote_arg(&args.dir.to_string_lossy()))
     };
 
-    for ft in &report.failed_tests {
-        let target = format!("{}#{}", ft.class_name, ft.method_name);
-        next.push(format!(
-            "rewind check --runtime jvm --junit --seeds 50 -- {}",
-            shell_quote_arg(&target)
-        ));
-    }
+    let cd_prefix = if args.dir == Path::new(".") {
+        String::new()
+    } else {
+        format!("cd {} && ", shell_quote_arg(&args.dir.to_string_lossy()))
+    };
 
+    let log_arg = args
+        .log
+        .as_ref()
+        .map(|l| format!(" --log {}", shell_quote_arg(&l.to_string_lossy())))
+        .unwrap_or_default();
     for action in &report.next_actions {
-        if action.tool == "rewind_gradle_check_build" {
+        if action.tool == "rewind_check" {
+            // Complete command: run from the project with the Test task resolving the classpath.
+            let Some(target) = action.args.get("target").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let gradle_task = action
+                .args
+                .get("gradle_task")
+                .and_then(|v| v.as_str())
+                .map(|t| format!(" --gradle-task {}", shell_quote_arg(t)))
+                .unwrap_or_default();
+            let port = if action.args.get("detect_port_leaks").and_then(|v| v.as_bool()) == Some(true) {
+                " --detect-port-leaks"
+            } else {
+                ""
+            };
+            let cmd = format!(
+                "{cd_prefix}rewind check --runtime jvm --junit{gradle_task}{port} --seeds 50 -- {}",
+                shell_quote_arg(target)
+            );
+            if !next.contains(&cmd) {
+                next.push(cmd);
+            }
+        } else if action.tool == "inspect_worker_crash" {
+            if let Some(task) = action.args.get("task").and_then(|v| v.as_str()) {
+                next.push(format!("{cd_prefix}./gradlew {} --info", shell_quote_arg(task)));
+            }
+        } else if action.tool == "rewind_why_failed" && action.args.get("signature_id").is_none() {
+            let cmd = format!("rewind why-failed --dir {}{log_arg}", shell_quote_arg(&args.dir.to_string_lossy()));
+            if !next.contains(&cmd) {
+                next.push(cmd);
+            }
+        } else if action.tool == "check_dependency" {
+            let coordinate = action.args.get("coordinate").and_then(|v| v.as_str());
+            if let Some(coord) = coordinate {
+                let ga: String = coord.split(':').take(2).collect::<Vec<_>>().join(":");
+                let (proj, conf) = match action.args.get("configuration").and_then(|v| v.as_str()) {
+                    Some(c) => match c.rsplit_once(':') {
+                        Some((p, name)) if p.is_empty() => (":".to_string(), name.to_string()),
+                        Some((p, name)) => (format!("{p}:"), name.to_string()),
+                        None => (":".to_string(), c.to_string()),
+                    },
+                    None => (":".to_string(), "compileClasspath".to_string()),
+                };
+                let cd = if args.dir == Path::new(".") {
+                    String::new()
+                } else {
+                    format!("cd {} && ", shell_quote_arg(&args.dir.to_string_lossy()))
+                };
+                next.push(format!(
+                    "{cd}./gradlew {}dependencyInsight --configuration {} --dependency {}",
+                    if proj == ":" { String::new() } else { proj },
+                    shell_quote_arg(&conf),
+                    shell_quote_arg(&ga)
+                ));
+            }
+        } else if action.tool == "fix_compile_error" {
+            if let Some(task) = action.args.get("task").and_then(|v| v.as_str()) {
+                let cd = if args.dir == Path::new(".") {
+                    String::new()
+                } else {
+                    format!("cd {} && ", shell_quote_arg(&args.dir.to_string_lossy()))
+                };
+                next.push(format!("{cd}./gradlew {}", shell_quote_arg(task)));
+            }
+        } else if action.tool == "rewind_gradle_check_build" {
             if let Some(tasks) = action.args.get("tasks").and_then(|v| v.as_array()) {
                 let task_list: Vec<String> = tasks
                     .iter()
@@ -399,7 +488,17 @@ pub fn handle_diagnose(args: &DiagnoseArgs) -> Result<i32> {
 
     for fc in &report.failure_classifications {
         for cmd in &fc.next_commands {
-            if !next.contains(cmd) {
+            // The port-leak check for a failing test is already listed as a complete command.
+            let already_listed = cmd.contains("--detect-port-leaks")
+                && cmd.rsplit_once(" -- ").is_some_and(|(_, target)| {
+                    next.iter().any(|n| {
+                        n.contains("--detect-port-leaks")
+                            && n.rsplit_once(" -- ").is_some_and(|(_, t)| {
+                                t.trim_matches('\'') == target.trim_matches('\'')
+                            })
+                    })
+                });
+            if !already_listed && !next.contains(cmd) {
                 next.push(cmd.clone());
             }
         }
@@ -428,6 +527,9 @@ pub fn handle_diagnose(args: &DiagnoseArgs) -> Result<i32> {
         if let Some(kind) = &report.kind {
             write_line_ignoring_broken_pipe(&mut out, format_args!("kind: {kind}"))?;
         }
+        for e in &report.evidence {
+            write_line_ignoring_broken_pipe(&mut out, format_args!("evidence: {e}"))?;
+        }
         if !report.failed_tasks.is_empty() {
             write_line_ignoring_broken_pipe(
                 &mut out,
@@ -444,6 +546,65 @@ pub fn handle_diagnose(args: &DiagnoseArgs) -> Result<i32> {
                     write_line_ignoring_broken_pipe(
                         &mut out,
                         format_args!("  - {}: {msg}", task.task_path),
+                    )?;
+                }
+                if let Some(kind) = &task.root_cause_kind {
+                    write_line_ignoring_broken_pipe(&mut out, format_args!("    cause kind: {kind}"))?;
+                }
+                if let Some(w) = &task.where_location {
+                    write_line_ignoring_broken_pipe(
+                        &mut out,
+                        format_args!("    where: {} {}", w.kind, w.display()),
+                    )?;
+                }
+                if let Some(wrapper) = &task.wrapper_message {
+                    write_line_ignoring_broken_pipe(&mut out, format_args!("    gradle: {wrapper}"))?;
+                }
+                for ce in &task.compiler_errors {
+                    write_line_ignoring_broken_pipe(
+                        &mut out,
+                        format_args!("    compiler error: {}", ce.display()),
+                    )?;
+                }
+                if let Some(we) = &task.worker_exit {
+                    let mut parts = vec![we.process.clone()];
+                    parts.extend(we.signal.as_ref().map(|s| format!("signal={s}")));
+                    parts.extend(we.exit_code.map(|c| format!("exit={c}")));
+                    parts.extend(we.duration_ms.map(|d| format!("duration={} s", d / 1000)));
+                    parts.extend(we.crash_kind.as_ref().map(|k| format!("crashKind={k}")));
+                    if !we.jvm_args.is_empty() {
+                        parts.push(format!("jvm args: {}", we.jvm_args.join(" ")));
+                    }
+                    parts.extend(we.test_report.as_ref().map(|r| format!("test report: {r}")));
+                    write_line_ignoring_broken_pipe(
+                        &mut out,
+                        format_args!("    worker exit: {}", parts.join("; ")),
+                    )?;
+                }
+            }
+        }
+        let config_failures: Vec<_> = report
+            .log_failures
+            .iter()
+            .filter(|f| f.task_path.is_none())
+            .collect();
+        if !config_failures.is_empty() {
+            write_line_ignoring_broken_pipe(
+                &mut out,
+                format_args!("configuration failures ({}):", config_failures.len()),
+            )?;
+            for f in config_failures {
+                let cause = f
+                    .root_cause
+                    .as_deref()
+                    .or(f.what_went_wrong.first().map(String::as_str))
+                    .unwrap_or("");
+                write_line_ignoring_broken_pipe(&mut out, format_args!("  - {cause}"))?;
+                write_line_ignoring_broken_pipe(&mut out, format_args!("    cause kind: {}", f.kind))?;
+                if let Some(w) = &f.where_location {
+                    write_line_ignoring_broken_pipe(
+                        &mut out,
+                        format_args!("    where: {} {}", w.kind, w.display()),
                     )?;
                 }
             }
@@ -502,11 +663,17 @@ pub fn handle_diagnose(args: &DiagnoseArgs) -> Result<i32> {
         if report.failed_tasks.is_empty()
             && report.failed_tests.is_empty()
             && report.failure_classifications.is_empty()
+            && report.log_failures.is_empty()
+            && report.status == "no_failures_found"
         {
             write_line_ignoring_broken_pipe(
                 &mut out,
                 format_args!("no failing tasks or tests found in {}", report.project_dir),
             )?;
+        }
+        // Why the first pointer is first (port collisions, dead workers, compiler errors, ...).
+        if let Some(first) = report.next_actions.first() {
+            write_line_ignoring_broken_pipe(&mut out, format_args!("why: {}", first.reason))?;
         }
         print_next_pointers(&mut out, &next)?;
     }
@@ -618,13 +785,9 @@ fn run_check_and_print_with_signature(
         args.json,
         &mut out,
     )?;
-    Ok(if outcome.outcome_breakdown.target_failure == 0
-        && outcome.outcome_breakdown.invalid_runs() == 0
-    {
-        0
-    } else {
-        1
-    })
+    Ok(rewind_cli_common::commands::check_exit_code(
+        &outcome.outcome_breakdown,
+    ))
 }
 
 fn has_order_or_state_leak_signal(rec: &RunRecord) -> bool {
@@ -750,6 +913,29 @@ fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Ve
             format!("rewind ls --status harness_error{sflag}"),
             triage_cmd,
         ]
+    } else if let Some(cnf) = (!target_str.is_empty())
+        .then(|| rewind_core::triage::batch_class_not_found_target(&outcome.batch.records))
+        .flatten()
+    {
+        // Target class never loaded: only compile/classpath fixes help, then re-triage.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        cnf.remedies(&quoted_target, &cwd)
+    } else if let Some(budget_rec) = outcome
+        .batch
+        .records
+        .iter()
+        .find(|r| classify_outcome(r) == OutcomeClass::StepBudgetExhausted)
+    {
+        // Censored by --max-steps: inspect the end of the run for a livelock, or raise the budget.
+        let step = budget_rec.steps;
+        vec![
+            format!("rewind where {} --step {step}{sflag}", budget_rec.run_id),
+            format!(
+                "rewind events {} --from {} --to {step}{sflag}",
+                budget_rec.run_id,
+                step.saturating_sub(20)
+            ),
+        ]
     } else if outcome.outcome_breakdown.target_not_reached > 0
         || outcome.outcome_breakdown.environment_failure > 0
         || outcome.outcome_breakdown.instrumentation_abort > 0
@@ -786,14 +972,26 @@ fn write_check_strategy_and_cluster_summaries(
         keep = write_line_ignoring_broken_pipe(
             out,
             format_args!(
-                "exhaustive: max_preemptions={} explored={} pruned_equivalent={} pruned_preemption_bound={} exhaustive_proven={}",
+                "exhaustive: max_preemptions={} explored={} pruned_equivalent={} pruned_preemption_bound={} exhaustive_proven={} max_runs={} budget_exhausted={}",
                 ex.max_preemptions,
                 ex.explored,
                 ex.pruned_equivalent,
                 ex.pruned_preemption_bound,
                 ex.exhaustive_proven,
+                ex.max_runs,
+                ex.budget_exhausted,
             ),
         )?;
+        if keep && !ex.exhaustive_proven && !ex.coverage_gaps.is_empty() {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "exhaustive coverage NOT certified: {} run(s) lack a complete decision manifest (first: {})",
+                    ex.coverage_gaps.len(),
+                    ex.coverage_gaps[0],
+                ),
+            )?;
+        }
     }
     if keep {
         if let Some(gd) = &outcome.guided {
@@ -886,9 +1084,13 @@ fn write_unmanaged_threads_warning(
 
 fn write_outcome_breakdown_diagnostics(
     breakdown: &OutcomeBreakdown,
+    records: &[RunRecord],
     out: &mut impl Write,
 ) -> Result<bool> {
     let mut keep = true;
+    if let Some(note) = rewind_core::schema::step_budget_exhausted_guidance(records) {
+        keep = write_line_ignoring_broken_pipe(out, format_args!("{note}"))?;
+    }
     if keep && breakdown.instrumentation_abort > 0 {
         keep = write_line_ignoring_broken_pipe(
             out,
@@ -906,6 +1108,11 @@ fn write_outcome_breakdown_diagnostics(
                 breakdown.environment_failure
             ),
         )?;
+        if keep {
+            if let Some(line) = rewind_cli_common::commands::first_environment_failure_line(records) {
+                keep = write_line_ignoring_broken_pipe(out, format_args!("{line}"))?;
+            }
+        }
     }
     if keep && breakdown.target_not_reached > 0 {
         keep = write_line_ignoring_broken_pipe(
@@ -1126,6 +1333,7 @@ fn write_unified_check_output_with_signature(
     let fault_telemetry = aggregate_fault_telemetry(outcome);
     let missing_prerequisites =
         collect_missing_prerequisites(outcome, fault_telemetry.as_ref());
+    let coverage = rewind_core::coverage::summarize(outcome.batch.records.iter(), |_| None);
 
     if json_mode {
         let mut val = json!({
@@ -1183,6 +1391,11 @@ fn write_unified_check_output_with_signature(
             if let Some(bound) = outcome.confidence_bound_95 {
                 obj.insert("confidenceBound95".to_string(), json!(bound));
             }
+            if let Some(note) =
+                rewind_core::schema::step_budget_exhausted_guidance(&outcome.batch.records)
+            {
+                obj.insert("stepBudgetExhaustedNote".to_string(), json!(note));
+            }
             if let Some(rec_seeds) = outcome.recommended_verify_seeds {
                 obj.insert("recommendedVerifySeeds".to_string(), json!(rec_seeds));
             }
@@ -1190,6 +1403,18 @@ fn write_unified_check_output_with_signature(
                 obj.insert(
                     "replayedPriorFailures".to_string(),
                     json!(outcome.replayed_prior_failures),
+                );
+            }
+            if !outcome.provenance.prior_failure_reruns.is_empty() {
+                obj.insert(
+                    "priorFailureReruns".to_string(),
+                    serde_json::to_value(&outcome.provenance.prior_failure_reruns)?,
+                );
+            }
+            if !outcome.provenance.calibration_runs.is_empty() {
+                obj.insert(
+                    "calibrationRuns".to_string(),
+                    serde_json::to_value(&outcome.provenance.calibration_runs)?,
                 );
             }
             if outcome.unmanaged_threads_observed > 0 {
@@ -1200,6 +1425,12 @@ fn write_unified_check_output_with_signature(
             }
             if let Some(ref ft) = fault_telemetry {
                 obj.insert("faultTelemetry".to_string(), serde_json::to_value(ft)?);
+            }
+            if !coverage.is_empty() {
+                obj.insert(
+                    "instrumentationGaps".to_string(),
+                    serde_json::to_value(&coverage)?,
+                );
             }
             if !missing_prerequisites.is_empty() {
                 obj.insert(
@@ -1230,14 +1461,37 @@ fn write_unified_check_output_with_signature(
                     .map(|r| r.seed.to_string())
                     .collect()
             };
+            let reruns = &outcome.provenance.prior_failure_reruns;
+            let tally = if reruns.is_empty() {
+                String::new()
+            } else {
+                use rewind_core::runner::PriorRerunOutcome as P;
+                let n = |o: P| reruns.iter().filter(|r| r.outcome == o).count();
+                format!(
+                    ": {} failed again with the same schedule, {} failed again with a different schedule, {} passed, {} invalid",
+                    n(P::FailedAgainSameSchedule),
+                    n(P::FailedAgainDifferentSchedule),
+                    n(P::Passed),
+                    n(P::Invalid)
+                )
+            };
             keep = write_line_ignoring_broken_pipe(
                 out,
                 format_args!(
-                    "replayed {} previously failing (seed, strategy) pair(s) first (seeds: {})",
+                    "re-ran {} previously failing (seed, strategy) pair(s) first (seeds: {}){}",
                     outcome.replayed_prior_failures,
-                    prior_seeds.join(", ")
+                    prior_seeds.join(", "),
+                    tally
                 ),
             )?;
+        }
+        for cal in &outcome.provenance.calibration_runs {
+            if let (true, Some(reason)) = (keep, cal.aborted_reason.as_deref()) {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!("batch stopped: {reason} (run {})", cal.run_id),
+                )?;
+            }
         }
 
         if let Some(fail_rec) = first_failure {
@@ -1393,7 +1647,9 @@ fn write_unified_check_output_with_signature(
                     ),
                 )?;
             }
-            if keep {
+            if keep
+                && !rewind_cli_common::commands::zero_steps_explained_by_environment(&breakdown)
+            {
                 keep = write_line_ignoring_broken_pipe(
                     out,
                     format_args!(
@@ -1422,7 +1678,22 @@ fn write_unified_check_output_with_signature(
         }
 
         if keep {
-            keep = write_outcome_breakdown_diagnostics(&breakdown, out)?;
+            keep = write_outcome_breakdown_diagnostics(&breakdown, &outcome.batch.records, out)?;
+        }
+        if keep {
+            if let Some(cnf) =
+                rewind_core::triage::batch_class_not_found_target(&outcome.batch.records)
+            {
+                keep = write_line_ignoring_broken_pipe(out, format_args!("hint: {}", cnf.hint()))?;
+            }
+        }
+        for line in [coverage.uninstrumented_line(), coverage.degraded_line()]
+            .into_iter()
+            .flatten()
+        {
+            if keep {
+                keep = write_line_ignoring_broken_pipe(out, format_args!("warning: {line}"))?;
+            }
         }
         if keep {
             keep = write_unmanaged_threads_warning(outcome, out)?;
@@ -1890,7 +2161,7 @@ pub fn handle_where(args: &WhereArgs) -> Result<i32> {
 }
 
 pub fn handle_events_unified(args: &EventsArgs) -> Result<i32> {
-    let (store, rec, run_dir, store_dir) =
+    let (_store, rec, run_dir, store_dir) =
         resolve_store_for_run(&args.run_id, args.store.as_deref(), None)?;
 
     let kind_filter = match &args.kind {
@@ -1901,33 +2172,19 @@ pub fn handle_events_unified(args: &EventsArgs) -> Result<i32> {
         None => None,
     };
 
-    let (events, _) = store.read_run_events(&run_dir)?;
-    let filtered: Vec<CanonicalEvent> = events
-        .into_iter()
-        .filter(|ev| {
-            if let Some(from) = args.from {
-                if ev.step < from {
-                    return false;
-                }
-            }
-            if let Some(to) = args.to {
-                if ev.step > to {
-                    return false;
-                }
-            }
-            if let Some(ref tid) = args.thread {
-                if &ev.tid != tid {
-                    return false;
-                }
-            }
-            if let Some(kind) = kind_filter {
-                if ev.kind != kind {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
+    let keep = |ev: &CanonicalEvent| {
+        args.from.map_or(true, |from| ev.step >= from)
+            && args.to.map_or(true, |to| ev.step <= to)
+            && args.thread.as_ref().map_or(true, |tid| &ev.tid == tid)
+            && kind_filter.map_or(true, |kind| ev.kind == kind)
+    };
+    // Stream the log (same validation and errors as `read_run_events`), retaining only matches.
+    let mut filtered: Vec<CanonicalEvent> = Vec::new();
+    rewind_core::events::for_each_validated_event(&run_dir.join("events.jsonl"), |ev| {
+        if keep(&ev) {
+            filtered.push(ev);
+        }
+    })?;
 
     let focus_step = filtered
         .last()
@@ -2325,6 +2582,9 @@ fn finish_fork_sweep(
                 if bd.target_not_reached > 0 {
                     notes.push(format!("target_not_reached={}", bd.target_not_reached));
                 }
+                if bd.step_budget_exhausted > 0 {
+                    notes.push(format!("step_budget_exhausted={}", bd.step_budget_exhausted));
+                }
                 if !notes.is_empty() {
                     keep = write_line_ignoring_broken_pipe(
                         &mut out,
@@ -2378,6 +2638,59 @@ fn finish_fork_sweep(
         )
 }
 
+/// The original `check-build` request as a command line, with `seeds` (and, when given, the init
+/// script) replaced. Snapshot options are not repeated.
+fn check_build_retry_command(args: &CheckBuildArgs, seeds: u64, init_script: Option<&str>) -> String {
+    let mut parts: Vec<String> = vec!["rewind".into(), "check-build".into()];
+    if args.dir != Path::new(".") {
+        parts.push(format!("--dir {}", shell_quote_arg(&args.dir.to_string_lossy())));
+    }
+    parts.push(format!("--seeds {seeds}"));
+    if args.base_seed != 0 {
+        parts.push(format!("--base-seed {}", args.base_seed));
+    }
+    for f in &args.output_files {
+        parts.push(format!("--output-file {}", shell_quote_arg(f)));
+    }
+    for g in &args.gradle_args {
+        parts.push(format!("--gradle-arg={}", shell_quote_arg(g)));
+    }
+    for (on, flag) in [
+        (args.stop_on_conflict, "--stop-on-conflict"),
+        (args.pairwise, "--pairwise"),
+        (args.targeted, "--targeted"),
+        (args.parallel_clones, "--parallel-clones"),
+        (args.keep_stale_outputs, "--keep-stale-outputs"),
+        (args.vm_offline, "--vm-offline"),
+    ] {
+        if on {
+            parts.push(flag.to_string());
+        }
+    }
+    if let Some(j) = args.jobs {
+        parts.push(format!("--jobs {j}"));
+    }
+    if let Some(placeholder) = init_script {
+        parts.push(format!("--init-script {placeholder}"));
+    } else if let Some(p) = &args.init_script {
+        parts.push(format!("--init-script {}", shell_quote_arg(&p.to_string_lossy())));
+    } else if args.no_init_script {
+        parts.push("--no-init-script".to_string());
+    }
+    if let Some(v) = args.jdk_vendor.and_then(|v| v.to_possible_value()) {
+        parts.push(format!("--jdk-vendor {}", v.get_name()));
+    }
+    if let Some(v) = args.jdk_version {
+        parts.push(format!("--jdk-version {v}"));
+    }
+    if args.json {
+        parts.push("--json".to_string());
+    }
+    parts.push("--".to_string());
+    parts.extend(args.tasks.iter().map(|t| shell_quote_arg(t)));
+    parts.join(" ")
+}
+
 pub fn handle_check_build(args: &CheckBuildArgs) -> Result<i32> {
     if let Some(ver) = args.jdk_version {
         rewind_core::jdk_toolchain::validate_jdk_version(ver)?;
@@ -2388,37 +2701,88 @@ pub fn handle_check_build(args: &CheckBuildArgs) -> Result<i32> {
         .map(|v| rewind_core::jdk_toolchain::JdkVendor::from(v).as_str().to_string());
     snapshot.jdk_version = args.jdk_version;
 
-    let report = run_gradle_check_build(&GradleCheckBuildParams {
-        project_dir: args.dir.to_string_lossy().into_owned(),
-        tasks: args.tasks.clone(),
-        seeds: args.seeds,
-        base_seed: args.base_seed,
-        gradle_args: args.gradle_args.clone(),
-        output_files: args.output_files.clone(),
-        stop_on_conflict: Some(args.stop_on_conflict),
-        pairwise: args.pairwise,
-        parallel_clones: args.parallel_clones,
-        jobs: args.jobs,
-        snapshot,
-        vm_offline: args.vm_offline,
-        targeted: args.targeted,
-    })?;
+    // Without an explicit or installed init script, fall back to the copy embedded in this binary
+    // (core still prefers the build's own dev.rewind.jvm and any installed script over it).
+    let init_script_fallback = if args.no_init_script
+        || args.init_script.is_some()
+        || rewind_core::gradle::resolve_rewind_gradle_init_script().is_some()
+    {
+        None
+    } else {
+        match crate::skills::materialize_check_build_init_script(
+            &crate::skills::default_gradle_init_cache_root(),
+        ) {
+            Ok(p) => p.map(|p| p.to_string_lossy().into_owned()),
+            Err(err) => {
+                eprintln!("warning: could not extract the embedded rewind init script: {err:#}");
+                None
+            }
+        }
+    };
+
+    let options = CheckBuildOptions {
+        init_script: args
+            .init_script
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        no_init_script: args.no_init_script,
+        init_script_fallback,
+        keep_stale_outputs: args.keep_stale_outputs,
+    };
+    let report = run_gradle_check_build_with_options(
+        &GradleCheckBuildParams {
+            project_dir: args.dir.to_string_lossy().into_owned(),
+            tasks: args.tasks.clone(),
+            seeds: args.seeds,
+            base_seed: args.base_seed,
+            gradle_args: args.gradle_args.clone(),
+            output_files: args.output_files.clone(),
+            stop_on_conflict: Some(args.stop_on_conflict),
+            pairwise: args.pairwise,
+            parallel_clones: args.parallel_clones,
+            jobs: args.jobs,
+            snapshot,
+            vm_offline: args.vm_offline,
+            targeted: args.targeted,
+        },
+        &options,
+    )?;
 
     let dir_arg = if args.dir == Path::new(".") {
         String::new()
     } else {
         format!(" --dir {}", shell_quote_arg(&args.dir.to_string_lossy()))
     };
-    let task_list: Vec<String> = args.tasks.iter().map(|t| shell_quote_arg(t)).collect();
     let has_issue = report.failed > 0 || report.output_variants > 1;
-    let next = if has_issue {
-        vec![
-            format!("rewind diagnose{dir_arg}"),
-            format!(
-                "rewind check-build{dir_arg} --seeds 20 -- {}",
-                task_list.join(" ")
-            ),
-        ]
+    let unverified = matches!(
+        report.status,
+        CheckBuildStatus::NotVerified | CheckBuildStatus::HarnessError
+    );
+    let next = if report.status == CheckBuildStatus::NotVerified && !report.task_order_verified {
+        vec![check_build_retry_command(
+            args,
+            args.seeds,
+            Some("<rewind-init.gradle.kts>"),
+        )]
+    } else if report.status == CheckBuildStatus::NotVerified {
+        vec![check_build_retry_command(args, args.seeds, None)]
+    } else if has_issue {
+        let mut next: Vec<String> = report
+            .output_diffs
+            .iter()
+            .map(|d| {
+                format!(
+                    "rewind diff-artifacts {} {}",
+                    shell_quote_arg(&d.variant_a),
+                    shell_quote_arg(&d.variant_b)
+                )
+            })
+            .collect();
+        if next.is_empty() {
+            next.push(format!("rewind diagnose{dir_arg}"));
+        }
+        next.push(check_build_retry_command(args, args.seeds.max(20), None));
+        next
     } else {
         vec!["rewind ls".to_string()]
     };
@@ -2435,13 +2799,15 @@ pub fn handle_check_build(args: &CheckBuildArgs) -> Result<i32> {
         write_line_ignoring_broken_pipe(
             &mut out,
             format_args!(
-                "check-build: {}/{} seeds passed, {} failed, {} unique task orders, {} output variants ({} ms)",
+                "check-build [{}]: {}/{} seeds passed, {} failed, {} unique task orders, {} output variants ({} ms; plugin: {})",
+                report.status.as_str(),
                 report.passed,
                 report.total_seeds,
                 report.failed,
                 report.unique_task_orders,
                 report.output_variants,
-                report.total_duration_ms
+                report.total_duration_ms,
+                report.plugin_source
             ),
         )?;
         if !report.conflicting_task_pairs.is_empty() {
@@ -2453,12 +2819,50 @@ pub fn handle_check_build(args: &CheckBuildArgs) -> Result<i32> {
                 ),
             )?;
             for pair in &report.conflicting_task_pairs {
+                let shared = if pair.shared_paths.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [both touch {}]", pair.shared_paths.join(", "))
+                };
+                if report.failed == 0 {
+                    write_line_ignoring_broken_pipe(
+                        &mut out,
+                        format_args!(
+                            "  {} -> {} (variant A in {} seeds, variant B in {} seeds when reversed){shared}",
+                            pair.earlier_in_pass, pair.later_in_pass, pair.pass_count, pair.fail_count
+                        ),
+                    )?;
+                } else {
+                    write_line_ignoring_broken_pipe(
+                        &mut out,
+                        format_args!(
+                            "  {} -> {} (passed {}x, failed {}x when reversed){shared}",
+                            pair.earlier_in_pass, pair.later_in_pass, pair.pass_count, pair.fail_count
+                        ),
+                    )?;
+                }
+            }
+        }
+        for d in &report.output_diffs {
+            write_line_ignoring_broken_pipe(
+                &mut out,
+                format_args!(
+                    "output {}: seeds {:?} vs {:?}{} [{}]",
+                    d.path,
+                    d.seeds_a,
+                    d.seeds_b,
+                    if d.same_order_differs {
+                        " (same task order, different bytes)"
+                    } else {
+                        ""
+                    },
+                    d.categories.join(", ")
+                ),
+            )?;
+            for e in &d.entries {
                 write_line_ignoring_broken_pipe(
                     &mut out,
-                    format_args!(
-                        "  {} -> {} (passed {}x, failed {}x when reversed)",
-                        pair.earlier_in_pass, pair.later_in_pass, pair.pass_count, pair.fail_count
-                    ),
+                    format_args!("  {} {}: {}", e.kind, e.path, e.detail),
                 )?;
             }
         }
@@ -2467,7 +2871,13 @@ pub fn handle_check_build(args: &CheckBuildArgs) -> Result<i32> {
     }
     flush_ignoring_broken_pipe(&mut out)?;
 
-    Ok(if has_issue { 1 } else { 0 })
+    Ok(if unverified {
+        2
+    } else if has_issue {
+        1
+    } else {
+        0
+    })
 }
 
 pub fn handle_ls_unified(args: &LsArgs) -> Result<i32> {
@@ -2746,6 +3156,61 @@ mod tests {
         assert!(!defaults.args.targeted);
         assert!(!defaults.args.parallel_clones);
         assert_eq!(defaults.args.jobs, None);
+        assert!(!defaults.args.keep_stale_outputs);
+        assert!(!defaults.args.no_init_script);
+        assert!(defaults.args.init_script.is_none());
+    }
+
+    #[test]
+    fn check_build_retry_command_keeps_original_options() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: CheckBuildArgs,
+        }
+
+        let argv = [
+            "check-build",
+            "--dir",
+            "/tmp/my proj",
+            "--seeds",
+            "4",
+            "--output-file",
+            "build/libs/app.jar",
+            "--gradle-arg=-I",
+            "--gradle-arg=/x/init.gradle",
+            "--keep-stale-outputs",
+            "--no-init-script",
+            "--",
+            "pack",
+        ];
+        let parsed = Wrap::try_parse_from(argv).unwrap();
+        assert!(parsed.args.keep_stale_outputs && parsed.args.no_init_script);
+        let cmd = check_build_retry_command(&parsed.args, 20, None);
+        assert_eq!(
+            cmd,
+            "rewind check-build --dir '/tmp/my proj' --seeds 20 --output-file build/libs/app.jar --gradle-arg=-I --gradle-arg=/x/init.gradle --keep-stale-outputs --no-init-script -- pack"
+        );
+        // The command parses back to the same request with only the seed budget changed.
+        let words: Vec<String> = vec![
+            "check-build", "--dir", "/tmp/my proj", "--seeds", "20", "--output-file",
+            "build/libs/app.jar", "--gradle-arg=-I", "--gradle-arg=/x/init.gradle",
+            "--keep-stale-outputs", "--no-init-script", "--", "pack",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let again = Wrap::try_parse_from(words).unwrap();
+        assert_eq!(again.args.gradle_args, parsed.args.gradle_args);
+        assert_eq!(again.args.output_files, parsed.args.output_files);
+        assert_eq!(again.args.seeds, 20);
+
+        let with_script = check_build_retry_command(&parsed.args, 4, Some("<rewind-init.gradle.kts>"));
+        assert!(with_script.contains("--init-script <rewind-init.gradle.kts>"));
+        assert!(!with_script.contains("--no-init-script"));
+        assert!(Wrap::try_parse_from(["check-build", "--init-script", "a", "--no-init-script"]).is_err());
     }
 
     #[test]
@@ -2857,6 +3322,44 @@ mod tests {
     }
 
     #[test]
+    fn unified_check_check_build_and_repro_reject_zero_seeds() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct CheckWrap {
+            #[command(flatten)]
+            args: UnifiedCheckArgs,
+        }
+        #[derive(Parser)]
+        struct BuildWrap {
+            #[command(flatten)]
+            args: CheckBuildArgs,
+        }
+        #[derive(Parser)]
+        struct ReproWrap {
+            #[command(flatten)]
+            args: crate::repro_cmd::ReproArgs,
+        }
+
+        let err = CheckWrap::try_parse_from(["check", "--seeds", "0", "--", "a.B#c"])
+            .err()
+            .expect("check --seeds 0 must be rejected");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert_eq!(err.exit_code(), 2);
+        let err = BuildWrap::try_parse_from(["check-build", "--seeds", "0"])
+            .err()
+            .expect("check-build --seeds 0 must be rejected");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        let err = ReproWrap::try_parse_from(["repro", "--last", "--seeds", "0"])
+            .err()
+            .expect("repro --seeds 0 must be rejected");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+
+        let ok = CheckWrap::try_parse_from(["check", "--seeds", "1", "--", "a.B#c"]).unwrap();
+        assert_eq!(ok.args.check.seeds, 1);
+    }
+
+    #[test]
     fn diagnose_args_parses_log_flag() {
         use clap::Parser;
 
@@ -2965,11 +3468,13 @@ mod tests {
             recommended_verify_seeds: None,
             replayed_prior_failures: 0,
             replayed_prior_seeds: Vec::new(),
+            provenance: Default::default(),
             unmanaged_threads_observed: 0,
             unmanaged_thread_names: Vec::new(),
             analysis: None,
             exhaustive: Some(ExhaustiveReport {
                 max_preemptions: 1,
+                max_runs: 256,
                 explored: 5,
                 pruned_equivalent: 2,
                 pruned_equivalent_schedules: 0,
@@ -2982,6 +3487,7 @@ mod tests {
                 records: Vec::new(),
                 retained_passing: Vec::new(),
                 failed_runs: Vec::new(),
+                coverage_gaps: Vec::new(),
             }),
             guided: Some(GuidedReport {
                 total_schedules: 4,
@@ -3158,6 +3664,7 @@ mod tests {
             recommended_verify_seeds: None,
             replayed_prior_failures: 0,
             replayed_prior_seeds: Vec::new(),
+            provenance: Default::default(),
             unmanaged_threads_observed: 0,
             unmanaged_thread_names: Vec::new(),
             analysis: None,
@@ -3230,6 +3737,7 @@ mod tests {
             recommended_verify_seeds: None,
             replayed_prior_failures: 0,
             replayed_prior_seeds: Vec::new(),
+            provenance: Default::default(),
             unmanaged_threads_observed: 0,
             unmanaged_thread_names: Vec::new(),
             analysis: None,
@@ -3278,6 +3786,7 @@ mod tests {
             recommended_verify_seeds: None,
             replayed_prior_failures: 0,
             replayed_prior_seeds: Vec::new(),
+            provenance: Default::default(),
             unmanaged_threads_observed: 2,
             unmanaged_thread_names: vec!["native-pool-1".to_string()],
             analysis: None,
@@ -3325,6 +3834,7 @@ mod tests {
             recommended_verify_seeds: Some(299),
             replayed_prior_failures: 1,
             replayed_prior_seeds: vec![7],
+            provenance: Default::default(),
             unmanaged_threads_observed: 0,
             unmanaged_thread_names: Vec::new(),
             analysis: Some(AnalysisResult {
@@ -3359,7 +3869,7 @@ mod tests {
         )
         .unwrap();
         let leak_str = String::from_utf8(leak_txt).unwrap();
-        assert!(leak_str.contains("replayed 1 previously failing (seed, strategy) pair(s) first (seeds: 7)"));
+        assert!(leak_str.contains("re-ran 1 previously failing (seed, strategy) pair(s) first (seeds: 7)"));
         assert!(leak_str.contains("warning: 24/24 forks at step 0 failed"));
         assert!(leak_str.contains("recommended verify seeds (95% CI): 299"));
     }
@@ -3420,6 +3930,7 @@ mod tests {
             recommended_verify_seeds: None,
             replayed_prior_failures: 0,
             replayed_prior_seeds: Vec::new(),
+            provenance: Default::default(),
             unmanaged_threads_observed: 0,
             unmanaged_thread_names: Vec::new(),
             analysis: None,
@@ -3454,6 +3965,88 @@ mod tests {
         assert_eq!(val["outcomeBreakdown"]["environmentFailure"], 1);
         assert_eq!(val["outcomeBreakdown"]["instrumentationAbort"], 1);
         assert_eq!(val["whyNoRepro"]["diagnostics"].as_array().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn unified_check_class_not_found_target_prints_hint_and_classpath_next_pointers() {
+        use rewind_core::runner::CheckBatchResult;
+        use rewind_core::schema::BlockerInfo;
+        use rewind_core::store::RunStore;
+        use rewind_core::why_no_repro::build_why_no_repro_from_batch;
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let target = "com.example.NopeTest#x";
+        let records: Vec<RunRecord> = (0..2)
+            .map(|i| {
+                let mut r = make_test_record(&format!("cnf_{i:04}"), i, RunStatus::Fail, 0);
+                r.runtime = RuntimeKind::Jvm;
+                r.target = target.to_string();
+                r.target_reached = Some(false);
+                r.first_blocker = Some(BlockerInfo {
+                    phase: "setup".to_string(),
+                    class_name: Some("com.example.NopeTest".to_string()),
+                    exception_type: Some("java.lang.ClassNotFoundException".to_string()),
+                    message: "com.example.NopeTest".to_string(),
+                    stack_top: None,
+                });
+                r
+            })
+            .collect();
+        let breakdown = OutcomeBreakdown::from_records(&records);
+        assert_eq!(breakdown.target_not_reached, 2);
+        let why = build_why_no_repro_from_batch(&store, &records, &breakdown, target, None);
+        let outcome = CheckOutcome {
+            batch: CheckBatchResult {
+                records,
+                retained_passing: Vec::new(),
+                failed_runs: Vec::new(),
+            },
+            harness_error_runs: Vec::new(),
+            outcome_breakdown: breakdown,
+            distinct_schedules: 1,
+            zero_step_runs: 2,
+            confidence_bound_95: None,
+            recommended_verify_seeds: None,
+            replayed_prior_failures: 0,
+            replayed_prior_seeds: Vec::new(),
+            provenance: Default::default(),
+            unmanaged_threads_observed: 0,
+            unmanaged_thread_names: Vec::new(),
+            analysis: None,
+            exhaustive: None,
+            guided: None,
+            clustering: None,
+            why_no_repro: Some(why),
+            target: target.to_string(),
+        };
+
+        let next = build_check_next_pointers(&outcome, None);
+        assert!(next[0].contains("Compile the test classes"), "{next:?}");
+        assert!(next.iter().any(|c| c.contains("--gradle-task :<module>:test")));
+        assert!(next.iter().any(|c| c.contains("--cp <classpath> --junit")));
+        assert!(next.last().unwrap().starts_with("rewind triage -- "), "{next:?}");
+        assert!(!next.iter().any(|c| c.starts_with("rewind why-no-repro") || c.starts_with("rewind ls")));
+
+        let mut txt_buf = Vec::new();
+        write_unified_check_output(&outcome, RuntimeKind::Jvm, &next, false, &mut txt_buf).unwrap();
+        let txt = String::from_utf8(txt_buf).unwrap();
+        assert!(
+            txt.contains("hint: target class com.example.NopeTest is not on the resolved classpath ("),
+            "txt={txt}"
+        );
+        assert!(!txt.contains("next: rewind why-no-repro"), "txt={txt}");
+
+        let mut json_buf = Vec::new();
+        write_unified_check_output(&outcome, RuntimeKind::Jvm, &next, true, &mut json_buf).unwrap();
+        let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        let json_next: Vec<String> = val["next"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(json_next, next);
     }
 
     #[test]
@@ -3851,6 +4444,7 @@ mod tests {
             recommended_verify_seeds: None,
             replayed_prior_failures: 0,
             replayed_prior_seeds: Vec::new(),
+            provenance: Default::default(),
             unmanaged_threads_observed: 0,
             unmanaged_thread_names: Vec::new(),
             analysis: None,
@@ -3966,6 +4560,7 @@ mod tests {
             recommended_verify_seeds: None,
             replayed_prior_failures: 0,
             replayed_prior_seeds: Vec::new(),
+            provenance: Default::default(),
             unmanaged_threads_observed: 0,
             unmanaged_thread_names: Vec::new(),
             analysis: None,
@@ -4082,6 +4677,7 @@ mod tests {
             recommended_verify_seeds: None,
             replayed_prior_failures: 0,
             replayed_prior_seeds: Vec::new(),
+            provenance: Default::default(),
             unmanaged_threads_observed: 0,
             unmanaged_thread_names: Vec::new(),
             analysis: None,

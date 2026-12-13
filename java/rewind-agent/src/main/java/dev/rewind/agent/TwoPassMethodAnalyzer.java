@@ -182,6 +182,14 @@ public final class TwoPassMethodAnalyzer {
         public final Set<String> localEffectivelyFinalFields;
         public final Map<String, MethodAnalysis> methods;
         public final boolean canUseComputeMaxs;
+        /**
+         * JDK owner (internal name) -> constructor descriptors this class invokes on it, through
+         * {@code INVOKESPECIAL <init>} (including super-constructor calls) or {@code H_NEWINVOKESPECIAL} handles.
+         * Read before any instruction is emitted so a type substitution can be decided once for the whole class.
+         */
+        public final Map<String, Set<String>> jdkConstructorUses;
+        /** Owners whose substitution is skipped in this class; computed once by the transformer (retries reuse it). */
+        volatile Set<String> skippedSubstitutions;
 
         ClassAnalysis(
                 String className,
@@ -189,10 +197,22 @@ public final class TwoPassMethodAnalyzer {
                 Map<String, MethodAnalysis> methods,
                 boolean canUseComputeMaxs
         ) {
+            this(className, localEffectivelyFinalFields, methods, canUseComputeMaxs,
+                    Collections.<String, Set<String>>emptyMap());
+        }
+
+        ClassAnalysis(
+                String className,
+                Set<String> localEffectivelyFinalFields,
+                Map<String, MethodAnalysis> methods,
+                boolean canUseComputeMaxs,
+                Map<String, Set<String>> jdkConstructorUses
+        ) {
             this.className = className;
             this.localEffectivelyFinalFields = localEffectivelyFinalFields;
             this.methods = methods;
             this.canUseComputeMaxs = canUseComputeMaxs;
+            this.jdkConstructorUses = jdkConstructorUses;
         }
 
         public boolean isLocalEffectivelyFinal(String fieldName) {
@@ -223,6 +243,8 @@ public final class TwoPassMethodAnalyzer {
         public final Set<Integer> nonEscapingCollectionInsnIndices;
         public final Set<Integer> timeTaintedLcmpIndices;
         public final Set<Integer> syncFreeLoopBackEdgeIndices;
+        /** Enter/exit pairing of MONITORENTER/MONITOREXIT sites, or null when the method has none. */
+        MonitorPairingAnalyzer.Result monitorPairing;
 
         MethodAnalysis(
                 String name,
@@ -353,8 +375,56 @@ public final class TwoPassMethodAnalyzer {
                 className,
                 Collections.unmodifiableSet(localEfFields),
                 Collections.unmodifiableMap(methodResults),
-                canComputeMaxs
+                canComputeMaxs,
+                collectJdkConstructorUses(classNode)
         );
+    }
+
+    /** See {@link ClassAnalysis#jdkConstructorUses}. */
+    static Map<String, Set<String>> collectJdkConstructorUses(ClassNode classNode) {
+        Map<String, Set<String>> uses = new HashMap<>();
+        if (classNode.methods == null) {
+            return uses;
+        }
+        for (MethodNode m : classNode.methods) {
+            if (m == null || m.instructions == null) {
+                continue;
+            }
+            for (AbstractInsnNode insn = m.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+                if (insn instanceof MethodInsnNode) {
+                    MethodInsnNode mi = (MethodInsnNode) insn;
+                    if (mi.getOpcode() == Opcodes.INVOKESPECIAL && "<init>".equals(mi.name)) {
+                        addJdkConstructorUse(uses, mi.owner, mi.desc);
+                    }
+                } else if (insn instanceof InvokeDynamicInsnNode) {
+                    Object[] args = ((InvokeDynamicInsnNode) insn).bsmArgs;
+                    if (args == null) {
+                        continue;
+                    }
+                    for (Object arg : args) {
+                        if (arg instanceof Handle) {
+                            Handle h = (Handle) arg;
+                            if (h.getTag() == Opcodes.H_NEWINVOKESPECIAL && "<init>".equals(h.getName())) {
+                                addJdkConstructorUse(uses, h.getOwner(), h.getDesc());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return uses;
+    }
+
+    private static void addJdkConstructorUse(Map<String, Set<String>> uses, String owner, String desc) {
+        if (owner == null || desc == null || !owner.startsWith("java/")) {
+            return;
+        }
+        Set<String> descs = uses.get(owner);
+        if (descs == null) {
+            descs = new HashSet<>();
+            uses.put(owner, descs);
+        }
+        descs.add(desc);
     }
 
     private static Set<String> detectLocalEffectivelyFinalFields(
@@ -1490,6 +1560,7 @@ public final class TwoPassMethodAnalyzer {
                 Collections.unmodifiableSet(timeTaintedLcmps),
                 Collections.unmodifiableSet(syncFreeLoopBackEdges)
         );
+        analysis.monitorPairing = MonitorPairingAnalyzer.analyze(m, insns, labelToOrdinal);
         return new MethodAnalysisResult(analysis, methodAllowsComputeMaxs);
     }
 

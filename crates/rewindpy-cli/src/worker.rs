@@ -201,6 +201,7 @@ impl ProbeOutcome {
             valid_completion: None,
             first_blocker: None,
             fault_telemetry: None,
+            instrumentation_gaps: None,
         }
     }
 
@@ -464,6 +465,83 @@ impl WorkerAdapter for PythonWorker {
         }
         Ok(Some(cmd))
     }
+
+    /// Interpreter, module, env overrides (PYTHONPATH, venv, TZ/LC_ALL, stacklets, surgical),
+    /// cwd, plus a digest of the rewindpy sources the worker will import (they live outside the
+    /// project tree hashed into `inputs_hash`).
+    fn launch_fingerprint(&self, req: &RunRequest) -> String {
+        let cmd = self.build_module_command(req, "rewindpy.worker");
+        let rewindpy = rewindpy_sources_digest(self);
+        rewind_core::runner::worker_command_fingerprint(
+            &cmd,
+            &[
+                "python",
+                if self.has_rewindpy { "has" } else { "no" },
+                rewindpy.as_str(),
+            ],
+        )
+    }
+}
+
+/// Digest of every `rewindpy/**/*.py` visible through the worker's PYTHONPATH entries or venv
+/// site-packages, memoized per process (sources do not change under a running CLI).
+fn rewindpy_sources_digest(worker: &PythonWorker) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static MEMO: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+
+    let mut roots: Vec<PathBuf> = worker
+        .pythonpath_entries
+        .iter()
+        .map(|p| p.join("rewindpy"))
+        .collect();
+    if let Some(venv) = &worker.venv_dir {
+        for lib in ["lib", "Lib"] {
+            if let Ok(rd) = fs::read_dir(venv.join(lib)) {
+                for e in rd.flatten() {
+                    roots.push(e.path().join("site-packages").join("rewindpy"));
+                }
+            }
+            roots.push(venv.join(lib).join("site-packages").join("rewindpy"));
+        }
+    }
+    let mut out = String::new();
+    for root in roots.into_iter().filter(|r| r.is_dir()) {
+        let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(d) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&root) {
+            let _ = write!(out, "{}={d};", root.display());
+            continue;
+        }
+        let mut files = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if p.file_name().is_some_and(|n| n != "__pycache__") {
+                        stack.push(p);
+                    }
+                } else if p.extension().is_some_and(|x| x == "py") {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        let mut manifest = Vec::new();
+        for f in files {
+            manifest.extend_from_slice(f.strip_prefix(&root).unwrap_or(&f).to_string_lossy().as_bytes());
+            manifest.push(0);
+            let bytes = fs::read(&f).unwrap_or_default();
+            manifest.extend_from_slice(rewind_core::hash::sha256_hex(&bytes).as_bytes());
+            manifest.push(0);
+        }
+        let d = rewind_core::hash::sha256_hex(&manifest);
+        memo.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(root.clone(), d.clone());
+        let _ = write!(out, "{}={d};", root.display());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -576,6 +654,32 @@ mod tests {
             snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
             no_warm_pool: false,
         }
+    }
+
+    #[test]
+    fn cache_launch_fingerprint_tracks_interpreter_cwd_and_rewindpy_sources() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let req = sample_req();
+        let root = env::temp_dir().join(format!("rewind-py-fp-{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        for (dir, body) in [(&a, "X = 1\n"), (&b, "X = 2\n")] {
+            fs::create_dir_all(dir.join("rewindpy")).unwrap();
+            fs::write(dir.join("rewindpy/__init__.py"), body).unwrap();
+        }
+        let with_a = sample_worker(vec![a.clone()]);
+        let fp = with_a.launch_fingerprint(&req);
+        assert_eq!(fp, with_a.launch_fingerprint(&req));
+        assert_ne!(fp, sample_worker(vec![b.clone()]).launch_fingerprint(&req), "rewindpy sources");
+        let mut cwd = with_a.clone();
+        cwd.project_root = PathBuf::from("/tmp/other");
+        assert_ne!(fp, cwd.launch_fingerprint(&req), "cwd");
+        let mut exe = with_a.clone();
+        exe.python_exe = PathBuf::from("/usr/bin/python3");
+        assert_ne!(fp, exe.launch_fingerprint(&req), "interpreter");
+        let mut surgical = with_a.clone();
+        surgical.surgical = true;
+        assert_ne!(fp, surgical.launch_fingerprint(&req), "surgical env");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -43,6 +43,15 @@ import java.util.concurrent.atomic.AtomicReference;
 final class JUnitPlatformInvoker {
     private JUnitPlatformInvoker() {}
 
+    /** ABORTED (assumption failure) is a skip, not an executed test. */
+    static void countFinished(TestExecutionResult result) {
+        if (result.getStatus() == TestExecutionResult.Status.ABORTED) {
+            TestRunCounts.skipped();
+        } else {
+            TestRunCounts.executed();
+        }
+    }
+
     static boolean tryRun(Class<?> clazz, String methodName) throws Throwable {
         return tryRun(clazz, methodName, null, false);
     }
@@ -233,6 +242,7 @@ final class JUnitPlatformInvoker {
                 if (testDescriptor.isTest()
                         || (testDescriptor.isContainer() && testDescriptor.getParent().isPresent())) {
                     executedOrSkipped.incrementAndGet();
+                    TestRunCounts.skipped();
                 }
             }
 
@@ -246,6 +256,7 @@ final class JUnitPlatformInvoker {
                         : null;
                 if (testDescriptor.isTest()) {
                     executedOrSkipped.incrementAndGet();
+                    countFinished(testExecutionResult);
                 }
                 if (testExecutionResult.getStatus() == TestExecutionResult.Status.FAILED) {
                     Throwable err = testExecutionResult.getThrowable()
@@ -391,6 +402,7 @@ final class JUnitPlatformInvoker {
                     if (testIdentifier.isTest()
                             || (testIdentifier.isContainer() && testIdentifier.getParentId().isPresent())) {
                         executedOrSkipped.incrementAndGet();
+                        TestRunCounts.skipped();
                     }
                 }
 
@@ -406,6 +418,7 @@ final class JUnitPlatformInvoker {
                             : null;
                     if (testIdentifier.isTest()) {
                         executedOrSkipped.incrementAndGet();
+                        countFinished(testExecutionResult);
                     }
                     if (testExecutionResult.getStatus() == TestExecutionResult.Status.FAILED) {
                         Throwable err = testExecutionResult.getThrowable()

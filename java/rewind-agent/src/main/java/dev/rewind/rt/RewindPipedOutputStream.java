@@ -11,7 +11,8 @@ import java.io.PipedOutputStream;
  */
 public class RewindPipedOutputStream extends PipedOutputStream {
 
-    private final RewindReentrantLock opLock = new RewindReentrantLock(false, true);
+    // A2:JMM-11: connect/flush bookkeeping only; data publication is modelled in RewindPipedInputStream.
+    private final RewindReentrantLock opLock = new RewindReentrantLock(false, true, false);
     private RewindPipedInputStream coopSink = null;
     private boolean fallbackConnected = false;
 

@@ -31,6 +31,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PerfAndWarmRuntimeTest {
@@ -761,70 +762,254 @@ class PerfAndWarmRuntimeTest {
         assertTrue(flagsJson.contains("\"hadExternalIo\":true"));
     }
 
-    // ---- 5. RewindCleaner Deterministic Step-Boundary Enqueueing ----
+    // ---- 5. RewindCleaner: no GC-timing-driven work inside a session (A2:MR-01, A2:MR-02, A1:MR-03) ----
 
-    private static void registerUnreachableCleanables(
-            Cleaner cleaner, int count, List<String> order, AtomicInteger ranCount) {
-        for (int i = 0; i < count; i++) {
-            final String label = "c" + i;
-            Object ephemeral = new Object();
-            RewindCleaner.register(cleaner, ephemeral, () -> {
-                order.add(label);
-                ranCount.incrementAndGet();
-            });
-            Reference.reachabilityFence(ephemeral);
+    private static void registerUnreachable(Cleaner cleaner, Runnable action) {
+        Object ephemeral = new Object();
+        RewindCleaner.register(cleaner, ephemeral, action);
+        Reference.reachabilityFence(ephemeral);
+    }
+
+    /** Real collector activity invisible to every rewind hook: garbage plus a reflective System.gc(). */
+    private static void forceRealGc() throws Exception {
+        java.lang.reflect.Method gc = System.class.getMethod("gc");
+        for (int i = 0; i < 3; i++) {
+            byte[][] garbage = new byte[64][];
+            for (int j = 0; j < garbage.length; j++) {
+                garbage[j] = new byte[16 * 1024];
+            }
+            assertEquals(64, garbage.length);
+            gc.invoke(null);
         }
     }
 
-    @Test
-    void rewindCleanerExplicitCleanAndGcStepBoundaryExecution(@TempDir Path dir) throws Exception {
-        RewindScheduler.SessionConfig cfg = newConfig(dir.resolve("cleaner"), 55L);
+    private static List<String> eventSignature(Path runDir) throws IOException {
+        List<String> out = new ArrayList<>();
+        for (EventLog.CanonicalEvent ev : EventLog.readAll(runDir.resolve("events.jsonl"))) {
+            out.add(ev.step + "|" + ev.t + "|" + ev.tid + "|" + ev.kind + "|" + ev.op + "|" + ev.loc
+                    + "|" + ev.res + "|" + ev.detail);
+        }
+        return out;
+    }
+
+    private static long countDetail(Path runDir, String detail) throws IOException {
+        return EventLog.readAll(runDir.resolve("events.jsonl")).stream()
+                .filter(ev -> detail.equals(ev.detail))
+                .count();
+    }
+
+    private static RewindScheduler.SessionConfig cleanerConfig(Path runDir, long seed) {
+        RewindScheduler.SessionConfig cfg = newConfig(runDir, seed);
         cfg.unmanagedBlockMs = 0L;
-        SessionOutcome out = runSession(cfg, sched -> {
+        cfg.stepCostNs = 1_000L; // disables the single-thread fast path so every hook emits an event
+        return cfg;
+    }
+
+    private static void awaitLateCleanerIdle() throws Exception {
+        for (int i = 0; i < 200 && !RewindCleaner.lateActionsIdle(); i++) {
+            Thread.onSpinWait();
+            Thread.yield();
+        }
+    }
+
+    /** (a) Real GC activity mid-session changes neither the events nor eventHash; no action runs in-session. */
+    @Test
+    void rewindCleanerRealGcActivityDoesNotChangeSessionExecution(@TempDir Path dir) throws Exception {
+        String[] hashes = new String[2];
+        List<List<String>> sigs = new ArrayList<>();
+        for (int variant = 0; variant < 2; variant++) {
+            boolean gcActivity = variant == 1;
+            AtomicInteger ran = new AtomicInteger();
+            AtomicInteger ranInSession = new AtomicInteger(-1);
+            Path runDir = dir.resolve(gcActivity ? "with-gc" : "no-gc");
+            SessionOutcome out = runSession(cleanerConfig(runDir, 91L), sched -> {
+                Cleaner cleaner = RewindCleaner.create();
+                for (int k = 0; k < 4; k++) {
+                    registerUnreachable(cleaner, () -> {
+                        ran.incrementAndGet();
+                        RewindHooks.onObservationPoint("cleanup.gc", "CleanerBody.java", 1);
+                    });
+                }
+                for (int i = 0; i < 120; i++) {
+                    sched.checkStep("CleanerBody.java:" + (10 + (i % 5)), "line");
+                    if (gcActivity && i % 20 == 0) {
+                        forceRealGc();
+                    }
+                }
+                ranInSession.set(ran.get());
+            });
+            assertNull(out.error, String.valueOf(out.error));
+            assertEquals("pass", out.result.status);
+            assertEquals(0, ranInSession.get(), "no cleanup action may run in-session without an explicit request");
+            assertEquals(0L, countDetail(runDir, "cleanup.gc"));
+            hashes[variant] = out.result.eventHash;
+            sigs.add(eventSignature(runDir));
+        }
+        assertEquals(sigs.get(0), sigs.get(1));
+        assertEquals(hashes[0], hashes[1]);
+        awaitLateCleanerIdle();
+    }
+
+    /** (b) Explicit clean() runs exactly once, in-session on the calling thread; the real cleaner never reruns it. */
+    @Test
+    void rewindCleanerExplicitCleanRunsOnceInSessionAndNeverAgain(@TempDir Path dir) throws Exception {
+        AtomicInteger runs = new AtomicInteger();
+        String[] hashes = new String[2];
+        for (int rep = 0; rep < 2; rep++) {
+            Path runDir = dir.resolve("explicit-" + rep);
+            Thread sessionThread = Thread.currentThread();
+            AtomicReference<Thread> ranOn = new AtomicReference<>();
+            AtomicInteger runsInBody = new AtomicInteger(-1);
+            AtomicInteger polledAfterGc = new AtomicInteger(-1);
+            SessionOutcome out = runSession(cleanerConfig(runDir, 92L), sched -> {
+                Cleaner cleaner = RewindCleaner.create();
+                Object kept = new Object();
+                Cleaner.Cleanable cleanable = RewindCleaner.register(cleaner, kept, () -> {
+                    runs.incrementAndGet();
+                    ranOn.set(Thread.currentThread());
+                    RewindHooks.onObservationPoint("cleanup.explicit", "CleanerBody.java", 3);
+                });
+                sched.checkStep("CleanerBody.java:30", "line");
+                int before = runs.get();
+                cleanable.clean();
+                cleanable.clean();
+                runsInBody.set(runs.get() - before);
+                Reference.reachabilityFence(kept);
+                forceRealGc();
+                polledAfterGc.set(RewindCleaner.pollAfterCollection());
+                sched.checkStep("CleanerBody.java:31", "line");
+            });
+            assertNull(out.error, String.valueOf(out.error));
+            assertEquals("pass", out.result.status);
+            assertEquals(1, runsInBody.get());
+            assertEquals(0, polledAfterGc.get());
+            assertSame(sessionThread, ranOn.get());
+            assertEquals(1L, countDetail(runDir, "cleanup.explicit"));
+            hashes[rep] = out.result.eventHash;
+        }
+        assertEquals(hashes[0], hashes[1]);
+        forceRealGc();
+        awaitLateCleanerIdle();
+        assertEquals(2, runs.get(), "the real cleaner must never run an explicitly cleaned action again");
+    }
+
+    /** (c) A cleanable left pending at session end runs later on a bypassed thread and is invisible to the next session. */
+    @Test
+    void rewindCleanerLateActionNeverEntersLaterSession(@TempDir Path dir) throws Exception {
+        CountDownLatch session2Started = new CountDownLatch(1);
+        CountDownLatch lateRan = new CountDownLatch(1);
+        AtomicReference<String> lateThread = new AtomicReference<>();
+        AtomicInteger lateRuns = new AtomicInteger();
+        SessionOutcome s1 = runSession(cleanerConfig(dir.resolve("s1"), 93L), sched -> {
             Cleaner cleaner = RewindCleaner.create();
-            AtomicInteger explicitRuns = new AtomicInteger(0);
-            Object kept = new Object();
-            Cleaner.Cleanable explicitCleanable = RewindCleaner.register(
-                    cleaner, kept, explicitRuns::incrementAndGet);
-
-            // Explicit clean() runs once and is not re-executed by subsequent clean() or pollAtStepBoundary
-            explicitCleanable.clean();
-            explicitCleanable.clean();
-            assertEquals(1, explicitRuns.get());
-
-            SplitMix64 rng = new SplitMix64(12345L);
-            RewindCleaner.pollAtStepBoundary(rng);
-            assertEquals(1, explicitRuns.get());
-            Reference.reachabilityFence(kept);
-
-            // Unreachable referents + GC allocation pressure + deterministic step-boundary polling
-            List<String> order = Collections.synchronizedList(new ArrayList<>());
-            AtomicInteger gcRuns = new AtomicInteger(0);
-            registerUnreachableCleanables(cleaner, 4, order, gcRuns);
-            assertTrue(RewindCleaner.hasRegisteredCleanables());
-
-            int polledCount = 0;
-            for (int round = 0; round < 60 && gcRuns.get() < 4; round++) {
-                System.gc();
-                byte[] pressure = new byte[256 * 1024];
-                assertEquals(256 * 1024, pressure.length);
-                Thread.sleep(15L);
-                polledCount += RewindCleaner.pollAtStepBoundary(rng);
-            }
-
-            assertEquals(4, gcRuns.get());
-            assertEquals(4, polledCount);
-            assertEquals(4, order.size());
-            assertTrue(order.contains("c0"));
-            assertTrue(order.contains("c1"));
-            assertTrue(order.contains("c2"));
-            assertTrue(order.contains("c3"));
-
-            // No duplicate invocations on subsequent polls
-            assertEquals(0, RewindCleaner.pollAtStepBoundary(rng));
-            assertEquals(4, gcRuns.get());
+            registerUnreachable(cleaner, () -> {
+                try {
+                    session2Started.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                lateRuns.incrementAndGet();
+                lateThread.set(Thread.currentThread().getName());
+                RewindHooks.onObservationPoint("cleanup.late", "LateBody.java", 1);
+                RewindHooks.onStep("LateBody", "LateBody.java", 2, "line");
+                lateRan.countDown();
+            });
+            sched.checkStep("CleanerBody.java:40", "line");
         });
-        assertEquals("pass", out.result.status);
+        assertNull(s1.error, String.valueOf(s1.error));
+        assertEquals("pass", s1.result.status);
+        assertEquals(0, lateRuns.get(), "the pending action must not run inside its own session");
+
+        boolean[] waitForLate = {true, false};
+        String[] hashes = new String[2];
+        for (int variant = 0; variant < 2; variant++) {
+            boolean withLate = waitForLate[variant];
+            Path runDir = dir.resolve(withLate ? "s2" : "s2-control");
+            SessionOutcome s2 = runSession(cleanerConfig(runDir, 94L), sched -> {
+                sched.checkStep("Session2.java:1", "line");
+                if (withLate) {
+                    session2Started.countDown();
+                    // The referent's collection is real GC work; bounded wait for the cleaner to hand it over.
+                    for (int attempt = 0; attempt < 100 && !lateRan.await(50, TimeUnit.MILLISECONDS); attempt++) {
+                        forceRealGc();
+                    }
+                    assertEquals(0L, lateRan.getCount(), "late cleaner action never ran");
+                }
+                for (int i = 0; i < 20; i++) {
+                    sched.checkStep("Session2.java:" + (2 + (i % 4)), "line");
+                }
+            });
+            assertNull(s2.error, String.valueOf(s2.error));
+            assertEquals("pass", s2.result.status);
+            assertEquals(0, s2.result.unmanagedThreadsObserved);
+            assertEquals(0L, countDetail(runDir, "cleanup.late"));
+            hashes[variant] = s2.result.eventHash;
+        }
+        assertEquals(1, lateRuns.get());
+        assertEquals("rewind-cleaner-late", lateThread.get());
+        assertEquals(hashes[1], hashes[0], "a previous session's cleaner must not change the next session's log");
+        awaitLateCleanerIdle();
+    }
+
+    private static SessionBody gcChaosCleanerBody(boolean extraGc, List<String> order, AtomicReference<Thread> ranOn) {
+        return sched -> {
+            Cleaner cleaner = RewindCleaner.create();
+            int[] iter = new int[1];
+            for (int k = 0; k < 3; k++) {
+                String label = "c" + k;
+                registerUnreachable(cleaner, () -> {
+                    order.add(label + "@" + iter[0]);
+                    ranOn.set(Thread.currentThread());
+                    RewindHooks.onObservationPoint("cleanup." + label, "CleanerBody.java", 2);
+                });
+            }
+            for (iter[0] = 0; iter[0] < 400; iter[0]++) {
+                sched.checkStep("CleanerBody.java:" + (20 + (iter[0] % 3)), "line");
+                if (extraGc && iter[0] % 10 == 0) {
+                    forceRealGc();
+                }
+            }
+        };
+    }
+
+    /**
+     * (d) The only in-session polling point is right after the scheduler's seeded gc-chaos System.gc():
+     * cleared referents run there, in registration order, on the managed thread, at the same step for
+     * the same seed regardless of other real GC activity (the old step-boundary poll ran them whenever
+     * the Reference Handler happened to have enqueued them).
+     */
+    @Test
+    void rewindCleanerRunsAtGcChaosCollectionPointDeterministically(@TempDir Path dir) throws Exception {
+        boolean[] extraGcVariants = {false, false, true};
+        String[] hashes = new String[3];
+        List<List<String>> orders = new ArrayList<>();
+        List<List<String>> sigs = new ArrayList<>();
+        for (int v = 0; v < 3; v++) {
+            Path runDir = dir.resolve("chaos-" + v);
+            RewindScheduler.SessionConfig cfg = cleanerConfig(runDir, 95L);
+            cfg.gcChaos = true;
+            List<String> order = Collections.synchronizedList(new ArrayList<>());
+            AtomicReference<Thread> ranOn = new AtomicReference<>();
+            SessionOutcome out = runSession(cfg, gcChaosCleanerBody(extraGcVariants[v], order, ranOn));
+            assertNull(out.error, String.valueOf(out.error));
+            assertEquals("pass", out.result.status);
+            assertFalse(eventsWithOp(runDir, "gc.collect").isEmpty(), "seed must trigger a gc-chaos collection");
+            assertEquals(3, order.size(), "cleared referents run at the gc-chaos point: " + order);
+            String at = order.get(0).substring(order.get(0).indexOf('@'));
+            assertEquals(List.of("c0" + at, "c1" + at, "c2" + at), order, "registration order, one point");
+            assertSame(Thread.currentThread(), ranOn.get());
+            assertEquals(1L, countDetail(runDir, "cleanup.c0"));
+            hashes[v] = out.result.eventHash;
+            orders.add(new ArrayList<>(order));
+            sigs.add(eventSignature(runDir));
+        }
+        assertEquals(orders.get(0), orders.get(1));
+        assertEquals(orders.get(0), orders.get(2));
+        assertEquals(sigs.get(0), sigs.get(1));
+        assertEquals(sigs.get(0), sigs.get(2));
+        assertEquals(hashes[0], hashes[1]);
+        assertEquals(hashes[0], hashes[2]);
+        awaitLateCleanerIdle();
     }
 
     // ---- 6. RewindCompletableFuture Sibling Ordering & anyOf/allOf ----

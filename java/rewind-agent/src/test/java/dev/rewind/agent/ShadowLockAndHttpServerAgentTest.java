@@ -675,4 +675,155 @@ public class ShadowLockAndHttpServerAgentTest {
             }
         }
     }
+
+    // -------------------------------------------------------------------------
+    // 8. HTTP bridge shutdown / delegate rejection never strands the dispatcher (A2:NET-12, A2:NET-13)
+    // -------------------------------------------------------------------------
+
+    private static com.sun.net.httpserver.HttpHandler wrappedHandler(
+            com.sun.net.httpserver.HttpServer server, java.util.concurrent.atomic.AtomicInteger handled) {
+        com.sun.net.httpserver.HttpContext ctx = (com.sun.net.httpserver.HttpContext)
+                dev.rewind.rt.RewindHttpServerSupport.httpServerCreateContext(
+                        server, "/x", (com.sun.net.httpserver.HttpHandler) exchange -> handled.incrementAndGet());
+        return ctx.getHandler();
+    }
+
+    /** Stands in for the JDK {@code HTTP-Dispatcher}: an unmanaged thread calling the wrapped handler. */
+    private static Thread startFakeDispatcher(
+            com.sun.net.httpserver.HttpHandler handler, java.util.concurrent.atomic.AtomicReference<Throwable> failure) {
+        Thread d = new Thread(() -> {
+            try {
+                handler.handle(null);
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        }, "fake-HTTP-Dispatcher");
+        d.setDaemon(true);
+        d.start();
+        return d;
+    }
+
+    /**
+     * Bounded wait for the fake dispatcher. An interrupt of the waiting thread (scheduler watchdog or
+     * JUnit timeout) must not mask the verdict, which is whether the dispatcher is still stranded.
+     */
+    private static void joinIgnoringInterrupts(Thread t, long timeoutMs) {
+        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+        while (t.isAlive()) {
+            long leftMs = (deadline - System.nanoTime()) / 1_000_000L;
+            if (leftMs <= 0L) {
+                break;
+            }
+            try {
+                t.join(leftMs);
+            } catch (InterruptedException ignored) {
+                // keep waiting until the deadline
+            }
+        }
+    }
+
+    private static void awaitEnqueued(Object bridge, Thread dispatcher) throws Exception {
+        java.lang.reflect.Field f = bridge.getClass().getDeclaredField("enqueueSeq");
+        f.setAccessible(true);
+        java.util.concurrent.atomic.AtomicLong seq = (java.util.concurrent.atomic.AtomicLong) f.get(bridge);
+        while (seq.get() == 0L && dispatcher.isAlive()) {
+            Thread.onSpinWait();
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(120)
+    void httpBridgeShutdownWithQueuedExchangeDoesNotStrandDispatcher(@TempDir Path tempDir) throws Throwable {
+        SessionConfig cfg = newConfig(tempDir.resolve("run"), 5L);
+        cfg.failOnUnmanaged = false;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create();
+            java.util.concurrent.atomic.AtomicInteger handled = new java.util.concurrent.atomic.AtomicInteger();
+            com.sun.net.httpserver.HttpHandler handler = wrappedHandler(server, handled);
+
+            // Created off the managed thread, the async bridge's worker never starts: this models a worker
+            // that has already left its loop while exchanges are still queued.
+            Method ensure = dev.rewind.rt.RewindHttpServerSupport.class
+                    .getDeclaredMethod("ensureAsyncBridgeExecutor", RewindScheduler.class);
+            ensure.setAccessible(true);
+            java.util.concurrent.atomic.AtomicReference<Object> bridgeRef =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            Thread creator = new Thread(() -> {
+                try {
+                    bridgeRef.set(ensure.invoke(null, sched));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            creator.start();
+            creator.join();
+            dev.rewind.rt.RewindHttpServerSupport.RewindHttpBridgeExecutor bridge =
+                    (dev.rewind.rt.RewindHttpServerSupport.RewindHttpBridgeExecutor) bridgeRef.get();
+            assertNotNull(bridge);
+
+            java.util.concurrent.atomic.AtomicReference<Throwable> failure =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            Thread dispatcher = startFakeDispatcher(handler, failure);
+            awaitEnqueued(bridge, dispatcher);
+            assertEquals(0, handled.get());
+
+            dev.rewind.rt.RewindHttpServerSupport.shutdownAllForSession();
+            joinIgnoringInterrupts(dispatcher, 30_000L);
+            assertFalse(dispatcher.isAlive(), "HTTP dispatcher stranded in done.get() after bridge shutdown");
+            assertNull(failure.get());
+            assertEquals(1, handled.get(), "queued exchange must still be handled exactly once");
+            // Submission after shutdown is an explicit rejection, never a silent drop.
+            assertThrows(java.util.concurrent.RejectedExecutionException.class, () -> bridge.execute(() -> { }));
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            sched.endSession(err);
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(120)
+    void httpBridgePropagatesDelegateRejectionToWaitingDispatcher(@TempDir Path tempDir) throws Throwable {
+        SessionConfig cfg = newConfig(tempDir.resolve("run"), 6L);
+        cfg.failOnUnmanaged = false;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                    new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+            server.setExecutor(r -> {
+                throw new java.util.concurrent.RejectedExecutionException("application executor saturated");
+            });
+            java.util.concurrent.atomic.AtomicInteger handled = new java.util.concurrent.atomic.AtomicInteger();
+            com.sun.net.httpserver.HttpHandler handler = wrappedHandler(server, handled);
+            dev.rewind.rt.RewindHttpServerSupport.httpServerStart(server);
+            try {
+                Object bridge = server.getExecutor();
+                assertTrue(bridge instanceof dev.rewind.rt.RewindHttpServerSupport.RewindHttpBridgeExecutor);
+                java.util.concurrent.atomic.AtomicReference<Throwable> failure =
+                        new java.util.concurrent.atomic.AtomicReference<>();
+                Thread dispatcher = startFakeDispatcher(handler, failure);
+                awaitEnqueued(bridge, dispatcher);
+                // Cooperative virtual-time sleeps hand the turn to the managed bridge worker.
+                for (int i = 0; i < 200 && dispatcher.isAlive(); i++) {
+                    dev.rewind.rt.RewindHooks.threadSleep(1L, "Test.java", 1);
+                }
+                joinIgnoringInterrupts(dispatcher, 30_000L);
+                assertFalse(dispatcher.isAlive(), "HTTP dispatcher stranded after the delegate rejected the exchange");
+                assertTrue(failure.get() instanceof java.util.concurrent.RejectedExecutionException,
+                        () -> "expected the delegate's rejection, got " + failure.get());
+                assertEquals(0, handled.get());
+            } finally {
+                dev.rewind.rt.RewindHttpServerSupport.httpServerStop(server, 0);
+            }
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            sched.endSession(err);
+        }
+    }
 }

@@ -81,7 +81,7 @@ public final class RewindTestNGListener implements IInvokedMethodListener, IMeth
     }
 
     private static boolean isRewindActive() {
-        return Boolean.getBoolean("rewind.active");
+        return dev.rewind.rt.RewindAutoSession.isActivationRequested();
     }
 
     private static long parseSeedsCount() {

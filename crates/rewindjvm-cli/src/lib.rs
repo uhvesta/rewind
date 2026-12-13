@@ -83,6 +83,18 @@ pub struct JvmCliExtra {
     pub aot_cache: Option<PathBuf>,
 }
 
+/// Resolve and validate `--target-bci-set` once (file path, inline JSON object/array, or
+/// compact list) and return the canonical single-line JSON array the agent parses. Invalid
+/// specs fail here, before any JVM starts; the canonical value (not a path) is what lands in
+/// `-Drewind.targetBciSet=` and so in the recorded command that replay/fork reuse.
+fn canonical_target_bci_set(spec: Option<&str>) -> Result<Option<String>> {
+    spec.map(|s| {
+        rewind_core::classfile::slicer::TargetBciSet::from_path_or_json(s)
+            .map(|set| set.to_canonical_wire())
+    })
+    .transpose()
+}
+
 fn append_wave2b_jvm_args(
     jvm_args: &mut Vec<String>,
     extra: &JvmCliExtra,
@@ -180,6 +192,32 @@ fn warn_on_differing_classpath_duplicates(cp_entries: &[PathBuf]) {
     }
 }
 
+/// Reject perturbation flags the JVM runtime does not implement (dropping the ones only
+/// `--all-deterministic` enabled), and chaos flags a user `--jvm-arg` would silently override.
+fn check_jvm_perturbations(
+    perturbations: &mut rewind_core::schema::PerturbationConfig,
+    all_deterministic: bool,
+    jvm_args: &[String],
+) -> Result<()> {
+    rewind_core::prng::perturbation_caps::enforce_runtime_capabilities(
+        perturbations,
+        RuntimeKind::Jvm,
+        all_deterministic,
+    )?;
+    let pinned = |prefix: &str| jvm_args.iter().find(|a| a.starts_with(prefix));
+    if perturbations.tz_chaos {
+        if let Some(arg) = pinned("-Duser.timezone=") {
+            bail!("--tz-chaos conflicts with --jvm-arg {arg}: the pinned zone would override the seeded chaos zone");
+        }
+    }
+    if perturbations.locale_chaos {
+        if let Some(arg) = pinned("-Duser.language=").or_else(|| pinned("-Duser.country=")) {
+            bail!("--locale-chaos conflicts with --jvm-arg {arg}: the pinned locale would override the seeded chaos locale");
+        }
+    }
+    Ok(())
+}
+
 impl CliBackend for JvmBackend {
     fn tool_name(&self) -> &'static str {
         "rewindjvm"
@@ -193,10 +231,28 @@ impl CliBackend for JvmBackend {
         if args.target.is_empty() {
             bail!("rewindjvm check requires a <TARGET> (e.g. dev.rewind.examples.CounterTest#testBuggy)");
         }
+        // Fail fast, before any JVM/Gradle launch.
+        let mut checked_perturbations = args.try_resolved_perturbations()?;
+        check_jvm_perturbations(
+            &mut checked_perturbations,
+            args.all_deterministic,
+            &self.extra.jvm_args,
+        )?;
         let jdk_vendor = self.extra.jdk_vendor.map(Into::into);
         if let Some(version) = self.extra.jdk_version {
             validate_jdk_version(version)?;
         }
+        // `REWIND_TARGET_BCI_SET` (used by MCP) may also be a file path: canonicalize it
+        // here too, so the worker's raw env forwarding never hands the agent a path.
+        let env_bci = std::env::var("REWIND_TARGET_BCI_SET")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let target_bci_wire = canonical_target_bci_set(
+            args.perturbations
+                .target_bci_set
+                .as_deref()
+                .or(env_bci.as_deref()),
+        )?;
         let target = args.target.join(" ");
         let mut env_info = agent::discover_launch(
             self.extra.cp.as_deref(),
@@ -205,6 +261,7 @@ impl CliBackend for JvmBackend {
             self.extra.jdk_version,
             self.extra.gradle_task.as_deref(),
             &self.extra.jvm_args,
+            args.target.first().map(String::as_str),
         )?;
         let jdk_major = self
             .extra
@@ -218,11 +275,11 @@ impl CliBackend for JvmBackend {
         append_wave2b_jvm_args(
             &mut env_info.jvm_args,
             &self.extra,
-            args.perturbations.target_bci_set.as_deref(),
+            target_bci_wire.as_deref(),
             jdk_major,
         );
 
-        let perturbations = args.try_resolved_perturbations()?;
+        let perturbations = checked_perturbations;
         if perturbations.shuffle_classpath {
             warn_on_differing_classpath_duplicates(&env_info.classpath_entries);
         }
@@ -321,8 +378,14 @@ impl CliBackend for JvmBackend {
                 None
             }
         });
-        let (_, mut classpath, meta) =
-            agent::resolve_launch(cp, &agent_jar, &work_dir, task, &overrides);
+        let (_, mut classpath, meta) = agent::resolve_launch(
+            cp,
+            &agent_jar,
+            &work_dir,
+            task,
+            &overrides,
+            Some(record.target.as_str()),
+        )?;
         if meta.classpath.is_empty() && self.extra.gradle_task.is_none() && self.extra.cp.is_none()
         {
             if let Some(cp) = rec_cp {
@@ -986,5 +1049,72 @@ mod tests {
         let snapshot = existing.clone();
         append_wave2b_jvm_args(&mut existing, &extra, Some("Foo#bar:10,20"), Some(25));
         assert_eq!(existing, snapshot);
+    }
+
+    #[test]
+    fn target_bci_set_is_canonicalized_before_reaching_the_jvm() {
+        const WIRE: &str = r#"[{"className":"seed/bad/JsonLike","methodName":"reflect","descriptor":"(Ljava/lang/Object;)Ljava/lang/String;","bci":78,"role":"WINDOW_CLOSE_BEFORE"}]"#;
+        let file_json = "{\n  \"breakpoints\": [\n    {\"className\": \"seed.bad.JsonLike\", \"methodName\": \"reflect\", \"descriptor\": \"(Ljava/lang/Object;)Ljava/lang/String;\", \"bci\": 78, \"role\": \"WINDOW_CLOSE_BEFORE\", \"line\": 11, \"fieldRef\": null}\n  ],\n  \"causalSharedReads\": [],\n  \"causalMutators\": []\n}";
+        let path = std::env::temp_dir().join(format!(
+            "rewindjvm-target-bci-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, file_json).unwrap();
+        let specs = [
+            path.to_str().unwrap().to_string(),
+            file_json.to_string(),
+            WIRE.to_string(),
+            "seed.bad.JsonLike#reflect:(Ljava/lang/Object;)Ljava/lang/String;@78:WINDOW_CLOSE_BEFORE"
+                .to_string(),
+        ];
+        for spec in &specs {
+            let wire = canonical_target_bci_set(Some(spec)).unwrap().unwrap();
+            assert_eq!(wire, WIRE, "spec: {spec}");
+            let mut args = Vec::new();
+            append_wave2b_jvm_args(&mut args, &JvmCliExtra::default(), Some(&wire), Some(17));
+            assert_eq!(args, vec![format!("-Drewind.targetBciSet={WIRE}")]);
+        }
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(canonical_target_bci_set(None).unwrap(), None);
+        // Invalid specs are CLI errors before any JVM starts.
+        assert!(canonical_target_bci_set(Some("Foo#bar:10,20")).is_err());
+        assert!(canonical_target_bci_set(Some("/no/such/target-bci.json")).is_err());
+        assert!(canonical_target_bci_set(Some(r#"{"breakpoints":[]}"#)).is_err());
+    }
+
+    #[test]
+    fn jvm_rejects_unimplemented_perturbations_and_pinned_chaos_env() {
+        use rewind_core::schema::PerturbationConfig;
+        let mut p = PerturbationConfig {
+            cancel_chaos: true,
+            ..Default::default()
+        };
+        let err = check_jvm_perturbations(&mut p, false, &[]).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "--cancel-chaos is not implemented for the jvm runtime (implemented for: python)"
+        );
+        // --all-deterministic only enables what the JVM implements.
+        let mut p = PerturbationConfig {
+            sql_row_shuffle: true,
+            detect_fs_case_mismatch: true,
+            check_obstruction_freedom: true,
+            ..Default::default()
+        };
+        check_jvm_perturbations(&mut p, true, &[]).unwrap();
+        assert!(p.is_default());
+        let mut p = PerturbationConfig {
+            tz_chaos: true,
+            locale_chaos: true,
+            ..Default::default()
+        };
+        check_jvm_perturbations(&mut p, false, &[]).unwrap();
+        assert!(p.tz_chaos && p.locale_chaos);
+        let pinned = vec!["-Duser.timezone=Asia/Tokyo".to_string()];
+        assert!(check_jvm_perturbations(&mut p, false, &pinned)
+            .unwrap_err()
+            .to_string()
+            .contains("--tz-chaos conflicts with --jvm-arg -Duser.timezone=Asia/Tokyo"));
     }
 }

@@ -52,6 +52,14 @@ public final class RewindSyncSketchRecorder {
     private static final AtomicLong SKIPPED_BY_SAMPLING = new AtomicLong(0L);
     private static final AtomicInteger GENERATION = new AtomicInteger(1);
     private static final AtomicInteger RING_COUNT = new AtomicInteger(0);
+    /** A2:PROF-04: how far down the ring list a new thread looks for a dead thread's ring to evict. */
+    private static final int EVICTION_SCAN_LIMIT = 64;
+    /** Threads that got no retained ring (limit reached, no dead ring to evict) and their events. */
+    private static final AtomicLong EXCLUDED_THREADS = new AtomicLong(0L);
+    private static final AtomicLong EXCLUDED_EVENTS = new AtomicLong(0L);
+    /** Rings of exited threads evicted to make room for newer threads, and the events they held. */
+    private static final AtomicLong EVICTED_RINGS = new AtomicLong(0L);
+    private static final AtomicLong EVICTED_EVENTS = new AtomicLong(0L);
 
     private static final ConcurrentLinkedQueue<ThreadRing> THREAD_RINGS = new ConcurrentLinkedQueue<ThreadRing>();
     private static final ThreadLocal<ThreadRing> LOCAL_RING = new ThreadLocal<ThreadRing>();
@@ -83,14 +91,17 @@ public final class RewindSyncSketchRecorder {
         final long tid;
         final String tidStr;
         final String threadName;
-        final long[] clocks = new long[PER_THREAD_CAP];
-        final byte[] kinds = new byte[PER_THREAD_CAP];
-        final Class<?>[] resTypes = new Class<?>[PER_THREAD_CAP];
-        final int[] resHashes = new int[PER_THREAD_CAP];
-        final String[] locs = new String[PER_THREAD_CAP];
-        final long[] peerIds = new long[PER_THREAD_CAP];
-        final String[] peerNames = new String[PER_THREAD_CAP];
-        final int[] taskHashes = new int[PER_THREAD_CAP];
+        /** False when the thread got no slot in {@link #THREAD_RINGS}: its events are counted, not stored. */
+        final boolean retained;
+        final java.lang.ref.WeakReference<Thread> owner;
+        final long[] clocks;
+        final byte[] kinds;
+        final Class<?>[] resTypes;
+        final int[] resHashes;
+        final String[] locs;
+        final long[] peerIds;
+        final String[] peerNames;
+        final int[] taskHashes;
 
         long writeCount = 0L;
         volatile long published = 0L;
@@ -100,11 +111,23 @@ public final class RewindSyncSketchRecorder {
         long windowStartNanos = 0L;
         long windowLockEvents = 0L;
 
-        ThreadRing(int generation, long tid, String threadName) {
+        ThreadRing(int generation, Thread thread, boolean retained) {
             this.generation = generation;
-            this.tid = tid;
+            this.tid = thread.getId();
             this.tidStr = "T" + tid;
-            this.threadName = threadName != null ? threadName : this.tidStr;
+            String name = thread.getName();
+            this.threadName = name != null ? name : this.tidStr;
+            this.retained = retained;
+            this.owner = new java.lang.ref.WeakReference<Thread>(thread);
+            int cap = retained ? PER_THREAD_CAP : 0;
+            this.clocks = new long[cap];
+            this.kinds = new byte[cap];
+            this.resTypes = new Class<?>[cap];
+            this.resHashes = new int[cap];
+            this.locs = new String[cap];
+            this.peerIds = new long[cap];
+            this.peerNames = new String[cap];
+            this.taskHashes = new int[cap];
         }
     }
 
@@ -309,6 +332,12 @@ public final class RewindSyncSketchRecorder {
             if (!FLUSHED.compareAndSet(false, true)) {
                 return;
             }
+            // A2:PROF-05: freeze writers before reading their rings. Every hook re-checks
+            // isEnabled() and then emits at most one event, so after this volatile write each
+            // thread can complete at most one more write, and that write lands in the oldest slot
+            // of its (full) ring, which buildSketchJson() never reads. Nothing records after a
+            // flush anyway: FLUSHED makes it the only export of this JVM.
+            enabled = false;
             String json = buildSketchJson();
             RewindProfileRecorder.atomicWriteUtf8(out, json);
         } catch (Throwable t) {
@@ -322,6 +351,10 @@ public final class RewindSyncSketchRecorder {
             GENERATION.incrementAndGet();
             THREAD_RINGS.clear();
             RING_COUNT.set(0);
+            EXCLUDED_THREADS.set(0L);
+            EXCLUDED_EVENTS.set(0L);
+            EVICTED_RINGS.set(0L);
+            EVICTED_EVENTS.set(0L);
             LOCAL_RING.remove();
             for (int i = 0; i < RECENT_CAP; i++) {
                 RECENT_ENQUEUES.set(i, 0);
@@ -624,14 +657,49 @@ public final class RewindSyncSketchRecorder {
         if (ring != null && ring.generation == gen) {
             return ring;
         }
+        // A2:PROF-04: reserve a retained slot atomically BEFORE allocating the ~20 KiB ring. Past the
+        // limit, recycle the slot of an exited thread (newest evidence wins; not once a failure has
+        // been marked, so post-failure teardown threads cannot push out pre-failure evidence).
+        // Otherwise the thread gets an unretained zero-capacity ring and its events are counted.
         Thread cur = Thread.currentThread();
-        ThreadRing created = new ThreadRing(gen, cur.getId(), cur.getName());
+        boolean retained = reserveRingSlot() || (!FAILED.get() && evictExitedThreadRing());
+        ThreadRing created = new ThreadRing(gen, cur, retained);
         LOCAL_RING.set(created);
-        if (RING_COUNT.get() < MAX_THREAD_RINGS) {
-            RING_COUNT.incrementAndGet();
+        if (retained) {
             THREAD_RINGS.add(created);
+        } else {
+            EXCLUDED_THREADS.incrementAndGet();
         }
         return created;
+    }
+
+    private static boolean reserveRingSlot() {
+        while (true) {
+            int n = RING_COUNT.get();
+            if (n >= MAX_THREAD_RINGS) {
+                return false;
+            }
+            if (RING_COUNT.compareAndSet(n, n + 1)) {
+                return true;
+            }
+        }
+    }
+
+    /** Removes one ring whose owner thread has exited; its slot passes to the caller. */
+    private static boolean evictExitedThreadRing() {
+        int scanned = 0;
+        for (ThreadRing r : THREAD_RINGS) {
+            if (++scanned > EVICTION_SCAN_LIMIT) {
+                return false;
+            }
+            Thread owner = r.owner.get();
+            if ((owner == null || !owner.isAlive()) && THREAD_RINGS.remove(r)) {
+                EVICTED_RINGS.incrementAndGet();
+                EVICTED_EVENTS.addAndGet(r.published);
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void emitToRing(
@@ -644,6 +712,10 @@ public final class RewindSyncSketchRecorder {
             String peerName,
             int taskHash
     ) {
+        if (!ring.retained) {
+            EXCLUDED_EVENTS.incrementAndGet();
+            return;
+        }
         long wc = ring.writeCount;
         int idx = (int) (wc & PER_THREAD_MASK);
         long clock = LOGICAL_CLOCK.incrementAndGet();
@@ -818,61 +890,93 @@ public final class RewindSyncSketchRecorder {
     }
 
     private static String buildSketchJson() {
-        List<MaterializedEvent> all = new ArrayList<MaterializedEvent>();
+        // A2:PROF-04/05: snapshot each ring's published end once (writers are frozen by flushNow),
+        // pick the retained clock range with a bounded primitive heap, and materialize only the
+        // selected events. Previously every buffered event (up to MAX_THREAD_RINGS * PER_THREAD_CAP,
+        // about 2M) was materialized and sorted just to keep MAX_RETAINED_EVENTS of them.
+        List<ThreadRing> rings = new ArrayList<ThreadRing>(THREAD_RINGS);
+        int ringCount = rings.size();
+        long[] starts = new long[ringCount];
+        long[] ends = new long[ringCount];
+        long failClock = failureLogicalClock;
         long ringOverwritten = 0L;
-
-        for (ThreadRing ring : THREAD_RINGS) {
+        long total = 0L;
+        long atOrBeforeFail = 0L;
+        for (int r = 0; r < ringCount; r++) {
+            ThreadRing ring = rings.get(r);
             long end = ring.published;
-            if (end <= 0L) {
-                continue;
-            }
-            long start = end > PER_THREAD_CAP ? (end - PER_THREAD_CAP) : 0L;
+            // Skip the oldest slot of a full ring: it is the one slot a writer still in flight at
+            // the freeze can be overwriting (old clock, new payload).
+            long start = end >= PER_THREAD_CAP ? (end - PER_THREAD_CAP + 1L) : 0L;
+            starts[r] = start;
+            ends[r] = end;
             ringOverwritten += start;
             for (long pos = start; pos < end; pos++) {
-                int idx = (int) (pos & PER_THREAD_MASK);
-                long clock = ring.clocks[idx];
+                long clock = ring.clocks[(int) (pos & PER_THREAD_MASK)];
                 if (clock <= 0L) {
                     continue;
                 }
-                all.add(materializeEvent(ring, idx, clock));
+                total++;
+                if (failClock > 0L && clock <= failClock) {
+                    atOrBeforeFail++;
+                }
             }
         }
 
-        Collections.sort(all, new Comparator<MaterializedEvent>() {
+        // Same window as before: the newest MAX_RETAINED_EVENTS at or before the failure clock, or the
+        // oldest MAX_RETAINED_EVENTS when fewer than that precede the failure, or the newest overall.
+        long keepLo = Long.MIN_VALUE;
+        long keepHi = Long.MAX_VALUE;
+        long truncated = 0L;
+        if (total > MAX_RETAINED_EVENTS) {
+            boolean keepNewest = failClock <= 0L || atOrBeforeFail >= MAX_RETAINED_EVENTS;
+            long bound = failClock > 0L && keepNewest ? failClock : Long.MAX_VALUE;
+            long[] heap = new long[MAX_RETAINED_EVENTS];
+            int size = 0;
+            for (int r = 0; r < ringCount; r++) {
+                ThreadRing ring = rings.get(r);
+                for (long pos = starts[r]; pos < ends[r]; pos++) {
+                    long clock = ring.clocks[(int) (pos & PER_THREAD_MASK)];
+                    if (clock <= 0L || clock > bound) {
+                        continue;
+                    }
+                    size = offerKeepLargest(heap, size, keepNewest ? clock : -clock);
+                }
+            }
+            if (keepNewest) {
+                keepLo = heap[0];
+                keepHi = bound;
+            } else {
+                keepHi = -heap[0];
+            }
+            truncated = total - MAX_RETAINED_EVENTS;
+        }
+
+        List<MaterializedEvent> retained =
+                new ArrayList<MaterializedEvent>((int) Math.min(total, (long) MAX_RETAINED_EVENTS));
+        for (int r = 0; r < ringCount; r++) {
+            ThreadRing ring = rings.get(r);
+            for (long pos = starts[r]; pos < ends[r]; pos++) {
+                int idx = (int) (pos & PER_THREAD_MASK);
+                long clock = ring.clocks[idx];
+                if (clock <= 0L || clock < keepLo || clock > keepHi) {
+                    continue;
+                }
+                retained.add(materializeEvent(ring, idx, clock));
+            }
+        }
+        Collections.sort(retained, new Comparator<MaterializedEvent>() {
             @Override
             public int compare(MaterializedEvent a, MaterializedEvent b) {
                 return Long.compare(a.logicalClock, b.logicalClock);
             }
         });
 
-        long truncated = 0L;
-        List<MaterializedEvent> retained;
-        if (all.size() > MAX_RETAINED_EVENTS) {
-            long failClock = failureLogicalClock;
-            int cutEnd = all.size();
-            if (failClock > 0L) {
-                int idxAfterFail = all.size();
-                for (int i = 0; i < all.size(); i++) {
-                    if (all.get(i).logicalClock > failClock) {
-                        idxAfterFail = i;
-                        break;
-                    }
-                }
-                cutEnd = Math.min(all.size(), Math.max(MAX_RETAINED_EVENTS, idxAfterFail));
-            }
-            int cutStart = Math.max(0, cutEnd - MAX_RETAINED_EVENTS);
-            truncated = all.size() - (cutEnd - cutStart);
-            retained = new ArrayList<MaterializedEvent>(all.subList(cutStart, cutEnd));
-        } else {
-            retained = all;
-        }
-
         if (autoSampled && !retained.isEmpty()) {
             MaterializedEvent first = retained.get(0);
             first.detail = "sampled@" + adaptiveSampleRate + "x";
         }
 
-        long failClock = failureLogicalClock;
         Long failureSeq = null;
         for (int i = 0; i < retained.size(); i++) {
             MaterializedEvent ev = retained.get(i);
@@ -885,7 +989,9 @@ public final class RewindSyncSketchRecorder {
             failureSeq = Long.valueOf(retained.isEmpty() ? 0L : retained.size());
         }
 
-        long totalDropped = ringOverwritten + truncated + SKIPPED_BY_SAMPLING.get();
+        long excludedEvents = EXCLUDED_EVENTS.get();
+        long evictedEvents = EVICTED_EVENTS.get();
+        long totalDropped = ringOverwritten + truncated + SKIPPED_BY_SAMPLING.get() + excludedEvents + evictedEvents;
         List<OrderingEdge> edges = deriveOrderingEdges(retained);
 
         StringBuilder sb = new StringBuilder(8192);
@@ -897,6 +1003,11 @@ public final class RewindSyncSketchRecorder {
         sb.append(",\n  \"failureSeq\": ").append(failureSeq != null ? failureSeq.toString() : "null");
         sb.append(",\n  \"windowSize\": ").append(windowSize);
         sb.append(",\n  \"droppedEvents\": ").append(totalDropped);
+        // Additive v1 fields (A2:PROF-04): which part of droppedEvents came from ring retention.
+        sb.append(",\n  \"excludedThreads\": ").append(EXCLUDED_THREADS.get());
+        sb.append(",\n  \"excludedEvents\": ").append(excludedEvents);
+        sb.append(",\n  \"evictedThreadRings\": ").append(EVICTED_RINGS.get());
+        sb.append(",\n  \"evictedEvents\": ").append(evictedEvents);
 
         sb.append(",\n  \"events\": [");
         for (int i = 0; i < retained.size(); i++) {
@@ -950,6 +1061,48 @@ public final class RewindSyncSketchRecorder {
         }
         sb.append("]\n}\n");
         return sb.toString();
+    }
+
+    /** Bounded min-heap that keeps the {@code heap.length} largest keys offered; returns the new size. */
+    static int offerKeepLargest(long[] heap, int size, long key) {
+        int i;
+        if (size < heap.length) {
+            i = size++;
+            heap[i] = key;
+            while (i > 0) {
+                int parent = (i - 1) >>> 1;
+                if (heap[parent] <= heap[i]) {
+                    break;
+                }
+                long tmp = heap[parent];
+                heap[parent] = heap[i];
+                heap[i] = tmp;
+                i = parent;
+            }
+            return size;
+        }
+        if (size == 0 || key <= heap[0]) {
+            return size;
+        }
+        heap[0] = key;
+        i = 0;
+        while (true) {
+            int child = 2 * i + 1;
+            if (child >= size) {
+                break;
+            }
+            if (child + 1 < size && heap[child + 1] < heap[child]) {
+                child++;
+            }
+            if (heap[i] <= heap[child]) {
+                break;
+            }
+            long tmp = heap[child];
+            heap[child] = heap[i];
+            heap[i] = tmp;
+            i = child;
+        }
+        return size;
     }
 
     private static MaterializedEvent materializeEvent(ThreadRing ring, int idx, long clock) {

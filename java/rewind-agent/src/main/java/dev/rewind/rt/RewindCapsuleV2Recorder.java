@@ -2,6 +2,7 @@ package dev.rewind.rt;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -47,6 +49,8 @@ public final class RewindCapsuleV2Recorder {
     private static final int CLOCK_RNG_CAP = 4096;
 
     public static final int WIRE_SLAB_MAX_BYTES = 262144;
+    /** A2:PROF-08: frame-count budget; payload bytes alone let empty frames grow the slab without bound. */
+    public static final int WIRE_SLAB_MAX_FRAMES = 4096;
 
     private static final int HEADER_LEN = 16;
     private static final int FOOTER_LEN = 32;
@@ -315,6 +319,8 @@ public final class RewindCapsuleV2Recorder {
 
     private static final class ThreadSyncRing {
         final long threadId;
+        /** A2:PROF-06: weak, so the ring registry never keeps a terminated thread alive. */
+        final WeakReference<Thread> owner;
         final long[] lamportClocks = new long[SYNC_SLOTS_PER_THREAD];
         final long[] resourceIds = new long[SYNC_SLOTS_PER_THREAD];
         final int[] siteIds = new int[SYNC_SLOTS_PER_THREAD];
@@ -324,9 +330,15 @@ public final class RewindCapsuleV2Recorder {
         volatile long published;
         long threadEpoch;
 
-        ThreadSyncRing(long threadId, int generation) {
-            this.threadId = threadId;
+        ThreadSyncRing(Thread owner, int generation) {
+            this.threadId = owner.getId();
+            this.owner = new WeakReference<Thread>(owner);
             this.generation = generation;
+        }
+
+        boolean ownerAlive() {
+            Thread t = owner.get();
+            return t != null && t.isAlive();
         }
     }
 
@@ -343,11 +355,37 @@ public final class RewindCapsuleV2Recorder {
     private static final ThreadLocal<ThreadSyncRing> THREAD_RING = new ThreadLocal<ThreadSyncRing>() {
         @Override
         protected ThreadSyncRing initialValue() {
-            ThreadSyncRing ring = new ThreadSyncRing(Thread.currentThread().getId(), GENERATION.get());
+            pruneDeadRings();
+            ThreadSyncRing ring = new ThreadSyncRing(Thread.currentThread(), GENERATION.get());
             ALL_RINGS.add(ring);
             return ring;
         }
     };
+
+    /**
+     * A2:PROF-06: releases rings of terminated threads so retained ring memory is bounded by the live
+     * recording threads, not by every thread ever seen in a warm worker. A dead thread's ring that holds
+     * data of the current generation is kept until the next reset, so a failure dump still sees it.
+     * Called on ring registration and after every generation bump; never on the per-event path.
+     */
+    private static void pruneDeadRings() {
+        int curGen = GENERATION.get();
+        for (Iterator<ThreadSyncRing> it = ALL_RINGS.iterator(); it.hasNext(); ) {
+            ThreadSyncRing ring = it.next();
+            if (ring.ownerAlive()) {
+                continue;
+            }
+            if (ring.generation == curGen && ring.published > 0L) {
+                continue;
+            }
+            it.remove();
+        }
+    }
+
+    /** Test hook (A2:PROF-06): number of rings currently held by the registry. */
+    static int ringRegistrySize() {
+        return ALL_RINGS.size();
+    }
 
     private static final ClockRngEntry[] CLOCK_RNG_RING = new ClockRngEntry[CLOCK_RNG_CAP];
     private static final AtomicLong CLOCK_RNG_SEQ = new AtomicLong(0L);
@@ -357,6 +395,8 @@ public final class RewindCapsuleV2Recorder {
     private static final ArrayDeque<WireFrame> WIRE_SLAB = new ArrayDeque<WireFrame>();
     private static final AtomicLong WIRE_SEQ = new AtomicLong(0L);
     private static int wireBytesUsed = 0;
+    private static long wireFramesEvicted = 0L;
+    private static long wireFramesTruncated = 0L;
 
     private static final TreeMap<String, String> ENV_VARS = new TreeMap<String, String>();
     private static final TreeMap<String, String> SYS_PROPS = new TreeMap<String, String>();
@@ -441,9 +481,11 @@ public final class RewindCapsuleV2Recorder {
 
         int bucket = lockBucket(resourceId);
         long next;
+        // A2:PROF-07: unpark(t) publishes (release) to t's resource and park by t consumes it
+        // (acquire); the two were swapped, which drew the wakeup edge from parker to unparker.
         switch (opKind) {
             case LOCK:
-            case UNPARK:
+            case PARK:
             case VOLATILE_READ:
             case TASK_RUN:
             case AWAIT:
@@ -451,7 +493,7 @@ public final class RewindCapsuleV2Recorder {
                 ring.threadEpoch = next;
                 break;
             case UNLOCK:
-            case PARK:
+            case UNPARK:
             case VOLATILE_WRITE:
             case TASK_SUBMIT:
                 next = ring.threadEpoch + 1L;
@@ -541,9 +583,14 @@ public final class RewindCapsuleV2Recorder {
             WireFrame frame = new WireFrame(connId, protocol, direction, seq, copy);
             WIRE_SLAB.addLast(frame);
             wireBytesUsed += copy.length;
-            while (wireBytesUsed > WIRE_SLAB_MAX_BYTES && !WIRE_SLAB.isEmpty()) {
+            if (payload != null && payload.length > copy.length) {
+                wireFramesTruncated++;
+            }
+            while ((wireBytesUsed > WIRE_SLAB_MAX_BYTES || WIRE_SLAB.size() > WIRE_SLAB_MAX_FRAMES)
+                    && !WIRE_SLAB.isEmpty()) {
                 WireFrame evicted = WIRE_SLAB.removeFirst();
                 wireBytesUsed -= evicted.payloadBytes.length;
+                wireFramesEvicted++;
             }
         }
     }
@@ -598,6 +645,12 @@ public final class RewindCapsuleV2Recorder {
 
     public static void resetOnPass() {
         GENERATION.incrementAndGet();
+        pruneDeadRings();
+        // A2:PROF-07: like resetForTest(), so the next test does not inherit synchronization
+        // epochs (and therefore false happens-before edges) from this one.
+        for (int i = 0; i < LOCK_EPOCH_BUCKETS; i++) {
+            LOCK_EPOCHS.set(i, 0L);
+        }
         FROZEN.set(false);
         failureAnchor = FailureAnchor.empty();
         synchronized (CLOCK_RNG_LOCK) {
@@ -608,6 +661,8 @@ public final class RewindCapsuleV2Recorder {
         synchronized (WIRE_LOCK) {
             WIRE_SLAB.clear();
             wireBytesUsed = 0;
+            wireFramesEvicted = 0L;
+            wireFramesTruncated = 0L;
             WIRE_SEQ.set(0L);
         }
         synchronized (TABLE_LOCK) {
@@ -622,6 +677,7 @@ public final class RewindCapsuleV2Recorder {
             entropyHeader = defaultEntropyHeader();
         }
         GENERATION.incrementAndGet();
+        pruneDeadRings();
         for (int i = 0; i < LOCK_EPOCH_BUCKETS; i++) {
             LOCK_EPOCHS.set(i, 0L);
         }
@@ -636,6 +692,8 @@ public final class RewindCapsuleV2Recorder {
         synchronized (WIRE_LOCK) {
             WIRE_SLAB.clear();
             wireBytesUsed = 0;
+            wireFramesEvicted = 0L;
+            wireFramesTruncated = 0L;
             WIRE_SEQ.set(0L);
         }
         synchronized (TABLE_LOCK) {
@@ -947,6 +1005,24 @@ public final class RewindCapsuleV2Recorder {
     public static int getWireSlabBytesUsed() {
         synchronized (WIRE_LOCK) {
             return wireBytesUsed;
+        }
+    }
+
+    /**
+     * Frames dropped from the wire slab by its byte or frame budget since the last reset (A2:PROF-08).
+     * Not part of the v2 binary (the decoder rejects unknown slab bytes); a non-zero value means the
+     * captured wire stream is incomplete.
+     */
+    public static long getWireFramesEvicted() {
+        synchronized (WIRE_LOCK) {
+            return wireFramesEvicted;
+        }
+    }
+
+    /** Frames whose payload exceeded {@link #WIRE_SLAB_MAX_BYTES} and was cut to that length (A2:PROF-08). */
+    public static long getWireFramesTruncated() {
+        synchronized (WIRE_LOCK) {
+            return wireFramesTruncated;
         }
     }
 

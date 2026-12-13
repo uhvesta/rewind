@@ -1154,6 +1154,7 @@ mod tests {
             valid_completion: None,
             first_blocker: None,
             fault_telemetry: None,
+            instrumentation_gaps: None,
         };
         fs::write(
             run_dir.join(".worker_result.json"),

@@ -691,7 +691,7 @@ class RewindBuildOrchestratorsTest {
             assertTrue(argv.contains(expectedCliFlag), "Missing $expectedCliFlag in $argv")
         }
 
-        val jvmArgsForwarded = argv.zipWithNext().filter { it.first == "--jvm-arg" }.map { it.second }
+        val jvmArgsForwarded = argv.filter { it.startsWith("--jvm-arg=") }.map { it.removePrefix("--jvm-arg=") }
         val expectedManifest = File(projectDir, "build/reports/rewind/test-inputs/test.txt").canonicalFile
         assertTrue(
             jvmArgsForwarded.contains("-Drewind.workerSeed=321"),

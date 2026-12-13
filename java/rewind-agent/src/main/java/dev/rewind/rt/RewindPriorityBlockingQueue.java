@@ -20,10 +20,11 @@ import java.util.function.Predicate;
  * Condition, and PriorityQueue so waits yield deterministically under RewindScheduler.
  */
 public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> {
-    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
+    // A2:JMM-11: no HB through the bookkeeping lock; per-element publication lives in HbPriorityQueue.
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final Condition notEmpty = lock.newCondition();
     private final Comparator<? super E> comparator;
-    private final PriorityQueue<E> q;
+    private final ElementHb.HbPriorityQueue<E> q;
 
     public RewindPriorityBlockingQueue() {
         this(11, null);
@@ -40,8 +41,8 @@ public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> {
         }
         this.comparator = comparator;
         this.q = comparator != null
-                ? new PriorityQueue<>(initialCapacity, comparator)
-                : new PriorityQueue<>(initialCapacity);
+                ? new ElementHb.HbPriorityQueue<>(initialCapacity, comparator)
+                : new ElementHb.HbPriorityQueue<>(initialCapacity);
     }
 
     @SuppressWarnings("unchecked")
@@ -59,8 +60,8 @@ public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> {
         this.comparator = cmp;
         int cap = Math.max(11, c.size());
         this.q = cmp != null
-                ? new PriorityQueue<>(cap, cmp)
-                : new PriorityQueue<>(cap);
+                ? new ElementHb.HbPriorityQueue<>(cap, cmp)
+                : new ElementHb.HbPriorityQueue<>(cap);
         for (E e : c) {
             Objects.requireNonNull(e);
             this.q.offer(e);
@@ -148,7 +149,7 @@ public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> {
     public E peek() {
         lock.lock();
         try {
-            return q.peek();
+            return q.hb.see(q.peek());
         } finally {
             unlockIfHeld();
         }

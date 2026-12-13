@@ -1,0 +1,2269 @@
+//! `rewind unleash` Phase 2/3: execute baselines and perturbation probes against enumerated
+//! test classes, feed measured outcomes back into the Thompson bandit, attribute failures to
+//! test methods, verify every lead (replay + passing counterfactual twin) and build gated
+//! [`FlakeCandidate`]s.
+//!
+//! Execution is abstracted behind [`ProbeExecutor`] so the whole loop (budgeting, bandit
+//! feedback, attribution, verification, verdict) is unit-testable with a scripted executor;
+//! the real JVM executor lives in `rewind-cli`.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::bytecode::TestClassInfo;
+use super::{
+    evaluate_quarantine_gate, prune_pure_tests, ArmStats, FlakeCandidate, ProbeArm, PruneReport,
+    RunEvidence, TestRiskProfile, ThompsonBanditAllocator,
+};
+use crate::capsule_v2::FlakeAxis;
+use crate::prng::SplitMix64;
+use crate::schema::{ClockEpoch, OutcomeBreakdown, OutcomeClass, PerturbationConfig, StrategyKind};
+
+/// Arms `rewind unleash` schedules. `SurgicalSchedule` needs a crash trace (`slice-crash`)
+/// and has no meaning for a repository whose tests pass, so it is never scheduled.
+pub const UNLEASH_ARMS: [ProbeArm; 6] = [
+    ProbeArm::NonDexShuffle,
+    ProbeArm::TuscanOrder,
+    ProbeArm::ClockDeadlineMargin,
+    ProbeArm::PosSchedule,
+    ProbeArm::SyncPRaceWitness,
+    ProbeArm::StaleReadsWeakCas,
+];
+
+/// Canonical snake_case arm name.
+pub fn arm_name(arm: ProbeArm) -> &'static str {
+    match arm {
+        ProbeArm::PosSchedule => "pos_schedule",
+        ProbeArm::SurgicalSchedule => "surgical_schedule",
+        ProbeArm::SyncPRaceWitness => "syncp_race_witness",
+        ProbeArm::StaleReadsWeakCas => "stale_reads_weak_cas",
+        ProbeArm::NonDexShuffle => "nondex_shuffle",
+        ProbeArm::ClockDeadlineMargin => "clock_deadline_margin",
+        ProbeArm::TuscanOrder => "tuscan_order",
+    }
+}
+
+/// Parses an arm name (as printed by [`arm_name`]).
+pub fn parse_arm(s: &str) -> Option<ProbeArm> {
+    let t = s.trim().to_ascii_lowercase().replace('-', "_");
+    ProbeArm::ALL.into_iter().find(|a| arm_name(*a) == t)
+}
+
+/// Flaky-test categories in the vocabulary used by the flaky-test literature (iDFlakies,
+/// NonDex, iDoFT).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlakeCategory {
+    ImplementationDependent,
+    OrderDependentVictim,
+    OrderDependentBrittle,
+    NonIdempotent,
+    TimeDependent,
+    TimezoneDependent,
+    LocaleDependent,
+    /// Passes only because a sleep / timeout outlasts concurrent work.
+    TimingMargin,
+    Concurrency,
+}
+
+impl FlakeCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FlakeCategory::ImplementationDependent => "implementation_dependent",
+            FlakeCategory::OrderDependentVictim => "order_dependent_victim",
+            FlakeCategory::OrderDependentBrittle => "order_dependent_brittle",
+            FlakeCategory::NonIdempotent => "non_idempotent",
+            FlakeCategory::TimeDependent => "time_dependent",
+            FlakeCategory::TimezoneDependent => "timezone_dependent",
+            FlakeCategory::LocaleDependent => "locale_dependent",
+            FlakeCategory::TimingMargin => "timing_margin",
+            FlakeCategory::Concurrency => "concurrency",
+        }
+    }
+
+    /// One-sentence fix hint.
+    pub fn fix_hint(self) -> &'static str {
+        match self {
+            FlakeCategory::ImplementationDependent => "assertion depends on HashMap/HashSet iteration or reflection order: compare order-insensitively, sort, or use LinkedHashMap/TreeMap",
+            FlakeCategory::OrderDependentVictim => "fails after another test leaves shared (static) state behind: reset that state in @Before/@After or stop sharing it; the polluter is named in the witness",
+            FlakeCategory::OrderDependentBrittle => "passes only when another test runs first and sets up state: make the test create the state it needs itself",
+            FlakeCategory::NonIdempotent => "fails when run twice in one JVM: the test leaves state behind that breaks its own next run; clean it up in @After",
+            FlakeCategory::TimeDependent => "depends on the current date/time: inject a java.time.Clock (or a fixed instant) instead of reading the system clock",
+            FlakeCategory::TimezoneDependent => "depends on the JVM default time zone: pass an explicit ZoneId/TimeZone (e.g. ZoneOffset.UTC) to formatters and conversions",
+            FlakeCategory::LocaleDependent => "depends on the JVM default locale: pass Locale.ROOT (or an explicit Locale) to String.format/toUpperCase/NumberFormat/DateTimeFormatter",
+            FlakeCategory::TimingMargin => "passes only because a sleep/timeout outlasts concurrent work: wait on a real condition (join/latch/future/awaitility) instead of sleeping",
+            FlakeCategory::Concurrency => "outcome depends on thread interleaving: protect the shared state (synchronized/Atomic*/concurrent collections) or wait on a real happens-before (join/latch/future) instead of timing",
+        }
+    }
+
+    pub fn axis(self) -> FlakeAxis {
+        match self {
+            FlakeCategory::ImplementationDependent => FlakeAxis::CollectionHashOrder,
+            FlakeCategory::OrderDependentVictim | FlakeCategory::NonIdempotent => {
+                FlakeAxis::TestOrderPollution
+            }
+            FlakeCategory::OrderDependentBrittle => FlakeAxis::BrittleTest,
+            FlakeCategory::TimeDependent
+            | FlakeCategory::TimezoneDependent
+            | FlakeCategory::LocaleDependent
+            | FlakeCategory::TimingMargin => FlakeAxis::TimeOrDeadlineMargin,
+            FlakeCategory::Concurrency => FlakeAxis::ThreadOrAsyncScheduleRace,
+        }
+    }
+
+    fn severity(self) -> f64 {
+        match self {
+            FlakeCategory::Concurrency | FlakeCategory::TimingMargin => 9.0,
+            FlakeCategory::OrderDependentVictim
+            | FlakeCategory::OrderDependentBrittle
+            | FlakeCategory::NonIdempotent => 8.0,
+            FlakeCategory::ImplementationDependent => 7.0,
+            FlakeCategory::TimeDependent
+            | FlakeCategory::TimezoneDependent
+            | FlakeCategory::LocaleDependent => 6.0,
+        }
+    }
+}
+
+/// One concrete execution request (a single JVM run).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeSpec {
+    /// Execution-context key (module) whose classpath runs this request.
+    pub module: String,
+    /// `Class` / `Class#method` parts, run sequentially in one JVM.
+    pub targets: Vec<String>,
+    pub seed: u64,
+    /// `None` = the default strategy (`pct`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<StrategyKind>,
+    #[serde(default)]
+    pub perturbations: PerturbationConfig,
+    /// `None` = the executor's fixed default time zone (`UTC`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// `None` = the executor's fixed default locale (`ROOT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    /// Human label of the perturbation (`baseline`, `collection_shuffle`, `timezone=...`).
+    pub variant: String,
+}
+
+fn locale_parts(locale: &str) -> (String, String) {
+    if locale.eq_ignore_ascii_case("ROOT") || locale == "C" {
+        return (String::new(), String::new());
+    }
+    match locale.split_once('_').or_else(|| locale.split_once('-')) {
+        Some((l, c)) => (l.to_string(), c.to_string()),
+        None => (locale.to_string(), String::new()),
+    }
+}
+
+impl ProbeSpec {
+    pub fn target_string(&self) -> String {
+        self.targets.join(" ")
+    }
+
+    fn with_targets(&self, targets: Vec<String>) -> Self {
+        ProbeSpec {
+            targets,
+            ..self.clone()
+        }
+    }
+
+    /// `rewind check` flags that reproduce this request (besides `--seed` / target).
+    pub fn repro_flags(&self) -> Vec<String> {
+        let mut f = Vec::new();
+        if let Some(s) = self.strategy {
+            f.push("--strategy".to_string());
+            f.push(s.to_string());
+        }
+        let p = &self.perturbations;
+        if p.collection_shuffle {
+            f.push("--collection-shuffle".to_string());
+        }
+        if p.listdir_shuffle {
+            f.push("--listdir-shuffle".to_string());
+        }
+        if let Some(s) = p.test_order_seed {
+            f.push("--test-order-seed".to_string());
+            f.push(s.to_string());
+        }
+        if let Some(e) = p.clock_epoch {
+            f.push("--clock-epoch".to_string());
+            f.push(e.as_str().to_string());
+        }
+        if p.clock_chaos {
+            f.push("--clock-chaos".to_string());
+        }
+        if let Some(ns) = p.step_cost_ns {
+            f.push("--step-cost-ns".to_string());
+            f.push(ns.to_string());
+        }
+        if p.detect_races {
+            f.push("--detect-races".to_string());
+        }
+        if p.detect_lock_cycles {
+            f.push("--detect-lock-cycles".to_string());
+        }
+        if p.stale_reads {
+            f.push("--stale-reads".to_string());
+        }
+        if p.spurious_wakeups {
+            f.push("--spurious-wakeups".to_string());
+        }
+        // `rewind check` has no time zone / locale flag; the JVM system properties override
+        // the launcher's fixed defaults.
+        if let Some(tz) = &self.timezone {
+            f.push(format!("--jvm-arg=-Duser.timezone={tz}"));
+        }
+        if let Some(loc) = &self.locale {
+            let (l, c) = locale_parts(loc);
+            f.push(format!("--jvm-arg=-Duser.language={l}"));
+            f.push(format!("--jvm-arg=-Duser.country={c}"));
+        }
+        f
+    }
+}
+
+/// Result of one test executed inside a run, in execution order.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestResult {
+    pub test_id: String,
+    pub failed: bool,
+}
+
+/// Measured outcome of one [`ProbeSpec`] execution.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeOutcome {
+    pub run_id: String,
+    pub outcome: OutcomeClass,
+    pub event_hash: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<String>,
+    /// First line of the failure message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_message: Option<String>,
+    /// `file:line (function)` of the failure, when the runtime reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_location: Option<String>,
+    /// `true` when `failure_location` points into a test framework / JDK frame.
+    #[serde(default)]
+    pub location_is_framework: bool,
+    /// Per-test results observed in the run's event log (may be empty).
+    #[serde(default)]
+    pub test_results: Vec<TestResult>,
+    pub cost_ms: f64,
+}
+
+impl ProbeOutcome {
+    /// An execution that could not produce a run (counted as a harness error).
+    pub fn harness_error(target: &str, message: &str) -> Self {
+        ProbeOutcome {
+            run_id: String::new(),
+            outcome: OutcomeClass::HarnessError,
+            event_hash: String::new(),
+            target: target.to_string(),
+            failure_kind: Some("harness_error".to_string()),
+            failure_message: Some(first_line(message)),
+            failure_location: None,
+            location_is_framework: false,
+            test_results: Vec::new(),
+            cost_ms: 0.0,
+        }
+    }
+
+    pub fn is_failure(&self) -> bool {
+        self.outcome == OutcomeClass::TargetFailure
+    }
+
+    pub fn is_pass(&self) -> bool {
+        self.outcome == OutcomeClass::TargetPass
+    }
+
+    pub fn failed_tests(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for r in &self.test_results {
+            if r.failed && !out.contains(&r.test_id) {
+                out.push(r.test_id.clone());
+            }
+        }
+        out
+    }
+
+    fn evidence(&self) -> RunEvidence {
+        RunEvidence {
+            outcome: self.outcome,
+            event_hash: self.event_hash.clone(),
+            target: self.target.clone(),
+        }
+    }
+}
+
+pub fn first_line(s: &str) -> String {
+    s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
+}
+
+/// Executes probe requests. Implementations must return one outcome per spec, in order.
+pub trait ProbeExecutor {
+    fn run_batch(&mut self, specs: &[ProbeSpec]) -> Vec<ProbeOutcome>;
+    /// Milliseconds elapsed since the hunt started (wall clock for real executors).
+    fn elapsed_ms(&self) -> u64;
+    /// How many specs `run_batch` executes concurrently.
+    fn parallelism(&self) -> usize {
+        1
+    }
+}
+
+/// Knobs for [`run_hunt`].
+#[derive(Clone, Debug)]
+pub struct HuntConfig {
+    pub seed: u64,
+    /// Maximum probe executions after baselines; `0` = every eligible unit once.
+    pub budget: usize,
+    /// Wall-clock cap in milliseconds; `0` = none.
+    pub time_budget_ms: u64,
+    pub seeds_per_probe: usize,
+    pub arms: Vec<ProbeArm>,
+    /// Host `(timezone, locale)` used to re-baseline classes that fail in the fixed default
+    /// environment (`None` when the host matches the default).
+    pub host_env: Option<(String, String)>,
+    /// Maximum `(candidate, victim)` pair runs per order lead.
+    pub max_pair_probes: usize,
+    /// Maximum failing tests investigated per lead.
+    pub max_tests_per_lead: usize,
+}
+
+impl Default for HuntConfig {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            budget: 0,
+            time_budget_ms: 0,
+            seeds_per_probe: 3,
+            arms: UNLEASH_ARMS.to_vec(),
+            host_env: None,
+            max_pair_probes: 8,
+            max_tests_per_lead: 5,
+        }
+    }
+}
+
+/// Per-arm execution accounting.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArmExecution {
+    pub scheduled: usize,
+    pub executed: usize,
+    pub invalid: usize,
+    pub hits: usize,
+    pub cost_ms: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaselineFailure {
+    pub class_name: String,
+    pub outcome: String,
+    pub first_line: String,
+    pub run_id: String,
+    /// What was tried before giving up (host environment, other schedule seeds).
+    pub triage: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnprobedEntry {
+    pub target: String,
+    pub arm: String,
+    pub reason: String,
+}
+
+/// A probe failure that could not be verified into an admitted flake.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnconfirmedLead {
+    pub test_id: String,
+    pub arm: String,
+    pub variant: String,
+    pub reason: String,
+    pub fail_run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+/// Classes re-baselined in a non-default environment or schedule.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaselineNote {
+    pub class_name: String,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HuntExecution {
+    pub classes_discovered: usize,
+    pub classes_baselined: usize,
+    pub baseline_runs: usize,
+    pub baseline_failures: Vec<BaselineFailure>,
+    pub baseline_notes: Vec<BaselineNote>,
+    pub probes: BTreeMap<String, ArmExecution>,
+    pub probe_executions: usize,
+    pub valid_probe_executions: usize,
+    pub verification_runs: usize,
+    pub unprobed: Vec<UnprobedEntry>,
+    /// Classes statically pure (schedule arms skipped; other arms still run).
+    pub pruned_pure: Vec<String>,
+    /// `budget`, `time`, or `exhausted` (every eligible unit ran).
+    pub stopped_by: String,
+    pub wall_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HuntVerdict {
+    FlakyTestsFound,
+    NoFlakesFoundWithinBudget,
+    Inconclusive,
+    PlanOnly,
+}
+
+impl HuntVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HuntVerdict::FlakyTestsFound => "flaky_tests_found",
+            HuntVerdict::NoFlakesFoundWithinBudget => "no_flakes_found_within_budget",
+            HuntVerdict::Inconclusive => "inconclusive",
+            HuntVerdict::PlanOnly => "plan_only",
+        }
+    }
+
+    /// `0` probes ran and nothing was admitted, `1` at least one flake admitted, `2`
+    /// inconclusive (zero valid probes executed).
+    pub fn exit_code(self) -> i32 {
+        match self {
+            HuntVerdict::FlakyTestsFound => 1,
+            HuntVerdict::NoFlakesFoundWithinBudget | HuntVerdict::PlanOnly => 0,
+            HuntVerdict::Inconclusive => 2,
+        }
+    }
+}
+
+/// Never a clean verdict without executed probes.
+pub fn hunt_verdict(valid_probe_executions: usize, admitted: usize) -> (HuntVerdict, Option<String>) {
+    if admitted > 0 {
+        (HuntVerdict::FlakyTestsFound, None)
+    } else if valid_probe_executions == 0 {
+        (
+            HuntVerdict::Inconclusive,
+            Some("no valid perturbation probe was executed".to_string()),
+        )
+    } else {
+        (HuntVerdict::NoFlakesFoundWithinBudget, None)
+    }
+}
+
+/// Output of [`run_hunt`].
+#[derive(Clone, Debug, Default)]
+pub struct HuntResult {
+    pub execution: HuntExecution,
+    /// Verified leads, to be gated (again) against the run store.
+    pub candidates: Vec<FlakeCandidate>,
+    pub unconfirmed: Vec<UnconfirmedLead>,
+    pub prune_report: PruneReport,
+    pub arm_stats: Vec<ArmStats>,
+    /// Every executed run, by run id.
+    pub evidence: BTreeMap<String, RunEvidence>,
+    /// Executed test order of the failing run behind each order-dependent candidate.
+    pub order_context: BTreeMap<String, Vec<String>>,
+}
+
+// ---------------------------------------------------------------------------
+// Work units
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum UnitKind {
+    NonDex,
+    OrderWithin,
+    OrderTwice,
+    OrderIsolated,
+    OrderCross,
+    Clock(usize),
+    Pos,
+    SyncP,
+    Stale,
+}
+
+#[derive(Clone, Debug)]
+struct WorkUnit {
+    arm: ProbeArm,
+    kind: UnitKind,
+    class_idx: Option<usize>,
+    module: String,
+    label: String,
+    priority: f64,
+}
+
+/// A planned unit, for `--plan-only` output.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedUnit {
+    pub arm: String,
+    pub target: String,
+    pub kind: String,
+    pub runs: usize,
+}
+
+#[derive(Clone, Debug)]
+struct ClassEnv {
+    seed: u64,
+    timezone: Option<String>,
+    locale: Option<String>,
+}
+
+const TZ_VARIANTS: [&str; 4] = ["Pacific/Kiritimati", "America/Los_Angeles", "Asia/Kolkata", "UTC"];
+const LOCALE_VARIANTS: [&str; 3] = ["tr_TR", "de_DE", "ROOT"];
+const EPOCH_VARIANTS: [ClockEpoch; 4] = [
+    ClockEpoch::Midnight,
+    ClockEpoch::LeapDay,
+    ClockEpoch::Y2038,
+    ClockEpoch::Dst,
+];
+
+#[derive(Clone, Debug)]
+enum ClockVariant {
+    Epoch(ClockEpoch),
+    Tz(&'static str),
+    Locale(&'static str),
+    Chaos,
+    StepCost(u64, u64),
+}
+
+/// Virtual cost per scheduling step: makes concurrent work "take time" so a sleep used as
+/// synchronization can return before the work finishes (sleeps otherwise return only at
+/// quiescence under the virtual clock).
+const STEP_COST_LADDER_NS: [u64; 3] = [1_000_000, 50_000_000, 1_000_000_000];
+
+fn clock_variants(env: &ClassEnv, timing: bool) -> Vec<ClockVariant> {
+    let tz = env.timezone.as_deref().unwrap_or("UTC");
+    let loc = env.locale.as_deref().unwrap_or("ROOT");
+    let mut v: Vec<ClockVariant> = EPOCH_VARIANTS.iter().map(|e| ClockVariant::Epoch(*e)).collect();
+    v.extend(TZ_VARIANTS.iter().filter(|t| **t != tz).map(|t| ClockVariant::Tz(*t)));
+    v.extend(
+        LOCALE_VARIANTS
+            .iter()
+            .filter(|l| !l.eq_ignore_ascii_case(loc))
+            .map(|l| ClockVariant::Locale(*l)),
+    );
+    v.push(ClockVariant::Chaos);
+    if timing {
+        for d in 0..3u64 {
+            for ns in STEP_COST_LADDER_NS {
+                v.push(ClockVariant::StepCost(ns, env.seed.wrapping_add(d)));
+            }
+        }
+    }
+    v
+}
+
+fn has_timing_risk(c: &TestClassInfo) -> bool {
+    let r = &c.profile.risk;
+    c.risk_unknown || ((r.threads > 0 || r.async_tasks > 0) && r.timers_clocks > 0)
+}
+
+fn has_schedule_risk(c: &TestClassInfo) -> bool {
+    let r = &c.profile.risk;
+    c.risk_unknown || r.threads > 0 || r.async_tasks > 0 || r.locks_atomics > 0
+}
+
+fn has_clock_risk(c: &TestClassInfo) -> bool {
+    c.risk_unknown || c.profile.risk.timers_clocks > 0
+}
+
+fn has_order_surface(c: &TestClassInfo) -> bool {
+    let r = &c.profile.risk;
+    c.risk_unknown
+        || r.static_writes > 0
+        || r.static_reads > 0
+        || r.file_writes > 0
+        || r.file_reads > 0
+}
+
+fn build_units(
+    classes: &[TestClassInfo],
+    green: &[Option<ClassEnv>],
+    cfg: &HuntConfig,
+    unprobed: &mut Vec<UnprobedEntry>,
+) -> Vec<WorkUnit> {
+    let k = cfg.seeds_per_probe.max(1);
+    let enabled: BTreeSet<ProbeArm> = cfg.arms.iter().copied().collect();
+    let mut units = Vec::new();
+    let mut not_eligible = |target: &str, arm: ProbeArm, why: &str| {
+        if enabled.contains(&arm) {
+            unprobed.push(UnprobedEntry {
+                target: target.to_string(),
+                arm: arm_name(arm).to_string(),
+                reason: format!("not eligible: {why}"),
+            });
+        }
+    };
+    let mut modules: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, c) in classes.iter().enumerate() {
+        let Some(env) = green[i].as_ref() else {
+            continue;
+        };
+        let score = c.profile.risk.risk_score() + if c.risk_unknown { 100.0 } else { 0.0 };
+        let r = &c.profile.risk;
+        let mut push = |arm: ProbeArm, kind: UnitKind, bonus: f64| {
+            if enabled.contains(&arm) {
+                units.push(WorkUnit {
+                    arm,
+                    kind,
+                    class_idx: Some(i),
+                    module: c.module.clone(),
+                    label: c.class_name.clone(),
+                    priority: score + bonus,
+                });
+            }
+        };
+        // NonDex and order probes run on every green class (static purity is not a soundness
+        // proof); risky classes go first.
+        push(ProbeArm::NonDexShuffle, UnitKind::NonDex, f64::from(r.rng_hash) * 10.0);
+        let order_bonus = if has_order_surface(c) { 10.0 } else { 0.0 };
+        if c.test_methods.len() >= 2 {
+            push(ProbeArm::TuscanOrder, UnitKind::OrderWithin, order_bonus);
+        }
+        push(ProbeArm::TuscanOrder, UnitKind::OrderTwice, order_bonus);
+        if c.test_methods.len() >= 2 && has_order_surface(c) {
+            // Each test alone in a fresh JVM: exposes brittle tests whose setter always ran
+            // first in the default (possibly @FixMethodOrder) order.
+            push(ProbeArm::TuscanOrder, UnitKind::OrderIsolated, order_bonus - 1.0);
+        }
+        if has_clock_risk(c) {
+            let n = clock_variants(env, has_timing_risk(c)).len();
+            for chunk in 0..n.div_ceil(k) {
+                // Earlier chunks first.
+                push(
+                    ProbeArm::ClockDeadlineMargin,
+                    UnitKind::Clock(chunk),
+                    f64::from(r.timers_clocks) * 10.0 - chunk as f64 * 1000.0,
+                );
+            }
+        } else {
+            not_eligible(&c.class_name, ProbeArm::ClockDeadlineMargin, "no clock/time zone/locale use in reachable bytecode");
+        }
+        if has_schedule_risk(c) {
+            push(ProbeArm::PosSchedule, UnitKind::Pos, 0.0);
+            push(ProbeArm::SyncPRaceWitness, UnitKind::SyncP, 0.0);
+            push(ProbeArm::StaleReadsWeakCas, UnitKind::Stale, 0.0);
+        } else {
+            for arm in [ProbeArm::PosSchedule, ProbeArm::SyncPRaceWitness, ProbeArm::StaleReadsWeakCas] {
+                not_eligible(&c.class_name, arm, "no threads/executors/locks in reachable bytecode");
+            }
+        }
+        if env.seed == cfg.seed && env.timezone.is_none() && env.locale.is_none() {
+            modules.entry(c.module.clone()).or_default().push(i);
+        }
+    }
+    if enabled.contains(&ProbeArm::TuscanOrder) {
+        for (module, idxs) in modules {
+            if idxs.len() >= 2 {
+                units.push(WorkUnit {
+                    arm: ProbeArm::TuscanOrder,
+                    kind: UnitKind::OrderCross,
+                    class_idx: None,
+                    module: module.clone(),
+                    label: format!("module {module} ({} classes)", idxs.len()),
+                    priority: 50.0,
+                });
+            }
+        }
+    }
+    units
+}
+
+fn base_spec(module: &str, targets: Vec<String>, env: &ClassEnv) -> ProbeSpec {
+    ProbeSpec {
+        module: module.to_string(),
+        targets,
+        seed: env.seed,
+        strategy: None,
+        perturbations: PerturbationConfig::default(),
+        timezone: env.timezone.clone(),
+        locale: env.locale.clone(),
+        variant: "baseline".to_string(),
+    }
+}
+
+fn unit_specs(
+    unit: &WorkUnit,
+    classes: &[TestClassInfo],
+    green: &[Option<ClassEnv>],
+    cfg: &HuntConfig,
+) -> Vec<ProbeSpec> {
+    let k = cfg.seeds_per_probe.max(1) as u64;
+    if unit.kind == UnitKind::OrderCross {
+        let env = ClassEnv {
+            seed: cfg.seed,
+            timezone: None,
+            locale: None,
+        };
+        let members: Vec<String> = classes
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| {
+                c.module == unit.module
+                    && green[*i]
+                        .as_ref()
+                        .is_some_and(|e| e.seed == cfg.seed && e.timezone.is_none() && e.locale.is_none())
+            })
+            .map(|(_, c)| c.class_name.clone())
+            .collect();
+        let mut reversed = members.clone();
+        reversed.reverse();
+        let mut shuffled = members;
+        let mut rng = SplitMix64::new(cfg.seed ^ 0x554e_4c45_4153_4831);
+        for i in (1..shuffled.len()).rev() {
+            let j = (rng.next_u64() % (i as u64 + 1)) as usize;
+            shuffled.swap(i, j);
+        }
+        let mut a = base_spec(&unit.module, reversed, &env);
+        a.variant = "cross-class order: reversed".to_string();
+        let mut b = base_spec(&unit.module, shuffled, &env);
+        b.variant = format!("cross-class order: shuffled (seed {})", cfg.seed);
+        return if a.targets == b.targets { vec![a] } else { vec![a, b] };
+    }
+    let Some(ci) = unit.class_idx else {
+        return Vec::new();
+    };
+    let c = &classes[ci];
+    let Some(env) = green[ci].as_ref() else {
+        return Vec::new();
+    };
+    let base = base_spec(&c.module, vec![c.class_name.clone()], env);
+    let seeds = |start: u64| (0..k).map(move |i| start.wrapping_add(i));
+    match &unit.kind {
+        UnitKind::NonDex => seeds(env.seed)
+            .map(|s| {
+                let mut p = base.clone();
+                p.seed = s;
+                p.perturbations.collection_shuffle = true;
+                p.perturbations.listdir_shuffle = true;
+                p.variant = "collection_shuffle".to_string();
+                p
+            })
+            .collect(),
+        UnitKind::OrderWithin => (1..=k.max(4))
+            .map(|i| {
+                let mut p = base.clone();
+                let s = cfg.seed.wrapping_add(i);
+                p.perturbations.test_order_seed = Some(s);
+                p.variant = format!("test_order_seed={s}");
+                p
+            })
+            .collect(),
+        UnitKind::OrderTwice => {
+            let mut p = base.with_targets(vec![c.class_name.clone(), c.class_name.clone()]);
+            p.variant = "class run twice in one JVM".to_string();
+            vec![p]
+        }
+        UnitKind::Clock(chunk) => clock_variants(env, has_timing_risk(c))
+            .into_iter()
+            .skip(chunk * k as usize)
+            .take(k as usize)
+            .map(|v| {
+                let mut p = base.clone();
+                match v {
+                    ClockVariant::Epoch(e) => {
+                        p.perturbations.clock_epoch = Some(e);
+                        p.variant = format!("clock_epoch={}", e.as_str());
+                    }
+                    ClockVariant::Tz(tz) => {
+                        p.timezone = Some(tz.to_string());
+                        p.locale = Some(env.locale.clone().unwrap_or_else(|| "ROOT".to_string()));
+                        p.variant = format!("timezone={tz}");
+                    }
+                    ClockVariant::Locale(l) => {
+                        p.locale = Some(l.to_string());
+                        p.timezone = Some(env.timezone.clone().unwrap_or_else(|| "UTC".to_string()));
+                        p.variant = format!("locale={l}");
+                    }
+                    ClockVariant::Chaos => {
+                        p.perturbations.clock_chaos = true;
+                        p.variant = "clock_chaos".to_string();
+                    }
+                    ClockVariant::StepCost(ns, seed) => {
+                        p.seed = seed;
+                        p.perturbations.step_cost_ns = Some(ns);
+                        p.variant = format!("step_cost_ns={ns}");
+                    }
+                }
+                p
+            })
+            .collect(),
+        UnitKind::Pos => seeds(env.seed)
+            .map(|s| {
+                let mut p = base.clone();
+                p.seed = s;
+                p.strategy = Some(StrategyKind::Conflict);
+                p.variant = "strategy=conflict (pos)".to_string();
+                p
+            })
+            .collect(),
+        UnitKind::SyncP => seeds(env.seed)
+            .map(|s| {
+                let mut p = base.clone();
+                p.seed = s;
+                p.perturbations.detect_races = true;
+                p.perturbations.detect_lock_cycles = true;
+                p.variant = "detect_races+detect_lock_cycles".to_string();
+                p
+            })
+            .collect(),
+        UnitKind::Stale => seeds(env.seed)
+            .map(|s| {
+                let mut p = base.clone();
+                p.seed = s;
+                p.perturbations.stale_reads = true;
+                p.perturbations.spurious_wakeups = true;
+                p.variant = "stale_reads+spurious_wakeups".to_string();
+                p
+            })
+            .collect(),
+        UnitKind::OrderIsolated => c
+            .test_methods
+            .iter()
+            .take(20)
+            .map(|m| {
+                let mut p = base.with_targets(vec![format!("{}#{m}", c.class_name)]);
+                p.variant = "test run alone in a fresh JVM".to_string();
+                p
+            })
+            .collect(),
+        UnitKind::OrderCross => Vec::new(),
+    }
+}
+
+fn unit_kind_name(kind: &UnitKind) -> String {
+    match kind {
+        UnitKind::NonDex => "collection_shuffle seeds".to_string(),
+        UnitKind::OrderWithin => "within-class test_order_seed".to_string(),
+        UnitKind::OrderTwice => "class twice in one JVM".to_string(),
+        UnitKind::OrderIsolated => "each test alone in a fresh JVM".to_string(),
+        UnitKind::OrderCross => "cross-class order (reversed + shuffled)".to_string(),
+        UnitKind::Clock(c) => format!("clock/time zone/locale variants chunk {}", c + 1),
+        UnitKind::Pos => "strategy conflict (pos) seeds".to_string(),
+        UnitKind::SyncP => "detect_races+detect_lock_cycles seeds".to_string(),
+        UnitKind::Stale => "stale_reads+spurious_wakeups seeds".to_string(),
+    }
+}
+
+fn sort_units(units: &mut [WorkUnit]) {
+    units.sort_by(|a, b| {
+        b.priority
+            .total_cmp(&a.priority)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+}
+
+/// What `run_hunt` would execute if every class were baseline-green (for `--plan-only`).
+pub fn plan_units(classes: &[TestClassInfo], cfg: &HuntConfig) -> (Vec<PlannedUnit>, Vec<UnprobedEntry>) {
+    let green: Vec<Option<ClassEnv>> = classes
+        .iter()
+        .map(|_| {
+            Some(ClassEnv {
+                seed: cfg.seed,
+                timezone: None,
+                locale: None,
+            })
+        })
+        .collect();
+    let mut unprobed = Vec::new();
+    let mut units = build_units(classes, &green, cfg, &mut unprobed);
+    sort_units(&mut units);
+    let planned = units
+        .iter()
+        .map(|u| PlannedUnit {
+            arm: arm_name(u.arm).to_string(),
+            target: u.label.clone(),
+            kind: unit_kind_name(&u.kind),
+            runs: unit_specs(u, classes, &green, cfg).len(),
+        })
+        .collect();
+    (planned, unprobed)
+}
+
+// ---------------------------------------------------------------------------
+// The hunt
+// ---------------------------------------------------------------------------
+
+struct Hunt<'a> {
+    classes: &'a [TestClassInfo],
+    cfg: &'a HuntConfig,
+    exec: &'a mut dyn ProbeExecutor,
+    start_ms: u64,
+    green: Vec<Option<ClassEnv>>,
+    baseline_out: Vec<Option<ProbeOutcome>>,
+    evidence: BTreeMap<String, RunEvidence>,
+    verification_runs: usize,
+    candidates: Vec<FlakeCandidate>,
+    unconfirmed: Vec<UnconfirmedLead>,
+    seen: BTreeSet<(String, FlakeCategory)>,
+    order_context: BTreeMap<String, Vec<String>>,
+}
+
+fn class_of(test_id: &str) -> &str {
+    test_id.split('#').next().unwrap_or(test_id)
+}
+
+impl Hunt<'_> {
+    fn out_of_time(&self) -> bool {
+        self.cfg.time_budget_ms > 0
+            && self.exec.elapsed_ms().saturating_sub(self.start_ms) >= self.cfg.time_budget_ms
+    }
+
+    fn record(&mut self, outs: &[ProbeOutcome]) {
+        for o in outs {
+            if !o.run_id.is_empty() {
+                self.evidence.insert(o.run_id.clone(), o.evidence());
+            }
+        }
+    }
+
+    /// Runs verification / attribution specs (not charged to the probe budget).
+    fn verify(&mut self, specs: &[ProbeSpec]) -> Vec<ProbeOutcome> {
+        let outs = self.exec.run_batch(specs);
+        self.verification_runs += outs.len();
+        self.record(&outs);
+        outs
+    }
+
+    fn verify_one(&mut self, spec: &ProbeSpec) -> ProbeOutcome {
+        self.verify(std::slice::from_ref(spec))
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| ProbeOutcome::harness_error(&spec.target_string(), "executor returned no outcome"))
+    }
+
+    fn class_index(&self, class_name: &str) -> Option<usize> {
+        self.classes.iter().position(|c| c.class_name == class_name)
+    }
+
+    fn env_of(&self, class_name: &str) -> ClassEnv {
+        self.class_index(class_name)
+            .and_then(|i| self.green[i].clone())
+            .unwrap_or(ClassEnv {
+                seed: self.cfg.seed,
+                timezone: None,
+                locale: None,
+            })
+    }
+
+    fn culprit(&self, test_id: &str, out: &ProbeOutcome) -> String {
+        if let Some(loc) = out.failure_location.as_ref() {
+            if !out.location_is_framework {
+                return loc.clone();
+            }
+        }
+        let class = class_of(test_id);
+        let method = test_id.split_once('#').map(|(_, m)| m).unwrap_or("");
+        match self.class_index(class) {
+            Some(i) if !method.is_empty() => self.classes[i].method_location(method),
+            Some(i) => format!(
+                "{} ({})",
+                self.classes[i]
+                    .source_file
+                    .clone()
+                    .unwrap_or_else(|| format!("{}.java", self.classes[i].simple_name())),
+                class
+            ),
+            None => test_id.to_string(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mark_unconfirmed(
+        &mut self,
+        test_id: &str,
+        arm: ProbeArm,
+        spec: &ProbeSpec,
+        fail: &ProbeOutcome,
+        other: Option<&ProbeOutcome>,
+        reason: String,
+        category: FlakeCategory,
+    ) {
+        self.seen.insert((test_id.to_string(), category));
+        self.unconfirmed.push(UnconfirmedLead {
+            test_id: test_id.to_string(),
+            arm: arm_name(arm).to_string(),
+            variant: format!("{} seed={}", spec.variant, spec.seed),
+            reason,
+            fail_run_id: fail.run_id.clone(),
+            other_run_id: other.map(|o| o.run_id.clone()).filter(|s| !s.is_empty()),
+            failure: fail.failure_message.clone(),
+        });
+    }
+
+    /// Replays `fail_spec`, checks the pass twin, and records a candidate or an unconfirmed
+    /// lead. Returns `true` when the candidate passed every gate.
+    #[allow(clippy::too_many_arguments)]
+    fn confirm(
+        &mut self,
+        test_id: &str,
+        arm: ProbeArm,
+        category: FlakeCategory,
+        fail_spec: &ProbeSpec,
+        fail_out: &ProbeOutcome,
+        pass_spec: &ProbeSpec,
+        pass_out: &ProbeOutcome,
+        witness: String,
+        polluter: Option<String>,
+    ) -> bool {
+        if self.out_of_time() {
+            self.mark_unconfirmed(
+                test_id,
+                arm,
+                fail_spec,
+                fail_out,
+                None,
+                "time budget exhausted before verification".to_string(),
+                category,
+            );
+            return false;
+        }
+        let replay = self.verify_one(fail_spec);
+        let test_failed_again = |o: &ProbeOutcome| {
+            o.is_failure()
+                && (o.test_results.is_empty()
+                    || !test_id.contains('#')
+                    || o.failed_tests().iter().any(|t| t == test_id))
+        };
+        if !test_failed_again(&replay) || replay.event_hash != fail_out.event_hash {
+            let why = if !replay.is_failure() {
+                format!("not reproducible: the identical request {} on replay", replay.outcome)
+            } else if replay.event_hash != fail_out.event_hash {
+                "not reproducible: replay failed with a different event hash (nondeterminism outside rewind's control)".to_string()
+            } else {
+                "not reproducible: replay failed a different test".to_string()
+            };
+            self.mark_unconfirmed(test_id, arm, fail_spec, fail_out, Some(&replay), why, category);
+            return false;
+        }
+        if !pass_out.is_pass() {
+            self.mark_unconfirmed(
+                test_id,
+                arm,
+                fail_spec,
+                fail_out,
+                Some(pass_out),
+                format!(
+                    "no passing counterfactual: the unperturbed request ({}) was {}",
+                    pass_spec.variant, pass_out.outcome
+                ),
+                category,
+            );
+            return false;
+        }
+        if pass_out.event_hash == fail_out.event_hash {
+            self.mark_unconfirmed(
+                test_id,
+                arm,
+                fail_spec,
+                fail_out,
+                Some(pass_out),
+                "pass and fail twins have identical event hashes".to_string(),
+                category,
+            );
+            return false;
+        }
+        let culprit = self.culprit(test_id, fail_out);
+        let candidate = FlakeCandidate {
+            test_id: test_id.to_string(),
+            arm,
+            axis: category.axis(),
+            outcomes: OutcomeBreakdown {
+                target_pass: 1,
+                target_failure: 2,
+                ..OutcomeBreakdown::default()
+            },
+            has_counterfactual_twin_proof: true,
+            pass_twin_hash: Some(pass_out.event_hash.clone()),
+            fail_twin_hash: Some(fail_out.event_hash.clone()),
+            minimal_witness: Some(witness),
+            reproducible_event_hash: Some(replay.event_hash.clone()),
+            replay_verified: true,
+            culprit_loc: Some(culprit),
+            severity_score: category.severity(),
+            pass_twin_run_id: Some(pass_out.run_id.clone()),
+            fail_twin_run_id: Some(fail_out.run_id.clone()),
+            replay_run_id: Some(replay.run_id.clone()),
+            category: Some(category),
+            variant: Some(fail_spec.variant.clone()),
+            seed: Some(fail_spec.seed),
+            failure: fail_out.failure_message.clone(),
+            repro_targets: fail_spec.targets.clone(),
+            repro_flags: fail_spec.repro_flags(),
+            polluter,
+            module: Some(fail_spec.module.clone()),
+        };
+        let decision = evaluate_quarantine_gate(&candidate, &self.evidence);
+        self.seen.insert((test_id.to_string(), category));
+        if decision.admitted {
+            self.candidates.push(candidate);
+            true
+        } else {
+            let reason = decision
+                .gates
+                .iter()
+                .filter(|g| !g.passed)
+                .map(|g| format!("{}: {}", g.gate_name, g.detail))
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.mark_unconfirmed(test_id, arm, fail_spec, fail_out, Some(pass_out), reason, category);
+            false
+        }
+    }
+
+    fn category_for(arm: ProbeArm, spec: &ProbeSpec) -> FlakeCategory {
+        match arm {
+            ProbeArm::NonDexShuffle => FlakeCategory::ImplementationDependent,
+            ProbeArm::ClockDeadlineMargin => {
+                if spec.variant.starts_with("step_cost_ns=") {
+                    FlakeCategory::TimingMargin
+                } else if spec.variant.starts_with("timezone=") {
+                    FlakeCategory::TimezoneDependent
+                } else if spec.variant.starts_with("locale=") {
+                    FlakeCategory::LocaleDependent
+                } else {
+                    FlakeCategory::TimeDependent
+                }
+            }
+            ProbeArm::TuscanOrder => FlakeCategory::OrderDependentVictim,
+            _ => FlakeCategory::Concurrency,
+        }
+    }
+
+    /// The unperturbed request for `targets` in the victim class's baseline environment.
+    fn unperturbed(&self, module: &str, targets: Vec<String>) -> ProbeSpec {
+        let class = targets
+            .last()
+            .map(|t| class_of(t).to_string())
+            .unwrap_or_default();
+        base_spec(module, targets, &self.env_of(&class))
+    }
+
+    /// Investigates a failing probe of a non-order arm. Returns `true` if anything was admitted.
+    fn investigate_perturbation(
+        &mut self,
+        arm: ProbeArm,
+        spec: &ProbeSpec,
+        out: &ProbeOutcome,
+        unit_seeds: &[u64],
+    ) -> bool {
+        let category = Self::category_for(arm, spec);
+        let class = spec.targets.first().cloned().unwrap_or_default();
+        let ci = self.class_index(&class);
+        let mut failing = out.failed_tests();
+        let mut method_outs: BTreeMap<String, (ProbeSpec, ProbeOutcome)> = BTreeMap::new();
+        if failing.is_empty() {
+            // The event log did not name the failing test: attribute by re-running each
+            // test method with the same perturbation and seed.
+            if let Some(i) = ci {
+                let specs: Vec<ProbeSpec> = self.classes[i]
+                    .test_methods
+                    .iter()
+                    .take(32)
+                    .map(|m| spec.with_targets(vec![format!("{class}#{m}")]))
+                    .collect();
+                let outs = self.verify(&specs);
+                for (s, o) in specs.into_iter().zip(outs) {
+                    if o.is_failure() {
+                        let t = s.targets[0].clone();
+                        failing.push(t.clone());
+                        method_outs.insert(t, (s, o));
+                    }
+                }
+            }
+            if failing.is_empty() {
+                let key = class.clone();
+                if !self.seen.contains(&(key.clone(), category)) {
+                    let pass_spec = self.unperturbed(&spec.module, spec.targets.clone());
+                    let pass = self
+                        .class_index(&class)
+                        .and_then(|i| self.baseline_out[i].clone())
+                        .unwrap_or_else(|| self.verify_one(&pass_spec));
+                    let witness = format!("{} seed={} (failing test not identified)", spec.variant, spec.seed);
+                    return self.confirm(&key, arm, category, spec, out, &pass_spec, &pass, witness, None);
+                }
+                return false;
+            }
+        }
+        let mut admitted = false;
+        for t in failing.into_iter().take(self.cfg.max_tests_per_lead) {
+            if self.seen.contains(&(t.clone(), category)) || self.out_of_time() {
+                continue;
+            }
+            // Method-level attribution under the same perturbation (same seed first).
+            let mut fail_pair = method_outs.remove(&t);
+            if fail_pair.is_none() {
+                let mut seeds = vec![spec.seed];
+                seeds.extend(unit_seeds.iter().copied().filter(|s| *s != spec.seed));
+                for s in seeds {
+                    let mut ms = spec.with_targets(vec![t.clone()]);
+                    ms.seed = s;
+                    let mo = self.verify_one(&ms);
+                    if mo.is_failure() {
+                        fail_pair = Some((ms, mo));
+                        break;
+                    }
+                }
+            }
+            let (fail_spec, fail_out, pass_spec, pass_out) = match fail_pair {
+                Some((ms, mo)) => {
+                    // Pass twin: the same single test without the perturbation, same seed.
+                    let mut ps = self.unperturbed(&ms.module, ms.targets.clone());
+                    ps.seed = ms.seed;
+                    let mut po = self.verify_one(&ps);
+                    if !po.is_pass() && category == FlakeCategory::Concurrency {
+                        // The schedule is the perturbation: any passing schedule seed is a twin.
+                        let env = self.env_of(class_of(&t));
+                        for s in [env.seed, env.seed.wrapping_add(1), env.seed.wrapping_add(2)] {
+                            if s == ms.seed {
+                                continue;
+                            }
+                            let mut ps2 = ps.clone();
+                            ps2.seed = s;
+                            let po2 = self.verify_one(&ps2);
+                            if po2.is_pass() {
+                                ps = ps2;
+                                po = po2;
+                                break;
+                            }
+                        }
+                    }
+                    (ms, mo, ps, po)
+                }
+                None => {
+                    // Fails only in its class context: keep the class-level request.
+                    let ps = self.unperturbed(&spec.module, spec.targets.clone());
+                    let po = ci
+                        .and_then(|i| self.baseline_out[i].clone())
+                        .filter(|b| b.is_pass())
+                        .unwrap_or_else(|| self.verify_one(&ps));
+                    (spec.clone(), out.clone(), ps, po)
+                }
+            };
+            let witness = if category == FlakeCategory::Concurrency {
+                format!(
+                    "{} seed={} fails; unperturbed seed={} passes",
+                    fail_spec.variant, fail_spec.seed, pass_spec.seed
+                )
+            } else {
+                format!("{} seed={}", fail_spec.variant, fail_spec.seed)
+            };
+            admitted |= self.confirm(
+                &t, arm, category, &fail_spec, &fail_out, &pass_spec, &pass_out, witness, None,
+            );
+        }
+        admitted
+    }
+
+    /// Investigates a failing order probe: identify victim(s), classify victim / brittle /
+    /// non-idempotent, and minimize to a `(polluter, victim)` pair when possible.
+    fn investigate_order(&mut self, arm: ProbeArm, spec: &ProbeSpec, out: &ProbeOutcome) -> bool {
+        let executed: Vec<&TestResult> = out.test_results.iter().collect();
+        let failing = out.failed_tests();
+        if failing.is_empty() {
+            let key = spec.targets.first().cloned().unwrap_or_default();
+            let cat = if spec.targets.len() == 2 && spec.targets[0] == spec.targets[1] {
+                FlakeCategory::NonIdempotent
+            } else if spec.targets.len() == 1 && key.contains('#') {
+                FlakeCategory::OrderDependentBrittle
+            } else {
+                FlakeCategory::OrderDependentVictim
+            };
+            if self.seen.contains(&(key.clone(), cat)) {
+                return false;
+            }
+            if spec.targets.iter().map(|t| class_of(t)).collect::<BTreeSet<_>>().len() == 1 {
+                let ci = self.class_index(class_of(&key));
+                if let Some(base) = ci.and_then(|i| self.baseline_out[i].clone()) {
+                    let ps = self.unperturbed(&spec.module, vec![class_of(&key).to_string()]);
+                    let witness = format!("{} (failing test not identified)", spec.variant);
+                    return self.confirm(&key, arm, cat, spec, out, &ps, &base, witness, None);
+                }
+            }
+            self.mark_unconfirmed(
+                &key,
+                arm,
+                spec,
+                out,
+                None,
+                "could not attribute the order failure to a test (no per-test results)".to_string(),
+                cat,
+            );
+            return false;
+        }
+        let mut admitted = false;
+        for v in failing.into_iter().take(self.cfg.max_tests_per_lead) {
+            if self.out_of_time() {
+                break;
+            }
+            if [
+                FlakeCategory::OrderDependentVictim,
+                FlakeCategory::OrderDependentBrittle,
+                FlakeCategory::NonIdempotent,
+            ]
+            .iter()
+            .any(|c| self.seen.contains(&(v.clone(), *c)))
+            {
+                continue;
+            }
+            let order: Vec<String> = executed.iter().map(|r| r.test_id.clone()).collect();
+            let alone_spec = self.unperturbed(&spec.module, vec![v.clone()]);
+            let alone = self.verify_one(&alone_spec);
+            if !alone.is_pass() && !alone.is_failure() {
+                self.mark_unconfirmed(
+                    &v,
+                    arm,
+                    spec,
+                    out,
+                    Some(&alone),
+                    format!("running the test alone was {}", alone.outcome),
+                    FlakeCategory::OrderDependentVictim,
+                );
+                continue;
+            }
+            if alone.is_failure() {
+                // Brittle: fails on its own; passes only after some state-setter ran.
+                let cls = class_of(&v).to_string();
+                let before: Vec<String> = self
+                    .class_index(&cls)
+                    .and_then(|i| self.baseline_out[i].as_ref())
+                    .map(|b| {
+                        let pos = b.test_results.iter().position(|r| r.test_id == v);
+                        b.test_results
+                            .iter()
+                            .take(pos.unwrap_or(0))
+                            .map(|r| r.test_id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut pass_pair: Option<(ProbeSpec, ProbeOutcome, String)> = None;
+                for s in before.iter().rev().take(self.cfg.max_pair_probes) {
+                    let ps = self.unperturbed(&spec.module, vec![s.clone(), v.clone()]);
+                    let po = self.verify_one(&ps);
+                    if po.is_pass() {
+                        pass_pair = Some((ps, po, s.clone()));
+                        break;
+                    }
+                }
+                let (ps, po, setter) = match pass_pair {
+                    Some((ps, po, s)) => (ps, po, Some(s)),
+                    None => {
+                        let ps = self.unperturbed(&spec.module, vec![cls.clone()]);
+                        let po = self
+                            .class_index(&cls)
+                            .and_then(|i| self.baseline_out[i].clone())
+                            .unwrap_or_else(|| self.verify_one(&ps));
+                        (ps, po, None)
+                    }
+                };
+                let witness = match &setter {
+                    Some(s) => format!("fails alone; passes after {s}"),
+                    None => format!("fails alone; passes in its class's default order ({})", spec.variant),
+                };
+                self.order_context.insert(v.clone(), order.clone());
+                admitted |= self.confirm(
+                    &v,
+                    arm,
+                    FlakeCategory::OrderDependentBrittle,
+                    &alone_spec,
+                    &alone,
+                    &ps,
+                    &po,
+                    witness,
+                    setter,
+                );
+                continue;
+            }
+            // Victim: passes alone. Find a single polluter among tests that ran before it.
+            let fail_pos = executed
+                .iter()
+                .rposition(|r| r.test_id == v && r.failed)
+                .unwrap_or(executed.len());
+            let mut preds: Vec<String> = Vec::new();
+            for r in executed[..fail_pos].iter().rev() {
+                if !preds.contains(&r.test_id) {
+                    preds.push(r.test_id.clone());
+                }
+            }
+            // Re-running the victim itself first detects non-idempotence.
+            if let Some(p) = preds.iter().position(|p| *p == v) {
+                let me = preds.remove(p);
+                preds.insert(0, me);
+            }
+            let mut found: Option<(ProbeSpec, ProbeOutcome, String)> = None;
+            for p in preds.into_iter().take(self.cfg.max_pair_probes) {
+                if self.out_of_time() {
+                    break;
+                }
+                let ps = self.unperturbed(&spec.module, vec![p.clone(), v.clone()]);
+                let po = self.verify_one(&ps);
+                if po.is_failure() && po.failed_tests().iter().any(|t| *t == v) {
+                    found = Some((ps, po, p));
+                    break;
+                }
+            }
+            self.order_context.insert(v.clone(), order.clone());
+            match found {
+                Some((fs, fo, p)) => {
+                    let cat = if p == v {
+                        FlakeCategory::NonIdempotent
+                    } else {
+                        FlakeCategory::OrderDependentVictim
+                    };
+                    let witness = if p == v {
+                        format!("{v} fails on its second run in one JVM")
+                    } else {
+                        format!("{p} then {v}: {v} fails; {v} alone passes")
+                    };
+                    let polluter = if p == v { None } else { Some(p) };
+                    admitted |= self.confirm(&v, arm, cat, &fs, &fo, &alone_spec, &alone, witness, polluter);
+                }
+                None => {
+                    let cat = if spec.targets.len() == 2 && spec.targets[0] == spec.targets[1] {
+                        FlakeCategory::NonIdempotent
+                    } else {
+                        FlakeCategory::OrderDependentVictim
+                    };
+                    // Pass twin: the same target set in its default order.
+                    let ps = if spec.targets.len() == 1 || cat == FlakeCategory::NonIdempotent {
+                        self.unperturbed(&spec.module, vec![class_of(&v).to_string()])
+                    } else {
+                        alone_spec.clone()
+                    };
+                    let po = if ps.targets == alone_spec.targets {
+                        alone.clone()
+                    } else {
+                        self.class_index(class_of(&v))
+                            .and_then(|i| self.baseline_out[i].clone())
+                            .unwrap_or_else(|| self.verify_one(&ps))
+                    };
+                    let witness = format!("{}: {v} fails (no single polluter found)", spec.variant);
+                    admitted |= self.confirm(&v, arm, cat, spec, out, &ps, &po, witness, None);
+                }
+            }
+        }
+        admitted
+    }
+}
+
+/// Runs baselines, then bandit-driven perturbation probes until the budget, the time budget,
+/// or the eligible work is exhausted; verifies every lead.
+pub fn run_hunt(
+    classes: &[TestClassInfo],
+    cfg: &HuntConfig,
+    exec: &mut dyn ProbeExecutor,
+) -> HuntResult {
+    let start_ms = exec.elapsed_ms();
+    let mut hunt = Hunt {
+        classes,
+        cfg,
+        exec,
+        start_ms,
+        green: vec![None; classes.len()],
+        baseline_out: vec![None; classes.len()],
+        evidence: BTreeMap::new(),
+        verification_runs: 0,
+        candidates: Vec::new(),
+        unconfirmed: Vec::new(),
+        seen: BTreeSet::new(),
+        order_context: BTreeMap::new(),
+    };
+    let mut execution = HuntExecution {
+        classes_discovered: classes.len(),
+        ..HuntExecution::default()
+    };
+
+    // ---- Baselines --------------------------------------------------------------------
+    let default_env = ClassEnv {
+        seed: cfg.seed,
+        timezone: None,
+        locale: None,
+    };
+    let specs: Vec<ProbeSpec> = classes
+        .iter()
+        .map(|c| base_spec(&c.module, vec![c.class_name.clone()], &default_env))
+        .collect();
+    let outs = hunt.exec.run_batch(&specs);
+    execution.baseline_runs += outs.len();
+    hunt.record(&outs);
+    let mut failing: Vec<(usize, ProbeOutcome, Vec<String>)> = Vec::new();
+    for (i, o) in outs.into_iter().enumerate() {
+        if o.is_pass() {
+            hunt.green[i] = Some(default_env.clone());
+            hunt.baseline_out[i] = Some(o);
+        } else {
+            failing.push((i, o, Vec::new()));
+        }
+    }
+    // Triage 1: the host's time zone / locale (tests written for the author's machine).
+    if let Some((tz, loc)) = cfg.host_env.clone() {
+        let idxs: Vec<usize> = failing
+            .iter()
+            .filter(|(_, o, _)| o.is_failure())
+            .map(|(i, _, _)| *i)
+            .collect();
+        if !idxs.is_empty() {
+            let env = ClassEnv {
+                seed: cfg.seed,
+                timezone: Some(tz.clone()),
+                locale: Some(loc.clone()),
+            };
+            let specs: Vec<ProbeSpec> = idxs
+                .iter()
+                .map(|i| base_spec(&classes[*i].module, vec![classes[*i].class_name.clone()], &env))
+                .collect();
+            let outs = hunt.exec.run_batch(&specs);
+            execution.baseline_runs += outs.len();
+            hunt.record(&outs);
+            for (i, o) in idxs.into_iter().zip(outs) {
+                if o.is_pass() {
+                    hunt.green[i] = Some(env.clone());
+                    hunt.baseline_out[i] = Some(o);
+                    execution.baseline_notes.push(BaselineNote {
+                        class_name: classes[i].class_name.clone(),
+                        note: format!(
+                            "fails in the fixed default environment (UTC, ROOT locale) but passes with the host's timezone={tz} locale={loc}; probed in the host environment"
+                        ),
+                    });
+                } else if let Some(f) = failing.iter_mut().find(|(j, _, _)| *j == i) {
+                    f.2.push(format!("host timezone={tz} locale={loc}: {}", o.outcome));
+                }
+            }
+        }
+    }
+    // Triage 2: other schedule seeds for classes that use threads (a seed-dependent
+    // baseline failure is itself a schedule flake; the schedule arms rediscover it).
+    let k = cfg.seeds_per_probe.max(1) as u64;
+    for (i, o, notes) in failing.iter_mut() {
+        if hunt.green[*i].is_some() || !o.is_failure() || !has_schedule_risk(&classes[*i]) {
+            continue;
+        }
+        let specs: Vec<ProbeSpec> = (1..k.max(2))
+            .map(|d| {
+                let env = ClassEnv {
+                    seed: cfg.seed.wrapping_add(d),
+                    timezone: None,
+                    locale: None,
+                };
+                base_spec(&classes[*i].module, vec![classes[*i].class_name.clone()], &env)
+            })
+            .collect();
+        let outs = hunt.exec.run_batch(&specs);
+        execution.baseline_runs += outs.len();
+        hunt.record(&outs);
+        if let Some((s, po)) = specs.iter().zip(outs).find(|(_, po)| po.is_pass()) {
+            hunt.green[*i] = Some(ClassEnv {
+                seed: s.seed,
+                timezone: None,
+                locale: None,
+            });
+            hunt.baseline_out[*i] = Some(po);
+            execution.baseline_notes.push(BaselineNote {
+                class_name: classes[*i].class_name.clone(),
+                note: format!(
+                    "fails at schedule seed {} but passes at seed {}: schedule-dependent; probed from seed {}",
+                    cfg.seed, s.seed, s.seed
+                ),
+            });
+        } else {
+            notes.push(format!(
+                "schedule seeds {}..{}: all fail",
+                cfg.seed,
+                cfg.seed.wrapping_add(k.max(2) - 1)
+            ));
+        }
+    }
+    for (i, o, notes) in failing {
+        if hunt.green[i].is_some() {
+            continue;
+        }
+        execution.baseline_failures.push(BaselineFailure {
+            class_name: classes[i].class_name.clone(),
+            outcome: o.outcome.as_str().to_string(),
+            first_line: o
+                .failure_message
+                .clone()
+                .unwrap_or_else(|| o.failure_kind.clone().unwrap_or_default()),
+            run_id: o.run_id.clone(),
+            triage: if notes.is_empty() {
+                "none applicable".to_string()
+            } else {
+                notes.join("; ")
+            },
+        });
+    }
+    execution.classes_baselined = hunt.green.iter().filter(|g| g.is_some()).count();
+
+    // ---- Profiles & pruning -----------------------------------------------------------
+    let profiles: Vec<TestRiskProfile> = classes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut p = c.profile.clone();
+            if let Some(o) = &hunt.baseline_out[i] {
+                p.avg_cost_ms = o.cost_ms;
+            }
+            p
+        })
+        .collect();
+    let mut prune_report = prune_pure_tests(&profiles);
+    // Unknown profiles are never pruned.
+    prune_report
+        .pruned_pure_tests
+        .retain(|t| !classes.iter().any(|c| c.class_name == *t && c.risk_unknown));
+    execution.pruned_pure = prune_report.pruned_pure_tests.clone();
+
+    // ---- Probe loop -------------------------------------------------------------------
+    let mut unprobed = Vec::new();
+    let mut units = build_units(classes, &hunt.green, cfg, &mut unprobed);
+    for (i, c) in classes.iter().enumerate() {
+        if hunt.green[i].is_none() {
+            for arm in &cfg.arms {
+                unprobed.push(UnprobedEntry {
+                    target: c.class_name.clone(),
+                    arm: arm_name(*arm).to_string(),
+                    reason: "baseline failed".to_string(),
+                });
+            }
+        }
+    }
+    sort_units(&mut units);
+    let mut queues: BTreeMap<ProbeArm, Vec<WorkUnit>> = BTreeMap::new();
+    for u in units {
+        execution
+            .probes
+            .entry(arm_name(u.arm).to_string())
+            .or_default()
+            .scheduled += unit_specs(&u, classes, &hunt.green, cfg).len();
+        queues.entry(u.arm).or_default().push(u);
+    }
+    for q in queues.values_mut() {
+        q.reverse(); // pop() takes the highest priority
+    }
+    let mean_cost = {
+        let costs: Vec<f64> = hunt
+            .baseline_out
+            .iter()
+            .flatten()
+            .map(|o| o.cost_ms)
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .collect();
+        if costs.is_empty() {
+            100.0
+        } else {
+            costs.iter().sum::<f64>() / costs.len() as f64
+        }
+    };
+    let init: BTreeMap<ProbeArm, f64> = ProbeArm::ALL.iter().map(|a| (*a, mean_cost)).collect();
+    let mut bandit = ThompsonBanditAllocator::with_initial_costs(cfg.seed, &init);
+    let parallel = hunt.exec.parallelism().max(1);
+    let mut stopped_by = "exhausted".to_string();
+    loop {
+        if cfg.budget > 0 && execution.probe_executions >= cfg.budget {
+            stopped_by = "budget".to_string();
+            break;
+        }
+        if hunt.out_of_time() {
+            stopped_by = "time".to_string();
+            break;
+        }
+        let eligible: Vec<ProbeArm> = queues
+            .iter()
+            .filter(|(_, q)| !q.is_empty())
+            .map(|(a, _)| *a)
+            .collect();
+        let Some(arm) = bandit.select_arm(&eligible) else {
+            break;
+        };
+        let Some(unit) = queues.get_mut(&arm).and_then(Vec::pop) else {
+            break;
+        };
+        let mut specs = unit_specs(&unit, classes, &hunt.green, cfg);
+        if cfg.budget > 0 {
+            specs.truncate(cfg.budget - execution.probe_executions);
+        }
+        let unit_seeds: Vec<u64> = specs.iter().map(|s| s.seed).collect();
+        let mut lead: Option<(ProbeSpec, ProbeOutcome)> = None;
+        let mut cost = 0.0;
+        let mut ran = 0usize;
+        let mut sequences: Vec<Vec<String>> = Vec::new();
+        for chunk in specs.chunks(parallel) {
+            let outs = hunt.exec.run_batch(chunk);
+            hunt.record(&outs);
+            let stats = execution.probes.entry(arm_name(arm).to_string()).or_default();
+            for (s, o) in chunk.iter().zip(outs) {
+                ran += 1;
+                stats.executed += 1;
+                stats.cost_ms += o.cost_ms;
+                cost += o.cost_ms;
+                if o.is_pass() || o.is_failure() {
+                    execution.valid_probe_executions += 1;
+                } else {
+                    stats.invalid += 1;
+                }
+                if o.is_pass() {
+                    sequences.push(o.test_results.iter().map(|r| r.test_id.clone()).collect());
+                }
+                if lead.is_none() && o.is_failure() {
+                    lead = Some((s.clone(), o));
+                }
+            }
+            if lead.is_some() || hunt.out_of_time() {
+                break;
+            }
+        }
+        execution.probe_executions += ran;
+        if unit.kind == UnitKind::OrderWithin
+            && lead.is_none()
+            && sequences.len() >= 2
+            && !sequences[0].is_empty()
+            && sequences.iter().all(|q| *q == sequences[0])
+        {
+            unprobed.push(UnprobedEntry {
+                target: unit.label.clone(),
+                arm: arm_name(arm).to_string(),
+                reason: "order not varied: every test_order_seed ran the tests in the same order (@FixMethodOrder or a custom runner); only the twice-in-one-JVM and cross-class probes reordered it".to_string(),
+            });
+        }
+        let found = match lead {
+            Some((s, o)) => {
+                if arm == ProbeArm::TuscanOrder {
+                    hunt.investigate_order(arm, &s, &o)
+                } else {
+                    hunt.investigate_perturbation(arm, &s, &o, &unit_seeds)
+                }
+            }
+            None => false,
+        };
+        if found {
+            execution
+                .probes
+                .entry(arm_name(arm).to_string())
+                .or_default()
+                .hits += 1;
+        }
+        bandit.record_outcome(arm, found, if ran > 0 { cost / ran as f64 } else { cost });
+    }
+    for (arm, q) in queues {
+        for u in q {
+            unprobed.push(UnprobedEntry {
+                target: u.label.clone(),
+                arm: arm_name(arm).to_string(),
+                reason: stopped_by.clone(),
+            });
+        }
+    }
+    execution.unprobed = unprobed;
+    execution.stopped_by = stopped_by;
+    execution.verification_runs = hunt.verification_runs;
+    execution.wall_ms = hunt.exec.elapsed_ms().saturating_sub(start_ms);
+
+    HuntResult {
+        execution,
+        candidates: hunt.candidates,
+        unconfirmed: hunt.unconfirmed,
+        prune_report,
+        arm_stats: bandit.arm_stats().values().cloned().collect(),
+        evidence: hunt.evidence,
+        order_context: hunt.order_context,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{build_verified_proof_report, RiskVector};
+    use super::*;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    enum FakeResult {
+        Pass,
+        Fail(Vec<String>),
+        Invalid,
+    }
+
+    type Rule = Box<dyn FnMut(&ProbeSpec, &[String], usize) -> FakeResult>;
+
+    /// Scripted executor: expands targets into test ids, asks `rule` for the result, and
+    /// produces deterministic hashes (identical requests replay to identical hashes).
+    struct Fake {
+        clock: u64,
+        cost: u64,
+        n: usize,
+        methods: BTreeMap<String, Vec<String>>,
+        rule: Rule,
+        seen: BTreeMap<String, usize>,
+        log: Vec<ProbeSpec>,
+    }
+
+    impl Fake {
+        fn new(classes: &[TestClassInfo], rule: Rule) -> Self {
+            Fake {
+                clock: 0,
+                cost: 100,
+                n: 0,
+                methods: classes
+                    .iter()
+                    .map(|c| (c.class_name.clone(), c.test_methods.clone()))
+                    .collect(),
+                rule,
+                seen: BTreeMap::new(),
+                log: Vec::new(),
+            }
+        }
+
+        fn expand(&self, spec: &ProbeSpec) -> Vec<String> {
+            let mut order = Vec::new();
+            for part in &spec.targets {
+                if part.contains('#') {
+                    order.push(part.clone());
+                    continue;
+                }
+                let mut ms: Vec<String> = self
+                    .methods
+                    .get(part)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| format!("{part}#{m}"))
+                    .collect();
+                if let Some(s) = spec.perturbations.test_order_seed {
+                    let len = ms.len().max(1);
+                    ms.rotate_left((s as usize) % len);
+                }
+                order.extend(ms);
+            }
+            order
+        }
+    }
+
+    impl ProbeExecutor for Fake {
+        fn run_batch(&mut self, specs: &[ProbeSpec]) -> Vec<ProbeOutcome> {
+            specs
+                .iter()
+                .map(|spec| {
+                    self.log.push(spec.clone());
+                    self.clock += self.cost;
+                    self.n += 1;
+                    let key = serde_json::to_string(spec).unwrap();
+                    let nth = *self.seen.entry(key.clone()).and_modify(|c| *c += 1).or_insert(0);
+                    let order = self.expand(spec);
+                    let res = (self.rule)(spec, &order, nth);
+                    let (outcome, failed): (OutcomeClass, Vec<String>) = match res {
+                        FakeResult::Pass => (OutcomeClass::TargetPass, Vec::new()),
+                        FakeResult::Fail(f) => (OutcomeClass::TargetFailure, f),
+                        FakeResult::Invalid => (OutcomeClass::HarnessError, Vec::new()),
+                    };
+                    let mut h = DefaultHasher::new();
+                    key.hash(&mut h);
+                    outcome.as_str().hash(&mut h);
+                    failed.hash(&mut h);
+                    let test_results = if outcome == OutcomeClass::HarnessError {
+                        Vec::new()
+                    } else {
+                        order
+                            .iter()
+                            .map(|t| TestResult {
+                                test_id: t.clone(),
+                                failed: failed.contains(t),
+                            })
+                            .collect()
+                    };
+                    ProbeOutcome {
+                        run_id: format!("run{:04}", self.n),
+                        outcome,
+                        event_hash: format!("sha256:{:016x}", h.finish()),
+                        target: spec.target_string(),
+                        failure_kind: (outcome == OutcomeClass::TargetFailure)
+                            .then(|| "assertion".to_string()),
+                        failure_message: failed.first().map(|t| format!("AssertionError in {t}")),
+                        failure_location: Some("Assert.java:117 (org.junit.Assert.assertEquals)".to_string()),
+                        location_is_framework: true,
+                        test_results,
+                        cost_ms: self.cost as f64,
+                    }
+                })
+                .collect()
+        }
+
+        fn elapsed_ms(&self) -> u64 {
+            self.clock
+        }
+    }
+
+    fn class(name: &str, methods: &[&str], risk: RiskVector) -> TestClassInfo {
+        TestClassInfo {
+            class_name: name.to_string(),
+            module: "m".to_string(),
+            framework: "junit4".to_string(),
+            test_methods: methods.iter().map(|m| m.to_string()).collect(),
+            profile: TestRiskProfile {
+                test_id: name.to_string(),
+                risk,
+                ..TestRiskProfile::default()
+            },
+            ..TestClassInfo::default()
+        }
+    }
+
+    fn rng_risk() -> RiskVector {
+        RiskVector {
+            rng_hash: 1,
+            ..RiskVector::default()
+        }
+    }
+
+    fn cfg_with(arms: &[ProbeArm]) -> HuntConfig {
+        HuntConfig {
+            seed: 7,
+            arms: arms.to_vec(),
+            ..HuntConfig::default()
+        }
+    }
+
+    fn verdict_of(r: &HuntResult) -> HuntVerdict {
+        let report = build_verified_proof_report(
+            r.candidates.clone(),
+            r.prune_report.clone(),
+            &r.evidence,
+        );
+        hunt_verdict(r.execution.valid_probe_executions, report.admitted_flakes.len()).0
+    }
+
+    #[test]
+    fn baseline_failure_is_excluded_reported_and_zero_probes_is_inconclusive() {
+        let classes = vec![class("p.Broken", &["t"], rng_risk())];
+        let mut fake = Fake::new(
+            &classes,
+            Box::new(|_: &ProbeSpec, order: &[String], _: usize| FakeResult::Fail(order.to_vec())),
+        );
+        let cfg = HuntConfig {
+            host_env: Some(("America/Los_Angeles".to_string(), "en_US".to_string())),
+            ..cfg_with(&UNLEASH_ARMS)
+        };
+        let r = run_hunt(&classes, &cfg, &mut fake);
+        assert_eq!(r.execution.baseline_failures.len(), 1);
+        let bf = &r.execution.baseline_failures[0];
+        assert_eq!(bf.class_name, "p.Broken");
+        assert_eq!(bf.outcome, "target_failure");
+        assert!(bf.triage.contains("host timezone=America/Los_Angeles"), "{}", bf.triage);
+        assert_eq!(r.execution.probe_executions, 0);
+        assert_eq!(r.execution.classes_baselined, 0);
+        assert!(r.candidates.is_empty() && r.unconfirmed.is_empty());
+        assert!(r
+            .execution
+            .unprobed
+            .iter()
+            .any(|u| u.target == "p.Broken" && u.reason == "baseline failed"));
+        // No probe ever targeted the broken class.
+        assert!(fake.log.iter().all(|s| s.variant == "baseline"));
+        let v = verdict_of(&r);
+        assert_eq!(v, HuntVerdict::Inconclusive);
+        assert_eq!(v.exit_code(), 2);
+    }
+
+    #[test]
+    fn host_environment_rebaselines_and_clock_arm_finds_timezone_dependence() {
+        let classes = vec![class(
+            "p.Zoned",
+            &["stamp"],
+            RiskVector {
+                timers_clocks: 1,
+                ..RiskVector::default()
+            },
+        )];
+        // Passes only in America/Los_Angeles (the "author's" zone).
+        let mut fake = Fake::new(
+            &classes,
+            Box::new(|s: &ProbeSpec, order: &[String], _: usize| {
+                if s.timezone.as_deref() == Some("America/Los_Angeles") {
+                    FakeResult::Pass
+                } else {
+                    FakeResult::Fail(order.to_vec())
+                }
+            }),
+        );
+        let cfg = HuntConfig {
+            host_env: Some(("America/Los_Angeles".to_string(), "en_US".to_string())),
+            ..cfg_with(&[ProbeArm::ClockDeadlineMargin])
+        };
+        let r = run_hunt(&classes, &cfg, &mut fake);
+        assert!(r.execution.baseline_failures.is_empty());
+        assert_eq!(r.execution.baseline_notes.len(), 1);
+        assert_eq!(r.candidates.len(), 1, "{:?}", r.unconfirmed);
+        let c = &r.candidates[0];
+        assert_eq!(c.test_id, "p.Zoned#stamp");
+        assert_eq!(c.category, Some(FlakeCategory::TimezoneDependent));
+        assert!(c
+            .repro_flags
+            .iter()
+            .any(|f| f.starts_with("--jvm-arg=-Duser.timezone=")));
+        assert_eq!(verdict_of(&r), HuntVerdict::FlakyTestsFound);
+    }
+
+    #[test]
+    fn nondex_hit_is_attributed_verified_and_admitted_while_clean_class_is_not() {
+        let classes = vec![
+            class("p.Hashy", &["a", "b"], rng_risk()),
+            class("p.Clean", &["x"], RiskVector::default()),
+        ];
+        let mut fake = Fake::new(
+            &classes,
+            Box::new(|s: &ProbeSpec, order: &[String], _: usize| {
+                if s.perturbations.collection_shuffle && order.iter().any(|t| t == "p.Hashy#b") {
+                    FakeResult::Fail(vec!["p.Hashy#b".to_string()])
+                } else {
+                    FakeResult::Pass
+                }
+            }),
+        );
+        let r = run_hunt(&classes, &cfg_with(&[ProbeArm::NonDexShuffle]), &mut fake);
+        assert_eq!(r.candidates.len(), 1, "{:?}", r.unconfirmed);
+        let c = &r.candidates[0];
+        assert_eq!(c.test_id, "p.Hashy#b");
+        assert_eq!(c.category, Some(FlakeCategory::ImplementationDependent));
+        assert_eq!(c.repro_targets, vec!["p.Hashy#b".to_string()]);
+        assert!(c.repro_flags.contains(&"--collection-shuffle".to_string()));
+        assert_ne!(c.pass_twin_run_id, c.fail_twin_run_id);
+        assert!(r.unconfirmed.is_empty());
+        let report = build_verified_proof_report(
+            r.candidates.clone(),
+            r.prune_report.clone(),
+            &r.evidence,
+        );
+        assert_eq!(report.admitted_flakes.len(), 1);
+        assert_eq!(r.execution.probes["nondex_shuffle"].hits, 1);
+        assert_eq!(verdict_of(&r), HuntVerdict::FlakyTestsFound);
+        assert_eq!(HuntVerdict::FlakyTestsFound.exit_code(), 1);
+        assert!(r.execution.verification_runs >= 2);
+    }
+
+    #[test]
+    fn bandit_gives_a_hitting_arm_more_of_a_constrained_budget_deterministically() {
+        let classes: Vec<TestClassInfo> = (0..30)
+            .map(|i| {
+                class(
+                    &format!("p.C{i:02}"),
+                    &["m"],
+                    RiskVector {
+                        rng_hash: 1,
+                        timers_clocks: 1,
+                        ..RiskVector::default()
+                    },
+                )
+            })
+            .collect();
+        let run = || {
+            let mut fake = Fake::new(
+                &classes,
+                Box::new(|s: &ProbeSpec, order: &[String], _: usize| {
+                    if s.perturbations.collection_shuffle {
+                        FakeResult::Fail(order.to_vec())
+                    } else {
+                        FakeResult::Pass
+                    }
+                }),
+            );
+            let cfg = HuntConfig {
+                budget: 20,
+                seeds_per_probe: 1,
+                ..cfg_with(&[ProbeArm::NonDexShuffle, ProbeArm::ClockDeadlineMargin])
+            };
+            run_hunt(&classes, &cfg, &mut fake)
+        };
+        let r = run();
+        let nondex = r.execution.probes["nondex_shuffle"].executed;
+        let clock = r.execution.probes["clock_deadline_margin"].executed;
+        assert_eq!(nondex + clock, 20);
+        assert_eq!(r.execution.stopped_by, "budget");
+        assert!(nondex > 2 * clock, "nondex={nondex} clock={clock}");
+        assert_eq!(r.execution.probes["clock_deadline_margin"].hits, 0);
+        let pulls: BTreeMap<ProbeArm, u64> = r.arm_stats.iter().map(|s| (s.arm, s.pulls)).collect();
+        assert_eq!(pulls[&ProbeArm::NonDexShuffle] as usize, nondex);
+        // Identical under the same seed.
+        let r2 = run();
+        assert_eq!(r2.execution.probes, r.execution.probes);
+    }
+
+    #[test]
+    fn invalid_probes_are_counted_and_never_become_candidates_or_passes() {
+        let classes = vec![class("p.Hashy", &["a", "b"], rng_risk())];
+        let mut fake = Fake::new(
+            &classes,
+            Box::new(|s: &ProbeSpec, _: &[String], _: usize| {
+                if s.perturbations.collection_shuffle {
+                    FakeResult::Invalid
+                } else {
+                    FakeResult::Pass
+                }
+            }),
+        );
+        let r = run_hunt(&classes, &cfg_with(&[ProbeArm::NonDexShuffle]), &mut fake);
+        let arm = &r.execution.probes["nondex_shuffle"];
+        assert_eq!(arm.executed, 3);
+        assert_eq!(arm.invalid, 3);
+        assert_eq!(arm.hits, 0);
+        assert_eq!(r.execution.valid_probe_executions, 0);
+        assert!(r.candidates.is_empty() && r.unconfirmed.is_empty());
+        assert_eq!(verdict_of(&r), HuntVerdict::Inconclusive);
+    }
+
+    #[test]
+    fn non_reproducible_failure_is_unconfirmed_not_admitted() {
+        let classes = vec![class("p.Hashy", &["a", "b"], rng_risk())];
+        // Every distinct request fails the first time only.
+        let mut fake = Fake::new(
+            &classes,
+            Box::new(|s: &ProbeSpec, _: &[String], nth: usize| {
+                if s.perturbations.collection_shuffle && nth == 0 {
+                    FakeResult::Fail(vec!["p.Hashy#b".to_string()])
+                } else {
+                    FakeResult::Pass
+                }
+            }),
+        );
+        let r = run_hunt(&classes, &cfg_with(&[ProbeArm::NonDexShuffle]), &mut fake);
+        assert!(r.candidates.is_empty());
+        assert_eq!(r.unconfirmed.len(), 1);
+        assert_eq!(r.unconfirmed[0].test_id, "p.Hashy#b");
+        assert!(r.unconfirmed[0].reason.starts_with("not reproducible"), "{}", r.unconfirmed[0].reason);
+        assert!(r.unconfirmed[0].other_run_id.is_some());
+        assert_eq!(verdict_of(&r), HuntVerdict::NoFlakesFoundWithinBudget);
+        assert_eq!(HuntVerdict::NoFlakesFoundWithinBudget.exit_code(), 0);
+    }
+
+    fn order_rule() -> Rule {
+        Box::new(|_: &ProbeSpec, order: &[String], _: usize| {
+            let mut polluted = false;
+            let mut set_up = false;
+            let mut failed = Vec::new();
+            for t in order {
+                match t.as_str() {
+                    "p.Od#b_polluter" => polluted = true,
+                    "p.Od#a_victim" if polluted => failed.push(t.clone()),
+                    "p.Br#s_setter" => set_up = true,
+                    "p.Br#t_brittle" if !set_up => failed.push(t.clone()),
+                    _ => {}
+                }
+            }
+            if failed.is_empty() {
+                FakeResult::Pass
+            } else {
+                FakeResult::Fail(failed)
+            }
+        })
+    }
+
+    #[test]
+    fn order_probes_find_victim_with_polluter_pair_and_brittle_with_setter() {
+        let static_risk = RiskVector {
+            static_writes: 1,
+            static_reads: 1,
+            ..RiskVector::default()
+        };
+        let classes = vec![
+            class("p.Od", &["a_victim", "b_polluter", "c_other"], static_risk.clone()),
+            class("p.Br", &["s_setter", "t_brittle"], static_risk),
+        ];
+        let mut fake = Fake::new(&classes, order_rule());
+        let r = run_hunt(&classes, &cfg_with(&[ProbeArm::TuscanOrder]), &mut fake);
+        let by_id: BTreeMap<&str, &FlakeCandidate> =
+            r.candidates.iter().map(|c| (c.test_id.as_str(), c)).collect();
+        let victim = by_id.get("p.Od#a_victim").expect("victim admitted");
+        assert_eq!(victim.category, Some(FlakeCategory::OrderDependentVictim));
+        assert_eq!(victim.polluter.as_deref(), Some("p.Od#b_polluter"));
+        assert_eq!(
+            victim.repro_targets,
+            vec!["p.Od#b_polluter".to_string(), "p.Od#a_victim".to_string()]
+        );
+        let brittle = by_id.get("p.Br#t_brittle").expect("brittle admitted");
+        assert_eq!(brittle.category, Some(FlakeCategory::OrderDependentBrittle));
+        assert_eq!(brittle.polluter.as_deref(), Some("p.Br#s_setter"));
+        assert_eq!(brittle.repro_targets, vec!["p.Br#t_brittle".to_string()]);
+        let report = build_verified_proof_report(
+            r.candidates.clone(),
+            r.prune_report.clone(),
+            &r.evidence,
+        );
+        assert_eq!(report.admitted_flakes.len(), r.candidates.len());
+        assert!(!r.candidates.iter().any(|c| c.test_id.contains("c_other")));
+    }
+
+    #[test]
+    fn budget_and_time_budget_are_enforced_and_reported() {
+        let classes: Vec<TestClassInfo> = (0..3)
+            .map(|i| class(&format!("p.H{i}"), &["m"], rng_risk()))
+            .collect();
+        fn pass() -> Rule {
+            Box::new(|_: &ProbeSpec, _: &[String], _: usize| FakeResult::Pass)
+        }
+
+        let mut fake = Fake::new(&classes, pass());
+        let cfg = HuntConfig {
+            budget: 4,
+            ..cfg_with(&[ProbeArm::NonDexShuffle])
+        };
+        let r = run_hunt(&classes, &cfg, &mut fake);
+        assert_eq!(r.execution.probe_executions, 4);
+        assert_eq!(r.execution.stopped_by, "budget");
+        assert_eq!(r.execution.probes["nondex_shuffle"].scheduled, 9);
+        assert!(r
+            .execution
+            .unprobed
+            .iter()
+            .any(|u| u.reason == "budget" && u.arm == "nondex_shuffle"));
+        assert_eq!(verdict_of(&r), HuntVerdict::NoFlakesFoundWithinBudget);
+
+        let mut fake = Fake::new(&classes, pass());
+        fake.cost = 1000;
+        let cfg = HuntConfig {
+            time_budget_ms: 4500,
+            ..cfg_with(&[ProbeArm::NonDexShuffle])
+        };
+        let r = run_hunt(&classes, &cfg, &mut fake);
+        assert_eq!(r.execution.baseline_runs, 3);
+        assert_eq!(r.execution.probe_executions, 2);
+        assert_eq!(r.execution.stopped_by, "time");
+        assert_eq!(r.execution.wall_ms, 5000);
+        assert!(r.execution.unprobed.iter().any(|u| u.reason == "time"));
+    }
+
+    #[test]
+    fn plan_lists_units_and_never_schedules_surgical() {
+        let classes = vec![
+            class("p.Hashy", &["a", "b"], rng_risk()),
+            class("p.Pure", &["x"], RiskVector::default()),
+        ];
+        let (planned, unprobed) = plan_units(&classes, &HuntConfig::default());
+        assert!(planned.iter().all(|u| u.arm != "surgical_schedule"));
+        assert!(planned
+            .iter()
+            .any(|u| u.arm == "nondex_shuffle" && u.target == "p.Pure"));
+        assert!(unprobed
+            .iter()
+            .any(|u| u.target == "p.Pure" && u.arm == "pos_schedule"));
+        assert!(planned.iter().any(|u| u.kind.starts_with("cross-class")));
+        assert_eq!(parse_arm("nondex-shuffle"), Some(ProbeArm::NonDexShuffle));
+        assert_eq!(parse_arm("bogus"), None);
+    }
+}

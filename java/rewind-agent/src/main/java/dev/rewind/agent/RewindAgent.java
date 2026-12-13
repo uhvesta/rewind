@@ -82,6 +82,33 @@ public final class RewindAgent {
         bootstrapConflictMessage = message;
     }
 
+    /** Installation outcome of the last premain: "not_installed", "installed" or "disabled". */
+    private static volatile String installationState = "not_installed";
+
+    /**
+     * Definitive installation state. "disabled" means premain hit a bootstrap or registration conflict
+     * and registered no class transformer; {@code rewind.agent.disabled} then carries the cause for code
+     * in other class loaders, and {@code RewindScheduler.startSession} refuses to start.
+     */
+    public static String getInstallationState() {
+        return installationState;
+    }
+
+    /** Leaves the application untouched and publishes the cause once, on every launch path. */
+    private static void disableActivation() {
+        installationState = "disabled";
+        String cause = bootstrapConflictCause + ": " + bootstrapConflictMessage;
+        try {
+            // Same key as RewindScheduler.AGENT_DISABLED_PROPERTY; literal so a broken runtime is not loaded.
+            System.setProperty("rewind.agent.disabled", cause);
+        } catch (Throwable ignored) {
+        }
+        System.err.println("[rewind-agent] disabled: " + cause
+                + "; no classes were instrumented. Make the Rewind cache directory writable"
+                + " (REWIND_HOME/cache, ~/.rewind/cache or java.io.tmpdir) and keep dev.rewind.rt off"
+                + " -Xbootclasspath and the system class path, then re-run.");
+    }
+
     static Set<String> getForeignAgentLocations() {
         return foreignAgentLocations;
     }
@@ -134,6 +161,8 @@ public final class RewindAgent {
     }
 
     public static void premain(String agentArgs, Instrumentation inst) {
+        final boolean timing = isAgentTimingEnabled();
+        final long tStart = timing ? System.nanoTime() : 0L;
         bootstrapConflictCause = null;
         bootstrapConflictMessage = null;
         parseAgentArgs(agentArgs);
@@ -177,7 +206,9 @@ public final class RewindAgent {
             return;
         }
 
+        final long tArgs = timing ? System.nanoTime() : 0L;
         foreignAgentLocations = collectForeignAgentLocations(selfLocations);
+        final long tForeign = timing ? System.nanoTime() : 0L;
 
         File bootJar = null;
         if (agentFile != null) {
@@ -194,20 +225,62 @@ public final class RewindAgent {
             }
         }
 
+        final long tBootJar = timing ? System.nanoTime() : 0L;
         preloadRuntimeClasses(agentFile, bootJar);
+        final long tPreload = timing ? System.nanoTime() : 0L;
 
+        // Transactional install: transformed classes call dev.rewind.rt, so never rewrite anything
+        // unless the runtime is the single bootstrap copy every loader resolves.
+        if (bootstrapConflictCause != null) {
+            disableActivation();
+            return;
+        }
         try {
             RewindClassTransformer transformer = new RewindClassTransformer(
                     foreignAgentLocations, agentExcludeArg, agentIncludeArg);
             transformer.warmUp();
             inst.addTransformer(RewindJava9ModuleSupport.wrapTransformer(transformer, inst), false);
+            installationState = "installed";
         } catch (Throwable t) {
             recordBootstrapConflict(
                     "agent_conflict",
                     "Failed to initialize or register RewindClassTransformer: " + t
             );
-            System.err.println("[rewind-agent] Warning: failed to register transformer: " + t);
+            disableActivation();
+            return;
         }
+        try {
+            dev.rewind.rt.RewindAutoSession.installReportOnExitIfRequested();
+        } catch (Throwable t) {
+            System.err.println("[rewind-agent] Warning: failed to install session report: " + t);
+        }
+        if (timing) {
+            long tEnd = System.nanoTime();
+            System.err.println("[rewind-agent] premain timing: total=" + fmtMs(tEnd - tStart)
+                    + " args=" + fmtMs(tArgs - tStart)
+                    + " foreignAgents=" + fmtMs(tForeign - tArgs)
+                    + " bootJar=" + fmtMs(tBootJar - tForeign)
+                    + " preload=" + fmtMs(tPreload - tBootJar)
+                    + " transformer=" + fmtMs(tEnd - tPreload));
+        }
+    }
+
+    /** Opt-in premain phase timing: -Drewind.agent.timing=true or REWIND_AGENT_TIMING=1|true. */
+    static boolean isAgentTimingEnabled() {
+        try {
+            if ("true".equalsIgnoreCase(System.getProperty("rewind.agent.timing"))) {
+                return true;
+            }
+            String env = System.getenv("REWIND_AGENT_TIMING");
+            return env != null && ("1".equals(env.trim()) || "true".equalsIgnoreCase(env.trim()));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static String fmtMs(long nanos) {
+        long tenths = Math.max(0L, nanos) / 100_000L;
+        return (tenths / 10) + "." + (tenths % 10) + "ms";
     }
 
     private static void startTier1Profile() {

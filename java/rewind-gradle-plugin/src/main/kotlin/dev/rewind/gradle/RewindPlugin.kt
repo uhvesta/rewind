@@ -1236,6 +1236,14 @@ abstract class RewindPlugin @Inject constructor(
                 val orderFile = rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt")
                 val rootProjectDirPath = rootProject.projectDir.absolutePath
                 val maxWorkersCount = rootProject.gradle.startParameter.maxWorkerCount
+                // F-BUILD-04: opt-in removal of stale declared outputs before a seeded/explicit order run.
+                val cleanStaleOutputsToken = if (activeSeed != null &&
+                    parseBooleanProperty(rootProject, RewindStaleOutputCleaner.PROPERTY) == true
+                ) {
+                    java.util.UUID.randomUUID().toString()
+                } else {
+                    null
+                }
                 val serviceProvider = rootProject.gradle.sharedServices.registerIfAbsent(
                     "rewindTaskOrderService",
                     RewindTaskOrderService::class.java
@@ -1255,6 +1263,9 @@ abstract class RewindPlugin @Inject constructor(
                     parameters.maxWorkers.set(maxWorkersCount)
                     if (taskOrderControlFile != null) {
                         parameters.controlFilePath.set(taskOrderControlFile)
+                    }
+                    if (cleanStaleOutputsToken != null) {
+                        parameters.cleanedStaleOutputsToken.set(cleanStaleOutputsToken)
                     }
                 }
                 listenerRegistry.onTaskCompletion(serviceProvider)
@@ -1288,6 +1299,9 @@ abstract class RewindPlugin @Inject constructor(
                         parsedSwapPair,
                         parsedForceOrder
                     )
+                    if (cleanStaleOutputsToken != null) {
+                        RewindStaleOutputCleaner.install(rootProject, cleanStaleOutputsToken)
+                    }
                 }
             }
 
@@ -1346,13 +1360,16 @@ abstract class RewindPlugin @Inject constructor(
     ) {
         val cliExcludedTasks = rootProject.gradle.startParameter.excludedTaskNames.toSet()
         val projectsToOrder = selectProjectsToOrder(rootProject)
-        // Collect all tasks in projectsToOrder so transitive dependsOn/finalizedBy edges through
-        // skipped or CLI-excluded tasks (e.g. javadoc) are preserved in predecessors.
-        val allTasks = projectsToOrder.flatMap { project ->
-            project.tasks.names.toList().mapNotNull { name ->
-                runCatching { project.tasks.getByName(name) }.getOrNull()
-            }
-        }.sortedBy { it.path }
+        // Only the tasks this invocation will schedule: the closure of the requested tasks (plus the
+        // forceTaskOrder/swapTaskPair tokens) over taskDependencies + finalizedBy, sorted by path.
+        // Realizing and resolving every task of the build made Gradle require credentials of
+        // unrequested publish repositories and defeated configuration avoidance (F-BUILD-05).
+        // Intermediate skipped tasks (e.g. javadoc) stay in the set so transitive edges are preserved.
+        val allTasks = RewindRequestedTaskClosure.compute(
+            rootProject,
+            projectsToOrder,
+            forceTaskOrder + listOfNotNull(swapTaskPair?.first, swapTaskPair?.second)
+        ) { t -> isTaskExcludedByCli(t.name, t.path, cliExcludedTasks) }
         if (allTasks.size <= 1) return
 
         val byPath = allTasks.associateBy { it.path }

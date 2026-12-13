@@ -342,7 +342,14 @@ impl RunStore {
         };
         let result = (|| -> Result<()> {
             writeln!(file, "{json}")?;
-            file.sync_all()?;
+            // tmp + rename keeps publication atomic. The device flush is only paid for
+            // non-pass records: on macOS sync_all() is F_FULLFSYNC (~7 ms, serialized
+            // across the device), the worker's sibling artifacts (events.jsonl,
+            // schedule.bin) are never synced anyway, and passing runs are usually
+            // pruned by finalize_batch_records moments later.
+            if !record.status.is_pass() {
+                file.sync_all()?;
+            }
             drop(file);
             fs::rename(&tmp, run_dir.join("run.json"))?;
             Ok(())
@@ -635,5 +642,26 @@ mod tests {
             1
         );
         assert_eq!(store.list_runs(None, None, 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn write_run_record_roundtrips_pass_and_non_pass_without_tmp_leftovers() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_owned());
+        for (id, status) in [("passrec1", RunStatus::Pass), ("failrec1", RunStatus::Fail)] {
+            let (_, path) = store.allocate_run_dir(id).unwrap();
+            let record = dummy_record(id, status);
+            store.write_run_record(&path, &record).unwrap();
+            // Overwrite once more to exercise the replace path.
+            store.write_run_record(&path, &record).unwrap();
+            let (loaded, _) = store.read_run_record(id).unwrap();
+            assert_eq!(loaded.run_id, id);
+            assert_eq!(loaded.status, status);
+            let names: Vec<String> = fs::read_dir(&path)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, vec!["run.json".to_string()]);
+        }
     }
 }

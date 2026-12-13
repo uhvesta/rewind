@@ -2,13 +2,13 @@ package dev.rewind.agent;
 
 import dev.rewind.rt.EventLog;
 import dev.rewind.rt.RewindNetworkBoundary;
-import dev.rewind.rt.RewindProcessSupport;
 import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindScheduler.Mode;
 import dev.rewind.rt.RewindScheduler.SessionConfig;
 import dev.rewind.rt.RewindScheduler.SessionResult;
 import dev.rewind.rt.RewindScheduler.Strategy;
 import dev.rewind.rt.RewindStaticMutationTracker;
+import dev.rewind.rt.RewindWallTimeout;
 import dev.rewind.rt.SplitMix64;
 import dev.rewind.rt.StateSnapshot;
 
@@ -57,6 +57,12 @@ public final class RewindRunner {
     private static final long PARENT_GUARD_POLL_MS = 500L;
     private static volatile long activeWarmRunStartNs = 0L;
     private static volatile long activeWarmRunWallTimeoutMs = -1L;
+    /** Warm run teardown start (target returned); 0 = not in teardown. Cleared after the RPC line is flushed. */
+    private static volatile long activeWarmTeardownStartNs = 0L;
+    /** Warm teardown deadline (endSession, rollback, loader close, RPC write); the worker halts itself past it. */
+    static final String WARM_TEARDOWN_TIMEOUT_PROPERTY = "rewind.warmTeardownTimeoutMs";
+    static final long DEFAULT_WARM_TEARDOWN_TIMEOUT_MS = 10_000L;
+    static final int TEARDOWN_HALT_EXIT_CODE = 137;
     private static ParentLastUserClassLoader sharedUndoLoader = null;
 
     private static final class TrackCCliDefaults {
@@ -93,6 +99,9 @@ public final class RewindRunner {
     private RewindRunner() {}
 
     public static void main(String[] args) {
+        // F-RTSOUND-02: this JVM (one-shot or warm worker) belongs to the runner, so an abort that cannot unwind
+        // may write its result and halt the process.
+        RewindScheduler.markRunnerOwnedProcess();
         boolean forceJunit = false;
         boolean serverFlag = false;
         String cliConfigPath = null;
@@ -152,10 +161,9 @@ public final class RewindRunner {
                 cliTarget = args[++i];
                 cliTargetKind = "main";
                 hasOneShotArg = true;
-            } else if (("--junit5".equals(arg) || "--junit4".equals(arg) || "--testng".equals(arg))
-                    && i + 1 < args.length) {
+            } else if (frameworkKindForFlag(arg) != null && i + 1 < args.length) {
+                cliTargetKind = frameworkKindForFlag(arg);
                 cliTarget = args[++i];
-                cliTargetKind = "junit";
                 hasOneShotArg = true;
             } else if ("--first-concurrent-step".equals(arg) && i + 1 < args.length) {
                 cliFirstConcurrentStep = Long.parseLong(args[++i]);
@@ -499,6 +507,10 @@ public final class RewindRunner {
         }
         config.haltOnUnwindTimeout = true;
 
+        guardResultPath = config.workerResultPath != null
+                ? config.workerResultPath
+                : (config.runDir != null ? config.runDir.resolve(".worker_result.json") : null);
+        guardTarget = target;
         startParentGuard(parentPid, wallTimeoutMs, false);
         if (resolveStdinSentinel()) {
             startStdinSentinel();
@@ -619,6 +631,9 @@ public final class RewindRunner {
         TimeZone savedTz = TimeZone.getDefault();
         Locale savedLocale = Locale.getDefault();
         ClassLoader savedTccl = Thread.currentThread().getContextClassLoader();
+        WarmGlobals savedGlobals = WarmGlobals.capture();
+        String finalizationError = null;
+        String globalsRetireReason = null;
 
         ParentLastUserClassLoader runLoader = null;
         boolean useStaticUndoLog = false;
@@ -990,12 +1005,15 @@ public final class RewindRunner {
                 }
             }
         } finally {
-            activeWarmRunStartNs = 0L;
-            activeWarmRunWallTimeoutMs = -1L;
+            // WARM-02/WW-08: the wall guard stays armed through teardown and the RPC write; the teardown
+            // deadline starts now (see startParentGuard). Both are disarmed only after the line is flushed.
+            long teardownStartNs = System.nanoTime();
+            activeWarmTeardownStartNs = teardownStartNs == 0L ? 1L : teardownStartNs;
             if (sched != null) {
                 try {
                     result = sched.endSession(failure);
                 } catch (Throwable endErr) {
+                    finalizationError = endErr.toString();
                     try {
                         sched.emergencyShutdownFlush(failure != null ? failure : endErr);
                     } catch (Throwable ignored) {
@@ -1025,21 +1043,196 @@ public final class RewindRunner {
             Thread.currentThread().setContextClassLoader(savedTccl);
             TimeZone.setDefault(savedTz);
             Locale.setDefault(savedLocale);
+            savedGlobals.restorePropertiesObject();
             Properties curProps = System.getProperties();
             curProps.clear();
             curProps.putAll(savedProps);
             System.setOut(rpcOut);
             System.setErr(rpcErr);
+            globalsRetireReason = savedGlobals.restore();
         }
 
-        if (result != null) {
-            String workerJson = RewindScheduler.formatWorkerResultJson(result).trim();
-            rpcOut.print("{\"op\":\"result\",\"ok\":true,\"result\":");
-            rpcOut.print(workerJson);
-            rpcOut.print("}\n");
-            rpcOut.flush();
-        } else {
-            writeRpcError(rpcOut, internalError != null ? internalError : "Warm run failed without result");
+        try {
+            if (result != null) {
+                String retire = warmRetireReason(result, finalizationError, globalsRetireReason);
+                StringBuilder tail = new StringBuilder(64);
+                tail.append(",\"reusable\":").append(retire == null);
+                if (retire != null) {
+                    tail.append(",\"retireReason\":");
+                    EventLog.appendJsonString(tail, retire);
+                }
+                String workerJson = RewindScheduler.formatWorkerResultJson(result).trim();
+                rpcOut.print("{\"op\":\"result\",\"ok\":true,\"result\":");
+                rpcOut.print(workerJson);
+                rpcOut.print(tail.toString());
+                rpcOut.print("}\n");
+                rpcOut.flush();
+            } else {
+                writeRpcError(rpcOut, internalError != null ? internalError : "Warm run failed without result");
+            }
+        } finally {
+            activeWarmRunStartNs = 0L;
+            activeWarmRunWallTimeoutMs = -1L;
+            activeWarmTeardownStartNs = 0L;
+        }
+    }
+
+    /**
+     * Why the warm worker must not run another seed after this run, or null when it is as clean as a fresh JVM.
+     * A plain test failure (no abort, no survivors) is clean: failing seeds must not cost a JVM start each.
+     */
+    static String warmRetireReason(SessionResult result, String finalizationError, String globalsReason) {
+        if (finalizationError != null) {
+            return "end_session_error: " + finalizationError;
+        }
+        if (result != null && result.retireReason != null) {
+            if ("surviving_threads".equals(result.retireReason)
+                    && result.survivingThreads != null && !result.survivingThreads.isEmpty()) {
+                StringBuilder sb = new StringBuilder("surviving_threads: ");
+                for (int i = 0; i < result.survivingThreads.size() && i < 10; i++) {
+                    if (i > 0) sb.append(", ");
+                    sb.append(result.survivingThreads.get(i));
+                }
+                if (result.survivingThreads.size() > 10) {
+                    sb.append(", ...");
+                }
+                return sb.toString();
+            }
+            return result.retireReason;
+        }
+        return globalsReason;
+    }
+
+    /**
+     * JVM-global state a test can replace that a fresh JVM would not carry into the next seed. Cheap identity
+     * snapshots before the run; after it, what can be put back is put back, the rest retires the worker.
+     */
+    static final class WarmGlobals {
+        private final Properties props;
+        private final Thread.UncaughtExceptionHandler defaultUeh;
+        private final InputStream in;
+        private final Object securityManager;
+        private final java.net.ProxySelector proxySelector;
+        private final java.net.CookieHandler cookieHandler;
+        private final java.net.ResponseCache responseCache;
+        private final Object authenticator;
+        private final boolean authenticatorKnown;
+        private final Locale formatLocale;
+        private final Locale displayLocale;
+
+        private WarmGlobals() {
+            props = System.getProperties();
+            defaultUeh = Thread.getDefaultUncaughtExceptionHandler();
+            in = System.in;
+            securityManager = currentSecurityManager();
+            proxySelector = java.net.ProxySelector.getDefault();
+            cookieHandler = java.net.CookieHandler.getDefault();
+            responseCache = java.net.ResponseCache.getDefault();
+            Object[] auth = currentAuthenticator();
+            authenticatorKnown = auth != null;
+            authenticator = auth != null ? auth[0] : null;
+            formatLocale = Locale.getDefault(Locale.Category.FORMAT);
+            displayLocale = Locale.getDefault(Locale.Category.DISPLAY);
+        }
+
+        static WarmGlobals capture() {
+            return new WarmGlobals();
+        }
+
+        @SuppressWarnings("deprecation")
+        private static Object currentSecurityManager() {
+            try {
+                return System.getSecurityManager();
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+
+        /** {@code {authenticator}} on Java 9+ (Authenticator.getDefault), null when it cannot be read. */
+        private static Object[] currentAuthenticator() {
+            try {
+                Method m = java.net.Authenticator.class.getMethod("getDefault");
+                return new Object[] {m.invoke(null)};
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+
+        /** Puts back the original {@link System#getProperties()} object if the test replaced it. */
+        void restorePropertiesObject() {
+            if (System.getProperties() != props) {
+                System.setProperties(props);
+            }
+        }
+
+        /** Restores what can be restored; returns a retire reason for anything that could not be, else null. */
+        String restore() {
+            List<String> unfit = new ArrayList<>();
+            try {
+                if (Thread.getDefaultUncaughtExceptionHandler() != defaultUeh) {
+                    Thread.setDefaultUncaughtExceptionHandler(defaultUeh);
+                }
+            } catch (Throwable t) {
+                unfit.add("default_uncaught_exception_handler");
+            }
+            try {
+                if (System.in != in) {
+                    System.setIn(in);
+                }
+            } catch (Throwable t) {
+                unfit.add("system_in");
+            }
+            try {
+                if (java.net.ProxySelector.getDefault() != proxySelector) {
+                    java.net.ProxySelector.setDefault(proxySelector);
+                }
+            } catch (Throwable t) {
+                unfit.add("proxy_selector");
+            }
+            try {
+                if (java.net.CookieHandler.getDefault() != cookieHandler) {
+                    java.net.CookieHandler.setDefault(cookieHandler);
+                }
+            } catch (Throwable t) {
+                unfit.add("cookie_handler");
+            }
+            try {
+                if (java.net.ResponseCache.getDefault() != responseCache) {
+                    java.net.ResponseCache.setDefault(responseCache);
+                }
+            } catch (Throwable t) {
+                unfit.add("response_cache");
+            }
+            if (authenticatorKnown) {
+                try {
+                    Object[] now = currentAuthenticator();
+                    if (now == null || now[0] != authenticator) {
+                        java.net.Authenticator.setDefault((java.net.Authenticator) authenticator);
+                    }
+                } catch (Throwable t) {
+                    unfit.add("authenticator");
+                }
+            }
+            try {
+                Locale.setDefault(Locale.Category.FORMAT, formatLocale);
+                Locale.setDefault(Locale.Category.DISPLAY, displayLocale);
+            } catch (Throwable t) {
+                unfit.add("locale_categories");
+            }
+            if (currentSecurityManager() != securityManager) {
+                unfit.add("security_manager");
+            }
+            // The runner thread starts the next seed uninterrupted, like a fresh JVM's main thread.
+            Thread.interrupted();
+            if (unfit.isEmpty()) {
+                return null;
+            }
+            StringBuilder sb = new StringBuilder("jvm_global_state_changed: ");
+            for (int i = 0; i < unfit.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(unfit.get(i));
+            }
+            return sb.toString();
         }
     }
 
@@ -1155,25 +1348,112 @@ public final class RewindRunner {
         return tccl != null ? tccl : RewindRunner.class.getClassLoader();
     }
 
-    static int endSessionSafely(RewindScheduler sched, Throwable failure) {
-        int exitCode = failure == null ? 0 : 1;
-        if (sched != null) {
-            try {
-                SessionResult result = sched.endSession(failure);
-                if (result != null) {
-                    exitCode = result.exitCode;
-                }
-            } catch (Throwable endErr) {
-                try {
-                    sched.emergencyShutdownFlush(failure != null ? failure : endErr);
-                } catch (Throwable ignored) {
-                }
-            }
+    /** Exit code when session finalization itself failed: a harness error, never a pass. */
+    static final int FINALIZATION_ERROR_EXIT_CODE = 2;
+
+    interface SessionFinalizer {
+        SessionResult end() throws Throwable;
+    }
+
+    interface EmergencyFlush {
+        void flush(Throwable cause) throws Throwable;
+    }
+
+    static int endSessionSafely(final RewindScheduler sched, final Throwable failure) {
+        if (sched == null) {
+            return failure == null ? 0 : 1;
         }
-        return exitCode;
+        SessionConfig cfg = sched.getConfig();
+        return endSessionSafely(
+                () -> sched.endSession(failure),
+                sched::emergencyShutdownFlush,
+                failure,
+                cfg != null ? cfg.runDir : null,
+                cfg != null ? cfg.workerResultPath : null);
+    }
+
+    /**
+     * Exit code 0 only when {@code endSession} returned a result that says so. A finalization exception
+     * is a harness error: non-zero exit, and a {@code harness_error} worker result when nothing was written.
+     */
+    static int endSessionSafely(
+            SessionFinalizer finalizer,
+            EmergencyFlush emergencyFlush,
+            Throwable failure,
+            Path runDir,
+            Path workerResultPath) {
+        try {
+            SessionResult result = finalizer.end();
+            return result != null ? result.exitCode : FINALIZATION_ERROR_EXIT_CODE;
+        } catch (Throwable endErr) {
+            System.err.println("[rewind-runner] Session finalization failed: " + endErr);
+            endErr.printStackTrace(System.err);
+            try {
+                emergencyFlush.flush(failure != null ? failure : endErr);
+            } catch (Throwable ignored) {
+            }
+            Path out = workerResultPath != null
+                    ? workerResultPath
+                    : (runDir != null ? runDir.resolve(".worker_result.json") : null);
+            if (out != null && !Files.exists(out)) {
+                String msg = "session finalization failed: "
+                        + (endErr.getMessage() != null ? endErr.getMessage() : endErr.toString());
+                writeHarnessError(runDir, out, null, "session_finalization_error", msg,
+                        FINALIZATION_ERROR_EXIT_CODE);
+            }
+            return FINALIZATION_ERROR_EXIT_CODE;
+        }
+    }
+
+    /** Runner flag to framework target kind: {@code --junit5}, {@code --junit4}, {@code --testng}; else null. */
+    static String frameworkKindForFlag(String arg) {
+        if ("--junit5".equals(arg)) return "junit5";
+        if ("--junit4".equals(arg)) return "junit4";
+        if ("--testng".equals(arg)) return "testng";
+        return null;
+    }
+
+    /** {@code junit} = auto-detect test framework; {@code junit5|junit4|testng} = that adapter only. */
+    static boolean isFrameworkKind(String targetKind) {
+        return "junit".equals(targetKind) || "junit5".equals(targetKind)
+                || "junit4".equals(targetKind) || "testng".equals(targetKind);
+    }
+
+    /** Message marker matched by rewind-core's target_not_reached classifier ("0 tests executed"). */
+    static final class NoTestsExecutedException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        NoTestsExecutedException(String message) {
+            super(message);
+        }
     }
 
     static void runTarget(String target, String targetKind) throws Throwable {
+        TestRunCounts.reset();
+        runTargetParts(target, targetKind);
+        int executed = TestRunCounts.executedCount();
+        if (executed > 0) {
+            return;
+        }
+        int skipped = TestRunCounts.skippedCount();
+        String notes = TestRunCounts.notes();
+        String reason;
+        String hint;
+        if (skipped > 0) {
+            reason = skipped + " test(s) skipped, 0 tests executed (all disabled, ignored or assumption-aborted)";
+            hint = "Enable at least one test in the target, or pick a target whose tests run.";
+        } else {
+            reason = (notes.isEmpty() ? "no tests were discovered" : notes) + " (0 tests executed)";
+            hint = "Target a concrete test class or Class#method that the selected framework discovers"
+                    + " (--junit auto-detects JUnit Platform, JUnit 4, TestNG, sbt/ScalaTest).";
+        }
+        String msg = "No tests were executed for target " + (target == null ? "" : target.trim())
+                + ": " + reason + ". " + hint;
+        System.err.println("[rewind-runner] " + msg);
+        throw new NoTestsExecutedException(msg);
+    }
+
+    private static void runTargetParts(String target, String targetKind) throws Throwable {
         String trimmed = target == null ? "" : target.trim();
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
@@ -1182,7 +1462,7 @@ public final class RewindRunner {
         if (trimmed.indexOf(' ') >= 0 || trimmed.indexOf('\t') >= 0) {
             String[] parts = trimmed.split("\\s+");
             if (parts.length > 1) {
-                if (!"junit".equals(targetKind) && !parts[0].contains("#")) {
+                if (!isFrameworkKind(targetKind) && !parts[0].contains("#")) {
                     Class<?> mainClass = loadClassOrNull(parts[0]);
                     Method mainMethod = findPublicStaticMain(mainClass);
                     if (mainMethod != null) {
@@ -1248,6 +1528,7 @@ public final class RewindRunner {
         }
         boolean startedHere = sched != null && sched.markTargetStart(testId, "main");
         boolean ok = false;
+        TestRunCounts.executed();
         try {
             if ("org.testng.TestNG".equals(clazz.getName())) {
                 Class<?> listenerCls = Class.forName("org.testng.ITestListener", false, clazz.getClassLoader());
@@ -1313,7 +1594,9 @@ public final class RewindRunner {
             if (!isTestNGAvailable()) {
                 throw new IllegalStateException("TestNG is not available on classpath to run XML suite: " + target);
             }
-            TestNGInvoker.tryRunSuiteXml(target, testOrderSeed, checkStateLeak);
+            if (!TestNGInvoker.tryRunSuiteXml(target, testOrderSeed, checkStateLeak)) {
+                TestRunCounts.note("TestNG suite " + target + " selected no tests");
+            }
             return;
         }
 
@@ -1336,7 +1619,7 @@ public final class RewindRunner {
         }
 
         String gradleTaskProp = System.getProperty("rewind.gradleTask");
-        boolean junitMode = "junit".equals(targetKind)
+        boolean junitMode = isFrameworkKind(targetKind)
                 || (gradleTaskProp != null && !gradleTaskProp.trim().isEmpty());
         if (methodName == null && !junitMode) {
             Method mainMethod = findPublicStaticMain(clazz);
@@ -1347,11 +1630,20 @@ public final class RewindRunner {
         }
 
         if (Modifier.isAbstract(clazz.getModifiers())) {
+            String why = className + " is " + (clazz.isInterface() ? "an interface" : "an abstract class")
+                    + " and cannot be run; target a concrete subclass";
+            System.err.println("[rewind-runner] Skipping " + why);
+            TestRunCounts.note(why);
             return;
         }
 
         Long testOrderSeed = sched != null ? sched.getConfig().testOrderSeed : null;
         boolean checkStateLeak = sched != null && sched.getConfig().checkStateLeak;
+
+        if (!"junit".equals(targetKind) && isFrameworkKind(targetKind)) {
+            runExplicitFramework(clazz, methodName, targetKind, testOrderSeed, checkStateLeak);
+            return;
+        }
 
         if (isJUnitPlatformEngineAvailable()
                 && JUnitPlatformInvoker.tryRun(clazz, methodName, testOrderSeed, checkStateLeak)) {
@@ -1382,6 +1674,8 @@ public final class RewindRunner {
             if (!runJupiterFallbackClass(clazz, testOrderSeed, checkStateLeak)) {
                 if (junitMode) {
                     System.err.println("[rewind-runner] Skipping JUnit class with 0 tests: " + className);
+                    TestRunCounts.note("no JUnit Platform, JUnit 4, TestNG, sbt or ScalaTest tests found in "
+                            + className);
                     return;
                 }
                 throw new NoSuchMethodException("No main(String[]) or @Test methods in " + className);
@@ -1394,6 +1688,37 @@ public final class RewindRunner {
             throw new NoSuchMethodException("Method " + methodName + " not found on " + className);
         }
         invokeLifecycleAndTest(clazz, targetMethod, checkStateLeak);
+    }
+
+    /** {@code --junit5|--junit4|--testng}: run only the requested adapter; no fallback to others. */
+    private static void runExplicitFramework(Class<?> clazz, String methodName, String targetKind,
+            Long testOrderSeed, boolean checkStateLeak) throws Throwable {
+        boolean ran;
+        String adapter;
+        if ("junit5".equals(targetKind)) {
+            adapter = "JUnit Platform (--junit5)";
+            if (!isJUnitPlatformEngineAvailable()) {
+                throw new IllegalStateException(adapter + " requested but junit-platform-engine is not on the classpath");
+            }
+            ran = JUnitPlatformInvoker.tryRun(clazz, methodName, testOrderSeed, checkStateLeak);
+        } else if ("junit4".equals(targetKind)) {
+            adapter = "JUnit 4 (--junit4)";
+            if (!isJUnit4Available()) {
+                throw new IllegalStateException(adapter + " requested but junit:junit is not on the classpath");
+            }
+            ran = JUnit4Invoker.tryRun(clazz, methodName, testOrderSeed, checkStateLeak);
+        } else {
+            adapter = "TestNG (--testng)";
+            if (!isTestNGAvailable()) {
+                throw new IllegalStateException(adapter + " requested but org.testng is not on the classpath");
+            }
+            ran = TestNGInvoker.tryRun(clazz, methodName, testOrderSeed, checkStateLeak);
+        }
+        if (!ran) {
+            String sel = methodName != null ? clazz.getName() + "#" + methodName : clazz.getName();
+            System.err.println("[rewind-runner] " + adapter + " found no tests in " + sel);
+            TestRunCounts.note(adapter + " found no tests in " + sel);
+        }
     }
 
     private static boolean isRunnerClassAvailable(String... classNames) {
@@ -1479,6 +1804,7 @@ public final class RewindRunner {
         Method runMethod = runnerCls.getMethod("run", String[].class);
         boolean startedHere = sched != null && sched.markTargetStart(testId, "scalatest");
         boolean ok = false;
+        TestRunCounts.executed();
         try {
             Object res = runMethod.invoke(null, (Object) runnerArgs.toArray(new String[0]));
             if (Boolean.FALSE.equals(res)) {
@@ -1595,6 +1921,7 @@ public final class RewindRunner {
         StateSnapshot before = checkStateLeak ? StateSnapshot.capture() : null;
         Throwable primaryFailure = null;
         boolean startedHere = sched != null && sched.markTargetStart(testId, "method");
+        TestRunCounts.executed();
         try {
             for (Method bm : beforeEach) {
                 tryMakeAccessible(bm);
@@ -2756,6 +3083,24 @@ public final class RewindRunner {
         }
     }
 
+    /** {@code rewind.warmTeardownTimeoutMs} / {@code REWIND_WARM_TEARDOWN_TIMEOUT_MS}; default 10 s, 0 = no deadline. */
+    static long resolveWarmTeardownTimeoutMs() {
+        String raw = envOrProp("REWIND_WARM_TEARDOWN_TIMEOUT_MS", WARM_TEARDOWN_TIMEOUT_PROPERTY);
+        if (raw != null) {
+            try {
+                return Math.max(0L, Long.parseLong(raw.trim()));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return DEFAULT_WARM_TEARDOWN_TIMEOUT_MS;
+    }
+
+    /** True once a warm teardown that started at {@code teardownStartNs} has outlived its deadline. */
+    static boolean warmTeardownExpired(long teardownStartNs, long nowNs) {
+        long limitMs = resolveWarmTeardownTimeoutMs();
+        return limitMs > 0L && nowNs - teardownStartNs > limitMs * 1_000_000L;
+    }
+
     private static boolean resolveStdinSentinel() {
         String raw = envOrProp("REWIND_STDIN_SENTINEL", "rewind.stdinSentinel");
         return raw != null && ("1".equals(raw) || "true".equalsIgnoreCase(raw));
@@ -2766,34 +3111,53 @@ public final class RewindRunner {
             final long defaultWallTimeoutMs,
             final boolean warmWorkerMode
     ) {
+        final Thread runnerThread = Thread.currentThread();
+        final ParentDeathDetector parentWatch = new ParentDeathDetector(parentPid, ParentDeathDetector.SYSTEM);
         Thread guard = new Thread(new Runnable() {
             @Override
             public void run() {
-                final long guardStartNs = System.nanoTime();
+                // Fresh mode measures from JVM start (close to the CLI's spawn) so the in-JVM verdict lands
+                // before the CLI's backstop kill; computed here, off the startup path.
+                final long freshStartNs = warmWorkerMode ? 0L : jvmStartNanoTime();
+                long lastParentCheckNs = System.nanoTime();
                 while (true) {
+                    long startNs;
+                    long effWallTimeoutMs;
+                    if (warmWorkerMode) {
+                        startNs = activeWarmRunStartNs;
+                        long perRun = activeWarmRunWallTimeoutMs;
+                        effWallTimeoutMs = perRun >= 0L ? perRun : defaultWallTimeoutMs;
+                        long tdStartNs = activeWarmTeardownStartNs;
+                        if (tdStartNs != 0L && warmTeardownExpired(tdStartNs, System.nanoTime())
+                                && activeWarmTeardownStartNs == tdStartNs) {
+                            // Teardown hung (WARM-02): the result file is already written; die so the CLI
+                            // recovers it and retires this worker instead of waiting for the wall timeout.
+                            Runtime.getRuntime().halt(TEARDOWN_HALT_EXIT_CODE);
+                        }
+                    } else {
+                        startNs = freshStartNs;
+                        effWallTimeoutMs = defaultWallTimeoutMs;
+                    }
+                    long sleepMs = PARENT_GUARD_POLL_MS;
+                    if (startNs != 0L && effWallTimeoutMs > 0L) {
+                        long remainingMs = effWallTimeoutMs - (System.nanoTime() - startNs) / 1_000_000L;
+                        if (remainingMs < 0L && (!warmWorkerMode || activeWarmRunStartNs == startNs)) {
+                            if (fireWallTimeout(effWallTimeoutMs, runnerThread, warmWorkerMode, startNs)) {
+                                return;
+                            }
+                        } else {
+                            sleepMs = Math.max(1L, Math.min(PARENT_GUARD_POLL_MS, remainingMs + 1L));
+                        }
+                    }
                     try {
-                        Thread.sleep(PARENT_GUARD_POLL_MS);
+                        Thread.sleep(sleepMs);
                     } catch (InterruptedException ignored) {
                         return;
                     }
-                    if (parentPid > 0L && !RewindProcessSupport.isProcessAlive(parentPid)) {
-                        Runtime.getRuntime().halt(137);
-                    }
-                    if (warmWorkerMode) {
-                        long startNs = activeWarmRunStartNs;
-                        if (startNs > 0L) {
-                            long perRun = activeWarmRunWallTimeoutMs;
-                            long effWallTimeoutMs = perRun >= 0L ? perRun : defaultWallTimeoutMs;
-                            if (effWallTimeoutMs > 0L) {
-                                long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
-                                if (elapsedMs > effWallTimeoutMs && activeWarmRunStartNs == startNs) {
-                                    Runtime.getRuntime().halt(137);
-                                }
-                            }
-                        }
-                    } else if (defaultWallTimeoutMs > 0L) {
-                        long elapsedMs = (System.nanoTime() - guardStartNs) / 1_000_000L;
-                        if (elapsedMs > defaultWallTimeoutMs) {
+                    long nowNs = System.nanoTime();
+                    if (nowNs - lastParentCheckNs >= PARENT_GUARD_POLL_MS * 1_000_000L) {
+                        lastParentCheckNs = nowNs;
+                        if (parentWatch.pollConfirmsDeath()) {
                             Runtime.getRuntime().halt(137);
                         }
                     }
@@ -2802,6 +3166,91 @@ public final class RewindRunner {
         }, "rewind-parent-guard");
         guard.setDaemon(true);
         guard.start();
+    }
+
+    /** Fresh-mode worker result path / run dir / target for a watchdog that fires outside a session. */
+    private static volatile Path guardResultPath = null;
+    private static volatile String guardTarget = null;
+
+    /** JVM start on the {@link System#nanoTime()} scale; now when uptime is unavailable. */
+    private static long jvmStartNanoTime() {
+        long now = System.nanoTime();
+        try {
+            long upMs = java.lang.management.ManagementFactory.getRuntimeMXBean().getUptime();
+            if (upMs > 0L && upMs < 600_000L) {
+                long start = now - upMs * 1_000_000L;
+                return start == 0L ? 1L : start;
+            }
+        } catch (Throwable ignored) {
+        }
+        return now == 0L ? 1L : now;
+    }
+
+    /** Budget for recording the watchdog verdict before the hard halt; always below the CLI's kill grace. */
+    static long wallTimeoutFlushBudgetMs(long wallTimeoutMs) {
+        return Math.max(200L, Math.min(2_000L, wallTimeoutMs / 25L));
+    }
+
+    /**
+     * F-FRAME-01: records the wall-clock verdict (result file, flushed logs, one stderr line) and halts with 137.
+     * Bounded by a hard halt after {@link #wallTimeoutFlushBudgetMs}. Returns false (without halting) only in warm
+     * mode when the timed-out run turned out to have finished meanwhile.
+     */
+    private static boolean fireWallTimeout(long wallTimeoutMs, Thread runnerThread, boolean warmWorkerMode,
+            long startNs) {
+        final long budgetMs = wallTimeoutFlushBudgetMs(wallTimeoutMs);
+        final java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread hardHalt = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Thread.sleep(budgetMs);
+                } catch (InterruptedException ignored) {
+                }
+                if (!cancelled.get()) {
+                    Runtime.getRuntime().halt(137);
+                }
+            }
+        }, "rewind-wall-timeout-halt");
+        hardHalt.setDaemon(true);
+        hardHalt.start();
+        String line = null;
+        try {
+            line = recordWallTimeoutVerdict(wallTimeoutMs, runnerThread, budgetMs / 2L);
+        } catch (Throwable ignored) {
+        }
+        if (line == null && warmWorkerMode && activeWarmRunStartNs != startNs) {
+            cancelled.set(true);
+            return false;
+        }
+        if (line != null) {
+            try {
+                System.err.println("[rewind-runner] " + line);
+                System.err.flush();
+            } catch (Throwable ignored) {
+            }
+        }
+        Runtime.getRuntime().halt(137);
+        return true;
+    }
+
+    /** Writes the wall_timeout result; returns the diagnostic, or null when a result already exists. */
+    static String recordWallTimeoutVerdict(long wallTimeoutMs, Thread runnerThread, long lockWaitMs) {
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            return sched.recordWallTimeout(wallTimeoutMs, runnerThread, lockWaitMs);
+        }
+        Path out = guardResultPath;
+        if (out == null || Files.exists(out)) {
+            return null;
+        }
+        StackTraceElement[] frames = runnerThread != null ? runnerThread.getStackTrace() : new StackTraceElement[0];
+        String msg = RewindWallTimeout.message(wallTimeoutMs, RewindWallTimeout.phase(false, guardTarget), 0L,
+                RewindWallTimeout.where("T0", runnerThread != null ? runnerThread.getName() : null, frames,
+                        RewindWallTimeout.STACK_FRAMES));
+        RewindScheduler.writeWorkerResultQuietly(out,
+                RewindWallTimeout.noSessionResult(out.getParent(), guardTarget, msg));
+        return msg;
     }
 
     private static void startStdinSentinel() {

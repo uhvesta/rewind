@@ -902,19 +902,29 @@ def test_asyncio_sleep_call_later_sites_scaling_and_close_timers(
 
         return workload
 
-    def run_timers(delay_a: float, delay_b: float, seed: int, tag: str) -> tuple[tuple[str, str], WorkerResult, Path]:
+    chaos = ["asyncio-order-chaos"]
+
+    def run_timers(
+        delay_a: float, delay_b: float, seed: int, tag: str, **extra: Any
+    ) -> tuple[tuple[str, str], WorkerResult, Path]:
         fired: list[str] = []
         rdir = tmp_path / f"timers-{tag}-s{seed}"
         _, res = _run_session(
-            rdir, make_close_timer_workload(delay_a, delay_b, fired), mode="run", strategy="pct", seed=seed
+            rdir, make_close_timer_workload(delay_a, delay_b, fired), mode="run", strategy="pct", seed=seed,
+            **extra,
         )
         assert res.status == "pass", res.failure
         return (fired[0], fired[1]), res, rdir
 
+    # Default mode: distinct deadlines (10 ms vs 11 ms) always fire in CPython's `when` order.
+    default_close = {run_timers(0.010, 0.011, s, "close-default")[0] for s in range(16)}
+    assert default_close == {("a", "b")}, f"distinct deadlines must not be reordered: {default_close}"
+
+    # Legacy close-timer shuffle (orders CPython never produces) only under asyncio-order-chaos.
     close_orders: set[tuple[str, str]] = set()
     first_close_info: tuple[int, tuple[str, str], WorkerResult, Path] | None = None
     for s in range(16):
-        order, res, rdir = run_timers(0.010, 0.011, s, "close")
+        order, res, rdir = run_timers(0.010, 0.011, s, "close", fault_inject=chaos)
         close_orders.add(order)
         if first_close_info is None:
             first_close_info = (s, order, res, rdir)
@@ -931,6 +941,7 @@ def test_asyncio_sleep_call_later_sites_scaling_and_close_timers(
         tmp_path / "timers-close-replay",
         strategy="pct",
         seed=rep_seed,
+        fault_inject=chaos,
     )
     assert replayed_fired == list(rep_expected_order)
 

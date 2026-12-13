@@ -224,6 +224,27 @@ class RewindAgentTest {
     }
 
     @Test
+    void premainTimingIsOptInAndFormatsMilliseconds() {
+        String prev = System.getProperty("rewind.agent.timing");
+        try {
+            System.setProperty("rewind.agent.timing", "true");
+            assertTrue(RewindAgent.isAgentTimingEnabled());
+            if (System.getenv("REWIND_AGENT_TIMING") == null) {
+                System.clearProperty("rewind.agent.timing");
+                assertFalse(RewindAgent.isAgentTimingEnabled());
+            }
+        } finally {
+            if (prev == null) {
+                System.clearProperty("rewind.agent.timing");
+            } else {
+                System.setProperty("rewind.agent.timing", prev);
+            }
+        }
+        assertEquals("12.3ms", RewindAgent.fmtMs(12_345_678L));
+        assertEquals("0.0ms", RewindAgent.fmtMs(-5L));
+    }
+
+    @Test
     void extractRtBootstrapJarSelectsHighestApplicableMrjarVersion(@TempDir Path dir) throws Exception {
         byte[] baseBytes = new byte[]{0x01, 0x02, 0x03, 0x04};
         byte[] v9Bytes = new byte[]{(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE, 0x09};

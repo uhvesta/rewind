@@ -441,6 +441,10 @@ pub struct BuildSnapshotStats {
     pub suffix_only_runs: usize,
     pub full_runs: usize,
     pub total_clone_ms: u64,
+    /// Final proof confirmations executed as independent cold, unsplit runs (clean build dir,
+    /// full task list, one Gradle invocation each), bypassing the prefix cache.
+    #[serde(default)]
+    pub independent_confirmations: usize,
 }
 
 /// Request parameters for evaluating one candidate task ordering with prefix
@@ -553,6 +557,12 @@ where
     if let Some((entry, k)) = cache.find_longest_entry(req.order, cache_lookup_min_len) {
         let snap = entry.snapshot.clone();
         let cached_eval = entry.cached_eval.clone();
+        if k == req.order.len() && cached_eval.is_none() {
+            // A captured snapshot of the whole order with no recorded evaluation is no evidence
+            // of pass or fail: run the order cold (clean build dir, full task list).
+            stats.full_runs += 1;
+            return runner(req.order, true);
+        }
         let outcome = cache.restore_prefix_snapshot(&snap, req.project_dir)?;
         stats.prefix_hits += 1;
         stats.cow_clones += 1;
@@ -569,7 +579,7 @@ where
                     .unwrap_or_default()
             };
             return Ok(TaskOrderEval {
-                passed: cached_eval.as_ref().is_none_or(|e| e.passed),
+                passed: cached_eval.as_ref().is_some_and(|e| e.passed),
                 output_hashes,
                 excerpt: String::new(),
             });
@@ -2899,6 +2909,53 @@ mod tests {
         fs::create_dir_all(&owned_path).unwrap();
         drop(owned_cache);
         assert!(!owned_path.exists());
+    }
+
+    #[test]
+    fn full_order_snapshot_without_recorded_eval_runs_the_order_cold() {
+        let proj = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+        let mut stats = BuildSnapshotStats::default();
+        let order: Vec<String> = vec![":a".to_string(), ":b".to_string()];
+        let build_dir = proj.path().join("build");
+        fs::create_dir_all(&build_dir).unwrap();
+        fs::write(build_dir.join("state.txt"), "captured").unwrap();
+        // A bare capture records no evaluation (cached_eval = None).
+        cache.capture_prefix_snapshot(&order, &build_dir, None).unwrap();
+
+        let snap_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Turbo,
+            threshold_steps: Some(1),
+            ..Default::default()
+        };
+        let mut calls: Vec<(Vec<String>, bool)> = Vec::new();
+        let eval = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order,
+                gradle_args: &[],
+                output_files: &[],
+                order: &order,
+                snapshot: &snap_cfg,
+            },
+            |tasks, clean| {
+                calls.push((tasks.to_vec(), clean));
+                Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: "real failure".to_string(),
+                })
+            },
+        )
+        .unwrap();
+        // Previously reported `passed: true` from the bare snapshot without running anything.
+        assert!(!eval.passed);
+        assert_eq!(calls, vec![(order.clone(), true)]);
+        assert_eq!(stats.full_runs, 1);
+        assert_eq!(stats.prefix_hits, 0);
     }
 
     #[test]

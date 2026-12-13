@@ -132,11 +132,6 @@ public final class RewindHooks {
 
     private RewindHooks() {}
 
-    private static final class FallbackMonitor {
-        final ReentrantLock lock = new ReentrantLock();
-        final Condition cond = lock.newCondition();
-    }
-
     private static final class WeakIdentityKey extends WeakReference<Object> {
         private final int hash;
 
@@ -159,11 +154,6 @@ public final class RewindHooks {
             return a != null && a == b;
         }
     }
-
-    private static final Object FALLBACK_LOCK = new Object();
-    private static final ReferenceQueue<Object> FALLBACK_QUEUE = new ReferenceQueue<>();
-    private static final Map<WeakIdentityKey, FallbackMonitor> FALLBACK_MONITORS = new HashMap<>();
-    private static final ThreadLocal<Integer> SESSION_MONITOR_DEPTH = ThreadLocal.withInitial(() -> 0);
 
     private static final Object SELECTOR_LOCK = new Object();
     private static final ReferenceQueue<Object> SELECTOR_QUEUE = new ReferenceQueue<>();
@@ -308,51 +298,6 @@ public final class RewindHooks {
         return task.scheduledExecutionTime();
     }
 
-    private static void expungeStaleMonitorsLocked() {
-        WeakIdentityKey ref;
-        while ((ref = (WeakIdentityKey) FALLBACK_QUEUE.poll()) != null) {
-            FALLBACK_MONITORS.remove(ref);
-        }
-    }
-
-    private static FallbackMonitor getOrCreateFallbackMonitor(Object obj) {
-        synchronized (FALLBACK_LOCK) {
-            expungeStaleMonitorsLocked();
-            WeakIdentityKey lookup = new WeakIdentityKey(obj, null);
-            FallbackMonitor fm = FALLBACK_MONITORS.get(lookup);
-            if (fm == null) {
-                fm = new FallbackMonitor();
-                FALLBACK_MONITORS.put(new WeakIdentityKey(obj, FALLBACK_QUEUE), fm);
-            }
-            return fm;
-        }
-    }
-
-    private static FallbackMonitor getFallbackMonitorIfPresent(Object obj) {
-        synchronized (FALLBACK_LOCK) {
-            expungeStaleMonitorsLocked();
-            return FALLBACK_MONITORS.get(new WeakIdentityKey(obj, null));
-        }
-    }
-
-    static boolean releaseFallbackMonitorIfHeld(Object obj) {
-        if (obj == null) return false;
-        FallbackMonitor fm = getFallbackMonitorIfPresent(obj);
-        if (fm != null && fm.lock.isHeldByCurrentThread()) {
-            fm.lock.unlock();
-            return true;
-        }
-        return false;
-    }
-
-    private static void adjustSessionMonitorDepth(int delta) {
-        int next = Math.max(0, SESSION_MONITOR_DEPTH.get() + delta);
-        if (next == 0) {
-            SESSION_MONITOR_DEPTH.remove();
-        } else {
-            SESSION_MONITOR_DEPTH.set(next);
-        }
-    }
 
     public static void clearSession() {
         synchronized (SELECTOR_LOCK) {
@@ -445,13 +390,60 @@ public final class RewindHooks {
     }
 
     public static void invalidateField(String ownerInternalName, String fieldName) {
-        INVALIDATED_FIELDS.put(normalizeFieldKey(ownerInternalName, fieldName), Boolean.TRUE);
+        boolean added = INVALIDATED_FIELDS.put(normalizeFieldKey(ownerInternalName, fieldName), Boolean.TRUE) == null;
         ANY_FIELD_INVALIDATED = true;
+        if (added) {
+            INVALIDATION_GENERATION.incrementAndGet();
+        }
     }
 
     public static void invalidateAllFields() {
         ALL_FIELDS_INVALIDATED = true;
         ANY_FIELD_INVALIDATED = true;
+        INVALIDATION_GENERATION.incrementAndGet();
+    }
+
+    private static final java.util.concurrent.atomic.AtomicLong INVALIDATION_GENERATION =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static volatile Object[] invalidationFingerprintCache;
+
+    /**
+     * Fingerprint of the invalidated-field state for transform cache keys: equal for equal sets
+     * regardless of invalidation order, different for different sets ("none", "all", or count:hash).
+     */
+    public static String invalidatedFieldsFingerprint() {
+        if (!ANY_FIELD_INVALIDATED) {
+            return "none";
+        }
+        long gen = INVALIDATION_GENERATION.get();
+        Object[] cached = invalidationFingerprintCache;
+        if (cached != null && ((Long) cached[0]).longValue() == gen) {
+            return (String) cached[1];
+        }
+        String fp;
+        if (ALL_FIELDS_INVALIDATED) {
+            fp = "all";
+        } else {
+            String[] keys = INVALIDATED_FIELDS.keySet().toArray(new String[0]);
+            java.util.Arrays.sort(keys);
+            StringBuilder sb = new StringBuilder().append(keys.length).append(':');
+            try {
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                for (String k : keys) {
+                    md.update(k.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    md.update((byte) '\n');
+                }
+                byte[] d = md.digest();
+                for (int i = 0; i < 12; i++) {
+                    sb.append(Character.forDigit((d[i] >>> 4) & 0xF, 16)).append(Character.forDigit(d[i] & 0xF, 16));
+                }
+            } catch (java.security.NoSuchAlgorithmException e) {
+                sb.append(Integer.toHexString(java.util.Arrays.hashCode(keys)));
+            }
+            fp = sb.toString();
+        }
+        invalidationFingerprintCache = new Object[] {Long.valueOf(gen), fp};
+        return fp;
     }
 
     public static boolean isFieldInvalidated(String ownerInternalName, String fieldName) {
@@ -468,6 +460,7 @@ public final class RewindHooks {
         ANY_FIELD_INVALIDATED = false;
         ALL_FIELDS_INVALIDATED = false;
         INVALIDATED_FIELDS.clear();
+        INVALIDATION_GENERATION.incrementAndGet();
     }
 
     public static void onFieldSetAccessible(Field field, boolean flag) {
@@ -646,7 +639,8 @@ public final class RewindHooks {
             SiteInfo s = getSite(siteId);
             loc = s != null ? s.loc : "";
         }
-        if (!sched.canFastSkipSingleThreadStep()) {
+        // Fast path debits the iterations since the last sample against max_steps (A2:TIME-02).
+        if (!sched.canFastSkipSingleThreadLoopBackEdge(gcChaos ? 1 : 32, loc)) {
             if ((count & 31) == 0) {
                 sched.checkStep(loc, "loop.backedge");
             } else if (gcChaos) {
@@ -1090,36 +1084,130 @@ public final class RewindHooks {
         }
     }
 
+    /*
+     * Monitors. Instrumented code keeps the physical JVM monitor (F-JVMSEM-03): a MONITORENTER site becomes
+     * `ref = monitorEnterRef(obj); MONITORENTER ref` and its exit `monitorExit(obj); MONITOREXIT ref` (or
+     * `MONITOREXIT monitorExitRef(obj)` when the transformer cannot pair the sites statically). `ref` is `obj`
+     * itself unless the active scheduler models the acquisition for a managed thread; then it is a private,
+     * never-contended per-thread token, so the virtual monitor stays the source of truth for scheduling and the
+     * thread can never block physically behind another managed thread. Known gap: a managed thread inside a
+     * session holds the token, not the object's real monitor.
+     */
+    private static final ThreadLocal<Object> MONITOR_TOKEN = new ThreadLocal<>();
+    /** Real wait slice for an unmanaged thread in an active session (its notifier may be a managed thread). */
+    private static final long UNMANAGED_WAIT_SLICE_MS = 10L;
+
+    private static Object monitorToken() {
+        Object t = MONITOR_TOKEN.get();
+        if (t == null) {
+            t = new Object();
+            MONITOR_TOKEN.set(t);
+        }
+        return t;
+    }
+
+    /** True while the current thread is inside a block it entered as a managed thread of a (possibly ended) session. */
+    private static boolean holdsMonitorToken() {
+        Object t = MONITOR_TOKEN.get();
+        return t != null && Thread.holdsLock(t);
+    }
+
+    /** Returns the reference the caller must lock with MONITORENTER (see the comment above). */
+    public static Object monitorEnterRef(Object obj, String sourceFile, int line) {
+        if (obj == null) {
+            throw new NullPointerException("Cannot enter synchronized block on null");
+        }
+        if (!RewindScheduler.isActive()) {
+            return obj;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null && sched.monitorEnter(obj, fileLoc(sourceFile, line))) {
+            return monitorToken();
+        }
+        return obj;
+    }
+
+    /** Virtual acquisition only (no physical monitor); used by tests and direct callers. */
     public static void monitorEnter(Object obj, String sourceFile, int line) {
         if (obj == null) {
             throw new NullPointerException("Cannot enter synchronized block on null");
         }
         if (!RewindScheduler.isActive()) {
-            getOrCreateFallbackMonitor(obj).lock.lock();
             return;
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.monitorEnter(obj, fileLoc(sourceFile, line));
-            adjustSessionMonitorDepth(1);
         }
     }
 
+    /**
+     * Virtual release, emitted before the physical MONITOREXIT. A no-op when the scheduler is inactive or the
+     * thread does not virtually own {@code obj}; never throws for non-ownership.
+     */
     public static void monitorExit(Object obj, String sourceFile, int line) {
         if (obj == null) {
             throw new NullPointerException("Cannot exit synchronized block on null");
         }
         if (!RewindScheduler.isActive()) {
-            if (!releaseFallbackMonitorIfHeld(obj) && SESSION_MONITOR_DEPTH.get() > 0) {
-                adjustSessionMonitorDepth(-1);
-            }
             return;
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.monitorExit(obj, fileLoc(sourceFile, line));
-            if (SESSION_MONITOR_DEPTH.get() > 0) {
-                adjustSessionMonitorDepth(-1);
+        }
+    }
+
+    /**
+     * Exit for sites the transformer could not pair: performs the virtual release and returns the reference to
+     * unlock with MONITOREXIT. Stateless: the token if the virtual monitor was released or the thread holds the
+     * token but not {@code obj}, else {@code obj} (whose MONITOREXIT reports any real ownership error).
+     */
+    public static Object monitorExitRef(Object obj, String sourceFile, int line) {
+        if (obj == null) {
+            throw new NullPointerException("Cannot exit synchronized block on null");
+        }
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null && sched.monitorExit(obj, fileLoc(sourceFile, line))) {
+                return monitorToken();
+            }
+        }
+        if (Thread.holdsLock(obj)) {
+            return obj;
+        }
+        Object t = MONITOR_TOKEN.get();
+        return (t != null && Thread.holdsLock(t)) ? t : obj;
+    }
+
+    private static void realWait(Object obj, long timeoutMs, int nanos) throws InterruptedException {
+        try {
+            if (timeoutMs == 0L && nanos == 0) {
+                obj.wait();
+            } else {
+                obj.wait(timeoutMs, nanos);
+            }
+        } catch (IllegalMonitorStateException e) {
+            // Inside a block entered during a session that has since ended: behave as a spurious wakeup.
+            if (!holdsMonitorToken()) {
+                throw e;
+            }
+            if (Thread.interrupted()) {
+                throw new InterruptedException();
+            }
+        }
+    }
+
+    private static void realNotify(Object obj, boolean all) {
+        try {
+            if (all) {
+                obj.notifyAll();
+            } else {
+                obj.notify();
+            }
+        } catch (IllegalMonitorStateException e) {
+            if (!holdsMonitorToken()) {
+                throw e;
             }
         }
     }
@@ -1136,73 +1224,50 @@ public final class RewindHooks {
         if (obj == null) {
             throw new NullPointerException();
         }
+        if (!RewindScheduler.isActive()) {
+            realWait(obj, timeoutMs, nanos);
+            return;
+        }
         if (timeoutMs < 0 || nanos < 0 || nanos > 999999) {
             throw new IllegalArgumentException("Invalid wait timeout");
         }
-        if (!RewindScheduler.isActive()) {
-            FallbackMonitor fm = getFallbackMonitorIfPresent(obj);
-            if (fm == null || !fm.lock.isHeldByCurrentThread()) {
-                if (SESSION_MONITOR_DEPTH.get() > 0) {
-                    if (Thread.interrupted()) {
-                        throw new InterruptedException();
-                    }
-                    return;
-                }
-                throw new IllegalMonitorStateException("Current thread is not owner of monitor");
-            }
-            if (timeoutMs == 0L && nanos == 0) {
-                fm.cond.await();
-            } else {
-                long totalNs = RewindScheduler.satAdd(RewindScheduler.satMul(timeoutMs, 1_000_000L), nanos);
-                fm.cond.awaitNanos(totalNs);
-            }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            realWait(obj, timeoutMs, nanos);
             return;
         }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched != null) {
-            sched.objectWait(obj, timeoutMs, nanos, fileLoc(sourceFile, line));
+        if (!sched.objectWait(obj, timeoutMs, nanos, fileLoc(sourceFile, line)) && Thread.holdsLock(obj)) {
+            // Unmanaged thread holding the real monitor: its notifier may be a managed thread that only
+            // notifies the virtual monitor, so wait in bounded real slices (a spurious wakeup is legal).
+            long sliceMs = (timeoutMs == 0L && nanos == 0) ? UNMANAGED_WAIT_SLICE_MS
+                    : Math.min(UNMANAGED_WAIT_SLICE_MS, Math.max(1L, timeoutMs));
+            obj.wait(sliceMs);
         }
     }
 
     public static void objectNotify(Object obj, String sourceFile, int line) {
-        if (obj == null) {
-            throw new NullPointerException();
-        }
-        if (!RewindScheduler.isActive()) {
-            FallbackMonitor fm = getFallbackMonitorIfPresent(obj);
-            if (fm == null || !fm.lock.isHeldByCurrentThread()) {
-                if (SESSION_MONITOR_DEPTH.get() > 0) {
-                    return;
-                }
-                throw new IllegalMonitorStateException("Current thread is not owner of monitor");
-            }
-            fm.cond.signal();
-            return;
-        }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched != null) {
-            sched.objectNotify(obj, false, fileLoc(sourceFile, line));
-        }
+        objectNotify(obj, false, sourceFile, line);
     }
 
     public static void objectNotifyAll(Object obj, String sourceFile, int line) {
+        objectNotify(obj, true, sourceFile, line);
+    }
+
+    private static void objectNotify(Object obj, boolean all, String sourceFile, int line) {
         if (obj == null) {
             throw new NullPointerException();
         }
         if (!RewindScheduler.isActive()) {
-            FallbackMonitor fm = getFallbackMonitorIfPresent(obj);
-            if (fm == null || !fm.lock.isHeldByCurrentThread()) {
-                if (SESSION_MONITOR_DEPTH.get() > 0) {
-                    return;
-                }
-                throw new IllegalMonitorStateException("Current thread is not owner of monitor");
-            }
-            fm.cond.signalAll();
+            realNotify(obj, all);
             return;
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched != null) {
-            sched.objectNotify(obj, true, fileLoc(sourceFile, line));
+        if (sched == null) {
+            realNotify(obj, all);
+            return;
+        }
+        if (!sched.objectNotify(obj, all, fileLoc(sourceFile, line)) && Thread.holdsLock(obj)) {
+            realNotify(obj, all);
         }
     }
 
@@ -1211,6 +1276,7 @@ public final class RewindHooks {
             target.join();
             return;
         }
+        checkJoinArgs(target, 0L, 0);
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.joinThread(target, 0L, 0, fileLoc(sourceFile, line));
@@ -1222,6 +1288,7 @@ public final class RewindHooks {
             target.join(millis);
             return;
         }
+        checkJoinArgs(target, millis, 0);
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.joinThread(target, millis, 0, fileLoc(sourceFile, line));
@@ -1233,9 +1300,23 @@ public final class RewindHooks {
             target.join(millis, nanos);
             return;
         }
+        checkJoinArgs(target, millis, nanos);
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.joinThread(target, millis, nanos, fileLoc(sourceFile, line));
+        }
+    }
+
+    /** Thread.join's own argument checks, in its order, for the scheduler path (A1:BC-05 audit). */
+    private static void checkJoinArgs(Thread target, long millis, int nanos) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (millis < 0) {
+            throw new IllegalArgumentException("timeout value is negative");
+        }
+        if (nanos < 0 || nanos > 999999) {
+            throw new IllegalArgumentException("nanosecond timeout value out of range");
         }
     }
 
@@ -1400,11 +1481,66 @@ public final class RewindHooks {
         if (target == null) {
             throw new NullPointerException();
         }
-        if (!RewindScheduler.isActive()) {
+        // getId() is overridable: an override is what the program asked for, active or not (A1:BC-07).
+        if (!RewindScheduler.isActive() || OVERRIDES_THREAD_GET_ID.get(target.getClass())) {
             return target.getId();
         }
         RewindScheduler sched = RewindScheduler.current();
         return sched != null ? sched.getThreadId(target) : target.getId();
+    }
+
+    /**
+     * Rewrite target for the final {@code Thread.threadId()} (JDK 19+): never dispatches to a subclass
+     * {@code getId()} override; active sessions keep the deterministic session id of managed threads (A1:BC-07).
+     */
+    public static long threadThreadId(Thread target) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (!RewindScheduler.isActive()) {
+            return realThreadId(target);
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null ? sched.getThreadId(target) : realThreadId(target);
+    }
+
+    private static final ClassValue<Boolean> OVERRIDES_THREAD_GET_ID = new ClassValue<Boolean>() {
+        @Override
+        protected Boolean computeValue(Class<?> cls) {
+            try {
+                return cls.getMethod("getId").getDeclaringClass() != Thread.class;
+            } catch (NoSuchMethodException | SecurityException ignored) {
+                return false;
+            }
+        }
+    };
+
+    private static final class ThreadIdHandle {
+        static final java.lang.invoke.MethodHandle MH = resolve();
+
+        private static java.lang.invoke.MethodHandle resolve() {
+            try {
+                return java.lang.invoke.MethodHandles.publicLookup().findVirtual(Thread.class, "threadId",
+                        java.lang.invoke.MethodType.methodType(long.class));
+            } catch (Throwable absentBeforeJdk19) {
+                return null;
+            }
+        }
+    }
+
+    /** The real thread id: {@code Thread.threadId()} where it exists (final), else the JDK's own {@code getId()}. */
+    static long realThreadId(Thread target) {
+        java.lang.invoke.MethodHandle mh = ThreadIdHandle.MH;
+        if (mh != null) {
+            try {
+                return (long) mh.invokeExact(target);
+            } catch (RuntimeException | Error e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new IllegalStateException(t);
+            }
+        }
+        return target.getId();
     }
 
     public static Thread startVirtualThread(Runnable task) {
@@ -1460,21 +1596,54 @@ public final class RewindHooks {
         if (builder == null || task == null) {
             throw new NullPointerException();
         }
+        if (!RewindScheduler.isActive()) {
+            return invokeBuilderThread(builder, THREAD_BUILDER_UNSTARTED_METHOD, "unstarted", task);
+        }
+        // The template is created only to read the builder's settings and is never started. It consumes the
+        // builder's name counter exactly once, and its name is reused, so the counter advances as without the agent.
         Thread template = null;
         try {
-            Method m = resolveBuilderMethod(builder, THREAD_BUILDER_UNSTARTED_METHOD, "unstarted", Runnable.class);
-            template = (Thread) m.invoke(builder, NOOP_RUNNABLE);
+            template = invokeBuilderThread(builder, THREAD_BUILDER_UNSTARTED_METHOD, "unstarted", NOOP_RUNNABLE);
         } catch (Throwable ignored) {
         }
         boolean isVirtual = template != null
                 ? threadIsVirtual(template)
                 : builder.getClass().getName().contains("VirtualThread");
-        RewindThread rt = (template != null && template.getName() != null && !template.getName().isEmpty())
-                ? new RewindThread(task, template.getName())
-                : new RewindThread(task);
-        rt.setDaemon(isVirtual || (template != null && template.isDaemon()));
-        if (template != null && template.getUncaughtExceptionHandler() != null) {
-            rt.setUncaughtExceptionHandler(template.getUncaughtExceptionHandler());
+        return rewindThreadFromTemplate(template, task, isVirtual);
+    }
+
+    private static Thread invokeBuilderThread(Object builder, Method ifaceMethod, String name, Runnable task) {
+        try {
+            Method m = resolveBuilderMethod(builder, ifaceMethod, name, Runnable.class);
+            return (Thread) m.invoke(builder, task);
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+            if (cause instanceof Error) throw (Error) cause;
+            throw new RuntimeException(cause);
+        }
+    }
+
+    /**
+     * The managed RewindThread standing in for a Thread.Builder product: name, thread group, priority, daemon and an
+     * explicitly set uncaught-exception handler come from the unstarted template (A1:BC-08). Not carried: stack size
+     * and inheritInheritableThreadLocals(false) (no Java 8 API to construct a thread without inherited values).
+     */
+    private static RewindThread rewindThreadFromTemplate(Thread template, Runnable task, boolean isVirtual) {
+        if (template == null) {
+            RewindThread rt = new RewindThread(task);
+            rt.setDaemon(isVirtual);
+            rt.setVirtualFlag(isVirtual);
+            return rt;
+        }
+        RewindThread rt = new RewindThread(isVirtual ? null : template.getThreadGroup(), task, template.getName());
+        rt.setDaemon(isVirtual || template.isDaemon());
+        if (!isVirtual && rt.getPriority() != template.getPriority()) {
+            rt.setPriority(template.getPriority());
+        }
+        Thread.UncaughtExceptionHandler ueh = template.getUncaughtExceptionHandler();
+        if (ueh != null && ueh != template.getThreadGroup()) {
+            rt.setUncaughtExceptionHandler(ueh);
         }
         rt.setVirtualFlag(isVirtual);
         return rt;
@@ -1508,16 +1677,7 @@ public final class RewindHooks {
                 return template;
             }
             boolean isVirtual = builderIsVirtual || (template != null && threadIsVirtual(template));
-            String name = template != null ? template.getName() : null;
-            RewindThread rt = (name != null && !name.isEmpty())
-                    ? new RewindThread(r, name)
-                    : new RewindThread(r);
-            rt.setDaemon(isVirtual || (template != null && template.isDaemon()));
-            if (template != null && template.getUncaughtExceptionHandler() != null) {
-                rt.setUncaughtExceptionHandler(template.getUncaughtExceptionHandler());
-            }
-            rt.setVirtualFlag(isVirtual);
-            return rt;
+            return rewindThreadFromTemplate(template, r, isVirtual);
         };
     }
 
@@ -1526,10 +1686,6 @@ public final class RewindHooks {
             throw new NullPointerException();
         }
         if (!RewindScheduler.isActive()) {
-            FallbackMonitor fm = getFallbackMonitorIfPresent(obj);
-            if (fm != null && fm.lock.isHeldByCurrentThread()) {
-                return true;
-            }
             return Thread.holdsLock(obj);
         }
         RewindScheduler sched = RewindScheduler.current();
@@ -1739,6 +1895,9 @@ public final class RewindHooks {
     }
 
     public static int availableProcessors(Runtime r) {
+        if (r == null) {
+            throw new NullPointerException();
+        }
         if (RewindScheduler.isActive()) {
             RewindScheduler sched = RewindScheduler.current();
             return sched != null ? sched.getVirtualCpus() : 4;
@@ -2067,6 +2226,26 @@ public final class RewindHooks {
         return obj.hashCode();
     }
 
+    /**
+     * Rewrite target for {@code INVOKEVIRTUAL/INVOKEINTERFACE x.hashCode()} and {@code Object::hashCode} handles:
+     * like {@link #objectHashCode(Object)}, but a null receiver throws NullPointerException as the original
+     * instruction does ({@code objectHashCode} keeps {@code Objects.hashCode(null) == 0}) (A1:BC-05).
+     */
+    public static int receiverHashCode(Object obj) {
+        if (obj == null) {
+            throw new NullPointerException();
+        }
+        return objectHashCode(obj);
+    }
+
+    /** Rewrite target for {@code INVOKESPECIAL Object.hashCode()}: null receiver throws NPE (A1:BC-05). */
+    public static int receiverIdentityHashCode(Object obj) {
+        if (obj == null) {
+            throw new NullPointerException();
+        }
+        return identityHashCode(obj);
+    }
+
     public static int objectsHash(Object... values) {
         return arraysHashCode(values);
     }
@@ -2096,6 +2275,9 @@ public final class RewindHooks {
     }
 
     public static void secureRandomNextBytes(SecureRandom sr, byte[] bytes) {
+        if (sr == null || bytes == null) {
+            throw new NullPointerException();
+        }
         recordEntropyManifest(bytes != null ? bytes.length : 1L);
         if (RewindScheduler.isSeedEntropyActive()) {
             RewindScheduler sched = RewindScheduler.current();
@@ -2108,6 +2290,9 @@ public final class RewindHooks {
     }
 
     public static int secureRandomNextInt(SecureRandom sr) {
+        if (sr == null) {
+            throw new NullPointerException();
+        }
         recordEntropyManifest(1L);
         if (RewindScheduler.isSeedEntropyActive()) {
             RewindScheduler sched = RewindScheduler.current();
@@ -2119,6 +2304,9 @@ public final class RewindHooks {
     }
 
     public static int secureRandomNextInt(SecureRandom sr, int bound) {
+        if (sr == null) {
+            throw new NullPointerException();
+        }
         if (bound <= 0) {
             throw new IllegalArgumentException("bound must be positive");
         }
@@ -2133,6 +2321,9 @@ public final class RewindHooks {
     }
 
     public static long secureRandomNextLong(SecureRandom sr) {
+        if (sr == null) {
+            throw new NullPointerException();
+        }
         recordEntropyManifest(1L);
         if (RewindScheduler.isSeedEntropyActive()) {
             RewindScheduler sched = RewindScheduler.current();
@@ -2198,7 +2389,38 @@ public final class RewindHooks {
     }
 
     public static ThreadFactory privilegedThreadFactory() {
-        return defaultThreadFactory();
+        return new RewindPrivilegedThreadFactory();
+    }
+
+    /**
+     * Executors.privilegedThreadFactory(): threads run with the context class loader captured when the factory was
+     * made (A1:BC-21). Inactive at newThread time: the JDK's own factory (same names, ACC and loader handling).
+     */
+    private static final class RewindPrivilegedThreadFactory implements ThreadFactory {
+        private final ThreadFactory jdk = jdkPrivilegedThreadFactory();
+        private final ClassLoader ccl = Thread.currentThread().getContextClassLoader();
+        private final RewindDefaultThreadFactory rewind = new RewindDefaultThreadFactory();
+
+        @Override
+        public Thread newThread(Runnable r) {
+            if (jdk != null && !RewindScheduler.isActive()) {
+                return jdk.newThread(r);
+            }
+            Thread t = rewind.newThread(r);
+            t.setContextClassLoader(ccl);
+            return t;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static ThreadFactory jdkPrivilegedThreadFactory() {
+        try {
+            return Executors.privilegedThreadFactory();
+        } catch (SecurityException e) {
+            throw e;
+        } catch (Throwable unavailable) {
+            return null;
+        }
     }
 
     public static ExecutorService newExecutor(int nThreads) {
@@ -2477,22 +2699,8 @@ public final class RewindHooks {
         if (pool == null) {
             return task.fork();
         }
-        final RewindExecutor targetPool = pool;
-        targetPool.execute(() -> {
-            RewindExecutor prev = pushForkJoinExecutor(targetPool);
-            try {
-                task.invoke();
-            } catch (RewindAbortError err) {
-                throw err;
-            } catch (Throwable ignored) {
-                Throwable recorded = task.getException();
-                if (recorded instanceof RewindAbortError) {
-                    throw (RewindAbortError) recorded;
-                }
-            } finally {
-                popForkJoinExecutor(prev);
-            }
-        });
+        // Identifiable runner so a joiner can unfork and run the task itself (A2:CON-01).
+        pool.execute(new RewindForkJoinPoolSupport.ForkJoinTaskRunner(pool, task));
         return task;
     }
 
@@ -2508,11 +2716,7 @@ public final class RewindHooks {
         if (sched == null || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork()) || task.isDone()) {
             return task.join();
         }
-        try {
-            sched.awaitFuture(task, false, 0L, false, fileLoc(sourceFile, line));
-        } catch (InterruptedException impossible) {
-            // interruptible=false never throws InterruptedException
-        }
+        RewindForkJoinPoolSupport.awaitForkJoinTask(sched, task, fileLoc(sourceFile, line));
         return task.join();
     }
 
@@ -2942,6 +3146,11 @@ public final class RewindHooks {
         if (future.isDone()) {
             return completedGet(future);
         }
+        if (future instanceof ForkJoinTask<?>) {
+            // ForkJoinTask.get(): same helping/compensation as join (A2:CON-01).
+            RewindForkJoinPoolSupport.awaitForkJoinTask(sched, (ForkJoinTask<?>) future, fileLoc(sourceFile, line));
+            return completedGet(future);
+        }
         sched.awaitFuture(future, false, 0L, true, fileLoc(sourceFile, line));
         return completedGet(future);
     }
@@ -2986,14 +3195,20 @@ public final class RewindHooks {
     }
 
     public static void onThreadBodyEnter() {
-        if (!RewindScheduler.isActive()) return;
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched != null) {
-            sched.onThreadBodyEnter();
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onThreadBodyEnter();
+            }
         }
+        // Counted after a successful enter: the matching exit runs only once the body's try region is entered.
+        Thread curr = Thread.currentThread();
+        if (curr instanceof RewindThread) ((RewindThread) curr).enterBodyFrame();
     }
 
     public static void onThreadBodyExit() {
+        Thread curr = Thread.currentThread();
+        if (curr instanceof RewindThread) ((RewindThread) curr).exitBodyFrame();
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.onThreadBodyExit();
@@ -3119,12 +3334,14 @@ public final class RewindHooks {
             throws java.io.IOException {
         SocketAddress target = prepareSocketConnect(socket, endpoint, sourceFile, line);
         socket.connect(target);
+        RewindIoReactor.onConnected(socket);
     }
 
     public static void socketConnect(java.net.Socket socket, java.net.SocketAddress endpoint, int timeout, String sourceFile, int line)
             throws java.io.IOException {
         SocketAddress target = prepareSocketConnect(socket, endpoint, sourceFile, line);
         socket.connect(target, timeout);
+        RewindIoReactor.onConnected(socket);
     }
 
     public static boolean socketChannelConnect(
@@ -3155,14 +3372,6 @@ public final class RewindHooks {
         return channel.accept();
     }
 
-    private static void restoreSoTimeout(java.net.ServerSocket server, int origTimeout) {
-        try {
-            server.setSoTimeout(origTimeout);
-        } catch (java.net.SocketException ignored) {
-            // ServerSocket may have been closed concurrently
-        }
-    }
-
     public static java.net.Socket serverSocketAccept(
             java.net.ServerSocket server,
             String sourceFile,
@@ -3175,38 +3384,15 @@ public final class RewindHooks {
                         String.valueOf(server.getLocalSocketAddress()));
             }
         }
-        if (RewindScheduler.isActive() && !isMockitoMock(server)) {
-            RewindScheduler sched = RewindScheduler.current();
-            if (sched != null && sched.liveThreadCount > 1) {
-                int origTimeout = server.getSoTimeout();
-                long virtualDeadlineNs = origTimeout > 0
-                        ? RewindScheduler.satAdd(sched.getVirtualTimeNs(), RewindScheduler.satMul(origTimeout, 1_000_000L))
-                        : Long.MAX_VALUE;
-                try {
-                    while (RewindScheduler.isActive()) {
-                        server.setSoTimeout(1);
-                        try {
-                            return server.accept();
-                        } catch (java.net.SocketTimeoutException ste) {
-                            restoreSoTimeout(server, origTimeout);
-                            if (origTimeout > 0 && sched.getVirtualTimeNs() >= virtualDeadlineNs) {
-                                throw ste;
-                            }
-                            if (Thread.interrupted()) {
-                                Thread.currentThread().interrupt();
-                                java.io.InterruptedIOException iio = new java.io.InterruptedIOException("accept interrupted");
-                                iio.initCause(new InterruptedException());
-                                throw iio;
-                            }
-                            sched.yieldForBlockingIo("socket.accept.yield", loc);
-                        }
-                    }
-                } finally {
-                    restoreSoTimeout(server, origTimeout);
-                }
-            }
+        if (!RewindScheduler.isActive() || isMockitoMock(server)) {
+            return server.accept();
         }
-        return server.accept();
+        // Cooperative accept (NET D-01): virtual wait until a hooked client connected (or the deadlock-time
+        // probe found a queued connection); an application SO_TIMEOUT is a virtual deadline.
+        if (server instanceof RewindServerSocket) {
+            return ((RewindServerSocket) server).acceptAt(loc);
+        }
+        return RewindIoReactor.accept(server, server::accept, loc);
     }
 
     private static java.net.URLConnection urlOpenConnectionInternal(
@@ -3350,6 +3536,7 @@ public final class RewindHooks {
             }
         }
         onServerSocketCreated(ss, port);
+        RewindIoReactor.onListening(ss);
     }
 
     public static void onServerSocketClosed(int physicalPort) {
@@ -3393,6 +3580,7 @@ public final class RewindHooks {
             sock.close();
         } finally {
             onServerSocketClosed(phys);
+            RewindIoReactor.onListenerClosed(sock);
         }
     }
 
@@ -3473,6 +3661,7 @@ public final class RewindHooks {
             }
         }
         recordPortBind(server, endpoint, sourceFile, line);
+        RewindIoReactor.onListening(server);
     }
 
     public static void serverSocketBind(ServerSocket server, SocketAddress endpoint, String sourceFile, int line)
@@ -3571,16 +3760,56 @@ public final class RewindHooks {
         return socketGetInputStream(socket, "", 0);
     }
 
+    /**
+     * Socket streams cooperate with the scheduler (NET D-01, {@link RewindIoReactor}): blocking reads on a tracked
+     * loopback connection wait virtually, writes are counted, and the TCP partial-read fault caps read sizes.
+     */
     public static InputStream socketGetInputStream(Socket socket, String sourceFile, int line) throws IOException {
-        InputStream raw = socket.getInputStream();
         if (!RewindScheduler.isActive()) {
-            return raw;
+            return socket.getInputStream();
         }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched == null || !sched.isTcpPartialReadEnabled()) {
-            return raw;
+        InputStream raw = socket instanceof RewindSocket
+                ? ((RewindSocket) socket).rawInputStream()
+                : socket.getInputStream();
+        return RewindIoReactor.wrapInput(socket, raw, fileLoc(sourceFile, line));
+    }
+
+    public static OutputStream socketGetOutputStream(Socket socket) throws IOException {
+        return socketGetOutputStream(socket, "", 0);
+    }
+
+    public static OutputStream socketGetOutputStream(Socket socket, String sourceFile, int line) throws IOException {
+        if (!RewindScheduler.isActive()) {
+            return socket.getOutputStream();
         }
-        return new RewindPartialReadInputStream(raw, fileLoc(sourceFile, line));
+        OutputStream raw = socket instanceof RewindSocket
+                ? ((RewindSocket) socket).rawOutputStream()
+                : socket.getOutputStream();
+        return RewindIoReactor.wrapOutput(socket, raw, fileLoc(sourceFile, line));
+    }
+
+    public static void socketClose(Socket socket) throws IOException {
+        try {
+            socket.close();
+        } finally {
+            if (!(socket instanceof RewindSocket)) {
+                RewindIoReactor.onSocketClosed(socket);
+            }
+        }
+    }
+
+    public static void socketShutdownOutput(Socket socket) throws IOException {
+        socket.shutdownOutput();
+        if (!(socket instanceof RewindSocket)) {
+            RewindIoReactor.onShutdownOutput(socket);
+        }
+    }
+
+    public static void socketShutdownInput(Socket socket) throws IOException {
+        socket.shutdownInput();
+        if (!(socket instanceof RewindSocket)) {
+            RewindIoReactor.onShutdownInput(socket);
+        }
     }
 
     public static int socketChannelRead(SocketChannel channel, ByteBuffer dst) throws IOException {
@@ -3610,42 +3839,6 @@ public final class RewindHooks {
             return channel.read(dst);
         } finally {
             dst.limit(oldLimit);
-        }
-    }
-
-    private static final class RewindPartialReadInputStream extends FilterInputStream {
-        private final String openLoc;
-
-        RewindPartialReadInputStream(InputStream in, String openLoc) {
-            super(in);
-            this.openLoc = openLoc;
-        }
-
-        @Override
-        public int read(byte[] b) throws IOException {
-            if (b == null) {
-                throw new NullPointerException();
-            }
-            return read(b, 0, b.length);
-        }
-
-        @Override
-        public int read(byte[] b, int off, int len) throws IOException {
-            if (b == null) {
-                throw new NullPointerException();
-            }
-            if (off < 0 || len < 0 || len > b.length - off) {
-                throw new IndexOutOfBoundsException();
-            }
-            if (len <= 1 || !RewindScheduler.isActive()) {
-                return in.read(b, off, len);
-            }
-            RewindScheduler sched = RewindScheduler.current();
-            if (sched == null || !sched.isTcpPartialReadEnabled()) {
-                return in.read(b, off, len);
-            }
-            int cap = sched.choosePartialReadCap(len, openLoc);
-            return in.read(b, off, Math.min(len, cap));
         }
     }
 
@@ -5350,18 +5543,14 @@ public final class RewindHooks {
             Object notifier
     ) {
         PARENT_RUNNER_RUN_LEAF_HOOK_COUNT.incrementAndGet();
+        RewindAutoSession.enterManagedJUnit4Leaf();
     }
 
     public static Object wrapJUnit4StatementIfActive(Object statement, Object description) {
         if (statement == null || RewindScheduler.current() != null) {
             return statement;
         }
-        boolean active = Boolean.getBoolean("rewind.active");
-        if (!active) {
-            String env = System.getenv("REWIND_ACTIVE");
-            active = "true".equalsIgnoreCase(env) || "1".equals(env);
-        }
-        if (!active) {
+        if (!RewindAutoSession.isActivationRequested()) {
             return statement;
         }
         try {
@@ -5381,12 +5570,15 @@ public final class RewindHooks {
             Method wrap = ruleCls.getMethod("wrapStatement", Object.class, Object.class);
             Object wrapped = wrap.invoke(null, statement, description);
             return wrapped != null ? wrapped : statement;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            RewindAutoSession.onUnmanagedTestStart("junit4", String.valueOf(description),
+                    "RewindJUnit4Rule unavailable: " + t);
             return statement;
         }
     }
 
     public static void onParentRunnerRunLeafExit(Object runner, Object description, Throwable error) {
+        RewindAutoSession.exitManagedJUnit4Leaf();
         if (!RewindCapsuleV2Recorder.isEnabled()) {
             return;
         }

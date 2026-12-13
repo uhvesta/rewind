@@ -26,12 +26,23 @@ import java.util.zip.ZipEntry;
 /**
  * Deterministic whole-JAR pre-transformation cache keyed by SHA-256 of
  * (source JAR bytes + agentVersion + transformFlags).
+ *
+ * <p>Every cached jar carries {@link #INDEX_ENTRY}: one line per transformed class entry with the
+ * SHA-256 of the source bytes it was generated from and its entry path (including
+ * {@code META-INF/versions/N/} paths). {@link #lookupClass} returns cached bytes only for an entry
+ * whose source digest equals the digest of the bytes the JVM actually handed to the transformer, so
+ * a class rewritten by a preceding agent, or a multi-release variant other than the one the cache
+ * entry was generated from, is a miss and gets transformed from its real bytes.
  */
 public final class PreTransformedJarCache {
 
     public interface ClassTransformFn {
         byte[] transform(String internalClassName, byte[] rawClassBytes);
     }
+
+    static final String INDEX_ENTRY = "META-INF/rewind-jarcache/source-digests.txt";
+    private static final String FORMAT_TAG = "jarcache-v2-source-digest-index";
+    private static final ConcurrentHashMap<String, Map<String, String>> INDEXES = new ConcurrentHashMap<>();
 
     private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
     private static final int IO_BUF_SIZE = 8192;
@@ -179,6 +190,7 @@ public final class PreTransformedJarCache {
         Files.createDirectories(targetDir);
 
         TreeMap<String, byte[]> sortedEntries = new TreeMap<>();
+        TreeMap<String, String> sourceDigests = new TreeMap<>();
         byte[] buf = new byte[IO_BUF_SIZE];
         try (JarFile jf = new JarFile(sourceJar.toFile())) {
             Enumeration<JarEntry> entries = jf.entries();
@@ -193,11 +205,17 @@ public final class PreTransformedJarCache {
                     String internalName = extractInternalClassName(name);
                     byte[] transformed = transformer.transform(internalName, rawBytes);
                     sortedEntries.put(name, transformed != null ? transformed : rawBytes);
+                    sourceDigests.put(name, sha256Hex(rawBytes));
                 } else {
                     sortedEntries.put(name, rawBytes);
                 }
             }
         }
+        StringBuilder index = new StringBuilder();
+        for (Map.Entry<String, String> e : sourceDigests.entrySet()) {
+            index.append(e.getValue()).append(' ').append(e.getKey()).append('\n');
+        }
+        sortedEntries.put(INDEX_ENTRY, index.toString().getBytes(StandardCharsets.UTF_8));
 
         Path tempFile = Files.createTempFile(targetDir, "jarcache-", ".jar.tmp");
         try {
@@ -225,13 +243,18 @@ public final class PreTransformedJarCache {
         return target;
     }
 
+    /**
+     * Returns the cached transformation of {@code incomingClassBytes}, or null. A hit requires that
+     * the cached jar recorded an entry for this class generated from byte-identical source bytes.
+     */
     public static byte[] lookupClass(
             Path sourceJar,
             String internalClassName,
             String agentVersion,
-            String transformFlags
+            String transformFlags,
+            byte[] incomingClassBytes
     ) {
-        if (sourceJar == null || isBlank(internalClassName)) {
+        if (sourceJar == null || isBlank(internalClassName) || incomingClassBytes == null) {
             MISSES.incrementAndGet();
             return null;
         }
@@ -263,7 +286,11 @@ public final class PreTransformedJarCache {
             String normClass = internalClassName.indexOf('.') >= 0
                     ? internalClassName.replace('.', '/')
                     : internalClassName;
-            String entryName = normClass + ".class";
+            String entryName = sourceIndex(cachedKey, jf).get(sha256Hex(incomingClassBytes) + ' ' + normClass);
+            if (entryName == null) {
+                MISSES.incrementAndGet();
+                return null;
+            }
             ZipEntry entry = jf.getEntry(entryName);
             if (entry == null || entry.isDirectory()) {
                 MISSES.incrementAndGet();
@@ -288,6 +315,7 @@ public final class PreTransformedJarCache {
 
     public static void resetForTests() {
         JAR_KEY_CACHE.clear();
+        INDEXES.clear();
         for (Map.Entry<String, JarFile> e : OPEN_JARS.entrySet()) {
             JarFile jf = e.getValue();
             if (jf != null) {
@@ -323,7 +351,44 @@ public final class PreTransformedJarCache {
         }
     }
 
+    /** "sourceDigest internalName" -> entry path; empty (all misses) for jars without an index. */
+    private static Map<String, String> sourceIndex(String cachedKey, JarFile jf) throws IOException {
+        Map<String, String> existing = INDEXES.get(cachedKey);
+        if (existing != null) {
+            return existing;
+        }
+        Map<String, String> index = new java.util.HashMap<>();
+        ZipEntry indexEntry = jf.getEntry(INDEX_ENTRY);
+        if (indexEntry != null) {
+            String text = new String(readEntryBytes(jf, indexEntry, new byte[IO_BUF_SIZE]), StandardCharsets.UTF_8);
+            for (String line : text.split("\n")) {
+                int sp = line.indexOf(' ');
+                if (sp <= 0) {
+                    continue;
+                }
+                String entryName = line.substring(sp + 1);
+                if (!isTransformableClassEntry(entryName)) {
+                    continue;
+                }
+                String key = line.substring(0, sp) + ' ' + extractInternalClassName(entryName);
+                if (!index.containsKey(key)) {
+                    index.put(key, entryName);
+                }
+            }
+        }
+        Map<String, String> prev = INDEXES.putIfAbsent(cachedKey, index);
+        return prev != null ? prev : index;
+    }
+
+    private static String sha256Hex(byte[] bytes) {
+        MessageDigest md = SHA256.get();
+        md.reset();
+        return toLowerHex(md.digest(bytes));
+    }
+
     private static void finishDigest(MessageDigest md, String agentVersion, String transformFlags) {
+        md.update((byte) 0);
+        md.update(FORMAT_TAG.getBytes(StandardCharsets.UTF_8));
         md.update((byte) 0);
         if (agentVersion != null && !agentVersion.isEmpty()) {
             md.update(agentVersion.getBytes(StandardCharsets.UTF_8));

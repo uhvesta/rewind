@@ -684,6 +684,44 @@ pub enum DiffCategory {
     ContentDiff,
 }
 
+/// Container-level cause of a byte difference between archives whose entries all match. Reported
+/// under an existing [`DiffCategory`] (so CLI consumers that match on it keep compiling), with the
+/// cause name as the detail prefix and a cause-specific remediation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ContainerCause {
+    /// Archive comment, header fields, flags, extra fields, compressed stream/level, prefix.
+    Container,
+    /// Extended-timestamp / NTFS extra fields only.
+    Timestamp,
+    /// No entry-level or container-level cause could be identified.
+    Unexplained,
+}
+
+impl ContainerCause {
+    fn label(self) -> &'static str {
+        match self {
+            ContainerCause::Container => "archive_container",
+            ContainerCause::Timestamp => "timestamp",
+            ContainerCause::Unexplained => "unexplained_byte_difference",
+        }
+    }
+
+    fn category(self) -> DiffCategory {
+        match self {
+            ContainerCause::Timestamp => DiffCategory::Timestamp,
+            ContainerCause::Container | ContainerCause::Unexplained => DiffCategory::ContentDiff,
+        }
+    }
+
+    fn remediation(self) -> &'static str {
+        match self {
+            ContainerCause::Container => "Make the archiver deterministic at the container level: fixed archive comment, fixed compression level and deflater, no data descriptors or platform-specific extra fields (e.g., one archiving task/tool version for both builds).",
+            ContainerCause::Timestamp => remediation_for_category(DiffCategory::Timestamp),
+            ContainerCause::Unexplained => "The archives hold identical entries but their bytes differ for a reason Rewind could not identify; compare them with `cmp -l` or `zipinfo -v` and pin the archiving tool and its settings.",
+        }
+    }
+}
+
 /// Return a concise, actionable remediation recommendation for a [`DiffCategory`].
 pub fn remediation_for_category(cat: DiffCategory) -> &'static str {
     match cat {
@@ -1384,6 +1422,193 @@ fn format_summary(
     }
 }
 
+/// Raw per-entry container fields that the entry-level comparison does not look at.
+#[derive(PartialEq)]
+struct RawZipEntryLayout {
+    cd_version_made_by: u16,
+    cd_version_needed: u16,
+    cd_flags: u16,
+    internal_attr: u16,
+    cd_extra: Vec<u8>,
+    entry_comment: Vec<u8>,
+    local_version_needed: u16,
+    local_flags: u16,
+    local_extra: Vec<u8>,
+    local_header_offset: usize,
+}
+
+/// Archive comment, bytes before the first entry, and per-entry raw header fields, in
+/// central-directory order. `None` when the layout cannot be read cheaply (e.g. ZIP64 offsets).
+fn raw_zip_layout(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<RawZipEntryLayout>)> {
+    let eocd = find_eocd_offset(data).ok()?;
+    let comment = data.get(eocd + 22..)?.to_vec();
+    let cd_size = read_u32_le(data, eocd + 12).ok()? as usize;
+    let cd_offset = read_u32_le(data, eocd + 16).ok()?;
+    if cd_offset == u32::MAX {
+        return None;
+    }
+    let cd_start = cd_offset as usize;
+    let cd_end = cd_start.checked_add(cd_size)?.min(data.len());
+    let mut entries = Vec::new();
+    let mut pos = cd_start;
+    while pos + 46 <= cd_end && read_u32_le(data, pos).ok()? == CD_SIG {
+        let name_len = read_u16_le(data, pos + 28).ok()? as usize;
+        let extra_len = read_u16_le(data, pos + 30).ok()? as usize;
+        let comment_len = read_u16_le(data, pos + 32).ok()? as usize;
+        let extra_start = pos + 46 + name_len;
+        let comment_start = extra_start + extra_len;
+        let next = comment_start + comment_len;
+        let lfh = read_u32_le(data, pos + 42).ok()? as usize;
+        let lfh_name_len = read_u16_le(data, lfh + 26).ok()? as usize;
+        let lfh_extra_len = read_u16_le(data, lfh + 28).ok()? as usize;
+        let lfh_extra_start = lfh + 30 + lfh_name_len;
+        entries.push(RawZipEntryLayout {
+            cd_version_made_by: read_u16_le(data, pos + 4).ok()?,
+            cd_version_needed: read_u16_le(data, pos + 6).ok()?,
+            cd_flags: read_u16_le(data, pos + 8).ok()?,
+            internal_attr: read_u16_le(data, pos + 36).ok()?,
+            cd_extra: data.get(extra_start..comment_start)?.to_vec(),
+            entry_comment: data.get(comment_start..next)?.to_vec(),
+            local_version_needed: read_u16_le(data, lfh + 4).ok()?,
+            local_flags: read_u16_le(data, lfh + 6).ok()?,
+            local_extra: data.get(lfh_extra_start..lfh_extra_start + lfh_extra_len)?.to_vec(),
+            local_header_offset: lfh,
+        });
+        pos = next;
+    }
+    let first_entry = entries
+        .iter()
+        .map(|e| e.local_header_offset)
+        .min()
+        .unwrap_or(cd_start);
+    let prefix = data.get(..first_entry)?.to_vec();
+    Some((comment, prefix, entries))
+}
+
+/// Explains why two archives whose entries all match (same names, order, content, timestamps and
+/// metadata) still differ byte-wise. Each item is `(path, detail, cause)`. Never empty: when no
+/// cause is identified it returns one `Unexplained` item, so byte-different archives
+/// are never reported as identical.
+fn archive_container_differences(
+    bytes_a: &[u8],
+    bytes_b: &[u8],
+    entries_a: &[(ZipEntryInfo, Vec<u8>)],
+    entries_b: &[(ZipEntryInfo, Vec<u8>)],
+) -> Vec<(String, String, ContainerCause)> {
+    const ARCHIVE: &str = "(archive)";
+    let mut out = Vec::new();
+    if entries_a.len() != entries_b.len() {
+        out.push((
+            ARCHIVE.to_string(),
+            format!("entry count {} -> {}", entries_a.len(), entries_b.len()),
+            ContainerCause::Container,
+        ));
+    }
+    for ((ea, _), (eb, _)) in entries_a.iter().zip(entries_b.iter()) {
+        if ea.compressed_sha256 != eb.compressed_sha256 {
+            out.push((
+                ea.name.clone(),
+                format!(
+                    "compressed stream differs with identical content (method {}, {} vs {} compressed bytes): different compression level or deflater",
+                    ea.compression_method, ea.compressed_size, eb.compressed_size
+                ),
+                ContainerCause::Container,
+            ));
+        }
+        if ea.extra_field != eb.extra_field {
+            out.push((
+                ea.name.clone(),
+                "central-directory extended-timestamp/NTFS extra field differs".to_string(),
+                ContainerCause::Timestamp,
+            ));
+        }
+    }
+    if let (Some((comment_a, prefix_a, raw_a)), Some((comment_b, prefix_b, raw_b))) =
+        (raw_zip_layout(bytes_a), raw_zip_layout(bytes_b))
+    {
+        {
+            if comment_a != comment_b {
+                out.push((
+                    ARCHIVE.to_string(),
+                    format!(
+                        "archive comment differs ({} vs {} bytes)",
+                        comment_a.len(),
+                        comment_b.len()
+                    ),
+                    ContainerCause::Container,
+                ));
+            }
+            if prefix_a != prefix_b {
+                out.push((
+                    ARCHIVE.to_string(),
+                    format!(
+                        "bytes before the first entry differ ({} vs {} bytes, e.g. a launcher stub)",
+                        prefix_a.len(),
+                        prefix_b.len()
+                    ),
+                    ContainerCause::Container,
+                ));
+            }
+            for (i, (ra, rb)) in raw_a.iter().zip(raw_b.iter()).enumerate() {
+                if ra == rb {
+                    continue;
+                }
+                let mut reasons = Vec::new();
+                if ra.cd_version_made_by != rb.cd_version_made_by {
+                    reasons.push(format!(
+                        "version_made_by={:#06x}->{:#06x}",
+                        ra.cd_version_made_by, rb.cd_version_made_by
+                    ));
+                }
+                if ra.cd_version_needed != rb.cd_version_needed
+                    || ra.local_version_needed != rb.local_version_needed
+                {
+                    reasons.push("version_needed differs".to_string());
+                }
+                if ra.cd_flags != rb.cd_flags || ra.local_flags != rb.local_flags {
+                    let dd = |f: u16| f & 0x0008 != 0;
+                    reasons.push(format!(
+                        "general-purpose flags {:#06x}->{:#06x} (data descriptor {}->{})",
+                        ra.local_flags,
+                        rb.local_flags,
+                        dd(ra.local_flags),
+                        dd(rb.local_flags)
+                    ));
+                }
+                if ra.internal_attr != rb.internal_attr {
+                    reasons.push("internal_attr differs".to_string());
+                }
+                if ra.entry_comment != rb.entry_comment {
+                    reasons.push("entry comment differs".to_string());
+                }
+                if ra.local_extra != rb.local_extra {
+                    reasons.push(format!(
+                        "local-header extra field {}B->{}B",
+                        ra.local_extra.len(),
+                        rb.local_extra.len()
+                    ));
+                }
+                if reasons.is_empty() {
+                    continue; // only offsets/central-directory extra (reported above) differ
+                }
+                let name = entries_a
+                    .get(i)
+                    .map(|(e, _)| e.name.clone())
+                    .unwrap_or_else(|| format!("entry #{i}"));
+                out.push((name, reasons.join(", "), ContainerCause::Container));
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push((
+            ARCHIVE.to_string(),
+            "archives contain identical entries but their bytes differ for an unidentified container-level reason".to_string(),
+            ContainerCause::Unexplained,
+        ));
+    }
+    out
+}
+
 fn diff_archive_bytes(
     path_a: &str,
     bytes_a: &[u8],
@@ -1616,6 +1841,41 @@ fn diff_archive_bytes(
         }
     }
 
+    // `identical` requires byte equality: when every entry matches but the bytes differ, report the
+    // container-level cause (or an explicit unexplained difference) instead.
+    let mut container_remediations: Vec<String> = Vec::new();
+    if !bytes_identical && diffs.is_empty() {
+        for (path, detail, cause) in
+            archive_container_differences(bytes_a, bytes_b, &entries_a, &entries_b)
+        {
+            let kind = if cause == ContainerCause::Timestamp {
+                timestamp_changed += 1;
+                EntryDiffKind::TimestampChanged
+            } else {
+                metadata_changed += 1;
+                EntryDiffKind::MetadataChanged
+            };
+            let remediation = cause.remediation().to_string();
+            if !container_remediations.contains(&remediation) {
+                container_remediations.push(remediation.clone());
+            }
+            diffs.push(ArtifactEntryDiff {
+                path,
+                kind,
+                detail: format!("{}: {detail}", cause.label()),
+                sha256_a: None,
+                sha256_b: None,
+                timestamp_a: None,
+                timestamp_b: None,
+                index_a: None,
+                index_b: None,
+                category: Some(cause.category()),
+                remediation: Some(remediation),
+                writer_task: None,
+            });
+        }
+    }
+
     let kind = classify_diff_kind(
         only_in_a,
         only_in_b,
@@ -1624,8 +1884,12 @@ fn diff_archive_bytes(
         order_changed,
         metadata_changed,
     );
-    let (categories, remediations, writer_attribution, total_diffs, truncated) =
+    let (categories, mut remediations, writer_attribution, total_diffs, truncated) =
         finalize_diff_metadata(&mut diffs, (path_a, path_b), writers, max_entries);
+    if !container_remediations.is_empty() {
+        // Only container-level causes exist; their specific remediations replace the generic ones.
+        remediations = container_remediations;
+    }
 
     let summary = format_summary(
         kind,
@@ -2417,6 +2681,89 @@ mod tests {
         let r_content = diff_artifacts(&jar_a, &jar_content, 50).unwrap();
         assert_eq!(r_content.kind, ArtifactDiffKind::ContentDiff);
         assert_eq!(r_content.content_changed, 1);
+    }
+
+    fn single_entry_spec(deflate: bool) -> ZipSpec<'static> {
+        ZipSpec {
+            name: "app/Main.class",
+            data: b"\xCA\xFE\xBA\xBEsame-bytes-same-bytes",
+            dos_time: 0x0800,
+            dos_date: 0x5821,
+            external_attr: 0o100644 << 16,
+            deflate,
+        }
+    }
+
+    #[test]
+    fn diff_archives_archive_comment_only_is_not_identical() {
+        let dir = tempdir().unwrap();
+        let plain = build_zip(&[single_entry_spec(true)]);
+        let mut commented = plain.clone();
+        let comment = b"built on host-42";
+        let len = commented.len();
+        commented[len - 2..].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        commented.extend_from_slice(comment);
+        let a = dir.path().join("a.jar");
+        let b = dir.path().join("b.jar");
+        let a2 = dir.path().join("a2.jar");
+        fs::write(&a, &plain).unwrap();
+        fs::write(&b, &commented).unwrap();
+        fs::write(&a2, &plain).unwrap();
+
+        let r = diff_artifacts(&a, &b, 50).unwrap();
+        assert!(!r.bytes_identical);
+        assert_ne!(r.kind, ArtifactDiffKind::Identical);
+        assert_eq!(r.kind, ArtifactDiffKind::MetadataOnly);
+        assert_eq!(r.content_changed, 0);
+        assert!(r.total_diffs >= 1);
+        assert!(r
+            .entry_diffs
+            .iter()
+            .any(|d| d.detail.starts_with("archive_container: archive comment differs")));
+        assert!(r.remediations.iter().any(|m| m.contains("container level")));
+
+        // Identical bytes stay identical, with no container findings.
+        let same = diff_artifacts(&a, &a2, 50).unwrap();
+        assert!(same.bytes_identical);
+        assert_eq!(same.kind, ArtifactDiffKind::Identical);
+        assert_eq!(same.total_diffs, 0);
+
+        // The same invariant holds for archives nested in directories.
+        let da = dir.path().join("da");
+        let db = dir.path().join("db");
+        fs::create_dir_all(&da).unwrap();
+        fs::create_dir_all(&db).unwrap();
+        fs::write(da.join("lib.jar"), &plain).unwrap();
+        fs::write(db.join("lib.jar"), &commented).unwrap();
+        let rd = diff_artifacts(&da, &db, 50).unwrap();
+        assert!(!rd.bytes_identical);
+        assert_ne!(rd.kind, ArtifactDiffKind::Identical);
+    }
+
+    #[test]
+    fn diff_archives_stored_vs_deflated_same_content_is_metadata_only() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.jar");
+        let b = dir.path().join("b.jar");
+        fs::write(&a, build_zip(&[single_entry_spec(true)])).unwrap();
+        fs::write(&b, build_zip(&[single_entry_spec(false)])).unwrap();
+        let r = diff_artifacts(&a, &b, 50).unwrap();
+        assert!(!r.bytes_identical);
+        assert_eq!(r.kind, ArtifactDiffKind::MetadataOnly);
+        assert_eq!(r.content_changed, 0);
+        assert_eq!(r.metadata_changed, 1);
+        assert!(r.entry_diffs[0].detail.contains("compression=8->0"));
+    }
+
+    #[test]
+    fn archive_container_differences_never_empty_for_unexplained_bytes() {
+        let plain = build_zip(&[single_entry_spec(false)]);
+        let entries = read_zip_entries_with_data(&plain).unwrap();
+        // Same parsed entries and layout, but the caller says the bytes differ.
+        let out = archive_container_differences(&plain, &plain, &entries, &entries);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].2, ContainerCause::Unexplained);
+        assert_eq!(out[0].2.label(), "unexplained_byte_difference");
     }
 
     #[test]

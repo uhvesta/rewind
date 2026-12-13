@@ -37,11 +37,7 @@ public final class RewindExtension implements
     private static final String KEY_MULTI_SEED = "multiSeed";
 
     private static boolean isRewindEnabled() {
-        if (Boolean.parseBoolean(System.getProperty("rewind.active", "false"))) {
-            return true;
-        }
-        String env = System.getenv("REWIND_ACTIVE");
-        return "true".equalsIgnoreCase(env) || "1".equals(env);
+        return dev.rewind.rt.RewindAutoSession.isActivationRequested();
     }
 
     private static long parseSeedsCount() {

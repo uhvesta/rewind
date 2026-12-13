@@ -9,6 +9,11 @@ pub const SCRUB_ENV_SALT: u64 = 0x5245_5749_4E44_4556;
 /// Salt for deterministic test execution order shuffling (`"REWINDTO"`).
 pub const TEST_ORDER_SALT: u64 = 0x5245_5749_4E44_544F;
 
+/// Seeded tz/locale chaos selection and the per-runtime perturbation capability table
+/// (declared here rather than in lib.rs while lib.rs carries other in-flight module lines).
+#[path = "perturbation_caps.rs"]
+pub mod perturbation_caps;
+
 /// Bit-exact SplitMix64 PRNG matching Python and Java runtime implementations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SplitMix64 {

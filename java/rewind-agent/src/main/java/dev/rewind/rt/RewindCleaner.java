@@ -12,10 +12,20 @@ public final class RewindCleaner {
         return false;
     }
 
+    /** @deprecated A2:MR-01: step-boundary polling was GC-timing dependent; always a no-op. */
+    @Deprecated
     public static int pollAtStepBoundary(SplitMix64 rng) {
         return 0;
     }
 
+    public static int pollAfterCollection() {
+        return 0;
+    }
+
     public static void clearSession() {
+    }
+
+    static boolean lateActionsIdle() {
+        return true;
     }
 }

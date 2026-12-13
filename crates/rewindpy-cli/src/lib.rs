@@ -167,7 +167,12 @@ impl CliBackend for PythonBackend {
             proj.tool_config.preempt_on.as_deref(),
         );
 
-        let perturbations = args.try_resolved_perturbations()?;
+        let mut perturbations = args.try_resolved_perturbations()?;
+        rewind_core::prng::perturbation_caps::enforce_runtime_capabilities(
+            &mut perturbations,
+            RuntimeKind::Python,
+            args.all_deterministic,
+        )?;
         let inputs_hash = hash_python_inputs_with_config(
             &proj.project_root,
             &proj.python_version,

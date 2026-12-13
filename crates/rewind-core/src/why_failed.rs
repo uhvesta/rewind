@@ -30,8 +30,16 @@ pub struct MissingProducerHint {
     pub missing_kind: String,
     pub producer_task: Option<String>,
     pub evidence: String,
+    /// Kotlin DSL fix wiring the producer's outputs into the consumer's inputs
+    /// (`inputs.files(...)` also orders the tasks); the field name is kept for compatibility.
     pub depends_on_fix: Option<String>,
     pub groovy_fix: Option<String>,
+    /// Every task whose recorded output matches the missing resource. More than one means
+    /// `ambiguous`: no producer is picked and no fix is synthesized.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub producer_candidates: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ambiguous: bool,
 }
 
 /// Full provenance and root-cause analysis combining Gradle failure, cache, hermeticity,
@@ -50,15 +58,63 @@ pub struct WhyFailedReport {
     pub summary: String,
 }
 
+/// Root cause of one failure.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailureCause {
+    /// Failed task; `None` for a configuration-time failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_path: Option<String>,
+    /// Deepest concrete cause (wrapper messages skipped).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_cause: Option<String>,
+    /// See `GradleLogFailure::kind`.
+    pub kind: String,
+    /// Gradle's `* Where:` location (from `--log`).
+    #[serde(rename = "where", skip_serializing_if = "Option::is_none")]
+    pub where_location: Option<crate::gradle::failure::GradleWhere>,
+    /// First compiler errors from the log, for compilation failures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compiler_errors: Vec<crate::gradle::failure::CompilerError>,
+}
+
 /// Extended provenance report combining [`WhyFailedReport`] with static JVM bytecode
 /// crash slicing, concurrency detectors, and Gradle task bytecode analysis.
+///
+/// `concurrency_findings` and `gradle_static_findings` are ambient bytecode lint: they are
+/// only computed with [`WhyFailedOptions::bytecode_lint`] and are never failure evidence (they
+/// do not enter `report.signatures`, `report.status` or `report.summary`). `crash_slices` are
+/// joined to an actual failed stack trace and only computed when the build failed.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WhyFailedBytecodeReport {
     pub report: WhyFailedReport,
+    /// Concrete root cause per failed task (and per configuration-time failure, with no task),
+    /// from failure-report.json, Gradle's console failure block and worker exits. Kept outside
+    /// [`WhyFailedReport`] so callers building that struct literally stay compatible; the
+    /// summary already names each cause.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_causes: Vec<FailureCause>,
     pub crash_slices: Vec<crate::classfile::slicer::SliceResult>,
     pub concurrency_findings: Vec<crate::classfile::detectors::ConcurrencyFinding>,
     pub gradle_static_findings: Vec<crate::classfile::gradle_static::GradleStaticFinding>,
+    /// Whether the opt-in static bytecode lint ran.
+    #[serde(default)]
+    pub bytecode_lint_ran: bool,
+    /// Errors raised while scanning or analysing bytecode (never silently dropped).
+    #[serde(default)]
+    pub bytecode_errors: Vec<String>,
+}
+
+/// Options for [`analyze_why_failed_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct WhyFailedOptions {
+    /// Run the static bytecode lint (concurrency detectors and Gradle static checks) over the
+    /// project's compiled classes. Findings are reported separately and are not linked to the
+    /// failure. Off by default: it is unrelated to why a build failed and can be slow.
+    pub bytecode_lint: bool,
+    /// Extra classpath roots for crash slicing and the bytecode lint.
+    pub extra_classpath: Vec<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,41 +161,26 @@ struct RawFailureCause {
     causes: Vec<RawFailureCause>,
 }
 
+impl crate::gradle::failure::CauseNode for RawFailureCause {
+    fn texts(&self) -> Vec<&str> {
+        [self.message.as_deref(), self.description.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+    fn children(&self) -> &[Self] {
+        &self.causes
+    }
+}
+
 impl RawFailureCause {
+    /// Deepest concrete cause (shared with `rewind diagnose`), else the wrapper message.
     fn best_message(&self) -> Option<String> {
-        self.deepest_concrete()
+        crate::gradle::failure::deepest_concrete(self)
             .map(|(_, msg)| msg.to_owned())
             .or_else(|| non_empty(self.message.as_deref()))
             .or_else(|| non_empty(self.description.as_deref()))
             .or_else(|| self.causes.iter().find_map(Self::best_message))
-    }
-
-    fn deepest_concrete(&self) -> Option<(usize, &str)> {
-        if let Some((depth, message)) = self
-            .causes
-            .iter()
-            .rev()
-            .filter_map(Self::deepest_concrete)
-            .max_by_key(|&(depth, _)| depth)
-        {
-            return Some((depth + 1, message));
-        }
-        [self.message.as_deref(), self.description.as_deref()]
-            .into_iter()
-            .flatten()
-            .map(str::trim)
-            .find(|msg| {
-                !msg.is_empty()
-                    && ![
-                        "Execution failed for task ",
-                        "A failure occurred while executing ",
-                        "Compilation failed; see the compiler error output for details",
-                        "Compilation error. See log",
-                    ]
-                    .iter()
-                    .any(|prefix| msg.starts_with(prefix))
-            })
-            .map(|message| (0, message))
     }
 }
 
@@ -274,19 +315,25 @@ struct RawCacheExplainDoc {
     cache_misses: Vec<RawCacheMiss>,
 }
 
+/// One `taskOverlaps` entry. Layer 0 (`dev.rewind.diagnose`) writes `kind`, `producerTask`,
+/// `consumerTask` and `overlappingPaths`; older writers used `taskA`/`taskB`/`overlappingPath`.
 #[derive(Debug, Deserialize)]
 struct RawTaskOverlap {
-    #[serde(alias = "taskA", alias = "task_a")]
+    #[serde(default, alias = "taskA", alias = "task_a", alias = "producerTask")]
     task_a: String,
-    #[serde(alias = "taskB", alias = "task_b")]
+    #[serde(default, alias = "taskB", alias = "task_b", alias = "consumerTask")]
     task_b: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default, alias = "overlappingPaths")]
+    overlapping_paths: Vec<String>,
     #[serde(default, alias = "pathA", alias = "path_a")]
     path_a: String,
     #[serde(default, alias = "pathB", alias = "path_b")]
     path_b: String,
     #[serde(default, alias = "overlappingPath", alias = "overlapping_path")]
     overlapping_path: String,
-    #[serde(default)]
+    #[serde(default, alias = "message")]
     detail: String,
 }
 
@@ -376,6 +423,19 @@ fn default_unknown() -> String {
     "UNKNOWN".to_string()
 }
 
+/// POSIX single-quote `s` for a printed command unless it is a plain token.
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 fn non_empty(s: Option<&str>) -> Option<String> {
     s.map(str::trim)
         .filter(|v| !v.is_empty())
@@ -408,8 +468,15 @@ fn value_to_display(v: &Value) -> String {
 fn normalize_path_str(raw: &str, project_dir: &Path) -> String {
     let forward = raw.trim().replace('\\', "/");
     let proj_forward = project_dir.to_string_lossy().replace('\\', "/");
-    let stripped = if !proj_forward.is_empty() && forward.starts_with(&proj_forward) {
+    // macOS: the canonical `/private/var/...` project dir is `/var/...` in most messages.
+    let proj_alias = proj_forward.strip_prefix("/private").filter(|a| a.starts_with('/'));
+    let under = |p: &str| {
+        !p.is_empty() && (forward == p || forward.starts_with(&format!("{p}/")))
+    };
+    let stripped = if under(&proj_forward) {
         forward[proj_forward.len()..].trim_start_matches('/')
+    } else if let Some(alias) = proj_alias.filter(|a| under(a)) {
+        forward[alias.len()..].trim_start_matches('/')
     } else {
         forward.trim_start_matches("./")
     };
@@ -686,6 +753,32 @@ fn strip_trailing_reason(s: &str) -> &str {
     s.trim().trim_matches(|c: char| c == '\'' || c == '"' || c == '.' || c == ',')
 }
 
+/// OS wordings that follow a missing path in `java.io` messages.
+const MISSING_PATH_REASONS: &[&str] = &[
+    " (No such file or directory)",
+    " (The system cannot find the file specified)",
+    " (The system cannot find the path specified)",
+];
+
+/// The path in `<message>: <path>` / `<message> <path>` right before a missing-path reason.
+fn missing_path_before_reason(prefix: &str) -> &str {
+    let prefix = prefix.trim().trim_start_matches("> ").trim();
+    let tail = prefix.rsplit(": ").next().unwrap_or(prefix).trim();
+    let is_abs = |s: &str| {
+        s.starts_with('/')
+            || s.starts_with('\\')
+            || (s.len() > 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic())
+    };
+    let path = if is_abs(tail) || !tail.contains(' ') {
+        tail
+    } else if let Some(i) = tail.find(" /").or_else(|| tail.find(" \\")) {
+        &tail[i + 1..]
+    } else {
+        tail.rsplit(' ').next().unwrap_or(tail)
+    };
+    path.trim_matches(|c: char| c == '\'' || c == '"' || c == '`')
+}
+
 fn extract_missing_resources(consumer: &str, text: &str) -> Vec<ParsedMissingResource> {
     let mut found = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
@@ -732,6 +825,17 @@ fn extract_missing_resources(consumer: &str, text: &str) -> Vec<ParsedMissingRes
                     consumer_task: active_consumer.clone(),
                     resource: cls,
                     kind: "class",
+                });
+            }
+        } else if let Some(idx) = MISSING_PATH_REASONS.iter().find_map(|m| line.find(m)) {
+            // `Cannot read build info: /w/build/x.properties (No such file or directory)` and the
+            // Windows `(The system cannot find the file specified)` wording, in any message.
+            let path = missing_path_before_reason(&line[..idx]);
+            if !path.is_empty() {
+                found.push(ParsedMissingResource {
+                    consumer_task: active_consumer.clone(),
+                    resource: path.to_string(),
+                    kind: "file",
                 });
             }
         } else if let Some(idx) = line.find("does not exist") {
@@ -870,10 +974,19 @@ fn match_producer_for_resource(
     hermeticity: Option<&RawHermeticityReport>,
     known_tasks: &[String],
     subprojects: &[String],
-) -> (Option<String>, String) {
+) -> ProducerMatch {
     let norm_res = normalize_path_str(&parsed.resource, project_dir);
+    // (task, quality: 0 = exact path / inside an output directory, 1 = relative-path suffix, evidence)
+    let mut hits: Vec<(String, u8, String)> = Vec::new();
+    let quality = |out_norm: &str| -> Option<u8> {
+        if parsed.kind == "file" {
+            file_match_quality(out_norm, &norm_res)
+        } else {
+            class_or_symbol_matches_output(&parsed.resource, parsed.kind, out_norm).then_some(0)
+        }
+    };
 
-    // 1. Check task-io-manifest.json outputs.
+    // 1. task-io-manifest.json outputs.
     if let Some(manifest) = task_io {
         for entry in &manifest.tasks {
             if entry.task_path == parsed.consumer_task {
@@ -881,75 +994,103 @@ fn match_producer_for_resource(
             }
             for raw_out in entry.output_files.paths() {
                 let out_norm = normalize_path_str(&raw_out, project_dir);
-                let matched = if parsed.kind == "file" {
-                    paths_match(&out_norm, &norm_res)
-                } else {
-                    class_or_symbol_matches_output(&parsed.resource, parsed.kind, &out_norm)
-                };
-                if matched {
-                    return (
-                        Some(entry.task_path.clone()),
-                        format!("Matched task-io-manifest.json output '{out_norm}'"),
-                    );
+                if let Some(q) = quality(&out_norm) {
+                    hits.push((
+                        entry.task_path.clone(),
+                        q,
+                        format!("task-io-manifest.json output '{out_norm}'"),
+                    ));
                 }
             }
         }
     }
 
-    // 2. Check hermeticity-report.json undeclaredOutputs & taskOverlaps.
+    // 2. hermeticity-report.json undeclaredOutputs & taskOverlaps.
     if let Some(herm) = hermeticity {
         for u in &herm.undeclared_outputs {
             let file_norm = normalize_path_str(&u.file_path, project_dir);
-            let matched = if parsed.kind == "file" {
-                paths_match(&file_norm, &norm_res)
-            } else {
-                class_or_symbol_matches_output(&parsed.resource, parsed.kind, &file_norm)
+            let Some(q) = quality(&file_norm) else {
+                continue;
             };
-            if matched {
-                let candidate = u
-                    .writer_task_path
-                    .as_deref()
-                    .filter(|p| !p.is_empty() && *p != parsed.consumer_task)
-                    .unwrap_or(u.task_path.as_str());
-                if candidate != parsed.consumer_task {
-                    return (
-                        Some(candidate.to_string()),
-                        format!("Matched hermeticity-report.json undeclaredOutput '{file_norm}'"),
-                    );
-                }
+            let candidate = u
+                .writer_task_path
+                .as_deref()
+                .filter(|p| !p.is_empty() && *p != parsed.consumer_task)
+                .unwrap_or(u.task_path.as_str());
+            if candidate != parsed.consumer_task {
+                hits.push((
+                    candidate.to_string(),
+                    q,
+                    format!("hermeticity-report.json undeclaredOutput '{file_norm}'"),
+                ));
             }
         }
 
         for ov in &herm.task_overlaps {
-            let ov_norm = normalize_path_str(&ov.overlapping_path, project_dir);
-            let pa_norm = normalize_path_str(&ov.path_a, project_dir);
-            let pb_norm = normalize_path_str(&ov.path_b, project_dir);
-            let path_hits = if parsed.kind == "file" {
-                paths_match(&ov_norm, &norm_res)
-                    || paths_match(&pa_norm, &norm_res)
-                    || paths_match(&pb_norm, &norm_res)
-            } else {
-                class_or_symbol_matches_output(&parsed.resource, parsed.kind, &ov_norm)
+            let mut paths: Vec<&str> = ov.overlapping_paths.iter().map(String::as_str).collect();
+            paths.extend([ov.overlapping_path.as_str(), ov.path_a.as_str(), ov.path_b.as_str()]);
+            let best = paths
+                .iter()
+                .filter(|p| !p.trim().is_empty())
+                .filter_map(|p| {
+                    let n = normalize_path_str(p, project_dir);
+                    quality(&n).map(|q| (q, n))
+                })
+                .min_by_key(|(q, _)| *q);
+            let Some((q, ov_norm)) = best else {
+                continue;
             };
-            if path_hits {
-                let candidate = if ov.task_a == parsed.consumer_task {
-                    Some(ov.task_b.clone())
-                } else if ov.task_b == parsed.consumer_task {
-                    Some(ov.task_a.clone())
-                } else {
-                    Some(ov.task_a.clone())
-                };
-                if let Some(prod) = candidate {
-                    return (
-                        Some(prod),
-                        format!("Matched hermeticity-report.json taskOverlap on '{ov_norm}'"),
-                    );
-                }
+            // `producerTask` writes the path; for older entries take the task that is not the consumer.
+            let producer = if ov.task_a == parsed.consumer_task {
+                ov.task_b.clone()
+            } else {
+                ov.task_a.clone()
+            };
+            if !producer.is_empty() && producer != parsed.consumer_task {
+                hits.push((
+                    producer,
+                    q,
+                    format!(
+                        "hermeticity-report.json taskOverlap{} on '{ov_norm}'",
+                        if ov.kind.is_empty() { String::new() } else { format!(" ({})", ov.kind) }
+                    ),
+                ));
             }
         }
     }
 
-    // 3. Subproject directory / prefix match.
+    if let Some(best_q) = hits.iter().map(|(_, q, _)| *q).min() {
+        let mut candidates: Vec<String> = Vec::new();
+        let mut evidence: Vec<String> = Vec::new();
+        for (task, q, ev) in &hits {
+            if *q == best_q && !candidates.contains(task) {
+                candidates.push(task.clone());
+                evidence.push(format!("{task}: {ev}"));
+            }
+        }
+        let how = if best_q == 0 { "Matched" } else { "Matched by relative-path suffix" };
+        if candidates.len() == 1 {
+            return ProducerMatch {
+                producer: candidates.pop(),
+                candidates: Vec::new(),
+                ambiguous: false,
+                evidence: format!("{how} {}", evidence.join("; ")),
+            };
+        }
+        return ProducerMatch {
+            producer: None,
+            evidence: format!(
+                "Ambiguous: {} tasks have a recorded output matching '{}' ({how}: {}); no producer picked",
+                candidates.len(),
+                parsed.resource,
+                evidence.join("; ")
+            ),
+            candidates,
+            ambiguous: true,
+        };
+    }
+
+    // 3. Subproject directory / prefix match (heuristic: no recorded output matched).
     let mut subproj_prefixes: BTreeSet<String> = subprojects.iter().cloned().collect();
     for t in known_tasks {
         let trimmed = t.trim_start_matches(':');
@@ -970,35 +1111,121 @@ fn match_producer_for_resource(
             .iter()
             .filter(|t| t.starts_with(&gradle_prefix) && *t != &parsed.consumer_task)
             .collect();
-        if let Some(best) = candidates
+        let generators: Vec<&String> = candidates
             .iter()
-            .find(|t| {
+            .copied()
+            .filter(|t| {
                 let leaf = t.rsplit(':').next().unwrap_or("");
-                leaf.contains("gen")
-                    || leaf.contains("Gen")
-                    || leaf.starts_with("compile")
-                    || leaf == "jar"
-                    || leaf == "processResources"
+                leaf.contains("gen") || leaf.contains("Gen")
             })
-            .or_else(|| candidates.first())
-        {
-            return (
-                Some((*best).clone()),
-                format!("Matched subproject directory '{sub}' to task '{best}'"),
-            );
+            .collect();
+        // One generator task (or one task at all) in that subproject: a usable guess. Several:
+        // list them all instead of picking the first.
+        let pool = if generators.is_empty() { &candidates } else { &generators };
+        match pool.as_slice() {
+            [] => {}
+            [only] => {
+                return ProducerMatch {
+                    producer: Some((*only).clone()),
+                    candidates: Vec::new(),
+                    ambiguous: false,
+                    evidence: format!(
+                        "Heuristic: no recorded output matched; '{}' is under subproject directory '{sub}' whose only {}executed task is '{only}'",
+                        parsed.resource,
+                        if generators.is_empty() { "" } else { "generator " }
+                    ),
+                };
+            }
+            many => {
+                return ProducerMatch {
+                    producer: None,
+                    candidates: many.iter().map(|t| (*t).clone()).collect(),
+                    ambiguous: true,
+                    evidence: format!(
+                        "Ambiguous heuristic: no recorded output matched; '{}' is under subproject directory '{sub}' with {} candidate tasks; no producer picked",
+                        parsed.resource,
+                        many.len()
+                    ),
+                };
+            }
         }
     }
 
-    (
-        None,
-        format!(
-            "No producer found in task-io-manifest, hermeticity-report, or subprojects for '{}'",
+    let sources = format!(
+        "task-io-manifest.json: {}; hermeticity-report.json: {}",
+        task_io.map_or("absent".to_string(), |m| format!("{} task(s)", m.tasks.len())),
+        hermeticity.map_or("absent".to_string(), |h| format!(
+            "{} overlap(s), {} undeclared output(s)",
+            h.task_overlaps.len(),
+            h.undeclared_outputs.len()
+        )),
+    );
+    ProducerMatch {
+        producer: None,
+        candidates: Vec::new(),
+        ambiguous: false,
+        evidence: format!(
+            "No recorded task output matches '{}' ({sources}). Layer 0 records task outputs only as overlaps with another graph task's declared inputs (-Prewind.auditTaskOverlap=true) and does not record file reads, so a producer that did not run, or a consumer that reads the file without declaring it as an input, leaves no record; search the build scripts for the task that writes it",
             parsed.resource
+        ),
+    }
+}
+
+/// Producer lookup result for one missing resource.
+struct ProducerMatch {
+    producer: Option<String>,
+    candidates: Vec<String>,
+    ambiguous: bool,
+    evidence: String,
+}
+
+/// How a recorded output path matches a missing path, both normalized against the project:
+/// 0 = the same path or the missing path lies inside the output directory; 1 = a relative
+/// missing path that is a path-suffix of the output (`build/gen/x` vs `a/build/gen/x`).
+fn file_match_quality(out_norm: &str, res_norm: &str) -> Option<u8> {
+    if out_norm.is_empty() || res_norm.is_empty() {
+        return None;
+    }
+    if out_norm == res_norm || res_norm.starts_with(&format!("{out_norm}/")) {
+        return Some(0);
+    }
+    let res_relative = !res_norm.starts_with('/') && !res_norm.chars().nth(1).is_some_and(|c| c == ':');
+    if res_relative && out_norm.ends_with(&format!("/{res_norm}")) {
+        return Some(1);
+    }
+    None
+}
+
+/// Kotlin / Groovy reference to a task from the root build script: `tasks.named("x")` for a
+/// root-project task, `project(":a").tasks.named("x")` for `:a:x`.
+fn task_provider_ref(task_path: &str, groovy: bool) -> String {
+    let q = if groovy { '\'' } else { '"' };
+    let trimmed = task_path.trim_start_matches(':');
+    match trimmed.rsplit_once(':') {
+        Some((proj, name)) => format!("project({q}:{proj}{q}).tasks.named({q}{name}{q})"),
+        None => format!("tasks.named({q}{trimmed}{q})"),
+    }
+}
+
+/// Wire the producer's outputs into the consumer's inputs: Gradle then orders the tasks and
+/// tracks the file for up-to-date checks (a bare `dependsOn` only orders them).
+fn input_wiring_fixes(consumer: &str, producer: &str) -> (String, String) {
+    (
+        format!(
+            "{} {{ inputs.files({}) }}",
+            task_provider_ref(consumer, false),
+            task_provider_ref(producer, false)
+        ),
+        format!(
+            "{} {{ inputs.files({}) }}",
+            task_provider_ref(consumer, true),
+            task_provider_ref(producer, true)
         ),
     )
 }
 
-fn debug_variant_to_snake_case(val: &impl std::fmt::Debug) -> String {
+/// `UnsynchronizedCheckThenAct` -> `unsynchronized_check_then_act` for finding kinds.
+pub fn debug_variant_to_snake_case(val: &impl std::fmt::Debug) -> String {
     let raw = format!("{val:?}");
     let variant = raw.split(['(', '{', ' ']).next().unwrap_or(&raw);
     let chars: Vec<char> = variant.chars().collect();
@@ -1085,17 +1312,35 @@ fn collect_why_failed_bytecode_roots(
 /// Perform provenance & causal-chain analysis across Rewind Gradle reports under
 /// `<project_dir>/build/reports/rewind/` plus optional build log.
 pub fn analyze_why_failed(project_dir: &Path, log_path: Option<&Path>) -> Result<WhyFailedReport> {
-    Ok(analyze_why_failed_with_bytecode(project_dir, log_path, &[])?.report)
+    Ok(analyze_why_failed_with_options(project_dir, log_path, &WhyFailedOptions::default())?.report)
 }
 
-/// Perform provenance & causal-chain analysis enriched with static JVM bytecode crash slicing,
-/// concurrency detectors, and Gradle task bytecode analysis when `.class` files or
-/// `extra_classpath` entries are present.
+/// Like [`analyze_why_failed_with_options`] with the static bytecode lint enabled.
 pub fn analyze_why_failed_with_bytecode(
     project_dir: &Path,
     log_path: Option<&Path>,
     extra_classpath: &[PathBuf],
 ) -> Result<WhyFailedBytecodeReport> {
+    analyze_why_failed_with_options(
+        project_dir,
+        log_path,
+        &WhyFailedOptions {
+            bytecode_lint: true,
+            extra_classpath: extra_classpath.to_vec(),
+        },
+    )
+}
+
+/// Perform provenance & causal-chain analysis. When the build failed and a failure text carries
+/// JVM stack frames, the trace is sliced against the project's compiled classes. With
+/// `options.bytecode_lint` the static detectors also run; their findings are reported in their
+/// own vectors and never count as failure evidence.
+pub fn analyze_why_failed_with_options(
+    project_dir: &Path,
+    log_path: Option<&Path>,
+    options: &WhyFailedOptions,
+) -> Result<WhyFailedBytecodeReport> {
+    let extra_classpath = options.extra_classpath.as_slice();
     if !project_dir.is_dir() {
         bail!("project_dir '{}' does not exist", project_dir.display());
     }
@@ -1157,10 +1402,27 @@ pub fn analyze_why_failed_with_bytecode(
         None
     };
 
+    // `rewind diagnose`'s root-cause view (worker deaths from processLedger/crashDiagnostics,
+    // Gradle Test Executor pseudo-tests, stale reports): one source of truth for both commands.
+    let diagnosed = crate::gradle::run_gradle_diagnose_with_log(
+        &crate::gradle::GradleDiagnoseParams {
+            project_dir: Some(canonical_dir.to_string_lossy().into_owned()),
+            report_path: None,
+            max_stack_frames: 15,
+        },
+        extra_log.as_ref().map(|(p, _)| Path::new(p.as_str())),
+    )
+    .ok();
+    let report_stale = diagnosed.as_ref().is_some_and(|d| d.report_stale);
+    let failure_report = failure_report.filter(|_| !report_stale);
+
     // Collect failed tasks and failure texts.
     let mut failed_tasks: Vec<String> = Vec::new();
     let mut failed_set: BTreeSet<String> = BTreeSet::new();
     let mut failure_texts: Vec<(String, String)> = Vec::new();
+    // All cause-chain messages per task, for missing-resource extraction only (not signatures).
+    let mut cause_texts: Vec<(String, String)> = Vec::new();
+    let mut failure_causes: Vec<FailureCause> = Vec::new();
 
     if let Some(ref fr) = failure_report {
         for ft in &fr.failed_tasks {
@@ -1178,6 +1440,26 @@ pub fn analyze_why_failed_with_bytecode(
                     }
                     if let Some(ftype) = non_empty(obj.failure_type.as_deref()) {
                         failure_texts.push((tp.clone(), ftype));
+                    }
+                    let root = crate::gradle::failure::deepest_concrete(&obj.failure)
+                        .map(|(_, m)| m.to_string());
+                    let chain =
+                        crate::gradle::failure::flatten_chain(std::slice::from_ref(&obj.failure));
+                    // Every cause message (not just the best one) may name a missing path.
+                    cause_texts.extend(chain.iter().map(|m| (tp.clone(), m.clone())));
+                    if !chain.is_empty() && !failure_causes.iter().any(|c: &FailureCause| c.task_path.as_deref() == Some(tp.as_str())) {
+                        failure_causes.push(FailureCause {
+                            task_path: Some(tp.clone()),
+                            kind: crate::gradle::failure::classify_cause_chain(
+                                Some(&tp),
+                                &chain,
+                                root.as_deref(),
+                                false,
+                            ),
+                            root_cause: root,
+                            where_location: None,
+                            compiler_errors: Vec::new(),
+                        });
                     }
                     if let Some(msg) = obj.failure.best_message() {
                         failure_texts.push((tp.clone(), msg));
@@ -1208,39 +1490,166 @@ pub fn analyze_why_failed_with_bytecode(
         }
     }
 
+    // Gradle's console failure block: `* Where:`, the concrete cause and failures that never
+    // reached failure-report.json (configuration-time failures).
+    let log_analysis = extra_log
+        .as_ref()
+        .map(|(_, body)| crate::gradle::failure::parse_gradle_log(body));
+    if let Some(ref la) = log_analysis {
+        for lf in &la.failures {
+            if let Some(ref tp) = lf.task_path {
+                if failed_set.insert(tp.clone()) {
+                    failed_tasks.push(tp.clone());
+                }
+                if let Some(ref rc) = lf.root_cause {
+                    failure_texts.push((tp.clone(), rc.clone()));
+                }
+            }
+            let existing = failure_causes
+                .iter_mut()
+                .find(|c| c.task_path.is_some() && c.task_path == lf.task_path);
+            match existing {
+                Some(c) => {
+                    if c.where_location.is_none() {
+                        c.where_location = lf.where_location.clone();
+                    }
+                    if c.root_cause.is_none() {
+                        c.root_cause = lf.root_cause.clone();
+                    }
+                    if matches!(c.kind.as_str(), "task_failure" | "generic") {
+                        c.kind = lf.kind.clone();
+                    }
+                }
+                None => failure_causes.push(FailureCause {
+                    task_path: lf.task_path.clone(),
+                    root_cause: lf.root_cause.clone(),
+                    kind: lf.kind.clone(),
+                    where_location: lf.where_location.clone(),
+                    compiler_errors: Vec::new(),
+                }),
+            }
+        }
+        for tp in &la.failed_task_headers {
+            if failed_set.insert(tp.clone()) {
+                failed_tasks.push(tp.clone());
+            }
+        }
+        for c in &mut failure_causes {
+            if c.kind == "compilation" {
+                c.compiler_errors = la.compiler_errors.clone();
+                if c.root_cause.is_none() {
+                    c.root_cause = la.compiler_errors.first().map(|e| e.display());
+                }
+            }
+        }
+    }
+    // A dead worker is the root cause of its task (diagnose read the ledger / pseudo-test).
+    if let Some(ref d) = diagnosed {
+        for t in d.failed_tasks.iter().filter(|t| t.worker_exit.is_some()) {
+            let kind = t
+                .root_cause_kind
+                .clone()
+                .unwrap_or_else(|| "worker_crash".to_string());
+            match failure_causes
+                .iter_mut()
+                .find(|c| c.task_path.as_deref() == Some(t.task_path.as_str()))
+            {
+                Some(c) => {
+                    c.root_cause = t.root_cause.clone();
+                    c.kind = kind;
+                }
+                None => failure_causes.push(FailureCause {
+                    task_path: Some(t.task_path.clone()),
+                    root_cause: t.root_cause.clone(),
+                    kind,
+                    where_location: t.where_location.clone(),
+                    compiler_errors: Vec::new(),
+                }),
+            }
+            if failed_set.insert(t.task_path.clone()) {
+                failed_tasks.push(t.task_path.clone());
+            }
+            if let Some(ref rc) = t.root_cause {
+                failure_texts.push((t.task_path.clone(), rc.clone()));
+            }
+        }
+    }
+
     // Classify failure signatures across all messages + build log.
     let mut sig_slices: Vec<(&str, &str)> = failure_texts
         .iter()
         .map(|(s, t)| (s.as_str(), t.as_str()))
         .collect();
-    if let Some((ref src, ref body)) = extra_log {
-        sig_slices.push((src.as_str(), body.as_str()));
+    // Keyword signatures only see failure-relevant log text (never passing-test lines).
+    let log_sig_text: Option<&str> = match (&extra_log, &log_analysis) {
+        (Some((_, body)), Some(la)) => la.signature_text(body),
+        _ => None,
+    };
+    if let (Some((ref src, _)), Some(text)) = (&extra_log, log_sig_text) {
+        sig_slices.push((src.as_str(), text));
     }
     let mut signatures = classify_failure_signatures(&sig_slices, &canonical_dir);
 
-    let bytecode_roots = collect_why_failed_bytecode_roots(&canonical_dir, extra_classpath);
+    // Failure evidence: a failed task, a failed test, a failure report that says failed, or a
+    // classified failure signature. Static bytecode lint is never failure evidence.
+    let log_says_failed = log_analysis.as_ref().is_some_and(|la| la.build_failed);
+    let has_failures = !failed_tasks.is_empty()
+        || !failure_causes.is_empty()
+        || log_says_failed
+        || failure_report
+            .as_ref()
+            .is_some_and(|f| !f.failed_tests.is_empty())
+        || !signatures.is_empty()
+        || failure_report
+            .as_ref()
+            .and_then(|f| f.status.as_deref())
+            .is_some_and(|s| s.eq_ignore_ascii_case("failed"));
+
     let mut crash_slices = Vec::new();
     let mut concurrency_findings = Vec::new();
     let mut gradle_static_findings = Vec::new();
+    let mut bytecode_errors: Vec<String> = Vec::new();
+    // Crash slicing only runs when there is a failed stack trace to join to; the lint only on
+    // request. Otherwise compiled classes are not even scanned.
+    let wants_crash_slice =
+        has_failures && sig_slices.iter().any(|&(_, text)| has_jvm_stack_frames(text));
+    let bytecode_roots = if wants_crash_slice || options.bytecode_lint {
+        collect_why_failed_bytecode_roots(&canonical_dir, extra_classpath)
+    } else {
+        Vec::new()
+    };
 
     if !bytecode_roots.is_empty() {
-        let scan = crate::classfile::zip_scan::scan_classpath(&bytecode_roots)?;
-        let mut views = Vec::with_capacity(scan.classes.len());
-        let mut origins = Vec::with_capacity(scan.classes.len());
-        for lc in &scan.classes {
-            if let Ok(view) = crate::classfile::parser::parse_class(&lc.bytes) {
-                views.push(view);
-                origins.push(lc.source_origin.clone());
+        let loaded = match crate::classfile::zip_scan::scan_classpath(&bytecode_roots) {
+            Ok(scan) => scan.classes,
+            Err(err) => {
+                bytecode_errors.push(format!("bytecode scan failed: {err:#}"));
+                Vec::new()
+            }
+        };
+        let mut views = Vec::with_capacity(loaded.len());
+        let mut origins = Vec::with_capacity(loaded.len());
+        for lc in &loaded {
+            match crate::classfile::parser::parse_class(&lc.bytes) {
+                Ok(view) => {
+                    views.push(view);
+                    origins.push(lc.source_origin.clone());
+                }
+                Err(err) => bytecode_errors.push(format!(
+                    "failed to parse class from {}: {err:#}",
+                    lc.source_origin
+                )),
             }
         }
         if !views.is_empty() {
-            let cp_display = bytecode_roots
-                .first()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "build/classes/java/main".to_string());
+            let cp_args: Vec<String> = bytecode_roots
+                .iter()
+                .map(|p| format!("--classpath {}", shell_quote(&p.display().to_string())))
+                .collect();
+            let cp_args = cp_args.join(" ");
 
             for &(src, text) in &sig_slices {
-                if has_jvm_stack_frames(text) {
+                if wants_crash_slice && has_jvm_stack_frames(text) {
                     if let Ok(slice_res) =
                         crate::classfile::slicer::slice_crash_trace(text, &views)
                     {
@@ -1259,9 +1668,17 @@ pub fn analyze_why_failed_with_bytecode(
                                     slice_res.target_bci_set.causal_shared_reads.len(),
                                     slice_res.target_bci_set.causal_mutators.len(),
                                 ),
-                                next_commands: vec![format!(
-                                    "rewind slice-crash --classpath {cp_display} --json"
-                                )],
+                                next_commands: vec![if Path::new(src).is_file() {
+                                    format!(
+                                        "rewind slice-crash {cp_args} --stack-trace-file {} --json",
+                                        shell_quote(src)
+                                    )
+                                } else {
+                                    format!(
+                                        "rewind slice-crash {cp_args} --stack-trace {} --json",
+                                        shell_quote(text.trim())
+                                    )
+                                }],
                             });
                             crash_slices.push(slice_res);
                         }
@@ -1269,62 +1686,19 @@ pub fn analyze_why_failed_with_bytecode(
                 }
             }
 
-            if let Ok(findings) = crate::classfile::detectors::run_concurrency_detectors(&views) {
-                for f in &findings {
-                    let sig_id =
-                        format!("static_bytecode_{}", debug_variant_to_snake_case(&f.kind));
-                    let source = match (&f.source_file, f.line) {
-                        (Some(sf), Some(ln)) => format!("{sf}:{ln}"),
-                        (Some(sf), None) => sf.clone(),
-                        _ => format!("{}.{}@bci:{}", f.class_name, f.method_name, f.bci),
-                    };
-                    signatures.push(LogSignatureMatch {
-                        id: sig_id,
-                        category: SignatureCategory::Code,
-                        label: format!("Static Bytecode Concurrency: {:?}", f.kind),
-                        matched_text: format!(
-                            "{}.{} ({}) - {}",
-                            f.class_name, f.method_name, f.field_or_lock, f.description
-                        ),
-                        source,
-                        remediation: f.remediation.clone(),
-                        next_commands: vec![format!(
-                            "rewind audit-bytecode --project-dir {} --json",
-                            canonical_dir.display()
-                        )],
-                    });
+            if options.bytecode_lint {
+                match crate::classfile::detectors::run_concurrency_detectors(&views) {
+                    Ok(findings) => concurrency_findings = findings,
+                    Err(err) => {
+                        bytecode_errors.push(format!("concurrency detectors failed: {err:#}"))
+                    }
                 }
-                concurrency_findings = findings;
-            }
-
-            if let Ok(gradle_rep) =
-                crate::classfile::gradle_static::audit_gradle_classes(&views, &origins)
-            {
-                for f in &gradle_rep.findings {
-                    let sig_id =
-                        format!("gradle_static_{}", debug_variant_to_snake_case(&f.kind));
-                    let source = match (&f.source_file, f.line) {
-                        (Some(sf), Some(ln)) => format!("{sf}:{ln}"),
-                        (Some(sf), None) => sf.clone(),
-                        _ => format!("{}.{}@bci:{}", f.class_name, f.method_name, f.bci),
-                    };
-                    signatures.push(LogSignatureMatch {
-                        id: sig_id,
-                        category: SignatureCategory::Code,
-                        label: format!("Gradle Static Bytecode: {:?}", f.kind),
-                        matched_text: format!(
-                            "{}.{} ({}) - {}",
-                            f.class_name, f.method_name, f.target_api_or_property, f.description
-                        ),
-                        source,
-                        remediation: f.remediation.clone(),
-                        next_commands: vec![format!(
-                            "rewind audit-bytecode --project-dir {} --gradle --json",
-                            canonical_dir.display()
-                        )],
-                    });
+                match crate::classfile::gradle_static::audit_gradle_classes(&views, &origins) {
+                    Ok(gradle_rep) => gradle_static_findings = gradle_rep.findings,
+                    Err(err) => {
+                        bytecode_errors.push(format!("Gradle static bytecode audit failed: {err:#}"))
+                    }
                 }
-                gradle_static_findings = gradle_rep.findings;
             }
         }
     }
@@ -1471,10 +1845,14 @@ pub fn analyze_why_failed_with_bytecode(
             for ov in &herm.task_overlaps {
                 if ov.task_a == *task_path || ov.task_b == *task_path {
                     let detail = if ov.detail.trim().is_empty() {
-                        format!(
-                            "task overlap between {} and {} on {}",
-                            ov.task_a, ov.task_b, ov.overlapping_path
-                        )
+                        let paths = if ov.overlapping_paths.is_empty() {
+                            ov.overlapping_path.clone()
+                        } else {
+                            ov.overlapping_paths.join(", ")
+                        };
+                        format!("task overlap between {} and {} on {paths}", ov.task_a, ov.task_b)
+                    } else if !ov.kind.is_empty() {
+                        format!("{}: {}", ov.kind, ov.detail)
                     } else {
                         ov.detail.clone()
                     };
@@ -1525,14 +1903,14 @@ pub fn analyze_why_failed_with_bytecode(
 
     // Parse missing files/classes/symbols and map against outputs, hermeticity, and subprojects.
     let mut parsed_missing = Vec::new();
-    for (src, text) in &failure_texts {
+    for (src, text) in failure_texts.iter().chain(cause_texts.iter()) {
         let consumer = src
             .split_whitespace()
             .next()
             .unwrap_or(src.as_str());
         parsed_missing.extend(extract_missing_resources(consumer, text));
     }
-    if let Some((_, ref body)) = extra_log {
+    if let Some(body) = log_sig_text.filter(|_| has_failures) {
         let fallback_consumer = failed_tasks
             .first()
             .map(String::as_str)
@@ -1550,10 +1928,10 @@ pub fn analyze_why_failed_with_bytecode(
         }
     }
 
-    let mut seen_hints: BTreeSet<(String, String, Option<String>)> = BTreeSet::new();
+    let mut seen_hints: BTreeSet<(String, String)> = BTreeSet::new();
     let mut missing_producers = Vec::new();
     for pm in parsed_missing {
-        let (producer_task, evidence) = match_producer_for_resource(
+        let m = match_producer_for_resource(
             &pm,
             &canonical_dir,
             task_io.as_ref(),
@@ -1561,46 +1939,33 @@ pub fn analyze_why_failed_with_bytecode(
             &known_tasks,
             &subprojects,
         );
-        let key = (
-            pm.consumer_task.clone(),
-            pm.resource.clone(),
-            producer_task.clone(),
-        );
+        // The same path reported by several cause messages of one consumer is one hint.
+        let key = (pm.consumer_task.clone(), pm.resource.clone());
         if !seen_hints.insert(key) {
             continue;
         }
-        let (depends_on_fix, groovy_fix) = match &producer_task {
-            Some(prod) => (
-                Some(format!(
-                    "tasks.named(\"{}\") {{ dependsOn(\"{}\") }}",
-                    pm.consumer_task, prod
-                )),
-                Some(format!(
-                    "tasks.named('{}') {{ dependsOn '{}' }}",
-                    pm.consumer_task, prod
-                )),
-            ),
+        let (depends_on_fix, groovy_fix) = match &m.producer {
+            Some(prod) => {
+                let (kotlin, groovy) = input_wiring_fixes(&pm.consumer_task, prod);
+                (Some(kotlin), Some(groovy))
+            }
             None => (None, None),
         };
         missing_producers.push(MissingProducerHint {
             consumer_task: pm.consumer_task,
             missing_resource: pm.resource,
             missing_kind: pm.kind.to_string(),
-            producer_task,
-            evidence,
+            producer_task: m.producer,
+            evidence: m.evidence,
             depends_on_fix,
             groovy_fix,
+            producer_candidates: m.candidates,
+            ambiguous: m.ambiguous,
         });
     }
 
-    let has_failures = !failed_tasks.is_empty()
-        || !signatures.is_empty()
-        || !missing_producers.is_empty()
-        || failure_report
-            .as_ref()
-            .and_then(|f| f.status.as_deref())
-            .is_some_and(|s| s.eq_ignore_ascii_case("failed"));
-
+    // Missing-producer hints only come from failure texts (or from the log once the build is
+    // known to have failed), so they never flip the status on their own.
     let status = if has_failures {
         "failed".to_string()
     } else {
@@ -1613,7 +1978,27 @@ pub fn analyze_why_failed_with_bytecode(
         first_changed_task.as_deref(),
         &missing_producers,
         &signatures,
+        &failure_causes,
     );
+    let report_says_failed = failure_report.as_ref().is_some_and(|f| {
+        !f.failed_tasks.is_empty()
+            || !f.failed_tests.is_empty()
+            || f.status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("failed"))
+    });
+    let summary = if log_says_failed && !report_says_failed {
+        format!(
+            "{summary}. Evidence: {}; the console log shows the build failed (the log wins)",
+            if report_stale {
+                "failure-report.json is stale (written by a previous build; its failed tasks are absent from this log) and was ignored"
+            } else if failure_report.is_some() {
+                "failure-report.json records no failure"
+            } else {
+                "no failure-report.json (configuration-time failures leave none)"
+            }
+        )
+    } else {
+        summary
+    };
 
     let report = WhyFailedReport {
         project_dir: canonical_dir.to_string_lossy().into_owned(),
@@ -1629,9 +2014,12 @@ pub fn analyze_why_failed_with_bytecode(
 
     Ok(WhyFailedBytecodeReport {
         report,
+        failure_causes,
         crash_slices,
         concurrency_findings,
         gradle_static_findings,
+        bytecode_lint_ran: options.bytecode_lint,
+        bytecode_errors,
     })
 }
 
@@ -1641,6 +2029,7 @@ fn build_why_failed_summary(
     first_changed_task: Option<&str>,
     missing_producers: &[MissingProducerHint],
     signatures: &[LogSignatureMatch],
+    failure_causes: &[FailureCause],
 ) -> String {
     if status == "no_failures_found" {
         return "No build failures detected across Rewind Gradle reports.".to_string();
@@ -1648,6 +2037,20 @@ fn build_why_failed_summary(
     let mut parts = Vec::new();
     if !failed_tasks.is_empty() {
         parts.push(format!("Failed tasks: {}", failed_tasks.join(", ")));
+    }
+    for c in failure_causes {
+        let Some(ref cause) = c.root_cause else {
+            continue;
+        };
+        let at = c
+            .where_location
+            .as_ref()
+            .map(|w| format!(" (at {})", w.display()))
+            .unwrap_or_default();
+        match c.task_path {
+            Some(ref t) => parts.push(format!("Root cause of {t}: {cause}{at}")),
+            None => parts.push(format!("Configuration failure: {cause}{at}")),
+        }
     }
     if let Some(first) = first_changed_task {
         parts.push(format!("First changed upstream task: {first}"));
@@ -1691,6 +2094,27 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    /// `WhyFailedReport` plus the root causes kept beside it.
+    struct Full {
+        report: WhyFailedReport,
+        failure_causes: Vec<FailureCause>,
+    }
+
+    impl std::ops::Deref for Full {
+        type Target = WhyFailedReport;
+        fn deref(&self) -> &WhyFailedReport {
+            &self.report
+        }
+    }
+
+    fn analyze_full(dir: &Path, log: Option<&Path>) -> Result<Full> {
+        let f = analyze_why_failed_with_options(dir, log, &WhyFailedOptions::default())?;
+        Ok(Full {
+            report: f.report,
+            failure_causes: f.failure_causes,
+        })
+    }
 
     #[test]
     fn traces_upstream_causal_chain_and_highlights_first_changed_task() {
@@ -1948,7 +2372,7 @@ mod tests {
         assert_eq!(file_hint.producer_task.as_deref(), Some(":sub-a:gen"));
         assert_eq!(
             file_hint.depends_on_fix.as_deref(),
-            Some("tasks.named(\":sub-b:use\") { dependsOn(\":sub-a:gen\") }")
+            Some("project(\":sub-b\").tasks.named(\"use\") { inputs.files(project(\":sub-a\").tasks.named(\"gen\")) }")
         );
 
         let symbol_hint = report
@@ -1964,7 +2388,7 @@ mod tests {
         );
         assert_eq!(
             symbol_hint.depends_on_fix.as_deref(),
-            Some("tasks.named(\":sub-c:compileJava\") { dependsOn(\":model:generateSources\") }")
+            Some("project(\":sub-c\").tasks.named(\"compileJava\") { inputs.files(project(\":model\").tasks.named(\"generateSources\")) }")
         );
 
         let class_hint = report
@@ -1979,7 +2403,7 @@ mod tests {
         );
         assert_eq!(
             class_hint.depends_on_fix.as_deref(),
-            Some("tasks.named(\":app:test\") { dependsOn(\":plugin:compileJava\") }")
+            Some("project(\":app\").tasks.named(\"test\") { inputs.files(project(\":plugin\").tasks.named(\"compileJava\")) }")
         );
     }
 
@@ -2024,7 +2448,7 @@ mod tests {
         );
         assert_eq!(
             report.missing_producers[0].depends_on_fix.as_deref(),
-            Some("tasks.named(\":consumer:packageApp\") { dependsOn(\":sub-gen:generateManifest\") }")
+            Some("project(\":consumer\").tasks.named(\"packageApp\") { inputs.files(project(\":sub-gen\").tasks.named(\"generateManifest\")) }")
         );
         assert_eq!(report.signatures.len(), 1);
         assert_eq!(report.signatures[0].id, "gradle_lock_timeout");
@@ -2074,6 +2498,157 @@ mod tests {
                 .map(|r| r.resource.as_str())
                 .collect::<Vec<_>>(),
             ["real.txt", "Foo", "Bar", "Baz"]
+        );
+    }
+
+    #[test]
+    fn missing_path_reasons_are_recognized_in_any_message() {
+        let found = extract_missing_resources(
+            ":verifyBuildInfo",
+            "> Cannot read build info: /w/build/geninfo/build-info.properties (No such file or directory)\nC:\\w\\build\\x.properties (The system cannot find the file specified)\nCould not open /w/a b/c.txt (No such file or directory)",
+        );
+        let got: Vec<(&str, &str)> = found
+            .iter()
+            .map(|r| (r.consumer_task.as_str(), r.resource.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (":verifyBuildInfo", "/w/build/geninfo/build-info.properties"),
+                (":verifyBuildInfo", "C:\\w\\build\\x.properties"),
+                (":verifyBuildInfo", "/w/a b/c.txt"),
+            ]
+        );
+    }
+
+    fn write_reports(proj: &Path, failure: serde_json::Value, extra: &[(&str, serde_json::Value)]) {
+        let report_dir = proj.join("build/reports/rewind");
+        fs::create_dir_all(&report_dir).unwrap();
+        fs::write(report_dir.join("failure-report.json"), failure.to_string()).unwrap();
+        for (name, v) in extra {
+            fs::write(report_dir.join(name), v.to_string()).unwrap();
+        }
+    }
+
+    fn nested_missing_file_report(consumer: &str, path: &str) -> serde_json::Value {
+        json!({
+            "schemaVersion": "rewind-diagnose/v1",
+            "status": "failed",
+            "executedTasks": [consumer],
+            "failedTasks": [{
+                "taskPath": consumer,
+                "failures": [{
+                    "message": format!("Execution failed for task '{consumer}'."),
+                    "causes": [{"message": format!("Cannot read build info: {path} (No such file or directory)"), "causes": []}]
+                }]
+            }],
+            "failedTests": []
+        })
+    }
+
+    #[test]
+    fn missing_file_without_recorded_producer_names_path_and_consumer() {
+        let dir = tempdir().unwrap();
+        let proj = fs::canonicalize(dir.path()).unwrap();
+        let missing = proj.join("build/geninfo/build-info.properties");
+        write_reports(
+            &proj,
+            nested_missing_file_report(":verifyBuildInfo", &missing.to_string_lossy()),
+            &[],
+        );
+        let r = analyze_why_failed(&proj, None).unwrap();
+        assert_eq!(r.missing_producers.len(), 1, "{:?}", r.missing_producers);
+        let mp = &r.missing_producers[0];
+        assert_eq!(mp.consumer_task, ":verifyBuildInfo");
+        assert_eq!(mp.missing_resource, missing.to_string_lossy());
+        assert_eq!(mp.producer_task, None);
+        assert!(!mp.ambiguous);
+        assert!(mp.evidence.starts_with("No recorded task output matches"), "{}", mp.evidence);
+        assert!(mp.evidence.contains("task-io-manifest.json: absent"));
+    }
+
+    #[test]
+    fn same_relative_output_in_two_modules_is_ambiguous_and_absolute_paths_match_exactly() {
+        let dir = tempdir().unwrap();
+        let proj = fs::canonicalize(dir.path()).unwrap();
+        let mut b_outputs = serde_json::Map::new();
+        b_outputs.insert(
+            proj.join("b/build/gen/info.properties").to_string_lossy().into_owned(),
+            json!("sha256:2"),
+        );
+        let manifest = json!({"tasks": [
+            {"taskPath": ":a:gen", "inputFiles": {}, "outputFiles": {"a/build/gen/info.properties": "sha256:1"}},
+            {"taskPath": ":b:gen", "inputFiles": {}, "outputFiles": b_outputs}
+        ]});
+        write_reports(
+            &proj,
+            nested_missing_file_report(":app:use", "build/gen/info.properties"),
+            &[("task-io-manifest.json", manifest.clone())],
+        );
+        let r = analyze_why_failed(&proj, None).unwrap();
+        let mp = &r.missing_producers[0];
+        assert!(mp.ambiguous, "{mp:?}");
+        assert_eq!(mp.producer_task, None);
+        assert_eq!(mp.producer_candidates, vec![":a:gen".to_string(), ":b:gen".to_string()]);
+        assert_eq!(mp.depends_on_fix, None);
+        assert!(mp.evidence.starts_with("Ambiguous: 2 tasks"), "{}", mp.evidence);
+
+        // An absolute path matches the relative manifest entry of exactly one module.
+        let abs = proj.join("a/build/gen/info.properties");
+        write_reports(
+            &proj,
+            nested_missing_file_report(":app:use", &abs.to_string_lossy()),
+            &[("task-io-manifest.json", manifest)],
+        );
+        let r = analyze_why_failed(&proj, None).unwrap();
+        let mp = &r.missing_producers[0];
+        assert!(!mp.ambiguous);
+        assert_eq!(mp.producer_task.as_deref(), Some(":a:gen"));
+        assert_eq!(
+            mp.depends_on_fix.as_deref(),
+            Some("project(\":app\").tasks.named(\"use\") { inputs.files(project(\":a\").tasks.named(\"gen\")) }")
+        );
+        assert_eq!(
+            mp.groovy_fix.as_deref(),
+            Some("project(':app').tasks.named('use') { inputs.files(project(':a').tasks.named('gen')) }")
+        );
+    }
+
+    #[test]
+    fn layer0_task_overlap_shape_parses_and_names_the_producer() {
+        let dir = tempdir().unwrap();
+        let proj = fs::canonicalize(dir.path()).unwrap();
+        let out = proj.join("build/geninfo/build-info.properties");
+        // Shape written by dev.rewind.diagnose (RewindDiagnoseOverlapAnalyzer).
+        let herm = json!({
+            "taskOverlaps": [{
+                "kind": "read_write_unordered_overlap",
+                "severity": "error",
+                "producerTask": ":genBuildInfo",
+                "consumerTask": ":verifyBuildInfo",
+                "overlappingPaths": [out.to_string_lossy()],
+                "orderedBy": "none",
+                "message": "Task :verifyBuildInfo reads output of :genBuildInfo without a declared dependency or mustRunAfter ordering",
+                "remediation": "Wire :verifyBuildInfo to consume :genBuildInfo's output provider"
+            }],
+            "undeclaredOutputs": []
+        });
+        write_reports(
+            &proj,
+            nested_missing_file_report(":verifyBuildInfo", &out.to_string_lossy()),
+            &[("hermeticity-report.json", herm)],
+        );
+        let r = analyze_why_failed(&proj, None).unwrap();
+        let mp = &r.missing_producers[0];
+        assert_eq!(mp.producer_task.as_deref(), Some(":genBuildInfo"));
+        assert!(mp.evidence.contains("read_write_unordered_overlap"), "{}", mp.evidence);
+        assert_eq!(
+            mp.depends_on_fix.as_deref(),
+            Some("tasks.named(\"verifyBuildInfo\") { inputs.files(tasks.named(\"genBuildInfo\")) }")
+        );
+        assert_eq!(
+            mp.groovy_fix.as_deref(),
+            Some("tasks.named('verifyBuildInfo') { inputs.files(tasks.named('genBuildInfo')) }")
         );
     }
 
@@ -2344,26 +2919,245 @@ mod tests {
             "expected bytecode_crash_slice signature: {:?}",
             full.report.signatures
         );
+        // Static lint is ambient: it is reported in its own vectors, never as a failure signature.
         assert!(
-            full.report
-                .signatures
-                .iter()
-                .any(|s| s.id.starts_with("static_bytecode_")),
-            "expected static_bytecode_* signature: {:?}",
+            full.report.signatures.iter().all(|s| {
+                !s.id.starts_with("static_bytecode_") && !s.id.starts_with("gradle_static_")
+            }),
+            "static lint leaked into failure signatures: {:?}",
             full.report.signatures
         );
+        assert!(!full.report.summary.contains("static_bytecode_"));
+        assert!(full.bytecode_lint_ran);
+        let slice_sig = full
+            .report
+            .signatures
+            .iter()
+            .find(|s| s.id == "bytecode_crash_slice")
+            .unwrap();
+        let cmd = &slice_sig.next_commands[0];
         assert!(
-            full.report
-                .signatures
-                .iter()
-                .any(|s| s.id.starts_with("gradle_static_")),
-            "expected gradle_static_* signature: {:?}",
-            full.report.signatures
+            cmd.starts_with("rewind slice-crash --classpath ") && cmd.contains("--stack-trace '"),
+            "slice-crash pointer must carry the trace: {cmd}"
         );
 
-        // analyze_why_failed delegates cleanly and preserves identical WhyFailedReport.
-        let plain = analyze_why_failed(proj, None).unwrap();
-        assert_eq!(plain, full.report);
+        // Without the lint the failure report is identical (crash slicing joined to the failed
+        // stack still runs) and no detector findings are computed.
+        let plain = analyze_why_failed_with_options(proj, None, &WhyFailedOptions::default())
+            .unwrap();
+        assert_eq!(plain.report, full.report);
+        assert!(!plain.bytecode_lint_ran);
+        assert!(plain.concurrency_findings.is_empty());
+        assert!(plain.gradle_static_findings.is_empty());
+        assert!(!plain.crash_slices.is_empty());
+    }
+
+    #[test]
+    fn healthy_project_with_lintable_classes_reports_no_failures_and_skips_detectors() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let classes_dir = proj.join("build/classes/java/main/com/example");
+        fs::create_dir_all(&classes_dir).unwrap();
+        fs::write(
+            classes_dir.join("FlakyTask.class"),
+            build_synthetic_flaky_task_class(),
+        )
+        .unwrap();
+
+        let plain = analyze_why_failed_with_options(proj, None, &WhyFailedOptions::default())
+            .unwrap();
+        assert_eq!(plain.report.status, "no_failures_found");
+        assert!(plain.report.signatures.is_empty());
+        assert!(plain.report.failed_tasks.is_empty());
+        assert!(!plain.bytecode_lint_ran);
+        assert!(plain.concurrency_findings.is_empty());
+        assert!(plain.gradle_static_findings.is_empty());
+        assert!(plain.crash_slices.is_empty());
+        assert_eq!(analyze_why_failed(proj, None).unwrap(), plain.report);
+
+        // Opt-in lint finds the hazards but they still are not failure evidence.
+        let linted = analyze_why_failed_with_options(
+            proj,
+            None,
+            &WhyFailedOptions {
+                bytecode_lint: true,
+                ..WhyFailedOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(linted.bytecode_lint_ran);
+        assert!(!linted.concurrency_findings.is_empty());
+        assert_eq!(linted.report.status, "no_failures_found");
+        assert!(linted.report.signatures.is_empty());
+        assert_eq!(linted.report, plain.report);
+    }
+
+    #[test]
+    fn why_failed_prints_root_cause_and_where_from_report_and_log() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let report_dir = proj.join("build/reports/rewind");
+        fs::create_dir_all(&report_dir).unwrap();
+        let cause = "Cannot read build info: /w/build/geninfo/build-info.properties (No such file or directory)";
+        fs::write(
+            report_dir.join("failure-report.json"),
+            json!({
+                "status": "failed",
+                "executedTasks": [":verifyBuildInfo"],
+                "failedTasks": [{
+                    "taskPath": ":verifyBuildInfo",
+                    "failures": [{
+                        "message": "Execution failed for task ':verifyBuildInfo'.",
+                        "causes": [{"message": cause, "causes": []}]
+                    }]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let log = proj.join("fail.log");
+        fs::write(
+            &log,
+            format!("> Task :verifyBuildInfo FAILED\n\nFAILURE: Build failed with an exception.\n\n* Where:\nScript '/w/inject.gradle' line: 16\n\n* What went wrong:\nExecution failed for task ':verifyBuildInfo'.\n> {cause}\n\nBUILD FAILED in 9s\n"),
+        )
+        .unwrap();
+        let report = analyze_full(proj, Some(&log)).unwrap();
+        assert_eq!(report.status, "failed");
+        assert_eq!(report.failure_causes.len(), 1);
+        let c = &report.failure_causes[0];
+        assert_eq!(c.task_path.as_deref(), Some(":verifyBuildInfo"));
+        assert_eq!(c.root_cause.as_deref(), Some(cause));
+        assert_eq!(c.kind, "missing_file");
+        assert_eq!(
+            c.where_location.as_ref().map(|w| w.display()),
+            Some("/w/inject.gradle:16".to_string())
+        );
+        assert!(
+            report
+                .summary
+                .contains(&format!("Root cause of :verifyBuildInfo: {cause} (at /w/inject.gradle:16)")),
+            "{}",
+            report.summary
+        );
+    }
+
+    #[test]
+    fn why_failed_uses_failed_logs_without_report_and_ignores_passing_logs() {
+        let dir = tempdir().unwrap();
+        let write = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            fs::write(&p, body).unwrap();
+            p
+        };
+        let compile = write(
+            "compile.log",
+            "> Task :core:compileJava FAILED\n/w/core/src/main/java/a/B.java:17: error: incompatible types: String cannot be converted to int\n        int x = \"s\";\n                ^\n1 error\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':core:compileJava'.\n> Compilation failed; see the compiler error output for details.\n\nBUILD FAILED in 3s\n",
+        );
+        let r = analyze_full(dir.path(), Some(&compile)).unwrap();
+        assert_eq!(r.status, "failed");
+        assert_eq!(r.failed_tasks, vec![":core:compileJava".to_string()]);
+        assert_eq!(r.failure_causes[0].kind, "compilation");
+        assert_eq!(
+            r.failure_causes[0].root_cause.as_deref(),
+            Some("/w/core/src/main/java/a/B.java:17: incompatible types: String cannot be converted to int")
+        );
+        assert!(r.summary.contains("the log wins"), "{}", r.summary);
+
+        let baddep = write(
+            "baddep.log",
+            "> Task :compileJava FAILED\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':compileJava'.\n> Could not resolve all files for configuration ':compileClasspath'.\n   > Could not find com.example:does-not-exist:1.2.3.\n     Searched in the following locations:\n       - https://repo.maven.apache.org/maven2/com/example/does-not-exist/1.2.3/does-not-exist-1.2.3.pom\n\nBUILD FAILED in 2s\n",
+        );
+        let r = analyze_full(dir.path(), Some(&baddep)).unwrap();
+        assert_eq!(r.status, "failed");
+        assert_eq!(r.failure_causes[0].kind, "dependency_not_found");
+        assert!(r
+            .signatures
+            .iter()
+            .all(|s| s.id != "dependency_resolve_http_error" && s.id != "network_connection_error"));
+
+        let healthy = write(
+            "healthy.log",
+            "> Task :compileKotlin\nw: file:///w/app/src/main/kotlin/ErrorMapper.kt:12:5 Parameter 'error' is never used\n> Task :test\nMetaspaceUsageTest > reportsMetaspace() PASSED\nLatencyTest > p99 percentile under 5ms PASSED\nRetryTest > logs \"Could not resolve host, retrying\" PASSED\nOutOfMemoryErrorHandlerTest > handles java.lang.OutOfMemoryError: Java heap space PASSED\nConnectionTest > Connection refused is retried PASSED\n> Task :jmh\nResult \"Bench.run\": 99.9th percentile 12.3 ns/op\nBUILD SUCCESSFUL in 12s\n",
+        );
+        let r = analyze_why_failed(dir.path(), Some(&healthy)).unwrap();
+        assert_eq!(r.status, "no_failures_found");
+        assert!(r.signatures.is_empty(), "{:?}", r.signatures);
+    }
+
+    #[test]
+    fn why_failed_reports_configuration_failure_from_log_without_report() {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("cfg.log");
+        fs::write(
+            &log,
+            "FAILURE: Build failed with an exception.\n\n* Where:\nBuild file '/w/app/build.gradle' line: 42\n\n* What went wrong:\nA problem occurred evaluating root project 'app'.\n> Could not get unknown property 'releaseVersion' for root project 'app' of type org.gradle.api.Project.\n\nBUILD FAILED in 1s\n",
+        )
+        .unwrap();
+        let report = analyze_full(dir.path(), Some(&log)).unwrap();
+        assert_eq!(report.status, "failed");
+        assert!(report.failed_tasks.is_empty());
+        assert_eq!(report.failure_causes[0].task_path, None);
+        assert_eq!(report.failure_causes[0].kind, "script_evaluation");
+        assert!(report.summary.contains("Configuration failure: Could not get unknown property 'releaseVersion'"));
+    }
+
+    #[test]
+    fn why_failed_names_killed_worker_and_ignores_stale_report() {
+        let dir = tempdir().unwrap();
+        let report_dir = dir.path().join("build/reports/rewind");
+        fs::create_dir_all(&report_dir).unwrap();
+        // Trimmed from a disruptor `:compileJava` whose worker daemon got SIGTERM after 910 s.
+        fs::write(
+            report_dir.join("failure-report.json"),
+            json!({
+                "schemaVersion": "rewind-diagnose/v1",
+                "status": "failed",
+                "kind": "task_failure",
+                "failedTasks": [{
+                    "taskPath": ":compileJava",
+                    "failures": [{
+                        "message": "Execution failed for task ':compileJava'.",
+                        "causes": [{"message": "Failed to run Gradle Worker Daemon", "causes": [{
+                            "message": "Process 'Gradle Worker Daemon 1' finished with non-zero exit value 143", "causes": []
+                        }]}]
+                    }]
+                }],
+                "failedTests": [],
+                "crashDiagnostics": {"crashKind": "sigterm", "exitCode": 143, "signal": "SIGTERM"},
+                "processLedger": [{"taskPath": ":compileJava", "exitCode": 143, "signal": "SIGTERM", "durationMs": 910154, "failed": true}],
+                "hangAnalysis": null
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ms_log = dir.path().join("ms.log");
+        fs::write(
+            &ms_log,
+            "> Task :compileJava FAILED\n[rewind-diagnose] Failure report: file:///w/build/reports/rewind/failure-report.json\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':compileJava'.\n> Failed to run Gradle Worker Daemon\n   > Process 'Gradle Worker Daemon 1' finished with non-zero exit value 143\n\nBUILD FAILED in 15m 14s\n",
+        )
+        .unwrap();
+        let r = analyze_full(dir.path(), Some(&ms_log)).unwrap();
+        assert_eq!(r.failure_causes[0].kind, "worker_crash");
+        assert!(
+            r.summary.contains("Root cause of :compileJava: Gradle Worker Daemon 1 of :compileJava was terminated by SIGTERM (exit 143) after 910 s"),
+            "{}",
+            r.summary
+        );
+
+        // Same (now previous-build) report next to a configuration-time failure log.
+        let cf_log = dir.path().join("cf.log");
+        fs::write(
+            &cf_log,
+            "FAILURE: Build failed with an exception.\n\n* Where:\nScript '/w/inject.gradle' line: 133\n\n* What went wrong:\nA problem occurred evaluating script.\n> Could not get unknown property 'releaseSigningKeyId' for root project 'disruptor' of type org.gradle.api.Project.\n\nBUILD FAILED in 11s\n",
+        )
+        .unwrap();
+        let r = analyze_full(dir.path(), Some(&cf_log)).unwrap();
+        assert_eq!(r.status, "failed");
+        assert!(r.failed_tasks.is_empty(), "stale tasks: {:?}", r.failed_tasks);
+        assert_eq!(r.failure_causes.len(), 1);
+        assert_eq!(r.failure_causes[0].kind, "script_evaluation");
+        assert!(r.summary.contains("(at /w/inject.gradle:133)"), "{}", r.summary);
+        assert!(r.summary.contains("stale"), "{}", r.summary);
     }
 
     #[test]

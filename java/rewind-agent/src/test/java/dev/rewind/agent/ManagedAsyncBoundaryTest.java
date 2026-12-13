@@ -1155,4 +1155,182 @@ class ManagedAsyncBoundaryTest {
         assertNotNull(withProps.matchMethodEntry(
                 "customfw/MyAsyncBus", "dispatchOne", "(Lcustomfw/MyAsyncBus$Job;)V", null));
     }
+
+    // -------------------------------------------------------------------------
+    // 5. Executor submit tokens: rejection, nesting, external dispatch wait (A1:AS-02, A1:AS-03)
+    // -------------------------------------------------------------------------
+
+    private static final String SUBMIT_SITES_SRC = ""
+            + "package asfix;\n"
+            + "import java.util.concurrent.*;\n"
+            + "public final class SubmitSites {\n"
+            + "    public static void execute(Executor ex, Runnable r) { ex.execute(r); }\n"
+            + "    public static boolean executeRejected(Executor ex, Runnable r) {\n"
+            + "        try { ex.execute(r); return false; } catch (RejectedExecutionException e) { return true; }\n"
+            + "    }\n"
+            + "    public static final class Decorating implements Executor {\n"
+            + "        private final Executor side;\n"
+            + "        private final Executor target;\n"
+            + "        public Decorating(Executor side, Executor target) { this.side = side; this.target = target; }\n"
+            + "        public void execute(Runnable r) { side.execute(new Noop()); target.execute(r); }\n"
+            + "    }\n"
+            + "    static final class Noop implements Runnable { public void run() {} }\n"
+            + "}\n";
+
+    /** Loads fixture classes through {@link RewindClassTransformer}, like the agent does. */
+    private static final class TransformingLoader extends java.net.URLClassLoader {
+        private final RewindClassTransformer transformer = new RewindClassTransformer();
+
+        TransformingLoader(Path classesDir) throws IOException {
+            super(new java.net.URL[]{classesDir.toUri().toURL()}, ManagedAsyncBoundaryTest.class.getClassLoader());
+        }
+
+        @Override
+        protected Class<?> findClass(String name) throws ClassNotFoundException {
+            try (InputStream in = getResourceAsStream(name.replace('.', '/') + ".class")) {
+                if (in == null) {
+                    throw new ClassNotFoundException(name);
+                }
+                byte[] raw = in.readAllBytes();
+                byte[] out = transformer.transform(this, name.replace('.', '/'), null, null, raw);
+                byte[] bytes = out != null ? out : raw;
+                return defineClass(name, bytes, 0, bytes.length);
+            } catch (IOException e) {
+                throw new ClassNotFoundException(name, e);
+            }
+        }
+    }
+
+    private static Class<?> loadSubmitSites(Path dir) throws Exception {
+        Path classes = dir.resolve("submit-sites");
+        compileSources(classes, Map.of("asfix/SubmitSites.java", SUBMIT_SITES_SRC), null);
+        return new TransformingLoader(classes).loadClass("asfix.SubmitSites");
+    }
+
+    private static void submit(Class<?> sites, java.util.concurrent.Executor ex, Runnable task) throws Exception {
+        try {
+            sites.getMethod("execute", java.util.concurrent.Executor.class, Runnable.class).invoke(null, ex, task);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw e.getCause() instanceof Exception ? (Exception) e.getCause() : e;
+        }
+    }
+
+    private static RewindScheduler startSubmitSession(Path runDir) throws IOException {
+        SessionConfig cfg = new SessionConfig();
+        cfg.runDir = runDir;
+        cfg.seed = 7L;
+        cfg.unmanagedBlockMs = 2000L;
+        return RewindScheduler.startSession(cfg);
+    }
+
+    @Test
+    void rejectedSubmissionLeavesNoPendingTokenAndNextSubmissionIsAttributedToItself(@TempDir Path dir)
+            throws Exception {
+        Class<?> sites = loadSubmitSites(dir);
+        java.lang.reflect.Method executeRejected =
+                sites.getMethod("executeRejected", java.util.concurrent.Executor.class, Runnable.class);
+
+        java.util.concurrent.ThreadPoolExecutor shutDown = new java.util.concurrent.ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.SECONDS, new java.util.concurrent.LinkedBlockingQueue<>());
+        shutDown.shutdown();
+        // Saturated pool (its only worker is parked outside the session) with a throwing handler.
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.ThreadPoolExecutor saturated = new java.util.concurrent.ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.SECONDS, new java.util.concurrent.SynchronousQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "as02-saturated-worker");
+                    t.setDaemon(true);
+                    return t;
+                },
+                (r, pool) -> {
+                    throw new java.util.concurrent.RejectedExecutionException("saturated");
+                });
+        java.util.concurrent.CountDownLatch parked = new java.util.concurrent.CountDownLatch(1);
+        saturated.execute(() -> {
+            parked.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException ignored) {
+            }
+        });
+        assertTrue(parked.await(30, TimeUnit.SECONDS), "saturating task did not start");
+        java.util.concurrent.Executor mockExecutor = org.mockito.Mockito.mock(java.util.concurrent.Executor.class);
+
+        try {
+            for (java.util.concurrent.Executor rejecting
+                    : Arrays.<java.util.concurrent.Executor>asList(shutDown, saturated)) {
+                RewindScheduler sched = startSubmitSession(dir.resolve("rej-" + System.identityHashCode(rejecting)));
+                SessionResult res;
+                Throwable err = null;
+                try {
+                    assertTrue((Boolean) executeRejected.invoke(null, rejecting, (Runnable) () -> { }));
+                    assertFalse(sched.hasPendingAsyncWork(), "rejected submission must not stay pending");
+                    // A submission whose before-hook creates no token (Mockito executor) must not inherit
+                    // the rejected submission's token: that would leave a phantom pending task forever.
+                    submit(sites, mockExecutor, () -> { });
+                    assertFalse(sched.hasPendingAsyncWork(),
+                            "a later submission picked up the rejected submission's token");
+                    // A real following submission is tracked under its own token, and only until it runs.
+                    List<Runnable> queued = new ArrayList<>();
+                    AtomicBoolean ran = new AtomicBoolean(false);
+                    submit(sites, queued::add, () -> ran.set(true));
+                    assertEquals(1, queued.size());
+                    assertTrue(sched.hasPendingAsyncWork(), "queued submission must be pending");
+                    queued.get(0).run();
+                    assertTrue(ran.get());
+                    assertFalse(sched.hasPendingAsyncWork(), "no pending work once the queued task ran");
+                } catch (Throwable t) {
+                    err = t;
+                    throw t;
+                } finally {
+                    res = sched.endSession(err);
+                }
+                assertEquals("pass", res.status, "session failed: "
+                        + (res.failure != null ? res.failure.message : null));
+            }
+        } finally {
+            release.countDown();
+            saturated.shutdownNow();
+        }
+    }
+
+    @Test
+    void nestedSubmissionThroughDecoratingExecutorKeepsBothTokens(@TempDir Path dir) throws Exception {
+        Class<?> sites = loadSubmitSites(dir);
+        Class<?> decorating = sites.getClassLoader().loadClass("asfix.SubmitSites$Decorating");
+        List<Runnable> sideQueue = new ArrayList<>();
+        List<Runnable> targetQueue = new ArrayList<>();
+        java.util.concurrent.Executor side = sideQueue::add;
+        java.util.concurrent.Executor target = targetQueue::add;
+        java.util.concurrent.Executor deco = (java.util.concurrent.Executor) decorating
+                .getConstructor(java.util.concurrent.Executor.class, java.util.concurrent.Executor.class)
+                .newInstance(side, target);
+
+        RewindScheduler sched = startSubmitSession(dir.resolve("nested"));
+        SessionResult res;
+        Throwable err = null;
+        AtomicBoolean ran = new AtomicBoolean(false);
+        try {
+            submit(sites, deco, () -> ran.set(true));
+            assertEquals(1, sideQueue.size());
+            assertEquals(1, targetQueue.size());
+            sideQueue.get(0).run();
+            // The inner side submission overwrote the outer token in the old single-slot design, so the
+            // caller's task, still queued, was never counted as pending external work.
+            assertTrue(sched.hasPendingAsyncWork(), "outer task is still queued and must stay pending");
+            targetQueue.get(0).run();
+            assertTrue(ran.get());
+            assertFalse(sched.hasPendingAsyncWork(), "both tasks ran: nothing may stay pending");
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            res = sched.endSession(err);
+        }
+        assertEquals("pass", res.status, "session failed: "
+                + (res.failure != null ? res.failure.message : null));
+        List<CanonicalEvent> events = EventLog.readAll(dir.resolve("nested").resolve("events.jsonl"));
+        assertEquals(2, events.stream().filter(e -> "ASYNC_ENQUEUE".equals(e.op)).count());
+        assertEquals(2, events.stream().filter(e -> "ASYNC_DEQUEUE".equals(e.op)).count());
+    }
 }

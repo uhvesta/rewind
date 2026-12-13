@@ -13,7 +13,10 @@ import java.util.concurrent.locks.Condition;
  */
 public class RewindPipedInputStream extends PipedInputStream {
 
-    final RewindReentrantLock lock = new RewindReentrantLock(false, true);
+    // A2:JMM-11: no HB through the bookkeeping lock. Writes (and the writer's close) accumulate into
+    // writtenHb; a read that returns >= 1 byte or EOF acquires it. available()/blocking-writer: no edge.
+    final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
+    private long[] writtenHb;
     final Condition notEmpty = lock.newCondition();
     final Condition notFull = lock.newCondition();
 
@@ -142,6 +145,7 @@ public class RewindPipedInputStream extends PipedInputStream {
         coopBuf[tail] = (byte) b;
         tail = (tail + 1) % coopBuf.length;
         count++;
+        published();
         notEmpty.signalAll();
     }
 
@@ -187,11 +191,16 @@ public class RewindPipedInputStream extends PipedInputStream {
                 pos += chunk;
                 remaining -= chunk;
                 written += chunk;
+                published();
                 notEmpty.signalAll();
             }
         } finally {
             unlockIfHeld();
         }
+    }
+
+    private void published() {
+        writtenHb = RewindScheduler.mergeClockArrays(writtenHb, RewindScheduler.snapshotAndBumpHbClock());
     }
 
     void coopFlush() {
@@ -207,6 +216,7 @@ public class RewindPipedInputStream extends PipedInputStream {
         lock.lock();
         try {
             coopClosedByWriter = true;
+            published();
             notEmpty.signalAll();
             notFull.signalAll();
         } finally {
@@ -226,6 +236,7 @@ public class RewindPipedInputStream extends PipedInputStream {
                 }
                 while (count == 0) {
                     if (coopClosedByWriter) {
+                        RewindScheduler.mergeHbClock(writtenHb);
                         return -1;
                     }
                     try {
@@ -242,6 +253,7 @@ public class RewindPipedInputStream extends PipedInputStream {
                 head = (head + 1) % coopBuf.length;
                 count--;
                 notFull.signalAll();
+                RewindScheduler.mergeHbClock(writtenHb);
                 return v;
             }
         } finally {
@@ -269,6 +281,7 @@ public class RewindPipedInputStream extends PipedInputStream {
                 }
                 while (count == 0) {
                     if (coopClosedByWriter) {
+                        RewindScheduler.mergeHbClock(writtenHb);
                         return -1;
                     }
                     try {
@@ -291,6 +304,7 @@ public class RewindPipedInputStream extends PipedInputStream {
                 head = (head + chunk) % coopBuf.length;
                 count -= chunk;
                 notFull.signalAll();
+                RewindScheduler.mergeHbClock(writtenHb);
                 return chunk;
             }
         } finally {

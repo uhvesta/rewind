@@ -15,7 +15,11 @@ from rewindpy.scheduler import get_active_scheduler
 
 
 def test_asyncio_counter_buggy() -> None:
-    """Buggy await-point lost-update race: passes FIFO unpatched, caught by rewindpy."""
+    """Await-point read/sleep/write pattern that CPython's FIFO loop can never interleave badly.
+
+    It passes unpatched and under rewindpy's default (CPython-faithful) loop; only the
+    opt-in ``asyncio-order-chaos`` fault mode manufactures the lost update (see below).
+    """
 
     async def main() -> None:
         state = {"n": 0}
@@ -60,7 +64,8 @@ def test_asyncio_counter_fixed() -> None:
 
 
 def test_asyncio_lost_update_exploration_and_replay(tmp_path: Path) -> None:
-    """Rewind explores multiple asyncio interleavings, catches lost updates, and replays bit-exact."""
+    """Default mode keeps CPython's FIFO loop (no lost update on any seed); the opt-in
+    asyncio-order-chaos mode explores non-FIFO orders, finds it, and replays bit-exact."""
     if get_active_scheduler() is not None:
         pytest.skip("Already inside active RewindSession")
 
@@ -85,6 +90,20 @@ def test_asyncio_lost_update_exploration_and_replay(tmp_path: Path) -> None:
 
         asyncio.run(main())
 
+    # Default mode: CPython semantics (call_soon FIFO), so the race cannot occur.
+    for seed in range(20):
+        res = RewindSession(
+            run_dir=tmp_path / f"default-{seed}",
+            mode="run",
+            strategy="pct",
+            seed=seed,
+            depth=3,
+            include_paths=[project_root],
+            project_root=project_root,
+        ).run(buggy_workload)
+        assert res.status == "pass", f"seed {seed}: default mode must match CPython FIFO"
+
+    chaos = ["asyncio-order-chaos"]
     hashes: set[str] = set()
     failing_seed = None
     failing_res = None
@@ -101,6 +120,7 @@ def test_asyncio_lost_update_exploration_and_replay(tmp_path: Path) -> None:
             depth=3,
             include_paths=[project_root],
             project_root=project_root,
+            fault_inject=chaos,
         ).run(buggy_workload)
         hashes.add(res.event_hash)
         if res.status == "fail" and failing_res is None:
@@ -127,6 +147,7 @@ def test_asyncio_lost_update_exploration_and_replay(tmp_path: Path) -> None:
         include_paths=[project_root],
         project_root=project_root,
         parent_schedule_path=failing_dir / "schedule.bin",
+        fault_inject=chaos,
     ).run(buggy_workload)
 
     assert rep_res.status == "fail"
@@ -146,6 +167,7 @@ def test_asyncio_lost_update_exploration_and_replay(tmp_path: Path) -> None:
         parent_schedule_path=failing_dir / "schedule.bin",
         include_paths=[project_root],
         project_root=project_root,
+        fault_inject=chaos,
     ).run(buggy_workload)
     assert fork_res.status in ("pass", "fail")
 

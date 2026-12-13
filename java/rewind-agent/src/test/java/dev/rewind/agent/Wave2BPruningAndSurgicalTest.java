@@ -477,7 +477,7 @@ class Wave2BPruningAndSurgicalTest {
         assertEquals(0, countMethodCalls(txStringHash, null, "objectHashCode"));
 
         MethodNode txObjectHash = findMethod(txNode, "objectHash");
-        assertEquals(1, countMethodCalls(txObjectHash, null, "objectHashCode"));
+        assertEquals(1, countMethodCalls(txObjectHash, null, "receiverHashCode"));
 
         // Define and invoke the transformed class to ensure JVM bytecode verification succeeds.
         ByteArrayClassLoader loader = new ByteArrayClassLoader(testLoader);
@@ -939,7 +939,8 @@ class Wave2BPruningAndSurgicalTest {
                 }
             }
 
-            byte[] lookedUpA = PreTransformedJarCache.lookupClass(sourceJar, "wave2b/JarClassA", agentVersion, flags1);
+            byte[] lookedUpA = PreTransformedJarCache.lookupClass(
+                    sourceJar, "wave2b/JarClassA", agentVersion, flags1, classA);
             assertNotNull(lookedUpA);
             assertArrayEquals(expectedTransformedA, lookedUpA);
             assertEquals(2L, PreTransformedJarCache.getHits());

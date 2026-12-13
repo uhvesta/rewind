@@ -8,9 +8,12 @@ import java.util.concurrent.locks.Condition;
  * Cooperative CountDownLatch subclass backed by RewindReentrantLock and Condition.
  */
 public class RewindCountDownLatch extends CountDownLatch {
-    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
+    // Internal bookkeeping lock: no HB transfer (A2:JMM-11). countDown() releases into releaseHb and a
+    // successful await() acquires it; getCount() and a timed-out await() create no edge.
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final Condition cond = lock.newCondition();
     private long count;
+    private long[] releaseHb;
 
     public RewindCountDownLatch(int count) {
         super(count);
@@ -25,6 +28,7 @@ public class RewindCountDownLatch extends CountDownLatch {
             while (count > 0L) {
                 cond.await();
             }
+            RewindScheduler.mergeHbClock(releaseHb);
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
@@ -44,6 +48,7 @@ public class RewindCountDownLatch extends CountDownLatch {
                 }
                 nanos = cond.awaitNanos(nanos);
             }
+            RewindScheduler.mergeHbClock(releaseHb);
             return true;
         } finally {
             if (lock.isHeldByCurrentThread()) {
@@ -57,6 +62,7 @@ public class RewindCountDownLatch extends CountDownLatch {
         lock.lock();
         try {
             if (count > 0L) {
+                releaseHb = RewindScheduler.mergeClockArrays(releaseHb, RewindScheduler.snapshotAndBumpHbClock());
                 count--;
                 if (count == 0L) {
                     cond.signalAll();

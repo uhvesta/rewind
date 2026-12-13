@@ -505,38 +505,35 @@ class CoreRtTest {
         assertEquals("timeout", res2.status);
     }
 
+    // Mirrors the instrumented shape: ref = monitorEnterRef(obj); synchronized (ref) { ...; monitorExit(obj) }.
+    // Outside a session the hooks hand back the object itself, so the real JVM monitor is held (F-JVMSEM-03;
+    // this test used to pin the removed ReentrantLock fallback driven by the void hooks alone).
     @Test
-    void fallbackMonitorPreservesMutualExclusionAndWaitNotifyOutsideSession(@TempDir Path dir) throws Exception {
+    void outsideSessionHooksKeepRealMonitorMutualExclusionAndWaitNotify(@TempDir Path dir) throws Exception {
         assertFalse(RewindScheduler.isActive());
         Object mon = new Object();
         int[] shared = {0};
         List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
 
-        // Real mutual exclusion between raw threads outside an active session
-        Thread t1 = new Thread(() -> {
+        assertSame(mon, RewindHooks.monitorEnterRef(mon, "CoreRtTest.java", 497));
+        Runnable incrementer = () -> {
             for (int i = 0; i < 2000; i++) {
-                RewindHooks.monitorEnter(mon, "CoreRtTest.java", 498);
-                try {
-                    int v = shared[0];
-                    if ((i & 31) == 0) Thread.yield();
-                    shared[0] = v + 1;
-                } finally {
-                    RewindHooks.monitorExit(mon, "CoreRtTest.java", 504);
+                synchronized (RewindHooks.monitorEnterRef(mon, "CoreRtTest.java", 498)) {
+                    try {
+                        if (!Thread.holdsLock(mon)) {
+                            throw new AssertionError("real monitor not held");
+                        }
+                        int v = shared[0];
+                        if ((i & 31) == 0) Thread.yield();
+                        shared[0] = v + 1;
+                    } finally {
+                        RewindHooks.monitorExit(mon, "CoreRtTest.java", 504);
+                    }
                 }
             }
-        });
-        Thread t2 = new Thread(() -> {
-            for (int i = 0; i < 2000; i++) {
-                RewindHooks.monitorEnter(mon, "CoreRtTest.java", 510);
-                try {
-                    int v = shared[0];
-                    if ((i & 31) == 0) Thread.yield();
-                    shared[0] = v + 1;
-                } finally {
-                    RewindHooks.monitorExit(mon, "CoreRtTest.java", 516);
-                }
-            }
-        });
+        };
+        Thread t1 = new Thread(incrementer);
+        Thread t2 = new Thread(incrementer);
         t1.setUncaughtExceptionHandler((t, e) -> errors.add(e));
         t2.setUncaughtExceptionHandler((t, e) -> errors.add(e));
         t1.start();
@@ -546,36 +543,37 @@ class CoreRtTest {
         assertTrue(errors.isEmpty(), () -> "Unexpected errors: " + errors);
         assertEquals(4000, shared[0]);
 
-        // wait/notify/notifyAll outside an active session never throw IllegalMonitorStateException
+        // wait/notify/notifyAll outside an active session are the real ones on the real monitor
         Object condMon = new Object();
         AtomicBoolean ready = new AtomicBoolean(false);
         AtomicBoolean waiterWoke = new AtomicBoolean(false);
         Thread waiter = new Thread(() -> {
-            RewindHooks.monitorEnter(condMon, "CoreRtTest.java", 533);
-            try {
-                while (!ready.get()) {
-                    RewindHooks.objectWait(condMon, "CoreRtTest.java", 536);
+            synchronized (RewindHooks.monitorEnterRef(condMon, "CoreRtTest.java", 533)) {
+                try {
+                    while (!ready.get()) {
+                        RewindHooks.objectWait(condMon, "CoreRtTest.java", 536);
+                    }
+                    waiterWoke.set(true);
+                } catch (InterruptedException e) {
+                    errors.add(e);
+                } finally {
+                    RewindHooks.monitorExit(condMon, "CoreRtTest.java", 542);
                 }
-                waiterWoke.set(true);
-            } catch (InterruptedException e) {
-                errors.add(e);
-            } finally {
-                RewindHooks.monitorExit(condMon, "CoreRtTest.java", 542);
             }
         });
         waiter.setUncaughtExceptionHandler((t, e) -> errors.add(e));
         waiter.start();
         Thread.sleep(20);
-        RewindHooks.monitorEnter(condMon, "CoreRtTest.java", 548);
-        try {
+        synchronized (condMon) {
+            // An uninstrumented notifier on the same object reaches the instrumented waiter.
             ready.set(true);
-            RewindHooks.objectNotifyAll(condMon, "CoreRtTest.java", 551);
-        } finally {
-            RewindHooks.monitorExit(condMon, "CoreRtTest.java", 553);
+            condMon.notifyAll();
         }
         waiter.join(5000);
         assertTrue(waiterWoke.get());
         assertTrue(errors.isEmpty());
+        assertThrows(IllegalMonitorStateException.class,
+                () -> RewindHooks.objectNotify(condMon, "CoreRtTest.java", 550));
 
         // Entering a monitor inside a session and exiting/notifying after endSession() must not throw IllegalMonitorStateException
         RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
@@ -583,11 +581,17 @@ class CoreRtTest {
         cfg.seed = 106L;
         RewindScheduler sched = RewindScheduler.startSession(cfg);
         Object sessionMon = new Object();
-        RewindHooks.monitorEnter(sessionMon, "CoreRtTest.java", 565);
-        RewindScheduler.SessionResult res = sched.endSession(null);
-        assertEquals("pass", res.status);
-        assertDoesNotThrow(() -> RewindHooks.objectNotify(sessionMon, "CoreRtTest.java", 568));
-        assertDoesNotThrow(() -> RewindHooks.monitorExit(sessionMon, "CoreRtTest.java", 569));
+        Object ref = RewindHooks.monitorEnterRef(sessionMon, "CoreRtTest.java", 565);
+        assertNotSame(sessionMon, ref, "a managed thread locks its private token, not the object");
+        synchronized (ref) {
+            RewindScheduler.SessionResult res = sched.endSession(null);
+            assertEquals("pass", res.status);
+            assertDoesNotThrow(() -> RewindHooks.objectNotify(sessionMon, "CoreRtTest.java", 568));
+            assertDoesNotThrow(() -> RewindHooks.objectWait(sessionMon, 1L, "CoreRtTest.java", 569));
+            assertDoesNotThrow(() -> RewindHooks.monitorExit(sessionMon, "CoreRtTest.java", 570));
+        }
+        // Unpaired-exit hook outside a session with nothing held hands back the object (its MONITOREXIT throws).
+        assertSame(sessionMon, RewindHooks.monitorExitRef(sessionMon, "CoreRtTest.java", 572));
     }
 
     @Test
@@ -1511,5 +1515,35 @@ class CoreRtTest {
             RewindScheduler.SessionResult res = sched.endSession(err);
             assertEquals("pass", res.status, () -> "Failure: " + (res.failure != null ? res.failure.message : res.status));
         }
+    }
+
+    @Test
+    void maxStepsStopIsTypedAsStepBudgetExhausted(@TempDir Path dir) throws Exception {
+        // F-CORE-01: a --max-steps stop is censored search-limit data, not a product timeout.
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("step-budget");
+        cfg.seed = 11L;
+        cfg.maxSteps = 50L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindThread t = new RewindThread(() -> {
+                for (int i = 0; i < 10_000; i++) {
+                    RewindHooks.onStep("Budget", "Budget.java", 5, "line");
+                }
+            });
+            t.start();
+            for (int i = 0; i < 10_000; i++) {
+                RewindHooks.onStep("Budget", "Budget.java", 9, "line");
+            }
+            RewindHooks.threadJoin(t, "Budget.java", 10);
+        } catch (Throwable e) {
+            err = e;
+        }
+        RewindScheduler.SessionResult res = sched.endSession(err);
+        assertEquals("timeout", res.status);
+        assertNotNull(res.failure);
+        assertEquals("step_budget_exhausted", res.failure.kind);
+        assertEquals("max_steps exceeded (50)", res.failure.message);
     }
 }

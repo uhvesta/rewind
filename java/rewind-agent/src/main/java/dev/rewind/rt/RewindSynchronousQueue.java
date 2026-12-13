@@ -17,10 +17,13 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
         boolean taken = false;
         boolean cancelled = false;
         final Condition done;
+        // A2:JMM-11: producer's pre-insert clock, acquired by the consumer that receives this element.
+        final long[] hb;
 
         Slot(E value, Condition done) {
             this.value = value;
             this.done = done;
+            this.hb = RewindScheduler.snapshotAndBumpHbClock();
         }
     }
 
@@ -35,8 +38,13 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
 
     public RewindSynchronousQueue(boolean fair) {
         super(fair);
-        this.lock = new RewindReentrantLock(fair, true);
+        this.lock = new RewindReentrantLock(fair, true, false);
         this.cond = lock.newCondition();
+    }
+
+    private static <E> E received(Slot<E> slot) {
+        RewindScheduler.mergeHbClock(slot.hb);
+        return slot.value;
     }
 
     @Override
@@ -131,7 +139,7 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
                 if (slot != null) {
                     slot.taken = true;
                     cond.signalAll();
-                    return slot.value;
+                    return received(slot);
                 }
                 cond.await();
             }
@@ -155,7 +163,7 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
                 if (slot != null) {
                     slot.taken = true;
                     cond.signalAll();
-                    return slot.value;
+                    return received(slot);
                 }
                 if (nanos <= 0L) {
                     return null;
@@ -181,7 +189,7 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
             if (slot == null) return null;
             slot.taken = true;
             cond.signalAll();
-            return slot.value;
+            return received(slot);
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();

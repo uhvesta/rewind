@@ -1,9 +1,10 @@
 use anyhow::{bail, Context, Result};
 use rewind_core::gradle::{
-    run_gradle_check_build, run_gradle_diagnose, GradleCheckBuildParams, GradleDiagnoseParams,
+    run_gradle_check_build_with_options, CheckBuildOptions, GradleCheckBuildParams,
+    GradleDiagnoseParams,
 };
 use rewind_core::prove::{
-    prove_build_causation, verify_proof, CausalProof, ProofVerdict, ProveBuildConfig,
+    prove_build_causation, verify_proof, CausalProof, ProveBuildConfig,
 };
 use rewind_core::schema::{CanonicalEvent, ClockEpoch, EventKind, RunRecord, RunStatus, RuntimeKind};
 use rewind_core::snapshot::{SnapshotMode, SnapshotRunConfig};
@@ -21,8 +22,6 @@ use std::process::Command;
 const SUPPORTED_STRATEGIES: &[&str] = &[
     "pct",
     "pct-sync",
-    "pos",
-    "trust",
     "surgical",
     "wakeup",
     "conflict",
@@ -32,8 +31,6 @@ const SUPPORTED_STRATEGIES: &[&str] = &[
 const SUPPORTED_CHECK_STRATEGIES: &[&str] = &[
     "pct",
     "pct-sync",
-    "pos",
-    "trust",
     "surgical",
     "wakeup",
     "conflict",
@@ -53,12 +50,15 @@ pub enum ToolDispatchError {
 
 // Keep each command's typed inputs, schema and argv in sync. Only declared
 // fields can become options, and positional arguments always follow "--".
+// Every field carries a description; "" means "take it from `common_prop`".
+// An optional `{...}` after the description is merged into the property schema.
 macro_rules! cli_tool {
     ($params:ident, $name:literal, $command:literal, $description:literal,
-     options { $($(#[$attr:meta])* $field:ident : $ty:ty => $flag:literal),* $(,)? }
-     switches { $($switch:ident),* $(,)? }
-     repeated { $($(#[$list_attr:meta])* $list:ident => $repeat:literal),* $(,)? }
-     $(positionals $pos:ident)?) => {
+     required [ $($req:literal),* ]
+     options { $($(#[$attr:meta])* $field:ident : $ty:ty => $flag:literal, $doc:literal $(, $extra:tt)?);* $(;)? }
+     switches { $($switch:ident : $sdoc:literal),* $(,)? }
+     repeated { $($(#[$list_attr:meta])* $list:ident => $repeat:literal : $ldoc:literal),* $(,)? }
+     $(positionals $pos:ident : $pdoc:literal $(, $pextra:tt)?)?) => {
         #[derive(Deserialize)]
         struct $params {
             #[serde(alias = "workingDir")]
@@ -75,14 +75,28 @@ macro_rules! cli_tool {
             fn definition() -> Value {
                 let mut properties = Map::new();
                 properties.insert("working_dir".into(), json!({"type":"string"}));
-                $(properties.insert(stringify!($field).into(), <$ty as CliValue>::schema());)*
-                $(properties.insert(stringify!($switch).into(), json!({"type":"boolean"}));)*
-                $(properties.insert(stringify!($list).into(), strings_schema());)*
-                $(properties.insert(stringify!($pos).into(), strings_schema());)?
-                json!({
-                    "name": $name, "description": $description,
-                    "inputSchema": {"type":"object", "properties":properties, "additionalProperties":false}
-                })
+                $(properties.insert(stringify!($field).into(), {
+                    #[allow(unused_mut)]
+                    let mut s = described(<$ty as CliValue>::schema(), $doc);
+                    $(merge_schema(&mut s, json!($extra));)?
+                    s
+                });)*
+                $(properties.insert(stringify!($switch).into(),
+                    described(json!({"type":"boolean"}), $sdoc));)*
+                $(properties.insert(stringify!($list).into(), described(strings_schema(), $ldoc));)*
+                $(properties.insert(stringify!($pos).into(), {
+                    #[allow(unused_mut)]
+                    let mut s = described(strings_schema(), $pdoc);
+                    $(merge_schema(&mut s, json!($pextra));)?
+                    s
+                });)?
+                let required: Vec<&str> = vec![$($req),*];
+                let mut schema = json!({"type":"object", "properties":properties,
+                    "additionalProperties":false});
+                if !required.is_empty() {
+                    schema["required"] = json!(required);
+                }
+                json!({"name": $name, "description": $description, "inputSchema": schema})
             }
 
             fn args(&self) -> Vec<String> {
@@ -118,6 +132,80 @@ fn strings_schema() -> Value {
     json!({"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]})
 }
 
+fn described(mut schema: Value, doc: &str) -> Value {
+    if !doc.is_empty() {
+        schema["description"] = json!(doc);
+    }
+    schema
+}
+
+/// Copy keys of `extra` that `schema` does not already define.
+fn merge_schema(schema: &mut Value, extra: Value) {
+    if let (Some(dst), Value::Object(src)) = (schema.as_object_mut(), extra) {
+        for (k, v) in src {
+            dst.entry(k).or_insert(v);
+        }
+    }
+}
+
+/// Shared meaning of parameters that several tools forward to the same CLI
+/// flag. `tool_definitions` fills any property lacking a description from
+/// here (plus `enum` where clap restricts the values). Relative paths resolve
+/// against `working_dir` because the child process runs there.
+fn common_prop(name: &str) -> Option<Value> {
+    let d = |s: &str| json!({ "description": s });
+    let e = |s: &str, values: &[&str]| json!({ "description": s, "enum": values });
+    Some(match name {
+        "working_dir" => d("Directory the command runs in; relative paths in other arguments resolve against it. Relative values resolve against the server's cwd."),
+        "runtime" => e("Target runtime (default `auto`: inferred from the target or project).", &["auto", "jvm", "python"]),
+        "seed" => d("Base deterministic scheduler seed (default 0)."),
+        "max_steps" => d("Max scheduler steps per execution (default 100000)."),
+        "timeout_virtual" => d("Virtual-time timeout per execution, e.g. `30s` (default 30s)."),
+        "wall_timeout" => d("Wall-clock watchdog per worker run: ms or a duration like `10s`, `2m`."),
+        "store" => d("Run store directory (default `.rewind-rt/runs` under working_dir, or REWIND_STORE_DIR)."),
+        "cp" => d("JVM: classpath string (platform path separator); default: resolved from Gradle/Maven."),
+        "agent_jar" => d("JVM: path to `rewind-agent-all.jar` (default: the embedded jar)."),
+        "junit" => d("JVM: launch the target through the JUnit Platform / JUnitCore runner."),
+        "jvm_args" => d("JVM: extra JVM option(s) for the target process."),
+        "jdk_vendor" => e("JVM: hermetic JDK vendor (cached via `rewind jdk-fetch`).", &["temurin", "zulu", "zulu-crac", "microsoft", "corretto", "openjdk"]),
+        "jdk_version" => d("JVM: hermetic JDK major version (8, 11, 17, 19, 21, 25)."),
+        "gradle_task" => d("JVM: Gradle test task (name or path, e.g. `:app:test`) used to resolve the test classpath."),
+        "python" => d("Python: interpreter path."),
+        "venv" => d("Python: virtualenv directory, e.g. `.venv`."),
+        "runner" => e("Python: execution mode (default `auto`).", &["auto", "pytest", "unittest", "script"]),
+        "preempt_on" => e("Python: scheduler hook granularity (default `shared-op`).", &["shared-op", "line", "instruction"]),
+        "strategy" => e("Scheduling strategy (default `pct`).", SUPPORTED_CHECK_STRATEGIES),
+        "depth" => d("PCT preemption depth (default 3)."),
+        "granularity" => e("Preemption granularity (default `full`).", &["full", "sync"]),
+        "clock_epoch" => e("Start the virtual clock near an edge-case epoch.", &["midnight", "leap_day", "y2038", "dst"]),
+        "step_cost_ns" => d("Advance the virtual clock this many ns per scheduling step."),
+        "sleep_jitter_pct" => d("Deterministic +/- percent jitter applied to sleeps."),
+        "unmanaged" => e("Policy for threads outside Rewind's control.", &["adopt", "ignore", "fail"]),
+        "executor_descriptors" => d("Path to JSON executor descriptors used to virtualize thread pools."),
+        "queue_delay_max_ms" => d("Max artificial dispatch delay (ms) for executor/queue tasks."),
+        "fault_spec" => d("Fault rule(s): JSON file path, inline JSON, or an inline rule."),
+        "fault_inject" => d("Fault-injection mode(s) at external boundaries, e.g. `net-error`, `proc-latency`, `all`."),
+        "test_order_seed" => d("Deterministically shuffle test order with this seed."),
+        "debug" => d("Verbose worker debug logging."),
+        "jobs" => d("Parallel worker processes."),
+        "gradle_args" => d("Extra Gradle CLI argument(s)."),
+        "criu_vm" => d("Lima/VM instance name for VM-backed modes."),
+        "snapshot_mode" => e("Snapshot mode for forking/probing (default `none`; `turbo` = in-process prefix replay, no process image; `criu` and `vm` are not implemented and are refused).", &["none", "turbo", "criu", "vm"]),
+        "snapshot_threshold_steps" => d("Only snapshot runs longer than this many steps."),
+        "no_warm_pool" => d("Disable the warm JVM/Python worker pool."),
+        "deciding_step" => d("Known deciding step to start the proof search from."),
+        "port_isolation" => d("Give each worker a private port range so parallel runs do not collide."),
+        "expected_signature" => d("Expected failure signature expression(s), e.g. `exception:AssertionError`, `message:race`; only matching failures count."),
+        "signature_file" => d("Path to an expected-signature JSON file (e.g. from `rewind_import_failure`)."),
+        _ => {
+            if let Some((_, doc)) = CHECK_SWITCH_DOCS.iter().find(|(k, _)| *k == name) {
+                return Some(d(doc));
+            }
+            return None;
+        }
+    })
+}
+
 trait CliValue {
     fn schema() -> Value;
 }
@@ -141,188 +229,250 @@ fn push_option(args: &mut Vec<String>, flag: &str, value: Option<impl ToString>)
 }
 
 cli_tool!(WhyFailedParams, "rewind_why_failed", "why-failed",
-    "Explain a failed Gradle build from a project directory or console log.",
-    options { #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir", log: String => "--log" }
-    switches {} repeated {}
+    "Explain a failed Gradle build: joins `build/reports/rewind/` artifacts (failure report, cache fingerprint diffs, task I/O manifests) and an optional console log into an upstream causal chain with missing-producer hints and Kotlin/Groovy fixes.\nWhen to call: After a Gradle build (not one flaky test) failed and you need the first causal task, before editing build scripts.\nReturns: causal chain, first changed upstream task, fix suggestions, and `next` pointers.\nWhat to do next: Apply the suggested wiring fix, then verify with `rewind_gradle_check_build(seeds >= 10)`.",
+    required []
+    options {
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir", "Gradle project directory (default `.` = working_dir).";
+        log: String => "--log", "Path to a Gradle console log file to correlate (a file path, not inline text).";
+    }
+    switches { bytecode_lint: "Also run the static bytecode lint over compiled classes; findings are reported separately (`concurrencyFindings`, `gradleStaticFindings`), are not linked to the failure and never change `status`. Can be slow on large projects." }
+    repeated {}
 );
 
 cli_tool!(AuditClasspathParams, "rewind_audit_classpath", "audit-classpath",
-    "Inspect a JVM classpath or project for missing symbols and linkage errors.",
+    "Diagnose JVM linkage errors (`NoSuchMethodError`, `NoClassDefFoundError`, `ClassNotFoundException`) and shadowed classes/resources across a classpath, naming winning vs shadowed JARs.\nWhen to call: When a test or build fails with a linkage error, or duplicate classes are suspected.\nReturns: `verdict` (clean/conflict/incomplete/unusable), `missingEntries`/`unreadableEntries` with `entryProblems`, `classpathSource` (explicit, cached Gradle probe, or heuristic discovery), answers to each `symbol`/`error` query, `duplicatePairs` aggregated per winner/shadowed pair (identical duplicates are not conflicts), the full `duplicates` list, `fixHints`, and `next` pointers.\nWhat to do next: Align or exclude the conflicting dependency and re-run the failing test; `rewind_check(shuffle_classpath=true)` tests order sensitivity.",
+    required []
     options {
-        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir",
-        #[serde(alias = "cp")] classpath: String => "--cp",
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir", "Project directory whose classpath is discovered when `classpath` is omitted (default working_dir).";
+        #[serde(alias = "cp")] classpath: String => "--cp", "Explicit classpath string (platform path separator).";
     }
-    switches { include_metadata }
-    repeated { #[serde(alias = "symbols")] symbol => "--symbol", #[serde(alias = "errors")] error => "--error" }
+    switches {
+        include_metadata: "Also report benign metadata duplicates (META-INF/*, module-info.class, LICENSE*).",
+        allow_missing: "Accept a partial audit when some classpath entries are missing or unreadable; without it `verdict` is `incomplete` (CLI exit 2). No readable entry is always `unusable`.",
+    }
+    repeated {
+        #[serde(alias = "symbols")] symbol => "--symbol" : "Symbol or class query(ies), e.g. `com.example.Foo#bar`.",
+        #[serde(alias = "errors")] error => "--error" : "JVM linkage error message(s) to explain, e.g. `NoSuchMethodError: com.example.Helper.run`.",
+    }
 );
 
 cli_tool!(VerifyCacheParams, "rewind_verify_cache", "verify-cache",
-    "Verify Gradle cache results for tasks and output paths.",
+    "Prove whether Gradle task outputs are relocatable through the build cache: fills a cache from one workspace, rebuilds in a differently named copy, checks FROM-CACHE hits and byte-diffs outputs.\nWhen to call: When cache misses or differing artifacts appear across checkouts or CI agents.\nReturns: per-task cache outcome, `relocatable`, differing output entries, and `next` pointers.\nWhat to do next: Apply the suggested `@PathSensitive(RELATIVE)`/normalization fix and re-run this tool.",
+    required []
     options {
-        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir",
-        max_entries: u64 => "--max-entries", criu_vm: String => "--criu-vm",
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir", "Gradle project directory (default `.` = working_dir).";
+        max_entries: u64 => "--max-entries", "Max entry diffs per artifact comparison (default 64).";
+        criu_vm: String => "--criu-vm", "Lima/VM instance name for `vm_matrix`.";
     }
-    switches { vm_matrix }
+    switches { vm_matrix: "Also run a cross-OS/TZ/locale/umask/path-depth VM matrix." }
     repeated {
-        #[serde(alias = "output_paths")] output_path => "--output-path",
-        #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg",
+        #[serde(alias = "output_paths")] output_path => "--output-path" : "Output path(s), relative to the project, to byte-compare.",
+        #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg" : "",
     }
-    positionals tasks
+    positionals tasks : "Gradle task(s) to verify (default `build`)."
 );
 
 cli_tool!(VerifyInputsParams, "rewind_verify_inputs", "verify-inputs",
-    "Verify declared Gradle task inputs in a sandbox.",
+    "Catch undeclared Gradle task inputs by running one task inside an allowlist sandbox that hides files not declared as inputs.\nWhen to call: When a task's up-to-date or cache behavior is wrong, or a build passes locally but fails in CI/hermetic environments.\nReturns: missing (undeclared) paths, the sandbox mode used, `@InputFile`-style suggestions, and `next` pointers.\nWhat to do next: Declare the reported inputs in the build script and re-run until nothing is missing.",
+    required ["task"]
     options {
-        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir",
-        fingerprints: String => "--fingerprints", sandbox: String => "--sandbox", criu_vm: String => "--criu-vm",
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir", "Gradle project directory (default `.` = working_dir).";
+        fingerprints: String => "--fingerprints", "Path to `cache-fingerprints.json` or `task-io-manifest.json` with the declared inputs.";
+        sandbox: String => "--sandbox", "Sandbox mode (default `auto`).", {"enum":["auto","symlink","sandbox-exec","bwrap"]};
+        criu_vm: String => "--criu-vm", "Lima/VM instance name for `vm`/`vm_offline`.";
     }
-    switches { vm, vm_offline }
-    repeated { allow => "--allow", #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg" }
-    positionals task
+    switches { vm: "Run the task in a read-only allowlist VM / Linux namespace.", vm_offline: "Also drop non-loopback network after dependency warmup." }
+    repeated { allow => "--allow" : "Extra project-relative or absolute path(s) to allow in the sandbox.", #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg" : "" }
+    positionals task : "The Gradle task to verify, e.g. `:compileJava`.", {"minItems":1}
 );
 
 cli_tool!(TriageParams, "rewind_triage", "triage",
-    "Triage a run, log or test target. Use order_seeds to vary suite order.",
+    "Classify why a test or recorded run failed (`order_dependency`, `infrastructure`, `environment_failure`, `harness_error`, `outside_managed_boundary`, `statistical_hypothesis`, `concurrency_or_timing`, `deterministic_failure`) from a stored run, an offline log, or bounded live probes.\nWhen to call: First, before spending schedule seeds on a failing test. Give at least one of `run_id`, `log`, `target`.\nReturns: `TriageReport` with the classification, evidence, and `next` commands.\nWhat to do next: Follow `next`: `concurrency_or_timing` -> `rewind_check`; `order_dependency` -> `rewind_bisect_order`; `statistical_hypothesis` -> pin RNG/alpha; `environment_failure` -> fix the collision/resource.",
+    required []
     options {
-        #[serde(alias = "runId")] run_id: String => "--run-id", log: String => "--log", suite: String => "--suite",
-        #[serde(alias = "seeds", alias = "orderSeeds")] order_seeds: u64 => "--order-seeds",
-        wall_timeout: String => "--wall-timeout",
-        runtime: String => "--runtime", seed: u64 => "--seed", max_steps: u64 => "--max-steps",
-        timeout_virtual: String => "--timeout-virtual", store: String => "--store",
-        cp: String => "--cp", agent_jar: String => "--agent-jar", jdk_vendor: String => "--jdk-vendor",
-        jdk_version: u64 => "--jdk-version", #[serde(alias = "gradleTask")] gradle_task: String => "--gradle-task",
-        python: String => "--python", venv: String => "--venv", runner: String => "--runner",
-        preempt_on: String => "--preempt-on",
+        #[serde(alias = "runId")] run_id: String => "--run-id", "Recorded run ID (or unique >= 4 char prefix) to classify without re-running.";
+        log: String => "--log", "Path to a build/test console log file (a file path, not inline text).";
+        suite: String => "--suite", "Enclosing suite/module target to compare against the isolated test.";
+        #[serde(alias = "seeds", alias = "orderSeeds")] order_seeds: u64 => "--order-seeds", "Number of test-order probes for suite-level targets (default 3).";
+        wall_timeout: String => "--wall-timeout", "";
+        runtime: String => "--runtime", ""; seed: u64 => "--seed", ""; max_steps: u64 => "--max-steps", "";
+        timeout_virtual: String => "--timeout-virtual", ""; store: String => "--store", "";
+        cp: String => "--cp", ""; agent_jar: String => "--agent-jar", ""; jdk_vendor: String => "--jdk-vendor", "";
+        jdk_version: u64 => "--jdk-version", ""; #[serde(alias = "gradleTask")] gradle_task: String => "--gradle-task", "";
+        python: String => "--python", ""; venv: String => "--venv", ""; runner: String => "--runner", "";
+        preempt_on: String => "--preempt-on", "";
     }
-    switches { junit }
-    repeated { jvm_args => "--jvm-arg" }
-    positionals target
+    switches { junit: "" }
+    repeated { jvm_args => "--jvm-arg" : "" }
+    positionals target : "Test target(s) to probe, e.g. `pkg.FooTest#bar` or `tests/test_x.py::test_y`."
 );
 
 cli_tool!(BisectOrderParams, "rewind_bisect_order", "bisect-order",
-    "Minimize the ordered list of tests that causes a victim test to fail.",
+    "Delta-debug test-order pollution: runs prefixes of the ordered `tests` under Rewind to find the minimal polluter list that makes the victim (last test, or `victim`) fail.\nWhen to call: When a test passes alone but fails after others (triage says `order_dependency`).\nReturns: minimal failing order, polluter(s), victim, run IDs, and `next` pointers.\nWhat to do next: Inspect the polluter for leaked static/global state, fix it, and re-run with the same order.",
+    required ["tests"]
     options {
-        victim: String => "--victim", test_order_seed: u64 => "--test-order-seed", max_runs: u64 => "--max-runs",
-        strategy: String => "--strategy", depth: u64 => "--depth", granularity: String => "--granularity",
-        clock_epoch: String => "--clock-epoch", step_cost_ns: u64 => "--step-cost-ns",
-        sleep_jitter_pct: u64 => "--sleep-jitter-pct", unmanaged: String => "--unmanaged",
-        executor_descriptors: String => "--executor-descriptors", queue_delay_max_ms: u64 => "--queue-delay-max-ms",
-        runtime: String => "--runtime", seed: u64 => "--seed", max_steps: u64 => "--max-steps",
-        timeout_virtual: String => "--timeout-virtual", store: String => "--store",
-        cp: String => "--cp", agent_jar: String => "--agent-jar", jdk_vendor: String => "--jdk-vendor",
-        jdk_version: u64 => "--jdk-version", #[serde(alias = "gradleTask")] gradle_task: String => "--gradle-task",
-        python: String => "--python", venv: String => "--venv", runner: String => "--runner",
-        preempt_on: String => "--preempt-on",
+        victim: String => "--victim", "Explicit victim test (skips the search and minimizes the prefix before it).";
+        test_order_seed: u64 => "--test-order-seed", "Shuffle `tests` with this seed before bisecting.";
+        max_runs: u64 => "--max-runs", "Max uncached test executions (default 100).", {"minimum":1};
+        strategy: String => "--strategy", ""; depth: u64 => "--depth", ""; granularity: String => "--granularity", "";
+        clock_epoch: String => "--clock-epoch", ""; step_cost_ns: u64 => "--step-cost-ns", "";
+        sleep_jitter_pct: u64 => "--sleep-jitter-pct", ""; unmanaged: String => "--unmanaged", "";
+        executor_descriptors: String => "--executor-descriptors", ""; queue_delay_max_ms: u64 => "--queue-delay-max-ms", "";
+        runtime: String => "--runtime", ""; seed: u64 => "--seed", ""; max_steps: u64 => "--max-steps", "";
+        timeout_virtual: String => "--timeout-virtual", ""; store: String => "--store", "";
+        cp: String => "--cp", ""; agent_jar: String => "--agent-jar", ""; jdk_vendor: String => "--jdk-vendor", "";
+        jdk_version: u64 => "--jdk-version", ""; #[serde(alias = "gradleTask")] gradle_task: String => "--gradle-task", "";
+        python: String => "--python", ""; venv: String => "--venv", ""; runner: String => "--runner", "";
+        preempt_on: String => "--preempt-on", "";
     }
     switches {
-        junit, debug, detect_external_io, fail_on_external_io, clock_chaos, listdir_shuffle,
-        hermetic_fs, fail_on_unhermetic_fs, scrub_env, gc_chaos, check_state_leak,
-        detect_subprocess, detect_lock_cycles, detect_races, check_resource_leaks, cancel_chaos,
-        seed_entropy, spurious_wakeups, stale_reads, timeout_chaos, interrupt_chaos,
-        collection_shuffle, check_static_mutation, detect_port_leaks, detect_check_then_act,
-        detect_fragile_asserts, shuffle_classpath, fail_on_unmanaged
+        junit: "", debug: "", detect_external_io: "", fail_on_external_io: "", clock_chaos: "", listdir_shuffle: "",
+        hermetic_fs: "", fail_on_unhermetic_fs: "", scrub_env: "", gc_chaos: "", check_state_leak: "",
+        detect_subprocess: "", detect_lock_cycles: "", detect_races: "", check_resource_leaks: "", cancel_chaos: "",
+        seed_entropy: "", spurious_wakeups: "", stale_reads: "", timeout_chaos: "", interrupt_chaos: "",
+        collection_shuffle: "", check_static_mutation: "", detect_port_leaks: "", detect_check_then_act: "",
+        detect_fragile_asserts: "", shuffle_classpath: "", fail_on_unmanaged: ""
     }
-    repeated { jvm_args => "--jvm-arg", fault_spec => "--fault-spec", fault_inject => "--fault-inject" }
-    positionals tests
+    repeated { jvm_args => "--jvm-arg" : "", fault_spec => "--fault-spec" : "", fault_inject => "--fault-inject" : "" }
+    positionals tests : "Ordered test list to delta-debug; the last one is the victim unless `victim` is set.", {"minItems":1}
 );
 
 cli_tool!(UnleashParams, "rewind_unleash", "unleash",
-    "Run autonomous Phase 0-3 flake hunting (project discovery, pure-test pruning, Thompson bandit scheduling, and 5-gate rewind-proof/v1 ranking).",
+    "Autonomous flake hunt over a repository: discovers Gradle/Maven/Bazel/Python suites, prunes pure tests, spends a deterministic Thompson-bandit probe budget, and ranks candidates through `rewind-proof/v1` quarantine gates.\nWhen to call: When there is no specific failing test and you want the likeliest flaky tests in a project. Long-running.\nReturns: ranked `rewind-proof/v1` report (admitted flakes with evidence) and `next` pointers.\nWhat to do next: Run `rewind_check` on the top-ranked targets to capture a failing `runId`.",
+    required []
     options {
-        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir",
-        budget: u64 => "--budget",
-        seed: u64 => "--seed",
-        profiles: String => "--profiles",
-        candidates: String => "--candidates",
-        out: String => "--out",
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir", "Repository root to hunt in (default `.` = working_dir).";
+        budget: u64 => "--budget", "Max probe budget (default 32).";
+        seed: u64 => "--seed", "Seed for bandit allocation (default 0).";
+        profiles: String => "--profiles", "Path to a JSON `Vec<TestRiskProfile>` overriding static profiles.";
+        candidates: String => "--candidates", "Path to a JSON `Vec<FlakeCandidate>` to evaluate through the gates.";
+        out: String => "--out", "Path to write the ranked report JSON.";
     }
     switches {} repeated {}
 );
 
 cli_tool!(AuditBytecodeParams, "rewind_audit_bytecode", "audit-bytecode",
-    "Statically audit JVM bytecode (.class files and JARs) for concurrency hazards and Gradle build risks.",
+    "Statically scan compiled `.class` dirs/JARs (no JVM run) for concurrency hazards (unsynchronized shared writes, lock issues) and, with `gradle`, Gradle build hazards.\nWhen to call: To find race candidates before running schedules, or to audit build-logic bytecode. Give `classpath`, `project_dir`, or `gradle=true` (scans working_dir).\nReturns: findings with class/method/field locations and `next` pointers.\nWhat to do next: Run `rewind_check` (e.g. `detect_races=true`) on tests that exercise the flagged code.",
+    required []
     options {
-        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--project-dir",
-        #[serde(alias = "writeSummary")] write_summary: String => "--write-summary",
-        #[serde(alias = "javaRelease")] java_release: u64 => "--java-release",
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--project-dir", "Gradle project whose `build/classes`, `buildSrc`, `build-logic` roots are discovered.";
+        #[serde(alias = "writeSummary")] write_summary: String => "--write-summary", "Path to write the class summary binary (e.g. `.rewind/class-summary-v1.bin`).";
+        #[serde(alias = "javaRelease")] java_release: u64 => "--java-release", "Java release used for multi-release JARs.";
     }
-    switches { gradle }
-    repeated { #[serde(alias = "cp")] classpath => "--classpath" }
+    switches { gradle: "Enable Gradle build-hazard checks (nondeterministic APIs, unhermetic I/O, shared mutable state)." }
+    repeated { #[serde(alias = "cp")] classpath => "--classpath" : "Classpath root(s): `.class` files, directories, or `.jar`/`.zip`." }
 );
 
 cli_tool!(SliceCrashParams, "rewind_slice_crash", "slice-crash",
-    "Slice a JVM crash stack trace against compiled bytecode to produce surgical target-bci-set breakpoints.",
+    "Map a JVM crash stack trace onto compiled bytecode and compute backward shared-read/mutator slices, producing a `TargetBciSet` of surgical breakpoints.\nWhen to call: With a stack trace from a flaky failure, to focus the schedule search. Needs `classpath` plus `stack_trace` or `stack_trace_file`.\nReturns: resolved frames, conflict sites, breakpoints, and `next` commands.\nWhat to do next: Feed `output_bci_set` to `rewind check --strategy surgical --target-bci-set`.",
+    required ["classpath"]
     options {
-        #[serde(alias = "stackTraceFile")] stack_trace_file: String => "--stack-trace-file",
-        #[serde(alias = "stackTrace")] stack_trace: String => "--stack-trace",
-        #[serde(alias = "outputBciSet")] output_bci_set: String => "--output-bci-set",
+        #[serde(alias = "stackTraceFile")] stack_trace_file: String => "--stack-trace-file", "Path to a file holding the stack trace.";
+        #[serde(alias = "stackTrace")] stack_trace: String => "--stack-trace", "Inline stack trace text.";
+        #[serde(alias = "outputBciSet")] output_bci_set: String => "--output-bci-set", "Path to write the `TargetBciSet` JSON.";
     }
     switches {}
-    repeated { #[serde(alias = "cp")] classpath => "--classpath" }
+    repeated { #[serde(alias = "cp")] classpath => "--classpath" : "Classpath root(s) to resolve frames against: `.class` files, directories, or JARs." }
 );
 
 cli_tool!(VerifyConfigCacheParams, "rewind_verify_config_cache", "verify-config-cache",
-    "Run a 2-pass cold->warm Gradle Configuration Cache proof and parse problem diagnostics with remediations.",
+    "Prove Gradle Configuration Cache compatibility: a cold `--configuration-cache` build then a warm one, parsing problems and reuse.\nWhen to call: Before enabling the configuration cache, or when it is rejected or invalidated unexpectedly.\nReturns: store/reuse status, problems with remediations, and `next` pointers.\nWhat to do next: Apply the remediations and re-run until the warm build reuses the cache.",
+    required []
     options {
-        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir",
-        problems: String => "--problems",
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir", "Gradle project directory (default `.` = working_dir).";
+        problems: String => "--problems", "Configuration-cache problems mode (default `fail`).", {"enum":["fail","warn"]};
     }
-    switches { no_clear_cache }
-    repeated { #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg" }
-    positionals tasks
+    switches { no_clear_cache: "Keep `.gradle/configuration-cache` before the cold run." }
+    repeated { #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg" : "" }
+    positionals tasks : "Gradle task(s) to verify (default `build`)."
 );
 
 cli_tool!(VerifyIcParams, "rewind_verify_ic", "verify-ic",
-    "Compare incremental vs clean compiled .class ABI/bytecode fingerprints across Java, Kotlin, and Scala.",
+    "Detect incremental-compilation drift: compares `.class` ABI/bytecode from an incremental build with a clean `--rerun-tasks` build (Java, Kotlin, Scala).\nWhen to call: When behavior differs between incremental and clean builds, or stale classes are suspected.\nReturns: per-class discrepancies (bounded by `max_findings`) and `next` pointers.\nWhat to do next: Fix the task's input/output declarations or compiler settings, then re-run.",
+    required []
     options {
-        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir",
-        #[serde(alias = "maxFindings")] max_findings: u64 => "--max-findings",
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir", "Gradle project directory (default `.` = working_dir).";
+        #[serde(alias = "maxFindings")] max_findings: u64 => "--max-findings", "Max class discrepancies to report (default 128).";
     }
     switches {}
     repeated {
-        #[serde(alias = "class_dirs", alias = "classDirs")] class_dir => "--class-dir",
-        #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg",
+        #[serde(alias = "class_dirs", alias = "classDirs")] class_dir => "--class-dir" : "Class output dir(s) to compare (default: auto-discovered).",
+        #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg" : "",
     }
-    positionals tasks
+    positionals tasks : "Compile task(s) (default `classes testClasses`)."
 );
 
 cli_tool!(ImportFailureParams, "rewind_import_failure", "import-failure",
-    "Convert a raw CI log, stack trace, or JUnit XML report into an offline capsule-v2.bin, ExpectedSignature, and optional FaultSpec.",
+    "Convert a CI console log, JVM/pytest traceback, or JUnit XML report into an offline `capsule-v2.bin`, an `ExpectedSignature`, and an inferred `FaultSpecV1`.\nWhen to call: When a failure happened in CI and you only have its log or report. Give `input` (a file) or `log` (inline text).\nReturns: detected format, imported failures (target, frames, signals), written paths, and `next` commands.\nWhat to do next: Reproduce with `rewind_check(signature_file=..., fault_spec=...)` or `rewind_repro`.",
+    required []
     options {
-        input: String => "--input",
-        log: String => "--log",
-        #[serde(alias = "outCapsule")] out_capsule: String => "--out-capsule",
-        #[serde(alias = "outSignature")] out_signature: String => "--out-signature",
-        #[serde(alias = "outFaultSpec")] out_fault_spec: String => "--out-fault-spec",
+        input: String => "--input", "Path to a CI log or JUnit XML file.";
+        log: String => "--log", "Inline log, traceback, or JUnit XML text (not a path).";
+        select: String => "--select", "Which failure to export when the input holds several: 0-based index or exact test id (default: the first, with a notice).";
+        #[serde(alias = "outCapsule")] out_capsule: String => "--out-capsule", "Path to write `capsule-v2.bin`.";
+        #[serde(alias = "outSignature")] out_signature: String => "--out-signature", "Path to write the `ExpectedSignature` JSON.";
+        #[serde(alias = "outFaultSpec")] out_fault_spec: String => "--out-fault-spec", "Path to write the inferred `FaultSpecV1` JSON.";
     }
     switches {} repeated {}
 );
 
 cli_tool!(ClassifyDiffParams, "rewind_classify_diff", "classify-diff",
-    "Classify a failing test against a unified diff or git range as LikelyRegression, PreExistingFlake, or NeedsVerification.",
+    "Classify a failing test against a diff as `likely_regression`, `pre_existing_flake`, or `needs_verification` (DeFlaker-style impact analysis).\nWhen to call: When a test fails on a change and you must decide whether the change caused it. Give `diff`, `diff_text`, or `git_range`.\nReturns: diff summary and per-test verdicts with confidence and `next` commands.\nWhat to do next: `pre_existing_flake` -> debug with `rewind_check`; `likely_regression` -> inspect the changed lines the stack frames hit.",
+    required []
     options {
-        diff: String => "--diff",
-        #[serde(alias = "diffText")] diff_text: String => "--diff-text",
-        #[serde(alias = "gitRange")] git_range: String => "--git-range",
-        coverage: String => "--coverage",
-        #[serde(alias = "testId")] test_id: String => "--test-id",
-        #[serde(alias = "flakeAxis")] flake_axis: String => "--flake-axis",
+        diff: String => "--diff", "Path to a unified diff file.";
+        #[serde(alias = "diffText")] diff_text: String => "--diff-text", "Inline unified diff text.";
+        #[serde(alias = "gitRange")] git_range: String => "--git-range", "Git range read via `git diff` in working_dir, e.g. `HEAD~1..HEAD`.";
+        coverage: String => "--coverage", "Path to a `TestCoverageProfile` JSON (one or a list).";
+        #[serde(alias = "testId")] test_id: String => "--test-id", "Failing test ID when `coverage` is not given.";
+        #[serde(alias = "flakeAxis")] flake_axis: String => "--flake-axis", "Observed flake axis, e.g. `thread_or_async_schedule_race`, `test_order_pollution`.";
     }
     switches {}
-    repeated { #[serde(alias = "stack_frames", alias = "stackFrames")] stack_frame => "--stack-frame" }
+    repeated { #[serde(alias = "stack_frames", alias = "stackFrames")] stack_frame => "--stack-frame" : "Stack frame(s) from the failure, e.g. `com.acme.Svc.pay(Svc.java:42)`." }
 );
+
+const CHECK_SWITCH_DOCS: &[(&str, &str)] = &[
+    ("junit", "JVM only: run target via JUnit 5 Launcher (`--junit`)."),
+    ("detect_external_io", "Opt-in: record EXTERNAL_IO events when tests cross unvirtualized network or subprocess boundaries."),
+    ("fail_on_external_io", "Opt-in: fail runs that perform unvirtualized external I/O."),
+    ("clock_chaos", "Opt-in: inject deterministic virtual-clock chaos jumps."),
+    ("listdir_shuffle", "Opt-in: deterministically shuffle directory listing order."),
+    ("hermetic_fs", "Opt-in: enable hermetic filesystem tracking/isolation."),
+    ("fail_on_unhermetic_fs", "Opt-in: fail runs that perform unhermetic filesystem writes outside isolated roots."),
+    ("scrub_env", "Opt-in: clear unrelated parent env vars and seed deterministic `USER`, `TZ`, `LANG`."),
+    ("gc_chaos", "Opt-in: trigger deterministic GC/finalization pressure at scheduling points."),
+    ("check_state_leak", "Opt-in: check for cross-test mutable state leaks across repeated runs."),
+    ("detect_subprocess", "Opt-in: detect child subprocess spawning during test execution."),
+    ("detect_lock_cycles", "Opt-in: detect potential lock-order inversion cycles across threads."),
+    ("detect_races", "Opt-in: detect unsynchronized conflicting memory accesses across threads."),
+    ("check_resource_leaks", "Opt-in: check for unclosed/leaked resources at test end."),
+    ("cancel_chaos", "Opt-in: inject deterministic task/thread cancellation chaos."),
+    ("seed_entropy", "Opt-in: perturb RNG / entropy sources deterministically across seeds."),
+    ("spurious_wakeups", "Opt-in: inject deterministic spurious wakeups on condition variables and wait/notify primitives."),
+    ("stale_reads", "Opt-in: perturb unsynchronized or volatile memory reads to expose stale-read visibility bugs."),
+    ("timeout_chaos", "Opt-in: inject deterministic virtual-timeout expirations on timed waits, joins, and locks."),
+    ("interrupt_chaos", "Opt-in: inject deterministic thread interruptions at interruptible blocking points."),
+    ("no_cache", "Opt-in: bypass the deterministic pass-result cache (`--no-cache`)."),
+    ("collection_shuffle", "Opt-in: deterministically shuffle unordered collection iteration order across seeds."),
+    ("check_static_mutation", "Opt-in: check for static/global mutable field mutations across test runs."),
+    ("detect_port_leaks", "Opt-in: detect leaked/unclosed network ports and sockets at test end."),
+    ("detect_check_then_act", "Opt-in: detect check-then-act TOCTOU patterns on concurrent collections and state."),
+    ("detect_fragile_asserts", "Opt-in: detect fragile assertions sensitive to ordering, timing, or formatting."),
+    ("shuffle_classpath", "Opt-in: deterministically shuffle classpath/module discovery order across seeds."),
+    ("fail_on_unmanaged", "Opt-in: fail runs that encounter unmanaged blocking operations."),
+    ("all_deterministic", "Opt-in: enable all zero-false-positive deterministic strategies (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and spec-legal detectors (`--seed-entropy`, `--spurious-wakeups`, `--stale-reads`, `--listdir-shuffle`, `--detect-lock-cycles`, `--detect-races`, `--check-state-leak`, `--collection-shuffle`, `--check-static-mutation`, `--detect-port-leaks`, `--detect-check-then-act`), excluding adversarial fault-injection modes."),
+];
 
 fn with_prove_options(mut properties: Value) -> Value {
     let worker_props = json!({
-        "snapshot_mode": {"type":"string","enum":["none","turbo","criu","vm"]},
+        "snapshot_mode": {"type":"string"},
         "gradle_task": {"type":"string"},
         "preempt_on": {"type":"string"},
-        "fault_spec": {"type":"array","items":{"type":"string"}},
+        "fault_spec": strings_schema(),
         "queue_delay_max_ms": {"type":"integer","minimum":0},
-        "queue_delay_ms": {"type":"integer","minimum":0},
         "jobs": {"type":"integer","minimum":1},
-        "build": {"type":"boolean"},
-        "targeted": {"type":"boolean"},
+        "build": {"type":"boolean","description":"Build mode (same as `mode=\"build\"`): prove a Gradle task-order cause in-process."},
+        "targeted": {"type":"boolean","description":"Build mode only: prioritize writer/reader task pairs from `hermeticity-report.json` / `task-io-manifest.json`."},
         "deciding_step": {"type":"integer","minimum":0},
         "unmanaged": {"type":"string"},
         "executor_descriptors": {"type":"string"},
@@ -330,7 +480,7 @@ fn with_prove_options(mut properties: Value) -> Value {
         "criu_vm": {"type":"string"},
         "snapshot_threshold_steps": {"type":"integer","minimum":0},
         "agent_jar": {"type":"string"},
-        "jvm_args": {"type":"array","items":{"type":"string"}},
+        "jvm_args": strings_schema(),
         "jdk_vendor": {"type":"string"},
         "jdk_version": {"type":"integer","minimum":0},
         "venv": {"type":"string"},
@@ -377,7 +527,7 @@ pub fn tool_definitions() -> Value {
             "type": "string",
             "enum": SUPPORTED_CHECK_STRATEGIES,
             "default": "pct",
-            "description": "Scheduling strategy (`pct`, `pct-sync`, `pos`, `trust`, `surgical`, `wakeup`, `conflict`, `starve`, `exhaustive`, `guided`, `random`, or `all` for deterministic portfolio)."
+            "description": "Scheduling strategy (`pct`, `pct-sync`, `surgical` (requires `REWIND_TARGET_BCI_SET` in the server environment; use the CLI `--target-bci-set` otherwise), `wakeup`, `conflict`, `starve`, `exhaustive`, `guided`, `random`, or `all` for deterministic portfolio)."
         },
         "depth": {
             "type": "integer",
@@ -433,59 +583,18 @@ pub fn tool_definitions() -> Value {
             "type": "string",
             "description": "Wall-clock watchdog timeout per worker run (e.g. `5000`, `10s`, `2m`)."
         },
-        "snapshot_mode": {"type":"string","enum":["none","turbo","criu","vm"]},
         "gradle_task": {"type":"string"},
         "preempt_on": {"type":"string"},
-        "fault_spec": {"type":"array","items":{"type":"string"}},
+        "fault_spec": strings_schema(),
         "queue_delay_max_ms": {"type":"integer","minimum":0},
-        "queue_delay_ms": {"type":"integer","minimum":0},
         "port_isolation": {"type":"boolean"},
         "expected_signature": strings_schema(),
-        "signature_file": {"type":"string"},
-        "expectedSignature": {
-            "type": "array",
-            "items": { "type": "string" },
-            "description": "Opt-in: expected failure signature expression(s) passed via `--expected-signature` (repeatable)."
-        },
-        "signatureFile": {
-            "type": "string",
-            "description": "Opt-in: path to a JSON expected-signature file passed via `--signature-file`."
-        }
+        "signature_file": {"type":"string"}
     }) {
         Value::Object(map) => map,
         _ => unreachable!(),
     };
-    for (name, description) in [
-        ("junit", "JVM only: run target via JUnit 5 Launcher (`--junit`)."),
-        ("detect_external_io", "Opt-in: record EXTERNAL_IO events when tests cross unvirtualized network or subprocess boundaries."),
-        ("fail_on_external_io", "Opt-in: fail runs that perform unvirtualized external I/O."),
-        ("clock_chaos", "Opt-in: inject deterministic virtual-clock chaos jumps."),
-        ("listdir_shuffle", "Opt-in: deterministically shuffle directory listing order."),
-        ("hermetic_fs", "Opt-in: enable hermetic filesystem tracking/isolation."),
-        ("fail_on_unhermetic_fs", "Opt-in: fail runs that perform unhermetic filesystem writes outside isolated roots."),
-        ("scrub_env", "Opt-in: clear unrelated parent env vars and seed deterministic `USER`, `TZ`, `LANG`."),
-        ("gc_chaos", "Opt-in: trigger deterministic GC/finalization pressure at scheduling points."),
-        ("check_state_leak", "Opt-in: check for cross-test mutable state leaks across repeated runs."),
-        ("detect_subprocess", "Opt-in: detect child subprocess spawning during test execution."),
-        ("detect_lock_cycles", "Opt-in: detect potential lock-order inversion cycles across threads."),
-        ("detect_races", "Opt-in: detect unsynchronized conflicting memory accesses across threads."),
-        ("check_resource_leaks", "Opt-in: check for unclosed/leaked resources at test end."),
-        ("cancel_chaos", "Opt-in: inject deterministic task/thread cancellation chaos."),
-        ("seed_entropy", "Opt-in: perturb RNG / entropy sources deterministically across seeds."),
-        ("spurious_wakeups", "Opt-in: inject deterministic spurious wakeups on condition variables and wait/notify primitives."),
-        ("stale_reads", "Opt-in: perturb unsynchronized or volatile memory reads to expose stale-read visibility bugs."),
-        ("timeout_chaos", "Opt-in: inject deterministic virtual-timeout expirations on timed waits, joins, and locks."),
-        ("interrupt_chaos", "Opt-in: inject deterministic thread interruptions at interruptible blocking points."),
-        ("no_cache", "Opt-in: bypass the deterministic pass-result cache (`--no-cache`)."),
-        ("collection_shuffle", "Opt-in: deterministically shuffle unordered collection iteration order across seeds."),
-        ("check_static_mutation", "Opt-in: check for static/global mutable field mutations across test runs."),
-        ("detect_port_leaks", "Opt-in: detect leaked/unclosed network ports and sockets at test end."),
-        ("detect_check_then_act", "Opt-in: detect check-then-act TOCTOU patterns on concurrent collections and state."),
-        ("detect_fragile_asserts", "Opt-in: detect fragile assertions sensitive to ordering, timing, or formatting."),
-        ("shuffle_classpath", "Opt-in: deterministically shuffle classpath/module discovery order across seeds."),
-        ("fail_on_unmanaged", "Opt-in: fail runs that encounter unmanaged blocking operations."),
-        ("all_deterministic", "Opt-in: enable all zero-false-positive deterministic strategies (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and spec-legal detectors (`--seed-entropy`, `--spurious-wakeups`, `--stale-reads`, `--listdir-shuffle`, `--detect-lock-cycles`, `--detect-races`, `--check-state-leak`, `--collection-shuffle`, `--check-static-mutation`, `--detect-port-leaks`, `--detect-check-then-act`), excluding adversarial fault-injection modes."),
-    ] {
+    for (name, description) in CHECK_SWITCH_DOCS {
         check_props.insert(
             name.to_string(),
             json!({
@@ -496,14 +605,12 @@ pub fn tool_definitions() -> Value {
         );
     }
 
-    let mut triage = TriageParams::definition();
-    let triage_props = &mut triage["inputSchema"]["properties"];
-    triage_props["seeds"] = triage_props["order_seeds"].clone();
+    let triage = TriageParams::definition();
 
-    Value::Array(vec![
+    let defs = Value::Array(vec![
         json!({
             "name": "rewind_check",
-            "description": "Run deterministic concurrency schedules (PCT depth=3 or random) on a Python (rewindpy) or JVM (rewindjvm) target to reproduce races, deadlocks, virtual-clock timeouts, unseeded randomness, or opt-in external-boundary I/O flakiness (`detect_external_io`, `fail_on_external_io`, `fault_inject`).\nWhen to call: First to capture a failing `runId` and `decidingStep`, and always after editing code with `seeds >= 200` to verify the fix holds across schedules. (For Gradle build task-order flakiness, use `rewind_gradle_check_build`.)\nReturns: `totalSchedules`, `passed`, `failed`, `validRuns`, `outcomeBreakdown`, `confidenceBound95`, `whyNoRepro` (when no failure reproduces or `validRuns == 0`), `firstFailure` (`runId`, `seed`, `status`, `failure`), and root-cause analysis (`decidingStep`, `decidingRange`, `decidingEvent`, `firstDivergence`, `passingForkRunId`, `passingForkStep`).\nWhat to do next: If any seed fails, immediately call `rewind_where(run_id=firstFailure.runId, step=decidingStep)` before reading full files or editing code. Never edit code blind without inspecting `decidingStep`. If all runs pass without reproducing or `validRuns == 0`, inspect `whyNoRepro` or call `rewind_why_no_repro`.",
+            "description": "Run deterministic concurrency schedules (PCT depth=3 or random) on a Python (rewindpy) or JVM (rewindjvm) target to reproduce races, deadlocks, virtual-clock timeouts, unseeded randomness, or opt-in external-boundary I/O flakiness (`detect_external_io`, `fail_on_external_io`, `fault_inject`).\nWhen to call: First to capture a failing `runId` and `decidingStep`, and always after editing code with `seeds >= 200` to verify the fix holds across schedules. (For Gradle build task-order flakiness, use `rewind_gradle_check_build`.)\nReturns: `totalSchedules`, `passed`, `failed`, `validRuns`, `outcomeBreakdown` (`outcomeBreakdown.stepBudgetExhausted` counts runs that hit `max_steps`: censored, neither a pass nor a product failure; raise `max_steps` or inspect a livelock with `rewind_where`; see `stepBudgetExhaustedNote`), `confidenceBound95`, `whyNoRepro` (when no failure reproduces or `validRuns == 0`), `firstFailure` (`runId`, `seed`, `status`, `failure`), and root-cause analysis (`decidingStep`, `decidingRange`, `decidingEvent`, `firstDivergence`, `passingForkRunId`, `passingForkStep`).\nWhat to do next: If any seed fails, immediately call `rewind_where(run_id=firstFailure.runId, step=decidingStep)` before reading full files or editing code. Never edit code blind without inspecting `decidingStep`. If all runs pass without reproducing or `validRuns == 0`, inspect `whyNoRepro` or call `rewind_why_no_repro`.",
             "inputSchema": {
                 "type": "object",
                 "properties": Value::Object(check_props),
@@ -569,7 +676,7 @@ pub fn tool_definitions() -> Value {
                     "strategy": {
                         "type": "string",
                         "enum": SUPPORTED_STRATEGIES,
-                        "description": "Scheduling strategy for the forked suffix (`pct`, `pct-sync`, `pos`, `trust`, `surgical`, `wakeup`, `conflict`, `starve`, or `random`)."
+                        "description": "Scheduling strategy for the forked suffix (`pct`, `pct-sync`, `surgical` (requires `REWIND_TARGET_BCI_SET` in the server environment), `wakeup`, `conflict`, `starve`, or `random`)."
                     },
                     "working_dir": {
                         "type": "string",
@@ -706,7 +813,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "rewind_gradle_check_build",
-            "description": "Detect Gradle build-order flakiness or nondeterministic build outputs by running `./gradlew <tasks> --rerun-tasks --no-build-cache -Prewind.taskOrderSeed=<seed>` across `seeds`, parsing `build/reports/rewind/task-order.txt`, optionally SHA-256 hashing `output_files`, and pinpointing `conflicting_task_pairs` (`earlier_in_pass`, `later_in_pass`). (For flaky JUnit test concurrency under Gradle, use `rewind_check` or `./gradlew rewindCheck`.)\nWhen to call: When a multi-project Gradle build passes/fails depending on task order or produces inconsistent artifacts across clean builds, and after fixing `build.gradle.kts` with `seeds >= 10` to verify 100% pass rate & deterministic outputs.\nReturns: `total_seeds`, `passed`, `failed`, `output_variants`, `unique_task_orders`, `total_duration_ms`, `first_failure`, `first_passing`, `conflicting_task_pairs`, and `diagnosis`.\nWhat to do next: For each pair `(earlier_in_pass, later_in_pass)` in `conflicting_task_pairs`, inspect both tasks in `build.gradle.kts`, add explicit `dependsOn`/`mustRunAfter` or wire typed outputs-to-inputs (or isolate shared directories), then re-run `rewind_gradle_check_build` with `seeds >= 10`.",
+            "description": "Detect Gradle build-order flakiness or nondeterministic build outputs by running `./gradlew <tasks> --rerun-tasks --no-build-cache -Prewind.taskOrderSeed=<seed>` across `seeds`, parsing `build/reports/rewind/task-order.txt`, optionally SHA-256 hashing `output_files`, and pinpointing `conflicting_task_pairs` (`earlier_in_pass`, `later_in_pass`). The build does not need to apply `dev.rewind.jvm`: the rewind init script is injected with `-I` automatically (`init_script` / `no_init_script` override; see `plugin_source`). (For flaky JUnit test concurrency under Gradle, use `rewind_check` or `./gradlew rewindCheck`.)\nWhen to call: When a multi-project Gradle build passes/fails depending on task order or produces inconsistent artifacts across clean builds, and after fixing `build.gradle.kts` with `seeds >= 10` to verify 100% pass rate & deterministic outputs.\nReturns: `status` (`clean`, `order_dependent`, `nondeterministic_output`, `all_failed`, `not_verified`, `harness_error`), `task_order_verified`, `plugin_source`, `control_run`, `stale_outputs_cleaned`, `missing_outputs` (requested outputs no passing seed produced: `not_verified`), `output_diffs` (per output path: saved `variant_a`/`variant_b` for `rewind diff-artifacts`, `seeds_a`/`seeds_b`, `same_order_differs`, `categories`, top `entries`, `remediations`), `total_seeds`, `passed`, `failed`, `output_variants`, `unique_task_orders`, `total_duration_ms`, `first_failure`, `first_passing`, `conflicting_task_pairs` (with `shared_paths`, `overlap_kind`, `overlap_remediation` when the plugin's overlap audit of the first seed matched the pair), and `diagnosis`. `not_verified` and `harness_error` mean nothing was verified: never treat them as a pass.\nWhat to do next: For each pair `(earlier_in_pass, later_in_pass)` in `conflicting_task_pairs`, inspect both tasks in `build.gradle.kts`, add explicit `dependsOn`/`mustRunAfter` or wire typed outputs-to-inputs (or isolate shared directories), then re-run `rewind_gradle_check_build` with `seeds >= 10`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -746,6 +853,20 @@ pub fn tool_definitions() -> Value {
                         "type": "boolean",
                         "default": false,
                         "description": "Stop early as soon as at least 1 passing seed and 1 failing seed (or 2 distinct output hash variants) are observed (default: false)."
+                    },
+                    "init_script": {
+                        "type": "string",
+                        "description": "Path to a `rewind-init.gradle.kts` (from `rewind install-gradle --dir <dir>`) injected with `-I`. Default: skipped when the build applies `dev.rewind.jvm`; otherwise auto-detected from `REWIND_GRADLE_INIT_SCRIPT`, `$REWIND_HOME/gradle/`, `~/.rewind/gradle/`, or next to the rewind binaries."
+                    },
+                    "no_init_script": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Never inject the rewind init script; rely on the build applying `dev.rewind.jvm` (default: false)."
+                    },
+                    "keep_stale_outputs": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Keep outputs left by earlier seeds. By default every seed passes `-Prewind.cleanStaleOutputs=true` so stale outputs cannot hide a missing task dependency (default: false)."
                     }
                 },
                 "required": ["project_dir", "tasks"],
@@ -754,7 +875,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "rewind_gradle_diagnose",
-            "description": "Diagnose a failed or flaky Gradle build by reading `<project_dir>/build/reports/rewind/failure-report.json` (when `dev.rewind.diagnose` is applied) and scanning `<project_dir>/**/build/test-results/**/TEST-*.xml` (works on plain Gradle builds too).\nWhen to call: First when a Gradle build or test suite fails, before guessing which Rewind check to run.\nReturns: `status` (`failed` or `no_failures_found`), `kind`, Gradle/Java versions, `task_order_seed`, `rewind_seed`, `executed_tasks`, `failed_tasks`, deduplicated `failed_tests` (stack traces truncated to `max_stack_frames`), and `next_actions`.\nWhat to do next: Run the synthesized `next_actions` — `rewind_check` (`runtime=\"jvm\"`, `seeds=50`) for failed tests to locate `decidingStep`, or `rewind_gradle_check_build` (`seeds=10`) for non-test failed tasks to detect task-order/missing-dependency build flakes.",
+            "description": "Diagnose a failed or flaky Gradle build by reading `<project_dir>/build/reports/rewind/failure-report.json` (when `dev.rewind.diagnose` is applied) and scanning `<project_dir>/**/build/test-results/**/TEST-*.xml` (works on plain Gradle builds too).\nWhen to call: First when a Gradle build or test suite fails, before guessing which Rewind check to run.\nReturns: `status` (`failed` or `no_failures_found`), `kind`, Gradle/Java versions, `task_order_seed`, `rewind_seed`, `executed_tasks`, `failed_tasks` (each with the concrete `root_cause`, `root_cause_kind` and, with `log`, the `where` script location), deduplicated `failed_tests` (stack traces truncated to `max_stack_frames`), `log_failures`, and `next_actions`.\nWhat to do next: Run the synthesized `next_actions` — `rewind_check` (`runtime=\"jvm\"`, `seeds=50`) for failed tests to locate `decidingStep`; `rewind_why_failed` for a failed task (a missing file/class suggests an undeclared task dependency), followed by `rewind_gradle_check_build` (`seeds=10`) when the cause is unclassified or a missing file/class (a task-order flake is still plausible); `fix_compile_error` / `fix_build_script` point at the file and line to edit.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -771,6 +892,10 @@ pub fn tool_definitions() -> Value {
                         "minimum": 1,
                         "default": 15,
                         "description": "Maximum number of stack trace lines/frames to retain per failure (default: 15)."
+                    },
+                    "log": {
+                        "type": "string",
+                        "description": "Optional Gradle console log file path. Its failure block supplies each failed task's `root_cause`, `where` (script + line) and `root_cause_kind`, and configuration-time failures that never produce failure-report.json (reported in `log_failures`, kind `configuration_failure`)."
                     }
                 },
                 "additionalProperties": false
@@ -794,7 +919,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "verify": {
                         "type": "string",
-                        "description": "Path to an existing `proof.json` to re-verify against the current codebase or build (`FIXED` when patch eliminates the failure)."
+                        "description": "Path to an existing `proof.json` to re-verify against the current codebase or build. The proof is re-executed: `FIXED` only when fresh evidence-eligible passes reach the pivot sites with the alternative orders exercised (decision receipts) or not enabled; a matching failure re-proves the bug with fresh twins; otherwise `INCONCLUSIVE` (`not_reproduced`, `still_failing`, `verification_unexpected_failure`, `verification_incidental_failure`, `verification_skipped`)."
                     },
                     "out": {
                         "type": "string",
@@ -868,15 +993,6 @@ pub fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Build mode only: extra Gradle arguments."
-                    },
-                    "expectedSignature": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Opt-in: expected failure signature expression(s) passed via `--expected-signature` (repeatable)."
-                    },
-                    "signatureFile": {
-                        "type": "string",
-                        "description": "Opt-in: path to a JSON expected-signature file passed via `--signature-file`."
                     }
                 })),
                 "additionalProperties": false
@@ -908,20 +1024,15 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Override run store directory."
                     },
-                    "expected_signature": {"type":"string"},
-                    "signature_file": {"type":"string"},
-                    "expectedSignature": strings_schema(),
-                    "signatureFile": {
-                        "type": "string",
-                        "description": "Opt-in: path to a JSON expected-signature file passed via `--signature-file`."
-                    }
+                    "expected_signature": strings_schema(),
+                    "signature_file": {"type":"string"}
                 },
                 "additionalProperties": false
             }
         }),
         json!({
             "name": "rewind_repro",
-            "description": "End-to-end 6-stage failure capsule reproduction (`rewind-repro/v1`): compares capsule OS/JDK/CPU/classpath hashes against local environment, classifies infrastructure signatures, runs uninstrumented reruns, probes test-order dependencies, executes `SyncSketchV1`-guided schedule search, constructs counterfactual causal proofs (`rewind-proof/v1`), and ranks `[PROVEN]` vs `[candidate]` culprit source ranges.\nWhen to call: Whenever a Gradle build or test failure captured `build/reports/rewind/capsule-v1.json` (pass `last=true` or `capsule`), before guessing or running manual schedule sweeps.\nReturns: `schemaVersion`, `verdict`, `target`, `envMismatches`, `signatures`, `stages`, `proof`, `failingRunId`, `culpritRanges`, `nextCommands`, and `next`.\nWhat to do next: Follow `next` pointers — inspect `failingRunId` with `rewind_where` at the proven pivot step or re-verify fixes with `rewind_check(seeds >= 200)` / `rewind_prove(verify=...)`.",
+            "description": "End-to-end 6-stage failure capsule reproduction (`rewind-repro/v1`): compares capsule OS/JDK/CPU/classpath hashes against local environment, classifies infrastructure signatures, runs uninstrumented reruns, probes test-order dependencies, executes `SyncSketchV1`-guided schedule search, constructs counterfactual causal proofs (`rewind-proof/v1`), and ranks `[PROVEN]` vs `[candidate]` culprit source ranges.\nCapsules are treated as data, not execution plans: the JDK is resolved locally, the working dir and classpath are confined to the project (`working_dir`/`project_dir`) and local Gradle/Maven caches, JVM args pass an allowlist, and every decision is listed in the `trust` object and the `capsule_trust` stage. If the capsule asks for something outside that boundary the result is blocked: nothing runs, `verdict.reason` starts with `untrusted_capsule_launch:`, and `trust.blocked` lists why. This tool cannot widen trust (no parameter or environment variable does); show the user the blocked report and let them decide whether to run the CLI themselves with `--trust-root`, `--allow-jvm-arg`, `--java-home`, or `--trust-capsule`.\nWhen to call: Whenever a Gradle build or test failure captured `build/reports/rewind/capsule-v1.json` (pass `last=true` or `capsule`), before guessing or running manual schedule sweeps.\nReturns: `schemaVersion`, `verdict`, `target`, `envMismatches`, `signatures`, `stages`, `proof`, `failingRunId`, `culpritRanges`, `trust`, `nextCommands`, and `next`.\nWhat to do next: Follow `next` pointers — inspect `failingRunId` with `rewind_where` at the proven pivot step or re-verify fixes with `rewind_check(seeds >= 200)` / `rewind_prove(verify=...)`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -955,18 +1066,10 @@ pub fn tool_definitions() -> Value {
                     },
                     "agent_jar": {"type":"string"},
                     "cp": {"type":"string"},
-                    "project_dir": {"type":"string"},
+                    "project_dir": {"type":"string","description":"Project directory passed as `--dir` (capsule discovery for `last`; default working_dir)."},
                     "expected_signature": strings_schema(),
                     "signature_file": {"type":"string"},
-                    "expectedSignature": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Opt-in: expected failure signature expression(s) passed via `--expected-signature` (repeatable)."
-                    },
-                    "signatureFile": {
-                        "type": "string",
-                        "description": "Opt-in: path to a JSON expected-signature file passed via `--signature-file`."
-                    }
+                    "target": {"type":"string","description":"Test (`pkg.Class#method`) to reproduce from an imported `capsule-v2.bin` whose log named none; rejected for capsules that record their own test."}
                 },
                 "additionalProperties": false
             }
@@ -984,15 +1087,38 @@ pub fn tool_definitions() -> Value {
         VerifyIcParams::definition(),
         ImportFailureParams::definition(),
         ClassifyDiffParams::definition(),
-    ])
+    ]);
+    finish_definitions(defs)
+}
+
+/// Fill shared property descriptions/enums from `common_prop`.
+fn finish_definitions(mut defs: Value) -> Value {
+    for tool in defs.as_array_mut().into_iter().flatten() {
+        let props = tool["inputSchema"]["properties"].as_object_mut();
+        for (name, schema) in props.into_iter().flatten() {
+            if let Some(common) = common_prop(name) {
+                merge_schema(schema, common);
+            }
+        }
+    }
+    defs
+}
+
+/// Published `inputSchema` of `name`, computed once.
+fn tool_input_schema(name: &str) -> Option<&'static Value> {
+    static DEFS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    DEFS.get_or_init(tool_definitions)
+        .as_array()?
+        .iter()
+        .find(|t| t["name"] == name)
+        .map(|t| &t["inputSchema"])
 }
 
 pub fn call_tool(name: &str, raw_args: Value) -> std::result::Result<Value, ToolDispatchError> {
-    let args = if raw_args.is_null() {
-        Value::Object(Map::new())
-    } else {
-        raw_args
-    };
+    let schema =
+        tool_input_schema(name).ok_or_else(|| ToolDispatchError::UnknownTool(name.to_string()))?;
+    let args = crate::validate::validate_args(name, schema, raw_args)
+        .map_err(ToolDispatchError::InvalidParams)?;
 
     match name {
         "rewind_check" => {
@@ -1020,13 +1146,27 @@ pub fn call_tool(name: &str, raw_args: Value) -> std::result::Result<Value, Tool
             run_rewind_ls(p).map_err(err_exec)
         }
         "rewind_gradle_check_build" => {
+            // `init_script`, `no_init_script`, `keep_stale_outputs` live in CheckBuildOptions.
+            let options: CheckBuildOptions = parse_params(args.clone())?;
             let p: GradleCheckBuildParams = parse_params(args)?;
-            let report = run_gradle_check_build(&p).map_err(err_exec)?;
+            let report = run_gradle_check_build_with_options(&p, &options).map_err(err_exec)?;
             serde_json::to_value(report).map_err(err_exec)
         }
         "rewind_gradle_diagnose" => {
+            // `log` mirrors `rewind diagnose --log`; it is not part of GradleDiagnoseParams.
+            let mut args = args;
+            let log = match args.as_object_mut().and_then(|o| o.remove("log")) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(std::path::PathBuf::from(s)),
+                Some(_) => {
+                    return Err(ToolDispatchError::InvalidParams(
+                        "`log` must be a string path".to_string(),
+                    ))
+                }
+            };
             let p: GradleDiagnoseParams = parse_params(args)?;
-            let report = run_gradle_diagnose(&p).map_err(err_exec)?;
+            let report = rewind_core::gradle::run_gradle_diagnose_with_log(&p, log.as_deref())
+                .map_err(err_exec)?;
             serde_json::to_value(report).map_err(err_exec)
         }
         "rewind_prove" => {
@@ -1130,8 +1270,6 @@ where
 
 #[derive(Deserialize)]
 struct CheckParams {
-    #[serde(default, alias = "snapshotMode")]
-    snapshot_mode: Option<SnapshotMode>,
     #[serde(default, alias = "gradleTask")]
     gradle_task: Option<String>,
     #[serde(default, alias = "preemptOn")]
@@ -1429,6 +1567,8 @@ struct ReproParams {
     expected_signature: Vec<String>,
     #[serde(default, alias = "signatureFile")]
     signature_file: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
 }
 
 fn default_repro_seeds() -> u64 {
@@ -1602,11 +1742,6 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
     for rule in p.fault_spec {
         args.extend(["--fault-spec".into(), rule]);
     }
-    push_option(
-        &mut args,
-        "--snapshot-mode",
-        p.snapshot_mode.map(SnapshotMode::as_str),
-    );
     push_option(&mut args, "--queue-delay-max-ms", p.queue_delay_max_ms);
     push_option(&mut args, "--gradle-task", p.gradle_task);
     push_option(&mut args, "--preempt-on", p.preempt_on);
@@ -1898,7 +2033,7 @@ fn run_rewind_fork(p: ForkParams) -> Result<Value> {
 }
 
 fn run_rewind_events(p: EventsParams) -> Result<Value> {
-    let (store, rec, run_dir, _store_dir) =
+    let (_store, rec, run_dir, _store_dir) =
         resolve_store_for_run(&p.run_id, p.store.as_deref(), p.working_dir.as_deref())?;
 
     let kind_filter = match &p.kind {
@@ -1909,39 +2044,25 @@ fn run_rewind_events(p: EventsParams) -> Result<Value> {
         None => None,
     };
 
-    let (events, _) = store.read_run_events(&run_dir)?;
-    let mut matched: Vec<CanonicalEvent> = events
-        .into_iter()
-        .filter(|ev| {
-            if let Some(from) = p.from {
-                if ev.step < from {
-                    return false;
-                }
-            }
-            if let Some(to) = p.to {
-                if ev.step > to {
-                    return false;
-                }
-            }
-            if let Some(ref tid) = p.thread {
-                if &ev.tid != tid {
-                    return false;
-                }
-            }
-            if let Some(kind) = kind_filter {
-                if ev.kind != kind {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
-
-    let total_matched = matched.len();
+    let keep = |ev: &CanonicalEvent| {
+        p.from.map_or(true, |from| ev.step >= from)
+            && p.to.map_or(true, |to| ev.step <= to)
+            && p.thread.as_ref().map_or(true, |tid| &ev.tid == tid)
+            && kind_filter.map_or(true, |kind| ev.kind == kind)
+    };
+    // Stream the log (same validation and errors as `read_run_events`): count every match but
+    // retain only the first `limit`.
     let limit = p.limit.unwrap_or(50).min(200);
-    if matched.len() > limit {
-        matched.truncate(limit);
-    }
+    let mut matched: Vec<CanonicalEvent> = Vec::new();
+    let mut total_matched = 0usize;
+    rewind_core::events::for_each_validated_event(&run_dir.join("events.jsonl"), |ev| {
+        if keep(&ev) {
+            total_matched += 1;
+            if matched.len() < limit {
+                matched.push(ev);
+            }
+        }
+    })?;
     let truncated = total_matched > matched.len();
 
     Ok(json!({
@@ -2205,6 +2326,15 @@ fn verify_proof_in_process(
     Ok(serde_json::to_value(&verified)?)
 }
 
+/// `verify` names a runtime proof (schedule / factor / deterministic, including FIXED or
+/// verification-INCONCLUSIVE ones): it needs a run store and worker, so it goes through `rewind prove`.
+fn verify_targets_runtime_proof(p: &ProveParams) -> bool {
+    non_empty(p.verify.as_deref()).is_some_and(|v| {
+        CausalProof::read_proof_file(&resolve_path_with_working_dir(v, p.working_dir.as_deref()))
+            .is_ok_and(|proof| rewind_core::prove::verify_needs_runtime(&proof))
+    })
+}
+
 /// Dispatch `rewind_prove` in-process for Gradle build proofs/verification or via `rewind prove`.
 fn run_rewind_prove(p: ProveParams) -> Result<Value> {
     if p.jobs == Some(0) {
@@ -2214,7 +2344,7 @@ fn run_rewind_prove(p: ProveParams) -> Result<Value> {
         bail!("max_probes must be >= 1");
     }
 
-    if p.build || p.mode == ProveModeParam::Build {
+    if (p.build || p.mode == ProveModeParam::Build) && !verify_targets_runtime_proof(&p) {
         if let Some(verify_path) = non_empty(p.verify.as_deref()) {
             let resolved_verify =
                 resolve_path_with_working_dir(verify_path, p.working_dir.as_deref());
@@ -2259,7 +2389,7 @@ fn run_rewind_prove(p: ProveParams) -> Result<Value> {
         let resolved_verify =
             resolve_path_with_working_dir(verify_path, p.working_dir.as_deref());
         if let Ok(proof) = CausalProof::read_proof_file(&resolved_verify) {
-            if proof.verdict == ProofVerdict::ProvenBuildCausal || proof.build_evidence.is_some() {
+            if !rewind_core::prove::verify_needs_runtime(&proof) {
                 return verify_proof_in_process(
                     &proof,
                     p.out.as_deref(),
@@ -2400,6 +2530,9 @@ fn run_rewind_repro(p: ReproParams) -> Result<Value> {
     }
     push_option(&mut args, "--agent-jar", p.agent_jar);
     push_option(&mut args, "--cp", p.cp);
+    if let Some(target) = non_empty(p.target.as_deref()) {
+        args.push(format!("--target={target}"));
+    }
     append_signature_cli_args(
         &mut args,
         &p.expected_signature,
@@ -2705,13 +2838,16 @@ mod tests {
 
     #[test]
     fn check_and_fork_schemas_and_validators_support_wakeup_and_pct_sync() {
+        // No worker implements POS or TruSt: they are not advertised or accepted.
+        for strat in ["pos", "trust"] {
+            assert!(validate_check_strategy(strat).is_err(), "strategy {strat}");
+            assert!(validate_strategy(strat).is_err(), "strategy {strat}");
+        }
         let defs = tool_definitions();
         let tools = defs.as_array().unwrap();
         let expected_check_strategies = json!([
             "pct",
             "pct-sync",
-            "pos",
-            "trust",
             "surgical",
             "wakeup",
             "conflict",
@@ -2724,8 +2860,6 @@ mod tests {
         let expected_fork_strategies = json!([
             "pct",
             "pct-sync",
-            "pos",
-            "trust",
             "surgical",
             "wakeup",
             "conflict",
@@ -2764,8 +2898,6 @@ mod tests {
         for strat in [
             "pct",
             "pct-sync",
-            "pos",
-            "trust",
             "surgical",
             "wakeup",
             "conflict",
@@ -2943,16 +3075,16 @@ mod tests {
 
         // Missing or blank run_id when verify is omitted and mode != build.
         match call_tool("rewind_prove", json!({"mode": "schedule"})) {
-            Err(ToolDispatchError::ExecutionError(msg)) => {
+            Err(ToolDispatchError::InvalidParams(msg)) => {
                 assert!(msg.contains("run_id"), "unexpected msg: {msg}");
             }
-            other => panic!("expected ExecutionError for missing run_id, got {other:?}"),
+            other => panic!("expected InvalidParams for missing run_id, got {other:?}"),
         }
         match call_tool("rewind_prove", json!({"run_id": "   "})) {
-            Err(ToolDispatchError::ExecutionError(msg)) => {
+            Err(ToolDispatchError::InvalidParams(msg)) => {
                 assert!(msg.contains("run_id"), "unexpected msg: {msg}");
             }
-            other => panic!("expected ExecutionError for blank run_id, got {other:?}"),
+            other => panic!("expected InvalidParams for blank run_id, got {other:?}"),
         }
 
         // Invalid mode rejected at deserialization.
@@ -3584,12 +3716,12 @@ fi
         assert_eq!(props["jobs"]["type"], "integer");
         assert_eq!(props["store"]["type"], "string");
 
-        // Reject missing both capsule and last=true.
+        // Reject missing both capsule and last=true before spawning anything.
         match call_tool("rewind_repro", json!({})) {
-            Err(ToolDispatchError::ExecutionError(msg)) => {
-                assert!(msg.contains("capsule") || msg.contains("last"), "{msg}");
+            Err(ToolDispatchError::InvalidParams(msg)) => {
+                assert!(msg.contains("'capsule', 'last'"), "{msg}");
             }
-            other => panic!("expected ExecutionError, got {other:?}"),
+            other => panic!("expected InvalidParams, got {other:?}"),
         }
 
         let _lock = REWIND_BIN_ENV_LOCK.lock().unwrap();
@@ -3676,6 +3808,48 @@ echo '{{"schemaVersion":"rewind-repro/v1","verdict":{{"verdict":"flake_proven","
                 "--json",
             ]
         );
+
+        // F-TRUST-01: no parameter can widen capsule trust, and a blocked CLI result (exit 2
+        // with a JSON report on stdout) reaches the client as the structured report.
+        for widening in ["trust_capsule", "trustCapsule", "trust_root", "allow_jvm_arg", "java_home"] {
+            assert!(props.get(widening).is_none(), "{widening} must not be exposed");
+        }
+        std::fs::write(
+            &mock_rewind,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > "{log}"
+echo '{{"schemaVersion":"rewind-repro/v1","verdict":{{"verdict":"inconclusive","reason":"untrusted_capsule_launch: x"}},"target":"com.example.T#m","capsulePath":"c.json","stages":[{{"stage":0,"name":"capsule_trust","status":"blocked","detail":"d"}}],"trust":{{"mode":"default","blocked":["x"]}}}}'
+exit 2
+"#,
+                log = args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::remove_file(&args_log).unwrap();
+        for (key, val) in [
+            ("trust_capsule", json!(true)),
+            ("trustCapsule", json!(true)),
+            ("trust_root", json!(["/"])),
+            ("allow_jvm_arg", json!(["-agentpath:*"])),
+            ("java_home", json!("/tmp")),
+        ] {
+            let mut a = json!({"capsule": "c.json", "working_dir": wd});
+            a[key] = val;
+            match call_tool("rewind_repro", a) {
+                Err(ToolDispatchError::InvalidParams(msg)) => assert!(msg.contains(key), "{msg}"),
+                other => panic!("{key} must be rejected, got {other:?}"),
+            }
+            assert!(!args_log.exists(), "{key}: rewind was invoked");
+        }
+        let blocked = call_tool("rewind_repro", json!({"capsule": "c.json", "working_dir": wd}))
+            .unwrap_or_else(|e| panic!("blocked rewind_repro must return the report: {e:?}"));
+        assert_eq!(blocked["trust"]["blocked"][0], "x");
+        assert_eq!(blocked["stages"][0]["name"], "capsule_trust");
+        let logged_blocked = std::fs::read_to_string(&args_log).unwrap();
+        for flag in ["--trust-capsule", "--trust-root", "--allow-jvm-arg", "--java-home"] {
+            assert!(!logged_blocked.contains(flag), "{flag} forwarded: {logged_blocked}");
+        }
     }
 
     #[cfg(unix)]
@@ -3691,18 +3865,11 @@ echo '{{"schemaVersion":"rewind-repro/v1","verdict":{{"verdict":"flake_proven","
                 .find(|t| t["name"] == tool_name)
                 .unwrap_or_else(|| panic!("missing tool {tool_name}"));
             let props = &tool["inputSchema"]["properties"];
-            assert_eq!(
-                props["expectedSignature"]["type"], "array",
-                "{tool_name} expectedSignature type"
-            );
-            assert_eq!(
-                props["expectedSignature"]["items"]["type"], "string",
-                "{tool_name} expectedSignature items"
-            );
-            assert_eq!(
-                props["signatureFile"]["type"], "string",
-                "{tool_name} signatureFile type"
-            );
+            // One published spelling (snake_case); camelCase is accepted as an alias.
+            assert_eq!(props["expected_signature"]["oneOf"], strings_schema()["oneOf"]);
+            assert_eq!(props["signature_file"]["type"], "string", "{tool_name}");
+            assert!(props.get("expectedSignature").is_none(), "{tool_name}");
+            assert!(props.get("signatureFile").is_none(), "{tool_name}");
         }
 
         // Verify CheckParams deserialization (camelCase array + single string + snake_case) and CLI args.
@@ -4071,6 +4238,12 @@ echo '{{"ok":true}}'
             why.args(),
             ["why-failed", "--json", "--dir", "app", "--log", "build.log"]
         );
+        let why_lint: WhyFailedParams =
+            parse_params(json!({"project_dir":"app","bytecode_lint":true})).unwrap();
+        assert_eq!(
+            why_lint.args(),
+            ["why-failed", "--json", "--dir", "app", "--bytecode-lint"]
+        );
         let cache: VerifyCacheParams =
             parse_params(json!({"tasks":["a","b"],"gradle_args":["--offline"],
             "output_path":["out","other"]}))
@@ -4130,7 +4303,7 @@ echo '{{"ok":true}}'
         let check = defs.as_array().unwrap().iter().find(|t| t["name"] == "rewind_check").unwrap();
         let props = &check["inputSchema"]["properties"];
         for key in [
-            "all_deterministic", "port_isolation", "fault_spec", "snapshot_mode",
+            "all_deterministic", "port_isolation", "fault_spec",
             "queue_delay_max_ms", "stale_reads", "spurious_wakeups", "timeout_chaos",
             "interrupt_chaos", "collection_shuffle", "check_static_mutation",
             "detect_port_leaks", "expected_signature", "gradle_task", "preempt_on",
@@ -4139,7 +4312,7 @@ echo '{{"ok":true}}'
         }
         let p = parse_params(json!({
             "target":"Foo","seeds":3,"allDeterministic":true,"portIsolation":true,
-            "faultSpec":["one","two"],"snapshotMode":"turbo","queueDelayMs":25,
+            "faultSpec":["one","two"],"queueDelayMs":25,
             "staleReads":true,"spuriousWakeups":true,"timeoutChaos":true,"interruptChaos":true,
             "collectionShuffle":true,"checkStaticMutation":true,"detectPortLeaks":true,
             "expectedSignature":"message:race","gradleTask":"test","preemptOn":"line"
@@ -4157,8 +4330,6 @@ echo '{{"ok":true}}'
                 "one",
                 "--fault-spec",
                 "two",
-                "--snapshot-mode",
-                "turbo",
                 "--queue-delay-max-ms",
                 "25",
                 "--gradle-task",
@@ -4490,5 +4661,101 @@ echo '{{"ok":true}}'
                 "com.example.AppTest.testRun(AppTest.java:10)",
             ]
         );
+    }
+
+    fn assert_supported_keywords(tool: &str, prop: &str, schema: &Value) {
+        for (k, v) in schema.as_object().unwrap() {
+            assert!(
+                crate::validate::SUPPORTED_KEYWORDS.contains(&k.as_str()),
+                "{tool}.{prop}: schema keyword '{k}' is not enforced by validate.rs"
+            );
+            if k == "items" {
+                assert_supported_keywords(tool, prop, v);
+            }
+            if k == "oneOf" {
+                for b in v.as_array().unwrap() {
+                    assert_supported_keywords(tool, prop, b);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_tool_is_documented_and_its_schema_is_enforceable() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        assert_eq!(tools.len(), 24);
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            let desc = tool["description"].as_str().unwrap();
+            for part in ["\nWhen to call: ", "\nReturns: ", "\nWhat to do next: "] {
+                assert!(desc.contains(part), "{name} description lacks '{part}'");
+            }
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["additionalProperties"], false, "{name}");
+            let props = schema["properties"].as_object().unwrap();
+            for (prop, ps) in props {
+                assert!(
+                    !prop.chars().any(|c| c.is_ascii_uppercase()),
+                    "{name}.{prop}: publish snake_case only"
+                );
+                let d = ps["description"].as_str().unwrap_or("");
+                assert!(!d.trim().is_empty(), "{name}.{prop} has no description");
+                assert_supported_keywords(name, prop, ps);
+            }
+            for req in schema["required"].as_array().into_iter().flatten() {
+                assert!(props.contains_key(req.as_str().unwrap()), "{name} requires {req}");
+            }
+        }
+        for (name, keys) in crate::validate::one_of_required() {
+            let tool = tools.iter().find(|t| t["name"] == *name).unwrap();
+            let props = tool["inputSchema"]["properties"].as_object().unwrap();
+            for key in *keys {
+                let key = key.split('=').next().unwrap();
+                assert!(props.contains_key(key), "{name}: one-of key {key} not published");
+            }
+        }
+    }
+
+    #[test]
+    fn call_tool_rejects_arguments_outside_the_published_schema() {
+        let invalid = |name: &str, args: Value| match call_tool(name, args) {
+            Err(ToolDispatchError::InvalidParams(msg)) => msg,
+            other => panic!("{name}: expected InvalidParams, got {other:?}"),
+        };
+        let msg = invalid("rewind_where", json!({"run_id": "abcd", "stepp": 3}));
+        assert!(msg.contains("'stepp'") && msg.contains("did you mean 'step'"), "{msg}");
+        let msg = invalid("rewind_check", json!({"target": "A#b", "seeds": 0}));
+        assert!(msg.contains("'seeds' must be >= 1"), "{msg}");
+        let msg = invalid("rewind_check", json!({"target": "A#b", "snapshot_mode": "turbo"}));
+        assert!(msg.contains("unknown argument 'snapshot_mode'"), "{msg}");
+        let msg = invalid("rewind_check", json!({"seeds": 2}));
+        assert!(msg.contains("missing required argument 'target'"), "{msg}");
+        let msg = invalid("rewind_check", json!({"target": "A#b", "runtime": "go"}));
+        assert!(msg.contains("'runtime' must be one of"), "{msg}");
+        let msg = invalid("rewind_triage", json!({"runtime": "jvm"}));
+        assert!(msg.contains("'run_id', 'log', 'target'"), "{msg}");
+        let msg = invalid("rewind_bisect_order", json!({"tests": []}));
+        assert!(msg.contains("'tests' needs at least 1 item"), "{msg}");
+        let msg = invalid("rewind_slice_crash", json!({"classpath": "c", "output_bci_set": "o"}));
+        assert!(msg.contains("'stack_trace_file', 'stack_trace'"), "{msg}");
+        let msg = invalid("rewind_import_failure", json!({"out_capsule": "c"}));
+        assert!(msg.contains("'input', 'log'"), "{msg}");
+        let msg = invalid("rewind_classify_diff", json!({"test_id": "T"}));
+        assert!(msg.contains("'diff', 'diff_text', 'git_range'"), "{msg}");
+        let msg = invalid("rewind_verify_inputs", json!({}));
+        assert!(msg.contains("missing required argument 'task'"), "{msg}");
+        assert!(matches!(
+            call_tool("rewind_nope", json!({})),
+            Err(ToolDispatchError::UnknownTool(_))
+        ));
+        // Aliases that were accepted before stay accepted, without being published.
+        let dir = tempdir().unwrap();
+        let wd = dir.path().to_string_lossy().into_owned();
+        std::fs::create_dir_all(dir.path().join(".rewind-rt/runs")).unwrap();
+        let out = call_tool("rewind_ls", json!({"workingDir": wd})).unwrap();
+        assert_eq!(out["count"], 0);
+        let triage = TriageParams::definition();
+        assert!(triage["inputSchema"]["properties"].get("seeds").is_none());
     }
 }

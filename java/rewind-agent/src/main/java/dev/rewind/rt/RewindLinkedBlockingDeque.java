@@ -21,10 +21,11 @@ import java.util.function.Predicate;
  */
 public class RewindLinkedBlockingDeque<E> extends LinkedBlockingDeque<E> {
     private final int capacity;
-    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
+    // A2:JMM-11: no HB through the bookkeeping lock; per-element publication lives in HbDeque.
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final Condition notEmpty = lock.newCondition();
     private final Condition notFull = lock.newCondition();
-    private final Deque<E> items = new ArrayDeque<>();
+    private final Deque<E> items = new ElementHb.HbDeque<>();
 
     public RewindLinkedBlockingDeque() {
         this(Integer.MAX_VALUE);

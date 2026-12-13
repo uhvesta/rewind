@@ -1,5 +1,6 @@
 package dev.rewind.rt;
 
+import java.lang.invoke.MethodHandles;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -8,15 +9,28 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
  * Java 9+ MRJAR {@link ForkJoinPool} subclass adding the 10-argument constructor.
+ *
+ * <p>Methods ForkJoinPool gained after Java 9 (19: lazySubmit, setParallelism, close; 20:
+ * externalSubmit; 22: invokeAllUninterruptibly; 25: schedule*, submitWithTimeout,
+ * cancelDelayedTasksOnShutdown, getDelayedTaskCount) are declared at the end of this class with the
+ * exact JDK signatures and no {@code @Override}: on a JDK that has them they override at run time,
+ * see {@link RewindForkJoinPoolJdkApi} (A1:MR-01). ForkJoinPoolApiSurfaceTest fails when a JDK adds
+ * a method that is neither overridden here nor allow-listed as inherit-safe.
  */
 public class RewindForkJoinPool extends ForkJoinPool {
+    private static final RewindForkJoinPoolJdkApi.JdkHandles JDK =
+            new RewindForkJoinPoolJdkApi.JdkHandles(MethodHandles.lookup(), RewindForkJoinPool.class);
+
     private final RewindForkJoinPoolSupport support;
+    private final RewindForkJoinPoolJdkApi jdkApi = new RewindForkJoinPoolJdkApi();
 
     public RewindForkJoinPool() {
         super(Math.max(1, RewindHooks.availableProcessors()));
@@ -195,6 +209,7 @@ public class RewindForkJoinPool extends ForkJoinPool {
             return;
         }
         support.shutdown(exec);
+        jdkApi.onShutdown(exec);
     }
 
     @Override
@@ -286,5 +301,122 @@ public class RewindForkJoinPool extends ForkJoinPool {
                     : super.hasQueuedSubmissions();
         }
         return exec.getQueuedTaskCount() > 0;
+    }
+
+    // ---- ForkJoinPool API added in JDK 19-25: overrides at run time, no @Override (A1:MR-01). ----
+
+    public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
+        RewindExecutor exec = support.activeDelegate();
+        if (exec == null) {
+            return (ScheduledFuture<?>) JDK.invoke(this, support.isCommonPool,
+                    RewindForkJoinPoolJdkApi.SCHEDULE_RUNNABLE, command, delay, unit);
+        }
+        return jdkApi.schedule(exec, command, delay, unit);
+    }
+
+    @SuppressWarnings("unchecked")
+    public <V> ScheduledFuture<V> schedule(Callable<V> callable, long delay, TimeUnit unit) {
+        RewindExecutor exec = support.activeDelegate();
+        if (exec == null) {
+            return (ScheduledFuture<V>) JDK.invoke(this, support.isCommonPool,
+                    RewindForkJoinPoolJdkApi.SCHEDULE_CALLABLE, callable, delay, unit);
+        }
+        return jdkApi.schedule(exec, callable, delay, unit);
+    }
+
+    public ScheduledFuture<?> scheduleAtFixedRate(Runnable command, long initialDelay, long period, TimeUnit unit) {
+        RewindExecutor exec = support.activeDelegate();
+        if (exec == null) {
+            return (ScheduledFuture<?>) JDK.invoke(this, support.isCommonPool,
+                    RewindForkJoinPoolJdkApi.SCHEDULE_AT_FIXED_RATE, command, initialDelay, period, unit);
+        }
+        return jdkApi.scheduleAtFixedRate(exec, command, initialDelay, period, unit);
+    }
+
+    public ScheduledFuture<?> scheduleWithFixedDelay(Runnable command, long initialDelay, long delay, TimeUnit unit) {
+        RewindExecutor exec = support.activeDelegate();
+        if (exec == null) {
+            return (ScheduledFuture<?>) JDK.invoke(this, support.isCommonPool,
+                    RewindForkJoinPoolJdkApi.SCHEDULE_WITH_FIXED_DELAY, command, initialDelay, delay, unit);
+        }
+        return jdkApi.scheduleWithFixedDelay(exec, command, initialDelay, delay, unit);
+    }
+
+    @SuppressWarnings("unchecked")
+    public <V> ForkJoinTask<V> submitWithTimeout(Callable<V> callable, long timeout, TimeUnit unit,
+                                                 Consumer<? super ForkJoinTask<V>> timeoutAction) {
+        RewindExecutor exec = support.activeDelegate();
+        if (exec == null) {
+            return (ForkJoinTask<V>) JDK.invoke(this, support.isCommonPool,
+                    RewindForkJoinPoolJdkApi.SUBMIT_WITH_TIMEOUT, callable, timeout, unit, timeoutAction);
+        }
+        return jdkApi.submitWithTimeout(support, exec, callable, timeout, unit, timeoutAction);
+    }
+
+    public void cancelDelayedTasksOnShutdown() {
+        RewindExecutor exec = support.activeDelegate();
+        if (exec == null) {
+            JDK.invoke(this, support.isCommonPool, RewindForkJoinPoolJdkApi.CANCEL_DELAYED_TASKS_ON_SHUTDOWN);
+            return;
+        }
+        if (!support.isCommonPool) {
+            jdkApi.cancelDelayedTasksOnShutdown(exec);
+        }
+    }
+
+    public long getDelayedTaskCount() {
+        RewindExecutor exec = support.activeDelegate();
+        if (exec == null) {
+            return (Long) JDK.invoke(this, support.isCommonPool, RewindForkJoinPoolJdkApi.GET_DELAYED_TASK_COUNT);
+        }
+        return jdkApi.getDelayedTaskCount(exec);
+    }
+
+    public void close() {
+        RewindExecutor exec = support.activeDelegate();
+        if (exec == null) {
+            JDK.invoke(this, support.isCommonPool, RewindForkJoinPoolJdkApi.CLOSE);
+            return;
+        }
+        if (!support.isCommonPool) {
+            RewindForkJoinPoolJdkApi.close(this, exec);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T> ForkJoinTask<T> externalSubmit(ForkJoinTask<T> task) {
+        RewindExecutor exec = support.activeDelegate();
+        if (exec == null) {
+            return (ForkJoinTask<T>) JDK.invoke(this, support.isCommonPool,
+                    RewindForkJoinPoolJdkApi.EXTERNAL_SUBMIT, task);
+        }
+        return support.submit(exec, task);
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T> ForkJoinTask<T> lazySubmit(ForkJoinTask<T> task) {
+        RewindExecutor exec = support.activeDelegate();
+        if (exec == null) {
+            return (ForkJoinTask<T>) JDK.invoke(this, support.isCommonPool,
+                    RewindForkJoinPoolJdkApi.LAZY_SUBMIT, task);
+        }
+        return support.submit(exec, task);
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T> List<Future<T>> invokeAllUninterruptibly(Collection<? extends Callable<T>> tasks) {
+        RewindExecutor exec = support.activeDelegate();
+        if (exec == null) {
+            return (List<Future<T>>) JDK.invoke(this, support.isCommonPool,
+                    RewindForkJoinPoolJdkApi.INVOKE_ALL_UNINTERRUPTIBLY, tasks);
+        }
+        return RewindForkJoinPoolJdkApi.invokeAllUninterruptibly(support, exec, tasks);
+    }
+
+    public int setParallelism(int size) {
+        if (RewindScheduler.isActive()) {
+            throw RewindForkJoinPoolJdkApi.notVirtualized("setParallelism");
+        }
+        return (Integer) JDK.invoke(this, support.isCommonPool, RewindForkJoinPoolJdkApi.SET_PARALLELISM, size);
     }
 }

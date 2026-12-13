@@ -357,7 +357,8 @@ class RewindPluginTest {
 
         assertTrue(argsFile.isFile)
         val lines = argsFile.readLines()
-        val forwardedPairs = lines.zipWithNext().filter { it.first == "--jvm-arg" }.map { it.second }
+        assertFalse(lines.contains("--jvm-arg"), "Bare --jvm-arg token (rejected by rewindjvm) in $lines")
+        val forwardedPairs = lines.filter { it.startsWith("--jvm-arg=") }.map { it.removePrefix("--jvm-arg=") }
         assertTrue(forwardedPairs.contains("-ea"), "Missing -ea in $lines")
         assertTrue(forwardedPairs.contains("--add-opens=java.base/java.lang=ALL-UNNAMED"), "Missing --add-opens in $lines")
         assertTrue(forwardedPairs.contains("--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"), "Missing --add-exports in $lines")
@@ -3722,7 +3723,8 @@ class RewindPluginTest {
         assertEquals(TaskOutcome.SUCCESS, checkResult.task(":rewindCheck")?.outcome, checkResult.output)
         val capturedLines = argsFile.readLines()
         assertTrue(capturedLines.contains("sample.IntegrationPropsTest"), "Expected IntegrationPropsTest in $capturedLines")
-        val forwardedJvmArgs = capturedLines.zipWithNext().filter { it.first == "--jvm-arg" }.map { it.second }
+        assertFalse(capturedLines.contains("--jvm-arg"), "Bare --jvm-arg token (rejected by rewindjvm) in $capturedLines")
+        val forwardedJvmArgs = capturedLines.filter { it.startsWith("--jvm-arg=") }.map { it.removePrefix("--jvm-arg=") }
         assertTrue(forwardedJvmArgs.contains("-DcustomProjectProp=fromP"), "Missing -P prop in $forwardedJvmArgs")
         assertTrue(forwardedJvmArgs.contains("-DcustomSysProp=fromD"), "Missing -D prop in $forwardedJvmArgs")
         assertTrue(forwardedJvmArgs.contains("-DbothOverrideProp=fromD"), "Expected -D to win in $forwardedJvmArgs")
@@ -3859,7 +3861,7 @@ class RewindPluginTest {
             .build()
 
         assertEquals(TaskOutcome.SUCCESS, result.task(":rewindCheck")?.outcome, result.output)
-        val forwardedJvmArgs = argsFile.readLines().zipWithNext().filter { it.first == "--jvm-arg" }.map { it.second }
+        val forwardedJvmArgs = argsFile.readLines().filter { it.startsWith("--jvm-arg=") }.map { it.removePrefix("--jvm-arg=") }
         assertTrue(forwardedJvmArgs.contains("-DallowedProp=ok"), "Expected allowedProp in $forwardedJvmArgs")
         for (blocked in listOf(
             "kotlin.incremental",

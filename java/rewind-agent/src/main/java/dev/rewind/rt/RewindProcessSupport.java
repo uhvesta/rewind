@@ -31,13 +31,28 @@ public final class RewindProcessSupport {
         return -1L;
     }
 
+    /** {@link #processLiveness}: the process positively exists. */
+    public static final int ALIVE = 1;
+    /** {@link #processLiveness}: the OS positively reported that no such process exists. */
+    public static final int DEAD = 0;
+    /** {@link #processLiveness}: inspection failed or is unsupported; says nothing about the process. */
+    public static final int UNKNOWN = -1;
+
     public static boolean isProcessAlive(long pid) {
+        return processLiveness(pid) == ALIVE;
+    }
+
+    /**
+     * Tri-state liveness (A1:MR-04). Only a {@code kill -0} that fails with "No such process" is {@link #DEAD};
+     * a missing {@code kill}, a timeout, an unexpected error or Windows is {@link #UNKNOWN}.
+     */
+    public static int processLiveness(long pid) {
         if (pid <= 0L) {
-            return false;
+            return UNKNOWN;
         }
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
         if (os.contains("win")) {
-            return true;
+            return UNKNOWN;
         }
         String pidStr = Long.toString(pid);
         Process proc = null;
@@ -66,18 +81,24 @@ public final class RewindProcessSupport {
             }
             if (!proc.waitFor(2L, TimeUnit.SECONDS)) {
                 proc.destroyForcibly();
-                return false;
+                return UNKNOWN;
             }
             if (proc.exitValue() == 0) {
-                return true;
+                return ALIVE;
             }
             String out = new String(buf, 0, total, StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
-            return out.contains("permitted") || out.contains("eperm");
+            if (out.contains("permitted") || out.contains("eperm")) {
+                return ALIVE;
+            }
+            if (out.contains("no such process") || out.contains("esrch")) {
+                return DEAD;
+            }
+            return UNKNOWN;
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
-            return false;
+            return UNKNOWN;
         } catch (Throwable ignored) {
-            return false;
+            return UNKNOWN;
         } finally {
             if (proc != null) {
                 try {

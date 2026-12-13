@@ -31,6 +31,48 @@ pub struct ClasspathScanResult {
     pub dir_count: usize,
     pub skipped_multi_release: usize,
     pub skipped_invalid: usize,
+    /// `.class` files (loose, in directories, or inside archives) whose bytes are not a
+    /// readable class file. Missing / unsupported classpath entries are only counted in
+    /// `skipped_invalid`; strict callers reject them up front with
+    /// [`validate_classpath_entries`].
+    pub invalid_classes: Vec<InvalidClassFile>,
+}
+
+/// A class file that was found on the classpath but could not be read as a class.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InvalidClassFile {
+    pub origin: String,
+    pub reason: String,
+}
+
+const INVALID_HEADER_REASON: &str = "not a class file (bad magic or truncated header)";
+
+/// Strict classpath validation for commands whose verdict depends on what was read
+/// (`audit-bytecode`, `slice-crash`): every entry must exist and be a directory, a
+/// `.class` file, or a `.jar`/`.zip` archive. Errors name the offending path.
+pub fn validate_classpath_entries(entries: &[PathBuf]) -> Result<()> {
+    if entries.is_empty() {
+        bail!("no classpath entries given");
+    }
+    for path in entries {
+        if !path.exists() {
+            bail!("classpath entry '{}' does not exist", path.display());
+        }
+        if path.is_dir() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if !matches!(ext.as_deref(), Some("class") | Some("jar") | Some("zip")) {
+            bail!(
+                "classpath entry '{}' is not a directory, a .class file, or a .jar/.zip archive",
+                path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -383,6 +425,7 @@ struct EntryScanOutput {
     dir_count: usize,
     skipped_multi_release: usize,
     skipped_invalid: usize,
+    invalid_classes: Vec<InvalidClassFile>,
 }
 
 fn is_valid_classfile_header(bytes: &[u8]) -> bool {
@@ -420,28 +463,33 @@ fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
 
     class_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let loaded_results: Vec<Result<Option<LoadedClass>>> = class_files
-        .par_iter()
-        .map(|(internal_name, file_path)| {
-            let bytes = fs::read(file_path)
-                .with_context(|| format!("reading class file '{}'", file_path.display()))?;
-            if !is_valid_classfile_header(&bytes) {
-                return Ok(None);
-            }
-            Ok(Some(LoadedClass {
-                internal_name: internal_name.clone(),
-                source_origin: file_path.to_string_lossy().into_owned(),
-                bytes,
-            }))
-        })
-        .collect();
+    let loaded_results: Vec<Result<std::result::Result<LoadedClass, InvalidClassFile>>> =
+        class_files
+            .par_iter()
+            .map(|(internal_name, file_path)| {
+                let bytes = fs::read(file_path)
+                    .with_context(|| format!("reading class file '{}'", file_path.display()))?;
+                let source_origin = file_path.to_string_lossy().into_owned();
+                if !is_valid_classfile_header(&bytes) {
+                    return Ok(Err(InvalidClassFile {
+                        origin: source_origin,
+                        reason: INVALID_HEADER_REASON.to_string(),
+                    }));
+                }
+                Ok(Ok(LoadedClass {
+                    internal_name: internal_name.clone(),
+                    source_origin,
+                    bytes,
+                }))
+            })
+            .collect();
 
     let mut classes = Vec::with_capacity(loaded_results.len());
-    let mut skipped_invalid = 0usize;
+    let mut invalid_classes = Vec::new();
     for res in loaded_results {
         match res? {
-            Some(cls) => classes.push(cls),
-            None => skipped_invalid += 1,
+            Ok(cls) => classes.push(cls),
+            Err(bad) => invalid_classes.push(bad),
         }
     }
 
@@ -450,8 +498,47 @@ fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
         jar_count: 0,
         dir_count: 1,
         skipped_multi_release: 0,
-        skipped_invalid,
+        skipped_invalid: invalid_classes.len(),
+        invalid_classes,
     })
+}
+
+/// A single `.class` file given directly as a classpath entry: its internal name comes
+/// from the class's own `this_class`, since there is no package root to strip.
+fn scan_loose_class_file(path: &Path) -> Result<EntryScanOutput> {
+    let bytes =
+        fs::read(path).with_context(|| format!("reading class file '{}'", path.display()))?;
+    let source_origin = path.to_string_lossy().into_owned();
+    let parsed = if is_valid_classfile_header(&bytes) {
+        super::parser::parse_class(&bytes)
+            .map(|cv| cv.this_class.into_owned())
+            .map_err(|e| format!("{e:#}"))
+    } else {
+        Err(INVALID_HEADER_REASON.to_string())
+    };
+    let mut out = EntryScanOutput {
+        classes: Vec::new(),
+        jar_count: 0,
+        dir_count: 0,
+        skipped_multi_release: 0,
+        skipped_invalid: 0,
+        invalid_classes: Vec::new(),
+    };
+    match parsed {
+        Ok(internal_name) => out.classes.push(LoadedClass {
+            internal_name,
+            source_origin,
+            bytes,
+        }),
+        Err(reason) => {
+            out.skipped_invalid = 1;
+            out.invalid_classes.push(InvalidClassFile {
+                origin: source_origin,
+                reason,
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn scan_single_classpath_entry(
@@ -465,6 +552,7 @@ fn scan_single_classpath_entry(
             dir_count: 0,
             skipped_multi_release: 0,
             skipped_invalid: 1,
+            invalid_classes: Vec::new(),
         });
     }
 
@@ -476,6 +564,9 @@ fn scan_single_classpath_entry(
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase());
+    if ext.as_deref() == Some("class") {
+        return scan_loose_class_file(path);
+    }
     if !matches!(ext.as_deref(), Some("jar") | Some("zip")) {
         return Ok(EntryScanOutput {
             classes: Vec::new(),
@@ -483,6 +574,7 @@ fn scan_single_classpath_entry(
             dir_count: 0,
             skipped_multi_release: 0,
             skipped_invalid: 1,
+            invalid_classes: Vec::new(),
         });
     }
 
@@ -493,12 +585,15 @@ fn scan_single_classpath_entry(
         scan_jar_class_entries(&jar_bytes, &label, target_java_release)?;
 
     let mut classes = Vec::with_capacity(raw_classes.len());
-    let mut skipped_invalid = 0usize;
+    let mut invalid_classes = Vec::new();
     for cls in raw_classes {
         if is_valid_classfile_header(&cls.bytes) {
             classes.push(cls);
         } else {
-            skipped_invalid += 1;
+            invalid_classes.push(InvalidClassFile {
+                origin: cls.source_origin,
+                reason: INVALID_HEADER_REASON.to_string(),
+            });
         }
     }
 
@@ -507,7 +602,8 @@ fn scan_single_classpath_entry(
         jar_count: 1,
         dir_count: 0,
         skipped_multi_release,
-        skipped_invalid,
+        skipped_invalid: invalid_classes.len(),
+        invalid_classes,
     })
 }
 
@@ -530,12 +626,14 @@ pub fn scan_classpath_with_release(
     let mut dir_count = 0usize;
     let mut skipped_multi_release = 0usize;
     let mut skipped_invalid = 0usize;
+    let mut invalid_classes = Vec::new();
 
     for output in per_entry {
         jar_count += output.jar_count;
         dir_count += output.dir_count;
         skipped_multi_release += output.skipped_multi_release;
         skipped_invalid += output.skipped_invalid;
+        invalid_classes.extend(output.invalid_classes);
         for cls in output.classes {
             if seen.insert(cls.internal_name.clone()) {
                 classes.push(cls);
@@ -561,6 +659,7 @@ pub fn scan_classpath_with_release(
         dir_count,
         skipped_multi_release,
         skipped_invalid,
+        invalid_classes,
     })
 }
 
@@ -969,5 +1068,56 @@ mod tests {
         let fp2 = compute_classpath_fingerprint(&[jar_only_all]).unwrap();
         assert_eq!(res.classpath_sha256, fp1);
         assert_eq!(fp1, fp2);
+    }
+
+    #[test]
+    fn loose_class_file_entries_are_loaded_and_unreadable_ones_reported() {
+        let dir = TempDir::new().unwrap();
+        let pkg = dir.path().join("com/example");
+        fs::create_dir_all(&pkg).unwrap();
+        let foo = make_class_bytes("com/example/Foo", 61);
+        fs::write(pkg.join("Foo.class"), &foo).unwrap();
+        fs::write(pkg.join("Garbage.class"), b"not-a-class").unwrap();
+        // Valid magic but unsupported major version -> header passes, parse fails.
+        fs::write(pkg.join("Future.class"), make_class_bytes("com/example/Future", 999)).unwrap();
+
+        let res = scan_classpath(&[
+            pkg.join("Foo.class"),
+            pkg.join("Garbage.class"),
+            pkg.join("Future.class"),
+        ])
+        .unwrap();
+        assert_eq!(
+            res.classes.iter().map(|c| c.internal_name.as_str()).collect::<Vec<_>>(),
+            vec!["com/example/Foo"]
+        );
+        assert_eq!(res.classes[0].bytes, foo);
+        assert_eq!(res.invalid_classes.len(), 2);
+        assert!(res.invalid_classes[0].origin.ends_with("Garbage.class"));
+        assert!(res.invalid_classes[0].reason.contains("not a class file"));
+        assert!(res.invalid_classes[1].origin.ends_with("Future.class"));
+        assert!(res.invalid_classes[1].reason.contains("major version"));
+
+        // Directory scans report unreadable class files too.
+        let dir_res = scan_classpath(&[dir.path().to_path_buf()]).unwrap();
+        assert_eq!(dir_res.invalid_classes.len(), 1);
+        assert!(dir_res.invalid_classes[0].origin.ends_with("Garbage.class"));
+    }
+
+    #[test]
+    fn validate_classpath_entries_rejects_missing_and_unsupported_paths() {
+        let dir = TempDir::new().unwrap();
+        let txt = dir.path().join("notes.txt");
+        fs::write(&txt, b"x").unwrap();
+        let cls = dir.path().join("A.class");
+        fs::write(&cls, make_class_bytes("A", 61)).unwrap();
+
+        validate_classpath_entries(&[dir.path().to_path_buf(), cls]).unwrap();
+        let missing = dir.path().join("nope/classes");
+        let err = validate_classpath_entries(&[missing.clone()]).unwrap_err().to_string();
+        assert!(err.contains("does not exist") && err.contains(&missing.display().to_string()));
+        let err = validate_classpath_entries(&[txt.clone()]).unwrap_err().to_string();
+        assert!(err.contains("notes.txt") && err.contains("not a directory"));
+        assert!(validate_classpath_entries(&[]).is_err());
     }
 }

@@ -27,10 +27,11 @@ public class RewindArrayBlockingQueue<E> extends ArrayBlockingQueue<E> {
     public RewindArrayBlockingQueue(int capacity, boolean fair) {
         super(capacity, fair);
         this.capacity = capacity;
-        this.lock = new RewindReentrantLock(fair, true);
+        // A2:JMM-11: no HB through the bookkeeping lock; per-element publication lives in HbDeque.
+        this.lock = new RewindReentrantLock(fair, true, false);
         this.notEmpty = lock.newCondition();
         this.notFull = lock.newCondition();
-        this.items = new ArrayDeque<>(Math.min(capacity, 64));
+        this.items = new ElementHb.HbDeque<>(Math.min(capacity, 64));
     }
 
     public RewindArrayBlockingQueue(int capacity, boolean fair, Collection<? extends E> c) {

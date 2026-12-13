@@ -177,6 +177,23 @@ public final class RewindHttpServerSupport {
         rethrowIoOrUnchecked(t);
     }
 
+    /** Work reached a bridge that is shut down or whose worker is gone (A2:NET-12). */
+    static final class BridgeStoppedException extends java.util.concurrent.RejectedExecutionException {
+        private static final long serialVersionUID = 1L;
+
+        BridgeStoppedException() {
+            super("rewind HTTP bridge is shut down");
+        }
+    }
+
+    /**
+     * Bridged work whose submitter must learn when it will never run: the bridge stopped before the
+     * worker reached it, or the delegate executor rejected it (A2:NET-12, A2:NET-13).
+     */
+    abstract static class BridgeTask implements Runnable {
+        abstract void reject(Throwable cause);
+    }
+
     /**
      * Cooperative Executor bridging {@code HttpServer}'s unmanaged {@code "HTTP-Dispatcher"}
      * onto a pre-spawned managed {@link RewindThread} using only a real JDK {@link ReentrantLock}
@@ -190,6 +207,10 @@ public final class RewindHttpServerSupport {
         private final RewindScheduler session;
         private volatile boolean stopped = false;
         private volatile RewindThread workerThread;
+        // Guarded by bridgeLock: whether a worker was started, and whether it has left its loop for good.
+        // Every accepted task is run by the worker or rejected exactly once (A2:NET-12).
+        private boolean workerStarted = false;
+        private boolean workerRetired = false;
 
         RewindHttpBridgeExecutor(RewindScheduler session, Executor delegate, String workerName) {
             this.session = session;
@@ -200,11 +221,22 @@ public final class RewindHttpServerSupport {
 
         void startWorkerOnManagedThread() {
             RewindThread wt = this.workerThread;
-            if (wt != null && wt.getState() == Thread.State.NEW) {
-                wt.start();
+            bridgeLock.lock();
+            try {
+                if (stopped || workerStarted || wt == null || wt.getState() != Thread.State.NEW) {
+                    return;
+                }
+                workerStarted = true;
+            } finally {
+                bridgeLock.unlock();
             }
+            // Started outside bridgeLock: thread start is a scheduling point.
+            wt.start();
         }
 
+        /**
+         * Accepts the task or throws {@link BridgeStoppedException}; accepted tasks are never dropped silently.
+         */
         @Override
         public void execute(Runnable command) {
             if (command == null) {
@@ -213,7 +245,7 @@ public final class RewindHttpServerSupport {
             bridgeLock.lock();
             try {
                 if (stopped) {
-                    return;
+                    throw new BridgeStoppedException();
                 }
                 taskQueue.addLast(command);
                 enqueueSeq.incrementAndGet();
@@ -225,52 +257,109 @@ public final class RewindHttpServerSupport {
 
         private void workerLoop() {
             boolean waitedForThisTask = false;
-            while (!stopped && RewindScheduler.isActive()) {
-                Runnable next;
-                long seenSeq;
-                bridgeLock.lock();
-                try {
-                    next = taskQueue.pollFirst();
-                    if (next == null) {
-                        if (stopped) {
-                            return;
+            try {
+                // Keeps draining after shutdown(): work accepted before the stop still runs here.
+                while (RewindScheduler.isActive()) {
+                    Runnable next;
+                    long seenSeq;
+                    bridgeLock.lock();
+                    try {
+                        next = taskQueue.pollFirst();
+                        if (next == null) {
+                            if (stopped) {
+                                return;
+                            }
+                            seenSeq = enqueueSeq.get();
+                        } else {
+                            seenSeq = -1L;
                         }
-                        seenSeq = enqueueSeq.get();
-                    } else {
-                        seenSeq = -1L;
+                    } finally {
+                        bridgeLock.unlock();
                     }
-                } finally {
-                    bridgeLock.unlock();
-                }
-                if (next == null) {
-                    waitedForThisTask = session.awaitHttpExchange(enqueueSeq, seenSeq, "httpserver.accept");
-                    continue;
-                }
-                if (!waitedForThisTask) {
-                    session.recordHttpExchangeAcceptStep("httpserver.accept");
-                }
-                waitedForThisTask = false;
-                try {
-                    if (delegate != null) {
+                    if (next == null) {
+                        waitedForThisTask = session.awaitHttpExchange(enqueueSeq, seenSeq, "httpserver.accept");
+                        continue;
+                    }
+                    if (!waitedForThisTask) {
+                        session.recordHttpExchangeAcceptStep("httpserver.accept");
+                    }
+                    waitedForThisTask = false;
+                    if (delegate == null) {
+                        try {
+                            next.run();
+                        } catch (RewindAbortError abort) {
+                            throw abort;
+                        } catch (Throwable ignored) {
+                            // A failing raw task behaves as on any executor thread; BridgeTasks settle their own promise.
+                        }
+                        continue;
+                    }
+                    try {
                         delegate.execute(next);
-                    } else {
-                        next.run();
+                    } catch (Throwable rejected) {
+                        // A2:NET-13: hand the delegate's rejection to the waiting submitter. A raw ServerImpl
+                        // exchange cannot be closed from here (jdk.httpserver internals); server.stop() closes it.
+                        if (next instanceof BridgeTask) {
+                            ((BridgeTask) next).reject(rejected);
+                        }
+                        if (rejected instanceof RewindAbortError) {
+                            throw (RewindAbortError) rejected;
+                        }
                     }
-                } catch (RewindAbortError abort) {
-                    throw abort;
-                } catch (Throwable ignored) {
+                }
+            } finally {
+                retireWorker();
+            }
+        }
+
+        private void retireWorker() {
+            List<Runnable> orphaned;
+            bridgeLock.lock();
+            try {
+                stopped = true;
+                workerRetired = true;
+                orphaned = drainLocked();
+            } finally {
+                bridgeLock.unlock();
+            }
+            rejectAll(orphaned);
+        }
+
+        private List<Runnable> drainLocked() {
+            List<Runnable> out = new ArrayList<>(taskQueue);
+            taskQueue.clear();
+            return out;
+        }
+
+        private static void rejectAll(List<Runnable> tasks) {
+            if (tasks == null) {
+                return;
+            }
+            for (Runnable r : tasks) {
+                if (r instanceof BridgeTask) {
+                    try {
+                        ((BridgeTask) r).reject(new BridgeStoppedException());
+                    } catch (Throwable ignored) {
+                        // keep settling the remaining tasks
+                    }
                 }
             }
         }
 
         void shutdown() {
+            List<Runnable> orphaned = null;
             bridgeLock.lock();
             try {
                 stopped = true;
                 enqueueSeq.incrementAndGet();
+                if (!workerStarted || workerRetired) {
+                    // No worker will ever drain the queue: settle every accepted task now.
+                    orphaned = drainLocked();
+                }
             } finally {
                 bridgeLock.unlock();
             }
+            rejectAll(orphaned);
             session.onHttpExchangeEnqueued(workerThread);
         }
 
@@ -334,7 +423,23 @@ public final class RewindHttpServerSupport {
         if (exec == null || exec.session != sched || exec.stopped) {
             return false;
         }
-        exec.execute(task);
+        final Runnable bridged = task;
+        try {
+            exec.execute(new BridgeTask() {
+                @Override
+                public void run() {
+                    bridged.run();
+                }
+
+                @Override
+                void reject(Throwable cause) {
+                    // Same fallback the caller takes when no bridge is available.
+                    java.util.concurrent.ForkJoinPool.commonPool().execute(bridged);
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException stoppedRace) {
+            return false;
+        }
         return true;
     }
 
@@ -711,17 +816,39 @@ public final class RewindHttpServerSupport {
                         : asyncBridgeExecutor;
                 if (bridge != null && !bridge.stopped && bridge.session == sched) {
                     final CompletableFuture<Object> done = new CompletableFuture<>();
-                    bridge.execute(() -> {
-                        try {
-                            done.complete(invokeReflect(method, delegate, args));
-                        } catch (Throwable t) {
-                            done.completeExceptionally(t);
-                        }
-                    });
+                    try {
+                        bridge.execute(new BridgeTask() {
+                            @Override
+                            public void run() {
+                                try {
+                                    done.complete(invokeReflect(method, delegate, args));
+                                } catch (Throwable t) {
+                                    done.completeExceptionally(t);
+                                    if (t instanceof RewindAbortError) {
+                                        throw (RewindAbortError) t;
+                                    }
+                                }
+                            }
+
+                            @Override
+                            void reject(Throwable cause) {
+                                done.completeExceptionally(cause);
+                            }
+                        });
+                    } catch (BridgeStoppedException stoppedRace) {
+                        // Shutdown won the race with the stopped check above: same as a stopped bridge.
+                        return invokeReflect(method, delegate, args);
+                    }
                     try {
                         return done.get();
                     } catch (ExecutionException ee) {
-                        throw ee.getCause() != null ? ee.getCause() : ee;
+                        Throwable cause = ee.getCause();
+                        if (cause instanceof BridgeStoppedException) {
+                            // Queued but never reached by the worker before shutdown (A2:NET-12).
+                            return invokeReflect(method, delegate, args);
+                        }
+                        // Includes the delegate executor's rejection (A2:NET-13): ServerImpl closes the exchange.
+                        throw cause != null ? cause : ee;
                     }
                 }
                 return invokeReflect(method, delegate, args);

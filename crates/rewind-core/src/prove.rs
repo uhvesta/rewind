@@ -119,6 +119,56 @@ pub struct BranchPointsFile {
     pub schema_version: String,
     #[serde(default, alias = "branchPoints")]
     pub points: Vec<BranchPoint>,
+    /// Number of decisions the worker saw; workers keep only the newest 5,000 points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_branch_points: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+}
+
+impl Default for BranchPointsFile {
+    fn default() -> Self {
+        Self {
+            schema_version: default_branch_points_schema_version(),
+            points: Vec::new(),
+            total_branch_points: None,
+            truncated: None,
+        }
+    }
+}
+
+impl BranchPointsFile {
+    /// `Ok` only when this manifest provably lists every decision of its run: supported schema,
+    /// `truncated == false` and `totalBranchPoints` equal to the number of listed points.
+    pub fn completeness(&self) -> std::result::Result<(), String> {
+        let listed = self.points.len() as u64;
+        if self.schema_version != BRANCH_POINTS_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported decision manifest schema {:?} (expected {BRANCH_POINTS_SCHEMA_VERSION})",
+                self.schema_version
+            ));
+        }
+        if self.truncated == Some(true) {
+            let total = self
+                .total_branch_points
+                .map_or_else(|| "unknown".to_string(), |t| t.to_string());
+            return Err(format!(
+                "decision manifest truncated: {listed} of {total} branch points recorded"
+            ));
+        }
+        let Some(total) = self.total_branch_points else {
+            return Err("decision manifest lacks totalBranchPoints (legacy or empty manifest)".to_string());
+        };
+        if self.truncated.is_none() {
+            return Err("decision manifest lacks the truncated flag".to_string());
+        }
+        if total != listed {
+            return Err(format!(
+                "decision manifest inconsistent: totalBranchPoints={total} but {listed} listed"
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -862,19 +912,44 @@ pub fn expected_signature_matches_run(
         .map(|s| s.matches_run(rec))
 }
 
-fn matches_expected_signature_for_candidate(
+/// `candidate` is the same failure as `original`: equal [`crate::evidence::FailureFingerprint`]
+/// (status, failure kind, exception type, site) and, when an expected signature is configured,
+/// it matches that signature too (strict: a configured signature is never switched off).
+fn is_same_failure(
     expected_signature: Option<&ExpectedSignature>,
-    orig_fail: &RunRecord,
-    cand: &RunRecord,
+    original: &RunRecord,
+    candidate: &RunRecord,
 ) -> bool {
-    let Some(sig) = expected_signature.filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    if sig.matches_run(orig_fail) {
-        sig.matches_run(cand)
-    } else {
-        true
+    crate::evidence::failure_identity_matches(original, candidate)
+        && expected_signature_matches_run(expected_signature, candidate) != Some(false)
+}
+
+/// INCONCLUSIVE `signature_mismatch` (0 probes) when a configured expected signature does not
+/// match the original failing run: that run is not evidence of the expected failure.
+fn signature_mismatch_proof(fail_rec: &RunRecord, config: &ProveConfig) -> Option<CausalProof> {
+    if expected_signature_matches_run(config.expected_signature.as_ref(), fail_rec) != Some(false) {
+        return None;
     }
+    let mut bd = OutcomeBreakdown::default();
+    bd.add_outcome(classify_outcome(fail_rec));
+    let mut proof = build_inconclusive_proof(
+        "signature_mismatch",
+        format!(
+            "Run '{}' does not match the configured expected failure signature, so it is not evidence of that failure; no probes were run. Prove a run that shows the expected failure, or correct the signature.",
+            fail_rec.run_id
+        ),
+        Some(fail_rec.run_id.clone()),
+        Some(fail_rec.target.clone()),
+        Some(fail_rec.seed),
+        0,
+    );
+    proof.outcome_breakdown = bd;
+    let req = build_request_from_record(fail_rec, config);
+    Some(
+        proof
+            .with_replay_metadata(&req, Some(fail_rec))
+            .with_signature_match(config.expected_signature.as_ref(), Some(fail_rec)),
+    )
 }
 
 /// Configuration for schedule, perturbation, and environment causal proof search.
@@ -1049,6 +1124,13 @@ fn check_non_provable_outcome(fail_rec: &RunRecord, context_label: &str) -> Opti
                 fail_rec.run_id
             ),
         ),
+        OutcomeClass::StepBudgetExhausted => (
+            "step_budget_exhausted",
+            format!(
+                "Run '{}' exhausted the step budget (--max-steps {}); it is censored, not a product failure, so {context_label} cannot be constructed.",
+                fail_rec.run_id, fail_rec.max_steps
+            ),
+        ),
         _ if !fail_rec.is_replayable() => (
             "non_replayable",
             format!(
@@ -1071,6 +1153,11 @@ fn check_non_provable_outcome(fail_rec: &RunRecord, context_label: &str) -> Opti
                 fail_rec.run_id, outcome
             ),
         ),
+        // Scheduler deadlock / virtual-time timeout inside the target: the agent's
+        // `firstBlocker` echo of the abort is not a setup blocker, so attempt the proof.
+        OutcomeClass::TargetFailure if crate::schema::is_schedule_verdict_failure(fail_rec) => {
+            return None;
+        }
         OutcomeClass::TargetFailure => {
             if let Some(ref blocker) = fail_rec.first_blocker {
                 let mut parts = Vec::new();
@@ -1266,24 +1353,54 @@ fn build_request_from_record(rec: &RunRecord, cfg: &ProveConfig) -> RunRequest {
     }
 }
 
-fn is_matching_failure(orig_status: RunStatus, cand_status: RunStatus) -> bool {
-    match orig_status {
-        RunStatus::Divergence => cand_status == RunStatus::Divergence,
-        RunStatus::Error => !cand_status.is_pass() && cand_status != RunStatus::Divergence,
-        _ => {
-            !cand_status.is_pass()
-                && cand_status != RunStatus::Divergence
-                && cand_status != RunStatus::Error
-        }
-    }
-}
-
 fn read_events_or_empty(run_dir: &Path) -> Result<Vec<CanonicalEvent>> {
     let path = run_dir.join("events.jsonl");
     if !path.is_file() {
         return Ok(Vec::new());
     }
     Ok(read_and_validate_events(&path)?.0)
+}
+
+/// Why `replay` is not an identical re-execution of `original`, or `None` when it is. Identical
+/// means: no divergence, the same status, the same NON-EMPTY event hash (two empty traces prove
+/// nothing) and, for a failing run, the same failure identity.
+fn replay_mismatch(original: &RunRecord, replay: &RunRecord) -> Option<String> {
+    if replay.status == RunStatus::Divergence {
+        let why = replay
+            .failure
+            .as_ref()
+            .map(|f| f.message.as_str())
+            .unwrap_or("replay divergence");
+        return Some(format!("the replay diverged ({why})"));
+    }
+    if replay.status != original.status {
+        return Some(format!(
+            "the replay ended with status {} instead of {}",
+            replay.status, original.status
+        ));
+    }
+    let empty_trace = crate::events::compute_event_hash(b"");
+    if original.event_hash.trim().is_empty() || original.event_hash == empty_trace {
+        return Some("the original run has no recorded trace (empty event hash)".to_string());
+    }
+    if replay.event_hash != original.event_hash {
+        return Some(format!(
+            "the replay's event hash {:?} differs from the original's {:?}",
+            replay.event_hash, original.event_hash
+        ));
+    }
+    let same_failure = match (
+        crate::evidence::FailureFingerprint::of(replay),
+        crate::evidence::FailureFingerprint::of(original),
+    ) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.matches(&b),
+        _ => false,
+    };
+    if !same_failure {
+        return Some("the replay failed with a different failure identity".to_string());
+    }
+    None
 }
 
 fn replay_run_and_verify(
@@ -1293,6 +1410,28 @@ fn replay_run_and_verify(
     base_req: &RunRequest,
     probes_executed: &mut usize,
     guard: Option<&ProveProbeGuard<'_>>,
+) -> Result<bool> {
+    replay_run_and_verify_counted(
+        store,
+        adapter,
+        target_rec,
+        base_req,
+        probes_executed,
+        guard,
+        &mut OutcomeBreakdown::default(),
+    )
+}
+
+/// [`replay_run_and_verify`] that also records the replay's outcome in `outcome_breakdown`, so
+/// every executed run of a proof is in its outcome ledger exactly once.
+fn replay_run_and_verify_counted(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    target_rec: &RunRecord,
+    base_req: &RunRequest,
+    probes_executed: &mut usize,
+    guard: Option<&ProveProbeGuard<'_>>,
+    outcome_breakdown: &mut OutcomeBreakdown,
 ) -> Result<bool> {
     if guard.is_some_and(|g| *probes_executed >= g.max_probes) {
         return Ok(false);
@@ -1314,9 +1453,8 @@ fn replay_run_and_verify(
 
     *probes_executed += 1;
     let replay_rec = execute_single_run(store, adapter, &replay_req)?;
-    let identical = replay_rec.status != RunStatus::Divergence
-        && replay_rec.status == target_rec.status
-        && replay_rec.event_hash == target_rec.event_hash;
+    outcome_breakdown.add_outcome(classify_outcome(&replay_rec));
+    let identical = replay_mismatch(target_rec, &replay_rec).is_none();
     if let Some(g) = guard {
         g.track_and_discard(replay_rec.run_id);
     } else {
@@ -1326,92 +1464,97 @@ fn replay_run_and_verify(
 }
 
 pub(crate) fn parse_branch_points_file(path: &Path) -> Result<Vec<BranchPoint>> {
+    Ok(read_branch_points_manifest(path)?.points)
+}
+
+/// Read `branch_points.json` with its completeness metadata. A legacy bare array parses with
+/// `total_branch_points` and `truncated` both `None` (so `completeness()` rejects it).
+pub(crate) fn read_branch_points_manifest(path: &Path) -> Result<BranchPointsFile> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     if let Ok(file) = serde_json::from_str::<BranchPointsFile>(&text) {
-        return Ok(file.points);
+        return Ok(file);
     }
     let points: Vec<BranchPoint> = serde_json::from_str(&text)
         .with_context(|| format!("failed to parse branch points in {}", path.display()))?;
-    Ok(points)
+    Ok(BranchPointsFile { points, ..Default::default() })
 }
 
 fn extract_flipped_order(
     pass_events: &[CanonicalEvent],
     fail_events: &[CanonicalEvent],
     pivot_step: u64,
-    pivot_pass_ev: Option<&CanonicalEvent>,
-    pivot_fail_ev: Option<&CanonicalEvent>,
+    _pivot_pass_ev: Option<&CanonicalEvent>,
+    _pivot_fail_ev: Option<&CanonicalEvent>,
 ) -> Option<FlippedOrder> {
-    let pass_tail: Vec<&CanonicalEvent> = pass_events
-        .iter()
-        .filter(|e| e.step >= pivot_step && !matches!(e.kind, EventKind::RunEnd))
-        .collect();
-    let fail_tail: Vec<&CanonicalEvent> = fail_events
-        .iter()
-        .filter(|e| e.step >= pivot_step && !matches!(e.kind, EventKind::RunEnd))
-        .collect();
+    // A flip is reported only for two stable operation occurrences present in BOTH twins. Occurrence key =
+    // (tid, kind, op, loc, res, n), n = ordinal of that tuple within its whole trace (prefixes are identical, so
+    // ordinals line up). Nothing is ever fabricated from the pivot events.
+    const WINDOW_PER_RESOURCE: usize = 512;
+    type Occ<'a> = (&'a str, EventKind, &'a str, &'a str, usize);
 
-    // Look for two events on the same non-empty shared resource whose thread order inverted.
-    let mut resources: BTreeSet<&str> = BTreeSet::new();
-    for ev in &fail_tail {
-        if !ev.res.is_empty() {
-            resources.insert(ev.res.as_str());
+    /// Tail events (step >= pivot, non-empty tid/res, no RunStart/RunEnd) grouped by resource, each with its
+    /// occurrence key (res implied by the group) and trace position; at most WINDOW_PER_RESOURCE per resource.
+    fn index_tail(events: &[CanonicalEvent], pivot_step: u64) -> HashMap<&str, Vec<(Occ<'_>, usize)>> {
+        let mut ordinals: HashMap<(&str, EventKind, &str, &str, &str), usize> = HashMap::new();
+        let mut by_res: HashMap<&str, Vec<(Occ<'_>, usize)>> = HashMap::new();
+        for (pos, ev) in events.iter().enumerate() {
+            let n = ordinals
+                .entry((ev.tid.as_str(), ev.kind, ev.op.as_str(), ev.loc.as_str(), ev.res.as_str()))
+                .and_modify(|c| *c += 1)
+                .or_insert(1);
+            let n = *n;
+            if ev.step < pivot_step
+                || ev.res.is_empty()
+                || ev.tid.is_empty()
+                || matches!(ev.kind, EventKind::RunStart | EventKind::RunEnd)
+            {
+                continue;
+            }
+            let slot = by_res.entry(ev.res.as_str()).or_default();
+            if slot.len() < WINDOW_PER_RESOURCE {
+                slot.push(((ev.tid.as_str(), ev.kind, ev.op.as_str(), ev.loc.as_str(), n), pos));
+            }
         }
+        by_res
     }
-    for res in resources {
-        let fail_res: Vec<&&CanonicalEvent> = fail_tail
-            .iter()
-            .filter(|e| e.res == res && !e.tid.is_empty())
-            .collect();
-        let pass_res: Vec<&&CanonicalEvent> = pass_tail
-            .iter()
-            .filter(|e| e.res == res && !e.tid.is_empty())
-            .collect();
-        if fail_res.len() < 2 || pass_res.len() < 2 {
+
+    let fail_idx = index_tail(fail_events, pivot_step);
+    let pass_idx = index_tail(pass_events, pivot_step);
+    // Best flip so far: (fail position of b, fail position of a, resource).
+    let mut best: Option<(usize, usize, &str)> = None;
+    for (res, fail_list) in &fail_idx {
+        let Some(pass_list) = pass_idx.get(res) else {
             continue;
-        }
-        for i in 0..fail_res.len() {
-            for j in (i + 1)..fail_res.len() {
-                let f1 = fail_res[i];
-                let f2 = fail_res[j];
-                if f1.tid == f2.tid {
+        };
+        let pass_pos: HashMap<Occ<'_>, usize> = pass_list.iter().copied().collect();
+        let common: Vec<(Occ<'_>, usize, usize)> = fail_list
+            .iter()
+            .filter_map(|&(k, fp)| pass_pos.get(&k).map(|&pp| (k, fp, pp)))
+            .collect();
+        'scan: for j in 1..common.len() {
+            let (kb, fb, pb) = common[j];
+            if best.is_some_and(|(bb, _, _)| fb > bb) {
+                break;
+            }
+            for &(ka, fa, pa) in &common[..j] {
+                let both_reads = ka.1 == EventKind::MemRead && kb.1 == EventKind::MemRead;
+                if ka.0 == kb.0 || both_reads || pb > pa {
                     continue;
                 }
-                let p_pos_2 = pass_res.iter().position(|e| e.tid == f2.tid);
-                let p_pos_1 = pass_res.iter().position(|e| e.tid == f1.tid);
-                if let (Some(i2), Some(i1)) = (p_pos_2, p_pos_1) {
-                    if i2 < i1 {
-                        return Some(FlippedOrder {
-                            first_event: format_event_summary(f1),
-                            second_event: format_event_summary(f2),
-                            shared_resource: res.to_string(),
-                        });
-                    }
+                // a before b in the fail twin, b before a in the pass twin.
+                if !best.is_some_and(|(bb, ba, _)| (bb, ba) <= (fb, fa)) {
+                    best = Some((fb, fa, *res));
                 }
+                break 'scan;
             }
         }
     }
-
-    match (pivot_fail_ev, pivot_pass_ev) {
-        (Some(fe), Some(pe)) => {
-            let shared_resource = if !fe.res.is_empty() && fe.res == pe.res {
-                fe.res.clone()
-            } else if !fe.res.is_empty() {
-                fe.res.clone()
-            } else if !pe.res.is_empty() {
-                pe.res.clone()
-            } else {
-                "scheduler".to_string()
-            };
-            Some(FlippedOrder {
-                first_event: format_event_summary(fe),
-                second_event: format_event_summary(pe),
-                shared_resource,
-            })
-        }
-        _ => None,
-    }
+    best.map(|(fb, fa, res)| FlippedOrder {
+        first_event: format_event_summary(&fail_events[fa]),
+        second_event: format_event_summary(&fail_events[fb]),
+        shared_resource: res.to_string(),
+    })
 }
 
 fn build_minimal_events_diff(
@@ -1530,9 +1673,63 @@ fn build_pass_fork_request(
     pass_req
 }
 
-/// Verify a `TargetPass` candidate `cand_pass` by probing the corresponding `cand_fail`
-/// (re-using `fail_rec` when `max_probes` is reached or the failure does not match),
-/// checking strict prefix identity, and running cold `replay_run_and_verify` on both twins.
+/// Probes a candidate needs before it can become a witness: the candidate itself, its negative
+/// control, and one cold replay of each twin.
+const CANDIDATE_PROBE_COST: usize = 4;
+/// Probes that must remain after a passing candidate to verify it (control + 2 replays).
+const CANDIDATE_VERIFY_COST: usize = CANDIDATE_PROBE_COST - 1;
+
+/// Rejection reasons that, when they are the only reason seen, become the INCONCLUSIVE cause.
+const SINGLE_REASON_CAUSES: [&str; 4] = [
+    "control_passed",
+    "incidental_failure",
+    "forced_choice_not_observed",
+    "control_invalid",
+];
+
+/// Why passing schedule candidates were not accepted as witnesses, tallied per reason, and
+/// whether the probe budget stopped the search with candidates left.
+#[derive(Debug, Default)]
+struct CandidateRejections {
+    counts: BTreeMap<&'static str, usize>,
+    budget_stopped: bool,
+}
+
+impl CandidateRejections {
+    fn reject(&mut self, reason: &'static str) {
+        *self.counts.entry(reason).or_default() += 1;
+    }
+
+    /// `reason=count` pairs, e.g. `control_passed=2, incidental_failure=1`.
+    fn summary(&self) -> String {
+        self.counts
+            .iter()
+            .map(|(reason, n)| format!("{reason}={n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The INCONCLUSIVE cause when no witness was found, if candidate verification decides it:
+    /// `probe_budget_exhausted` when the budget stopped the search, the single shared rejection
+    /// reason when there is exactly one, else `passing_candidates_unverified`.
+    fn inconclusive_cause(&self) -> Option<&'static str> {
+        if self.budget_stopped {
+            return Some("probe_budget_exhausted");
+        }
+        let mut reasons = self.counts.keys();
+        match (reasons.next(), reasons.next()) {
+            (None, _) => None,
+            (Some(&only), None) if SINGLE_REASON_CAUSES.contains(&only) => Some(only),
+            _ => Some("passing_candidates_unverified"),
+        }
+    }
+}
+
+/// Verify an evidence-eligible passing candidate `cand_pass` (alternative `alt_tid` forced at
+/// branch point `bp`). The negative control - the same request with only `forced_tid` set back to
+/// `bp.chosen_tid` - is always executed and must be an eligible failing twin with the original
+/// failure's identity; it becomes the fail twin (the original run is never substituted). Then
+/// strict prefix identity and cold replays of both twins. Rejections are tallied in `rejections`.
 #[allow(clippy::too_many_arguments)]
 fn verify_passing_candidate(
     store: &RunStore,
@@ -1550,102 +1747,140 @@ fn verify_passing_candidate(
     probes_executed: &mut usize,
     outcome_breakdown: &mut OutcomeBreakdown,
     warm_run_idx: &mut usize,
+    rejections: &mut CandidateRejections,
 ) -> Result<Option<ScheduleWitness>> {
+    use crate::evidence::{is_evidence_eligible, read_decision_receipt, EvidenceRole};
+
     let k = bp.step;
+    if !is_evidence_eligible(&cand_pass, EvidenceRole::PassingTwin) {
+        guard.discard(&cand_pass.run_id);
+        return Ok(None);
+    }
+    // Decision receipts: a forced-choice request is not evidence (workers silently ignore a
+    // forced thread that is not runnable). The twin's own schedule.bin must show `tid` scheduled
+    // at decision `k`, after exactly the original run's decision prefix.
+    let pass_dir = store.root().join(&cand_pass.run_id);
+    let parent_receipt =
+        read_decision_receipt(&store.root().join(&fail_rec.run_id), k).ok().flatten();
+    let receipt_matches = |dir: &Path, tid: u32| -> bool {
+        match (&parent_receipt, read_decision_receipt(dir, k).ok().flatten()) {
+            (Some(parent), Some(r)) => {
+                r.observed_tid == tid && r.prefix_digest == parent.prefix_digest
+            }
+            _ => false,
+        }
+    };
+    if !receipt_matches(&pass_dir, alt_tid) {
+        rejections.reject("forced_choice_not_observed");
+        guard.discard(&cand_pass.run_id);
+        return Ok(None);
+    }
+    // The control and both cold replays must fit in the budget; never verify on credit.
+    if *probes_executed + CANDIDATE_VERIFY_COST > max_probes {
+        guard.discard(&cand_pass.run_id);
+        rejections.budget_stopped = true;
+        return Ok(None);
+    }
     let mut fail_req = pass_req.clone();
     fail_req.forced_tid = Some(bp.chosen_tid);
-    let cand_fail = if *probes_executed < max_probes {
-        *probes_executed += 1;
-        let run_idx = *warm_run_idx;
-        *warm_run_idx += 1;
-        let probed_fail =
-            execute_run_with_optional_warm_pool(store, adapter, &fail_req, run_idx, warm_pool)?;
-        guard.track(probed_fail.run_id.clone());
-        outcome_breakdown.add_outcome(classify_outcome(&probed_fail));
-        if classify_outcome(&probed_fail) == OutcomeClass::TargetFailure
-            && is_matching_failure(fail_rec.status, probed_fail.status)
-            && matches_expected_signature_for_candidate(expected_signature, fail_rec, &probed_fail)
-        {
-            probed_fail
-        } else {
-            guard.discard(&probed_fail.run_id);
-            fail_rec.clone()
-        }
+    *probes_executed += 1;
+    let run_idx = *warm_run_idx;
+    *warm_run_idx += 1;
+    let cand_fail =
+        execute_run_with_optional_warm_pool(store, adapter, &fail_req, run_idx, warm_pool)?;
+    guard.track(cand_fail.run_id.clone());
+    outcome_breakdown.add_outcome(classify_outcome(&cand_fail));
+    let control_rejection = if is_evidence_eligible(&cand_fail, EvidenceRole::PassingTwin) {
+        Some("control_passed")
+    } else if !is_evidence_eligible(&cand_fail, EvidenceRole::FailingTwin) {
+        Some("control_invalid")
+    } else if !is_same_failure(expected_signature, fail_rec, &cand_fail) {
+        Some("incidental_failure")
+    } else if !receipt_matches(&store.root().join(&cand_fail.run_id), bp.chosen_tid) {
+        Some("forced_choice_not_observed")
     } else {
-        fail_rec.clone()
+        None
     };
-    let fail_is_original = cand_fail.run_id == fail_rec.run_id;
+    if let Some(reason) = control_rejection {
+        rejections.reject(reason);
+        guard.discard(&cand_pass.run_id);
+        guard.discard(&cand_fail.run_id);
+        return Ok(None);
+    }
 
-    let pass_dir = store.root().join(&cand_pass.run_id);
     let fail_twin_dir = store.root().join(&cand_fail.run_id);
-    let pass_events = read_events_or_empty(&pass_dir)?;
-    let fail_events = read_events_or_empty(&fail_twin_dir)?;
+    // Both twins must have recorded a non-empty trace; two missing/empty traces prove nothing.
+    let read_twin_events = |dir: &Path| -> Result<Vec<CanonicalEvent>> {
+        let path = dir.join("events.jsonl");
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        Ok(read_and_validate_events(&path)?.0)
+    };
+    let pass_events = read_twin_events(&pass_dir)?;
+    let fail_events = read_twin_events(&fail_twin_dir)?;
+    if pass_events.is_empty() || fail_events.is_empty() {
+        rejections.reject("twin_events_missing");
+        guard.discard(&cand_pass.run_id);
+        guard.discard(&cand_fail.run_id);
+        return Ok(None);
+    }
 
     let pass_prefix: Vec<CanonicalEvent> =
         pass_events.iter().filter(|e| e.step < k).cloned().collect();
     let fail_prefix: Vec<CanonicalEvent> =
         fail_events.iter().filter(|e| e.step < k).cloned().collect();
-    let prefix_identical = serialize_events(&pass_prefix)? == serialize_events(&fail_prefix)?;
+    let prefix_identical = !pass_prefix.is_empty()
+        && serialize_events(&pass_prefix)? == serialize_events(&fail_prefix)?;
     if !prefix_identical {
+        rejections.reject("prefix_mismatch");
         guard.discard(&cand_pass.run_id);
-        if !fail_is_original {
-            guard.discard(&cand_fail.run_id);
-        }
+        guard.discard(&cand_fail.run_id);
         return Ok(None);
     }
 
-    let pass_replayed_identical = replay_run_and_verify(
+    let pass_replayed_identical = replay_run_and_verify_counted(
         store,
         adapter,
         &cand_pass,
         pass_req,
         probes_executed,
         Some(guard),
+        outcome_breakdown,
     )?;
-    let fail_replayed_identical = replay_run_and_verify(
+    let fail_replayed_identical = replay_run_and_verify_counted(
         store,
         adapter,
         &cand_fail,
         &fail_req,
         probes_executed,
         Some(guard),
+        outcome_breakdown,
     )?;
 
     if !pass_replayed_identical || !fail_replayed_identical {
+        rejections.reject("replay_mismatch");
         guard.discard(&cand_pass.run_id);
-        if !fail_is_original {
-            guard.discard(&cand_fail.run_id);
-        }
+        guard.discard(&cand_fail.run_id);
         return Ok(None);
     }
 
+    // Pivot labels come only from the scheduled thread's own first event at/after decision `k`
+    // (JVM labels it k+1, Python may label it k); empty when that thread emitted nothing - never
+    // another thread's event and never the branch point's yield location.
     let pass_tid_str = format!("T{alt_tid}");
     let fail_tid_str = format!("T{}", bp.chosen_tid);
     let pivot_pass_ev = pass_events
         .iter()
-        .find(|e| e.step == k && e.tid == pass_tid_str)
-        .or_else(|| pass_events.iter().find(|e| e.step >= k));
+        .find(|e| e.step >= k && e.tid == pass_tid_str);
     let pivot_fail_ev = fail_events
         .iter()
-        .find(|e| e.step == k && e.tid == fail_tid_str)
-        .or_else(|| fail_events.iter().find(|e| e.step >= k));
+        .find(|e| e.step >= k && e.tid == fail_tid_str);
 
-    let pass_loc = pivot_pass_ev
-        .map(|e| e.loc.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| bp.loc.clone());
-    let pass_op = pivot_pass_ev
-        .map(|e| e.op.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| bp.op.clone());
-    let fail_loc = pivot_fail_ev
-        .map(|e| e.loc.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| bp.loc.clone());
-    let fail_op = pivot_fail_ev
-        .map(|e| e.op.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| bp.op.clone());
+    let pass_loc = pivot_pass_ev.map(|e| e.loc.clone()).unwrap_or_default();
+    let pass_op = pivot_pass_ev.map(|e| e.op.clone()).unwrap_or_default();
+    let fail_loc = pivot_fail_ev.map(|e| e.loc.clone()).unwrap_or_default();
+    let fail_op = pivot_fail_ev.map(|e| e.op.clone()).unwrap_or_default();
 
     let pivot = ProofPivot {
         step: k,
@@ -1731,6 +1966,7 @@ fn search_linear_phase_parallel(
     probes_executed: &mut usize,
     outcome_breakdown: &mut OutcomeBreakdown,
     warm_run_idx: &mut usize,
+    rejections: &mut CandidateRejections,
 ) -> Result<bool> {
     let depth_candidates: Vec<u32> = if base_req.depth > 0 {
         vec![base_req.depth, 0]
@@ -1761,12 +1997,15 @@ fn search_linear_phase_parallel(
     }
 
     let mut offset = 0usize;
-    while offset < candidates.len() && *probes_executed < max_probes {
+    while offset < candidates.len() {
+        // A wave may only spend what leaves the first winner's control + 2 replays affordable,
+        // so a first-candidate win verifies with the same budget for jobs=1 and jobs=N.
         let remaining_budget = max_probes.saturating_sub(*probes_executed);
         let wave_len = effective_jobs
-            .min(remaining_budget)
+            .min(remaining_budget.saturating_sub(CANDIDATE_VERIFY_COST))
             .min(candidates.len() - offset);
         if wave_len == 0 {
+            rejections.budget_stopped = true;
             break;
         }
         let wave = &candidates[offset..offset + wave_len];
@@ -1836,7 +2075,10 @@ fn search_linear_phase_parallel(
                 guard.discard(&cand_pass.run_id);
                 continue;
             }
-            if classify_outcome(&cand_pass) != OutcomeClass::TargetPass {
+            if !crate::evidence::is_evidence_eligible(
+                &cand_pass,
+                crate::evidence::EvidenceRole::PassingTwin,
+            ) {
                 guard.discard(&cand_pass.run_id);
                 if cand.is_last_for_bp {
                     probed_cache.insert(cand.bp_idx, false);
@@ -1860,6 +2102,7 @@ fn search_linear_phase_parallel(
                 probes_executed,
                 outcome_breakdown,
                 warm_run_idx,
+                rejections,
             )? {
                 Some(witness) => {
                     probed_cache.insert(cand.bp_idx, true);
@@ -1906,6 +2149,10 @@ pub fn prove_schedule_causation(
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
+    if let Some(proof) = signature_mismatch_proof(&fail_rec, config) {
+        proof.write_proof_file(&proof_path)?;
+        return Ok(proof);
+    }
 
     let guard = ProveProbeGuard::new(store, config, &[&fail_rec.run_id]);
     let mut outcome_breakdown = OutcomeBreakdown::default();
@@ -1924,10 +2171,21 @@ pub fn prove_schedule_causation(
     let mut warm_run_idx = 0usize;
 
     // Step 2: Load or derive candidate branch points.
+    // `coverage_note`: a sentence appended to INCONCLUSIVE explanations when the candidate points
+    // may not list every decision, so "no witness" never reads as "every decision was tried".
+    let mut coverage_note = String::new();
+    let incomplete_note = |reason: String| {
+        format!(" The decision manifest is incomplete ({reason}), so earlier decisions were not searched.")
+    };
+    let inferred_note = " No decision manifest was recorded, so the candidate branch points were inferred from the trace and may not include every decision.";
     let bp_path = fail_dir.join("branch_points.json");
     let has_schedule = fail_dir.join("schedule.bin").is_file();
     let mut branch_points = if bp_path.is_file() {
-        parse_branch_points_file(&bp_path)?
+        let manifest = read_branch_points_manifest(&bp_path)?;
+        if let Err(reason) = manifest.completeness() {
+            coverage_note = incomplete_note(reason);
+        }
+        manifest.points
     } else if config.max_probes > 0 && config.record_branch_points && has_schedule {
         let mut replay_req = base_req.clone();
         replay_req.mode = RunMode::Replay {
@@ -1942,18 +2200,15 @@ pub fn prove_schedule_causation(
         outcome_breakdown.add_outcome(classify_outcome(&replay_rec));
         let replay_dir = store.root().join(&replay_rec.run_id);
 
-        if replay_rec.status == RunStatus::Divergence {
+        // Only a replay identical to the original (status, non-empty event hash, failure identity)
+        // may supply its recorded branch points; otherwise they describe another execution.
+        if let Some(what) = replay_mismatch(&fail_rec, &replay_rec) {
             guard.discard(&replay_rec.run_id);
             let mut proof = build_inconclusive_proof(
                 "non_deterministic_replay",
                 format!(
-                    "Replaying run '{}' to record branch points diverged ({}), indicating uncaptured non-determinism.",
+                    "Replaying run '{}' to record branch points did not reproduce it: {what}. This indicates uncaptured non-determinism, so the replay's branch points were not used.",
                     fail_rec.run_id,
-                    replay_rec
-                        .failure
-                        .as_ref()
-                        .map(|f| f.message.as_str())
-                        .unwrap_or("replay divergence")
                 ),
                 Some(fail_rec.run_id.clone()),
                 Some(fail_rec.target.clone()),
@@ -1969,8 +2224,13 @@ pub fn prove_schedule_causation(
 
         let replay_bp_path = replay_dir.join("branch_points.json");
         let pts = if replay_bp_path.is_file() {
-            parse_branch_points_file(&replay_bp_path)?
+            let manifest = read_branch_points_manifest(&replay_bp_path)?;
+            if let Err(reason) = manifest.completeness() {
+                coverage_note = incomplete_note(reason);
+            }
+            manifest.points
         } else {
+            coverage_note = inferred_note.to_string();
             let sched = Schedule::read_from_file(&fail_dir.join("schedule.bin")).ok();
             let events = read_events_or_empty(&fail_dir)?;
             derive_branch_points_from_trace(sched.as_ref(), &events)
@@ -1978,6 +2238,7 @@ pub fn prove_schedule_causation(
         guard.discard(&replay_rec.run_id);
         pts
     } else {
+        coverage_note = inferred_note.to_string();
         let sched_path = fail_dir.join("schedule.bin");
         let sched = if sched_path.is_file() {
             Schedule::read_from_file(&sched_path).ok()
@@ -2009,13 +2270,15 @@ pub fn prove_schedule_causation(
     // Step 3: Probe branch points from latest to earliest (tail scan + binary search when B.len() > 8).
     let mut probed_cache: HashMap<usize, bool> = HashMap::new();
     let mut best_witness: Option<ScheduleWitness> = None;
+    let mut rejections = CandidateRejections::default();
 
     let try_probe_idx = |idx: usize,
                          best_ref: &mut Option<ScheduleWitness>,
                          probed_cache: &mut HashMap<usize, bool>,
                          probes_executed: &mut usize,
                          outcome_breakdown: &mut OutcomeBreakdown,
-                         warm_run_idx: &mut usize|
+                         warm_run_idx: &mut usize,
+                         rejections: &mut CandidateRejections|
      -> Result<bool> {
         if let Some(&cached) = probed_cache.get(&idx) {
             return Ok(cached);
@@ -2031,7 +2294,9 @@ pub fn prove_schedule_causation(
 
         for &alt_tid in &bp.alternatives {
             for &probe_depth in &depth_candidates {
-                if *probes_executed >= config.max_probes {
+                // Launch a candidate only when it, its control and both replays fit.
+                if *probes_executed + CANDIDATE_PROBE_COST > config.max_probes {
+                    rejections.budget_stopped = true;
                     break;
                 }
                 let pass_req = build_pass_fork_request(
@@ -2055,7 +2320,10 @@ pub fn prove_schedule_causation(
                 )?;
                 guard.track(cand_pass.run_id.clone());
                 outcome_breakdown.add_outcome(classify_outcome(&cand_pass));
-                if classify_outcome(&cand_pass) != OutcomeClass::TargetPass {
+                if !crate::evidence::is_evidence_eligible(
+                    &cand_pass,
+                    crate::evidence::EvidenceRole::PassingTwin,
+                ) {
                     guard.discard(&cand_pass.run_id);
                     continue;
                 }
@@ -2076,6 +2344,7 @@ pub fn prove_schedule_causation(
                     probes_executed,
                     outcome_breakdown,
                     warm_run_idx,
+                    rejections,
                 )? {
                     accept_witness(best_ref, witness, &guard);
                     probed_cache.insert(idx, true);
@@ -2160,23 +2429,32 @@ pub fn prove_schedule_causation(
                 &mut probes_executed,
                 &mut outcome_breakdown,
                 &mut warm_run_idx,
+                &mut rejections,
             )?;
         } else {
             for idx in order {
-                if probes_executed >= config.max_probes
-                    || try_probe_idx(
-                        idx,
-                        &mut best_witness,
-                        &mut probed_cache,
-                        &mut probes_executed,
-                        &mut outcome_breakdown,
-                        &mut warm_run_idx,
-                    )?
-                {
+                if probed_cache.contains_key(&idx) {
+                    continue;
+                }
+                if probes_executed + CANDIDATE_PROBE_COST > config.max_probes {
+                    rejections.budget_stopped = true;
+                    break;
+                }
+                if try_probe_idx(
+                    idx,
+                    &mut best_witness,
+                    &mut probed_cache,
+                    &mut probes_executed,
+                    &mut outcome_breakdown,
+                    &mut warm_run_idx,
+                    &mut rejections,
+                )? {
                     break;
                 }
             }
         }
+    } else if !branch_points.is_empty() {
+        rejections.budget_stopped = true;
     }
 
     if let Some(w) = best_witness {
@@ -2248,12 +2526,7 @@ pub fn prove_schedule_causation(
         guard.track(det_rec.run_id.clone());
         outcome_breakdown.add_outcome(classify_outcome(&det_rec));
         if classify_outcome(&det_rec) == OutcomeClass::TargetFailure
-            && is_matching_failure(fail_rec.status, det_rec.status)
-            && matches_expected_signature_for_candidate(
-                config.expected_signature.as_ref(),
-                &fail_rec,
-                &det_rec,
-            )
+            && is_same_failure(config.expected_signature.as_ref(), &fail_rec, &det_rec)
         {
             let det_replayed = replay_run_and_verify(
                 store,
@@ -2309,7 +2582,33 @@ pub fn prove_schedule_causation(
         guard.discard(&det_rec.run_id);
     }
 
-    let (cause_kind, explanation) = if outcome_breakdown.target_pass > 0 {
+    let rejection_summary = if rejections.counts.is_empty() {
+        String::new()
+    } else {
+        format!(" Rejected passing candidates: {}.", rejections.summary())
+    };
+    let (cause_kind, explanation) = if let Some(cause) = rejections.inconclusive_cause() {
+        let reason = match cause {
+            "probe_budget_exhausted" => format!(
+                "the probe budget ({}) stopped the single-flip search with candidates left (a candidate is only probed when its negative control and both cold replays also fit)",
+                config.max_probes
+            ),
+            "control_passed" => "forcing the ORIGINAL choice under the same continuation also passed, so the forced switch is not what decides the outcome".to_string(),
+            "incidental_failure" => "the negative control failed with a different failure identity than the original run".to_string(),
+            "forced_choice_not_observed" => "the worker did not actually schedule the forced thread (decision receipt from schedule.bin)".to_string(),
+            "control_invalid" => "the negative control was not an eligible failing run".to_string(),
+            _ => "no passing candidate satisfied control, decision-receipt, prefix-identity and cold-replay verification".to_string(),
+        };
+        (
+            cause,
+            format!(
+                "No verified single-switch witness for '{}' within {} probes (candidate branch points: {}): {reason}.{rejection_summary}",
+                fail_rec.run_id,
+                probes_executed,
+                branch_points.len()
+            ),
+        )
+    } else if outcome_breakdown.target_pass > 0 {
         (
             "passing_candidates_unverified",
             format!(
@@ -2343,7 +2642,7 @@ pub fn prove_schedule_causation(
     };
     let mut proof = build_inconclusive_proof(
         cause_kind,
-        explanation,
+        format!("{explanation}{coverage_note}"),
         Some(fail_rec.run_id.clone()),
         Some(fail_rec.target.clone()),
         Some(fail_rec.seed),
@@ -2748,6 +3047,10 @@ pub fn prove_perturbation_causation(
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
+    if let Some(proof) = signature_mismatch_proof(&fail_rec, config) {
+        proof.write_proof_file(&proof_path)?;
+        return Ok(proof);
+    }
 
     let guard = ProveProbeGuard::new(store, config, &[&fail_rec.run_id]);
     let mut outcome_breakdown = OutcomeBreakdown::default();
@@ -2867,32 +3170,30 @@ pub fn prove_perturbation_causation(
         guard.track(single_rec.run_id.clone());
         outcome_breakdown.add_outcome(classify_outcome(&single_rec));
         if classify_outcome(&single_rec) != OutcomeClass::TargetFailure
-            || !matches_expected_signature_for_candidate(
-                config.expected_signature.as_ref(),
-                &fail_rec,
-                &single_rec,
-            )
+            || !is_same_failure(config.expected_signature.as_ref(), &fail_rec, &single_rec)
         {
             guard.discard(&loo_rec.run_id);
             guard.discard(&single_rec.run_id);
             continue;
         }
 
-        let pass_replayed = replay_run_and_verify(
+        let pass_replayed = replay_run_and_verify_counted(
             store,
             adapter,
             &loo_rec,
             &loo_req,
             &mut probes_executed,
             Some(&guard),
+            &mut outcome_breakdown,
         )?;
-        let fail_replayed = replay_run_and_verify(
+        let fail_replayed = replay_run_and_verify_counted(
             store,
             adapter,
             &single_rec,
             &single_req,
             &mut probes_executed,
             Some(&guard),
+            &mut outcome_breakdown,
         )?;
 
         if !pass_replayed || !fail_replayed {
@@ -3047,13 +3348,16 @@ impl EnvFactorOverride {
     }
 }
 
-fn execute_and_replay_env_override(
+/// Run `base_req` with `override_cfg` and cold-replay it. The replay's outcome is recorded in
+/// `outcome_breakdown`; the caller records the run itself.
+fn execute_and_replay_env_override_counted(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
     base_req: &RunRequest,
     override_cfg: &EnvFactorOverride,
     probes_executed: &mut usize,
     guard: &ProveProbeGuard<'_>,
+    outcome_breakdown: &mut OutcomeBreakdown,
 ) -> Result<(RunRecord, bool)> {
     let mut req = base_req.clone();
     req.mode = RunMode::Check;
@@ -3068,7 +3372,15 @@ fn execute_and_replay_env_override(
     *probes_executed += 1;
     let rec = execute_single_run(store, &overlay, &req)?;
     guard.track(rec.run_id.clone());
-    let replayed = replay_run_and_verify(store, &overlay, &rec, &req, probes_executed, Some(guard))?;
+    let replayed = replay_run_and_verify_counted(
+        store,
+        &overlay,
+        &rec,
+        &req,
+        probes_executed,
+        Some(guard),
+        outcome_breakdown,
+    )?;
     Ok((rec, replayed))
 }
 
@@ -3088,13 +3400,14 @@ pub fn prove_env_factor_causation(
     let guard = ProveProbeGuard::new(store, config, &[]);
     let mut probes_executed = 0usize;
     let mut outcome_breakdown = OutcomeBreakdown::default();
-    let (pass_rec, pass_replayed) = execute_and_replay_env_override(
+    let (pass_rec, pass_replayed) = execute_and_replay_env_override_counted(
         store,
         adapter,
         baseline_req,
         &pass_override,
         &mut probes_executed,
         &guard,
+        &mut outcome_breakdown,
     )?;
     outcome_breakdown.add_outcome(classify_outcome(&pass_rec));
 
@@ -3117,17 +3430,22 @@ pub fn prove_env_factor_causation(
         return Ok(proof);
     }
 
-    let (fail_rec, fail_replayed) = execute_and_replay_env_override(
+    let (fail_rec, fail_replayed) = execute_and_replay_env_override_counted(
         store,
         adapter,
         baseline_req,
         &fail_override,
         &mut probes_executed,
         &guard,
+        &mut outcome_breakdown,
     )?;
     outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
 
-    if classify_outcome(&fail_rec) != OutcomeClass::TargetFailure {
+    // A configured expected signature is enforced on the failing side, not just annotated.
+    if classify_outcome(&fail_rec) != OutcomeClass::TargetFailure
+        || expected_signature_matches_run(config.expected_signature.as_ref(), &fail_rec)
+            == Some(false)
+    {
         guard.discard(&pass_rec.run_id);
         guard.discard(&fail_rec.run_id);
         let mut proof = build_inconclusive_proof(
@@ -3381,6 +3699,10 @@ pub fn prove_env_causation(
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
+    if let Some(proof) = signature_mismatch_proof(&fail_rec, config) {
+        proof.write_proof_file(&proof_path)?;
+        return Ok(proof);
+    }
 
     let guard = ProveProbeGuard::new(store, config, &[&fail_rec.run_id]);
     let mut outcome_breakdown = OutcomeBreakdown::default();
@@ -3393,7 +3715,7 @@ pub fn prove_env_causation(
 
     if !dims.is_empty() {
         // Check clean baseline passes first.
-        let (base_rec, _) = execute_and_replay_env_override(
+        let (base_rec, _) = execute_and_replay_env_override_counted(
             store,
             adapter,
             &clean_req,
@@ -3403,6 +3725,7 @@ pub fn prove_env_causation(
             },
             &mut probes_executed,
             &guard,
+            &mut outcome_breakdown,
         )?;
         outcome_breakdown.add_outcome(classify_outcome(&base_rec));
         guard.discard(&base_rec.run_id);
@@ -3433,13 +3756,14 @@ pub fn prove_env_causation(
             let (pass_ov, fail_ov) = dim.overrides();
 
             // Necessity: remove ONLY `dim` from `full_req` -> must pass.
-            let (loo_rec, loo_replayed) = execute_and_replay_env_override(
+            let (loo_rec, loo_replayed) = execute_and_replay_env_override_counted(
                 store,
                 adapter,
                 &full_req,
                 &pass_ov,
                 &mut probes_executed,
                 &guard,
+                &mut outcome_breakdown,
             )?;
             outcome_breakdown.add_outcome(classify_outcome(&loo_rec));
             if classify_outcome(&loo_rec) != OutcomeClass::TargetPass || !loo_replayed {
@@ -3453,22 +3777,19 @@ pub fn prove_env_causation(
             }
 
             // Sufficiency: apply ONLY `dim` to `clean_req` -> must fail.
-            let (single_rec, single_replayed) = execute_and_replay_env_override(
+            let (single_rec, single_replayed) = execute_and_replay_env_override_counted(
                 store,
                 adapter,
                 &clean_req,
                 &fail_ov,
                 &mut probes_executed,
                 &guard,
+                &mut outcome_breakdown,
             )?;
             outcome_breakdown.add_outcome(classify_outcome(&single_rec));
             if classify_outcome(&single_rec) != OutcomeClass::TargetFailure
                 || !single_replayed
-                || !matches_expected_signature_for_candidate(
-                    config.expected_signature.as_ref(),
-                    &fail_rec,
-                    &single_rec,
-                )
+                || !is_same_failure(config.expected_signature.as_ref(), &fail_rec, &single_rec)
             {
                 guard.discard(&loo_rec.run_id);
                 guard.discard(&single_rec.run_id);
@@ -3693,10 +4014,34 @@ pub fn prove_build_causation_with_eval<F>(
     passing_order: &[String],
     failing_order: &[String],
     cfg: &ProveBuildConfig,
-    mut eval: F,
+    eval: F,
 ) -> Result<CausalProof>
 where
     F: FnMut(&[String]) -> Result<TaskOrderEval>,
+{
+    let eval = std::cell::RefCell::new(eval);
+    prove_build_causation_with_eval_and_verify(
+        passing_order,
+        failing_order,
+        cfg,
+        |order| (*eval.borrow_mut())(order),
+        |order| (*eval.borrow_mut())(order),
+    )
+}
+
+/// Like [`prove_build_causation_with_eval`], but the final confirmations (pass/fail twins, and the
+/// re-check of a failing "passing" order) go through `verify` instead of the discovery `eval`, so
+/// an accelerated discovery evaluator never confirms its own evidence.
+fn prove_build_causation_with_eval_and_verify<F, V>(
+    passing_order: &[String],
+    failing_order: &[String],
+    cfg: &ProveBuildConfig,
+    mut eval: F,
+    mut verify: V,
+) -> Result<CausalProof>
+where
+    F: FnMut(&[String]) -> Result<TaskOrderEval>,
+    V: FnMut(&[String]) -> Result<TaskOrderEval>,
 {
     let report = bisect_task_order_with_eval(
         passing_order,
@@ -3707,7 +4052,7 @@ where
 
     match report.status.as_str() {
         "passing_order_failed" => {
-            let recheck = eval(&report.passing_order)?;
+            let recheck = verify(&report.passing_order)?;
             let probes = report.runs_executed + 1;
             if !recheck.passed {
                 let proof = CausalProof {
@@ -3788,10 +4133,10 @@ where
                 })?;
 
             // Re-verify pass and fail twins twice for deterministic reproducibility.
-            let p1 = eval(&order_pass)?;
-            let p2 = eval(&order_pass)?;
-            let f1 = eval(&order_fail)?;
-            let f2 = eval(&order_fail)?;
+            let p1 = verify(&order_pass)?;
+            let p2 = verify(&order_pass)?;
+            let f1 = verify(&order_fail)?;
+            let f2 = verify(&order_fail)?;
             let probes = report.runs_executed + 4;
 
             let pass_replayed_identical =
@@ -3923,29 +4268,48 @@ fn prove_build_causation_with_eval_and_cache<F>(
     failing_order: &[String],
     cfg: &ProveBuildConfig,
     cache: &mut BuildPrefixSnapshotCache,
-    mut eval: F,
+    eval: F,
 ) -> Result<(CausalProof, BuildSnapshotStats)>
 where
     F: FnMut(&[String], bool) -> Result<TaskOrderEval>,
 {
     let project_dir = Path::new(&cfg.project_dir);
-    let mut stats = BuildSnapshotStats::default();
-    let mut proof = prove_build_causation_with_eval(passing_order, failing_order, cfg, |order| {
-        let req = AcceleratedEvalRequest {
-            project_dir,
-            tasks: &cfg.tasks,
-            gradle_args: &cfg.gradle_args,
-            output_files: &cfg.output_files,
-            order,
-            snapshot: &cfg.snapshot,
-        };
-        evaluate_task_order_with_snapshot_cache(
-            cache,
-            &mut stats,
-            &req,
-            |tasks_to_run, reset_clean_before_run| eval(tasks_to_run, reset_clean_before_run),
-        )
-    })?;
+    let stats = std::cell::RefCell::new(BuildSnapshotStats::default());
+    let eval = std::cell::RefCell::new(eval);
+    // Snapshots accelerate discovery (bisection) only; every final confirmation is an independent
+    // cold unsplit run: clean build dir, full task list, one invocation, no prefix cache.
+    let mut proof = prove_build_causation_with_eval_and_verify(
+        passing_order,
+        failing_order,
+        cfg,
+        |order| {
+            let req = AcceleratedEvalRequest {
+                project_dir,
+                tasks: &cfg.tasks,
+                gradle_args: &cfg.gradle_args,
+                output_files: &cfg.output_files,
+                order,
+                snapshot: &cfg.snapshot,
+            };
+            evaluate_task_order_with_snapshot_cache(
+                cache,
+                &mut *stats.borrow_mut(),
+                &req,
+                |tasks_to_run, reset_clean_before_run| {
+                    (*eval.borrow_mut())(tasks_to_run, reset_clean_before_run)
+                },
+            )
+        },
+        |order| {
+            {
+                let mut st = stats.borrow_mut();
+                st.full_runs += 1;
+                st.independent_confirmations += 1;
+            }
+            (*eval.borrow_mut())(order, true)
+        },
+    )?;
+    let stats = stats.into_inner();
     proof.snapshot_stats = Some(stats.clone());
     persist_if_requested(&proof, cfg.out_path.as_deref())?;
     Ok((proof, stats))
@@ -4596,263 +4960,894 @@ fn apply_factor_value(req: &mut RunRequest, factor: &FactorIntervention, is_fail
     env_vars
 }
 
+/// `causeKind` values only verification produces, and only for an input that was proven once, so
+/// re-verifying an INCONCLUSIVE proof carrying one of them re-executes the original proof kind.
+/// Not listed on purpose: `verification_skipped` (the input was never proven) and
+/// `incidental_failure` (`prove` reports it for a search that never found a witness).
+const VERIFICATION_CAUSE_KINDS: &[&str] = &[
+    "not_reproduced",
+    "still_failing",
+    "verification_unexpected_failure",
+    "verification_incidental_failure",
+];
+
+/// The proof kind `verify_proof` re-executes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VerifyKind {
+    Schedule,
+    Factor,
+    Deterministic,
+    BuildCausal,
+    BuildDeterministic,
+}
+
+impl VerifyKind {
+    fn needs_runtime(self) -> bool {
+        matches!(
+            self,
+            VerifyKind::Schedule | VerifyKind::Factor | VerifyKind::Deterministic
+        )
+    }
+}
+
+/// Which proof kind to re-execute, or why nothing can be executed. `FIXED` and
+/// verification-produced `INCONCLUSIVE` inputs are re-verified from the evidence still in the file.
+fn verification_kind(proof: &CausalProof) -> std::result::Result<VerifyKind, String> {
+    let infer = || {
+        if let Some(evidence) = &proof.build_evidence {
+            return Ok(if evidence.pass_order.is_empty() {
+                VerifyKind::BuildDeterministic
+            } else {
+                VerifyKind::BuildCausal
+            });
+        }
+        if proof.pivot.is_some() {
+            return Ok(VerifyKind::Schedule);
+        }
+        if proof.factor.is_some() {
+            return Ok(VerifyKind::Factor);
+        }
+        if proof.fail_twin.is_some() {
+            return Ok(VerifyKind::Deterministic);
+        }
+        Err("the proof file carries no evidence to re-execute (no build evidence, schedule pivot, causal factor or failing twin)".to_string())
+    };
+    match proof.verdict {
+        ProofVerdict::ProvenCausal => Ok(VerifyKind::Schedule),
+        ProofVerdict::ProvenPerturbationCausal | ProofVerdict::ProvenInputCausal => {
+            Ok(VerifyKind::Factor)
+        }
+        ProofVerdict::ProvenBuildCausal => Ok(VerifyKind::BuildCausal),
+        ProofVerdict::ProvenDeterministic if proof.build_evidence.is_some() => {
+            Ok(VerifyKind::BuildDeterministic)
+        }
+        ProofVerdict::ProvenDeterministic => Ok(VerifyKind::Deterministic),
+        ProofVerdict::Fixed => infer(),
+        ProofVerdict::Inconclusive
+            if VERIFICATION_CAUSE_KINDS.contains(&proof.cause_kind.as_str()) =>
+        {
+            infer()
+        }
+        ProofVerdict::Inconclusive => Err(format!(
+            "the input proof is INCONCLUSIVE ('{}') and was never proven, so there is no counterfactual to re-check",
+            proof.cause_kind
+        )),
+    }
+}
+
+/// Whether [`verify_proof`] needs a run store and a worker adapter for `proof`: runtime proofs
+/// (schedule, factor, deterministic) do; build proofs and proofs with nothing to re-execute do not.
+pub fn verify_needs_runtime(proof: &CausalProof) -> bool {
+    verification_kind(proof).is_ok_and(VerifyKind::needs_runtime)
+}
+
+fn verification_skipped_proof(proof: &CausalProof, reason: &str) -> CausalProof {
+    let mut out = proof.clone();
+    out.verdict = ProofVerdict::Inconclusive;
+    out.cause_kind = "verification_skipped".to_string();
+    out.necessity_proven = false;
+    out.sufficiency_proven = false;
+    out.verification = ProofVerification::default();
+    out.probes_executed = 0;
+    out.outcome_breakdown = OutcomeBreakdown::default();
+    out.explanation = format!(
+        "Verification skipped: nothing was executed because {reason}. Construct a proof with `rewind prove <RUN_ID>` first."
+    );
+    out
+}
+
+/// Copy of `proof` turned INCONCLUSIVE: the recorded evidence (pivot, twins) stays for a later
+/// re-verification but no verification flag claims it was re-checked.
+fn inconclusive_verification(
+    proof: &CausalProof,
+    cause_kind: &str,
+    explanation: String,
+    probes: usize,
+    bd: OutcomeBreakdown,
+) -> CausalProof {
+    let mut out = proof.clone();
+    out.verdict = ProofVerdict::Inconclusive;
+    out.cause_kind = cause_kind.to_string();
+    out.necessity_proven = false;
+    out.sufficiency_proven = false;
+    out.verification = ProofVerification::default();
+    out.explanation = explanation;
+    out.probes_executed = probes;
+    out.outcome_breakdown = bd;
+    out
+}
+
+/// The proof's twin summaries are the immutable reference: a stored run stands in for a twin only
+/// when it has the recorded status and the recorded non-empty event hash.
+fn twin_summary_matches(summary: &TwinRunSummary, rec: &RunRecord) -> bool {
+    rec.status == summary.status
+        && !summary.event_hash.is_empty()
+        && rec.event_hash == summary.event_hash
+}
+
+fn proof_failure_fingerprint(proof: &CausalProof) -> Option<crate::evidence::FailureFingerprint> {
+    proof.fail_twin.as_ref().and_then(|t| {
+        crate::evidence::FailureFingerprint::from_parts(t.status, t.failure.as_ref())
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FreshRunClass {
+    /// Evidence-eligible pass.
+    Pass,
+    /// Evidence-eligible failure with the proof's fingerprint (lines ignored).
+    MatchingFailure,
+    /// Evidence-eligible failure with another fingerprint.
+    OtherFailure,
+    /// Harness error, non-target outcome, ineligible run.
+    Unexpected,
+}
+
+fn classify_fresh_run(
+    rec: &RunRecord,
+    reference: Option<&crate::evidence::FailureFingerprint>,
+) -> FreshRunClass {
+    use crate::evidence::{is_evidence_eligible, EvidenceRole, FailureFingerprint};
+    if is_evidence_eligible(rec, EvidenceRole::PassingTwin) {
+        return FreshRunClass::Pass;
+    }
+    if !is_evidence_eligible(rec, EvidenceRole::FailingTwin) {
+        return FreshRunClass::Unexpected;
+    }
+    match (reference, FailureFingerprint::of(rec)) {
+        (Some(want), Some(got)) if want.matches_ignoring_lines(&got) => {
+            FreshRunClass::MatchingFailure
+        }
+        _ => FreshRunClass::OtherFailure,
+    }
+}
+
+fn describe_fresh_run(rec: &RunRecord) -> String {
+    let fingerprint = crate::evidence::FailureFingerprint::of(rec)
+        .map(|f| f.describe())
+        .unwrap_or_else(|| "none".to_string());
+    let eligibility = crate::evidence::evidence_eligibility(
+        rec,
+        if rec.status.is_pass() {
+            crate::evidence::EvidenceRole::PassingTwin
+        } else {
+            crate::evidence::EvidenceRole::FailingTwin
+        },
+    )
+    .err()
+    .map(|why| format!(", not evidence-eligible: {why}"))
+    .unwrap_or_default();
+    format!(
+        "run '{}' (seed {}, outcome {}, status {}, fingerprint {fingerprint}{eligibility})",
+        rec.run_id,
+        rec.seed,
+        classify_outcome(rec),
+        rec.status
+    )
+}
+
+fn describe_reference_fingerprint(fp: Option<&crate::evidence::FailureFingerprint>) -> String {
+    fp.map(|f| f.describe())
+        .unwrap_or_else(|| "unknown: the proof records no failing twin".to_string())
+}
+
+fn delete_transient_runs(store: &RunStore, ids: &[String]) {
+    if keep_probes_enabled() {
+        return;
+    }
+    for id in ids {
+        let _ = store.delete_run(id);
+    }
+}
+
+/// Split a `file:line` location into its file and line.
+fn split_loc_line(loc: &str) -> Option<(&str, u64)> {
+    let (file, line) = loc.rsplit_once(':')?;
+    let line = line.trim().parse::<u64>().ok()?;
+    (!file.is_empty()).then_some((file, line))
+}
+
+/// Events of a fresh trace at the proof's pivot sites, at most 2, nearest to `pivot.step`. Tiers
+/// (first non-empty wins): (i) same `(loc, op)` as a pivot side with a non-empty loc; (ii) the
+/// flipped order's shared resource with a pivot op; (iii) same file and op as a pivot side, line
+/// within +-8 (lines shift when the file is edited).
+fn pivot_anchor_events<'a>(
+    events: &'a [CanonicalEvent],
+    pivot: &ProofPivot,
+    flipped: Option<&FlippedOrder>,
+) -> Vec<&'a CanonicalEvent> {
+    let candidates = || {
+        events
+            .iter()
+            .filter(|e| e.step > 0 && !matches!(e.kind, EventKind::RunStart | EventKind::RunEnd))
+    };
+    let sites: Vec<(&str, &str)> = [
+        (pivot.fail_loc.as_str(), pivot.fail_op.as_str()),
+        (pivot.pass_loc.as_str(), pivot.pass_op.as_str()),
+    ]
+    .into_iter()
+    .filter(|(loc, _)| !loc.is_empty())
+    .collect();
+    let ops: Vec<&str> = [pivot.fail_op.as_str(), pivot.pass_op.as_str()]
+        .into_iter()
+        .filter(|op| !op.is_empty())
+        .collect();
+
+    let mut tier: Vec<&CanonicalEvent> = candidates()
+        .filter(|e| sites.iter().any(|(loc, op)| e.loc == *loc && e.op == *op))
+        .collect();
+    if tier.is_empty() {
+        if let Some(res) = flipped
+            .map(|f| f.shared_resource.as_str())
+            .filter(|r| !r.is_empty())
+        {
+            tier = candidates()
+                .filter(|e| e.res == res && ops.contains(&e.op.as_str()))
+                .collect();
+        }
+    }
+    if tier.is_empty() {
+        let shifted: Vec<(&str, u64, &str)> = sites
+            .iter()
+            .filter_map(|(loc, op)| split_loc_line(loc).map(|(file, line)| (file, line, *op)))
+            .collect();
+        tier = candidates()
+            .filter(|e| {
+                split_loc_line(&e.loc).is_some_and(|(file, line)| {
+                    shifted.iter().any(|(sf, sl, sop)| {
+                        file == *sf && e.op == *sop && line.abs_diff(*sl) <= 8
+                    })
+                })
+            })
+            .collect();
+    }
+    tier.sort_by_key(|e| (e.step.abs_diff(pivot.step), e.step));
+    tier.truncate(2);
+    tier
+}
+
+/// A fresh run of the current code failed with the proof's fingerprint. Try to establish a fresh
+/// single-switch witness on it; never hand back the input proof's twins as re-verified.
+fn still_failing_result(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    proof: &CausalProof,
+    fail_rec: &RunRecord,
+    deciding_step: Option<u64>,
+    probes: usize,
+    bd: OutcomeBreakdown,
+) -> Result<CausalProof> {
+    let cfg = ProveConfig {
+        max_probes: 24,
+        deciding_step,
+        ..ProveConfig::default()
+    };
+    let fresh = prove_schedule_causation(store, adapter, &fail_rec.run_id, &cfg)?;
+    let fingerprint = crate::evidence::FailureFingerprint::of(fail_rec)
+        .map(|f| f.describe())
+        .unwrap_or_default();
+    if fresh.verdict == ProofVerdict::ProvenCausal {
+        let mut out = fresh;
+        out.probes_executed += probes;
+        out.explanation = format!(
+            "Not fixed: the failure still reproduces on the current code (fresh run '{}', {fingerprint}) and a fresh single-switch witness was established. {}",
+            fail_rec.run_id, out.explanation
+        );
+        return Ok(out);
+    }
+    let mut out = inconclusive_verification(
+        proof,
+        "still_failing",
+        format!(
+            "Not fixed: the failure still reproduces on the current code (fresh run '{}', {fingerprint}), but no fresh single-switch witness was established ({}: {}). The twins recorded in the input proof were not re-verified.",
+            fail_rec.run_id, fresh.cause_kind, fresh.explanation
+        ),
+        probes + fresh.probes_executed,
+        bd,
+    );
+    out.fail_twin = Some(TwinRunSummary::from_record(fail_rec));
+    out.pass_twin = None;
+    out.minimal_events_diff.clear();
+    Ok(out)
+}
+
+/// Re-verify a `PROVEN_CAUSAL` (or re-verifiable schedule) proof against the current code.
+fn verify_schedule_proof(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    proof: &CausalProof,
+) -> Result<CausalProof> {
+    use crate::evidence::read_decision_receipt;
+    let pivot = proof
+        .pivot
+        .as_ref()
+        .context("schedule proof missing pivot")?;
+    let mut probes = 0usize;
+
+    // A. Exact path: the stored twins are the proof's twins (by status and event hash) and both
+    // still replay identically, so the code under test is unchanged and the bug is present.
+    if let (Some(pt), Some(ft)) = (&proof.pass_twin, &proof.fail_twin) {
+        if let (Ok((p_rec, p_dir)), Ok((f_rec, f_dir))) = (
+            store.read_run_record(&pt.run_id),
+            store.read_run_record(&ft.run_id),
+        ) {
+            if twin_summary_matches(pt, &p_rec)
+                && twin_summary_matches(ft, &f_rec)
+                && p_dir.join("schedule.bin").is_file()
+                && f_dir.join("schedule.bin").is_file()
+            {
+                let p_req = build_request_from_record(&p_rec, &ProveConfig::default());
+                let f_req = build_request_from_record(&f_rec, &ProveConfig::default());
+                let p_ok = replay_run_and_verify(store, adapter, &p_rec, &p_req, &mut probes, None)?;
+                let f_ok = p_ok
+                    && replay_run_and_verify(store, adapter, &f_rec, &f_req, &mut probes, None)?;
+                if p_ok && f_ok {
+                    let mut out = proof.clone();
+                    out.verdict = ProofVerdict::ProvenCausal;
+                    out.cause_kind = "single_schedule_switch".to_string();
+                    out.necessity_proven = true;
+                    out.sufficiency_proven = true;
+                    out.verification.pass_replayed_identical = true;
+                    out.verification.fail_replayed_identical = true;
+                    out.probes_executed = probes;
+                    out.outcome_breakdown = OutcomeBreakdown::default();
+                    out.explanation = format!(
+                        "Not fixed: both twins recorded in the proof ('{}' and '{}') replayed bit-identically on the current code (same status and event hash), so the code under test is unchanged and the bug is still present. Pivot: at step {} scheduling {} instead of {} turns {} into PASS.",
+                        pt.run_id, ft.run_id, pivot.step, pivot.pass_tid, pivot.fail_tid, ft.status
+                    );
+                    return Ok(out);
+                }
+            }
+        }
+    }
+
+    // B. Fresh campaign on the current code.
+    let reference = proof_failure_fingerprint(proof);
+    let mut base_req = fallback_request_for_proof(Some(store), proof)?;
+    base_req.mode = RunMode::Check;
+    base_req.no_cache = true;
+    base_req.pass_fast = false;
+    base_req.forced_step = None;
+    base_req.forced_tid = None;
+    base_req.record_branch_points = true;
+
+    let mut bd = OutcomeBreakdown::default();
+    let mut transient: Vec<String> = Vec::new();
+    let mut fresh_runs = 0usize;
+    let mut runs_reaching = 0usize;
+    let mut anchors_exercised = 0usize;
+    let mut anchors_excluded = 0usize;
+    let mut forced_confirmed = 0usize;
+    let mut gaps: Vec<String> = Vec::new();
+    let mut still_failing: Option<(RunRecord, Option<u64>)> = None;
+    let mut unexpected: Option<String> = None;
+
+    'seeds: for offset in 0..3u64 {
+        let mut req = base_req.clone();
+        req.seed = base_req.seed.wrapping_add(offset);
+        probes += 1;
+        fresh_runs += 1;
+        let rec = execute_single_run(store, adapter, &req)?;
+        bd.add_outcome(classify_outcome(&rec));
+        match classify_fresh_run(&rec, reference.as_ref()) {
+            FreshRunClass::Pass => {}
+            FreshRunClass::MatchingFailure => {
+                still_failing = Some((rec, None));
+                break;
+            }
+            FreshRunClass::OtherFailure | FreshRunClass::Unexpected => {
+                unexpected = Some(describe_fresh_run(&rec));
+                break;
+            }
+        }
+        let t_dir = store.root().join(&rec.run_id);
+        transient.push(rec.run_id.clone());
+        let events = read_events_or_empty(&t_dir)?;
+        let anchors = pivot_anchor_events(&events, pivot, proof.flipped_order.as_ref());
+        if anchors.is_empty() {
+            gaps.push(format!(
+                "fresh run '{}' (seed {}) never reached the pivot sites",
+                rec.run_id, rec.seed
+            ));
+            continue;
+        }
+        runs_reaching += 1;
+        let bp_path = t_dir.join("branch_points.json");
+        let manifest = bp_path
+            .is_file()
+            .then(|| read_branch_points_manifest(&bp_path));
+        let points: &[BranchPoint] = match &manifest {
+            Some(Ok(m)) => &m.points,
+            _ => &[],
+        };
+        let mut forked_steps: BTreeSet<u64> = BTreeSet::new();
+        // JVM labels the chosen thread's first event k+1, Python sometimes k: when both decisions
+        // are branch points, both are exercised (an anchor with neither maps to `None`).
+        let anchor_decisions: Vec<(&CanonicalEvent, Option<&BranchPoint>)> = anchors
+            .into_iter()
+            .flat_map(|e| {
+                let bps: Vec<&BranchPoint> = [e.step.checked_sub(1), Some(e.step)]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&s| s > 0)
+                    .filter_map(|s| points.iter().find(|bp| bp.step == s))
+                    .collect();
+                if bps.is_empty() {
+                    vec![(e, None)]
+                } else {
+                    bps.into_iter().map(|bp| (e, Some(bp))).collect()
+                }
+            })
+            .collect();
+        for (e, bp) in anchor_decisions {
+            let Some(bp) = bp else {
+                match &manifest {
+                    Some(Ok(m)) if m.completeness().is_ok() => anchors_excluded += 1,
+                    Some(Ok(m)) => gaps.push(format!(
+                        "pivot site at step {} of run '{}' has no recorded branch point and the decision manifest is incomplete ({})",
+                        e.step,
+                        rec.run_id,
+                        m.completeness().err().unwrap_or_default()
+                    )),
+                    Some(Err(err)) => gaps.push(format!(
+                        "pivot site at step {} of run '{}': unreadable decision manifest ({err:#})",
+                        e.step, rec.run_id
+                    )),
+                    None => gaps.push(format!(
+                        "pivot site at step {} of run '{}' has no decision manifest, so the alternative order was not exercised",
+                        e.step, rec.run_id
+                    )),
+                }
+                continue;
+            };
+            let d = bp.step;
+            if !forked_steps.insert(d) {
+                continue;
+            }
+            let mut tids = vec![bp.chosen_tid];
+            for &alt in &bp.alternatives {
+                if !tids.contains(&alt) {
+                    tids.push(alt);
+                }
+            }
+            let mut exercised = true;
+            if tids.len() > 8 {
+                // An order that was not exercised is a gap, never a silent pass.
+                exercised = false;
+                gaps.push(format!(
+                    "decision at step {d} of run '{}' has {} enabled threads; only the first 8 were exercised",
+                    rec.run_id,
+                    tids.len()
+                ));
+                tids.truncate(8);
+            }
+            for tid in tids {
+                let fork_req = build_pass_fork_request(&req, &rec, &t_dir, d, tid, req.depth);
+                probes += 1;
+                let child = execute_single_run(store, adapter, &fork_req)?;
+                bd.add_outcome(classify_outcome(&child));
+                let observed = read_decision_receipt(&store.root().join(&child.run_id), d)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.observed_tid);
+                match classify_fresh_run(&child, reference.as_ref()) {
+                    FreshRunClass::MatchingFailure => {
+                        still_failing = Some((child, Some(d)));
+                        break 'seeds;
+                    }
+                    FreshRunClass::Pass if observed == Some(tid) => {
+                        forced_confirmed += 1;
+                        transient.push(child.run_id);
+                    }
+                    FreshRunClass::Pass => {
+                        exercised = false;
+                        gaps.push(format!(
+                            "forced choice T{tid} at step {d} of run '{}' was not observed (the schedule shows {})",
+                            rec.run_id,
+                            observed.map_or_else(|| "no decision".to_string(), |t| format!("T{t}"))
+                        ));
+                        transient.push(child.run_id);
+                    }
+                    FreshRunClass::OtherFailure | FreshRunClass::Unexpected => {
+                        exercised = false;
+                        gaps.push(format!(
+                            "forced choice T{tid} at step {d} of run '{}' did not pass: {}",
+                            rec.run_id,
+                            describe_fresh_run(&child)
+                        ));
+                    }
+                }
+            }
+            if exercised {
+                anchors_exercised += 1;
+            }
+        }
+    }
+
+    let reference_text = describe_reference_fingerprint(reference.as_ref());
+    if let Some((fail_rec, deciding_step)) = still_failing {
+        delete_transient_runs(store, &transient);
+        return still_failing_result(store, adapter, proof, &fail_rec, deciding_step, probes, bd);
+    }
+    delete_transient_runs(store, &transient);
+    if let Some(desc) = unexpected {
+        return Ok(inconclusive_verification(
+            proof,
+            "verification_unexpected_failure",
+            format!(
+                "Verification produced an outcome that is neither an evidence-eligible pass nor the proof's failure ({reference_text}): {desc}. Nothing about the fix can be concluded; inspect that run."
+            ),
+            probes,
+            bd,
+        ));
+    }
+    if fresh_runs == 3 && runs_reaching == fresh_runs && gaps.is_empty() {
+        let mut out = proof.clone();
+        out.verdict = ProofVerdict::Fixed;
+        out.cause_kind = "fixed".to_string();
+        out.necessity_proven = false;
+        out.sufficiency_proven = false;
+        out.verification = ProofVerification::default();
+        out.probes_executed = probes;
+        out.outcome_breakdown = bd;
+        out.explanation = format!(
+            "Fixed on the current code: {fresh_runs} fresh schedules passed and each reached the pivot sites; {forced_confirmed} forced choice(s) at {anchors_exercised} pivot decision(s) passed with confirmed decision receipts; {anchors_excluded} pivot site(s) had no alternative thread enabled (complete decision manifest). The twins in this file are the original bug evidence. Confirm statistically with `rewind check --seeds 200`."
+        );
+        return Ok(out);
+    }
+    Ok(inconclusive_verification(
+        proof,
+        "not_reproduced",
+        format!(
+            "The failure ({reference_text}) did not reproduce, but the fix is not established: the pivot sites were reached in {runs_reaching}/{fresh_runs} fresh runs; {}. Run `rewind check --seeds 200` to measure the fix statistically.",
+            if gaps.is_empty() {
+                "no gap recorded".to_string()
+            } else {
+                gaps.join("; ")
+            }
+        ),
+        probes,
+        bd,
+    ))
+}
+
+/// Re-verify a deterministic (depth-1) runtime proof.
+fn verify_deterministic_proof(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    proof: &CausalProof,
+) -> Result<CausalProof> {
+    let reference = proof_failure_fingerprint(proof);
+    let reference_text = describe_reference_fingerprint(reference.as_ref());
+    let mut req = fallback_request_for_proof(Some(store), proof)?;
+    req.mode = RunMode::Check;
+    req.strategy = StrategyKind::Pct;
+    req.depth = 1;
+    req.no_cache = true;
+    req.pass_fast = false;
+    req.forced_step = None;
+    req.forced_tid = None;
+    req.record_branch_points = true;
+
+    let mut probes = 0usize;
+    let mut bd = OutcomeBreakdown::default();
+    let mut transient: Vec<String> = Vec::new();
+    let mut seeds_passed = 0usize;
+    let mut zero_branch_points = false;
+    for offset in 0..3u64 {
+        let mut run_req = req.clone();
+        run_req.seed = req.seed.wrapping_add(offset);
+        probes += 1;
+        let rec = execute_single_run(store, adapter, &run_req)?;
+        bd.add_outcome(classify_outcome(&rec));
+        match classify_fresh_run(&rec, reference.as_ref()) {
+            FreshRunClass::Pass => {
+                seeds_passed += 1;
+                transient.push(rec.run_id.clone());
+                if offset == 0 {
+                    let bp_path = store.root().join(&rec.run_id).join("branch_points.json");
+                    zero_branch_points = bp_path.is_file()
+                        && read_branch_points_manifest(&bp_path)
+                            .is_ok_and(|m| m.completeness().is_ok() && m.points.is_empty());
+                    if zero_branch_points {
+                        break;
+                    }
+                }
+            }
+            FreshRunClass::MatchingFailure if offset == 0 => {
+                delete_transient_runs(store, &transient);
+                let replayed =
+                    replay_run_and_verify(store, adapter, &rec, &run_req, &mut probes, None)?;
+                let mut out = proof.clone();
+                out.verdict = if replayed {
+                    ProofVerdict::ProvenDeterministic
+                } else {
+                    ProofVerdict::Inconclusive
+                };
+                out.cause_kind = if replayed {
+                    "deterministic_bug".to_string()
+                } else {
+                    "still_failing".to_string()
+                };
+                out.necessity_proven = replayed;
+                out.sufficiency_proven = replayed;
+                out.pass_twin = None;
+                out.fail_twin = Some(TwinRunSummary::from_record(&rec));
+                out.verification = ProofVerification {
+                    pass_replayed_identical: false,
+                    fail_replayed_identical: replayed,
+                    prefix_identical: replayed,
+                };
+                out.common_prefix_steps = rec.steps;
+                out.probes_executed = probes;
+                out.outcome_breakdown = bd;
+                out.explanation = if replayed {
+                    format!(
+                        "Not fixed: the failure ({reference_text}) still reproduces with 0 schedule switches (PCT depth=1, seed={}) in fresh run '{}', which replays identically.",
+                        rec.seed, rec.run_id
+                    )
+                } else {
+                    format!(
+                        "Not fixed: the failure ({reference_text}) still reproduces in fresh run '{}' (depth=1, seed={}), but that run did not replay identically, so determinism is not re-established.",
+                        rec.run_id, rec.seed
+                    )
+                };
+                return Ok(out);
+            }
+            FreshRunClass::MatchingFailure => {
+                delete_transient_runs(store, &transient);
+                let mut out = inconclusive_verification(
+                    proof,
+                    "still_failing",
+                    format!(
+                        "Not fixed: the depth-1 run with the proof seed passed, but seed {} still fails with the proof's failure ({reference_text}) in fresh run '{}'.",
+                        rec.seed, rec.run_id
+                    ),
+                    probes,
+                    bd,
+                );
+                out.fail_twin = Some(TwinRunSummary::from_record(&rec));
+                return Ok(out);
+            }
+            FreshRunClass::OtherFailure | FreshRunClass::Unexpected => {
+                delete_transient_runs(store, &transient);
+                return Ok(inconclusive_verification(
+                    proof,
+                    "verification_unexpected_failure",
+                    format!(
+                        "Verification produced an outcome that is neither an evidence-eligible pass nor the proof's failure ({reference_text}): {}. Nothing about the fix can be concluded; inspect that run.",
+                        describe_fresh_run(&rec)
+                    ),
+                    probes,
+                    bd,
+                ));
+            }
+        }
+    }
+    delete_transient_runs(store, &transient);
+    let mut out = proof.clone();
+    out.verdict = ProofVerdict::Fixed;
+    out.cause_kind = "fixed".to_string();
+    out.necessity_proven = false;
+    out.sufficiency_proven = false;
+    out.verification = ProofVerification::default();
+    out.probes_executed = probes;
+    out.outcome_breakdown = bd;
+    out.explanation = if zero_branch_points {
+        "Fixed on the current code: the depth-1 run with the proof seed is an evidence-eligible pass and its complete decision manifest has zero branch points, so no schedule can differ.".to_string()
+    } else {
+        format!(
+            "Fixed on the current code: the depth-1 runs for {seeds_passed} seeds (proof seed and two more) are evidence-eligible passes. Confirm statistically with `rewind check --seeds 200`."
+        )
+    };
+    Ok(out)
+}
+
+/// Re-verify a perturbation / environment factor proof with fresh pass and fail runs.
+fn verify_factor_proof(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    proof: &CausalProof,
+) -> Result<CausalProof> {
+    use crate::evidence::{is_evidence_eligible, EvidenceRole};
+    let factor = proof
+        .factor
+        .as_ref()
+        .context("factor proof missing factor intervention")?;
+
+    let base_req = fallback_request_for_proof(Some(store), proof)?;
+    let mut pass_req = if let Some(pt) = &proof.pass_twin {
+        if let Ok((rec, _)) = store.read_run_record(&pt.run_id) {
+            build_request_from_record(&rec, &ProveConfig::default())
+        } else {
+            base_req.clone()
+        }
+    } else {
+        base_req.clone()
+    };
+    let pass_env = apply_factor_value(&mut pass_req, factor, false);
+    pass_req.mode = RunMode::Check;
+    pass_req.no_cache = true;
+    if let Some(seed) = proof.seed {
+        pass_req.seed = seed;
+    }
+
+    let mut fail_req = if let Some(ft) = &proof.fail_twin {
+        if let Ok((rec, _)) = store.read_run_record(&ft.run_id) {
+            build_request_from_record(&rec, &ProveConfig::default())
+        } else {
+            base_req
+        }
+    } else {
+        base_req
+    };
+    let fail_env = apply_factor_value(&mut fail_req, factor, true);
+    fail_req.mode = RunMode::Check;
+    fail_req.no_cache = true;
+    if let Some(seed) = proof.seed {
+        fail_req.seed = seed;
+    }
+
+    let pass_overlay = EnvOverlayAdapter {
+        inner: adapter,
+        env_overrides: pass_env,
+    };
+    let fail_overlay = EnvOverlayAdapter {
+        inner: adapter,
+        env_overrides: fail_env,
+    };
+
+    let pass_cand = execute_single_run(store, &pass_overlay, &pass_req)?;
+    let fail_cand = execute_single_run(store, &fail_overlay, &fail_req)?;
+
+    let mut bd = OutcomeBreakdown::default();
+    bd.add_outcome(classify_outcome(&pass_cand));
+    bd.add_outcome(classify_outcome(&fail_cand));
+
+    let reference = proof_failure_fingerprint(proof);
+    let reference_text = describe_reference_fingerprint(reference.as_ref());
+    let pass_ok = is_evidence_eligible(&pass_cand, EvidenceRole::PassingTwin);
+    let fail_class = classify_fresh_run(&fail_cand, reference.as_ref());
+    let delete_passes = |recs: &[&RunRecord]| {
+        let ids: Vec<String> = recs
+            .iter()
+            .filter(|r| r.status.is_pass())
+            .map(|r| r.run_id.clone())
+            .collect();
+        delete_transient_runs(store, &ids);
+    };
+    let setting = |value: &str| format!("{}='{}'", factor.name, value);
+    let pass_setting = setting(&factor.pass_value);
+    let fail_setting = setting(&factor.fail_value);
+
+    if pass_ok && fail_class == FreshRunClass::Pass {
+        delete_passes(&[&pass_cand, &fail_cand]);
+        let mut out = proof.clone();
+        out.verdict = ProofVerdict::Fixed;
+        out.cause_kind = "fixed".to_string();
+        out.necessity_proven = false;
+        out.sufficiency_proven = false;
+        out.verification = ProofVerification::default();
+        out.probes_executed = 2;
+        out.outcome_breakdown = bd;
+        out.explanation = format!(
+            "Fixed on the current code: both {pass_setting} and {fail_setting} are now evidence-eligible passes; the causal factor no longer triggers the failure."
+        );
+        return Ok(out);
+    }
+    if pass_ok && fail_class == FreshRunClass::MatchingFailure {
+        delete_passes(&[]);
+        let mut out = proof.clone();
+        if !proof.verdict.is_proven() {
+            out.verdict = if factor.kind == "perturbation" {
+                ProofVerdict::ProvenPerturbationCausal
+            } else {
+                ProofVerdict::ProvenInputCausal
+            };
+            out.cause_kind = if factor.kind == "perturbation" {
+                "single_perturbation".to_string()
+            } else {
+                "single_env_factor".to_string()
+            };
+        }
+        out.necessity_proven = true;
+        out.sufficiency_proven = true;
+        out.pass_twin = Some(TwinRunSummary::from_record(&pass_cand));
+        out.fail_twin = Some(TwinRunSummary::from_record(&fail_cand));
+        out.verification = ProofVerification::default();
+        out.minimal_events_diff.clear();
+        out.probes_executed = 2;
+        out.outcome_breakdown = bd;
+        out.explanation = format!(
+            "Not fixed: on the current code {pass_setting} passes (run '{}') while {fail_setting} still fails with the proof's failure ({reference_text}, run '{}').",
+            pass_cand.run_id, fail_cand.run_id
+        );
+        return Ok(out);
+    }
+    delete_passes(&[&pass_cand, &fail_cand]);
+    let (cause_kind, what) = if pass_ok && fail_class == FreshRunClass::OtherFailure {
+        (
+            "verification_incidental_failure",
+            format!(
+                "{fail_setting} failed with a different failure than the proof's ({reference_text}): {}",
+                describe_fresh_run(&fail_cand)
+            ),
+        )
+    } else {
+        (
+            "verification_unexpected_failure",
+            format!(
+                "{pass_setting}: {}; {fail_setting}: {}",
+                describe_fresh_run(&pass_cand),
+                describe_fresh_run(&fail_cand)
+            ),
+        )
+    };
+    Ok(inconclusive_verification(
+        proof,
+        cause_kind,
+        format!("Factor verification is inconclusive: {what}."),
+        2,
+        bd,
+    ))
+}
+
 /// Re-verify an existing [`CausalProof`] against the current codebase or build to determine
 /// whether the bug still reproduces or is now `FIXED`.
+///
+/// Runtime schedule proofs re-execute on fresh schedules: FIXED requires that every fresh run is
+/// an evidence-eligible pass that reaches the pivot sites and that every alternative order there
+/// was exercised (decision receipts) or was not enabled; a matching failure re-proves the bug
+/// with fresh twins. `FIXED` and verification-produced `INCONCLUSIVE` inputs are re-executed;
+/// anything else yields `INCONCLUSIVE` / `verification_skipped` without executing.
 pub fn verify_proof(
     store_opt: Option<&RunStore>,
     adapter_opt: Option<&dyn WorkerAdapter>,
     proof: &CausalProof,
     build_eval_opt: Option<&mut dyn FnMut(&[String]) -> Result<TaskOrderEval>>,
 ) -> Result<CausalProof> {
-    match proof.verdict {
-        ProofVerdict::Fixed | ProofVerdict::Inconclusive => Ok(proof.clone()),
-        ProofVerdict::ProvenCausal => {
-            let store = store_opt.context("RunStore is required to verify PROVEN_CAUSAL proof")?;
-            let adapter =
-                adapter_opt.context("WorkerAdapter is required to verify PROVEN_CAUSAL proof")?;
-            let pivot = proof
-                .pivot
-                .as_ref()
-                .context("PROVEN_CAUSAL proof missing pivot")?;
-
-            let mut probes = 0usize;
-            let base_req = fallback_request_for_proof(Some(store), proof)?;
-
-            // Try exact Replay if both twin runs are present in store.
-            if let (Some(pt), Some(ft)) = (&proof.pass_twin, &proof.fail_twin) {
-                if let (Ok((p_rec, p_dir)), Ok((f_rec, f_dir))) = (
-                    store.read_run_record(&pt.run_id),
-                    store.read_run_record(&ft.run_id),
-                ) {
-                    if p_dir.join("schedule.bin").is_file() && f_dir.join("schedule.bin").is_file() {
-                        let p_req = build_request_from_record(&p_rec, &ProveConfig::default());
-                        let f_req = build_request_from_record(&f_rec, &ProveConfig::default());
-                        let p_ok = replay_run_and_verify(
-                            store,
-                            adapter,
-                            &p_rec,
-                            &p_req,
-                            &mut probes,
-                            None,
-                        )?;
-                        let f_ok = replay_run_and_verify(
-                            store,
-                            adapter,
-                            &f_rec,
-                            &f_req,
-                            &mut probes,
-                            None,
-                        )?;
-                        if p_ok && f_ok {
-                            let mut out = proof.clone();
-                            out.verdict = ProofVerdict::ProvenCausal;
-                            out.verification.pass_replayed_identical = true;
-                            out.verification.fail_replayed_identical = true;
-                            out.probes_executed = probes;
-                            return Ok(out);
-                        }
-                    }
-                }
-            }
-
-            // Replays diverged (e.g., code changed) or twins absent: re-run forced schedules.
-            let pass_tid = parse_tid_str(&pivot.pass_tid);
-            let fail_tid = parse_tid_str(&pivot.fail_tid);
-
-            let mut pass_req = base_req.clone();
-            pass_req.mode = RunMode::Check;
-            pass_req.no_cache = true;
-            pass_req.forced_step = Some(pivot.step);
-            pass_req.forced_tid = pass_tid;
-            probes += 1;
-            let pass_cand = execute_single_run(store, adapter, &pass_req)?;
-            let _ = store.delete_run(&pass_cand.run_id);
-
-            let mut fail_req = base_req.clone();
-            fail_req.mode = RunMode::Check;
-            fail_req.no_cache = true;
-            fail_req.forced_step = Some(pivot.step);
-            fail_req.forced_tid = fail_tid;
-            probes += 1;
-            let fail_cand = execute_single_run(store, adapter, &fail_req)?;
-            let _ = store.delete_run(&fail_cand.run_id);
-
-            let pass_oc = classify_outcome(&pass_cand);
-            let fail_oc = classify_outcome(&fail_cand);
-            let mut bd = OutcomeBreakdown::default();
-            bd.add_outcome(pass_oc);
-            bd.add_outcome(fail_oc);
-
-            if pass_oc == OutcomeClass::TargetPass
-                && fail_oc == OutcomeClass::TargetFailure
-                && pass_cand.steps >= pivot.step
-                && fail_cand.steps >= pivot.step
-            {
-                let mut out = proof.clone();
-                out.probes_executed = probes;
-                out.outcome_breakdown = bd;
-                return Ok(out);
-            }
-
-            // Numeric steps can drift after edits. Rediscover the conflict in
-            // fresh traces and compare both choices under the same seed.
-            let mut clean = !matches!(pass_oc, OutcomeClass::TargetFailure)
-                && !matches!(fail_oc, OutcomeClass::TargetFailure);
-            for offset in 0..3 {
-                let mut req = base_req.clone();
-                req.mode = RunMode::Check;
-                req.no_cache = true;
-                req.pass_fast = false;
-                req.seed = req.seed.wrapping_add(offset);
-                req.forced_step = None;
-                req.forced_tid = None;
-                let rec = execute_single_run(store, adapter, &req)?;
-                probes += 1;
-                let events = read_events_or_empty(&store.root().join(&rec.run_id))?;
-                let _ = store.delete_run(&rec.run_id);
-                let outcome = classify_outcome(&rec);
-                bd.add_outcome(outcome);
-                clean &= outcome == OutcomeClass::TargetPass;
-                let anchor = events
-                    .iter()
-                    .filter(|ev| ev.step > 0)
-                    .filter(|ev| {
-                        (!ev.loc.is_empty()
-                            && (ev.loc == pivot.fail_loc || ev.loc == pivot.pass_loc))
-                            || proof.flipped_order.as_ref().is_some_and(|pair| {
-                                !pair.shared_resource.is_empty()
-                                    && ev.res == pair.shared_resource
-                                    && (ev.op == pivot.fail_op || ev.op == pivot.pass_op)
-                            })
-                    })
-                    .min_by_key(|ev| (ev.loc != pivot.fail_loc, ev.step.abs_diff(pivot.step)));
-                let (Some(anchor), Some(pass), Some(fail)) = (anchor, pass_tid, fail_tid) else {
-                    clean = false;
-                    continue;
-                };
-                req.forced_step = Some(anchor.step);
-                let mut outcomes = Vec::new();
-                for tid in [pass, fail] {
-                    req.forced_tid = Some(tid);
-                    let candidate = execute_single_run(store, adapter, &req)?;
-                    probes += 1;
-                    let _ = store.delete_run(&candidate.run_id);
-                    let oc = classify_outcome(&candidate);
-                    bd.add_outcome(oc);
-                    clean &= oc == OutcomeClass::TargetPass && candidate.steps >= anchor.step;
-                    outcomes.push(oc);
-                }
-                if outcomes == [OutcomeClass::TargetPass, OutcomeClass::TargetFailure] {
-                    let mut out = proof.clone();
-                    out.pivot.as_mut().unwrap().step = anchor.step;
-                    out.probes_executed = probes;
-                    out.outcome_breakdown = bd;
-                    return Ok(out);
-                }
-            }
-            if clean {
-                let mut out = proof.clone();
-                out.verdict = ProofVerdict::Fixed;
-                out.cause_kind = "fixed".to_string();
-                out.explanation =
-                    "Both anchored choices and unforced checks passed across three seeds.".into();
-                out.probes_executed = probes;
-                out.outcome_breakdown = bd;
-                return Ok(out);
-            }
-
-            let mut out = proof.clone();
-            out.verdict = ProofVerdict::Inconclusive;
-            out.cause_kind = "verification_unexpected_failure".to_string();
-            out.explanation = format!(
-                "Schedule verification produced unexpected outcomes (pass_probe={}, fail_probe={}).",
-                pass_oc, fail_oc
-            );
-            out.probes_executed = probes;
-            out.outcome_breakdown = bd;
-            Ok(out)
+    let kind = match verification_kind(proof) {
+        Ok(kind) => kind,
+        Err(reason) => return Ok(verification_skipped_proof(proof, &reason)),
+    };
+    if kind.needs_runtime() {
+        let store = store_opt.with_context(|| {
+            format!("RunStore is required to verify a {} proof", proof.verdict)
+        })?;
+        let adapter = adapter_opt.with_context(|| {
+            format!("WorkerAdapter is required to verify a {} proof", proof.verdict)
+        })?;
+        return match kind {
+            VerifyKind::Schedule => verify_schedule_proof(store, adapter, proof),
+            VerifyKind::Factor => verify_factor_proof(store, adapter, proof),
+            _ => verify_deterministic_proof(store, adapter, proof),
+        };
+    }
+    match kind {
+        VerifyKind::Schedule | VerifyKind::Factor | VerifyKind::Deterministic => {
+            unreachable!("runtime proofs are dispatched above")
         }
-        ProofVerdict::ProvenPerturbationCausal | ProofVerdict::ProvenInputCausal => {
-            let store = store_opt.context("RunStore is required to verify factor proof")?;
-            let adapter =
-                adapter_opt.context("WorkerAdapter is required to verify factor proof")?;
-            let factor = proof
-                .factor
-                .as_ref()
-                .context("factor proof missing factor intervention")?;
-
-            let base_req = fallback_request_for_proof(Some(store), proof)?;
-            let mut pass_req = if let Some(pt) = &proof.pass_twin {
-                if let Ok((rec, _)) = store.read_run_record(&pt.run_id) {
-                    build_request_from_record(&rec, &ProveConfig::default())
-                } else {
-                    base_req.clone()
-                }
-            } else {
-                base_req.clone()
-            };
-            let pass_env = apply_factor_value(&mut pass_req, factor, false);
-            pass_req.mode = RunMode::Check;
-            pass_req.no_cache = true;
-            if let Some(seed) = proof.seed {
-                pass_req.seed = seed;
-            }
-
-            let mut fail_req = if let Some(ft) = &proof.fail_twin {
-                if let Ok((rec, _)) = store.read_run_record(&ft.run_id) {
-                    build_request_from_record(&rec, &ProveConfig::default())
-                } else {
-                    base_req
-                }
-            } else {
-                base_req
-            };
-            let fail_env = apply_factor_value(&mut fail_req, factor, true);
-            fail_req.mode = RunMode::Check;
-            fail_req.no_cache = true;
-            if let Some(seed) = proof.seed {
-                fail_req.seed = seed;
-            }
-
-            let pass_overlay = EnvOverlayAdapter {
-                inner: adapter,
-                env_overrides: pass_env,
-            };
-            let fail_overlay = EnvOverlayAdapter {
-                inner: adapter,
-                env_overrides: fail_env,
-            };
-
-            let pass_cand = execute_single_run(store, &pass_overlay, &pass_req)?;
-            let _ = store.delete_run(&pass_cand.run_id);
-            let fail_cand = execute_single_run(store, &fail_overlay, &fail_req)?;
-            let _ = store.delete_run(&fail_cand.run_id);
-
-            let pass_oc = classify_outcome(&pass_cand);
-            let fail_oc = classify_outcome(&fail_cand);
-            let mut bd = OutcomeBreakdown::default();
-            bd.add_outcome(pass_oc);
-            bd.add_outcome(fail_oc);
-
-            let mut out = proof.clone();
-            out.probes_executed = 2;
-            out.outcome_breakdown = bd;
-            if pass_oc == OutcomeClass::TargetPass && fail_oc == OutcomeClass::TargetPass {
-                out.verdict = ProofVerdict::Fixed;
-                out.cause_kind = "fixed".to_string();
-                out.explanation = format!(
-                    "Both {}='{}' and {}='{}' now PASS; the causal factor bug is fixed.",
-                    factor.name, factor.pass_value, factor.name, factor.fail_value
-                );
-            } else if pass_oc == OutcomeClass::TargetPass && fail_oc == OutcomeClass::TargetFailure {
-                out.verdict = proof.verdict;
-            } else {
-                out.verdict = ProofVerdict::Inconclusive;
-                out.cause_kind = "verification_unexpected_failure".to_string();
-            }
-            Ok(out)
-        }
-        ProofVerdict::ProvenBuildCausal => {
+        VerifyKind::BuildCausal => {
             let evidence = proof
                 .build_evidence
                 .as_ref()
@@ -4896,6 +5891,9 @@ pub fn verify_proof(
                     evidence.fail_order.join(", ")
                 );
             } else if pass_eval.passed && build_eval_diverges(&fail_eval, &pass_eval) {
+                if !proof.verdict.is_proven() {
+                    out.cause_kind = "single_adjacent_task_swap".to_string();
+                }
                 out.verdict = ProofVerdict::ProvenBuildCausal;
             } else {
                 out.verdict = ProofVerdict::Inconclusive;
@@ -4903,8 +5901,12 @@ pub fn verify_proof(
             }
             Ok(out)
         }
-        ProofVerdict::ProvenDeterministic => {
-            if let Some(evidence) = &proof.build_evidence {
+        VerifyKind::BuildDeterministic => {
+            {
+                let evidence = proof
+                    .build_evidence
+                    .as_ref()
+                    .context("deterministic build proof missing buildEvidence")?;
                 let output_files: Vec<String> =
                     evidence.fail_output_hashes.keys().cloned().collect();
                 let mut default_eval = |order: &[String]| -> Result<TaskOrderEval> {
@@ -4934,37 +5936,25 @@ pub fn verify_proof(
                 if ev.passed {
                     out.verdict = ProofVerdict::Fixed;
                     out.cause_kind = "fixed".to_string();
+                } else if !proof.verdict.is_proven() {
+                    // Re-verifying a FIXED / INCONCLUSIVE build proof that fails again.
+                    out.verdict = ProofVerdict::ProvenDeterministic;
+                    out.cause_kind = "deterministic_build_failure".to_string();
                 }
-                return Ok(out);
+                Ok(out)
             }
-
-            let store =
-                store_opt.context("RunStore is required to verify PROVEN_DETERMINISTIC proof")?;
-            let adapter = adapter_opt
-                .context("WorkerAdapter is required to verify PROVEN_DETERMINISTIC proof")?;
-            let mut req = fallback_request_for_proof(Some(store), proof)?;
-            req.mode = RunMode::Check;
-            req.strategy = StrategyKind::Pct;
-            req.depth = 1;
-            req.no_cache = true;
-            let cand = execute_single_run(store, adapter, &req)?;
-            let _ = store.delete_run(&cand.run_id);
-            let oc = classify_outcome(&cand);
-            let mut bd = OutcomeBreakdown::default();
-            bd.add_outcome(oc);
-
-            let mut out = proof.clone();
-            out.probes_executed = 1;
-            out.outcome_breakdown = bd;
-            if oc == OutcomeClass::TargetPass {
-                out.verdict = ProofVerdict::Fixed;
-                out.cause_kind = "fixed".to_string();
-                out.explanation = "Deterministic baseline run now PASSES; the bug is fixed.".to_string();
-            }
-            Ok(out)
         }
     }
 }
+
+#[cfg(test)]
+mod adv_flip;
+
+#[cfg(test)]
+mod adv_schedule;
+
+#[cfg(test)]
+mod adv_verify;
 
 #[cfg(test)]
 mod tests {
@@ -4977,7 +5967,7 @@ mod tests {
     use std::sync::Arc;
     use tempfile::tempdir;
 
-    fn make_event(
+    pub(super) fn make_event(
         step: u64,
         tid: &str,
         kind: EventKind,
@@ -4997,7 +5987,7 @@ mod tests {
         }
     }
 
-    fn write_mock_run(
+    pub(super) fn write_mock_run(
         store: &RunStore,
         run_id: &str,
         status: RunStatus,
@@ -5166,6 +6156,13 @@ else:
         "virtualTimeNs": 4000,
         "failure": None if passed else {{"kind": "assertion", "message": "race lost", "step": 4}}
     }}
+    # Like real workers: a complete decision manifest when requested or on failure.
+    if cfg.get("recordBranchPoints") or not passed:
+        bp = {{"step": {pivot}, "chosenTid": 1 if chose_t1 else 0, "alternatives": [0 if chose_t1 else 1],
+              "loc": "race.py:8", "op": "prep"}}
+        with open(os.path.join(run_dir, "branch_points.json"), "w") as out:
+            json.dump({{"schemaVersion": "rewind-branch-points/v1", "runId": cfg.get("runId"),
+                       "totalBranchPoints": 1, "truncated": False, "branchPoints": [bp]}}, out)
 
 with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
     json.dump(res, out)
@@ -5288,6 +6285,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         );
         let fail_dir = write_mock_run(&store, "fail0001", RunStatus::Fail, 4, &events, Some(&sched), Some(true));
         let bp_file = BranchPointsFile {
+            total_branch_points: None, truncated: None,
             schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
             points: vec![
                 BranchPoint { step: 2, chosen_tid: 0, alternatives: vec![1], loc: "race.py:8".into(), op: "prep".into() },
@@ -5494,7 +6492,8 @@ data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little"
 with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
     f.write(data)
 with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
-    json.dump({{"status": "fail" if failed else "pass", "exitCode": 1 if failed else 0, "steps": 1, "virtualTimeNs": 1000}}, out)
+    json.dump({{"status": "fail" if failed else "pass", "exitCode": 1 if failed else 0, "steps": 1, "virtualTimeNs": 1000,
+               "failure": {{"kind": "assertion", "message": "counter mismatch", "step": 1}} if failed else None}}, out)
 "#
                 );
                 Ok(WorkerCommand {
@@ -5575,7 +6574,8 @@ data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little"
 with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
     f.write(data)
 with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
-    json.dump({"status": "fail" if failed else "pass", "exitCode": 1 if failed else 0, "steps": 1, "virtualTimeNs": 1000}, out)
+    json.dump({"status": "fail" if failed else "pass", "exitCode": 1 if failed else 0, "steps": 1, "virtualTimeNs": 1000,
+               "failure": {"kind": "assertion", "message": "counter mismatch", "step": 1} if failed else None}, out)
 "#;
                 Ok(WorkerCommand {
                     program: "python3".to_string(),
@@ -5890,6 +6890,7 @@ exit 0
         let sched = Schedule::new(7, sched_steps);
         let fail_dir = write_mock_run(&store, "long_fail", RunStatus::Fail, 13, &events, Some(&sched), Some(true));
         let bp_file = BranchPointsFile {
+            total_branch_points: None, truncated: None,
             schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
             points,
         };
@@ -5916,7 +6917,8 @@ if mode == "replay":
         for ev in lines:
             out.write(json.dumps(ev, separators=(",", ":")) + "\n")
     is_pass = any(ev.get("detail") == "pass_branch" for ev in lines)
-    res = {"status": "pass" if is_pass else "fail", "exitCode": 0 if is_pass else 1, "steps": 13, "virtualTimeNs": 13000}
+    res = {"status": "pass" if is_pass else "fail", "exitCode": 0 if is_pass else 1, "steps": 13, "virtualTimeNs": 13000,
+           "failure": None if is_pass else {"kind": "assertion", "message": "counter mismatch", "step": 13}}
 else:
     fs_step = cfg.get("forcedStep")
     ft = cfg.get("forcedTid")
@@ -5940,7 +6942,8 @@ else:
         data += bytes([tid, 0])
     with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
         f.write(data)
-    res = {"status": "pass" if passed else "fail", "exitCode": 0 if passed else 1, "steps": 13, "virtualTimeNs": 13000}
+    res = {"status": "pass" if passed else "fail", "exitCode": 0 if passed else 1, "steps": 13, "virtualTimeNs": 13000,
+           "failure": None if passed else {"kind": "assertion", "message": "counter mismatch", "step": 13}}
 
 with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
     json.dump(res, out)
@@ -6051,6 +7054,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
             Some(true),
         );
         let bp_file = BranchPointsFile {
+            total_branch_points: None, truncated: None,
             schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
             points,
         };
@@ -6081,7 +7085,8 @@ if mode == "replay":
         for ev in lines:
             out.write(json.dumps(ev, separators=(",", ":")) + "\n")
     is_pass = any(ev.get("detail") == "pass_branch" for ev in lines)
-    res = {"status": "pass" if is_pass else "fail", "exitCode": 0 if is_pass else 1, "steps": 13, "virtualTimeNs": 13000}
+    res = {"status": "pass" if is_pass else "fail", "exitCode": 0 if is_pass else 1, "steps": 13, "virtualTimeNs": 13000,
+           "failure": None if is_pass else {"kind": "assertion", "message": "counter mismatch", "step": 13}}
 else:
     fs_step = cfg.get("forcedStep")
     ft = cfg.get("forcedTid")
@@ -6104,7 +7109,8 @@ else:
         data += bytes([tid, 0])
     with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
         f.write(data)
-    res = {"status": "pass" if passed else "fail", "exitCode": 0 if passed else 1, "steps": 13, "virtualTimeNs": 13000}
+    res = {"status": "pass" if passed else "fail", "exitCode": 0 if passed else 1, "steps": 13, "virtualTimeNs": 13000,
+           "failure": None if passed else {"kind": "assertion", "message": "counter mismatch", "step": 13}}
 
 with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
     json.dump(res, out)
@@ -6218,7 +7224,8 @@ with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
 data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + seed.to_bytes(8, "little") + bytes([0, 0])
 with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
     f.write(data)
-res = {{"status": "pass" if passed else "fail", "exitCode": 0 if passed else 1, "steps": 1, "virtualTimeNs": 1000}}
+res = {{"status": "pass" if passed else "fail", "exitCode": 0 if passed else 1, "steps": 1, "virtualTimeNs": 1000,
+       "failure": None if passed else {{"kind": "assertion", "message": "counter mismatch", "step": 1}}}}
 with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
     json.dump(res, out)
 "#
@@ -6901,7 +7908,8 @@ if mode == "replay":
     with open(os.path.join(run_dir, "schedule.bin"), "wb") as sf:
         sf.write(sched)
     is_pass = len(lines) >= 4 and lines[3]["tid"] == "T1"
-    res = {{"status": "pass" if is_pass else "fail", "exitCode": 0 if is_pass else 1, "steps": 4, "virtualTimeNs": 4000}}
+    res = {{"status": "pass" if is_pass else "fail", "exitCode": 0 if is_pass else 1, "steps": 4, "virtualTimeNs": 4000,
+           "failure": None if is_pass else {{"kind": "assertion", "message": "counter mismatch", "step": 4}}}}
 else:
     fs_step = cfg.get("forcedStep")
     ft = cfg.get("forcedTid")
@@ -6922,7 +7930,8 @@ else:
         data += bytes([tid, 0])
     with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
         f.write(data)
-    res = {{"status": "pass" if is_pass else "fail", "exitCode": 0 if is_pass else 1, "steps": 4, "virtualTimeNs": 4000}}
+    res = {{"status": "pass" if is_pass else "fail", "exitCode": 0 if is_pass else 1, "steps": 4, "virtualTimeNs": 4000,
+           "failure": None if is_pass else {{"kind": "assertion", "message": "counter mismatch", "step": 4}}}}
 with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
     json.dump(res, out)
 "#,
@@ -6977,7 +7986,7 @@ for line in sys.stdin:
             "virtualTimeNs": 4000,
             "eventCount": len(events),
             "eventHash": h,
-            "failure": None,
+            "failure": None if is_pass else {{"kind": "assertion", "message": "counter mismatch", "step": 4}},
         }}
         print(json.dumps({{"op": "result", "result": res}}), flush=True)
     elif op == "shutdown":
@@ -7015,6 +8024,7 @@ for line in sys.stdin:
             // Branch point at step 4 fails so at least one transient cand_pass fails and must be cleaned,
             // followed by step 3 passing.
             let bp_file = BranchPointsFile {
+                total_branch_points: None, truncated: None,
                 schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
                 points: vec![
                     BranchPoint { step: 3, chosen_tid: 0, alternatives: vec![1], loc: "race.py:12".into(), op: "read".into() },
@@ -7144,6 +8154,7 @@ for line in sys.stdin:
                 })
                 .collect();
             let bp_file = BranchPointsFile {
+                total_branch_points: None, truncated: None,
                 schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
                 points,
             };
@@ -7176,7 +8187,8 @@ if mode == "replay":
     with open(os.path.join(run_dir, "schedule.bin"), "wb") as sf:
         sf.write(sched)
     is_pass = any(ev.get("detail") == "pass_flip" for ev in lines)
-    res = {"status": "pass" if is_pass else "fail", "exitCode": 0 if is_pass else 1, "steps": 7, "virtualTimeNs": 7000}
+    res = {"status": "pass" if is_pass else "fail", "exitCode": 0 if is_pass else 1, "steps": 7, "virtualTimeNs": 7000,
+           "failure": None if is_pass else {"kind": "assertion", "message": "counter mismatch", "step": 7}}
 else:
     fs_step = cfg.get("forcedStep")
     ft = cfg.get("forcedTid")
@@ -7205,7 +8217,8 @@ else:
         data += bytes([tid, 0])
     with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
         f.write(data)
-    res = {"status": "pass" if is_pass else "fail", "exitCode": 0 if is_pass else 1, "steps": 7, "virtualTimeNs": 7000}
+    res = {"status": "pass" if is_pass else "fail", "exitCode": 0 if is_pass else 1, "steps": 7, "virtualTimeNs": 7000,
+           "failure": None if is_pass else {"kind": "assertion", "message": "counter mismatch", "step": 7}}
 with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
     json.dump(res, out)
 "#;
@@ -7285,6 +8298,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         );
         let fail_dir = write_mock_run(&store, "prune_fail", RunStatus::Fail, 4, &events, Some(&sched), Some(true));
         let bp_file = BranchPointsFile {
+            total_branch_points: None, truncated: None,
             schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
             points: vec![
                 BranchPoint { step: 3, chosen_tid: 0, alternatives: vec![1], loc: "race.py:12".into(), op: "read".into() },
@@ -7457,6 +8471,7 @@ exit 0
         }
         store.write_run_record(&fail_dir, &sig_rec).unwrap();
         let bp_file = BranchPointsFile {
+            total_branch_points: None, truncated: None,
             schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
             points: vec![
                 BranchPoint { step: 3, chosen_tid: 0, alternatives: vec![1], loc: "race.py:12".into(), op: "read".into() },
@@ -7500,7 +8515,11 @@ exit 0
             },
         )
         .unwrap();
-        assert_eq!(unmatched_proof.verdict, ProofVerdict::ProvenCausal);
+        // F-PROOF-03: a configured signature that misses the original run refuses the proof
+        // (previously matching was silently switched off and the proof went ahead).
+        assert_eq!(unmatched_proof.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(unmatched_proof.cause_kind, "signature_mismatch");
+        assert_eq!(unmatched_proof.probes_executed, 0);
         assert_eq!(unmatched_proof.signature_matched, Some(false));
     }
 
@@ -7553,5 +8572,139 @@ exit 0
         assert_eq!(p_inc.verdict, ProofVerdict::Inconclusive);
         assert_eq!(p_inc.cause_kind, "incomplete_target_execution");
         assert_eq!(p_inc.probes_executed, 0);
+    }
+
+    #[test]
+    fn prove_schedule_verdict_deadlock_with_abort_echo_is_not_blocker_failure() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![make_event(0, "T0", EventKind::RunStart, "start", "", "")];
+        let msg = "deadlock detected: T1 (holds [lock:1], waits for lock:2) -> T2 (holds [lock:2], waits for lock:1)";
+        let dir = write_mock_run(&store, "dl_run", RunStatus::Deadlock, 17, &events, None, Some(true));
+        let (mut rec, _) = store.read_run_record("dl_run").unwrap();
+        rec.target_reached = Some(true);
+        rec.target_entry = Some(true);
+        rec.valid_completion = Some(false);
+        rec.failure = Some(FailureInfo {
+            kind: "deadlock".to_string(),
+            message: msg.to_string(),
+            step: Some(17),
+            thread: Some("T1".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        rec.first_blocker = Some(crate::schema::BlockerInfo {
+            phase: "target".to_string(),
+            class_name: Some("com.example.TransferTest#transferBuggy".to_string()),
+            exception_type: Some("dev.rewind.rt.RewindAbortError".to_string()),
+            message: msg.to_string(),
+            stack_top: None,
+        });
+        store.write_run_record(&dir, &rec).unwrap();
+        assert!(check_non_provable_outcome(&rec, "a causal proof").is_none());
+
+        let mut vt = rec.clone();
+        vt.status = RunStatus::Timeout;
+        let vt_msg = "virtual timeout exceeded (30000000000ns)";
+        vt.failure.as_mut().unwrap().kind = "timeout".to_string();
+        vt.failure.as_mut().unwrap().message = vt_msg.to_string();
+        vt.first_blocker.as_mut().unwrap().exception_type = Some("timeout".to_string());
+        vt.first_blocker.as_mut().unwrap().message = vt_msg.to_string();
+        assert!(check_non_provable_outcome(&vt, "a causal proof").is_none());
+
+        // A genuine earlier blocker on a deadlock run still refuses with blocker_failure.
+        let mut genuine = rec.clone();
+        genuine.first_blocker = Some(crate::schema::BlockerInfo {
+            phase: "setup".to_string(),
+            class_name: Some("com.example.TransferTest".to_string()),
+            exception_type: Some("java.lang.IllegalStateException".to_string()),
+            message: "fixture broken".to_string(),
+            stack_top: None,
+        });
+        let p = check_non_provable_outcome(&genuine, "a causal proof").expect("blocker proof");
+        assert_eq!(p.cause_kind, "blocker_failure");
+        assert_eq!(p.verdict, ProofVerdict::Inconclusive);
+
+        // Wall-clock watchdog kills and non-replayable deadlocks are never provable.
+        let mut wall = rec.clone();
+        wall.status = RunStatus::Timeout;
+        wall.first_blocker = None;
+        wall.failure.as_mut().unwrap().kind = "wall_timeout".to_string();
+        wall.failure.as_mut().unwrap().message = "exceeded 60000ms".to_string();
+        let p_wall = check_non_provable_outcome(&wall, "a causal proof").expect("wall proof");
+        assert_eq!(p_wall.cause_kind, "environment_failure");
+
+        let mut non_replayable = rec.clone();
+        non_replayable.replayable = Some(false);
+        let p_nr = check_non_provable_outcome(&non_replayable, "a causal proof").expect("nr proof");
+        assert_eq!(p_nr.cause_kind, "non_replayable");
+    }
+
+    #[test]
+    fn prove_build_confirmations_are_cold_unsplit_runs_not_snapshot_restores() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        fs::create_dir_all(proj.join("build")).unwrap();
+        let passing: Vec<String> = vec![":gen".to_string(), ":use".to_string()];
+        let failing: Vec<String> = vec![":use".to_string(), ":gen".to_string()];
+        let cfg = ProveBuildConfig {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: passing.clone(),
+            snapshot: crate::snapshot::SnapshotRunConfig {
+                mode: crate::snapshot::SnapshotMode::Turbo,
+                threshold_steps: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Pre-populated cache whose prefixes equal both complete orders.
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+        cache
+            .capture_prefix_snapshot(&passing, &proj.join("build"), None)
+            .unwrap();
+        cache
+            .capture_prefix_snapshot(&failing, &proj.join("build"), None)
+            .unwrap();
+
+        let calls: std::cell::RefCell<Vec<(Vec<String>, bool)>> = Default::default();
+        let (proof, stats) = prove_build_causation_with_eval_and_cache(
+            &passing,
+            &failing,
+            &cfg,
+            &mut cache,
+            |tasks, reset_clean| {
+                calls.borrow_mut().push((tasks.to_vec(), reset_clean));
+                let g = tasks.iter().position(|t| t == ":gen");
+                let u = tasks.iter().position(|t| t == ":use");
+                let ok = !matches!((g, u), (Some(gi), Some(ui)) if gi > ui);
+                Ok(TaskOrderEval {
+                    passed: ok,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if ok { String::new() } else { "use before gen".to_string() },
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::ProvenBuildCausal);
+        let calls = calls.into_inner();
+        assert!(calls.len() >= 4, "{calls:?}");
+        // The 4 confirmations (p1, p2, f1, f2) each invoke the runner with the full order and a
+        // clean build dir: none of them is a restored snapshot or a prefix+suffix split.
+        assert_eq!(
+            calls[calls.len() - 4..].to_vec(),
+            vec![
+                (passing.clone(), true),
+                (passing.clone(), true),
+                (failing.clone(), true),
+                (failing.clone(), true),
+            ]
+        );
+        assert_eq!(stats.independent_confirmations, 4);
+        assert_eq!(
+            proof.snapshot_stats.as_ref().unwrap().independent_confirmations,
+            4
+        );
     }
 }

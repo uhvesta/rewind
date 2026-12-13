@@ -175,9 +175,11 @@ abstract class RewindCheckTask : DefaultTask() {
         if (detectCheckThenAct.getOrElse(false)) baseCmd.add("--detect-check-then-act")
         if (detectFragileAsserts.getOrElse(false)) baseCmd.add("--detect-fragile-asserts")
         if (shuffleClasspath.getOrElse(false)) baseCmd.add("--shuffle-classpath")
-        workerSeed.orNull?.let { baseCmd.addAll(listOf("--jvm-arg", "-Drewind.workerSeed=$it")) }
+        // JVM args always start with '-': `rewindjvm` (clap) rejects them as a separate token
+        // after `--jvm-arg`, so they are passed as one `--jvm-arg=<value>` token.
+        workerSeed.orNull?.let { baseCmd.add(RewindTaskSupport.jvmArgToken("-Drewind.workerSeed=$it")) }
         for (arg in jvmArgs.getOrElse(emptyList())) {
-            baseCmd.addAll(listOf("--jvm-arg", arg))
+            baseCmd.add(RewindTaskSupport.jvmArgToken(arg))
         }
 
         val configuredJavaHome = javaHomeProp.orNull?.takeIf { it.isNotBlank() }
@@ -204,7 +206,7 @@ abstract class RewindCheckTask : DefaultTask() {
             manifest.writeText(
                 declaredPaths.sorted().joinToString("\n", postfix = if (declaredPaths.isEmpty()) "" else "\n")
             )
-            baseCmd.addAll(listOf("--jvm-arg", "-Drewind.declaredTestInputs=${manifest.absolutePath}"))
+            baseCmd.add(RewindTaskSupport.jvmArgToken("-Drewind.declaredTestInputs=${manifest.absolutePath}"))
             manifest.absolutePath
         } else {
             null
@@ -2033,6 +2035,12 @@ internal object RewindTaskSupport {
         val stdout: String,
         val stderr: String
     )
+
+    /**
+     * One-token `--jvm-arg=<value>`: the value of a JVM arg starts with '-', which the
+     * `rewindjvm`/`rewind` parsers reject as a separate token after `--jvm-arg`.
+     */
+    fun jvmArgToken(value: String): String = "--jvm-arg=$value"
 
     fun nextRandom63BitSeed(): Long =
         java.util.concurrent.ThreadLocalRandom.current().nextLong(0L, Long.MAX_VALUE)

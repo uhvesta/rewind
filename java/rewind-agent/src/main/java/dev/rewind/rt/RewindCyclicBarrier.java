@@ -13,9 +13,13 @@ import java.util.concurrent.locks.Condition;
 public class RewindCyclicBarrier extends CyclicBarrier {
     private static final class Generation {
         boolean broken = false;
+        // A2:JMM-11: arrivals accumulate into arriveHb; the tripping thread acquires it, runs the barrier
+        // action, and publishes tripHb, which every party acquires on successful return. Broken/timeout: no edge.
+        long[] arriveHb;
+        long[] tripHb;
     }
 
-    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final Condition trip = lock.newCondition();
     private final int parties;
     private final Runnable barrierCommand;
@@ -61,13 +65,16 @@ public class RewindCyclicBarrier extends CyclicBarrier {
             }
 
             int index = --count;
+            g.arriveHb = RewindScheduler.mergeClockArrays(g.arriveHb, RewindScheduler.snapshotAndBumpHbClock());
             if (index == 0) {
                 boolean ranAction = false;
                 try {
+                    RewindScheduler.mergeHbClock(g.arriveHb);
                     final Runnable command = barrierCommand;
                     if (command != null) {
                         command.run();
                     }
+                    g.tripHb = RewindScheduler.snapshotAndBumpHbClock();
                     ranAction = true;
                     nextGeneration();
                     return 0;
@@ -99,6 +106,7 @@ public class RewindCyclicBarrier extends CyclicBarrier {
                 }
 
                 if (g != generation) {
+                    RewindScheduler.mergeHbClock(g.tripHb);
                     return index;
                 }
 

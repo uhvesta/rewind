@@ -16,12 +16,14 @@ pub enum CliStrategy {
     Conflict,
     #[value(name = "surgical")]
     Surgical,
-    #[value(name = "pos")]
+    /// Not implemented by any worker; parsed only so the rejection error is tailored.
+    #[value(name = "pos", hide = true)]
     Pos,
     Starve,
     #[value(name = "exhaustive")]
     Exhaustive,
-    #[value(name = "trust")]
+    /// Not implemented by any worker; parsed only so the rejection error is tailored.
+    #[value(name = "trust", hide = true)]
     Trust,
     #[value(name = "guided")]
     Guided,
@@ -51,14 +53,95 @@ impl From<CliStrategy> for StrategyKind {
             CliStrategy::Random => StrategyKind::Random,
             CliStrategy::Wakeup => StrategyKind::Wakeup,
             CliStrategy::PctSync => StrategyKind::PctSync,
-            CliStrategy::Conflict | CliStrategy::Surgical | CliStrategy::Pos => {
-                StrategyKind::Conflict
-            }
+            CliStrategy::Conflict => StrategyKind::Conflict,
+            CliStrategy::Surgical => StrategyKind::Surgical,
             CliStrategy::Starve => StrategyKind::Starve,
-            CliStrategy::Exhaustive | CliStrategy::Trust => StrategyKind::Exhaustive,
+            CliStrategy::Exhaustive => StrategyKind::Exhaustive,
             CliStrategy::Guided => StrategyKind::Guided,
+            // Never alias an unimplemented strategy to one that is implemented: every entry point
+            // calls `validate_cli_strategy` first, so reaching this arm is a programming error.
+            CliStrategy::Pos | CliStrategy::Trust => {
+                panic!("{}", unimplemented_strategy_message(v).unwrap_or_default())
+            }
         }
     }
+}
+
+/// Error text for a strategy name no worker implements, or `None` when `strategy` runs as named.
+fn unimplemented_strategy_message(strategy: CliStrategy) -> Option<String> {
+    match strategy {
+        CliStrategy::Trust => Some(
+            "--strategy trust is not supported: TruSt DPOR is not implemented by any worker (the JVM and Python \
+             workers have no reads-from/revisit exploration). Earlier builds silently ran `--strategy exhaustive` \
+             (bounded preemption BFS) under this name; pass `--strategy exhaustive --max-preemptions K` to run that \
+             explicitly."
+                .to_string(),
+        ),
+        CliStrategy::Pos => Some(
+            "--strategy pos is not supported: Partial Order Sampling is not implemented by the workers yet; \
+             `--strategy pos` previously ran `conflict`. Pass `--strategy conflict` (or `pct`) to run that \
+             explicitly."
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+/// `true` when `--<arg>` of subcommand `subcommand` was typed on the command line (not a default).
+pub fn subcommand_arg_from_command_line(
+    matches: &clap::ArgMatches,
+    subcommand: &str,
+    arg: &str,
+) -> bool {
+    matches
+        .subcommand_matches(subcommand)
+        .and_then(|m| m.value_source(arg))
+        .is_some_and(|src| src == clap::parser::ValueSource::CommandLine)
+}
+
+impl<E: Args> RewindCli<E> {
+    /// Parse `std::env::args`, then apply defaults that depend on which flags were typed.
+    pub fn parse_with_arg_sources() -> Self {
+        use clap::{CommandFactory, FromArgMatches};
+        let mut cmd = Self::command();
+        let matches = cmd.clone().get_matches();
+        let mut cli = Self::from_arg_matches(&matches)
+            .map_err(|e| e.format(&mut cmd))
+            .unwrap_or_else(|e| e.exit());
+        if let CliCommand::Check(c) = &mut cli.command {
+            c.apply_seeds_source(subcommand_arg_from_command_line(&matches, "check", "seeds"));
+        }
+        cli
+    }
+}
+
+/// Reject strategy names that no worker implements (`pos`, `trust`) instead of aliasing them.
+pub fn reject_unimplemented_strategy(strategy: CliStrategy) -> Result<()> {
+    match unimplemented_strategy_message(strategy) {
+        Some(msg) => bail!("{msg}"),
+        None => Ok(()),
+    }
+}
+
+/// Validate a user-selected strategy before any run starts: unimplemented names are rejected and
+/// `surgical` requires a target set (`--target-bci-set`, or `REWIND_TARGET_BCI_SET` which both
+/// workers read), because with an empty target set the JVM surgical scheduler never parks a
+/// thread at a BCI window and degenerates to plain PCT while being labelled `surgical`.
+pub fn validate_cli_strategy(strategy: CliStrategy, target_bci_set: Option<&str>) -> Result<()> {
+    reject_unimplemented_strategy(strategy)?;
+    if strategy == CliStrategy::Surgical {
+        let has_flag = target_bci_set.is_some_and(|s| !s.trim().is_empty());
+        let has_env = std::env::var("REWIND_TARGET_BCI_SET").is_ok_and(|s| !s.trim().is_empty());
+        if !has_flag && !has_env {
+            bail!(
+                "--strategy surgical requires --target-bci-set <PATH_OR_JSON> (produce one with `rewind slice-crash \
+                 --output-bci-set target-bci.json`) or REWIND_TARGET_BCI_SET: with an empty target set the JVM \
+                 worker's surgical scheduler has no BCI window to park a thread at and behaves like plain `pct`. \
+                 Use `--strategy pct` or `--strategy conflict` when you have no target set."
+            );
+        }
+    }
+    Ok(())
 }
 
 /// CLI value enum for virtual-clock epoch presets.
@@ -126,11 +209,11 @@ impl From<CliSnapshotMode> for SnapshotMode {
 /// Shared keypoint snapshot acceleration flags for `fork` and `fork-sweep`.
 #[derive(Clone, Debug, Default, Args)]
 pub struct SnapshotCliArgs {
-    /// Keypoint snapshot acceleration mode (`none`, `turbo`, `criu`, `vm`).
+    /// Snapshot acceleration mode: `none`, or `turbo` (in-process replay of the parent schedule prefix; no process image). `criu` and `vm` are not implemented and are refused.
     #[arg(long, value_enum, default_value_t = CliSnapshotMode::None)]
     pub snapshot_mode: CliSnapshotMode,
 
-    /// Lima/vfkit/Colima VM instance name when using `--snapshot-mode criu|vm` on macOS.
+    /// Lima/vfkit/Colima VM instance name (used by `check-build --vm-offline`; `--snapshot-mode criu|vm` are refused).
     #[arg(long, value_name = "NAME")]
     pub criu_vm: Option<String>,
 
@@ -214,7 +297,7 @@ pub struct PerturbationArgs {
     #[arg(long)]
     pub check_resource_leaks: bool,
 
-    /// Inject deterministic task/thread cancellation chaos.
+    /// Inject deterministic task/thread cancellation chaos (Python only).
     #[arg(long)]
     pub cancel_chaos: bool,
 
@@ -290,47 +373,47 @@ pub struct PerturbationArgs {
     #[arg(long = "fault-spec", value_name = "PATH_OR_INLINE")]
     pub fault_spec: Vec<String>,
 
-    /// Target BCI / surgical conflict-site specification (JSON file path or inline JSON from `rewind slice-crash`).
+    /// Surgical breakpoints: a `rewind slice-crash --output-bci-set` file, inline JSON (object or array), or `Class#method#desc@bci:ROLE[,...]`; validated before any JVM starts.
     #[arg(long, value_name = "PATH_OR_JSON")]
     pub target_bci_set: Option<String>,
 
-    /// Deterministically shuffle unordered SQL query result row ordering across seeds.
+    /// Deterministically shuffle unordered SQL query result row ordering across seeds (Python only).
     #[arg(long)]
     pub sql_row_shuffle: bool,
 
-    /// Detect filesystem case-sensitivity mismatches (e.g. macOS/Windows vs Linux) deterministically.
+    /// Detect filesystem case-sensitivity mismatches (e.g. macOS/Windows vs Linux) deterministically (Python only).
     #[arg(long)]
     pub detect_fs_case_mismatch: bool,
 
-    /// Check solo obstruction-freedom and multi-thread livelock progress without false positives.
+    /// Check solo obstruction-freedom and multi-thread livelock progress (not implemented yet: rejected by every runtime).
     #[arg(long)]
     pub check_obstruction_freedom: bool,
 
-    /// Opt-in chaos: perturb system timezone across seeds (excluded from --all-deterministic).
+    /// Opt-in chaos: run each seed in a seeded non-default timezone, recorded in run.json (JVM only; excluded from --all-deterministic).
     #[arg(long)]
     pub tz_chaos: bool,
 
-    /// Opt-in chaos: perturb system locale/casing rules across seeds (excluded from --all-deterministic).
+    /// Opt-in chaos: run each seed in a seeded non-default locale (casing, decimal separators, digits), recorded in run.json (JVM only; excluded from --all-deterministic).
     #[arg(long)]
     pub locale_chaos: bool,
 
-    /// Opt-in chaos: inject deterministic filesystem latency and transient I/O errors (excluded from --all-deterministic).
+    /// Opt-in chaos: inject deterministic filesystem latency and transient I/O errors (Python only; excluded from --all-deterministic).
     #[arg(long)]
     pub fs_chaos: bool,
 
-    /// Opt-in chaos: perturb DNS resolution ordering and transient failures (excluded from --all-deterministic).
+    /// Opt-in chaos: perturb DNS resolution ordering and transient failures (Python only; excluded from --all-deterministic).
     #[arg(long)]
     pub dns_chaos: bool,
 
-    /// Opt-in boundary: record outbound/inbound network wire frames into run artifacts (excluded from --all-deterministic).
+    /// Opt-in boundary: record outbound/inbound network wire frames into run artifacts (Python only; excluded from --all-deterministic).
     #[arg(long)]
     pub net_record: bool,
 
-    /// Opt-in boundary: replay recorded network wire frames deterministically offline (excluded from --all-deterministic).
+    /// Opt-in boundary: replay recorded network wire frames deterministically offline (Python only; excluded from --all-deterministic).
     #[arg(long)]
     pub net_replay: bool,
 
-    /// Opt-in boundary: propagate Rewind agent and deterministic seed into child subprocesses (excluded from --all-deterministic).
+    /// Opt-in boundary: propagate Rewind agent and deterministic seed into child subprocesses (not implemented yet: rejected by every runtime).
     #[arg(long)]
     pub propagate_children: bool,
 }
@@ -461,7 +544,7 @@ pub struct CommonPerturbationArgs {
     #[arg(long)]
     pub check_resource_leaks: bool,
 
-    /// Inject deterministic task/thread cancellation chaos.
+    /// Inject deterministic task/thread cancellation chaos (Python only).
     #[arg(long)]
     pub cancel_chaos: bool,
 
@@ -537,47 +620,47 @@ pub struct CommonPerturbationArgs {
     #[arg(long = "fault-spec", value_name = "PATH_OR_INLINE")]
     pub fault_spec: Vec<String>,
 
-    /// Target BCI / surgical conflict-site specification (JSON file path or inline JSON from `rewind slice-crash`).
+    /// Surgical breakpoints: a `rewind slice-crash --output-bci-set` file, inline JSON (object or array), or `Class#method#desc@bci:ROLE[,...]`; validated before any JVM starts.
     #[arg(long, value_name = "PATH_OR_JSON")]
     pub target_bci_set: Option<String>,
 
-    /// Deterministically shuffle unordered SQL query result row ordering across seeds.
+    /// Deterministically shuffle unordered SQL query result row ordering across seeds (Python only).
     #[arg(long)]
     pub sql_row_shuffle: bool,
 
-    /// Detect filesystem case-sensitivity mismatches (e.g. macOS/Windows vs Linux) deterministically.
+    /// Detect filesystem case-sensitivity mismatches (e.g. macOS/Windows vs Linux) deterministically (Python only).
     #[arg(long)]
     pub detect_fs_case_mismatch: bool,
 
-    /// Check solo obstruction-freedom and multi-thread livelock progress without false positives.
+    /// Check solo obstruction-freedom and multi-thread livelock progress (not implemented yet: rejected by every runtime).
     #[arg(long)]
     pub check_obstruction_freedom: bool,
 
-    /// Opt-in chaos: perturb system timezone across seeds (excluded from --all-deterministic).
+    /// Opt-in chaos: run each seed in a seeded non-default timezone, recorded in run.json (JVM only; excluded from --all-deterministic).
     #[arg(long)]
     pub tz_chaos: bool,
 
-    /// Opt-in chaos: perturb system locale/casing rules across seeds (excluded from --all-deterministic).
+    /// Opt-in chaos: run each seed in a seeded non-default locale (casing, decimal separators, digits), recorded in run.json (JVM only; excluded from --all-deterministic).
     #[arg(long)]
     pub locale_chaos: bool,
 
-    /// Opt-in chaos: inject deterministic filesystem latency and transient I/O errors (excluded from --all-deterministic).
+    /// Opt-in chaos: inject deterministic filesystem latency and transient I/O errors (Python only; excluded from --all-deterministic).
     #[arg(long)]
     pub fs_chaos: bool,
 
-    /// Opt-in chaos: perturb DNS resolution ordering and transient failures (excluded from --all-deterministic).
+    /// Opt-in chaos: perturb DNS resolution ordering and transient failures (Python only; excluded from --all-deterministic).
     #[arg(long)]
     pub dns_chaos: bool,
 
-    /// Opt-in boundary: record outbound/inbound network wire frames into run artifacts (excluded from --all-deterministic).
+    /// Opt-in boundary: record outbound/inbound network wire frames into run artifacts (Python only; excluded from --all-deterministic).
     #[arg(long)]
     pub net_record: bool,
 
-    /// Opt-in boundary: replay recorded network wire frames deterministically offline (excluded from --all-deterministic).
+    /// Opt-in boundary: replay recorded network wire frames deterministically offline (Python only; excluded from --all-deterministic).
     #[arg(long)]
     pub net_replay: bool,
 
-    /// Opt-in boundary: propagate Rewind agent and deterministic seed into child subprocesses (excluded from --all-deterministic).
+    /// Opt-in boundary: propagate Rewind agent and deterministic seed into child subprocesses (not implemented yet: rejected by every runtime).
     #[arg(long)]
     pub propagate_children: bool,
 }
@@ -670,15 +753,15 @@ pub enum CliCommand {
 
 #[derive(Clone, Debug, Args)]
 pub struct CheckArgs {
-    /// Number of schedule seeds to execute.
-    #[arg(long, default_value_t = 50, value_name = "N")]
+    /// Number of schedule seeds to execute (must be >= 1); for `--strategy exhaustive` the run budget (256 when omitted).
+    #[arg(long, default_value_t = 50, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     pub seeds: u64,
 
     /// Base deterministic scheduler seed.
     #[arg(long, default_value_t = 0, env = "REWIND_SEED", value_name = "U64")]
     pub seed: u64,
 
-    /// Scheduling strategy (`pct`, `random`, `wakeup`, `pct-sync`, `conflict`, `surgical`, `pos`, `starve`, `exhaustive`, `trust`, `guided`, `all`).
+    /// Scheduling strategy (`pct`, `random`, `wakeup`, `pct-sync`, `conflict`, `surgical` (needs `--target-bci-set`), `starve`, `exhaustive`, `guided`, `all`).
     #[arg(long, value_enum, default_value_t = CliStrategy::Pct, env = "REWIND_STRATEGY")]
     pub strategy: CliStrategy,
 
@@ -754,7 +837,7 @@ pub struct CheckArgs {
     #[arg(long, value_delimiter = ',', value_name = "MODES")]
     pub fault_inject: Vec<String>,
 
-    /// Enable the deterministic strategy portfolio (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and all zero-false-positive spec-legal detectors.
+    /// Enable the deterministic strategy portfolio (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and all zero-false-positive spec-legal detectors the selected runtime implements.
     #[arg(long, alias = "deterministic-all")]
     pub all_deterministic: bool,
 
@@ -787,6 +870,17 @@ pub struct CheckArgs {
 }
 
 impl CheckArgs {
+    /// `--strategy exhaustive` run budget used when `--seeds` was not given on the command line.
+    pub const EXHAUSTIVE_DEFAULT_MAX_RUNS: u64 = 256;
+
+    /// Apply defaults that depend on whether `--seeds` was typed: an omitted `--seeds` gives
+    /// `--strategy exhaustive` a 256-run budget, while an explicit `--seeds N` (including 50) is kept.
+    pub fn apply_seeds_source(&mut self, seeds_from_command_line: bool) {
+        if !seeds_from_command_line && self.strategy == CliStrategy::Exhaustive {
+            self.seeds = Self::EXHAUSTIVE_DEFAULT_MAX_RUNS;
+        }
+    }
+
     /// Return `true` when deterministic strategy portfolio execution should be used.
     pub fn uses_deterministic_portfolio(&self) -> bool {
         self.strategy == CliStrategy::All
@@ -914,7 +1008,7 @@ pub struct ForkArgs {
     #[arg(long, value_name = "U64")]
     pub seed: Option<u64>,
 
-    /// Scheduling strategy from `<STEP> + 1` (`pct`, `pct-sync`, `wakeup`, `conflict`, `surgical`, `pos`, `starve`, `trust`, `random`).
+    /// Scheduling strategy from `<STEP> + 1` (`pct`, `pct-sync`, `wakeup`, `conflict`, `surgical` (needs `REWIND_TARGET_BCI_SET`), `starve`, `random`).
     #[arg(long, value_enum)]
     pub strategy: Option<CliStrategy>,
 
@@ -984,15 +1078,15 @@ pub struct ForkSweepArgs {
     #[arg(long, default_value_t = 1, value_name = "K")]
     pub stride: u64,
 
-    /// Number of seeds to run at each fork step.
-    #[arg(long, default_value_t = 1, value_name = "N")]
+    /// Number of seeds to run at each fork step (must be >= 1).
+    #[arg(long, default_value_t = 1, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     pub seeds: u64,
 
     /// Starting seed for each fork step.
     #[arg(long, default_value_t = 0, value_name = "S")]
     pub seed: u64,
 
-    /// Scheduling strategy (`wakeup`, `pct`, `pct-sync`, `conflict`, `surgical`, `pos`, `starve`, `trust`, or `random`).
+    /// Scheduling strategy (`wakeup`, `pct`, `pct-sync`, `conflict`, `surgical` (needs `REWIND_TARGET_BCI_SET`), `starve`, or `random`).
     #[arg(long, value_enum, default_value_t = CliStrategy::Wakeup)]
     pub strategy: CliStrategy,
 
@@ -1294,6 +1388,49 @@ mod tests {
                 assert!(c.fault_inject.is_empty());
                 assert_eq!(c.target, vec!["tests/test_counter.py"]);
             }
+            _ => panic!("expected check"),
+        }
+    }
+
+    #[test]
+    fn check_and_fork_sweep_reject_zero_seeds_at_parse_time() {
+        let err = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--seeds",
+            "0",
+            "--",
+            "tests/test_counter.py::test_buggy",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("--seeds"), "{err}");
+
+        let err = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "fork-sweep",
+            "abcd1234",
+            "--from",
+            "1",
+            "--to",
+            "2",
+            "--seeds",
+            "0",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+
+        let ok = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--seeds",
+            "1",
+            "tests/test_counter.py",
+        ])
+        .unwrap();
+        match ok.command {
+            CliCommand::Check(c) => assert_eq!(c.seeds, 1),
             _ => panic!("expected check"),
         }
     }
@@ -2346,7 +2483,17 @@ mod tests {
         match check_cli.command {
             CliCommand::Check(c) => {
                 assert_eq!(c.strategy, CliStrategy::Surgical);
-                assert_eq!(StrategyKind::from(c.strategy), StrategyKind::Conflict);
+                assert_eq!(StrategyKind::from(c.strategy), StrategyKind::Surgical);
+                assert_eq!(StrategyKind::Surgical.to_string(), "surgical");
+                assert_eq!(
+                    serde_json::to_value(StrategyKind::Surgical).unwrap(),
+                    "surgical"
+                );
+                assert!(validate_cli_strategy(
+                    c.strategy,
+                    c.perturbations.target_bci_set.as_deref()
+                )
+                .is_ok());
                 assert_eq!(
                     c.perturbations.target_bci_set.as_deref(),
                     Some("target-bci.json")
@@ -2367,10 +2514,12 @@ mod tests {
 
     #[test]
     fn check_parses_wave3_strategies_zero_fp_detectors_and_opt_in_chaos() {
-        // 1. `--strategy pos` and `--strategy trust` across check, fork, and fork-sweep.
-        for (strat_str, expected_cli, expected_kind) in [
-            ("pos", CliStrategy::Pos, StrategyKind::Conflict),
-            ("trust", CliStrategy::Trust, StrategyKind::Exhaustive),
+        // 1. `--strategy pos` and `--strategy trust` still parse on check, fork, and fork-sweep
+        //    (so the rejection is tailored), but no worker implements them: they are rejected
+        //    instead of silently running `conflict` / bounded-BFS `exhaustive`.
+        for (strat_str, expected_cli, expected_err) in [
+            ("pos", CliStrategy::Pos, "Partial Order Sampling is not implemented"),
+            ("trust", CliStrategy::Trust, "TruSt DPOR is not implemented by any worker"),
         ] {
             let cli_check = RewindCli::<EmptyExtra>::try_parse_from([
                 "rewindjvm",
@@ -2384,7 +2533,8 @@ mod tests {
             match cli_check.command {
                 CliCommand::Check(c) => {
                     assert_eq!(c.strategy, expected_cli);
-                    assert_eq!(StrategyKind::from(c.strategy), expected_kind);
+                    let err = validate_cli_strategy(c.strategy, None).unwrap_err().to_string();
+                    assert!(err.contains(expected_err), "{err}");
                 }
                 _ => panic!("expected check"),
             }
@@ -2401,7 +2551,7 @@ mod tests {
             match cli_fork.command {
                 CliCommand::Fork(f) => {
                     assert_eq!(f.strategy, Some(expected_cli));
-                    assert_eq!(f.strategy.map(StrategyKind::from), Some(expected_kind));
+                    assert!(reject_unimplemented_strategy(expected_cli).is_err());
                 }
                 _ => panic!("expected fork"),
             }
@@ -2421,7 +2571,7 @@ mod tests {
             match cli_sweep.command {
                 CliCommand::ForkSweep(fs) => {
                     assert_eq!(fs.strategy, expected_cli);
-                    assert_eq!(StrategyKind::from(fs.strategy), expected_kind);
+                    assert!(reject_unimplemented_strategy(fs.strategy).is_err());
                 }
                 _ => panic!("expected fork-sweep"),
             }
@@ -2512,5 +2662,42 @@ mod tests {
         assert!(!resolved_args.perturbations.net_record);
         assert!(!resolved_args.perturbations.net_replay);
         assert!(!resolved_args.perturbations.propagate_children);
+    }
+
+    #[test]
+    fn strategy_help_hides_unimplemented_names_and_seeds_source_sets_exhaustive_budget() {
+        use clap::{CommandFactory, FromArgMatches};
+        let mut cmd = RewindCli::<EmptyExtra>::command();
+        let help = cmd
+            .find_subcommand_mut("check")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("surgical"), "{help}");
+        assert!(!help.contains("pos:") && !help.contains("trust"), "{help}");
+
+        let parse = |argv: &[&str]| {
+            let matches = RewindCli::<EmptyExtra>::command()
+                .try_get_matches_from(argv)
+                .unwrap();
+            let cli = RewindCli::<EmptyExtra>::from_arg_matches(&matches).unwrap();
+            let CliCommand::Check(mut c) = cli.command else {
+                panic!("expected check");
+            };
+            c.apply_seeds_source(subcommand_arg_from_command_line(&matches, "check", "seeds"));
+            c.seeds
+        };
+        // Omitted --seeds: exhaustive gets the 256-run budget, other strategies keep 50.
+        assert_eq!(parse(&["r", "check", "--strategy", "exhaustive", "--", "T"]), 256);
+        assert_eq!(parse(&["r", "check", "--", "T"]), 50);
+        // A typed --seeds 50 is honoured as the exhaustive budget (was rewritten to 256).
+        assert_eq!(
+            parse(&["r", "check", "--strategy", "exhaustive", "--seeds", "50", "--", "T"]),
+            50
+        );
+        assert_eq!(
+            parse(&["r", "check", "--strategy", "exhaustive", "--seeds", "7", "--", "T"]),
+            7
+        );
     }
 }

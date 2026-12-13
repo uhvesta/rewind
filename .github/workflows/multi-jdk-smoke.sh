@@ -11,7 +11,9 @@ Options / Environment Variables:
   --agent-jar PATH       Path to rewind-agent-all.jar (env: AGENT_JAR)
   --tracer-jar PATH      Path to rewind-io-tracer.jar (env: TRACER_JAR)
   --work-dir PATH        Working directory (env: SMOKE_WORK_DIR; default: mktemp -d)
-  --keep                 Keep auto-created SMOKE_WORK_DIR on exit
+  --semdiff-dir PATH     Differential semantics fixtures (env: SEMDIFF_DIR;
+                         default: java/rewind-agent/src/test/resources/semdiff)
+  --keep                Keep auto-created SMOKE_WORK_DIR on exit
   -h, --help             Show this help message
 EOF
 }
@@ -21,6 +23,7 @@ JAVA_HOME="${JAVA_HOME:-}"
 AGENT_JAR="${AGENT_JAR:-java/rewind-agent/build/libs/rewind-agent-all.jar}"
 TRACER_JAR="${TRACER_JAR:-java/rewind-gradle-plugin/build/libs/rewind-io-tracer.jar}"
 SMOKE_WORK_DIR="${SMOKE_WORK_DIR:-}"
+SEMDIFF_DIR="${SEMDIFF_DIR:-java/rewind-agent/src/test/resources/semdiff}"
 KEEP_WORK_DIR=false
 
 while [[ $# -gt 0 ]]; do
@@ -63,6 +66,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --work-dir=*|--smoke-work-dir=*)
       SMOKE_WORK_DIR="${1#*=}"
+      shift
+      ;;
+    --semdiff-dir)
+      SEMDIFF_DIR="$2"
+      shift 2
+      ;;
+    --semdiff-dir=*)
+      SEMDIFF_DIR="${1#*=}"
       shift
       ;;
     --keep)
@@ -646,7 +657,7 @@ run_agent_target() {
     -cp "$CLASSES_DIR" \
     dev.rewind.agent.RewindRunner \
     --config "$cfg_path" \
-    "${extra_flags[@]}" >"$log_path" 2>&1 || rc=$?
+    ${extra_flags[@]+"${extra_flags[@]}"} >"$log_path" 2>&1 || rc=$?
 
   return "$rc"
 }
@@ -859,4 +870,161 @@ if not any(c in reads for c in candidates):
     raise SystemExit(f"Expected {candidates} in readFiles: {reads}")
 PY
 echo "  pass: io-manifest.json validated for :multiJdkSmoke"
+
+# Check 9: differential semantics fixtures (same convention as SemanticsDifferentialTest):
+# the "SEMDIFF " stdout lines with no agent must equal those with -javaagent only and under RewindRunner.
+semdiff_directive() {
+  local src="$1"
+  local key="$2"
+  local default="$3"
+  python3 - "$src" "$key" "$default" <<'PY'
+import re, sys
+src, key, default = sys.argv[1:4]
+val = default
+with open(src, "r", encoding="utf-8") as f:
+    for line in f:
+        m = re.match(r"^\s*//\s*semdiff-([a-z-]+)\s*:\s*(.*?)\s*$", line)
+        if not m:
+            continue
+        if m.group(1) not in ("min-jdk", "modes", "hidden"):
+            sys.exit("unknown directive semdiff-%s in %s" % (m.group(1), src))
+        if m.group(1) == key:
+            val = m.group(2)
+print(val.replace(",", " "))
+PY
+}
+
+semdiff_exec() {
+  # semdiff_exec <stdout-file> <stderr-file> <cmd...>: 60 s wall-clock limit, exit 124 on timeout.
+  python3 - "$@" <<'PY'
+import os, subprocess, sys
+out_path, err_path, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
+with open(out_path, "wb") as out, open(err_path, "wb") as err:
+    p = subprocess.Popen(cmd, stdout=out, stderr=err, stdin=subprocess.DEVNULL)
+    try:
+        sys.exit(p.wait(timeout=60))
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        err.write(b"\n[semdiff] TIMEOUT after 60 s\n")
+        sys.exit(124)
+PY
+}
+
+semdiff_fail() {
+  local label="$1"
+  local out_file="$2"
+  local err_file="$3"
+  {
+    echo "--- last 40 lines of stdout ($label) ---"
+    tail -n 40 "$out_file" || true
+    echo "--- last 40 lines of stderr ($label) ---"
+    tail -n 40 "$err_file" || true
+  } >&2
+}
+
+if [[ ! -d "$SEMDIFF_DIR" ]]; then
+  echo "[check 9] SKIP: semdiff fixture directory not found: $SEMDIFF_DIR (set --semdiff-dir / SEMDIFF_DIR)"
+else
+  SEMDIFF_DIR="$(abs_path "$SEMDIFF_DIR")"
+  echo "[check 9] Differential semantics fixtures from $SEMDIFF_DIR (JDK $MAJOR)..."
+  SEMDIFF_WORK="$SMOKE_WORK_DIR/semdiff"
+  SEMDIFF_RUNS=0
+  for fx_src in "$SEMDIFF_DIR"/*.java; do
+    [[ -f "$fx_src" ]] || continue
+    fx_name="$(basename "$fx_src" .java)"
+    fx_min="$(semdiff_directive "$fx_src" min-jdk 8)" || fail "semdiff $fx_name: bad directive"
+    fx_modes="$(semdiff_directive "$fx_src" modes "inactive,active")" || fail "semdiff $fx_name: bad directive"
+    fx_hidden="$(semdiff_directive "$fx_src" hidden "")" || fail "semdiff $fx_name: bad directive"
+    if [[ "$MAJOR" -lt "$fx_min" ]]; then
+      echo "  skip: $fx_name needs JDK >= $fx_min"
+      continue
+    fi
+    fx_dir="$SEMDIFF_WORK/$fx_name"
+    mkdir -p "$fx_dir/src" "$fx_dir/classes" "$fx_dir/hidden"
+    cp "$fx_src" "$fx_dir/src/$fx_name.java"
+    "$JAVAC_BIN" -nowarn -encoding UTF-8 -d "$fx_dir/classes" "$fx_dir/src/$fx_name.java" \
+      || fail "semdiff $fx_name: javac failed"
+    if [[ -n "$fx_hidden" ]]; then
+      [[ -d "$SEMDIFF_DIR/$fx_hidden" ]] || fail "semdiff $fx_name: hidden dir $SEMDIFF_DIR/$fx_hidden not found"
+      "$JAVAC_BIN" -nowarn -encoding UTF-8 -cp "$fx_dir/classes" -d "$fx_dir/hidden" "$SEMDIFF_DIR/$fx_hidden"/*.java \
+        || fail "semdiff $fx_name: javac failed for $fx_hidden"
+    fi
+
+    NONE_RC=0
+    REWIND_HOME="$REWIND_HOME_DIR" semdiff_exec "$fx_dir/none.out" "$fx_dir/none.err" \
+      "$JAVA_BIN" -Dsemdiff.hidden="$fx_dir/hidden" -cp "$fx_dir/classes" "$fx_name" || NONE_RC=$?
+    grep '^SEMDIFF ' "$fx_dir/none.out" > "$fx_dir/none.lines" || true
+    if [[ "$NONE_RC" -ne 0 || ! -s "$fx_dir/none.lines" ]]; then
+      semdiff_fail "$fx_name none" "$fx_dir/none.out" "$fx_dir/none.err"
+      fail "semdiff fixture $fx_name is broken: the no-agent run must exit 0 and print 'SEMDIFF ' lines (rc=$NONE_RC)"
+    fi
+
+    for mode in $fx_modes; do
+      out="$fx_dir/$mode.out"
+      err="$fx_dir/$mode.err"
+      MODE_RC=0
+      case "$mode" in
+        inactive)
+          REWIND_HOME="$REWIND_HOME_DIR" semdiff_exec "$out" "$err" \
+            "$JAVA_BIN" -javaagent:"$AGENT_JAR" -Dsemdiff.hidden="$fx_dir/hidden" -cp "$fx_dir/classes" "$fx_name" \
+            || MODE_RC=$?
+          ;;
+        active|active-stale|active-race)
+          run_dir="$fx_dir/run-$mode"
+          mkdir -p "$run_dir"
+          write_config_json "$fx_dir/$mode.json" "semdiff-$fx_name-$mode" "$run_dir" "run" 7 "$fx_name"
+          python3 - "$fx_dir/$mode.json" "$mode" <<'PY'
+import json, sys
+path, mode = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+if mode == "active-stale":
+    cfg["staleReads"] = True
+elif mode == "active-race":
+    cfg["detectRaces"] = True
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
+PY
+          REWIND_HOME="$REWIND_HOME_DIR" semdiff_exec "$out" "$err" \
+            "$JAVA_BIN" -javaagent:"$AGENT_JAR" -Dsemdiff.hidden="$fx_dir/hidden" -cp "$fx_dir/classes" \
+            dev.rewind.agent.RewindRunner --config "$fx_dir/$mode.json" || MODE_RC=$?
+          ;;
+        *)
+          fail "semdiff $fx_name: unknown mode '$mode' (allowed: inactive active active-stale active-race)"
+          ;;
+      esac
+      [[ "$MODE_RC" -ne 124 ]] || { semdiff_fail "$fx_name $mode" "$out" "$err"; fail "semdiff $fx_name $mode timed out"; }
+      grep '^SEMDIFF ' "$out" > "$fx_dir/$mode.lines" || true
+      if ! cmp -s "$fx_dir/none.lines" "$fx_dir/$mode.lines"; then
+        echo "semdiff $fx_name jdk$MAJOR $mode DIFF"
+        diff -u "$fx_dir/none.lines" "$fx_dir/$mode.lines" >&2 || true
+        semdiff_fail "$fx_name $mode" "$out" "$err"
+        fail "semdiff $fx_name ($mode, JDK $MAJOR): SEMDIFF lines differ from the no-agent run"
+      fi
+      if [[ "$mode" == "inactive" && "$MODE_RC" -ne "$NONE_RC" ]]; then
+        semdiff_fail "$fx_name $mode" "$out" "$err"
+        fail "semdiff $fx_name (inactive, JDK $MAJOR): exit code $MODE_RC != no-agent exit code $NONE_RC"
+      fi
+      if [[ "$mode" != "inactive" ]]; then
+        [[ -f "$run_dir/.worker_result.json" ]] || { semdiff_fail "$fx_name $mode" "$out" "$err"; fail "semdiff $fx_name $mode: missing $run_dir/.worker_result.json"; }
+        SD_STATUS="$(parse_worker_result "$run_dir/.worker_result.json" status)"
+        if [[ "$SD_STATUS" != "pass" ]]; then
+          semdiff_fail "$fx_name $mode" "$out" "$err"
+          fail "semdiff $fx_name ($mode, JDK $MAJOR): worker status '$SD_STATUS' (expected pass)"
+        fi
+      fi
+      for pattern in VerifyError NoSuchMethodError ClassFormatError IncompatibleClassChangeError \
+        "[rewind-agent] Warning: failed to transform"; do
+        if grep -Fqs -- "$pattern" "$out" "$err" && ! grep -Fqs -- "$pattern" "$fx_dir/none.out" "$fx_dir/none.err"; then
+          semdiff_fail "$fx_name $mode" "$out" "$err"
+          fail "semdiff $fx_name ($mode, JDK $MAJOR): output contained '$pattern'"
+        fi
+      done
+      echo "semdiff $fx_name jdk$MAJOR $mode SAME"
+      SEMDIFF_RUNS=$((SEMDIFF_RUNS + 1))
+    done
+  done
+  echo "  pass: $SEMDIFF_RUNS semdiff fixture x mode runs matched the no-agent run"
+fi
 echo "=== ALL MULTI-JDK SMOKE CHECKS PASSED (JDK $MAJOR) ==="

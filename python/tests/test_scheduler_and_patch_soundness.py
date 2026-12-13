@@ -240,14 +240,15 @@ def test_patch_symmetry_and_busy_handler(monkeypatch):
     assert isinstance(_thread.allocate_lock(), patch.RewindLock)
     assert isinstance(_thread.RLock(), patch.RewindRLock)
     sqlite3.connect(":memory:").close()
-    handlers, delays = [], []
+    # F-PY-06: no busy handler (sqlite3 has no set_busy_handler); the coop connection remembers the
+    # user's timeout, and a single-thread call keeps the native busy timeout at exactly that value.
     with monkeypatch.context() as m:
-        m.setattr(_orig, "orig_sqlite3_connect", lambda *a, **kw: SimpleNamespace(set_busy_handler=handlers.append))
         m.setattr(patch, "get_active_scheduler",
-                  lambda: SimpleNamespace(_should_bypass_sync=lambda: False, sleep=delays.append))
-        sqlite3.connect(":memory:", timeout=.001)
-        assert handlers[0](0) and not handlers[0](1)
-        assert delays == [.001]
+                  lambda: SimpleNamespace(_should_bypass_sync=lambda: False, live_thread_count=1))
+        conn = sqlite3.connect(":memory:", timeout=.25)
+        assert conn._rewind_busy_timeout_s == .25
+        assert conn.execute("PRAGMA busy_timeout").fetchone() == (250,)
+        conn.close()
     patch.uninstall_patches()
     patch.uninstall_patches()
     assert snapshot() == before
@@ -364,3 +365,14 @@ def test_raw_thread_is_managed(tmp_path):
         ident = _thread.start_new_thread(worker, ())
         assert done.wait(1)
         assert seen == [ident]
+
+
+def test_max_steps_exhaustion_is_typed_step_budget(tmp_path):
+    # A --max-steps stop is censored search-limit data, not a product timeout (F-CORE-01).
+    with session(tmp_path, max_steps=5) as run:
+        for _ in range(50):
+            run.scheduler.yield_point(op="spin", loc="spin.py:1")
+    assert run.result.status == "timeout"
+    assert run.result.failure is not None
+    assert run.result.failure.kind == "step_budget_exhausted"
+    assert run.result.failure.message.startswith("Exceeded maxSteps (5)")

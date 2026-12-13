@@ -1331,6 +1331,149 @@ public class NetworkBoundaryAndTurboTest {
         assertEquals(2L, boundary.getFaultInjectCount());
     }
 
+    private static RewindNetworkBoundary replayOrdersBoundary() {
+        String specJson = "{"
+                + "\"schemaVersion\":\"rewind-fault-spec/v1\","
+                + "\"rules\":[{"
+                + "  \"boundary\":\"http\","
+                + "  \"authority\":\"nonexistent.invalid:9999\","
+                + "  \"pathOrMethod\":\"/v1/orders\","
+                + "  \"action\":{\"kind\":\"replay_response\",\"httpStatus\":200,\"body\":\"{\\\"ok\\\":true}\"}"
+                + "}]}";
+        return new RewindNetworkBoundary(false, null, null, RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS,
+                RewindNetworkBoundary.parseFaultSpecString(specJson), null);
+    }
+
+    /** Records every Flow signal; {@code onSub} decides what to do with the subscription. */
+    private static class ProbeBodySubscriber implements HttpResponse.BodySubscriber<String> {
+        final List<String> signals = Collections.synchronizedList(new ArrayList<>());
+        final java.util.concurrent.CompletableFuture<String> body = new java.util.concurrent.CompletableFuture<>();
+        final java.util.function.BiConsumer<ProbeBodySubscriber, java.util.concurrent.Flow.Subscription> onSub;
+        volatile java.util.concurrent.Flow.Subscription subscription;
+
+        ProbeBodySubscriber(
+                java.util.function.BiConsumer<ProbeBodySubscriber, java.util.concurrent.Flow.Subscription> onSub) {
+            this.onSub = onSub;
+        }
+
+        @Override
+        public java.util.concurrent.CompletionStage<String> getBody() {
+            return body;
+        }
+
+        @Override
+        public void onSubscribe(java.util.concurrent.Flow.Subscription s) {
+            subscription = s;
+            signals.add("subscribe");
+            onSub.accept(this, s);
+        }
+
+        @Override
+        public void onNext(List<java.nio.ByteBuffer> item) {
+            StringBuilder sb = new StringBuilder();
+            for (java.nio.ByteBuffer b : item) {
+                sb.append(StandardCharsets.UTF_8.decode(b.duplicate()));
+            }
+            signals.add("next:" + sb);
+        }
+
+        @Override
+        public void onError(Throwable t) {
+            signals.add("error:" + t.getClass().getSimpleName());
+            body.completeExceptionally(t);
+        }
+
+        @Override
+        public void onComplete() {
+            signals.add("complete");
+            body.complete("completed");
+        }
+    }
+
+    /** A2:NET-15: replayed body delivery must honour Flow demand and cancellation. */
+    @Test
+    @org.junit.jupiter.api.Timeout(60)
+    @SuppressWarnings("unchecked")
+    void replayResponseHttpClientBodySubscriberHonoursDemandAndCancel() throws Exception {
+        RewindNetworkBoundary boundary = replayOrdersBoundary();
+        HttpRequest req = HttpRequest.newBuilder(
+                URI.create("http://nonexistent.invalid:9999/v1/orders")).GET().build();
+
+        // No demand signalled: nothing may be pushed; the body completes on its own terms.
+        ProbeBodySubscriber lazy = new ProbeBodySubscriber((p, s) -> p.body.complete("no-demand"));
+        HttpResponse<String> lazyResp = (HttpResponse<String>) boundary.tryReplayHttpRequest(
+                req, (HttpResponse.BodyHandler<String>) info -> lazy, "Test.java:30");
+        assertEquals("no-demand", lazyResp.body());
+        assertEquals(List.of("subscribe"), lazy.signals, "onNext/onComplete delivered without demand");
+        // Demand arriving later drives delivery.
+        lazy.subscription.request(1);
+        assertEquals(List.of("subscribe", "next:{\"ok\":true}", "complete"), lazy.signals);
+
+        // Cancelled in onSubscribe: nothing may be delivered, now or after a later request.
+        ProbeBodySubscriber cancelling = new ProbeBodySubscriber((p, s) -> {
+            s.cancel();
+            p.body.complete("cancelled");
+        });
+        HttpResponse<String> cancelResp = (HttpResponse<String>) boundary.tryReplayHttpRequest(
+                req, (HttpResponse.BodyHandler<String>) info -> cancelling, "Test.java:31");
+        assertEquals("cancelled", cancelResp.body());
+        cancelling.subscription.request(1);
+        assertEquals(List.of("subscribe"), cancelling.signals, "signals delivered after cancel");
+
+        // Reactive Streams 3.9: non-positive demand is signalled as onError(IllegalArgumentException).
+        ProbeBodySubscriber zeroDemand = new ProbeBodySubscriber((p, s) -> s.request(0));
+        IOException zeroErr = assertThrows(IOException.class,
+                () -> boundary.tryReplayHttpRequest(req, (HttpResponse.BodyHandler<String>) info -> zeroDemand,"Test.java:32"));
+        assertTrue(zeroErr.getCause() instanceof IllegalArgumentException, () -> "cause=" + zeroErr.getCause());
+        assertEquals(List.of("subscribe", "error:IllegalArgumentException"), zeroDemand.signals);
+
+        // The standard handlers still materialize the replayed body.
+        HttpResponse<byte[]> bytes = (HttpResponse<byte[]>) boundary.tryReplayHttpRequest(
+                req, HttpResponse.BodyHandlers.ofByteArray(), "Test.java:33");
+        assertEquals("{\"ok\":true}", new String(bytes.body(), StandardCharsets.UTF_8));
+        HttpResponse<InputStream> stream = (HttpResponse<InputStream>) boundary.tryReplayHttpRequest(
+                req, HttpResponse.BodyHandlers.ofInputStream(), "Test.java:34");
+        try (InputStream is = stream.body()) {
+            assertEquals("{\"ok\":true}", new String(is.readAllBytes(), StandardCharsets.UTF_8));
+        }
+    }
+
+    /** A2:NET-15: a failing body handler or an abort must not be swallowed into a guessed String body. */
+    @Test
+    @org.junit.jupiter.api.Timeout(60)
+    void replayResponseHttpClientPropagatesBodyHandlerFailureAndAbort() {
+        RewindNetworkBoundary boundary = replayOrdersBoundary();
+        HttpRequest req = HttpRequest.newBuilder(
+                URI.create("http://nonexistent.invalid:9999/v1/orders")).GET().build();
+
+        HttpResponse.BodyHandler<String> failing = info -> {
+            throw new IllegalStateException("boom");
+        };
+        IOException err = assertThrows(IOException.class,
+                () -> boundary.tryReplayHttpRequest(req, failing, "Test.java:40"));
+        Throwable root = err;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
+        }
+        assertTrue(root instanceof IllegalStateException && "boom".equals(root.getMessage()),
+                () -> "unexpected root cause: " + err);
+
+        HttpResponse.BodySubscriber<String> failingOnNext = new ProbeBodySubscriber((p, s) -> s.request(1)) {
+            @Override
+            public void onNext(List<java.nio.ByteBuffer> item) {
+                throw new IllegalStateException("onNext boom");
+            }
+        };
+        assertThrows(IOException.class,
+                () -> boundary.tryReplayHttpRequest(req, (HttpResponse.BodyHandler<String>) info -> failingOnNext,"Test.java:41"));
+
+        HttpResponse.BodyHandler<String> aborting = info -> {
+            throw new dev.rewind.rt.RewindAbortError("deadlock", "session aborted");
+        };
+        assertThrows(dev.rewind.rt.RewindAbortError.class,
+                () -> boundary.tryReplayHttpRequest(req, aborting, "Test.java:42"));
+    }
+
     @Test
     void replayResponseGrpcWithoutLiveServer(@TempDir Path tempDir) throws Throwable {
         Map<String, String> sources = new LinkedHashMap<>();

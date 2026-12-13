@@ -40,6 +40,8 @@ abstract class RewindTaskOrderService :
         val controlFilePath: Property<String>
         val maxWorkers: Property<Int>
         val controlTimeoutMs: Property<Long>
+        /** Per-build key of the `rewind.cleanStaleOutputs` count recorded by [RewindStaleOutputCleaner]. */
+        val cleanedStaleOutputsToken: Property<String>
     }
 
     private val executedTasks: MutableList<String> = Collections.synchronizedList(mutableListOf())
@@ -643,6 +645,9 @@ abstract class RewindTaskOrderService :
             if (forceVal != null) {
                 add("# rewind forceTaskOrder=$forceVal")
             }
+            parameters.cleanedStaleOutputsToken.orNull
+                ?.let { RewindStaleOutputCleaner.takeCleanedCount(it) }
+                ?.let { add("# rewind cleanedStaleOutputs=$it") }
             if (ctrl != null) {
                 ctrl.sourcePath?.let { add("# rewind activeTaskOrderSource=$it") }
                 if (ctrl.taskOrder.isNotEmpty()) {

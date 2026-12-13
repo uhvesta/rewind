@@ -42,6 +42,7 @@ from .scheduler import (
     resolve_wall_timeout_ms,
     set_active_process_watchdog,
 )
+from .stacklet import os_thread_count
 
 try:
     from .scheduler import terminate_tracked_child_processes
@@ -233,6 +234,13 @@ def _start_wall_watchdog(wall_ms: int) -> ProcessWatchdog:
         watch_stdin=False,
         wall_grace_ms=_wall_grace_ms(wall_ms),
     )
+
+
+def _await_single_os_thread(timeout_s: float = 1.0) -> None:
+    """Give a just-stopped helper thread a bounded moment to leave the kernel's thread list."""
+    deadline = _orig.orig_monotonic() + timeout_s
+    while os_thread_count() not in (None, 1) and _orig.orig_monotonic() < deadline:
+        _orig.orig_sleep(0.002)
 
 
 def _kill_and_reap_tree(pid: int) -> int:
@@ -1024,6 +1032,7 @@ def _execute_checkpoint_mid_exec(
                     base_pw.stop()
                     set_active_process_watchdog(None)
                     base_pw = None
+                    _await_single_os_thread()
                 if not sched.can_fork_mid_execution():
                     left_ms = wall_ms
                     if wall_ms > 0:
@@ -1036,7 +1045,9 @@ def _execute_checkpoint_mid_exec(
                 sys.stdout.flush()
                 sys.stderr.flush()
                 if hasattr(gc, "freeze"):
-                    gc.collect()
+                    # No gc.collect() here: this callback runs with the scheduler lock held, and a
+                    # collection runs arbitrary finalizers (which may re-enter the scheduler).
+                    # gc.freeze() runs no Python code.
                     gc.freeze()
                     mid_exec_frozen = True
 

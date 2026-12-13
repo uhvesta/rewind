@@ -1,8 +1,8 @@
-use crate::cache::{is_replayable_deterministic_pass, CachedPassResult, CACHE_FORMAT_VERSION};
+use crate::cache::{admit_pass, PassEvidence};
 use crate::runner::{
     build_worker_env_map_for_config, check_result_cache, effective_wall_timeout_ms,
-    execute_single_run_with_options, finalize_worker_run, prepare_run_with_port_range,
-    wall_timeout_ms_from_env, ChildKillGuard, PortRange, RunRequest, SingleRunOutcome,
+    execute_single_run_with_options, finalize_worker_run, is_watchdog_wall_timeout_exit,
+    prepare_run_with_port_range, wall_timeout_ms_from_env, watchdog_kill_grace_ms, ChildKillGuard, PortRange, RunRequest, SingleRunOutcome,
     WorkerAdapter, WorkerCommand,
 };
 use crate::schema::{
@@ -88,6 +88,87 @@ pub struct WarmWorkerStats {
     pub fallback_runs: usize,
     pub verified_samples: usize,
     pub verification_mismatches: usize,
+    /// Worker processes killed instead of reused because a run left them unfit (see `retire_reasons`).
+    pub retired_workers: usize,
+    /// Retirements by reason code (the part of `retireReason` before the first `:`).
+    pub retire_reasons: BTreeMap<String, usize>,
+}
+
+/// Sidecar written into the run directory of the run after which a warm worker was retired.
+pub const WORKER_LIFECYCLE_FILE: &str = "worker_lifecycle.json";
+
+/// Worker-lifecycle facts carried on a warm `{"op":"result"}` line next to the `WorkerResult`.
+///
+/// Wire format (all optional, so older agents stay compatible): top-level `"reusable": bool`
+/// (default `true`) and `"retireReason": string`; `"survivingThreads": [string]` at top level or
+/// inside `result`. A `retireReason` without `reusable` means not reusable.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WarmRunLifecycle {
+    pub reusable: bool,
+    pub retire_reason: Option<String>,
+    pub surviving_threads: Vec<String>,
+}
+
+impl WarmRunLifecycle {
+    fn from_rpc(wrapper: &serde_json::Value, result: &serde_json::Value) -> Self {
+        let retire_reason = wrapper
+            .get("retireReason")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let reusable = wrapper
+            .get("reusable")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(retire_reason.is_none());
+        let threads = wrapper
+            .get("survivingThreads")
+            .or_else(|| result.get("survivingThreads"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            reusable,
+            retire_reason,
+            surviving_threads: threads,
+        }
+    }
+}
+
+/// A decoded warm run response: the result plus whether the worker may run another seed.
+#[derive(Clone, Debug)]
+pub struct WarmRunReply {
+    pub result: WorkerResult,
+    pub lifecycle: WarmRunLifecycle,
+}
+
+/// Reads `.worker_result.json` left by a warm worker that died or hung after finalizing the run.
+/// Rejects files older than `not_before` (stale) and anything that does not parse (half-written).
+fn read_completed_worker_result(
+    path: &std::path::Path,
+    not_before: std::time::SystemTime,
+) -> Option<WorkerResult> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    if modified + Duration::from_secs(1) < not_before {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<WorkerResult>(&text).ok()
+}
+
+fn write_lifecycle_sidecar(run_dir: &std::path::Path, reason: &str, surviving_threads: &[String]) {
+    let doc = serde_json::json!({
+        "warm": true,
+        "retired": true,
+        "reason": reason,
+        "survivingThreads": surviving_threads,
+    });
+    if let Ok(mut text) = serde_json::to_string_pretty(&doc) {
+        text.push('\n');
+        let _ = std::fs::write(run_dir.join(WORKER_LIFECYCLE_FILE), text);
+    }
 }
 
 /// Client managing a single persistent warm worker process over stdin/stdout JSON lines.
@@ -129,6 +210,12 @@ impl WarmWorkerClient {
         for (k, v) in &cmd_spec.env {
             cmd.env(k, v);
         }
+        // A2:WARM-11: like the fresh path, each warm worker leads its own process group. Its in-JVM orphan
+        // scan then only ever sees its own descendants (never sibling workers or the CLI), and
+        // ChildKillGuard::kill_and_reap's kill(-pid) reaches the worker's descendants. CLI death is still
+        // detected by the worker's REWIND_PARENT_PID guard and stdin EOF, not by group signals.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
 
         let mut child = cmd
             .spawn()
@@ -243,6 +330,17 @@ impl WarmWorkerClient {
         env: &BTreeMap<String, String>,
         timeout: Duration,
     ) -> std::result::Result<WorkerResult, WarmRunError> {
+        self.run_reply(config, env, timeout).map(|r| r.result)
+    }
+
+    /// Like [`Self::run_with_timeout`], but also returns the worker's lifecycle verdict
+    /// (whether the process is still fit to run another seed).
+    pub fn run_reply(
+        &mut self,
+        config: &WorkerConfig,
+        env: &BTreeMap<String, String>,
+        timeout: Duration,
+    ) -> std::result::Result<WarmRunReply, WarmRunError> {
         self.send_request(&WarmWorkerRequest::Run {
             config: config.clone(),
             env: env.clone(),
@@ -262,13 +360,17 @@ impl WarmWorkerClient {
                 .cloned()
                 .context("warm worker result wrapper missing 'result' field")
                 .map_err(WarmRunError::Transport)?;
-            serde_json::from_value(inner)
+            let lifecycle = WarmRunLifecycle::from_rpc(&val, &inner);
+            let result = serde_json::from_value(inner)
                 .context("failed to decode wrapped WorkerResult")
-                .map_err(WarmRunError::Transport)
+                .map_err(WarmRunError::Transport)?;
+            Ok(WarmRunReply { result, lifecycle })
         } else {
-            serde_json::from_value(val)
+            let lifecycle = WarmRunLifecycle::from_rpc(&val, &val);
+            let result = serde_json::from_value(val)
                 .context("failed to decode WorkerResult")
-                .map_err(WarmRunError::Transport)
+                .map_err(WarmRunError::Transport)?;
+            Ok(WarmRunReply { result, lifecycle })
         }
     }
 
@@ -349,6 +451,8 @@ pub struct WarmWorkerPool {
     fallback_runs: AtomicUsize,
     verified_samples: AtomicUsize,
     verification_mismatches: AtomicUsize,
+    retired_workers: AtomicUsize,
+    retire_reasons: Mutex<BTreeMap<String, usize>>,
 }
 
 impl WarmWorkerPool {
@@ -367,6 +471,8 @@ impl WarmWorkerPool {
             fallback_runs: AtomicUsize::new(0),
             verified_samples: AtomicUsize::new(0),
             verification_mismatches: AtomicUsize::new(0),
+            retired_workers: AtomicUsize::new(0),
+            retire_reasons: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -377,7 +483,36 @@ impl WarmWorkerPool {
             fallback_runs: self.fallback_runs.load(Ordering::Relaxed),
             verified_samples: self.verified_samples.load(Ordering::Relaxed),
             verification_mismatches: self.verification_mismatches.load(Ordering::Relaxed),
+            retired_workers: self.retired_workers.load(Ordering::Relaxed),
+            retire_reasons: self
+                .retire_reasons
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
+    }
+
+    /// Kill and reap a worker that must not run another seed, count it, and leave a
+    /// [`WORKER_LIFECYCLE_FILE`] sidecar in `run_dir` (the run after which it was retired).
+    fn retire_worker(
+        &self,
+        mut client: WarmWorkerClient,
+        run_dir: &std::path::Path,
+        reason: &str,
+        surviving_threads: &[String],
+    ) {
+        client.guard.kill_and_reap();
+        drop(client);
+        self.release_slot(None);
+        self.retired_workers.fetch_add(1, Ordering::Relaxed);
+        let code = reason.split(':').next().unwrap_or(reason).trim().to_string();
+        *self
+            .retire_reasons
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(code)
+            .or_insert(0) += 1;
+        write_lifecycle_sidecar(run_dir, reason, surviving_threads);
     }
 
     /// Returns `true` if the pool has been disabled (e.g. after a verification mismatch).
@@ -472,7 +607,8 @@ impl WarmWorkerPool {
         run_index: usize,
         allocated_range: Option<PortRange>,
     ) -> Result<SingleRunOutcome> {
-        let (cache_info, cached_hit) = check_result_cache(store, req)?;
+        let (cache_info, cached_hit) =
+            check_result_cache(store, req, &adapter.launch_fingerprint(req))?;
         if let Some(outcome) = cached_hit {
             return Ok(outcome);
         }
@@ -508,12 +644,86 @@ impl WarmWorkerPool {
         let timer = Instant::now();
         let wall_timeout_ms = effective_wall_timeout_ms(self.config.wall_timeout_ms);
 
-        let worker_result = match client.run_with_timeout(
+        // The worker also writes `.worker_result.json` from endSession, before its teardown. If the
+        // process then dies or hangs, that file is the run's result; never let an older one count.
+        let result_path = prepared.abs_run_dir.join(".worker_result.json");
+        let _ = std::fs::remove_file(&result_path);
+        let sent_at = std::time::SystemTime::now();
+        // The worker's watchdog fires at the limit and writes its verdict; ours is the backstop after a grace.
+        let reply = client.run_reply(
             &prepared.worker_config,
             &env,
-            Duration::from_millis(wall_timeout_ms),
-        ) {
-            Ok(res) => res,
+            Duration::from_millis(
+                wall_timeout_ms.saturating_add(watchdog_kill_grace_ms(wall_timeout_ms)),
+            ),
+        );
+        let reply = match reply {
+            Err(err) => {
+                client.guard.kill_and_reap();
+                match read_completed_worker_result(&result_path, sent_at) {
+                    Some(result) => {
+                        let reason = match &err {
+                            WarmRunError::Timeout(ms) => {
+                                format!("teardown_timeout: no response within {ms}ms after the result was written")
+                            }
+                            WarmRunError::Transport(e) => {
+                                format!("worker_lost_after_result: {e}")
+                            }
+                        };
+                        Ok(WarmRunReply {
+                            result,
+                            lifecycle: WarmRunLifecycle {
+                                reusable: false,
+                                retire_reason: Some(reason),
+                                surviving_threads: Vec::new(),
+                            },
+                        })
+                    }
+                    None => Err(err),
+                }
+            }
+            ok => ok,
+        };
+        // F-FRAME-01: the worker's own watchdog halted it at the wall-clock limit without a result. That is a
+        // wall timeout, not a transport failure to retry in a fresh process (which would hang just as long).
+        let reply = match reply {
+            Err(WarmRunError::Transport(_))
+                if is_watchdog_wall_timeout_exit(
+                    None,
+                    timer.elapsed().as_millis() as u64,
+                    wall_timeout_ms,
+                ) =>
+            {
+                Err(WarmRunError::Timeout(wall_timeout_ms))
+            }
+            other => other,
+        };
+        let worker_result = match reply {
+            Ok(WarmRunReply { result, lifecycle }) if !lifecycle.reusable => {
+                let reason = lifecycle
+                    .retire_reason
+                    .unwrap_or_else(|| "worker_requested_retire".to_string());
+                self.retire_worker(
+                    client,
+                    &prepared.abs_run_dir,
+                    &reason,
+                    &lifecycle.surviving_threads,
+                );
+                self.warm_runs.fetch_add(1, Ordering::Relaxed);
+                return self.finish_warm_run(
+                    store,
+                    adapter,
+                    req,
+                    run_index,
+                    allocated_range,
+                    cache_info,
+                    prepared,
+                    started_at_utc,
+                    timer.elapsed().as_millis() as u64,
+                    result,
+                );
+            }
+            Ok(WarmRunReply { result, .. }) => result,
             Err(WarmRunError::Timeout(timeout_ms)) => {
                 drop(client);
                 self.release_slot(None);
@@ -552,6 +762,7 @@ impl WarmWorkerPool {
                     valid_completion: None,
                     first_blocker: None,
                     fault_telemetry: None,
+                    instrumentation_gaps: None,
                 };
                 return finalize_worker_run(
                     store,
@@ -581,7 +792,35 @@ impl WarmWorkerPool {
         let duration_ms = timer.elapsed().as_millis() as u64;
         self.release_slot(Some(client));
         self.warm_runs.fetch_add(1, Ordering::Relaxed);
+        self.finish_warm_run(
+            store,
+            adapter,
+            req,
+            run_index,
+            allocated_range,
+            cache_info,
+            prepared,
+            started_at_utc,
+            duration_ms,
+            worker_result,
+        )
+    }
 
+    /// Finalize a warm run's record, then run sampled / non-pass fresh-process verification.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_warm_run(
+        &self,
+        store: &RunStore,
+        adapter: &dyn WorkerAdapter,
+        req: &RunRequest,
+        run_index: usize,
+        allocated_range: Option<PortRange>,
+        cache_info: Option<(crate::cache::ResultCache, String)>,
+        prepared: crate::runner::PreparedRun,
+        started_at_utc: String,
+        duration_ms: u64,
+        worker_result: WorkerResult,
+    ) -> Result<SingleRunOutcome> {
         let is_non_pass = self.config.verify_non_pass
             && (worker_result.status != RunStatus::Pass || worker_result.failure.is_some());
         let interval_due = self
@@ -631,54 +870,39 @@ impl WarmWorkerPool {
             && fresh_outcome.record.event_hash == warm_outcome.record.event_hash
         {
             self.verified_samples.fetch_add(1, Ordering::Relaxed);
-            let _ = store.delete_run(&fresh_outcome.record.run_id);
 
+            // Admit through the shared admission rule on the sampled fresh cold run's evidence
+            // (it parsed its events and wrote a schedule); the warm record must qualify too.
             if let Some((cache, cache_key)) = cache_info {
-                if req.perturbations.fault_specs.is_empty()
-                    && warm_outcome.record.target_reached != Some(false)
-                    && warm_outcome.record.valid_completion != Some(false)
-                    && warm_outcome.record.first_blocker.is_none()
-                    && is_replayable_deterministic_pass(
-                        warm_outcome.record.status,
-                        warm_outcome.record.failure.is_some(),
-                        &warm_outcome.record.event_hash,
-                        None,
-                        had_unmanaged_flag,
-                        had_external_io_flag,
-                        warm_outcome.record.replayable,
-                    )
-                {
-                    let entry = CachedPassResult {
-                        format_version: CACHE_FORMAT_VERSION,
-                        cache_key,
-                        event_hash: warm_outcome.record.event_hash.clone(),
-                        event_count: warm_outcome.record.event_count,
-                        steps: warm_outcome.record.steps,
-                        virtual_time_ns: warm_outcome.record.virtual_time_ns,
-                        first_concurrent_step: warm_outcome
-                            .first_concurrent_step
-                            .or(fresh_outcome.first_concurrent_step),
-                        last_concurrent_step: warm_outcome
-                            .last_concurrent_step
-                            .or(fresh_outcome.last_concurrent_step),
-                        conflict_sites: if warm_outcome.conflict_sites.is_empty() {
-                            fresh_outcome.conflict_sites.clone()
-                        } else {
-                            warm_outcome.conflict_sites.clone()
-                        },
-                        target_reached: warm_outcome.record.target_reached,
-                        target_name: warm_outcome.record.target_name.clone(),
-                        target_entry: warm_outcome.record.target_entry,
-                        assertion_entry: warm_outcome.record.assertion_entry,
-                        causal_boundary_reached: warm_outcome.record.causal_boundary_reached,
-                        valid_completion: warm_outcome.record.valid_completion,
-                        source_run_id: Some(warm_outcome.record.run_id.clone()),
-                        command: warm_outcome.record.command.clone(),
-                        cached_at_utc: Utc::now().to_rfc3339(),
-                    };
-                    let _ = cache.put(&entry);
+                if crate::cache::record_is_admissible_pass(&warm_outcome.record).is_ok() {
+                    if let Ok((_, fresh_dir)) = store.resolve_run(&fresh_outcome.record.run_id) {
+                        if let Ok((fresh_events, _)) =
+                            crate::events::read_and_validate_events(&fresh_dir.join("events.jsonl"))
+                        {
+                            let _ = admit_pass(
+                                &cache,
+                                cache_key,
+                                &PassEvidence {
+                                    record: &fresh_outcome.record,
+                                    run_dir: &fresh_dir,
+                                    events: Some(fresh_events.as_slice()),
+                                    worker_had_unmanaged: had_unmanaged_flag,
+                                    worker_had_external_io: had_external_io_flag,
+                                    instrumentation_complete: !fresh_dir
+                                        .join(crate::coverage::INSTRUMENTATION_GAPS_FILENAME)
+                                        .is_file(),
+                                    fault_specs_empty: req.perturbations.fault_specs.is_empty(),
+                                    pass_fast: false,
+                                    first_concurrent_step: fresh_outcome.first_concurrent_step,
+                                    last_concurrent_step: fresh_outcome.last_concurrent_step,
+                                    conflict_sites: &fresh_outcome.conflict_sites,
+                                },
+                            );
+                        }
+                    }
                 }
             }
+            let _ = store.delete_run(&fresh_outcome.record.run_id);
             Ok(warm_outcome)
         } else {
             self.verification_mismatches.fetch_add(1, Ordering::Relaxed);
@@ -752,6 +976,69 @@ mod tests {
             }
         }
         None
+    }
+
+    /// A2:WARM-11: a warm worker leads its own process group (so its in-JVM orphan scan cannot see sibling
+    /// workers or the CLI), and kill_and_reap's group kill reaches the worker's descendants.
+    #[cfg(unix)]
+    #[test]
+    fn warm_worker_spawns_in_own_process_group_and_reaps_descendants() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+        let info = dir.path().join("pg.txt");
+        let script = r#"
+import sys, json, os, subprocess
+child = subprocess.Popen(["sleep", "30"])
+tmp = sys.argv[1] + ".tmp"
+with open(tmp, "w") as f:
+    f.write("%d %d %d" % (os.getpid(), os.getpgrp(), child.pid))
+os.replace(tmp, sys.argv[1])
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg["op"] == "ping":
+        print(json.dumps({"op": "ready"}), flush=True)
+    elif msg["op"] == "shutdown":
+        break
+"#;
+        let cmd = WorkerCommand {
+            program: py,
+            args: vec![
+                "-u".to_string(),
+                "-c".to_string(),
+                script.to_string(),
+                info.to_string_lossy().into_owned(),
+            ],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let mut client = WarmWorkerClient::spawn_with_timeout(&cmd, 30_000).unwrap();
+        let text = fs::read_to_string(&info).unwrap();
+        let nums: Vec<i64> = text.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        let (pid, pgid, grandchild) = (nums[0], nums[1], nums[2]);
+        assert_eq!(pid, pgid, "warm worker must lead its own process group");
+        let alive = |p: i64| {
+            Command::new("ps")
+                .args(["-o", "stat=", "-p", &p.to_string()])
+                .output()
+                .map(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    o.status.success() && !s.is_empty() && !s.starts_with('Z')
+                })
+                .unwrap_or(false)
+        };
+        assert!(alive(grandchild), "worker's child must be alive before kill_and_reap");
+        client.guard.kill_and_reap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alive(grandchild) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let still = alive(grandchild);
+        if still {
+            let _ = Command::new("kill").args(["-9", &grandchild.to_string()]).status();
+        }
+        assert!(!still, "kill_and_reap must reach the worker's descendants via its process group");
     }
 
     struct MockWarmAdapter {
@@ -1335,5 +1622,208 @@ for line in sys.stdin:
             Some("wall_timeout")
         );
         assert_eq!(pool.stats().fallback_runs, 0);
+    }
+
+    /// Fake warm server. Per seed: `behaviour[seed]` is one of
+    /// "ok" (reusable reply), "retire" (reply with reusable=false), "die_after_file" (write a valid
+    /// `.worker_result.json` with steps=7, then exit), "hang_after_file" (write it, then sleep),
+    /// "die_with_stale_file" (write it with an mtime one hour old, then exit).
+    fn lifecycle_server_script(pid_log: &Path, behaviour: &str) -> String {
+        let pid_log_str = pid_log.to_string_lossy().replace('\\', "\\\\");
+        format!(
+            r#"
+import sys, json, pathlib, os, hashlib, time
+pid_log = pathlib.Path("{pid_log_str}")
+behaviour = {behaviour}
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    op = msg.get("op")
+    if op == "ping":
+        print(json.dumps({{"op": "pong"}}), flush=True)
+    elif op == "run":
+        with pid_log.open("a") as f:
+            f.write(f"{{os.getpid()}}\n")
+        cfg = msg["config"]
+        run_dir = pathlib.Path(cfg["runDir"])
+        ev = json.dumps({{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}, separators=(",", ":")) + "\n"
+        h = "sha256:" + hashlib.sha256(ev.encode("utf-8")).hexdigest()
+        (run_dir / "events.jsonl").write_text(ev, encoding="utf-8")
+        res = {{"status":"pass","exitCode":0,"steps":7,"virtualTimeNs":0,"eventCount":1,"eventHash":h,"failure":None}}
+        mode = behaviour.get(str(cfg["seed"]), "ok")
+        if mode in ("die_after_file", "hang_after_file", "die_with_stale_file"):
+            p = run_dir / ".worker_result.json"
+            p.write_text(json.dumps(res), encoding="utf-8")
+            if mode == "die_with_stale_file":
+                old = time.time() - 3600
+                os.utime(p, (old, old))
+            if mode == "hang_after_file":
+                time.sleep(30)
+            sys.exit(3)
+        wrapper = {{"op": "result", "ok": True, "result": res}}
+        if mode == "retire":
+            wrapper["reusable"] = False
+            wrapper["retireReason"] = "surviving_threads"
+            wrapper["survivingThreads"] = ["stubborn-leak"]
+        else:
+            wrapper["reusable"] = True
+        print(json.dumps(wrapper), flush=True)
+    elif op == "shutdown":
+        break
+"#
+        )
+    }
+
+    fn lifecycle_pool(py: &str, pid_log: &Path, behaviour: &str, wall_timeout_ms: u64) -> (WarmWorkerPool, MockWarmAdapter) {
+        let adapter = MockWarmAdapter {
+            python: py.to_string(),
+            server_script: lifecycle_server_script(pid_log, behaviour),
+            oneshot_script: standard_oneshot_script(),
+            enable_server: true,
+        };
+        let server_cmd = adapter.build_server_command(&sample_req(0)).unwrap().unwrap();
+        let pool = WarmWorkerPool::new(
+            server_cmd,
+            WarmWorkerPoolConfig {
+                max_workers: 1,
+                verify_sample_interval: None,
+                wall_timeout_ms,
+                verify_non_pass: true,
+            },
+        );
+        (pool, adapter)
+    }
+
+    fn read_pids(pid_log: &Path) -> Vec<String> {
+        fs::read_to_string(pid_log)
+            .unwrap_or_default()
+            .lines()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn warm_worker_pool_retires_worker_that_reports_unfit_for_reuse() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let pid_log = dir.path().join("pids.log");
+        let (pool, adapter) = lifecycle_pool(&py, &pid_log, r#"{"1": "retire"}"#, DEFAULT_WALL_TIMEOUT_MS);
+
+        let mut run_ids = Vec::new();
+        for idx in 0..4 {
+            let mut req = sample_req(idx as u64);
+            req.no_cache = true;
+            let out = pool.execute_run(&store, &adapter, &req, idx).unwrap();
+            assert_eq!(out.record.status, RunStatus::Pass);
+            assert_eq!(out.record.steps, 7, "warm result is used even when the worker retires");
+            run_ids.push(out.record.run_id.clone());
+        }
+        let pids = read_pids(&pid_log);
+        assert_eq!(pids.len(), 4);
+        assert_eq!(pids[0], pids[1], "seed 0 leaves the worker fit");
+        assert_ne!(pids[1], pids[2], "the worker that answered retire must not run the next seed");
+        assert_eq!(pids[2], pids[3]);
+
+        let stats = pool.stats();
+        assert_eq!(stats.warm_runs, 4);
+        assert_eq!(stats.fallback_runs, 0);
+        assert_eq!(stats.retired_workers, 1);
+        assert_eq!(stats.retire_reasons.get("surviving_threads"), Some(&1));
+
+        let sidecar = dir.path().join("runs").join(&run_ids[1]).join(WORKER_LIFECYCLE_FILE);
+        let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&sidecar).unwrap()).unwrap();
+        assert_eq!(doc["warm"], true);
+        assert_eq!(doc["retired"], true);
+        assert_eq!(doc["reason"], "surviving_threads");
+        assert_eq!(doc["survivingThreads"][0], "stubborn-leak");
+        assert!(!dir.path().join("runs").join(&run_ids[0]).join(WORKER_LIFECYCLE_FILE).exists());
+    }
+
+    #[test]
+    fn warm_worker_lost_after_writing_result_file_yields_that_result() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        // EOF after the result file was written: the file is the result, no fresh re-run.
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let pid_log = dir.path().join("pids.log");
+        let (pool, adapter) =
+            lifecycle_pool(&py, &pid_log, r#"{"1": "die_after_file"}"#, DEFAULT_WALL_TIMEOUT_MS);
+        for idx in 0..3 {
+            let mut req = sample_req(idx as u64);
+            req.no_cache = true;
+            let out = pool.execute_run(&store, &adapter, &req, idx).unwrap();
+            assert_eq!(out.record.status, RunStatus::Pass, "seed {idx}");
+            assert_eq!(out.record.steps, 7, "seed {idx}: recovered warm result, not the fresh one-shot (steps=1)");
+            if idx == 1 {
+                let sidecar = dir.path().join("runs").join(&out.record.run_id).join(WORKER_LIFECYCLE_FILE);
+                let doc: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(&sidecar).unwrap()).unwrap();
+                assert!(doc["reason"].as_str().unwrap().starts_with("worker_lost_after_result"), "{doc}");
+            }
+        }
+        let stats = pool.stats();
+        assert_eq!(stats.fallback_runs, 0);
+        assert_eq!(stats.warm_runs, 3);
+        assert_eq!(stats.retired_workers, 1);
+        assert_eq!(stats.retire_reasons.get("worker_lost_after_result"), Some(&1));
+        let pids = read_pids(&pid_log);
+        assert_ne!(pids[1], pids[2]);
+
+        // Hang after the result file: the file wins over a synthetic wall_timeout.
+        let dir2 = tempdir().unwrap();
+        let store2 = RunStore::new(dir2.path().join("runs"));
+        let pid_log2 = dir2.path().join("pids.log");
+        let (pool2, adapter2) = lifecycle_pool(&py, &pid_log2, r#"{"0": "hang_after_file"}"#, 400);
+        let mut req = sample_req(0);
+        req.no_cache = true;
+        req.wall_timeout_ms = 400;
+        let start = Instant::now();
+        let out = pool2.execute_run(&store2, &adapter2, &req, 0).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(out.record.status, RunStatus::Pass);
+        assert_eq!(out.record.steps, 7);
+        assert!(out.record.failure.is_none(), "not wall_timeout: {:?}", out.record.failure);
+        let stats2 = pool2.stats();
+        assert_eq!(stats2.retired_workers, 1);
+        assert_eq!(stats2.retire_reasons.get("teardown_timeout"), Some(&1));
+        assert_eq!(stats2.fallback_runs, 0);
+    }
+
+    #[test]
+    fn warm_worker_ignores_stale_result_file_and_falls_back() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let pid_log = dir.path().join("pids.log");
+        let (pool, adapter) =
+            lifecycle_pool(&py, &pid_log, r#"{"0": "die_with_stale_file"}"#, DEFAULT_WALL_TIMEOUT_MS);
+        let mut req = sample_req(0);
+        req.no_cache = true;
+        let out = pool.execute_run(&store, &adapter, &req, 0).unwrap();
+        assert_eq!(out.record.status, RunStatus::Pass);
+        assert_eq!(out.record.steps, 1, "stale file ignored; fresh one-shot result used");
+        let stats = pool.stats();
+        assert_eq!(stats.fallback_runs, 1);
+        assert_eq!(stats.retired_workers, 0);
+        assert_eq!(store.list_runs(None, None, 20).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn warm_run_lifecycle_parses_reusable_and_retire_fields() {
+        let res = serde_json::json!({"status": "pass", "survivingThreads": ["a"]});
+        let w = serde_json::json!({"op": "result", "result": res});
+        let l = WarmRunLifecycle::from_rpc(&w, &res);
+        assert!(l.reusable, "absent fields mean reusable (older agents)");
+        assert_eq!(l.surviving_threads, vec!["a".to_string()]);
+        let w = serde_json::json!({"op": "result", "retireReason": "scheduler_abort:deadlock"});
+        let l = WarmRunLifecycle::from_rpc(&w, &res);
+        assert!(!l.reusable);
+        assert_eq!(l.retire_reason.as_deref(), Some("scheduler_abort:deadlock"));
     }
 }

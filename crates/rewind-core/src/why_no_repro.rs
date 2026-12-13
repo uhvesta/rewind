@@ -93,11 +93,55 @@ impl From<SnapshotFields> for CapsuleSnapshot {
 }
 
 impl CapsuleSnapshot {
+    /// Read any supported capsule (`rewind-capsule/v1`, `rewind-bazel-capsule/v1`, binary
+    /// `RWCAP002`) or a lenient JSON environment snapshot. Fields the capsule does not record
+    /// stay `None` (reported as "not recorded in capsule").
     pub fn read_from_file(path: &Path) -> Result<Self> {
-        let raw = fs::read_to_string(path)
+        use crate::capsule::{decode_capsule_bytes, LoadedCapsule};
+        let bytes = fs::read(path)
             .with_context(|| format!("failed to read capsule file {}", path.display()))?;
-        serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse capsule file {}", path.display()))
+        let lenient = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(raw.trim_start_matches('\u{feff}')).ok());
+        match (decode_capsule_bytes(&bytes), lenient) {
+            (Ok(LoadedCapsule::V2(cap)), _) => Ok(Self::from_capsule_v2(&cap)),
+            (Ok(LoadedCapsule::Bazel(_)), _) => Ok(Self::default()),
+            (Ok(LoadedCapsule::V1(cap)), snap) => {
+                let mut snap = snap.unwrap_or_default();
+                let host = &cap.host;
+                snap.jdk_version = snap.jdk_version.or_else(|| host.jvm_version.clone());
+                snap.os = snap.os.or_else(|| Some(host.os.clone()).filter(|s| !s.trim().is_empty()));
+                snap.cpu_count = snap.cpu_count.or(host.available_processors);
+                Ok(snap)
+            }
+            (Err(_), Some(snap)) => Ok(snap),
+            (Err(e), None) => {
+                Err(e.context(format!("failed to parse capsule file {}", path.display())))
+            }
+        }
+    }
+
+    /// Environment recorded in an imported `capsule-v2` anchor (`java.version`, `os.name`, and a
+    /// processor count from its sys-prop/env table when present). No classpath is recorded.
+    pub fn from_capsule_v2(cap: &crate::capsule_v2::CapsuleV2) -> Self {
+        let table = &cap.env_file_table;
+        let prop = |keys: &[&str]| {
+            keys.iter().find_map(|k| {
+                table
+                    .sys_props
+                    .get(*k)
+                    .or_else(|| table.env_vars.get(*k))
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            })
+        };
+        Self {
+            jdk_version: prop(&["java.version", "java.runtime.version"]),
+            classpath_hash: None,
+            os: prop(&["os.name"]),
+            cpu_count: prop(&["rewind.availableProcessors", "availableProcessors", "NUMBER_OF_PROCESSORS"])
+                .and_then(|v| v.parse().ok()),
+        }
     }
 }
 
@@ -190,6 +234,9 @@ pub struct EnvironmentMatchDiagnostic {
     pub cpu_count: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mismatches: Vec<String>,
+    /// Capsule fields that could not be compared because the capsule does not record them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_recorded_in_capsule: Vec<String>,
 }
 
 /// Diagnostic 7: schedule diversity, valid runs, and 95% confidence bound.
@@ -288,12 +335,20 @@ impl WhyNoReproReport {
                     "capsule: mismatch ({})",
                     self.environment.mismatches.join("; ")
                 ));
+            } else if self.environment.matched.is_none() {
+                lines.push("capsule: not compared (jdk, classpath, os, cpus not recorded in capsule)".to_string());
             } else {
                 lines.push(format!(
                     "capsule: matched (jdk={} os={} cpus={})",
                     self.environment.jdk_version,
                     self.environment.os,
                     self.environment.cpu_count
+                ));
+            }
+            if self.environment.matched.is_some() && !self.environment.not_recorded_in_capsule.is_empty() {
+                lines.push(format!(
+                    "capsule: not recorded in capsule: {}",
+                    self.environment.not_recorded_in_capsule.join(", ")
                 ));
             }
         }
@@ -935,6 +990,7 @@ pub fn build_why_no_repro_from_batch(
         .unwrap_or(DEFAULT_VIRTUAL_CPUS);
 
     let mut mismatches = Vec::new();
+    let mut not_recorded_in_capsule: Vec<String> = Vec::new();
     let (capsule_provided, matched) = if let Some(cap) = capsule {
         if let Some(ref cap_jdk) = cap.jdk_version {
             if !cap_jdk.trim().is_empty() && cap_jdk.trim() != jdk_version {
@@ -955,7 +1011,8 @@ pub fn build_why_no_repro_from_batch(
             }
         }
         if let Some(ref cap_os) = cap.os {
-            if !cap_os.trim().is_empty() && !cap_os.trim().eq_ignore_ascii_case(&os) {
+            let normalize = crate::capsule::normalize_os_name;
+            if !cap_os.trim().is_empty() && normalize(cap_os) != normalize(&os) {
                 mismatches.push(format!("os: capsule={} current={}", cap_os.trim(), os));
             }
         }
@@ -967,7 +1024,19 @@ pub fn build_why_no_repro_from_batch(
                 ));
             }
         }
-        (true, Some(mismatches.is_empty()))
+        let recorded = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        for (name, present) in [
+            ("jdkVersion", recorded(&cap.jdk_version)),
+            ("classpathHash", recorded(&cap.classpath_hash)),
+            ("os", recorded(&cap.os)),
+            ("cpuCount", cap.cpu_count.is_some_and(|c| c > 0)),
+        ] {
+            if !present {
+                not_recorded_in_capsule.push(name.to_string());
+            }
+        }
+        // Nothing comparable recorded: "matched" would be a claim nothing supports.
+        (true, (not_recorded_in_capsule.len() < 4).then_some(mismatches.is_empty()))
     } else {
         (false, None)
     };
@@ -980,6 +1049,7 @@ pub fn build_why_no_repro_from_batch(
         os,
         cpu_count,
         mismatches,
+        not_recorded_in_capsule,
     };
 
     let distinct_schedules = distinct_hashes.len();
@@ -993,7 +1063,19 @@ pub fn build_why_no_repro_from_batch(
         outcome_breakdown: *breakdown,
     };
 
-    let line1_next = if matches!(
+    // Target class never loaded (not on the classpath): only classpath remedies can help, so they
+    // lead `[target_executed]` and replace the generic top-level pointers below.
+    let class_not_found = crate::triage::batch_class_not_found_target(records);
+    let class_not_found_remedies: Vec<String> = class_not_found
+        .as_ref()
+        .map(|c| {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            c.remedies(target, &cwd)
+        })
+        .unwrap_or_default();
+    let line1_next = if let Some(first) = class_not_found_remedies.first() {
+        first.clone()
+    } else if matches!(
         target_executed.status.as_str(),
         "no" | "blocked" | "partial" | "unknown"
     ) || target_executed.target_not_reached_runs > 0
@@ -1045,20 +1127,20 @@ pub fn build_why_no_repro_from_batch(
     );
     let target_executed_summary = if let Some(ref b) = target_executed.first_blocker {
         format!(
-            "status={}, confidence={}, targetReached={:?}, targetNotReachedRuns={}, {}, blocker=({})",
+            "status={}, confidence={}, targetReached={}, targetNotReachedRuns={}, {}, blocker=({})",
             target_executed.status,
             target_executed.confidence,
-            target_executed.target_reached,
+            format_opt_stage_bool(target_executed.target_reached),
             target_executed.target_not_reached_runs,
             stage_flags,
             format_blocker_summary(b)
         )
     } else {
         format!(
-            "status={}, confidence={}, targetReached={:?}, targetNotReachedRuns={}, {}",
+            "status={}, confidence={}, targetReached={}, targetNotReachedRuns={}, {}",
             target_executed.status,
             target_executed.confidence,
-            target_executed.target_reached,
+            format_opt_stage_bool(target_executed.target_reached),
             target_executed.target_not_reached_runs,
             stage_flags
         )
@@ -1113,14 +1195,21 @@ pub fn build_why_no_repro_from_batch(
             key: "environment".to_string(),
             label: "Environment match".to_string(),
             summary: if environment.capsule_provided {
-                format!(
-                    "capsuleMatched={:?}, jdk={}, os={}, cpus={}, mismatches={}",
-                    environment.matched,
+                let mut s = format!(
+                    "capsuleMatched={}, jdk={}, os={}, cpus={}, mismatches={}",
+                    environment.matched.map_or("not_compared".to_string(), |m| m.to_string()),
                     environment.jdk_version,
                     environment.os,
                     environment.cpu_count,
                     environment.mismatches.len()
-                )
+                );
+                if !environment.not_recorded_in_capsule.is_empty() {
+                    s.push_str(&format!(
+                        ", not recorded in capsule: {}",
+                        environment.not_recorded_in_capsule.join(", ")
+                    ));
+                }
+                s
             } else {
                 format!(
                     "no capsule provided; jdk={}, os={}, cpus={}",
@@ -1269,8 +1358,14 @@ pub fn build_why_no_repro_from_batch(
     for diag in &diagnostics {
         push_unique(&mut next_commands, diag.next.clone());
     }
+    if !class_not_found_remedies.is_empty() {
+        next_commands = class_not_found_remedies;
+    }
 
     let mut issues = Vec::new();
+    if let Some(ref c) = class_not_found {
+        issues.push(c.hint());
+    }
     if let Some(ref b) = target_executed.first_blocker {
         issues.push(format!(
             "execution blocked ({})",
@@ -1487,6 +1582,43 @@ mod tests {
         if let Some(m) = manifest {
             m.write_to_file(&dir.join("manifest.json")).unwrap();
         }
+    }
+
+    #[test]
+    fn why_no_repro_class_not_found_leads_with_classpath_remedies_and_prints_plain_bools() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let mut rec = make_record("run_cnf_01", 0, RunStatus::Fail, 0, "sha256:cnf");
+        rec.target = "com.example.NopeTest#x".to_string();
+        rec.target_reached = Some(false);
+        rec.first_blocker = Some(BlockerInfo {
+            phase: "setup".to_string(),
+            class_name: Some("com.example.NopeTest".to_string()),
+            exception_type: Some("java.lang.ClassNotFoundException".to_string()),
+            message: "com.example.NopeTest".to_string(),
+            stack_top: None,
+        });
+        let report = build_why_no_repro_for_run(&store, &rec, None);
+
+        let te = &report.diagnostics[0];
+        assert_eq!(te.key, "target_executed");
+        assert!(te.summary.contains("targetReached=false"), "{}", te.summary);
+        assert!(!te.summary.contains("Some("), "{}", te.summary);
+        assert!(te.next.contains("Compile the test classes"), "{}", te.next);
+        assert!(report.summary.contains("target class com.example.NopeTest is not on the resolved classpath"));
+
+        assert!(report.next_commands[0].contains("Compile the test classes"));
+        assert_eq!(
+            report.next_commands.last().map(String::as_str),
+            Some("rewind triage -- com.example.NopeTest#x")
+        );
+        assert!(!report
+            .next_commands
+            .iter()
+            .any(|c| c.contains("--clock-chaos") || c.contains("sweep-env") || c.contains("--seeds 200")));
+        // Per-diagnostic lines keep their own pointers.
+        assert!(report.diagnostics.iter().any(|d| d.next.contains("sweep-env")));
+        assert!(report.render_control_footer().last().unwrap().starts_with("next: Compile the test classes"));
     }
 
     #[test]
@@ -1891,5 +2023,66 @@ mod tests {
         ).unwrap();
         assert_eq!(cp.cpu_count, Some(2));
         assert!(cp.classpath_hash.unwrap().starts_with("sha256:"));
+    }
+
+    #[test]
+    fn why_no_repro_capsule_snapshot_reads_v2_bazel_and_v1_host_and_reports_not_recorded() {
+        use crate::capsule_v2::CapsuleV2;
+        let dir = tempdir().unwrap();
+
+        // Binary capsule-v2 from `import-failure`: env from the anchor's sys-prop table.
+        let mut v2 = CapsuleV2::default();
+        v2.failure_anchor.target_id = "com.acme.FooTest#bar".into();
+        v2.env_file_table.sys_props.insert("java.version".into(), "17.0.9".into());
+        v2.env_file_table.sys_props.insert("os.name".into(), "Linux".into());
+        let v2_path = dir.path().join("cap.bin");
+        fs::write(&v2_path, v2.encode_binary()).unwrap();
+        let snap = CapsuleSnapshot::read_from_file(&v2_path).unwrap();
+        assert_eq!(snap.jdk_version.as_deref(), Some("17.0.9"));
+        assert_eq!(snap.os.as_deref(), Some("Linux"));
+        assert_eq!((snap.cpu_count, snap.classpath_hash.as_deref()), (None, None));
+
+        let store = RunStore::new(dir.path().join("runs"));
+        let rec = make_record("run_v2cap_01", 0, RunStatus::Pass, 10, "sha256:a");
+        let report = build_why_no_repro_for_run(&store, &rec, Some(&snap));
+        let env = &report.environment;
+        assert!(env.capsule_provided);
+        assert_eq!(env.not_recorded_in_capsule, vec!["classpathHash", "cpuCount"]);
+        let footer = report.render_control_footer().join("\n");
+        assert!(footer.contains("not recorded in capsule: classpathHash, cpuCount"), "{footer}");
+        let diag = report.diagnostics.iter().find(|d| d.key == "environment").unwrap();
+        assert!(diag.summary.contains("not recorded in capsule"), "{}", diag.summary);
+
+        // Bazel capsule records no comparable environment: never claims "matched".
+        let bz_path = dir.path().join("bz.json");
+        fs::write(&bz_path, serde_json::json!({
+            "schemaVersion": "rewind-bazel-capsule/v1", "timestampUtc": "t", "testTarget": "//a:t",
+            "testWorkspace": null, "runtime": "jvm", "seed": 0, "strategy": "pct", "exitCode": 1,
+            "program": "java", "args": [], "injectedArgs": [], "envKeys": [], "redactedEnv": {},
+            "stdoutExcerpt": "", "stderrExcerpt": "", "reproduceCommand": ""
+        }).to_string()).unwrap();
+        let bz = CapsuleSnapshot::read_from_file(&bz_path).unwrap();
+        assert_eq!(bz, CapsuleSnapshot::default());
+        let report = build_why_no_repro_for_run(&store, &rec, Some(&bz));
+        assert_eq!(report.environment.matched, None);
+        assert!(report
+            .render_control_footer()
+            .iter()
+            .any(|l| l.contains("capsule: not compared")));
+
+        // rewind-capsule/v1 host block feeds the snapshot.
+        let v1_path = dir.path().join("v1.json");
+        fs::write(&v1_path, r#"{"schemaVersion":"rewind-capsule/v1","createdAt":"t",
+            "host":{"os":"Mac OS X","availableProcessors":8,"jvmVersion":"21.0.1"}}"#).unwrap();
+        let v1 = CapsuleSnapshot::read_from_file(&v1_path).unwrap();
+        assert_eq!(v1.jdk_version.as_deref(), Some("21.0.1"));
+        assert_eq!(v1.os.as_deref(), Some("Mac OS X"));
+        assert_eq!(v1.cpu_count, Some(8));
+
+        // Garbage: error names the accepted formats, never a UTF-8 decode error.
+        let junk = dir.path().join("junk.bin");
+        fs::write(&junk, [0xffu8, 0x00, 0x9c, 0x10]).unwrap();
+        let err = format!("{:#}", CapsuleSnapshot::read_from_file(&junk).unwrap_err());
+        assert!(err.contains("accepted formats") && !err.contains("UTF-8"), "{err}");
     }
 }

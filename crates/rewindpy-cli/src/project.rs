@@ -323,17 +323,36 @@ pub fn find_repo_python_src(project_root: &Path) -> Option<PathBuf> {
         }
     }
 
+    find_python_src_in(&roots, installed_rewind_home().as_deref())
+}
+
+/// `$REWIND_HOME` (non-empty), else `$HOME/.rewind`: where `install.sh` puts `python/src`.
+fn installed_rewind_home() -> Option<PathBuf> {
+    let non_empty = |key: &str| {
+        env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    non_empty("REWIND_HOME").or_else(|| non_empty("HOME").map(|h| h.join(".rewind")))
+}
+
+/// Source checkouts above any of `roots` win; otherwise the installed runtime under
+/// `<rewind_home>/python/src` (an installed binary in `~/.local/bin` has no such ancestor).
+fn find_python_src_in(roots: &[PathBuf], rewind_home: Option<&Path>) -> Option<PathBuf> {
+    let has_runtime = |src: &Path| src.join("rewindpy").join("worker.py").is_file();
     for start in roots {
         let mut cur = Some(start.as_path());
         while let Some(dir) = cur {
             let candidate = dir.join("python").join("src");
-            if candidate.join("rewindpy").join("worker.py").is_file() {
+            if has_runtime(&candidate) {
                 return Some(candidate);
             }
             cur = dir.parent();
         }
     }
-    None
+    rewind_home
+        .map(|home| home.join("python").join("src"))
+        .filter(|src| has_runtime(src))
 }
 
 fn resolve_venv_python(venv_path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
@@ -1369,6 +1388,39 @@ mod tests {
         let py = bin.join("python");
         fs::write(&py, "#!/bin/sh\n").unwrap();
         py
+    }
+
+    #[test]
+    fn python_src_falls_back_to_installed_rewind_home() {
+        let root = make_temp_dir("installed-src");
+        let write_runtime = |src: &Path| {
+            fs::create_dir_all(src.join("rewindpy")).unwrap();
+            fs::write(src.join("rewindpy/worker.py"), "").unwrap();
+        };
+        // Installed layout: binary in ~/.local/bin, runtime in ~/.rewind/python/src.
+        let project = root.join("work/proj");
+        let bin_dir = root.join(".local/bin");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let rewind_home = root.join(".rewind");
+        let roots = vec![project.clone(), bin_dir.clone()];
+
+        assert_eq!(find_python_src_in(&roots, Some(&rewind_home)), None);
+        write_runtime(&rewind_home.join("python/src"));
+        assert_eq!(
+            find_python_src_in(&roots, Some(&rewind_home)),
+            Some(rewind_home.join("python/src"))
+        );
+        assert_eq!(find_python_src_in(&roots, None), None);
+
+        // A source checkout above the project still takes precedence.
+        write_runtime(&root.join("work/python/src"));
+        assert_eq!(
+            find_python_src_in(&roots, Some(&rewind_home)),
+            Some(root.join("work/python/src"))
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

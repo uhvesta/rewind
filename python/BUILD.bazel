@@ -45,6 +45,19 @@ _WAVE34_PY_TESTS = [
     ("test_wave34_capsule_and_detectors", "tests/test_wave34_capsule_and_detectors.py"),
 ]
 
+_LISTED_PY_TESTS = _WAVE1_PY_TESTS + _WAVE2C_PY_TESTS + _WAVE34_PY_TESTS
+
+# Any other tests/test_*.py becomes a pytest target named after the file, so a new
+# regression test needs no edit here.
+_GLOBBED_PY_TESTS = [
+    (src[len("tests/"):-len(".py")], src)
+    for src in glob(
+        ["tests/test_*.py"],
+        allow_empty = True,
+        exclude = [listed_src for _, listed_src in _LISTED_PY_TESTS],
+    )
+]
+
 cc_binary(
     name = "rewindpy_native.so",
     srcs = ["native/rewindpy_native.c"],
@@ -75,5 +88,5 @@ cc_binary(
             ":rewindpy",
         ],
     )
-    for name, src in (_WAVE1_PY_TESTS + _WAVE2C_PY_TESTS + _WAVE34_PY_TESTS)
+    for name, src in (_LISTED_PY_TESTS + _GLOBBED_PY_TESTS)
 ]

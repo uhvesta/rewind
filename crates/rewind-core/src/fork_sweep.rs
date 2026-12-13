@@ -294,7 +294,8 @@ pub fn execute_fork_sweep(
             OutcomeClass::HarnessError
             | OutcomeClass::EnvironmentFailure
             | OutcomeClass::InstrumentationAbort
-            | OutcomeClass::TargetNotReached => {}
+            | OutcomeClass::TargetNotReached
+            | OutcomeClass::StepBudgetExhausted => {}
         }
     }
 

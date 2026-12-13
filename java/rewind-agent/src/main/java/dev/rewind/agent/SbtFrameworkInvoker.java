@@ -202,6 +202,12 @@ public final class SbtFrameworkInvoker {
                             String statusName = (status instanceof Enum<?>)
                                     ? ((Enum<?>) status).name()
                                     : String.valueOf(status);
+                            if ("Success".equals(statusName) || "Failure".equals(statusName)
+                                    || "Error".equals(statusName)) {
+                                TestRunCounts.executed();
+                            } else {
+                                TestRunCounts.skipped();
+                            }
                             if ("Failure".equals(statusName) || "Error".equals(statusName)) {
                                 Throwable failure = null;
                                 Object opt = throwableMethod.invoke(event);

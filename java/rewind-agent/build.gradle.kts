@@ -134,7 +134,10 @@ tasks.shadowJar {
     into("META-INF/versions/11") {
         from(java11.output)
     }
-    exclude("dev/rewind/junit/**")
+    // RewindExtension ships in the agent (without its service file) so the Jupiter auto-session hook can
+    // register it under agent-only launches (rewind bazel-wrap). The profile listener stays out: the Gradle
+    // plugin probes the system class loader for it to decide whether rewind-junit.jar must be appended.
+    exclude("dev/rewind/junit/RewindProfileTestExecutionListener*")
     exclude("META-INF/services/org.junit.jupiter.api.extension.Extension")
     exclude("META-INF/services/org.junit.platform.launcher.TestExecutionListener")
     relocate("org.objectweb.asm", "dev.rewind.shaded.asm")

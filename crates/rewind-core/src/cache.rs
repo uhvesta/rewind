@@ -1,6 +1,7 @@
 use crate::hash::feed_perturbations;
 use crate::schema::{
-    CanonicalEvent, EventKind, PerturbationConfig, RunStatus, RuntimeKind, StrategyKind,
+    CanonicalEvent, EventKind, PerturbationConfig, RunRecord, RunStatus, RuntimeKind,
+    StrategyKind,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -10,8 +11,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Current on-disk JSON schema version for cached pass entries.
-pub const CACHE_FORMAT_VERSION: u32 = 1;
+/// Current on-disk JSON schema version for cached pass entries (v2: digest-addressed artifacts).
+pub const CACHE_FORMAT_VERSION: u32 = 2;
+
+/// Largest schedule/events artifact admitted into the cache object store.
+pub const MAX_CACHE_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 
 static TEMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -72,6 +76,18 @@ pub struct CacheKeyInput<'a> {
     pub conflict_sites: &'a [String],
     pub first_concurrent_step: Option<u64>,
     pub last_concurrent_step: Option<u64>,
+    /// Execution and isolation policy: a pass under one policy never satisfies another.
+    pub pass_fast: bool,
+    pub unmanaged_block_ms: u64,
+    pub wall_timeout_ms: u64,
+    pub port_isolation: bool,
+    pub port_range_base: Option<u16>,
+    pub port_range_size: Option<u16>,
+    pub netns: bool,
+    pub snapshot: &'a crate::snapshot::SnapshotRunConfig,
+    /// Adapter-supplied digest of the launch (program, args, env overrides, cwd, worker build);
+    /// see `WorkerAdapter::launch_fingerprint`.
+    pub launch_fingerprint: &'a str,
 }
 
 fn feed_bytes(hasher: &mut Sha256, bytes: &[u8]) {
@@ -107,7 +123,7 @@ pub fn compute_cache_key(input: &CacheKeyInput<'_>) -> String {
     let pert_digest: [u8; 32] = pert_hasher.finalize().into();
 
     let mut hasher = Sha256::new();
-    hasher.update(b"rewind-pass-cache-v1\0");
+    hasher.update(b"rewind-pass-cache-v2\0");
 
     feed_str(&mut hasher, input.inputs_hash);
     feed_str(&mut hasher, input.target);
@@ -135,6 +151,19 @@ pub fn compute_cache_key(input: &CacheKeyInput<'_>) -> String {
     feed_str_slice(&mut hasher, input.conflict_sites);
     feed_opt_u64(&mut hasher, input.first_concurrent_step);
     feed_opt_u64(&mut hasher, input.last_concurrent_step);
+
+    hasher.update([u8::from(input.pass_fast)]);
+    hasher.update(input.unmanaged_block_ms.to_le_bytes());
+    hasher.update(input.wall_timeout_ms.to_le_bytes());
+    hasher.update([u8::from(input.port_isolation)]);
+    feed_opt_u64(&mut hasher, input.port_range_base.map(u64::from));
+    feed_opt_u64(&mut hasher, input.port_range_size.map(u64::from));
+    hasher.update([u8::from(input.netns)]);
+    feed_str(
+        &mut hasher,
+        &serde_json::to_string(input.snapshot).unwrap_or_default(),
+    );
+    feed_str(&mut hasher, input.launch_fingerprint);
 
     hex::encode(hasher.finalize())
 }
@@ -172,6 +201,150 @@ pub struct CachedPassResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     pub cached_at_utc: String,
+    /// SHA-256 hex of the cache-owned `schedule.bin` object (`<cache_dir>/objects/<hex>`).
+    #[serde(default)]
+    pub schedule_object: String,
+    /// SHA-256 hex of the cache-owned `events.jsonl` object; equals `event_hash` without its
+    /// `sha256:` prefix. `None` only for pass-fast passes, which never write events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_object: Option<String>,
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn read_bounded(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CACHE_OBJECT_BYTES {
+        return None;
+    }
+    fs::read(path).ok()
+}
+
+/// Evidence a finished run offers for admission into the pass cache.
+pub(crate) struct PassEvidence<'a> {
+    pub record: &'a RunRecord,
+    /// Run directory holding the run's `schedule.bin` (and `events.jsonl` when written).
+    pub run_dir: &'a Path,
+    /// `Some` only when this run's `events.jsonl` was read and validated.
+    pub events: Option<&'a [CanonicalEvent]>,
+    pub worker_had_unmanaged: bool,
+    pub worker_had_external_io: bool,
+    /// The worker reported no instrumentation coverage gaps.
+    pub instrumentation_complete: bool,
+    pub fault_specs_empty: bool,
+    /// Effective pass-fast: the worker deferred events and, on a pass, wrote none by design.
+    pub pass_fast: bool,
+    pub first_concurrent_step: Option<u64>,
+    pub last_concurrent_step: Option<u64>,
+    pub conflict_sites: &'a [String],
+}
+
+/// Record-level conditions for a cacheable pass: the shared evidence rule
+/// (`schema::evidence_eligibility` must say `Pass`) plus the affirmative fields a cached pass
+/// must carry (replayable, target reached or entered, a non-empty event hash).
+pub(crate) fn record_is_admissible_pass(record: &RunRecord) -> Result<(), &'static str> {
+    match crate::schema::evidence_eligibility(record) {
+        Ok(crate::schema::EvidenceKind::Pass) => {}
+        Ok(crate::schema::EvidenceKind::Failure) => return Err("not_pass"),
+        Err(e) => return Err(e.as_str()),
+    }
+    if record.status != RunStatus::Pass || record.exit_code != 0 || record.failure.is_some() {
+        return Err("not_pass");
+    }
+    if record.replayable != Some(true) {
+        return Err("replayability_not_affirmed");
+    }
+    if record.event_hash.trim().is_empty() || record.event_count == 0 {
+        return Err("no_event_hash");
+    }
+    if record.target_reached != Some(true) && record.target_entry != Some(true) {
+        return Err("target_not_affirmed");
+    }
+    Ok(())
+}
+
+/// The single admission point for the pass cache, used by the cold path
+/// (`runner::finalize_worker_run`) and the warm path (`warm_worker`). Requires affirmative
+/// evidence and stores the run's `schedule.bin` (and `events.jsonl`, when written) as immutable
+/// digest-addressed objects copied into the cache, so a later hit never depends on the source run
+/// directory (which retention deletes). Returns the rejection reason when not admitted.
+pub(crate) fn admit_pass(
+    cache: &ResultCache,
+    cache_key: String,
+    ev: &PassEvidence<'_>,
+) -> Result<(), &'static str> {
+    let record = ev.record;
+    record_is_admissible_pass(record)?;
+    if !ev.fault_specs_empty {
+        return Err("fault_specs");
+    }
+    if ev.worker_had_unmanaged {
+        return Err("unmanaged_flag");
+    }
+    if ev.worker_had_external_io {
+        return Err("external_io_flag");
+    }
+    if !ev.instrumentation_complete {
+        return Err("instrumentation_gaps");
+    }
+    let events_object = match ev.events {
+        Some(evs) => {
+            if evs
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::Unmanaged | EventKind::ExternalIo))
+            {
+                return Err("unmanaged_or_external_io_event");
+            }
+            let bytes =
+                read_bounded(&ev.run_dir.join("events.jsonl")).ok_or("events_unreadable")?;
+            if crate::events::compute_event_hash(&bytes) != record.event_hash {
+                return Err("event_hash_mismatch");
+            }
+            Some(cache.put_object(&bytes).map_err(|_| "object_write_failed")?)
+        }
+        None => {
+            // Only a pass-fast pass legitimately has no events; it must carry the worker's
+            // affirmative completion receipt instead.
+            if !ev.pass_fast {
+                return Err("events_not_parsed");
+            }
+            if record.valid_completion != Some(true) {
+                return Err("fast_pass_without_completion_receipt");
+            }
+            None
+        }
+    };
+    let schedule = read_bounded(&ev.run_dir.join("schedule.bin"))
+        .filter(|b| !b.is_empty())
+        .ok_or("schedule_missing")?;
+    let schedule_object = cache
+        .put_object(&schedule)
+        .map_err(|_| "object_write_failed")?;
+    let entry = CachedPassResult {
+        format_version: CACHE_FORMAT_VERSION,
+        cache_key,
+        event_hash: record.event_hash.clone(),
+        event_count: record.event_count,
+        steps: record.steps,
+        virtual_time_ns: record.virtual_time_ns,
+        first_concurrent_step: ev.first_concurrent_step,
+        last_concurrent_step: ev.last_concurrent_step,
+        conflict_sites: ev.conflict_sites.to_vec(),
+        target_reached: record.target_reached,
+        target_name: record.target_name.clone(),
+        target_entry: record.target_entry,
+        assertion_entry: record.assertion_entry,
+        causal_boundary_reached: record.causal_boundary_reached,
+        valid_completion: record.valid_completion,
+        source_run_id: Some(record.run_id.clone()),
+        command: record.command.clone(),
+        cached_at_utc: chrono::Utc::now().to_rfc3339(),
+        schedule_object,
+        events_object,
+    };
+    cache.put(&entry).map_err(|_| "entry_write_failed")
 }
 
 /// Returns `true` ONLY when the run is a clean deterministic pass free of failures,
@@ -264,10 +437,59 @@ impl ResultCache {
         if parsed.format_version != CACHE_FORMAT_VERSION
             || parsed.cache_key != key
             || parsed.event_hash.trim().is_empty()
+            || !is_sha256_hex(&parsed.schedule_object)
+            || parsed.events_object.as_deref().is_some_and(|d| {
+                !is_sha256_hex(d) || parsed.event_hash.strip_prefix("sha256:") != Some(d)
+            })
         {
             return None;
         }
         Some(parsed)
+    }
+
+    /// Return `<cache_dir>/objects/<sha256-hex>`.
+    pub fn object_path(&self, digest: &str) -> PathBuf {
+        self.cache_dir.join("objects").join(digest)
+    }
+
+    /// Store `bytes` as an immutable object named by its SHA-256 hex (a copy, never a link to a
+    /// run directory). Identical content is stored once. Returns the digest.
+    pub fn put_object(&self, bytes: &[u8]) -> Result<String> {
+        if bytes.len() as u64 > MAX_CACHE_OBJECT_BYTES {
+            bail!("cache object too large ({} bytes)", bytes.len());
+        }
+        let digest = hex::encode(Sha256::digest(bytes));
+        let path = self.object_path(&digest);
+        if fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) {
+            return Ok(digest);
+        }
+        let dir = self.cache_dir.join("objects");
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create {}", dir.display()))?;
+        let seq = TEMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".tmp-{digest}-{}-{seq}", std::process::id()));
+        // No fsync (see `put`): a torn object fails digest verification and is a miss.
+        let res = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &path));
+        if let Err(err) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("failed to store {}", path.display()));
+        }
+        Ok(digest)
+    }
+
+    /// Load an object and verify its content against its digest name. Missing, oversized or
+    /// corrupt objects return `None` (corrupt ones are removed).
+    pub fn load_object(&self, digest: &str) -> Option<Vec<u8>> {
+        if !is_sha256_hex(digest) {
+            return None;
+        }
+        let path = self.object_path(digest);
+        let bytes = read_bounded(&path)?;
+        if hex::encode(Sha256::digest(&bytes)) != digest {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        Some(bytes)
     }
 
     /// Atomically write a `CachedPassResult` into `<cache_dir>/<key>.json` via temp file + rename.
@@ -305,7 +527,8 @@ impl ResultCache {
                 format!("failed to create temp cache file {}", tmp_path.display())
             })?;
             f.write_all(&json)?;
-            f.sync_all()?;
+            // No sync_all(): entries are disposable and a torn or missing entry is
+            // already a miss in `get`, while macOS F_FULLFSYNC costs ~7 ms per seed.
             Ok(())
         })();
 
@@ -365,8 +588,27 @@ mod tests {
             conflict_sites,
             first_concurrent_step: None,
             last_concurrent_step: None,
+            pass_fast: false,
+            unmanaged_block_ms: 2000,
+            wall_timeout_ms: 300_000,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: &DEFAULT_SNAPSHOT,
+            launch_fingerprint: "",
         }
     }
+
+    static DEFAULT_SNAPSHOT: crate::snapshot::SnapshotRunConfig =
+        crate::snapshot::SnapshotRunConfig {
+            mode: crate::snapshot::SnapshotMode::None,
+            criu_vm: None,
+            threshold_steps: None,
+            turbo_prefix_until_step: None,
+            jdk_vendor: None,
+            jdk_version: None,
+        };
 
     fn make_event(kind: EventKind) -> CanonicalEvent {
         CanonicalEvent {
@@ -563,6 +805,37 @@ mod tests {
             k.last_concurrent_step = Some(15);
             record_variant("last_concurrent_step", compute_cache_key(&k));
         }
+        // Execution / isolation policy (A4:C01): one field at a time.
+        let turbo = crate::snapshot::SnapshotRunConfig {
+            mode: crate::snapshot::SnapshotMode::Turbo,
+            ..Default::default()
+        };
+        let snapshot_threshold = crate::snapshot::SnapshotRunConfig {
+            threshold_steps: Some(10),
+            ..Default::default()
+        };
+        let policy_variants: Vec<(&str, Box<dyn Fn(&mut CacheKeyInput<'_>)>)> = vec![
+            ("pass_fast", Box::new(|k: &mut CacheKeyInput<'_>| k.pass_fast = true)),
+            ("unmanaged_block_ms", Box::new(|k: &mut CacheKeyInput<'_>| k.unmanaged_block_ms = 2001)),
+            ("wall_timeout_ms", Box::new(|k: &mut CacheKeyInput<'_>| k.wall_timeout_ms = 300_001)),
+            ("port_isolation", Box::new(|k: &mut CacheKeyInput<'_>| k.port_isolation = true)),
+            ("port_range_base", Box::new(|k: &mut CacheKeyInput<'_>| k.port_range_base = Some(20_000))),
+            ("port_range_size", Box::new(|k: &mut CacheKeyInput<'_>| k.port_range_size = Some(64))),
+            ("netns", Box::new(|k: &mut CacheKeyInput<'_>| k.netns = true)),
+            ("launch_fingerprint", Box::new(|k: &mut CacheKeyInput<'_>| k.launch_fingerprint = "env:FOO=1")),
+        ];
+        for (label, mutate) in policy_variants {
+            let mut k = base_in.clone();
+            mutate(&mut k);
+            record_variant(label, compute_cache_key(&k));
+        }
+        {
+            let mut k = base_in.clone();
+            k.snapshot = &turbo;
+            record_variant("snapshot.mode", compute_cache_key(&k));
+            k.snapshot = &snapshot_threshold;
+            record_variant("snapshot.threshold_steps", compute_cache_key(&k));
+        }
 
         // Verify length-prefixing prevents boundary ambiguity between adjacent string fields.
         let mut a = base_in.clone();
@@ -607,32 +880,55 @@ mod tests {
             source_run_id: None,
             command: Vec::new(),
             cached_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            schedule_object: "a".repeat(64),
+            events_object: None,
         };
 
         cache.put(&entry).unwrap();
         assert!(cache.entry_path("abc123").is_file());
         assert_eq!(cache.get("abc123"), Some(entry.clone()));
 
-        // Backward-compat: entries missing the 4 optional telemetry booleans deserialize with None
-        let legacy_json = serde_json::json!({
+        // Entries missing the 4 optional telemetry booleans deserialize with None.
+        let mut sparse_json = serde_json::json!({
             "formatVersion": CACHE_FORMAT_VERSION,
-            "cacheKey": "legacy123",
+            "cacheKey": "sparse123",
             "eventHash": "sha256:deadbeef",
             "eventCount": 1,
             "steps": 1,
             "virtualTimeNs": 0,
-            "cachedAtUtc": "2026-12-10T00:00:00Z"
+            "cachedAtUtc": "2026-12-10T00:00:00Z",
+            "scheduleObject": "b".repeat(64)
         });
         fs::write(
-            cache.entry_path("legacy123"),
-            serde_json::to_vec(&legacy_json).unwrap(),
+            cache.entry_path("sparse123"),
+            serde_json::to_vec(&sparse_json).unwrap(),
         )
         .unwrap();
-        let legacy_loaded = cache.get("legacy123").unwrap();
-        assert_eq!(legacy_loaded.target_entry, None);
-        assert_eq!(legacy_loaded.assertion_entry, None);
-        assert_eq!(legacy_loaded.causal_boundary_reached, None);
-        assert_eq!(legacy_loaded.valid_completion, None);
+        let sparse_loaded = cache.get("sparse123").unwrap();
+        assert_eq!(sparse_loaded.target_entry, None);
+        assert_eq!(sparse_loaded.assertion_entry, None);
+        assert_eq!(sparse_loaded.causal_boundary_reached, None);
+        assert_eq!(sparse_loaded.valid_completion, None);
+
+        // Inconsistent artifact fields are rejected on read: no schedule object (v1-shaped
+        // entry), a malformed digest, or an events object that is not the event hash.
+        for (field, value) in [
+            ("scheduleObject", serde_json::json!(null)),
+            ("scheduleObject", serde_json::json!("not-a-digest")),
+            ("eventsObject", serde_json::json!("c".repeat(64))),
+        ] {
+            let mut bad = sparse_json.clone();
+            if value.is_null() {
+                bad.as_object_mut().unwrap().remove(field);
+            } else {
+                bad[field] = value;
+            }
+            fs::write(cache.entry_path("sparse123"), serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert!(cache.get("sparse123").is_none(), "{field}");
+        }
+        sparse_json["formatVersion"] = serde_json::json!(1);
+        fs::write(cache.entry_path("sparse123"), serde_json::to_vec(&sparse_json).unwrap()).unwrap();
+        assert!(cache.get("sparse123").is_none(), "v1 entries are misses");
 
         // Mismatched cache_key or format_version or corrupt JSON must return None.
         let mut wrong_version = entry.clone();
@@ -646,6 +942,19 @@ mod tests {
 
         fs::write(cache.entry_path("abc123"), b"{not valid json").unwrap();
         assert!(cache.get("abc123").is_none());
+
+        // A torn (truncated) entry, as an unsynced put may leave after a crash, is a miss
+        // and is simply overwritten by the next put.
+        let full = serde_json::to_vec_pretty(&entry).unwrap();
+        fs::write(cache.entry_path("abc123"), &full[..full.len() / 2]).unwrap();
+        assert!(cache.get("abc123").is_none());
+        fs::write(cache.entry_path("abc123"), b"").unwrap();
+        assert!(cache.get("abc123").is_none());
+        cache.put(&entry).unwrap();
+        assert_eq!(cache.get("abc123"), Some(entry.clone()));
+        assert!(fs::read_dir(cache.cache_dir())
+            .unwrap()
+            .all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".tmp-")));
     }
 
     #[test]

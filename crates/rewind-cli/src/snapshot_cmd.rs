@@ -358,7 +358,13 @@ mod tests {
         let report = execute_snapshot_doctor_with(&args, &prober, dir.path());
         assert_eq!(report.recommended_snapshot_mode, SnapshotMode::Turbo);
         assert!(!report.diagnostics.is_empty());
-        assert!(!report.next_commands.is_empty());
+        // Install hints exist only for `check-build --vm-offline` on macOS; criu/vm are refused
+        // modes and never get install hints.
+        assert_eq!(!report.next_commands.is_empty(), cfg!(target_os = "macos"));
+        assert!(report
+            .next_commands
+            .iter()
+            .all(|c| !c.contains("criu") && !c.contains("vfkit")));
 
         let mut text_buf = Vec::new();
         write_snapshot_doctor_output(&report, false, &mut text_buf).unwrap();
@@ -366,7 +372,14 @@ mod tests {
         assert!(text.contains("diagnostics ("), "{text}");
         assert!(text.contains("cached_toolchains (0):"), "{text}");
         assert!(text.contains("  (none)"), "{text}");
-        assert!(text.contains("next: "), "{text}");
+        assert!(
+            text.contains("snapshot mode criu: detected tools: none; mode not implemented in this build"),
+            "{text}"
+        );
+        assert!(
+            text.contains("snapshot mode vm: detected tools: none; mode not implemented in this build"),
+            "{text}"
+        );
     }
 
     #[test]

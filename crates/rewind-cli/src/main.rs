@@ -87,7 +87,7 @@ Triage & Diagnosis:
   triage                    Classify a flaky test, run ID, or log into an actionable root-cause bucket
   why-no-repro              Diagnose why a flaky bug did not reproduce across 7 control-plane checks
   scan                      Statically scan Java, Kotlin, and Python files for flakiness smells
-  unleash                   Autonomous 4-phase flake hunter (`discover -> prune -> Thompson bandit -> proof/v1`)
+  unleash                   Hunt a compiled JVM test suite for flaky tests and print verified repro commands
   import-failure            Synthesize `capsule-v2.bin`, `ExpectedSignature`, & `FaultSpecV1` from CI logs/JUnit XML
   classify-diff             DeFlaker diff impact classifier (`likely_regression` vs `pre_existing_flake`)
   slice-crash               Slice JVM crash stack traces against bytecode for surgical breakpoints
@@ -202,7 +202,7 @@ See Also:
     )]
     Diagnose(DiagnoseArgs),
 
-    /// Reproduce, triage, prove, and localize failures from a `capsule-v1.json` snapshot.
+    /// Reproduce, triage, prove, and localize failures from a `capsule-v1.json`, Bazel, or imported `capsule-v2.bin` capsule.
     #[command(
         long_about = "\
 Intent & Outcome:
@@ -214,12 +214,34 @@ How It Works:
   Loads `<CAPSULE_PATH>` (or discovers the newest capsule under `--dir` with `--last`),
   verifies OS/JDK/CPU/classpath parity, classifies infra signatures, reruns the
   exact JVM launch uninstrumented, probes order sensitivity, runs `SyncSketchV1`-guided
-  schedule search up to `--seeds`, and drives counterfactual causal proof.",
+  schedule search up to `--seeds`, and drives counterfactual causal proof.
+
+Imported capsule-v2.bin (`rewind import-failure`):
+  It records only the failure (test id, exception, frames), no launch. For a JVM test
+  (`pkg.Class#method`, from the capsule or `--target`) the launch is built locally from
+  `--cp` or the classpath `rewind check` would resolve under `--dir`, plus the local JDK,
+  and the pipeline above runs with the imported failure as expected signature. Unknown
+  target, pytest node id, or unresolvable classpath: a diagnosis-only `inconclusive`
+  report (`diagnosis_only: ...`) saying what is missing, with runnable `next` commands.
+
+Capsule Trust:
+  A capsule is data, not an execution plan: the JDK is resolved locally (a capsule-named
+  java is used only when it is a JDK under a trusted local JDK location), the working dir
+  and classpath must lie inside `--dir`, a `--trust-root`, or the Gradle/Maven caches
+  (foreign CI paths are rebased, missing ones dropped), JVM args pass an allowlist, and
+  test selectors starting with `-` are refused. Every decision is listed in the
+  `capsule_trust` stage and the JSON `trust` object. Widen with `--trust-root`,
+  `--allow-jvm-arg`, `--java-home`, or `--trust-capsule` (verbatim launch, with a warning).
+
+Exit Codes:
+  0  Report produced (see `verdict`).
+  2  Launch blocked by the capsule trust policy; nothing was executed (`trust.blocked`).",
         after_help = "\
 Examples:
   rewind repro --last
   rewind repro build/reports/rewind/capsule-v1.json --seeds 200 --json
   rewind repro --last --dir examples/jvm-gradle-project --jobs 2
+  rewind repro capsule-v2.bin --dir . --target com.acme.FooTest#bar --seeds 50
 
 See Also:
   rewind diagnose --help      Passive failure analysis of Gradle reports/logs
@@ -568,7 +590,11 @@ Intent & Outcome:
   to classify non-reproducible diffs (`entry_order`, `timestamp`, `permissions`,
   `embedded_absolute_path`, `embedded_hostname_or_user`, `reordered_lines`,
   `lambda_numbering`, `content_diff`), attribute writers via `--writers`, and emit
-  remediations.
+  remediations. `kind: identical` (exit 0) only when the bytes are identical;
+  archives with identical entries but different bytes report the container-level
+  cause (detail `archive_container: ...` for archive comment, header flags, extra
+  fields or compression stream, else `unexplained_byte_difference: ...`) and
+  exit 1 like any other difference.
 
 How It Works:
   Parses ZIP/JAR/WHL central directories and inflates entries in pure Rust (or
@@ -718,15 +744,21 @@ Intent & Outcome:
   profiler under `<GRADLE_USER_HOME>/init.d/`.
 
 How It Works:
-  Unpacks embedded JARs and `.gradle.kts` init scripts into `<dir>/lib/` and
-  `<dir>/gradle/`. With `--always-on`, configures `<gradle-user-home>/init.d/rewind-profile-init.gradle.kts`
-  at `--profile-tier` (`tier0`, `tier1`, `tier2`); with `--uninstall`, removes only
-  Rewind's `init.d` script.",
+  Exactly one operation per invocation (`--always-on`, `--uninstall` and `--status`
+  are mutually exclusive). With no operation flag, unpacks embedded JARs and
+  `.gradle.kts` init scripts into `<dir>/lib/` and `<dir>/gradle/`. `--always-on`
+  also configures `<gradle-user-home>/init.d/rewind-profile-init.gradle.kts` at
+  `--profile-tier` (`tier0`, `tier1`, `tier2`); `--uninstall` removes only Rewind's
+  `init.d` script; `--status` reads both locations without writing (installed, tier,
+  plugin jar, and whether the script and artifacts match this binary) and exits 0.
+  `--json` works with every operation and includes `next` pointers.",
         after_help = "\
 Examples:
   rewind install-gradle
   rewind install-gradle --always-on --profile-tier tier1
+  rewind install-gradle --status --json
   rewind install-gradle --uninstall
+  rewind install-gradle --dir /tmp/rw --gradle-user-home /tmp/gh --status
   ./gradlew rewindCheck -I ~/.rewind/gradle/rewind-init.gradle.kts
 
 See Also:
@@ -940,16 +972,27 @@ See Also:
         long_about = "\
 Intent & Outcome:
   Perform a fast zero-execution static scan over Java, Kotlin, and Python files to
-  rank common flakiness smells (`sleep`, unseeded `Random`, mutable statics, wall
-  clocks, hardcoded ports/paths) with `next:` verification commands.
+  rank flakiness smells with `next:` commands that exercise each one under Rewind.
+  Kinds: `sleep`, `unseeded_random`, `hardcoded_port`, `absolute_path`,
+  `fixed_temp_file`, `mutable_static_field`, `static_mutable_collection`,
+  `shared_date_format`, `wall_clock`, `default_timezone`, `default_locale`,
+  `reflection_order`. Each finding has a `severity` (high/medium/low) and a
+  `scope` (test/main).
 
 How It Works:
-  Walks `--dir` deterministically across `.java`, `.kt`, `.kts`, and `.py`, applies
-  curated line heuristics up to `--limit`, and infers candidate test targets.",
+  Walks `--dir` deterministically across `.java`, `.kt`, `.kts`, and `.py` and applies
+  curated line heuristics (Kotlin statics only at top level / `object` / `companion`).
+  Clock, zone, locale, reflection, sleep and random smells in production code count
+  only when a scanned test references that class (else `low`); low findings are left
+  out of the text listing and `--limit` unless `--include-low` (JSON always has them).
+  `next:` names only test classes that contain or reach a finding, with the matching
+  flag: `--clock-epoch midnight`, `--tz-chaos`, `--locale-chaos`,
+  `--collection-shuffle`, `--test-order-seed 1`, or `rewind sleep-sweep`.",
         after_help = "\
 Examples:
   rewind scan
   rewind scan --dir src/test --limit 25
+  rewind scan --dir . --include-low
   rewind scan --dir . --json
 
 See Also:
@@ -1016,14 +1059,29 @@ Intent & Outcome:
   pinpointing winning vs. shadowed JARs.
 
 How It Works:
-  Discovers project classpath entries (or reads `--cp`), parses `.class` constant
-  pools and descriptors across directories and JARs in order, detects duplicates
-  and ABI mismatches, and resolves `--symbol` / `--error` queries.",
+  Reads `--cp`, or for `--dir` uses the resolved Gradle test runtime classpath
+  cached by an earlier `rewind check` (`.rewind-rt/cache/classpath`, ignored once a
+  build file changes) and otherwise falls back to HEURISTIC discovery from build
+  output directories (not the resolved runtime classpath; the output says which).
+  Never launches Gradle. Parses `.class` constant pools and descriptors across
+  directories and JARs in order, resolves `--symbol` / `--error` queries (printed
+  first), and aggregates duplicates per (winner, shadowed) entry pair: conflicting
+  (members differ), differing (bytes only) and identical (not a conflict).
+  Missing or unreadable (corrupt/truncated) entries are listed and counted
+  (`missingEntries`, `unreadableEntries`), never silently skipped.
+
+Exit Codes:
+  0  clean: no member-level conflict, every query resolved
+  1  conflict: a duplicate class with different members, or a query proving the
+     class is absent or the winning copy lacks the member
+  2  incomplete (missing/unreadable entries without `--allow-missing`) or
+     unusable (no readable entry)",
         after_help = "\
 Examples:
   rewind audit-classpath --cp lib/a.jar:lib/b.jar --error 'NoSuchMethodError: com.example.Helper.run'
   rewind audit-classpath --dir . --symbol 'com.example.Helper#run' --json
-  rewind audit-classpath --cp build/libs/a.jar:build/libs/b.jar
+  rewind audit-classpath --cp build/libs/a.jar:build/libs/b.jar --list-duplicates
+  rewind audit-classpath --cp \"$CP\" --allow-missing
 
 See Also:
   rewind diagnose --help  Surface classpath linkage failures from Gradle logs
@@ -1064,8 +1122,18 @@ Intent & Outcome:
 
 How It Works:
   Populates a local build cache from workspace A, builds `--build-cache` in a
-  differently named workspace B (optionally in `--vm`), verifies `FROM-CACHE`
-  hits, and byte-diffs `--output-path` artifacts.",
+  differently named workspace B, verifies `FROM-CACHE` hits, and byte-diffs
+  the cached outputs against a clean build (only differing outputs are listed;
+  identical ones are counted in `identicalOutputs`).
+
+Verdict & Exit Codes (`verdict` in JSON; `relocatable` is true only for 0):
+  0  relocatable       FROM-CACHE hit(s) in B and every compared output matched
+  1  not_relocatable   B missed entries A stored, an output is missing, or an
+                       output embeds an absolute workspace path
+  1  not_reproducible  cache keys relocated, but outputs differ in content
+                       (timestamps / manifest stamps) from a clean build
+  2  inconclusive      no FROM-CACHE hit and nothing stored (cache disabled or
+                       no cacheable task), or no outputs were compared",
         after_help = "\
 Examples:
   rewind verify-cache --dir . -- assemble
@@ -1160,7 +1228,15 @@ Intent & Outcome:
 How It Works:
   Builds `<TASKS>` cleanly across distinct workspace roots (optionally inside
   `--vm` or a `--vm-matrix` of Linux/JDK environments) and diffs `--output-path`
-  artifacts to flag `embedded_absolute_path` and other leaks.",
+  artifacts to flag `embedded_absolute_path` and other leaks.
+
+Verdict & Exit Codes (`verdict` in JSON; `relocatable` is true only for 0):
+  0  relocatable      every compared output matched (timestamp-only zip
+                      differences are tolerated and counted)
+  1  not_relocatable  an output differs between the two workspace paths
+                      (embedded path or other content) or is missing
+  2  inconclusive     no outputs were found to compare
+  A build that fails in either workspace is an error (exit 1), never a pass.",
         after_help = "\
 Examples:
   rewind audit-relocatability --dir . -- assemble
@@ -1279,7 +1355,11 @@ How It Works:
   Uses `--mode` (`auto`, `schedule`, `perturbation`, `env`) to search branch
   points, forks passing/failing twin runs with identical prefixes (accelerated
   via `--snapshot-mode` / `--no-warm-pool`), checks replay parity, and writes
-  `proof.json` (`--verify` re-runs the twins against current code).",
+  `proof.json`. `--verify` re-executes the proof on the current code: `FIXED`
+  needs fresh evidence-eligible passes that reach the pivot sites with every
+  alternative order there exercised (decision receipts) or not enabled; a
+  matching failure re-proves the bug with fresh twins; anything else is
+  `INCONCLUSIVE` with a specific `causeKind`. Exit code 0 only for `FIXED`.",
         after_help = "\
 Examples:
   rewind prove a1b2c3d4 --json
@@ -1346,9 +1426,11 @@ See Also:
     #[command(
         long_about = "\
 Intent & Outcome:
-  Diagnose host readiness for keypoint snapshotting (`turbo`, `criu`, `vm`),
-  report APFS/reflink CoW and cached Linux JDK availability, and emit recommended
-  snapshot flags with `next:` pointers.
+  Report which snapshot tools the host has. Only `turbo` (in-process prefix
+  replay; no process image) is implemented: `criu` and `vm` are listed with the
+  detected tools and marked not implemented (they are refused). Also reports
+  APFS/reflink CoW and the Lima VM + cached Linux JDK used by
+  `check-build --vm-offline`, with `next:` pointers.
 
 How It Works:
   Probes host OS/arch, filesystem reflink/clone support, `criu`, `limactl`, Apple
@@ -1362,7 +1444,7 @@ Examples:
 
 See Also:
   rewind jdk-fetch --help    Download/cache hermetic OpenJDKs (`linux`/`darwin`)
-  rewind check --help        Use `--snapshot-mode turbo|criu|vm` on deep-prefix checks
+  rewind fork --help         Use `--snapshot-mode turbo` for deep-prefix forks (criu/vm are refused)
   rewind check-build --help  Use `--snapshot-mode` or `--vm` for Gradle task builds"
     )]
     SnapshotDoctor(SnapshotDoctorArgs),
@@ -1391,28 +1473,43 @@ See Also:
     )]
     JdkFetch(JdkFetchArgs),
 
-    /// Autonomous 4-phase flake hunter (`discover -> prune -> Thompson bandit -> rewind-proof/v1`).
+    /// Hunt compiled JVM test classes for flaky tests (order, NonDex, clock/tz/locale, schedule probes).
     #[command(
         long_about = "\
 Intent & Outcome:
-  Autonomously discover Gradle, Maven, Bazel, and Python test suites, prune pure
-  non-polluting tests, allocate deterministic Thompson-bandit probe budgets, and
-  emit a ranked `rewind-proof/v1` quarantine report with `next:` pointers.
+  Find tests that WILL flake without being told which ones: probe every compiled JVM
+  test class under deterministic perturbations, admit only failures that replay to
+  the same eventHash and have a passing twin, and print a category, a fix hint and a
+  `rewind check` repro command for each.
 
 How It Works:
-  Runs Phase 0 (`discover_project`), Phase 1 bipartite `Pure(t)` pruning
-  (`prune_pure_tests`, overridable via `--profiles`), Phase 2 `SplitMix64`-seeded
-  cost-normalized Thompson sampling (`--budget`, `--seed`), and Phase 3
-  5-gate quarantine evaluation (`--candidates`, `--out`), exiting 1 if flakes are admitted.",
+  Phase 0 finds compiled test classes (`--test-classes`, else each Gradle/Maven
+  module's `build/classes/*/test` or `target/test-classes`; nothing is compiled for
+  you). Phase 1 enumerates @Test methods from bytecode and builds risk profiles.
+  Phase 2 runs an unperturbed baseline per class (classes that fail it are reported
+  and not probed), then a Thompson bandit (`--seed`) picks the next arm from
+  nondex_shuffle, tuscan_order (method order, twice-in-one-JVM, isolation,
+  cross-class order), clock_deadline_margin (clock epochs, time zones, locales,
+  clock chaos, step cost), pos_schedule, syncp_race_witness and
+  stale_reads_weak_cas, learning from hits. Phase 3 attributes each failure to a
+  test method, replays it and runs a passing twin, then gates it against the run
+  store (`--store`). Stops at `--budget` probe runs (0 = auto) or `--time-budget`.
+  Bazel and Python suites are listed as not executed.
+
+Exit codes: 0 = probes ran and nothing was admitted; 1 = a flaky test was admitted;
+  2 = inconclusive (nothing compiled, every class failed its baseline, or no valid probe).
+  `--plan-only` prints the probe plan without running a JVM. `--candidates` gates
+  externally produced candidates against `--store` only (no probes).",
         after_help = "\
 Examples:
-  rewind unleash --dir . --budget 32 --seed 0 --json
-  rewind unleash --dir examples/jvm-gradle-project --out build/reports/rewind/unleash-proof.json
-  rewind unleash --dir . --profiles profiles.json --candidates candidates.json --json
+  rewind unleash --dir . --jobs 2 --out build/reports/rewind/unleash.json
+  rewind unleash --dir . --cp \"build/classes/java/main:build/classes/java/test:$(cat cp.txt)\" --test-classes build/classes/java/test
+  rewind unleash --dir . --plan-only --include 'com.acme.*'
+  rewind unleash --dir . --arms nondex_shuffle,tuscan_order --time-budget 5m
 
 See Also:
-  rewind check --help           Run targeted deterministic schedule search on top ranked flakes
-  rewind audit-bytecode --help  Audit compiled JVM classes for static concurrency and Gradle risks"
+  rewind check --help           Re-run an admitted flake with 200 seeds
+  rewind bisect-order --help    Find the polluter of an order-dependent victim"
     )]
     Unleash(UnleashArgs),
 
@@ -1444,19 +1541,33 @@ See Also:
     #[command(
         long_about = "\
 Intent & Outcome:
-  Idempotently configure always-on failure-only Rewind profiling for a Maven
-  workspace in `.mvn/extensions.xml` and `.mvn/jvm.config`, inspect `--status`,
-  or `--uninstall` Rewind's managed entries without disturbing user settings.
+  Configure always-on failure-only Rewind profiling for a Maven workspace in
+  `.mvn/extensions.xml` and `.mvn/jvm.config`, inspect `--status`, or
+  `--uninstall` Rewind's managed entries without disturbing user settings.
+
+  NOTE: the Rewind Maven extension (`dev.rewind:rewind-maven-extension`) is not
+  shipped with this release. `--always-on` first checks that its jar is in the
+  local Maven repository (`-Dmaven.repo.local` from `.mvn/maven.config`,
+  `.mvn/jvm.config` or MAVEN_OPTS, else `~/.m2/settings.xml`, else
+  `~/.m2/repository`); if it is not, it writes nothing and exits 1, because Maven
+  refuses to start when a core extension cannot be resolved. A `pom.xml` is
+  required. What works for Maven today: `rewind check` from the Maven project
+  root after `mvn test-compile`, and `rewind import-failure --input
+  target/surefire-reports/TEST-<Class>.xml`.
 
 How It Works:
   Upserts comment-delimited `dev.rewind:rewind-maven-extension` blocks in
   `.mvn/extensions.xml` and `-Drewind.*` JVM flags (`--profile-tier`, `--agent-jar`)
-  in `.mvn/jvm.config`, or strips only Rewind-owned blocks/flags on `--uninstall`.",
+  in `.mvn/jvm.config`, or strips only Rewind-owned blocks/flags on `--uninstall`.
+  `--status` reports `installed` (configured) and `resolvable` (jar present)
+  separately and warns when a configured extension cannot resolve.
+  `--always-on`, `--uninstall` and `--status` are mutually exclusive; with none of
+  them, install-maven prints the status, changes nothing, and exits 2.",
         after_help = "\
 Examples:
-  rewind install-maven --dir . --always-on
   rewind install-maven --dir . --status --json
   rewind install-maven --dir . --uninstall
+  rewind install-maven --dir . --always-on   # only if the extension jar is in your local repository
 
 See Also:
   rewind install-gradle --help  Install always-on failure-only Gradle profiling
@@ -1475,7 +1586,8 @@ Intent & Outcome:
 How It Works:
   Manages `# rewind:always-on:begin` / `# rewind:always-on:end` markers in
   `conftest.py` gated by `REWIND_PROFILE != off` so passing tests perform zero
-  disk writes and failures record `.rewind/pytest-last-failure.json`.",
+  disk writes and failures record `.rewind/pytest-last-failure.json`.
+  `--always-on` (the default), `--uninstall` and `--status` are mutually exclusive.",
         after_help = "\
 Examples:
   rewind install-pytest --dir . --always-on
@@ -1518,12 +1630,15 @@ See Also:
 Intent & Outcome:
   Detect incremental-compilation drift where an incremental Gradle build produces
   different `.class` ABI signatures, annotations, or bytecode than a clean
-  `--rerun-tasks --no-build-cache` build, returning exit code 1 on discrepancies.
+  `--rerun-tasks --no-build-cache` build. `verdict` is `match` (exit 0),
+  `diverged` (exit 1), or `inconclusive` (exit 2: a build failed, no class was
+  compared, a `--class-dir` was missing, or a directory could not be scanned).
 
 How It Works:
   Executes an incremental `./gradlew` compile (`classes testClasses` by default),
   snapshots compiled `.class` ABI fingerprints, runs a clean `--rerun-tasks`
-  build, and compares every class while filtering harmless constant-pool reordering.",
+  build, and compares every class while filtering harmless constant-pool reordering.
+  `--max-findings` only limits the listed findings; `totalFindings` counts all.",
         after_help = "\
 Examples:
   rewind verify-ic --dir .
@@ -1542,17 +1657,24 @@ See Also:
 Intent & Outcome:
   Convert a raw CI console log, JVM/pytest traceback, or JUnit XML report into a
   binary `capsule-v2.bin` (`--out-capsule`), `ExpectedSignature` (`--out-signature`),
-  and inferred `FaultSpecV1` (`--out-fault-spec`) with `next:` replay commands.
+  and inferred `FaultSpecV1` (`--out-fault-spec`) with `next:` commands that run as printed.
+  The capsule is a failure anchor only (no launch inputs): `rewind repro` rebuilds the
+  launch locally for a JVM test and gives a diagnosis-only report otherwise.
 
 How It Works:
   Detects log format (GitHub Actions, Jenkins, Gradle Enterprise, JUnit XML,
   pytest, or Java stack trace), extracts failing target, frames, worker prefix
-  tests, and network/clock signals, and encodes deterministic `CapsuleV2` slabs.",
+  tests, and network/clock signals, and encodes deterministic `CapsuleV2` slabs.
+  `--input` and `--log` are exclusive. Several JUnit failures: the outputs hold the
+  first (a notice gives the count) unless `--select <N|TEST_ID>` picks another.
+  No fault spec inferred: nothing is written and a file left at `--out-fault-spec`
+  by an earlier run is removed.",
         after_help = "\
 Examples:
   rewind import-failure --input build/test-results/test/TEST-AppTest.xml --out-capsule .rewind/capsule-v2.bin
   rewind import-failure --log 'java.lang.AssertionError: boom' --out-signature sig.json --json
   rewind import-failure --input ci.log --out-capsule cap.bin --out-fault-spec faults.json
+  rewind import-failure --input TEST-suite.xml --select com.acme.FooTest#bar --out-capsule cap.bin
 
 See Also:
   rewind repro --help          Reproduce a captured capsule locally
@@ -1571,7 +1693,11 @@ Intent & Outcome:
 How It Works:
   Parses unified diffs (`--diff`, `--diff-text`, or `--git-range`), maps changed
   paths/lines/symbols against `--coverage` profiles and `--stack-frame` traces,
-  and incorporates optional `--flake-axis` evidence (DeFlaker-style impact analysis).",
+  and incorporates optional `--flake-axis` evidence (DeFlaker-style impact analysis).
+  `pre_existing_flake` requires evidence: `--coverage` data showing no overlap with
+  the diff, or a diff touching only docs/licence/metadata files. A flake axis
+  without coverage yields `needs_verification`; build/dependency manifest changes
+  (pom.xml, build.gradle, Cargo.toml, lockfiles, ...) always need verification.",
         after_help = "\
 Examples:
   rewind classify-diff --git-range HEAD~1..HEAD --test-id com.acme.OrderTest#testPay --stack-frame 'com.acme.OrderService.pay(OrderService.java:42)'
@@ -1595,7 +1721,16 @@ Intent & Outcome:
 How It Works:
   Walks `--classpath` entries and/or auto-discovered `--project-dir` Gradle class
   roots (`--java-release` aware), inspects constant pools, field accesses, and
-  invocations in pure Rust without running a JVM, returning exit code 1 on findings.",
+  invocations in pure Rust without running a JVM. A `--classpath` entry may be a
+  directory, a single `.class` file, or a `.jar`/`.zip`; a missing or unsupported
+  entry, a `--project-dir` with no compiled class roots, or zero analysed classes
+  is an error (nothing analysed is never reported as clean).
+
+Exit Codes:
+  0  every class file was analysed and nothing was found
+  1  findings (also used for errors)
+  3  no findings, but some class files could not be parsed (incomplete; listed
+     as `parse failure:` lines / `parseFailures` in --json)",
         after_help = "\
 Examples:
   rewind audit-bytecode --project-dir . --gradle --json
@@ -1619,7 +1754,11 @@ Intent & Outcome:
 How It Works:
   Parses crash frames, resolves class/method/line bytecode offsets across
   `--classpath`, computes backward causal shared-read and mutator slices, and
-  outputs surgical breakpoints and conflict sites with `next:` commands.",
+  outputs surgical breakpoints and conflict sites with `next:` commands.
+  A missing or unsupported `--classpath` entry, or a trace none of whose frames
+  are found in the classpath, is an error (exit 1) and writes no target-bci-set.
+  Frames that resolve but yield no breakpoints exit 1 without `next:` advice and
+  without writing `--output-bci-set`.",
         after_help = "\
 Examples:
   rewind slice-crash --classpath build/classes/java/main --stack-trace-file crash.txt --output-bci-set target-bci.json --json
@@ -1738,7 +1877,12 @@ fn cli_command() -> Command {
 
 fn main() {
     let matches = cli_command().get_matches();
-    let cli = RewindUnifiedCli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let mut cli = RewindUnifiedCli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if let RewindCommand::Check(c) = &mut cli.command {
+        c.check.apply_seeds_source(rewind_cli_common::cli::subcommand_arg_from_command_line(
+            &matches, "check", "seeds",
+        ));
+    }
     let code = match dispatch(cli) {
         Ok(c) => c,
         Err(err) => {

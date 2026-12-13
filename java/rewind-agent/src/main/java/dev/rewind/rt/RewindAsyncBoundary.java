@@ -48,6 +48,8 @@ public final class RewindAsyncBoundary {
         public final AtomicBoolean countedPending = new AtomicBoolean(false);
         public final AtomicBoolean busyMarked = new AtomicBoolean(false);
         public final CountDownLatch arrivedLatch = new CountDownLatch(1);
+        /** Generation of the session that created this token (A2:WARM-05); 0 = unknown. */
+        public final long sessionGeneration;
 
         public AsyncTaskToken(
                 String taskId,
@@ -58,6 +60,21 @@ public final class RewindAsyncBoundary {
                 Object executor,
                 long[] enqueuerHb
         ) {
+            this(taskId, chainId, readyAtNs, delayNs, rewindManaged, executor, enqueuerHb,
+                    RewindScheduler.currentSessionGeneration());
+        }
+
+        public AsyncTaskToken(
+                String taskId,
+                String chainId,
+                long readyAtNs,
+                long delayNs,
+                boolean rewindManaged,
+                Object executor,
+                long[] enqueuerHb,
+                long sessionGeneration
+        ) {
+            this.sessionGeneration = sessionGeneration;
             this.taskId = taskId;
             this.chainId = chainId;
             this.readyAtNs = readyAtNs;
@@ -102,7 +119,6 @@ public final class RewindAsyncBoundary {
     private static final ReferenceQueue<Object> POOL_BUSY_QUEUE = new ReferenceQueue<>();
     private static final Map<WeakIdentityKey<Object>, AtomicInteger> POOL_BUSY_COUNTS = new HashMap<>();
 
-    private static final ThreadLocal<AsyncTaskToken> LAST_SUBMIT_TOKEN = new ThreadLocal<>();
     private static final ThreadLocal<Deque<AsyncTaskToken>> ACTIVE_RUN_TOKENS = new ThreadLocal<>();
 
     private static final Object PAYLOAD_LOCK = new Object();
@@ -131,14 +147,14 @@ public final class RewindAsyncBoundary {
     static void clearIdleExternalWorkers() {
         IDLE_EXTERNAL_WORKERS.clear();
         synchronized (PAYLOAD_LOCK) {
-            PAYLOAD_TOKENS.clear();
+            // Payload tokens are kept (weak keys): a payload of this session that runs during a later one must
+            // still be recognised as foreign by its token's session generation (A2:WARM-05).
             expungeStalePayloadsLocked();
         }
         synchronized (POOL_BUSY_LOCK) {
             POOL_BUSY_COUNTS.clear();
             expungeStalePoolsLocked();
         }
-        LAST_SUBMIT_TOKEN.remove();
         ACTIVE_RUN_TOKENS.remove();
     }
 
@@ -273,6 +289,41 @@ public final class RewindAsyncBoundary {
         return inactiveOrAborted && adopted;
     }
 
+    /**
+     * A2:WARM-05: work wrapped in one session may start running during a LATER session (a long-lived real executor
+     * or timer). Such work must not be adopted into, emit events in, take turns in, or merge clocks into the current
+     * session. When {@code generation} names a session other than {@code cur}, this records the contamination once
+     * on {@code cur}, enters the foreign-work scope (all hooks inert on this thread) and returns true; the caller
+     * runs the delegate and then calls {@link RewindScheduler#exitForeignAsyncWork()}.
+     */
+    private static boolean enterIfForeign(RewindScheduler cur, long generation, AsyncTaskToken token, String loc) {
+        if (cur == null || generation == 0L || cur.sessionGeneration() == generation) {
+            return false;
+        }
+        if (token != null) {
+            token.entered.set(true);
+            token.arrivedLatch.countDown();
+        }
+        cur.recordLateForeignAsyncTask(loc);
+        RewindScheduler.enterForeignAsyncWork();
+        return true;
+    }
+
+    /** Pushed on {@link #ACTIVE_RUN_TOKENS} for a foreign run (exit leaves the foreign scope) or one nested in it. */
+    private static final AsyncTaskToken FOREIGN_RUN =
+            new AsyncTaskToken("foreign", "", 0L, 0L, false, null, null, 0L);
+    private static final AsyncTaskToken FOREIGN_NESTED_RUN =
+            new AsyncTaskToken("foreign-nested", "", 0L, 0L, false, null, null, 0L);
+
+    private static void pushRunToken(AsyncTaskToken token) {
+        Deque<AsyncTaskToken> stack = ACTIVE_RUN_TOKENS.get();
+        if (stack == null) {
+            stack = new ArrayDeque<>();
+            ACTIVE_RUN_TOKENS.set(stack);
+        }
+        stack.push(token);
+    }
+
     private static boolean isMockitoMock(Object obj) {
         return RewindHooks.isMockitoMock(obj);
     }
@@ -296,7 +347,6 @@ public final class RewindAsyncBoundary {
         }
         String loc = RewindLoc.fileLoc(sourceFile, line);
         AsyncTaskToken token = sched.beginAsyncEnqueue(executor, isRewindManagedExecutor(executor), op, loc);
-        LAST_SUBMIT_TOKEN.set(token);
         return trackRunnable(task, token, op, loc);
     }
 
@@ -319,7 +369,6 @@ public final class RewindAsyncBoundary {
         }
         String loc = RewindLoc.fileLoc(sourceFile, line);
         AsyncTaskToken token = sched.beginAsyncEnqueue(executor, isRewindManagedExecutor(executor), op, loc);
-        LAST_SUBMIT_TOKEN.set(token);
         return new TrackedCallable<>(task, token, op, loc);
     }
 
@@ -363,15 +412,40 @@ public final class RewindAsyncBoundary {
         if (payload != null && token != null) {
             putPayloadToken(payload, token);
         }
-        LAST_SUBMIT_TOKEN.set(token);
     }
 
-    public static void afterSubmit(Object executor, String op, String sourceFile, int line) {
-        AsyncTaskToken token = LAST_SUBMIT_TOKEN.get();
-        if (token != null) {
-            LAST_SUBMIT_TOKEN.remove();
+    /**
+     * Resolves the token of one submission from the value actually handed to the executor (the
+     * tracked wrapper, or the payload registered by {@link #beforeSubmitPayload}). Every call site
+     * names its own submission, so nested submissions cannot see each other's token and a
+     * submission that threw (rejected) leaves nothing behind: its token is never counted pending.
+     */
+    static AsyncTaskToken submittedToken(Object submitted) {
+        if (submitted instanceof TrackedRunnable) {
+            return ((TrackedRunnable) submitted).token;
         }
-        if (!RewindScheduler.isActive() || token == null) {
+        if (submitted instanceof TrackedCallable<?>) {
+            return ((TrackedCallable<?>) submitted).token;
+        }
+        if (submitted == null) {
+            return null;
+        }
+        synchronized (PAYLOAD_LOCK) {
+            expungeStalePayloadsLocked();
+            return PAYLOAD_TOKENS.get(new WeakIdentityKey<>(submitted, null));
+        }
+    }
+
+    /**
+     * Emitted after an executor submit call returns normally. {@code submitted} is the exact
+     * argument passed to the executor (wrapped task or payload), or null when there is none.
+     */
+    public static void afterSubmit(Object executor, Object submitted, String op, String sourceFile, int line) {
+        if (!RewindScheduler.isActive()) {
+            return;
+        }
+        AsyncTaskToken token = submittedToken(submitted);
+        if (token == null) {
             return;
         }
         RewindScheduler sched = RewindScheduler.current();
@@ -417,6 +491,9 @@ public final class RewindAsyncBoundary {
             int line
     ) {
         if (!RewindScheduler.isActive()) {
+            if (RewindScheduler.inForeignAsyncWork()) {
+                pushRunToken(FOREIGN_NESTED_RUN); // keep enter/exit pairing inside a foreign run
+            }
             return;
         }
         RewindScheduler sched = RewindScheduler.current();
@@ -425,6 +502,10 @@ public final class RewindAsyncBoundary {
         }
         String loc = RewindLoc.fileLoc(sourceFile, line);
         AsyncTaskToken token = payload != null ? removePayloadToken(payload) : null;
+        if (token != null && enterIfForeign(sched, token.sessionGeneration, token, loc)) {
+            pushRunToken(FOREIGN_RUN);
+            return;
+        }
         if (token == null) {
             token = new AsyncTaskToken(
                     "synthetic",
@@ -460,6 +541,13 @@ public final class RewindAsyncBoundary {
         AsyncTaskToken token = stack.pop();
         if (stack.isEmpty()) {
             ACTIVE_RUN_TOKENS.remove();
+        }
+        if (token == FOREIGN_NESTED_RUN) {
+            return;
+        }
+        if (token == FOREIGN_RUN) {
+            RewindScheduler.exitForeignAsyncWork();
+            return;
         }
         unmarkTokenPoolBusy(token);
         RewindScheduler sched = RewindScheduler.current();
@@ -502,11 +590,20 @@ public final class RewindAsyncBoundary {
         }
         final String loc = RewindLoc.fileLoc(sourceFile, line);
         final String chainId = sched.nextCfChainId();
+        final long gen = sched.sessionGeneration();
         sched.recordAsyncCallbackRegister(op, chainId, loc);
         return new Runnable() {
             @Override
             public void run() {
                 RewindScheduler s = RewindScheduler.current();
+                if (s != null && RewindScheduler.isActive() && enterIfForeign(s, gen, null, loc)) {
+                    try {
+                        cb.run();
+                        return;
+                    } finally {
+                        RewindScheduler.exitForeignAsyncWork();
+                    }
+                }
                 boolean wasAdopted = s != null && s.isCurrentThreadAdopted();
                 boolean entered = false;
                 try {
@@ -550,11 +647,20 @@ public final class RewindAsyncBoundary {
         }
         final String loc = RewindLoc.fileLoc(sourceFile, line);
         final String chainId = sched.nextCfChainId();
+        final long gen = sched.sessionGeneration();
         sched.recordAsyncCallbackRegister(op, chainId, loc);
         return new Consumer<T>() {
             @Override
             public void accept(T t) {
                 RewindScheduler s = RewindScheduler.current();
+                if (s != null && RewindScheduler.isActive() && enterIfForeign(s, gen, null, loc)) {
+                    try {
+                        cb.accept(t);
+                        return;
+                    } finally {
+                        RewindScheduler.exitForeignAsyncWork();
+                    }
+                }
                 boolean wasAdopted = s != null && s.isCurrentThreadAdopted();
                 boolean entered = false;
                 try {
@@ -598,11 +704,20 @@ public final class RewindAsyncBoundary {
         }
         final String loc = RewindLoc.fileLoc(sourceFile, line);
         final String chainId = sched.nextCfChainId();
+        final long gen = sched.sessionGeneration();
         sched.recordAsyncCallbackRegister(op, chainId, loc);
         return new BiConsumer<T, U>() {
             @Override
             public void accept(T t, U u) {
                 RewindScheduler s = RewindScheduler.current();
+                if (s != null && RewindScheduler.isActive() && enterIfForeign(s, gen, null, loc)) {
+                    try {
+                        cb.accept(t, u);
+                        return;
+                    } finally {
+                        RewindScheduler.exitForeignAsyncWork();
+                    }
+                }
                 boolean wasAdopted = s != null && s.isCurrentThreadAdopted();
                 boolean entered = false;
                 try {
@@ -646,11 +761,19 @@ public final class RewindAsyncBoundary {
         }
         final String loc = RewindLoc.fileLoc(sourceFile, line);
         final String chainId = sched.nextCfChainId();
+        final long gen = sched.sessionGeneration();
         sched.recordAsyncCallbackRegister(op, chainId, loc);
         return new Function<T, R>() {
             @Override
             public R apply(T t) {
                 RewindScheduler s = RewindScheduler.current();
+                if (s != null && RewindScheduler.isActive() && enterIfForeign(s, gen, null, loc)) {
+                    try {
+                        return cb.apply(t);
+                    } finally {
+                        RewindScheduler.exitForeignAsyncWork();
+                    }
+                }
                 boolean wasAdopted = s != null && s.isCurrentThreadAdopted();
                 boolean entered = false;
                 try {
@@ -694,11 +817,19 @@ public final class RewindAsyncBoundary {
         }
         final String loc = RewindLoc.fileLoc(sourceFile, line);
         final String chainId = sched.nextCfChainId();
+        final long gen = sched.sessionGeneration();
         sched.recordAsyncCallbackRegister(op, chainId, loc);
         return new BiFunction<T, U, R>() {
             @Override
             public R apply(T t, U u) {
                 RewindScheduler s = RewindScheduler.current();
+                if (s != null && RewindScheduler.isActive() && enterIfForeign(s, gen, null, loc)) {
+                    try {
+                        return cb.apply(t, u);
+                    } finally {
+                        RewindScheduler.exitForeignAsyncWork();
+                    }
+                }
                 boolean wasAdopted = s != null && s.isCurrentThreadAdopted();
                 boolean entered = false;
                 try {
@@ -742,11 +873,19 @@ public final class RewindAsyncBoundary {
         }
         final String loc = RewindLoc.fileLoc(sourceFile, line);
         final String chainId = sched.nextCfChainId();
+        final long gen = sched.sessionGeneration();
         sched.recordAsyncCallbackRegister(op, chainId, loc);
         return new Supplier<T>() {
             @Override
             public T get() {
                 RewindScheduler s = RewindScheduler.current();
+                if (s != null && RewindScheduler.isActive() && enterIfForeign(s, gen, null, loc)) {
+                    try {
+                        return cb.get();
+                    } finally {
+                        RewindScheduler.exitForeignAsyncWork();
+                    }
+                }
                 boolean wasAdopted = s != null && s.isCurrentThreadAdopted();
                 boolean entered = false;
                 try {
@@ -806,11 +945,14 @@ public final class RewindAsyncBoundary {
         private final String op;
         private final String loc;
 
+        private final long gen;
+
         TrackedRunnable(Runnable delegate, AsyncTaskToken token, String op, String loc) {
             this.delegate = delegate;
             this.token = token;
             this.op = op;
             this.loc = loc;
+            this.gen = token != null ? token.sessionGeneration : RewindScheduler.currentSessionGeneration();
         }
 
         @Override
@@ -818,6 +960,14 @@ public final class RewindAsyncBoundary {
             RewindScheduler sched = RewindScheduler.current();
             if (sched == null || !RewindScheduler.isActive()) {
                 delegate.run();
+                return;
+            }
+            if (enterIfForeign(sched, gen, token, loc)) {
+                try {
+                    delegate.run();
+                } finally {
+                    RewindScheduler.exitForeignAsyncWork();
+                }
                 return;
             }
             boolean wasAdopted = sched.isCurrentThreadAdopted();
@@ -894,11 +1044,14 @@ public final class RewindAsyncBoundary {
         private final String op;
         private final String loc;
 
+        private final long gen;
+
         TrackedCallable(Callable<T> delegate, AsyncTaskToken token, String op, String loc) {
             this.delegate = delegate;
             this.token = token;
             this.op = op;
             this.loc = loc;
+            this.gen = token != null ? token.sessionGeneration : RewindScheduler.currentSessionGeneration();
         }
 
         @Override
@@ -906,6 +1059,13 @@ public final class RewindAsyncBoundary {
             RewindScheduler sched = RewindScheduler.current();
             if (sched == null || !RewindScheduler.isActive()) {
                 return delegate.call();
+            }
+            if (enterIfForeign(sched, gen, token, loc)) {
+                try {
+                    return delegate.call();
+                } finally {
+                    RewindScheduler.exitForeignAsyncWork();
+                }
             }
             boolean wasAdopted = sched.isCurrentThreadAdopted();
             try {

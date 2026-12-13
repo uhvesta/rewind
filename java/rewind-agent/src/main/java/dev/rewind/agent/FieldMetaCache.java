@@ -15,9 +15,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
-import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -103,7 +101,8 @@ public final class FieldMetaCache {
     }
 
     private final ConcurrentHashMap<String, ClassFieldInfo> bootstrapCache = new ConcurrentHashMap<>();
-    private final Map<ClassLoader, ConcurrentHashMap<String, ClassFieldInfo>> loaderCaches = new WeakHashMap<>();
+    private final WeakLoaderIdentityMap<ConcurrentHashMap<String, ClassFieldInfo>> loaderCaches =
+            new WeakLoaderIdentityMap<>();
 
     public boolean shouldSkipField(ClassLoader loader, String ownerInternalName, String fieldName) {
         if (fieldName.startsWith("$")) {
@@ -273,13 +272,13 @@ public final class FieldMetaCache {
         if (loader == null) {
             return bootstrapCache;
         }
-        synchronized (loaderCaches) {
-            return loaderCaches.computeIfAbsent(loader, k -> new ConcurrentHashMap<>());
-        }
+        return loaderCaches.computeIfAbsent(loader, ConcurrentHashMap::new);
     }
 
     private ClassFieldInfo getMeta(ClassLoader loader, String internalName) {
-        return getCacheForLoader(loader).computeIfAbsent(internalName, name -> loadMeta(loader, name));
+        ClassFieldInfo info = getCacheForLoader(loader).computeIfAbsent(internalName, name -> loadMeta(loader, name));
+        TransformDependencies.recordFieldMeta(internalName, info);
+        return info;
     }
 
     private static ClassFieldInfo loadMeta(ClassLoader loader, String internalName) {

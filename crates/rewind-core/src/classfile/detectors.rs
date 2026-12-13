@@ -737,7 +737,8 @@ struct CallEvent {
     owner: String,
     name: String,
     descriptor: String,
-    is_static: bool,
+    /// Invoke opcode (static/special/virtual/interface/dynamic), used for call-target resolution.
+    opcode: u8,
     receiver_origin: Option<ValOrigin>,
     held_locks: Vec<LockId>,
 }
@@ -1180,7 +1181,7 @@ fn analyze_method_for_detectors<'a>(
                                 owner: owner.clone(),
                                 name: name.clone(),
                                 descriptor: desc.clone(),
-                                is_static: op == OP_INVOKESTATIC,
+                                opcode: op,
                                 receiver_origin: recv_origin.clone(),
                                 held_locks: st.held_locks.clone(),
                             });
@@ -2056,8 +2057,6 @@ fn detect_unsynchronized_cta(
 // Detector 5: Interprocedural Lock-Acquisition Order Graph (LAOG) Cycle
 // ---------------------------------------------------------------------------
 
-type MethodKey = (String, String, String);
-
 fn method_has_lock_order_tiebreaker(am: &AnalyzedMethod<'_>) -> bool {
     let has_hash_or_compare_call = am.calls.iter().any(|c| {
         (c.owner == "java/lang/System" && c.name == "identityHashCode")
@@ -2137,44 +2136,184 @@ fn substitute_lock(lock: &LockId, recv: Option<&ValOrigin>, _callee_owner: &str)
     }
 }
 
-fn resolve_callee_keys(
+/// Maximum number of resolved implementations a virtual/interface call site may have before the
+/// LAOG stops expanding it through CHA (only the statically bound implementation, if any, is
+/// kept). Megamorphic dispatch (`Supplier.get()`, `Observer.onNext()`, ...) otherwise both
+/// explodes the propagation and manufactures cross-implementation lock edges that no single
+/// receiver can exhibit.
+const LAOG_MAX_CHA_FANOUT: usize = 8;
+/// Work budgets (elementary steps) for the three LAOG phases. Exhausting one stops that phase,
+/// keeps everything found so far, and records an analysis note instead of hanging.
+#[derive(Clone, Copy, Debug)]
+struct LaogBudgets {
+    propagation: usize,
+    edges: usize,
+    cycle_search: usize,
+}
+
+const LAOG_DEFAULT_BUDGETS: LaogBudgets = LaogBudgets {
+    propagation: 20_000_000,
+    edges: 5_000_000,
+    cycle_search: 2_000_000,
+};
+
+type MethodIndex<'m> = HashMap<(&'m str, &'m str, &'m str), usize>;
+
+/// Resolve a call site to the indices of analyzed methods it may execute.
+fn resolve_call_targets(
     prog: &ProgramIndex<'_>,
+    method_index: &MethodIndex<'_>,
     owner: &str,
     name: &str,
     desc: &str,
-    is_static: bool,
-) -> Vec<MethodKey> {
+    opcode: u8,
+) -> Vec<usize> {
+    // invokedynamic only creates the lambda/function object; its body does not run here.
+    if opcode == OP_INVOKEDYNAMIC {
+        return Vec::new();
+    }
     let mut out = Vec::new();
+    // Statically bound implementation: the owner, or the nearest superclass declaring it.
+    let mut cur = Some(owner.to_string());
+    let mut seen = HashSet::new();
+    while let Some(cls) = cur.take() {
+        if !seen.insert(cls.clone()) {
+            break;
+        }
+        if let Some(&idx) = method_index.get(&(cls.as_str(), name, desc)) {
+            out.push(idx);
+            break;
+        }
+        cur = prog
+            .class_map
+            .get(&cls)
+            .and_then(|cv| cv.super_class.as_deref())
+            .map(str::to_string);
+    }
+    if opcode == OP_INVOKESTATIC || opcode == OP_INVOKESPECIAL || name == "<init>" {
+        return out;
+    }
+    // Virtual / interface dispatch: overriding implementations in program subtypes.
+    let mut overrides = Vec::new();
     let mut work = VecDeque::new();
     let mut seen = HashSet::new();
+    seen.insert(owner.to_string());
     work.push_back(owner.to_string());
-
     while let Some(cls) = work.pop_front() {
-        if !seen.insert(cls.clone()) {
+        let Some(subs) = prog.subclasses.get(&cls) else {
+            continue;
+        };
+        for sub in subs {
+            if !seen.insert(sub.clone()) {
+                continue;
+            }
+            if let Some(&idx) = method_index.get(&(sub.as_str(), name, desc)) {
+                if !out.contains(&idx) && !overrides.contains(&idx) {
+                    overrides.push(idx);
+                }
+                if out.len() + overrides.len() > LAOG_MAX_CHA_FANOUT {
+                    return out;
+                }
+            }
+            work.push_back(sub.clone());
+        }
+    }
+    out.extend(overrides);
+    out
+}
+
+#[derive(Default)]
+struct LockInterner {
+    ids: HashMap<LockId, u32>,
+    locks: Vec<LockId>,
+}
+
+impl LockInterner {
+    fn intern(&mut self, lock: &LockId) -> u32 {
+        if let Some(&id) = self.ids.get(lock) {
+            return id;
+        }
+        let id = u32::try_from(self.locks.len()).unwrap_or(u32::MAX);
+        self.ids.insert(lock.clone(), id);
+        self.locks.push(lock.clone());
+        id
+    }
+
+    fn get(&self, id: u32) -> &LockId {
+        &self.locks[id as usize]
+    }
+}
+
+/// Locks that keep their meaning across a call boundary: `this` (re-targeted to the call's
+/// receiver), class literals, and field-held monitors. Parameter / opaque monitors do not.
+fn is_portable_lock(lock: &LockId) -> bool {
+    matches!(lock, LockId::This(_) | LockId::ClassLock(_) | LockId::Field(..))
+}
+
+/// Iterative Tarjan SCC over the interned lock graph.
+fn lock_graph_sccs(adj: &BTreeMap<u32, Vec<u32>>) -> Vec<Vec<u32>> {
+    let mut index: HashMap<u32, usize> = HashMap::new();
+    let mut low: HashMap<u32, usize> = HashMap::new();
+    let mut on_stack: HashSet<u32> = HashSet::new();
+    let mut stack: Vec<u32> = Vec::new();
+    let mut sccs = Vec::new();
+    let mut counter = 0usize;
+    let empty: Vec<u32> = Vec::new();
+
+    for &root in adj.keys() {
+        if index.contains_key(&root) {
             continue;
         }
-        if let Some(cv) = prog.class_map.get(&cls) {
-            if cv
-                .methods
-                .iter()
-                .any(|m| s(&m.name) == name && s(&m.descriptor) == desc && m.code.is_some())
-            {
-                out.push((cls.clone(), name.to_string(), desc.to_string()));
-            }
-            if !is_static {
-                if let Some(subs) = prog.subclasses.get(&cls) {
-                    for sub in subs {
-                        work.push_back(sub.clone());
+        index.insert(root, counter);
+        low.insert(root, counter);
+        counter += 1;
+        stack.push(root);
+        on_stack.insert(root);
+        let mut call: Vec<(u32, usize)> = vec![(root, 0)];
+        while let Some(&(v, pos)) = call.last() {
+            let succs = adj.get(&v).unwrap_or(&empty);
+            if pos < succs.len() {
+                if let Some(top) = call.last_mut() {
+                    top.1 += 1;
+                }
+                let w = succs[pos];
+                if !index.contains_key(&w) {
+                    index.insert(w, counter);
+                    low.insert(w, counter);
+                    counter += 1;
+                    stack.push(w);
+                    on_stack.insert(w);
+                    call.push((w, 0));
+                } else if on_stack.contains(&w) {
+                    let iw = index[&w];
+                    if let Some(lv) = low.get_mut(&v) {
+                        *lv = (*lv).min(iw);
                     }
                 }
-            } else if out.is_empty() {
-                if let Some(sup) = cv.super_class.as_deref() {
-                    work.push_back(sup.to_string());
+            } else {
+                call.pop();
+                let lv = low[&v];
+                if let Some(&(parent, _)) = call.last() {
+                    if let Some(lp) = low.get_mut(&parent) {
+                        *lp = (*lp).min(lv);
+                    }
+                }
+                if lv == index[&v] {
+                    let mut comp = Vec::new();
+                    while let Some(x) = stack.pop() {
+                        on_stack.remove(&x);
+                        comp.push(x);
+                        if x == v {
+                            break;
+                        }
+                    }
+                    comp.sort_unstable();
+                    sccs.push(comp);
                 }
             }
         }
     }
-    out
+    sccs
 }
 
 #[derive(Clone, Debug)]
@@ -2190,77 +2329,145 @@ struct EdgeWitness {
 fn detect_laog_cycles(
     methods: &[AnalyzedMethod<'_>],
     prog: &ProgramIndex<'_>,
+    budgets: LaogBudgets,
     out: &mut Vec<ConcurrencyFinding>,
+    notes: &mut Vec<String>,
 ) {
-    // Direct locks acquired by each method (including ACC_SYNCHRONIZED entry lock).
-    let mut transitive_locks: HashMap<MethodKey, BTreeSet<LockId>> = HashMap::new();
-    for am in methods {
-        let key = (
-            s(&am.cv.this_class).to_string(),
-            s(&am.method.name).to_string(),
-            s(&am.method.descriptor).to_string(),
-        );
-        let mut set = BTreeSet::new();
-        if (am.method.access_flags & ACC_SYNCHRONIZED) != 0 {
-            if (am.method.access_flags & ACC_STATIC) != 0 {
-                set.insert(LockId::ClassLock(key.0.clone()));
-            } else {
-                set.insert(LockId::This(key.0.clone()));
-            }
-        }
-        for acq in &am.lock_acquires {
-            set.insert(acq.lock.clone());
-        }
-        transitive_locks.insert(key, set);
+    let n = methods.len();
+    let mut interner = LockInterner::default();
+    let mut method_index: MethodIndex<'_> = HashMap::with_capacity(n);
+    for (i, am) in methods.iter().enumerate() {
+        method_index
+            .entry((s(&am.cv.this_class), s(&am.method.name), s(&am.method.descriptor)))
+            .or_insert(i);
     }
 
-    // Fixed-point interprocedural lock-acquisition propagation.
-    let mut changed = true;
-    let mut iters = 0usize;
-    while changed && iters < 32 {
-        changed = false;
-        iters += 1;
-        for am in methods {
-            let caller_key = (
-                s(&am.cv.this_class).to_string(),
-                s(&am.method.name).to_string(),
-                s(&am.method.descriptor).to_string(),
+    // Direct portable locks acquired by each method (including the ACC_SYNCHRONIZED entry lock).
+    let mut trans: Vec<HashSet<u32>> = vec![HashSet::new(); n];
+    for (i, am) in methods.iter().enumerate() {
+        if (am.method.access_flags & ACC_SYNCHRONIZED) != 0 {
+            let cls = s(&am.cv.this_class).to_string();
+            let lock = if (am.method.access_flags & ACC_STATIC) != 0 {
+                LockId::ClassLock(cls)
+            } else {
+                LockId::This(cls)
+            };
+            trans[i].insert(interner.intern(&lock));
+        }
+        for acq in &am.lock_acquires {
+            if is_portable_lock(&acq.lock) {
+                trans[i].insert(interner.intern(&acq.lock));
+            }
+        }
+    }
+
+    // Resolve every call site once (memoized per distinct target signature) and record the
+    // receiver lock `this` maps to at that site.
+    let mut target_cache: HashMap<(&str, &str, &str, u8), Vec<usize>> = HashMap::new();
+    let mut sites: Vec<Vec<(Vec<usize>, Option<u32>)>> = Vec::with_capacity(n);
+    let mut callers: Vec<Vec<(usize, Option<u32>)>> = vec![Vec::new(); n];
+    for (i, am) in methods.iter().enumerate() {
+        let mut msites = Vec::with_capacity(am.calls.len());
+        for call in &am.calls {
+            let key = (
+                call.owner.as_str(),
+                call.name.as_str(),
+                call.descriptor.as_str(),
+                call.opcode,
             );
-            let mut additions = Vec::new();
-            for call in &am.calls {
-                for callee_key in resolve_callee_keys(
-                    prog,
-                    &call.owner,
-                    &call.name,
-                    &call.descriptor,
-                    call.is_static,
-                ) {
-                    if let Some(callee_locks) = transitive_locks.get(&callee_key) {
-                        for lock in callee_locks {
-                            if let Some(mapped) = substitute_lock(
-                                lock,
-                                call.receiver_origin.as_ref(),
-                                &callee_key.0,
-                            ) {
-                                additions.push(mapped);
-                            }
-                        }
+            let targets = target_cache
+                .entry(key)
+                .or_insert_with(|| {
+                    resolve_call_targets(prog, &method_index, key.0, key.1, key.2, key.3)
+                })
+                .clone();
+            let recv = if targets.is_empty() {
+                None
+            } else {
+                substitute_lock(&LockId::This(String::new()), call.receiver_origin.as_ref(), "")
+                    .map(|l| interner.intern(&l))
+            };
+            for &t in &targets {
+                callers[t].push((i, recv));
+            }
+            msites.push((targets, recv));
+        }
+        sites.push(msites);
+    }
+    for c in &mut callers {
+        c.sort_unstable();
+        c.dedup();
+    }
+
+    // Worklist propagation of transitive acquire sets over the reverse call graph: each lock
+    // crosses each call edge at most once.
+    let mut delta: Vec<Vec<u32>> = trans
+        .iter()
+        .map(|set| {
+            let mut v: Vec<u32> = set.iter().copied().collect();
+            v.sort_unstable();
+            v
+        })
+        .collect();
+    let mut queued = vec![false; n];
+    let mut queue = VecDeque::new();
+    for (i, d) in delta.iter().enumerate() {
+        if !d.is_empty() {
+            queued[i] = true;
+            queue.push_back(i);
+        }
+    }
+    let mut work = 0usize;
+    'prop: while let Some(m) = queue.pop_front() {
+        queued[m] = false;
+        let d = std::mem::take(&mut delta[m]);
+        for &(caller, recv) in &callers[m] {
+            for &l in &d {
+                work += 1;
+                if work > budgets.propagation {
+                    notes.push(format!(
+                        "lock-order analysis: interprocedural propagation stopped after {} steps; lock_acquisition_order_cycle results may be incomplete",
+                        budgets.propagation
+                    ));
+                    break 'prop;
+                }
+                let mapped = if matches!(interner.get(l), LockId::This(_)) {
+                    match recv {
+                        Some(r) if is_portable_lock(interner.get(r)) => r,
+                        _ => continue,
+                    }
+                } else {
+                    l
+                };
+                if trans[caller].insert(mapped) {
+                    delta[caller].push(mapped);
+                    if !queued[caller] {
+                        queued[caller] = true;
+                        queue.push_back(caller);
                     }
                 }
             }
-            let entry = transitive_locks.entry(caller_key).or_default();
-            for lock in additions {
-                if entry.insert(lock) {
-                    changed = true;
-                }
-            }
         }
     }
+    let trans: Vec<Vec<u32>> = trans
+        .into_iter()
+        .map(|set| {
+            let mut v: Vec<u32> = set.into_iter().collect();
+            v.sort_unstable();
+            v
+        })
+        .collect();
 
-    let mut graph: BTreeMap<LockId, BTreeMap<LockId, EdgeWitness>> = BTreeMap::new();
-    let mut reported_symmetric: HashSet<(MethodKey, String)> = HashSet::new();
+    let mut graph: BTreeMap<u32, BTreeMap<u32, EdgeWitness>> = BTreeMap::new();
+    let mut reported_symmetric: HashSet<(usize, String)> = HashSet::new();
+    let mut edge_work = 0usize;
 
-    for am in methods {
+    'edges: for (i, am) in methods.iter().enumerate() {
+        let has_nested = am.lock_acquires.iter().any(|a| !a.held_before.is_empty())
+            || am.calls.iter().any(|c| !c.held_locks.is_empty());
+        if !has_nested {
+            continue;
+        }
         let mkey = (
             s(&am.cv.this_class).to_string(),
             s(&am.method.name).to_string(),
@@ -2270,12 +2477,17 @@ fn detect_laog_cycles(
 
         // Intra-method nested locks.
         for acq in &am.lock_acquires {
+            if acq.held_before.is_empty() {
+                continue;
+            }
+            let inner_id = interner.intern(&acq.lock);
             for outer in &acq.held_before {
-                if outer == &acq.lock {
+                let outer_id = interner.intern(outer);
+                if outer_id == inner_id {
                     continue;
                 }
                 if let Some(self_ty) = is_symmetric_self_type(outer, &acq.lock) {
-                    if !has_tiebreaker && reported_symmetric.insert((mkey.clone(), self_ty.clone())) {
+                    if !has_tiebreaker && reported_symmetric.insert((i, self_ty.clone())) {
                         let ty_dot = self_ty.replace('/', ".");
                         out.push(make_finding(
                             am,
@@ -2300,9 +2512,9 @@ fn detect_laog_cycles(
                     continue;
                 }
                 graph
-                    .entry(outer.clone())
+                    .entry(outer_id)
                     .or_default()
-                    .entry(acq.lock.clone())
+                    .entry(inner_id)
                     .or_insert_with(|| EdgeWitness {
                         class_name: s(&am.cv.this_class).replace('/', "."),
                         method_name: mkey.1.clone(),
@@ -2315,34 +2527,42 @@ fn detect_laog_cycles(
         }
 
         // Interprocedural call edges under held locks.
-        for call in &am.calls {
+        for (ci, call) in am.calls.iter().enumerate() {
             if call.held_locks.is_empty() {
                 continue;
             }
-            for callee_key in resolve_callee_keys(
-                prog,
-                &call.owner,
-                &call.name,
-                &call.descriptor,
-                call.is_static,
-            ) {
-                let Some(callee_locks) = transitive_locks.get(&callee_key) else {
-                    continue;
-                };
-                for raw_inner in callee_locks {
-                    let Some(inner) =
-                        substitute_lock(raw_inner, call.receiver_origin.as_ref(), &callee_key.0)
-                    else {
-                        continue;
+            let (targets, recv) = &sites[i][ci];
+            if targets.is_empty() {
+                continue;
+            }
+            let outer_ids: Vec<u32> = call.held_locks.iter().map(|l| interner.intern(l)).collect();
+            for &t in targets {
+                let callee_name = s(&methods[t].method.name);
+                let callee_cls = s(&methods[t].cv.this_class);
+                for &raw in &trans[t] {
+                    let inner_id = if matches!(interner.get(raw), LockId::This(_)) {
+                        match recv {
+                            Some(r) => *r,
+                            None => continue,
+                        }
+                    } else {
+                        raw
                     };
-                    for outer in &call.held_locks {
-                        if outer == &inner {
+                    let inner = interner.get(inner_id);
+                    for (outer, &outer_id) in call.held_locks.iter().zip(&outer_ids) {
+                        edge_work += 1;
+                        if edge_work > budgets.edges {
+                            notes.push(format!(
+                                "lock-order analysis: lock-graph construction stopped after {} steps; lock_acquisition_order_cycle results may be incomplete",
+                                budgets.edges
+                            ));
+                            break 'edges;
+                        }
+                        if outer_id == inner_id {
                             continue;
                         }
-                        if let Some(self_ty) = is_symmetric_self_type(outer, &inner) {
-                            if !has_tiebreaker
-                                && reported_symmetric.insert((mkey.clone(), self_ty.clone()))
-                            {
+                        if let Some(self_ty) = is_symmetric_self_type(outer, inner) {
+                            if !has_tiebreaker && reported_symmetric.insert((i, self_ty.clone())) {
                                 let ty_dot = self_ty.replace('/', ".");
                                 out.push(make_finding(
                                     am,
@@ -2353,14 +2573,14 @@ fn detect_laog_cycles(
                                     format!(
                                         "Interprocedural symmetric lock inversion across {} -> {}: acquires {} while holding {}",
                                         mkey.1,
-                                        callee_key.1,
+                                        callee_name,
                                         inner.display_label(),
                                         outer.display_label()
                                     ),
                                     "Order the two locks consistently using `System.identityHashCode` or a unique monotonic ID field.".to_string(),
                                     vec![
                                         format!("outer_lock:{}", outer.display_label()),
-                                        format!("call@{}:{}#{}", call.bci, callee_key.0.replace('/', "."), callee_key.1),
+                                        format!("call@{}:{}#{}", call.bci, callee_cls.replace('/', "."), callee_name),
                                         format!("inner_lock:{}", inner.display_label()),
                                     ],
                                 ));
@@ -2368,9 +2588,9 @@ fn detect_laog_cycles(
                             continue;
                         }
                         graph
-                            .entry(outer.clone())
+                            .entry(outer_id)
                             .or_default()
-                            .entry(inner.clone())
+                            .entry(inner_id)
                             .or_insert_with(|| EdgeWitness {
                                 class_name: s(&am.cv.this_class).replace('/', "."),
                                 method_name: mkey.1.clone(),
@@ -2385,119 +2605,140 @@ fn detect_laog_cycles(
         }
     }
 
-    // Canonical elementary cycle search on LAOG.
-    let nodes: Vec<LockId> = graph.keys().cloned().collect();
-    let mut seen_cycles: BTreeSet<Vec<LockId>> = BTreeSet::new();
-
-    for start in &nodes {
-        let mut path = vec![start.clone()];
-        let mut on_path = HashSet::new();
-        on_path.insert(start.clone());
-        let mut edges_on_path: Vec<EdgeWitness> = Vec::new();
-        dfs_cycles(
-            start,
-            start,
-            &graph,
-            &mut path,
-            &mut on_path,
-            &mut edges_on_path,
-            &mut seen_cycles,
-            out,
-        );
+    // Elementary cycle search, restricted to non-trivial strongly connected components.
+    let adj: BTreeMap<u32, Vec<u32>> = graph
+        .iter()
+        .map(|(&k, v)| (k, v.keys().copied().collect()))
+        .collect();
+    let mut search = CycleSearch {
+        graph: &graph,
+        locks: &interner.locks,
+        in_scc: HashSet::new(),
+        path: Vec::new(),
+        edges: Vec::new(),
+        seen: HashSet::new(),
+        budget: budgets.cycle_search,
+        exhausted: false,
+        out,
+    };
+    'scc: for comp in lock_graph_sccs(&adj) {
+        if comp.len() < 2 {
+            continue;
+        }
+        search.in_scc = comp.iter().copied().collect();
+        for &start in &comp {
+            search.path.clear();
+            search.edges.clear();
+            search.path.push(start);
+            search.dfs(start, start);
+            if search.exhausted {
+                break 'scc;
+            }
+        }
+    }
+    if search.exhausted {
+        notes.push(format!(
+            "lock-order analysis: cycle enumeration stopped after {} steps; lock_acquisition_order_cycle results may be incomplete",
+            budgets.cycle_search
+        ));
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dfs_cycles(
-    start: &LockId,
-    cur: &LockId,
-    graph: &BTreeMap<LockId, BTreeMap<LockId, EdgeWitness>>,
-    path: &mut Vec<LockId>,
-    on_path: &mut HashSet<LockId>,
-    edges_on_path: &mut Vec<EdgeWitness>,
-    seen_cycles: &mut BTreeSet<Vec<LockId>>,
-    out: &mut Vec<ConcurrencyFinding>,
-) {
-    if path.len() > 8 {
-        return;
-    }
-    let Some(neighbors) = graph.get(cur) else {
-        return;
-    };
-    for (next, witness) in neighbors {
-        if next == start && path.len() >= 2 {
-            // Canonicalize cycle rotation by lexicographically smallest LockId.
-            let min_pos = path
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| a.cmp(b))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            let mut canonical = Vec::with_capacity(path.len());
-            canonical.extend_from_slice(&path[min_pos..]);
-            canonical.extend_from_slice(&path[..min_pos]);
+struct CycleSearch<'g, 'o> {
+    graph: &'g BTreeMap<u32, BTreeMap<u32, EdgeWitness>>,
+    locks: &'g [LockId],
+    in_scc: HashSet<u32>,
+    path: Vec<u32>,
+    edges: Vec<&'g EdgeWitness>,
+    seen: HashSet<Vec<u32>>,
+    budget: usize,
+    exhausted: bool,
+    out: &'o mut Vec<ConcurrencyFinding>,
+}
 
-            if seen_cycles.insert(canonical.clone()) {
-                let mut all_edges = edges_on_path.clone();
-                all_edges.push(witness.clone());
-                let anchor = all_edges.first().expect("cycle has edges");
-
-                let cycle_str = canonical
-                    .iter()
-                    .map(LockId::display_label)
-                    .chain(std::iter::once(canonical[0].display_label()))
-                    .collect::<Vec<_>>()
-                    .join(" -> ");
-
-                let witness_chain = path
-                    .iter()
-                    .zip(all_edges.iter())
-                    .map(|(l, e)| {
-                        format!(
-                            "{}#{}@{} acquires after {}",
-                            e.class_name,
-                            e.method_name,
-                            e.bci,
-                            l.display_label()
-                        )
-                    })
-                    .collect();
-
-                out.push(ConcurrencyFinding {
-                    kind: ConcurrencyBugKind::LockAcquisitionOrderCycle,
-                    severity: "high".to_string(),
-                    class_name: anchor.class_name.clone(),
-                    method_name: anchor.method_name.clone(),
-                    descriptor: anchor.descriptor.clone(),
-                    source_file: anchor.source_file.clone(),
-                    line: anchor.line,
-                    bci: anchor.bci,
-                    field_or_lock: cycle_str.clone(),
-                    description: format!("Lock-acquisition order cycle detected: {cycle_str}"),
-                    remediation: "Enforce a global total order across all locks in this cycle."
-                        .to_string(),
-                    witness_chain,
-                });
-            }
-        } else if !on_path.contains(next) && next > start {
-            // Restrict intermediate nodes > start to avoid exploring non-canonical rotations.
-            on_path.insert(next.clone());
-            path.push(next.clone());
-            edges_on_path.push(witness.clone());
-            dfs_cycles(
-                start,
-                next,
-                graph,
-                path,
-                on_path,
-                edges_on_path,
-                seen_cycles,
-                out,
-            );
-            edges_on_path.pop();
-            path.pop();
-            on_path.remove(next);
+impl<'g> CycleSearch<'g, '_> {
+    /// Enumerate elementary cycles through `start` whose other nodes all have larger ids, so each
+    /// cycle is visited from exactly one start node.
+    fn dfs(&mut self, start: u32, cur: u32) {
+        if self.path.len() > 8 || self.exhausted {
+            return;
         }
+        let graph = self.graph;
+        let Some(neighbors) = graph.get(&cur) else {
+            return;
+        };
+        for (&next, witness) in neighbors {
+            if self.budget == 0 {
+                self.exhausted = true;
+                return;
+            }
+            self.budget -= 1;
+            if next == start && self.path.len() >= 2 {
+                self.emit(witness);
+            } else if next > start && self.in_scc.contains(&next) && !self.path.contains(&next) {
+                self.path.push(next);
+                self.edges.push(witness);
+                self.dfs(start, next);
+                self.edges.pop();
+                self.path.pop();
+            }
+        }
+    }
+
+    fn emit(&mut self, closing: &'g EdgeWitness) {
+        let locks = self.locks;
+        let label = |id: u32| locks[id as usize].display_label();
+        // Canonical rotation: start at the lexicographically smallest LockId.
+        let min_pos = self
+            .path
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| locks[**a as usize].cmp(&locks[**b as usize]))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let mut canonical = Vec::with_capacity(self.path.len());
+        canonical.extend_from_slice(&self.path[min_pos..]);
+        canonical.extend_from_slice(&self.path[..min_pos]);
+        if !self.seen.insert(canonical.clone()) {
+            return;
+        }
+        let mut all_edges = self.edges.clone();
+        all_edges.push(closing);
+        let anchor = all_edges[0];
+        let cycle_str = canonical
+            .iter()
+            .chain(std::iter::once(&canonical[0]))
+            .map(|&id| label(id))
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        let witness_chain = self
+            .path
+            .iter()
+            .zip(all_edges.iter())
+            .map(|(&l, e)| {
+                format!(
+                    "{}#{}@{} acquires after {}",
+                    e.class_name,
+                    e.method_name,
+                    e.bci,
+                    label(l)
+                )
+            })
+            .collect();
+        self.out.push(ConcurrencyFinding {
+            kind: ConcurrencyBugKind::LockAcquisitionOrderCycle,
+            severity: "high".to_string(),
+            class_name: anchor.class_name.clone(),
+            method_name: anchor.method_name.clone(),
+            descriptor: anchor.descriptor.clone(),
+            source_file: anchor.source_file.clone(),
+            line: anchor.line,
+            bci: anchor.bci,
+            field_or_lock: cycle_str.clone(),
+            description: format!("Lock-acquisition order cycle detected: {cycle_str}"),
+            remediation: "Enforce a global total order across all locks in this cycle.".to_string(),
+            witness_chain,
+        });
     }
 }
 
@@ -2506,6 +2747,27 @@ fn dfs_cycles(
 // ---------------------------------------------------------------------------
 
 pub fn run_concurrency_detectors(classes: &[ClassView<'_>]) -> Result<Vec<ConcurrencyFinding>> {
+    let (findings, notes) = run_concurrency_detectors_with_notes(classes)?;
+    // Budget exhaustion must never be silent: surface it even through the notes-less API.
+    for note in &notes {
+        eprintln!("rewind: audit note: {note}");
+    }
+    Ok(findings)
+}
+
+/// Like [`run_concurrency_detectors`], additionally returning analysis notes (for example when a
+/// work budget was exhausted and results are therefore incomplete).
+pub fn run_concurrency_detectors_with_notes(
+    classes: &[ClassView<'_>],
+) -> Result<(Vec<ConcurrencyFinding>, Vec<String>)> {
+    run_detectors_with_budgets(classes, LAOG_DEFAULT_BUDGETS)
+}
+
+fn run_detectors_with_budgets(
+    classes: &[ClassView<'_>],
+    laog_budgets: LaogBudgets,
+) -> Result<(Vec<ConcurrencyFinding>, Vec<String>)> {
+    let mut notes = Vec::new();
     let prog = ProgramIndex::build(classes);
     let mut analyzed = Vec::new();
     for cv in classes {
@@ -2530,7 +2792,7 @@ pub fn run_concurrency_detectors(classes: &[ClassView<'_>]) -> Result<Vec<Concur
         detect_unsynchronized_cta(am, &prog, &dcl_reported, &rmw_reported, &mut findings);
     }
 
-    detect_laog_cycles(&analyzed, &prog, &mut findings);
+    detect_laog_cycles(&analyzed, &prog, laog_budgets, &mut findings, &mut notes);
 
     findings.sort_by(|a, b| {
         (
@@ -2551,7 +2813,7 @@ pub fn run_concurrency_detectors(classes: &[ClassView<'_>]) -> Result<Vec<Concur
             ))
     });
 
-    Ok(findings)
+    Ok((findings, notes))
 }
 
 // ---------------------------------------------------------------------------
@@ -3231,5 +3493,89 @@ mod tests {
         let bc_bytes = bc.build();
         let bc_cv = parse_class(&bc_bytes).unwrap();
         assert!(run_concurrency_detectors(&[bc_cv]).unwrap().is_empty());
+    }
+
+    /// `Fan.a(Base b)`: `synchronized (L) { b.m(); }` where each of `impls` subclasses overrides
+    /// `m()` as `synchronized (M) {}`; `Fan.b()`: `synchronized (M) { synchronized (L) {} }`.
+    fn build_fan_classes(impls: usize) -> Vec<Vec<u8>> {
+        const FAN: &str = "com/example/fan/Fan";
+        const BASE: &str = "com/example/fan/Base";
+        let obj = "Ljava/lang/Object;";
+        let mut out = Vec::new();
+
+        let mut base = MiniClassBuilder::new(BASE, "java/lang/Object");
+        base.add_method(0x0001, "m", "()V".into(), 1, 1, vec![OP_RETURN], vec![]);
+        out.push(base.build());
+
+        for k in 0..impls {
+            let mut im = MiniClassBuilder::new(&format!("com/example/fan/Impl{k}"), BASE);
+            let f_m = im.fieldref(FAN, "M", obj);
+            let mut code = vec![OP_GETSTATIC];
+            code.extend_from_slice(&u16_be(f_m));
+            code.push(OP_MONITORENTER);
+            code.push(OP_GETSTATIC);
+            code.extend_from_slice(&u16_be(f_m));
+            code.extend_from_slice(&[OP_MONITOREXIT, OP_RETURN]);
+            im.add_method(0x0001, "m", "()V".into(), 1, 1, code, vec![]);
+            out.push(im.build());
+        }
+
+        let mut fan = MiniClassBuilder::new(FAN, "java/lang/Object");
+        fan.add_field(0x0018, "L", obj);
+        fan.add_field(0x0018, "M", obj);
+        let f_l = fan.fieldref(FAN, "L", obj);
+        let f_m = fan.fieldref(FAN, "M", obj);
+        let m_m = fan.methodref(BASE, "m", "()V");
+        let mut a = vec![OP_GETSTATIC];
+        a.extend_from_slice(&u16_be(f_l));
+        a.extend_from_slice(&[OP_MONITORENTER, OP_ALOAD_0, OP_INVOKEVIRTUAL]);
+        a.extend_from_slice(&u16_be(m_m));
+        a.push(OP_GETSTATIC);
+        a.extend_from_slice(&u16_be(f_l));
+        a.extend_from_slice(&[OP_MONITOREXIT, OP_RETURN]);
+        fan.add_method(0x0009, "a", "(Lcom/example/fan/Base;)V".into(), 1, 1, a, vec![]);
+        let mut b = Vec::new();
+        for (f, op) in [(f_m, OP_MONITORENTER), (f_l, OP_MONITORENTER), (f_l, OP_MONITOREXIT), (f_m, OP_MONITOREXIT)] {
+            b.push(OP_GETSTATIC);
+            b.extend_from_slice(&u16_be(f));
+            b.push(op);
+        }
+        b.push(OP_RETURN);
+        fan.add_method(0x0009, "b", "()V".into(), 1, 0, b, vec![]);
+        out.push(fan.build());
+        out
+    }
+
+    #[test]
+    fn laog_caps_megamorphic_call_sites_and_reports_budget_exhaustion() {
+        let few = build_fan_classes(2);
+        let few_cvs: Vec<_> = few.iter().map(|b| parse_class(b).unwrap()).collect();
+        let findings = run_concurrency_detectors(&few_cvs).unwrap();
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert_eq!(findings[0].kind, ConcurrencyBugKind::LockAcquisitionOrderCycle);
+
+        // Past LAOG_MAX_CHA_FANOUT implementations the virtual call is not expanded.
+        let many = build_fan_classes(LAOG_MAX_CHA_FANOUT + 1);
+        let many_cvs: Vec<_> = many.iter().map(|b| parse_class(b).unwrap()).collect();
+        assert!(run_concurrency_detectors(&many_cvs).unwrap().is_empty());
+
+        // A tiny work budget degrades gracefully with a note instead of running unbounded.
+        let tiny = LaogBudgets {
+            propagation: 1,
+            ..LAOG_DEFAULT_BUDGETS
+        };
+        let (_, notes) = run_detectors_with_budgets(&few_cvs, tiny).unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("propagation stopped")),
+            "{notes:?}"
+        );
+        let tiny = LaogBudgets {
+            cycle_search: 1,
+            ..LAOG_DEFAULT_BUDGETS
+        };
+        let (_, notes) = run_detectors_with_budgets(&few_cvs, tiny).unwrap();
+        assert!(notes.iter().any(|n| n.contains("cycle enumeration stopped")), "{notes:?}");
+        let (_, notes) = run_concurrency_detectors_with_notes(&few_cvs).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
     }
 }

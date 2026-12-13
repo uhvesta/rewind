@@ -50,6 +50,9 @@ impl Default for ExhaustiveConfig {
 #[serde(rename_all = "camelCase")]
 pub struct ExhaustiveReport {
     pub max_preemptions: u32,
+    /// Effective run budget (`--seeds`, 256 when omitted) the exploration was allowed.
+    #[serde(default)]
+    pub max_runs: usize,
     pub explored: usize,
     pub pruned_equivalent: usize,
     #[serde(default)]
@@ -64,6 +67,10 @@ pub struct ExhaustiveReport {
     pub records: Vec<RunRecord>,
     pub retained_passing: Vec<RunRecord>,
     pub failed_runs: Vec<RunRecord>,
+    /// Why coverage could not be certified: one `"<runId>: <why>"` per expanded run whose
+    /// decision manifest was missing, truncated, inconsistent or out of schedule bounds.
+    #[serde(default)]
+    pub coverage_gaps: Vec<String>,
 }
 
 /// Count non-exit/non-blocking context switches across threads.
@@ -373,6 +380,7 @@ pub fn execute_exhaustive_check(
     if cfg.max_runs == 0 {
         return Ok(ExhaustiveReport {
             max_preemptions: cfg.max_preemptions,
+            max_runs: cfg.max_runs,
             explored: 0,
             pruned_equivalent: 0,
             pruned_equivalent_schedules: 0,
@@ -385,6 +393,7 @@ pub fn execute_exhaustive_check(
             records: Vec::new(),
             retained_passing: Vec::new(),
             failed_runs: Vec::new(),
+            coverage_gaps: Vec::new(),
         });
     }
 
@@ -415,6 +424,7 @@ pub fn execute_exhaustive_check(
     let mut probed_prefix_forks: BTreeSet<(String, u64)> = BTreeSet::new();
     let mut uncovered = BTreeSet::new();
     let mut complete = !root_events.is_empty() && root_dir_opt.is_some();
+    let mut coverage_gaps: Vec<String> = Vec::new();
 
     let mut bfs_queue: VecDeque<(RunRecord, PathBuf, Vec<CanonicalEvent>)> = VecDeque::new();
     let root_preemptions = count_preemptions(&root_events, root_sched.as_ref());
@@ -437,12 +447,33 @@ pub fn execute_exhaustive_check(
 
     'bfs: while let Some((parent_rec, parent_dir, parent_events)) = bfs_queue.pop_front() {
         let bp_path = parent_dir.join("branch_points.json");
-        let recorded = bp_path.is_file();
-        let points = if recorded {
-            crate::prove::parse_branch_points_file(&bp_path)?
+        // Only a present, complete manifest within the schedule's length certifies that every
+        // decision of this run is enumerated (workers keep only the newest 5,000 points).
+        let manifest = if bp_path.is_file() {
+            crate::prove::read_branch_points_manifest(&bp_path)
+                .map_err(|err| format!("unreadable decision manifest: {err:#}"))
         } else {
-            crate::prove::derive_branch_points_from_trace(None, &parent_events)
+            Err("no decision manifest (branch_points.json missing); trace-inferred decisions cannot certify coverage".to_string())
         };
+        let gap = match &manifest {
+            Ok(m) => m.completeness().err().or_else(|| {
+                let len = Schedule::read_from_file(&parent_dir.join("schedule.bin")).ok()?.steps.len() as u64;
+                m.points.iter().find(|p| p.step > len).map(|p| {
+                    format!("decision manifest lists step {} beyond schedule length {len}", p.step)
+                })
+            }),
+            Err(why) => Some(why.clone()),
+        };
+        if let Some(why) = gap {
+            complete = false;
+            coverage_gaps.push(format!("{}: {why}", parent_rec.run_id));
+        }
+        let recorded = manifest.is_ok();
+        let points = match manifest {
+            Ok(m) => m.points,
+            Err(_) => crate::prove::derive_branch_points_from_trace(None, &parent_events),
+        };
+        let remaining_budget = cfg.max_runs.saturating_sub(explored);
         let mut pending_tasks = Vec::new();
         let mut choices = std::collections::BTreeMap::<u64, BTreeSet<u32>>::new();
         for point in points {
@@ -461,7 +492,7 @@ pub fn execute_exhaustive_check(
                 complete = false;
             }
         }
-        for (step, alternatives) in choices {
+        'choices: for (step, alternatives) in choices {
             let fork_step = step.saturating_sub(1);
             let prefix_digest = prefix_hash(&parent_events, fork_step);
             let preemptions = count_preemptions_up_to(&parent_events, fork_step);
@@ -513,6 +544,12 @@ pub fn execute_exhaustive_check(
                 probes.resize(probes.len().max(probes_per_step as usize), None);
             }
             for (probe_idx, forced_tid) in probes.into_iter().enumerate() {
+                // Stop building requests (and hashing further prefixes) once the run budget
+                // is spent; the unbuilt probe means coverage is not exhaustive.
+                if pending_tasks.len() >= remaining_budget {
+                    budget_exhausted = true;
+                    break 'choices;
+                }
                 let strategy = PROBE_STRATEGIES[(probe_idx as usize) % PROBE_STRATEGIES.len()];
                 let seed = derive_seed(template_req.seed, fork_step, probe_idx as usize);
                 let mut req = template_req.clone();
@@ -539,17 +576,10 @@ pub fn execute_exhaustive_check(
         }
 
         if pending_tasks.is_empty() {
+            if budget_exhausted {
+                break 'bfs;
+            }
             continue;
-        }
-
-        let remaining_budget = cfg.max_runs.saturating_sub(explored);
-        if remaining_budget == 0 {
-            budget_exhausted = true;
-            break 'bfs;
-        }
-        if pending_tasks.len() > remaining_budget {
-            pending_tasks.truncate(remaining_budget);
-            budget_exhausted = true;
         }
 
         let results = execute_probe_batch(store, adapter, pending_tasks, cfg.jobs)?;
@@ -623,6 +653,17 @@ pub fn execute_exhaustive_check(
         outcome_breakdown.add_outcome(outcome);
         match outcome {
             OutcomeClass::TargetPass => {
+                // A pass only covers its schedule if it is valid evidence (replayable, no
+                // unmanaged threads, no blocker); otherwise the certificate has a hole.
+                if let Err(why) = crate::evidence::evidence_eligibility(
+                    rec,
+                    crate::evidence::EvidenceRole::PassingTwin,
+                ) {
+                    coverage_gaps.push(format!(
+                        "{}: passing run is not evidence-eligible ({why})",
+                        rec.run_id
+                    ));
+                }
                 if retained_passing.len() < cfg.keep_passing {
                     retained_passing.push(rec.clone());
                 } else {
@@ -635,13 +676,15 @@ pub fn execute_exhaustive_check(
             OutcomeClass::HarnessError
             | OutcomeClass::EnvironmentFailure
             | OutcomeClass::InstrumentationAbort
-            | OutcomeClass::TargetNotReached => {}
+            | OutcomeClass::TargetNotReached
+            | OutcomeClass::StepBudgetExhausted => {}
         }
     }
 
     let passed = outcome_breakdown.target_pass;
     let failed = outcome_breakdown.target_failure;
     let exhaustive_proven = complete
+        && coverage_gaps.is_empty()
         && uncovered.is_empty()
         && bfs_queue.is_empty()
         && !budget_exhausted
@@ -651,6 +694,7 @@ pub fn execute_exhaustive_check(
 
     Ok(ExhaustiveReport {
         max_preemptions: cfg.max_preemptions,
+        max_runs: cfg.max_runs,
         explored,
         pruned_equivalent,
         pruned_equivalent_schedules,
@@ -663,6 +707,7 @@ pub fn execute_exhaustive_check(
         records,
         retained_passing,
         failed_runs,
+        coverage_gaps,
     })
 }
 
@@ -754,9 +799,9 @@ mod tests {
                 assert!(_req.record_branch_points);
                 let points = if matches!(_req.mode, RunMode::Fork { .. }) {
                     assert_eq!((_req.forced_step, _req.forced_tid), (Some(2), Some(1)));
-                    r#"[{"step":2,"chosenTid":1,"alternatives":[0]}]"#
+                    r#"{"schemaVersion":"rewind-branch-points/v1","totalBranchPoints":1,"truncated":false,"branchPoints":[{"step":2,"chosenTid":1,"alternatives":[0]}]}"#
                 } else {
-                    r#"[{"step":2,"chosenTid":0,"alternatives":[1,1]}]"#
+                    r#"{"schemaVersion":"rewind-branch-points/v1","totalBranchPoints":1,"truncated":false,"branchPoints":[{"step":2,"chosenTid":0,"alternatives":[1,1]}]}"#
                 };
                 std::fs::write(_run_dir.join("branch_points.json"), points)?;
             }
@@ -1588,5 +1633,205 @@ exit 0
             !is_step_provably_independent(&events_with_unknown_step, 3),
             "Step event itself must never be pruned"
         );
+    }
+
+    /// Single-thread (T0-only) worker that always passes and writes `branch_points.json` in the
+    /// shape selected by `kind`, plus a `schedule.bin` with one record per decision. Listed points
+    /// offer T1 at steps >= 2; with `max_preemptions = 0` each is a preemption of the running T0
+    /// and is pruned by the bound, so only manifest completeness decides certification.
+    struct ManifestMockAdapter {
+        kind: &'static str,
+    }
+
+    impl WorkerAdapter for ManifestMockAdapter {
+        fn build_command(
+            &self,
+            _req: &RunRequest,
+            run_dir: &Path,
+            config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+kind = "__KIND__"
+events = [
+    {"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""},
+    {"step": 1, "t": 10, "tid": "T0", "kind": "MEM_WRITE", "op": "write", "loc": "Solo.java:1", "res": "x", "detail": ""},
+    {"step": 2, "t": 20, "tid": "T0", "kind": "MEM_READ", "op": "read", "loc": "Solo.java:2", "res": "x", "detail": ""},
+    {"step": 3, "t": 30, "tid": "T0", "kind": "MEM_WRITE", "op": "write", "loc": "Solo.java:3", "res": "x", "detail": ""},
+    {"step": 4, "t": 40, "tid": "T0", "kind": "RUN_END", "op": "end", "loc": "", "res": "", "detail": ""},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for ev in events:
+        out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+decisions = 5001 if kind == "truncated" else 3
+sched = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + (0).to_bytes(8, "little")
+sched += bytes([0, 0]) * decisions
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(sched)
+def bp(step):
+    return {"step": step, "chosenTid": 0, "alternatives": [1], "loc": "Solo.java:2", "op": "read"}
+def manifest(steps, total, truncated):
+    return {"schemaVersion": "rewind-branch-points/v1", "runId": "mock", "totalBranchPoints": total,
+            "truncated": truncated, "branchPoints": [bp(s) for s in steps]}
+doc = None
+if kind == "truncated":
+    # 5,001 decisions; the worker keeps the newest 5,000 and drops decision 1.
+    doc = manifest(range(2, 5002), 5001, True)
+elif kind == "empty_object":
+    doc = {}
+elif kind == "inconsistent":
+    doc = manifest([2, 3], 3, False)
+elif kind == "beyond_schedule":
+    doc = manifest([2, 9], 2, False)
+elif kind in ("complete", "complete_not_replayable"):
+    doc = manifest([2, 3], 2, False)
+if doc is not None:
+    with open(os.path.join(run_dir, "branch_points.json"), "w") as f:
+        json.dump(doc, f)
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as f:
+    json.dump({"status": "pass", "exitCode": 0, "steps": 4, "virtualTimeNs": 40, "failure": None,
+               "replayable": kind != "complete_not_replayable"}, f)
+"#
+            .replace("__KIND__", self.kind);
+            Ok(WorkerCommand {
+                program: "python3".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    script,
+                    config_path.to_string_lossy().into_owned(),
+                ],
+                env: Vec::new(),
+                cwd: Some(run_dir.to_path_buf()),
+            })
+        }
+    }
+
+    fn run_manifest_case(kind: &'static str) -> ExhaustiveReport {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        execute_exhaustive_check(
+            &store,
+            &ManifestMockAdapter { kind },
+            &base_req(0),
+            &ExhaustiveConfig {
+                max_preemptions: 0,
+                max_runs: 16,
+                keep_passing: 1,
+                jobs: Some(1),
+                branch_probe_seeds: 2,
+            },
+        )
+        .unwrap()
+    }
+
+    fn assert_uncertified(kind: &'static str) -> ExhaustiveReport {
+        let rep = run_manifest_case(kind);
+        assert_eq!(rep.failed, 0, "{kind}: mock never fails");
+        assert!(rep.passed >= 1, "{kind}: root must pass");
+        assert!(
+            !rep.exhaustive_proven,
+            "{kind}: incomplete decision manifest must not certify coverage (explored={}, passed={})",
+            rep.explored,
+            rep.passed
+        );
+        assert_eq!(rep.coverage_gaps.len(), 1, "{kind}: one gap for the root: {:?}", rep.coverage_gaps);
+        let root_id = &rep.records[0].run_id;
+        assert!(
+            rep.coverage_gaps[0].starts_with(&format!("{root_id}: ")),
+            "{kind}: gap names the run: {:?}",
+            rep.coverage_gaps
+        );
+        rep
+    }
+
+    #[test]
+    fn exhaustive_truncated_manifest_with_5001_decisions_is_not_proven() {
+        let rep = assert_uncertified("truncated");
+        assert!(rep.coverage_gaps[0].contains("truncated: 5000 of 5001"), "{:?}", rep.coverage_gaps);
+    }
+
+    #[test]
+    fn exhaustive_empty_object_manifest_is_not_proven() {
+        let rep = assert_uncertified("empty_object");
+        assert!(rep.coverage_gaps[0].contains("totalBranchPoints"), "{:?}", rep.coverage_gaps);
+    }
+
+    #[test]
+    fn exhaustive_missing_manifest_on_single_thread_trace_is_not_proven() {
+        let rep = assert_uncertified("missing");
+        assert!(rep.coverage_gaps[0].contains("missing"), "{:?}", rep.coverage_gaps);
+    }
+
+    #[test]
+    fn exhaustive_inconsistent_manifest_count_is_not_proven() {
+        let rep = assert_uncertified("inconsistent");
+        assert!(
+            rep.coverage_gaps[0].contains("totalBranchPoints=3 but 2 listed"),
+            "{:?}",
+            rep.coverage_gaps
+        );
+    }
+
+    #[test]
+    fn exhaustive_manifest_step_beyond_schedule_is_not_proven() {
+        let rep = assert_uncertified("beyond_schedule");
+        assert!(
+            rep.coverage_gaps[0].contains("step 9 beyond schedule length 3"),
+            "{:?}",
+            rep.coverage_gaps
+        );
+    }
+
+    #[test]
+    fn exhaustive_complete_manifest_on_tiny_state_space_is_proven() {
+        let rep = run_manifest_case("complete");
+        assert!(rep.exhaustive_proven, "complete manifest must still certify: {rep:?}");
+        assert!(rep.coverage_gaps.is_empty(), "{:?}", rep.coverage_gaps);
+    }
+
+    /// Complete manifest and a tiny state space, but the only pass reports `replayable: false`.
+    /// Before (predicted from reading the old code, not measured): `exhaustive_proven == true`.
+    /// After: not certified, one coverage gap naming the run and `not_replayable`.
+    #[test]
+    fn exhaustive_ineligible_pass_is_not_proven() {
+        let rep = run_manifest_case("complete_not_replayable");
+        assert_eq!(rep.failed, 0);
+        assert_eq!(rep.passed, 1, "the root pass is still counted as a pass: {rep:?}");
+        assert!(!rep.exhaustive_proven, "an ineligible pass must not certify coverage: {rep:?}");
+        let root_id = &rep.records[0].run_id;
+        assert_eq!(
+            rep.coverage_gaps,
+            vec![format!("{root_id}: passing run is not evidence-eligible (not_replayable)")]
+        );
+    }
+
+    #[test]
+    fn branch_points_manifest_completeness_rejects_legacy_and_partial_files() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("branch_points.json");
+        std::fs::write(&path, r#"[{"step":2,"chosenTid":0,"alternatives":[1]}]"#).unwrap();
+        let legacy = crate::prove::read_branch_points_manifest(&path).unwrap();
+        assert_eq!((legacy.total_branch_points, legacy.truncated), (None, None));
+        assert_eq!(legacy.points.len(), 1);
+        assert!(legacy.completeness().is_err());
+        assert_eq!(crate::prove::parse_branch_points_file(&path).unwrap().len(), 1);
+
+        std::fs::write(
+            &path,
+            r#"{"schemaVersion":"rewind-branch-points/v1","totalBranchPoints":1,"truncated":false,"branchPoints":[{"step":2,"chosenTid":0,"alternatives":[1]}]}"#,
+        )
+        .unwrap();
+        let full = crate::prove::read_branch_points_manifest(&path).unwrap();
+        assert_eq!(full.completeness(), Ok(()));
+
+        let mut other = full.clone();
+        other.schema_version = "rewind-branch-points/v2".to_string();
+        assert!(other.completeness().unwrap_err().contains("unsupported"));
+        let mut no_flag = full.clone();
+        no_flag.truncated = None;
+        assert!(no_flag.completeness().unwrap_err().contains("truncated flag"));
     }
 }

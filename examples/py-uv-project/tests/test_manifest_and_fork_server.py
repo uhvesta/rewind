@@ -665,7 +665,7 @@ def test_fork_server_fallbacks_in_process_and_subprocess(
     monkeypatch.setattr(sys, "path", list(sys.path))
 
     try:
-        # 1. In-process fallback when fork is disallowed
+        # 1. Fresh-exec fallback when fork is disallowed (targets never run inside the server)
         in_proc_dir = tmp_path / "run_in_process"
         in_proc_req = json.dumps(
             {
@@ -685,7 +685,7 @@ def test_fork_server_fallbacks_in_process_and_subprocess(
         lines = [json.loads(ln) for ln in out_stream.getvalue().splitlines() if ln.strip()]
         assert len(lines) == 2
         assert lines[0]["ok"] is True
-        assert lines[0]["mode"] == "in_process_fallback"
+        assert lines[0]["mode"] == "subprocess_fallback"
         assert lines[0]["status"] == "pass"
         assert (in_proc_dir / ".worker_result.json").is_file()
         assert json.loads((in_proc_dir / ".worker_result.json").read_text(encoding="utf-8"))["status"] == "pass"

@@ -1,5 +1,7 @@
 """Soundness of the warm fork server (F-PY-07): it must never return a result it did not earn."""
 
+import _thread
+import gc
 import io
 import json
 import os
@@ -7,13 +9,15 @@ import random
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from rewindpy import fork_server, patch
+from rewindpy import fork_server, patch, stacklet
 from rewindpy.protocol import read_probe_outcome
+from rewindpy.scheduler import get_active_scheduler
 
 posix_fork = pytest.mark.skipif(os.name != "posix" or not hasattr(os, "fork"), reason="requires POSIX os.fork")
 
@@ -253,3 +257,65 @@ def test_f03_native_block_returns_per_probe_errors_within_deadline(proj, monkeyp
         on_disk = json.loads(Path(rec["resultPath"]).read_text(encoding="utf-8"))
         assert on_disk["status"] == "error"
     _assert_pids_gone([rec["pid"] for rec in resp["probes"] if rec.get("pid")])
+
+
+# F04: mid-execution fork only at a provably single-OS-threaded point, never GC under the lock.
+
+
+@posix_fork
+def test_f04_raw_thread_blocks_mid_execution_fork():
+    gate = _thread.allocate_lock()
+    gate.acquire()
+    started = _thread.allocate_lock()
+    started.acquire()
+
+    def raw():
+        started.release()
+        gate.acquire()
+
+    _thread.start_new_thread(raw, ())
+    try:
+        assert started.acquire(timeout=10)
+        # threading's registry does not see the raw thread ...
+        assert threading.active_count() == len(threading.enumerate())
+        # ... but the fork-safety checks must (or, if the OS count is unknown here, refuse anyway).
+        assert stacklet.can_fork_mid_execution() is False
+        assert stacklet.StackletPool().can_fork_mid_execution() is False
+    finally:
+        gate.release()
+    if stacklet.os_thread_count() is None:
+        assert stacklet.can_fork_mid_execution() is False
+        return
+    deadline = time.monotonic() + 10
+    while stacklet.os_thread_count() != 1:
+        if time.monotonic() > deadline:
+            pytest.skip("another thread of the test process is alive; cannot check the positive case")
+        time.sleep(0.01)
+    assert stacklet.can_fork_mid_execution() is (threading.active_count() == 1)
+
+
+@posix_fork
+def test_f04_checkpoint_forks_probes_without_gc_under_scheduler_lock(proj, monkeypatch):
+    if stacklet.os_thread_count() is None:
+        pytest.skip("OS thread count unknown on this platform: mid-execution fork is refused")
+    marker = proj / "gc_calls.txt"
+    real_collect = gc.collect
+
+    def recording_collect(*args, **kwargs):
+        sched = get_active_scheduler()
+        held = sched is not None and sched._sched_lock.locked()
+        with open(marker, "a", encoding="utf-8") as fp:
+            fp.write("LOCKED\n" if held else "free\n")
+        return real_collect(*args, **kwargs)
+
+    monkeypatch.setattr(gc, "collect", recording_collect)
+    cfg_path, cfg, extra_env = fork_server._parse_run_request({"config": _cfg(proj, proj / "mid", "test_locks_then_ok")})
+    probes = [fork_server._build_probe_config(cfg, {"seed": s}, i, None) for i, s in enumerate((1, 2))]
+    used_mid, _frozen, results, _final = fork_server._execute_checkpoint_mid_exec(
+        cfg, probes, 3, extra_env, proj, sys.stdout, cfg_path=cfg_path
+    )
+    # The base's own wall-clock watchdog thread was stopped before the fork, so the fork happened.
+    assert used_mid is True
+    assert [r["status"] for r in results] == ["pass", "pass"]
+    calls = marker.read_text(encoding="utf-8").split() if marker.exists() else []
+    assert "LOCKED" not in calls

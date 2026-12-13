@@ -210,6 +210,71 @@ pub fn backend_for_mode(mode: SnapshotMode) -> Box<dyn SnapshotBackend> {
     }
 }
 
+/// Why `mode` is refused by this build, or `None` when the mode is implemented.
+///
+/// `criu` and `vm` have library helpers (CRIU dump/restore arg builders, Lima/vfkit/Firecracker
+/// payload builders, path mappers) but no run-lifecycle integration: no checkpoint is captured or
+/// restored and no guest executes the worker, so running under those names would execute the
+/// ordinary host worker while claiming snapshot acceleration.
+pub fn snapshot_mode_not_implemented_reason(mode: SnapshotMode) -> Option<&'static str> {
+    match mode {
+        SnapshotMode::None | SnapshotMode::Turbo => None,
+        SnapshotMode::Criu => Some(
+            "--snapshot-mode criu is not implemented in this build: no CRIU checkpoint is ever captured or restored (no pause-at-step protocol, no restore handshake), so the mode gives no acceleration and would only run the worker on the host (or, on macOS, a differently configured Lima guest). Use `--snapshot-mode turbo` (in-process prefix replay; no process image) or `--snapshot-mode none`.",
+        ),
+        SnapshotMode::Vm => Some(
+            "--snapshot-mode vm is not implemented in this build: microVM snapshot/restore has no guest execution and no restore handshake, so the worker would run on the host with only an environment variable set. Use `--snapshot-mode turbo` (in-process prefix replay; no process image) or `--snapshot-mode none`.",
+        ),
+    }
+}
+
+/// Validate an explicit turbo prefix end (`SnapshotRunConfig::turbo_prefix_until_step`).
+///
+/// Turbo replays the parent schedule verbatim up to the prefix end, so the end may not pass the
+/// parent's recorded schedule, may not pass the fork point, and must stay strictly before the
+/// forced step (the step whose thread choice the run exists to change). Invalid values are
+/// rejected instead of being forwarded to the worker.
+pub fn check_turbo_prefix_override(
+    prefix_end: u64,
+    parent_schedule_len: Option<u64>,
+    fork_from_step: Option<u64>,
+    forced_step: Option<u64>,
+) -> Result<u64> {
+    if let Some(len) = parent_schedule_len {
+        if prefix_end > len {
+            bail!(
+                "turbo prefix end {prefix_end} exceeds the parent schedule length {len}; the prefix can only replay recorded steps"
+            );
+        }
+    }
+    if let Some(from) = fork_from_step {
+        if prefix_end > from {
+            bail!("turbo prefix end {prefix_end} is past the fork step {from}; it must be <= {from}");
+        }
+    }
+    if let Some(forced) = forced_step {
+        if prefix_end >= forced {
+            bail!(
+                "turbo prefix end {prefix_end} reaches the forced step {forced}; it must be < {forced} so the forced choice is scheduled, not replayed"
+            );
+        }
+    }
+    Ok(prefix_end)
+}
+
+/// Refuse snapshot modes this build does not implement (`criu`, `vm`) before anything launches.
+///
+/// Called by `runner::prepare_run_with_port_range` (fork, fork-sweep, prove, minimize, check) and
+/// by the CRIU/VM backends' `prepare_command`/`prepare_worker_config` (check-build, bisect-tasks),
+/// so every consumer refuses identically. `check-build --vm-offline` / `--criu-vm` guest execution
+/// does not go through a snapshot backend and is unaffected.
+pub fn ensure_mode_supported(mode: SnapshotMode) -> Result<()> {
+    match snapshot_mode_not_implemented_reason(mode) {
+        Some(reason) => bail!("{reason}"),
+        None => Ok(()),
+    }
+}
+
 /// No-op snapshot backend preserving 100% default unaccelerated execution.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NoneSnapshotBackend;
@@ -1197,9 +1262,35 @@ impl CriuSnapshotBackend {
         })
     }
 
-    /// Prepare a worker launch command using an explicit [`CapabilityProber`]
-    /// and host OS/architecture.
+    /// Refuses: `--snapshot-mode criu` is not implemented (see [`ensure_mode_supported`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_command_with(
+        &self,
+        cmd: &SnapshotCommandSpec,
+        workspace_dir: &Path,
+        cfg: &SnapshotRunConfig,
+        toolchains_root: &Path,
+        prober: &dyn CapabilityProber,
+        host_os: &str,
+        host_arch: JdkArch,
+    ) -> Result<SnapshotCommandSpec> {
+        ensure_mode_supported(SnapshotMode::Criu)?;
+        self.build_guest_bridge_command_with(
+            cmd,
+            workspace_dir,
+            cfg,
+            toolchains_root,
+            prober,
+            host_os,
+            host_arch,
+        )
+    }
+
+    /// Library helper (no run path calls it): build the macOS Lima/container bridge command for
+    /// `cmd`, or on Linux check that `criu` exists and return `cmd` unchanged. It does not
+    /// capture or restore anything.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_guest_bridge_command_with(
         &self,
         cmd: &SnapshotCommandSpec,
         workspace_dir: &Path,
@@ -1283,7 +1374,7 @@ impl SnapshotBackend for CriuSnapshotBackend {
         _prefix_end: Option<u64>,
         _threshold_steps: Option<u64>,
     ) -> Result<()> {
-        Ok(())
+        ensure_mode_supported(SnapshotMode::Criu)
     }
 
     fn prepare_command(
@@ -1305,6 +1396,7 @@ impl SnapshotBackend for CriuSnapshotBackend {
     }
 
     fn capture_checkpoint(&self, req: &SnapshotCaptureRequest) -> Result<SnapshotHandle> {
+        ensure_mode_supported(SnapshotMode::Criu)?;
         self.capture_with_executor(req, &SystemCriuExecutor)
     }
 
@@ -1313,6 +1405,7 @@ impl SnapshotBackend for CriuSnapshotBackend {
         handle: &SnapshotHandle,
         req: &SnapshotRestoreRequest,
     ) -> Result<SnapshotRestoreOutcome> {
+        ensure_mode_supported(SnapshotMode::Criu)?;
         self.restore_with_executor(handle, req, &SystemCriuExecutor)
     }
 }
@@ -1518,6 +1611,7 @@ impl VmSnapshotBackend {
         host_os: &str,
         host_arch: JdkArch,
     ) -> Result<SnapshotCommandSpec> {
+        ensure_mode_supported(SnapshotMode::Vm)?;
         let hypervisor = ensure_vm_hypervisor_available(prober, host_os, host_arch, toolchains_root)?;
         let mut out = cmd.clone();
         out.env.push(("REWIND_VM_HYPERVISOR".to_string(), hypervisor.to_string()));
@@ -1533,6 +1627,7 @@ impl VmSnapshotBackend {
         host_arch: JdkArch,
         toolchains_root: &Path,
     ) -> Result<SnapshotHandle> {
+        ensure_mode_supported(SnapshotMode::Vm)?;
         let hypervisor = ensure_vm_hypervisor_available(prober, host_os, host_arch, toolchains_root)?;
         fs::create_dir_all(&req.checkpoint_dir).with_context(|| {
             format!(
@@ -1598,6 +1693,7 @@ impl VmSnapshotBackend {
         host_arch: JdkArch,
         toolchains_root: &Path,
     ) -> Result<SnapshotRestoreOutcome> {
+        ensure_mode_supported(SnapshotMode::Vm)?;
         let hypervisor = ensure_vm_hypervisor_available(prober, host_os, host_arch, toolchains_root)?;
         let cloned = clone_vm_snapshot_artifacts(
             &handle.artifact_dir,
@@ -1665,7 +1761,7 @@ impl SnapshotBackend for VmSnapshotBackend {
         _prefix_end: Option<u64>,
         _threshold_steps: Option<u64>,
     ) -> Result<()> {
-        Ok(())
+        ensure_mode_supported(SnapshotMode::Vm)
     }
 
     fn prepare_command(
@@ -2087,69 +2183,60 @@ pub fn probe_snapshot_capabilities_with(
             }
         });
 
-    let recommended_snapshot_mode = if is_macos_os(&normalized_os) {
-        if !limactl.available {
+    // `criu` and `vm` snapshot modes are refused by this build (see `ensure_mode_supported`), so
+    // they are never recommended and no install hint is given for them. The macOS Lima/JDK hints
+    // below serve `check-build --vm-offline`, which runs Gradle in a Linux guest.
+    if is_macos_os(&normalized_os) {
+        if selected_macos_vm_runtime.is_none() {
             push_unique_cmd(&mut next_commands, "brew install lima".to_string());
-        }
-        if !vfkit.available {
-            push_unique_cmd(&mut next_commands, "brew install vfkit".to_string());
-        }
-        if !linux_jdk_ready {
-            push_unique_cmd(
-                &mut next_commands,
-                format!("rewind jdk-fetch --vendor zulu-crac --version 21 --os linux --arch {host_arch}"),
-            );
-        }
-
-        if let Some(runtime) = selected_macos_vm_runtime {
-            if runtime == MacosVmRuntime::Lima {
-                let target_vm = selected_criu_vm
-                    .as_deref()
-                    .unwrap_or(DEFAULT_CRIU_VM_NAME);
-                if !lima_instances.iter().any(|inst| inst == target_vm) {
-                    push_unique_cmd(&mut next_commands, format!("limactl start --name {target_vm}"));
-                    diagnostics.push(format!(
-                        "Lima instance '{target_vm}' not yet initialized; start it before CRIU runs"
-                    ));
-                }
-            }
-            if linux_jdk_ready {
-                SnapshotMode::Criu
-            } else if vfkit.available && cow_fs_supported {
-                SnapshotMode::Vm
-            } else {
-                SnapshotMode::Turbo
-            }
-        } else {
             diagnostics.push(
-                "No open-source macOS Linux VM runtime found; falling back to deterministic turbo prefix replay".to_string(),
+                "No open-source macOS Linux VM runtime found (only `check-build --vm-offline` needs one)".to_string(),
             );
-            SnapshotMode::Turbo
         }
-    } else if criu.available {
         if !linux_jdk_ready {
             push_unique_cmd(
                 &mut next_commands,
                 format!("rewind jdk-fetch --vendor zulu-crac --version 21 --os linux --arch {host_arch}"),
             );
-        }
-        SnapshotMode::Criu
-    } else if firecracker.available {
-        push_unique_cmd(&mut next_commands, "sudo apt-get install -y criu".to_string());
-        SnapshotMode::Vm
-    } else {
-        push_unique_cmd(&mut next_commands, "sudo apt-get install -y criu".to_string());
-        if !linux_jdk_ready {
-            push_unique_cmd(
-                &mut next_commands,
-                format!("rewind jdk-fetch --vendor zulu-crac --version 21 --os linux --arch {host_arch}"),
+            diagnostics.push(
+                "No cached Linux JDK (only `check-build --vm-offline` needs one)".to_string(),
             );
         }
-        diagnostics.push(
-            "Neither CRIU nor Firecracker is installed on Linux host; recommending turbo prefix replay".to_string(),
-        );
-        SnapshotMode::Turbo
+        if selected_macos_vm_runtime == Some(MacosVmRuntime::Lima) {
+            let target_vm = selected_criu_vm.as_deref().unwrap_or(DEFAULT_CRIU_VM_NAME);
+            if !lima_instances.iter().any(|inst| inst == target_vm) {
+                push_unique_cmd(&mut next_commands, format!("limactl start --name {target_vm}"));
+                diagnostics.push(format!(
+                    "Lima instance '{target_vm}' not yet initialized; start it before `check-build --vm-offline` runs"
+                ));
+            }
+        }
+    }
+    let detected = |tools: &[&ToolProbeStatus]| {
+        let names: Vec<&str> = tools
+            .iter()
+            .filter(|t| t.available)
+            .map(|t| t.name.as_str())
+            .collect();
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
     };
+    diagnostics.push(format!(
+        "snapshot mode criu: detected tools: {}; mode not implemented in this build (no checkpoint is captured or restored), `--snapshot-mode criu` is refused",
+        detected(&[&criu, &limactl, &apple_container, &vfkit, &colima])
+    ));
+    diagnostics.push(format!(
+        "snapshot mode vm: detected tools: {}; mode not implemented in this build (no guest execution, no restore handshake), `--snapshot-mode vm` is refused",
+        detected(&[&vfkit, &limactl, &firecracker])
+    ));
+    diagnostics.push(
+        "snapshot mode turbo: available (in-process prefix replay of the parent schedule; no process image is captured)"
+            .to_string(),
+    );
+    let recommended_snapshot_mode = SnapshotMode::Turbo;
 
     SnapshotDoctorReport {
         host_os: normalized_os,
@@ -2793,8 +2880,22 @@ mod tests {
         let mac_prober = MockProber::empty()
             .with_tool("limactl", "limactl version 1.0.0")
             .with_lima_instances(vec!["custom-vm"]);
-        let prepared = CriuSnapshotBackend
+        // The CRIU snapshot mode refuses even when Lima and a Linux JDK are present.
+        let refused = CriuSnapshotBackend
             .prepare_command_with(
+                &cmd,
+                ws.path(),
+                &cfg,
+                tc_dir.path(),
+                &mac_prober,
+                "macos",
+                JdkArch::Arm64,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("--snapshot-mode criu is not implemented"), "{refused}");
+        let prepared = CriuSnapshotBackend
+            .build_guest_bridge_command_with(
                 &cmd,
                 ws.path(),
                 &cfg,
@@ -2810,7 +2911,7 @@ mod tests {
 
         let linux_missing = MockProber::empty();
         let err = CriuSnapshotBackend
-            .prepare_command_with(
+            .build_guest_bridge_command_with(
                 &cmd,
                 ws.path(),
                 &cfg,
@@ -2876,11 +2977,19 @@ mod tests {
             b"snapshot-bytes"
         );
 
+        // Library helper: CoW-clone named artifacts (missing ones are skipped).
+        let cloned = clone_vm_snapshot_artifacts(&cp_dir, &run_dir, &["snapshot.bin", "mem.bin", "disk.img"])
+            .unwrap();
+        assert_eq!(cloned.len(), 2);
+        assert!(run_dir.join("snapshot.bin").is_file());
+
+        // The VM backend refuses capture/restore even with firecracker on the host: no guest is
+        // launched and no snapshot is taken, so writing a descriptor would claim a checkpoint.
         let linux_fc_prober = MockProber::empty()
             .with_tool("firecracker", "firecracker v1.9.0")
             .with_cow_fs(true);
         let vm_backend = VmSnapshotBackend;
-        let handle = vm_backend
+        let err = vm_backend
             .capture_checkpoint_with(
                 &SnapshotCaptureRequest {
                     pid: None,
@@ -2893,20 +3002,23 @@ mod tests {
                 JdkArch::X64,
                 dir.path(),
             )
-            .unwrap();
-        assert_eq!(handle.mode, SnapshotMode::Vm);
-        assert_eq!(
-            handle.metadata.get("hypervisor").map(String::as_str),
-            Some("firecracker")
-        );
-
-        let restore = vm_backend
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--snapshot-mode vm is not implemented"), "{err}");
+        assert!(!cp_dir.join("vm-checkpoint.json").exists());
+        let handle = SnapshotHandle {
+            mode: SnapshotMode::Vm,
+            step: 800,
+            artifact_dir: cp_dir,
+            metadata: BTreeMap::new(),
+        };
+        let err = vm_backend
             .restore_checkpoint_with(
                 &handle,
                 &SnapshotRestoreRequest {
                     seed: 11,
                     forced_tid: None,
-                    run_dir: run_dir.clone(),
+                    run_dir: dir.path().join("run-2"),
                     vm_name: None,
                 },
                 &linux_fc_prober,
@@ -2914,124 +3026,134 @@ mod tests {
                 JdkArch::X64,
                 dir.path(),
             )
-            .unwrap();
-        assert!(restore.detail.contains("firecracker"));
-        assert!(run_dir.join("snapshot.bin").is_file());
-        assert!(run_dir.join("mem.bin").is_file());
-        assert!(run_dir.join("vm-checkpoint.json").is_file());
-
-        // Missing hypervisor returns actionable doctor error
-        let empty_prober = MockProber::empty();
-        let err = vm_backend
-            .capture_checkpoint_with(
-                &SnapshotCaptureRequest {
-                    pid: None,
-                    step: 10,
-                    checkpoint_dir: cp_dir,
-                    vm_name: None,
-                },
-                &empty_prober,
-                "macos",
-                JdkArch::Arm64,
-                dir.path(),
-            )
             .unwrap_err()
             .to_string();
-        assert!(err.contains("rewind snapshot-doctor"));
+        assert!(err.contains("not implemented"), "{err}");
+    }
+
+    #[test]
+    fn turbo_prefix_override_is_checked_against_parent_fork_and_forced_step() {
+        assert_eq!(check_turbo_prefix_override(40, Some(100), Some(50), Some(60)).unwrap(), 40);
+        assert_eq!(check_turbo_prefix_override(59, None, None, Some(60)).unwrap(), 59);
+        let err = check_turbo_prefix_override(101, Some(100), None, None).unwrap_err().to_string();
+        assert!(err.contains("exceeds the parent schedule length 100"), "{err}");
+        let err = check_turbo_prefix_override(51, Some(100), Some(50), None).unwrap_err().to_string();
+        assert!(err.contains("past the fork step 50"), "{err}");
+        for bad in [60, 61] {
+            let err = check_turbo_prefix_override(bad, Some(100), None, Some(60))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("reaches the forced step 60"), "{err}");
+        }
+    }
+
+    #[test]
+    fn criu_and_vm_modes_refuse_at_every_backend_entry_point() {
+        assert!(ensure_mode_supported(SnapshotMode::None).is_ok());
+        assert!(ensure_mode_supported(SnapshotMode::Turbo).is_ok());
+        for (mode, needle) in [
+            (SnapshotMode::Criu, "no CRIU checkpoint is ever captured or restored"),
+            (SnapshotMode::Vm, "no guest execution and no restore handshake"),
+        ] {
+            let err = ensure_mode_supported(mode).unwrap_err().to_string();
+            assert!(err.contains(needle), "{err}");
+            assert!(err.contains("--snapshot-mode turbo"), "{err}");
+            let backend = backend_for_mode(mode);
+            let mut cfg = sample_worker_config();
+            assert!(backend.prepare_worker_config(&mut cfg, Some(10), None).is_err());
+            let cmd = SnapshotCommandSpec {
+                program: "java".to_string(),
+                args: vec!["-version".to_string()],
+                env: Vec::new(),
+                cwd: None,
+            };
+            let run_cfg = SnapshotRunConfig {
+                mode,
+                ..Default::default()
+            };
+            let err = backend
+                .prepare_command(&cmd, Path::new("."), &run_cfg, Path::new("."))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("not implemented"), "{err}");
+            let temp = tempdir().unwrap();
+            assert!(backend
+                .capture_checkpoint(&SnapshotCaptureRequest {
+                    pid: Some(1),
+                    step: 1,
+                    checkpoint_dir: temp.path().join("cp"),
+                    vm_name: None,
+                })
+                .is_err());
+            assert!(!temp.path().join("cp").exists());
+        }
     }
 
     #[test]
     fn snapshot_doctor_linux_and_macos_recommendations() {
         let tc_dir = tempdir().unwrap();
+        let criu_line = |rep: &SnapshotDoctorReport| {
+            rep.diagnostics
+                .iter()
+                .find(|d| d.starts_with("snapshot mode criu:"))
+                .cloned()
+                .unwrap()
+        };
+        let vm_line = |rep: &SnapshotDoctorReport| {
+            rep.diagnostics
+                .iter()
+                .find(|d| d.starts_with("snapshot mode vm:"))
+                .cloned()
+                .unwrap()
+        };
 
-        // 1. macOS with nothing installed -> recommends Turbo + brew & jdk-fetch next_commands
+        // 1. macOS with nothing installed -> turbo; Lima + Linux JDK hints for --vm-offline only.
         let mac_empty = MockProber::empty().with_cow_fs(true);
-        let rep_empty = probe_snapshot_capabilities_with(
-            &mac_empty,
-            "macos",
-            JdkArch::Arm64,
-            None,
-            tc_dir.path(),
-        );
+        let rep_empty =
+            probe_snapshot_capabilities_with(&mac_empty, "macos", JdkArch::Arm64, None, tc_dir.path());
         assert!(!rep_empty.proprietary_runtimes_required);
         assert_eq!(rep_empty.recommended_snapshot_mode, SnapshotMode::Turbo);
         assert!(rep_empty.next_commands.contains(&"brew install lima".to_string()));
-        assert!(rep_empty.next_commands.contains(&"brew install vfkit".to_string()));
+        assert!(!rep_empty.next_commands.iter().any(|c| c.contains("vfkit")));
         assert!(rep_empty
             .next_commands
             .contains(&"rewind jdk-fetch --vendor zulu-crac --version 21 --os linux --arch arm64".to_string()));
+        assert!(criu_line(&rep_empty).contains("detected tools: none; mode not implemented in this build"));
 
-        // 2. macOS with Lima + cached Linux ZuluCrac -> recommends Criu
-        create_mock_cached_jdk(
-            tc_dir.path(),
-            JdkVendor::ZuluCrac,
-            21,
-            JdkOs::Linux,
-            JdkArch::Arm64,
-        );
+        // 2. macOS with Lima + vfkit + cached Linux ZuluCrac: still turbo (criu/vm are refused),
+        //    and the report names the detected tools without implying readiness.
+        create_mock_cached_jdk(tc_dir.path(), JdkVendor::ZuluCrac, 21, JdkOs::Linux, JdkArch::Arm64);
         let mac_lima = MockProber::empty()
             .with_tool("limactl", "1.0.0")
             .with_tool("vfkit", "0.6.0")
             .with_lima_instances(vec!["rewind-criu"])
             .with_cow_fs(true);
-        let rep_lima = probe_snapshot_capabilities_with(
-            &mac_lima,
-            "macos",
-            JdkArch::Arm64,
-            None,
-            tc_dir.path(),
-        );
-        assert!(!rep_lima.proprietary_runtimes_required);
-        assert_eq!(rep_lima.recommended_snapshot_mode, SnapshotMode::Criu);
+        let rep_lima =
+            probe_snapshot_capabilities_with(&mac_lima, "macos", JdkArch::Arm64, None, tc_dir.path());
+        assert_eq!(rep_lima.recommended_snapshot_mode, SnapshotMode::Turbo);
         assert_eq!(rep_lima.selected_macos_vm_runtime, Some(MacosVmRuntime::Lima));
         assert!(rep_lima.linux_jdk_ready);
         assert!(rep_lima.next_commands.is_empty());
+        let criu = criu_line(&rep_lima);
+        assert!(criu.contains("detected tools: limactl, vfkit; mode not implemented in this build"), "{criu}");
+        let vm = vm_line(&rep_lima);
+        assert!(vm.contains("detected tools: vfkit, limactl; mode not implemented in this build"), "{vm}");
 
-        // 3. Linux with CRIU available -> recommends Criu
-        let linux_criu = MockProber::empty()
-            .with_tool("criu", "Version: 3.19")
-            .with_cow_fs(true);
-        let rep_linux_criu = probe_snapshot_capabilities_with(
-            &linux_criu,
-            "linux",
-            JdkArch::X64,
-            None,
-            tc_dir.path(),
-        );
-        assert!(!rep_linux_criu.proprietary_runtimes_required);
-        assert_eq!(rep_linux_criu.recommended_snapshot_mode, SnapshotMode::Criu);
-        assert!(rep_linux_criu.criu.available);
+        // 3. Linux with CRIU / Firecracker available -> turbo, no install hints for refused modes.
+        for (tool, version) in [("criu", "Version: 3.19"), ("firecracker", "1.9.0")] {
+            let prober = MockProber::empty().with_tool(tool, version).with_cow_fs(true);
+            let rep = probe_snapshot_capabilities_with(&prober, "linux", JdkArch::X64, None, tc_dir.path());
+            assert_eq!(rep.recommended_snapshot_mode, SnapshotMode::Turbo);
+            assert!(rep.next_commands.is_empty(), "{:?}", rep.next_commands);
+            assert!(rep.diagnostics.iter().any(|d| d.contains(&format!("detected tools: {tool};"))));
+            assert!(rep.diagnostics.iter().all(|d| !d.contains("recommending")));
+        }
 
-        // 4. Linux with only Firecracker -> recommends Vm + apt-get criu hint
-        let linux_fc = MockProber::empty().with_tool("firecracker", "1.9.0");
-        let rep_linux_fc = probe_snapshot_capabilities_with(
-            &linux_fc,
-            "linux",
-            JdkArch::X64,
-            None,
-            tc_dir.path(),
-        );
-        assert_eq!(rep_linux_fc.recommended_snapshot_mode, SnapshotMode::Vm);
-        assert!(rep_linux_fc
-            .next_commands
-            .contains(&"sudo apt-get install -y criu".to_string()));
-
-        // 5. Linux with nothing -> recommends Turbo + apt-get criu + jdk-fetch
-        let linux_none = MockProber::empty();
-        let rep_linux_none = probe_snapshot_capabilities_with(
-            &linux_none,
-            "linux",
-            JdkArch::X64,
-            None,
-            tc_dir.path(),
-        );
+        // 4. Linux with nothing -> turbo, nothing to install.
+        let rep_linux_none =
+            probe_snapshot_capabilities_with(&MockProber::empty(), "linux", JdkArch::X64, None, tc_dir.path());
         assert_eq!(rep_linux_none.recommended_snapshot_mode, SnapshotMode::Turbo);
-        assert!(rep_linux_none
-            .next_commands
-            .contains(&"sudo apt-get install -y criu".to_string()));
-        assert!(rep_linux_none
-            .next_commands
-            .contains(&"rewind jdk-fetch --vendor zulu-crac --version 21 --os linux --arch x64".to_string()));
+        assert!(rep_linux_none.next_commands.is_empty());
     }
 
     #[test]
@@ -3124,7 +3246,7 @@ mod tests {
             .with_tool("limactl", "limactl version 1.0.0")
             .with_lima_instances(vec!["py-criu-vm"]);
         let mac_criu = CriuSnapshotBackend
-            .prepare_command_with(
+            .build_guest_bridge_command_with(
                 &py_cmd,
                 host_ws,
                 &criu_cfg,
@@ -3176,7 +3298,7 @@ mod tests {
             "/opt/py312/bin/python3.12".to_string(),
         ));
         let mac_criu_override = CriuSnapshotBackend
-            .prepare_command_with(
+            .build_guest_bridge_command_with(
                 &py_cmd_override,
                 host_ws,
                 &criu_cfg,
@@ -3193,7 +3315,7 @@ mod tests {
         // 2. Linux CRIU for Python works with zero cached JDKs.
         let linux_criu_prober = MockProber::empty().with_tool("criu", "Version: 3.19");
         let linux_criu = CriuSnapshotBackend
-            .prepare_command_with(
+            .build_guest_bridge_command_with(
                 &py_cmd,
                 host_ws,
                 &criu_cfg,
@@ -3205,60 +3327,36 @@ mod tests {
             .unwrap();
         assert_eq!(linux_criu, py_cmd);
 
-        // 3. VmSnapshotBackend prepare / capture / restore work for Python with zero cached JDKs
-        //    on both macOS (vfkit) and Linux (firecracker).
+        // 3. VM mode refuses for Python too, even with vfkit / firecracker on the host: it used to
+        //    only add REWIND_VM_HYPERVISOR to the host command and write descriptor JSON.
         let vm_cfg = SnapshotRunConfig {
             mode: SnapshotMode::Vm,
             ..Default::default()
         };
-        let vm_backend = VmSnapshotBackend;
-
         let mac_vfkit_prober = MockProber::empty()
             .with_tool("vfkit", "0.6.0")
             .with_cow_fs(true);
-        let mac_vm_cmd = vm_backend
-            .prepare_command_with(
-                &py_cmd,
-                host_ws,
-                &vm_cfg,
-                empty_tc_dir.path(),
-                &mac_vfkit_prober,
-                "macos",
-                JdkArch::Arm64,
-            )
-            .unwrap();
-        assert!(mac_vm_cmd
-            .env
-            .contains(&("REWIND_VM_HYPERVISOR".to_string(), "vfkit".to_string())));
-        assert!(!mac_vm_cmd.env.iter().any(|(k, _)| k == "JAVA_HOME"));
-
         let linux_fc_prober = MockProber::empty()
             .with_tool("firecracker", "firecracker v1.9.0")
             .with_cow_fs(true);
-        let linux_vm_cmd = vm_backend
-            .prepare_command_with(
-                &py_cmd,
-                host_ws,
-                &vm_cfg,
-                empty_tc_dir.path(),
-                &linux_fc_prober,
-                "linux",
-                JdkArch::X64,
-            )
-            .unwrap();
-        assert!(linux_vm_cmd
-            .env
-            .contains(&("REWIND_VM_HYPERVISOR".to_string(), "firecracker".to_string())));
-
+        for (prober, os, arch) in [
+            (&mac_vfkit_prober, "macos", JdkArch::Arm64),
+            (&linux_fc_prober, "linux", JdkArch::X64),
+        ] {
+            let err = VmSnapshotBackend
+                .prepare_command_with(&py_cmd, host_ws, &vm_cfg, empty_tc_dir.path(), prober, os, arch)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("--snapshot-mode vm is not implemented"), "{err}");
+        }
         let dir = tempdir().unwrap();
         let cp_dir = dir.path().join("py-vm-cp");
-        let run_dir = dir.path().join("py-vm-run");
-        let handle = vm_backend
+        let err = VmSnapshotBackend
             .capture_checkpoint_with(
                 &SnapshotCaptureRequest {
                     pid: None,
                     step: 120,
-                    checkpoint_dir: cp_dir,
+                    checkpoint_dir: cp_dir.clone(),
                     vm_name: Some("py-vm".to_string()),
                 },
                 &mac_vfkit_prober,
@@ -3266,27 +3364,9 @@ mod tests {
                 JdkArch::Arm64,
                 empty_tc_dir.path(),
             )
-            .unwrap();
-        assert_eq!(
-            handle.metadata.get("hypervisor").map(String::as_str),
-            Some("vfkit")
-        );
-        let outcome = vm_backend
-            .restore_checkpoint_with(
-                &handle,
-                &SnapshotRestoreRequest {
-                    seed: 9,
-                    forced_tid: None,
-                    run_dir: run_dir.clone(),
-                    vm_name: None,
-                },
-                &mac_vfkit_prober,
-                "macos",
-                JdkArch::Arm64,
-                empty_tc_dir.path(),
-            )
-            .unwrap();
-        assert!(outcome.detail.contains("vfkit"));
-        assert!(run_dir.join("vm-checkpoint.json").is_file());
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not implemented"), "{err}");
+        assert!(!cp_dir.join("vm-checkpoint.json").exists());
     }
 }

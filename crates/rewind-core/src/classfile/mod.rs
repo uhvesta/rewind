@@ -24,6 +24,14 @@ pub struct BytecodeAuditReport {
     pub summary_written_to: Option<String>,
     pub concurrency_findings: Vec<detectors::ConcurrencyFinding>,
     pub gradle_report: Option<gradle_static::GradleStaticAuditReport>,
+    /// Class files found on the classpath that could not be parsed (bad magic, truncated,
+    /// unsupported major version). They were not analysed.
+    #[serde(default)]
+    pub parse_failures: Vec<zip_scan::InvalidClassFile>,
+    /// `true` when some class files could not be analysed (`parse_failures` non-empty): a
+    /// finding-free report is then not a clean verdict for the whole classpath.
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 /// Scan `entries` (directories and JARs), parse all `.class` files, build a CHA summary
@@ -35,15 +43,41 @@ pub fn audit_classpath(
     target_java_release: Option<u16>,
     write_summary_to: Option<&Path>,
 ) -> Result<BytecodeAuditReport> {
+    zip_scan::validate_classpath_entries(entries)?;
     let scan = zip_scan::scan_classpath_with_release(entries, target_java_release)?;
 
     let mut classes = Vec::with_capacity(scan.classes.len());
     let mut origins = Vec::with_capacity(scan.classes.len());
+    let mut parse_failures = scan.invalid_classes.clone();
     for loaded in &scan.classes {
-        if let Ok(cv) = parser::parse_class(&loaded.bytes) {
-            classes.push(cv);
-            origins.push(loaded.source_origin.clone());
+        match parser::parse_class(&loaded.bytes) {
+            Ok(cv) => {
+                classes.push(cv);
+                origins.push(loaded.source_origin.clone());
+            }
+            Err(err) => parse_failures.push(zip_scan::InvalidClassFile {
+                origin: loaded.source_origin.clone(),
+                reason: format!("{err:#}"),
+            }),
         }
+    }
+    if classes.is_empty() {
+        let roots: Vec<String> = entries.iter().map(|p| p.display().to_string()).collect();
+        let failures = if parse_failures.is_empty() {
+            String::new()
+        } else {
+            let first = &parse_failures[0];
+            format!(
+                "; {} class file(s) failed to parse (first: {}: {})",
+                parse_failures.len(),
+                first.origin,
+                first.reason
+            )
+        };
+        anyhow::bail!(
+            "no classes analysed in {}{failures}; nothing to audit (build the project first or point --classpath at compiled classes)",
+            roots.join(", ")
+        );
     }
 
     let summary = cha_summary::compute_classpath_summary(&classes, scan.classpath_sha256)?;
@@ -83,6 +117,8 @@ pub fn audit_classpath(
         summary_written_to,
         concurrency_findings,
         gradle_report,
+        incomplete: !parse_failures.is_empty(),
+        parse_failures,
     })
 }
 
@@ -159,5 +195,49 @@ mod tests {
         let roundtrip: BytecodeAuditReport =
             serde_json::from_str(&json).expect("deserialize report");
         assert_eq!(roundtrip, gradle_report);
+    }
+
+    #[test]
+    fn audit_classpath_refuses_empty_missing_and_reports_parse_failures() {
+        let dir = tempdir().expect("tempdir");
+        let classes_dir = dir.path().join("classes");
+        fs::create_dir_all(classes_dir.join("com/acme")).unwrap();
+
+        // Empty directory: nothing analysed is an error, not a clean report.
+        let err = audit_classpath(&[classes_dir.clone()], false, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no classes analysed"), "{err}");
+
+        // Missing entry: error naming the path.
+        let missing = dir.path().join("does/not/exist");
+        let err = audit_classpath(&[missing.clone()], false, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&missing.display().to_string()), "{err}");
+
+        // Only unparsable classes: still an error, mentioning the parse failure.
+        let garbage = classes_dir.join("com/acme/Garbage.class");
+        fs::write(&garbage, b"\x00\x01garbage").unwrap();
+        let err = audit_classpath(&[classes_dir.clone()], false, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("failed to parse") && err.contains("Garbage.class"), "{err}");
+
+        // One good class + one garbage: analysed, but incomplete with the failure listed.
+        let plain = classes_dir.join("com/acme/Plain.class");
+        fs::write(&plain, minimal_class_bytes("com/acme/Plain")).unwrap();
+        let report = audit_classpath(&[classes_dir.clone()], false, None, None).unwrap();
+        assert_eq!(report.classes_scanned, 1);
+        assert!(report.incomplete);
+        assert_eq!(report.parse_failures.len(), 1);
+        assert!(report.parse_failures[0].origin.ends_with("Garbage.class"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json["parseFailures"][0]["reason"].is_string());
+
+        // A single loose .class file is analysed like its directory.
+        let single = audit_classpath(&[plain], false, None, None).unwrap();
+        assert_eq!(single.classes_scanned, 1);
+        assert!(!single.incomplete);
     }
 }

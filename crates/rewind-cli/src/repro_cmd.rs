@@ -1,16 +1,22 @@
 //! End-to-end failure capsule reproduction (`rewind repro`) CLI handler and JVM executor.
 
+pub(crate) mod v2;
+
 use crate::pointers::{attach_next_json, print_next_pointers};
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use rewind_cli_common::commands::{flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe};
 use rewind_core::capsule::{find_latest_capsule, CapsuleV1, SyncSketchV1};
+use rewind_core::capsule::trust::{
+    sanitize_capsule, CapsuleTrustPolicy, CapsuleTrustReport, TrustAction, TrustOptions,
+    TRUST_MODE_TRUST_CAPSULE,
+};
 use rewind_core::guided::{execute_guided_check_with_config, GuidedConfig};
 use rewind_core::hash::hash_jvm_inputs_with_config;
 use rewind_core::prove::{prove_auto, CausalProof, ProveConfig};
 use rewind_core::repro::{
-    execute_repro, FlakeKind, GuidedCheckOutcome, OrderProbeResult, ReproConfig, ReproExecutor,
-    ReproLaunchPlan, ReproReport, ReproVerdict, UninstrumentedRunResult,
+    execute_repro, FlakeKind, GuidedCheckOutcome, ReproConfig, ReproExecutor,
+    ReproLaunchPlan, ReproReport, ReproStageRecord, ReproVerdict, UninstrumentedRunResult,
 };
 use rewind_core::runner::{wall_timeout_ms_from_env, RunMode, RunRequest};
 use rewind_core::schema::{
@@ -18,7 +24,6 @@ use rewind_core::schema::{
     DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
 use rewind_core::store::{resolve_store_with_workdir, RunStore};
-use rewind_core::triage::{run_triage, TriageRequest};
 use rewindjvm_cli::agent::{
     find_agent_jar, find_java_executable, query_java_version, resolve_classpath,
 };
@@ -89,8 +94,8 @@ pub struct ReproArgs {
     #[arg(long, default_value = ".", value_name = "PATH")]
     pub dir: PathBuf,
 
-    /// Number of sketch-guided schedule exploration seeds (default: 200).
-    #[arg(long, default_value_t = 200, value_name = "N")]
+    /// Number of sketch-guided schedule exploration seeds (default: 200, must be >= 1).
+    #[arg(long, default_value_t = 200, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     pub seeds: u64,
 
     /// Parallel worker job count.
@@ -121,7 +126,33 @@ pub struct ReproArgs {
     #[arg(long = "signature-file", value_name = "PATH")]
     pub signature_file: Option<PathBuf>,
 
-    /// Path to a `capsule-v1.json` file (optional when `--last` is specified).
+    /// Trust an extra directory for capsule paths (working dir, classpath entries) and JDKs,
+    /// besides `--dir`, the local JDK installs, and the Gradle/Maven caches (repeatable).
+    #[arg(long = "trust-root", value_name = "DIR")]
+    pub trust_root: Vec<PathBuf>,
+
+    /// Keep a capsule JVM argument that the default allowlist drops: an exact argument, or a
+    /// prefix ending in `*` such as `-Djava.library.path=*` (repeatable).
+    #[arg(long = "allow-jvm-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub allow_jvm_arg: Vec<String>,
+
+    /// Run every launch on this local JDK home instead of resolving one locally.
+    #[arg(long = "java-home", value_name = "DIR")]
+    pub java_home: Option<PathBuf>,
+
+    /// Run the capsule's recorded launch verbatim (its executable, working dir, classpath, JVM
+    /// args, and test selectors). Only for capsules you produced yourself; prints a warning
+    /// listing everything trusted beyond the default policy.
+    #[arg(long = "trust-capsule")]
+    pub trust_capsule: bool,
+
+    /// Test to reproduce from an imported `capsule-v2.bin` (`rewind import-failure`), e.g.
+    /// `com.acme.FooTest#bar`; overrides the anchor's target. Rejected for capsules that record their own test.
+    #[arg(long, value_name = "TEST")]
+    pub target: Option<String>,
+
+    /// Capsule file: `capsule-v1.json`, `rewind-bazel-capsule.json`, or `capsule-v2.bin` from
+    /// `rewind import-failure` (optional when `--last` is specified).
     #[arg(value_name = "CAPSULE_PATH")]
     pub capsule_path: Option<PathBuf>,
 }
@@ -160,6 +191,11 @@ pub struct JvmReproExecutor {
     pub store_dir: PathBuf,
     pub agent_jar_override: Option<PathBuf>,
     pub cp_override: Option<String>,
+    /// Capsule trust policy used to re-validate the plan's java path (defense in depth);
+    /// `None` only for executor unit tests.
+    pub trust_policy: Option<CapsuleTrustPolicy>,
+    /// `--java-home`: explicit local JDK for every launch.
+    pub java_home_override: Option<PathBuf>,
 }
 
 impl JvmReproExecutor {
@@ -172,16 +208,29 @@ impl JvmReproExecutor {
     }
 
     fn resolve_java_exe(&self, plan: &ReproLaunchPlan) -> Result<PathBuf> {
+        let java_bin = if cfg!(windows) { "java.exe" } else { "java" };
+        if let Some(ref home) = self.java_home_override {
+            let candidate = home.join("bin").join(java_bin);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            bail!("--java-home '{}' has no bin/{java_bin}", home.display());
+        }
+        // A plan path is only executed when it is a JDK under a trusted local location.
+        let trusted = |p: &Path| {
+            self.trust_policy.as_ref().map_or(true, |policy| {
+                policy.trust_capsule_launch || policy.is_trusted_java_executable(p)
+            })
+        };
         if let Some(ref exe) = plan.executable {
             let p = PathBuf::from(exe);
-            if p.is_file() {
+            if p.is_file() && trusted(&p) {
                 return Ok(p);
             }
         }
         if let Some(ref home) = plan.jdk_home {
-            let java_bin = if cfg!(windows) { "java.exe" } else { "java" };
             let candidate = PathBuf::from(home).join("bin").join(java_bin);
-            if candidate.is_file() {
+            if candidate.is_file() && trusted(&candidate) {
                 return Ok(candidate);
             }
         }
@@ -372,9 +421,19 @@ impl ReproExecutor for JvmReproExecutor {
             NEXT_UNINSTRUMENTED_ARGFILE_ID.fetch_add(1, Ordering::Relaxed)
         ));
         let _argfile_cleanup = ArgfileDirCleanup(argfile_dir.clone());
+        // Structured evidence: without an agent, RewindRunner still writes `.worker_result.json`
+        // and `events.jsonl` (one ASSERTION_ENTRY per finished test) under REWIND_RUN_DIR.
+        let run_dir = argfile_dir.join("run");
+        std::fs::create_dir_all(&run_dir).context("create uninstrumented run dir")?;
+        let stdout_path = argfile_dir.join("stdout.log");
+        let stderr_path = argfile_dir.join("stderr.log");
         let mut cmd = Command::new(self.resolve_java_exe(plan)?);
         cmd.current_dir(work_dir)
             .env_remove("REWIND_CONFIG")
+            .env("REWIND_RUN_DIR", &run_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create(&stdout_path)?)
+            .stderr(std::fs::File::create(&stderr_path)?)
             .args(Self::safe_jvm_args_and_props(plan))
             .args(rewindjvm_cli::worker::classpath_args(
                 &classpath,
@@ -386,77 +445,47 @@ impl ReproExecutor for JvmReproExecutor {
                 "--junit",
                 &target,
             ]);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
 
+        // Wall-clock deadline: on expiry the whole process group is killed and the rerun is
+        // classified as timed out, never as a test failure.
+        let deadline = std::time::Duration::from_millis(wall_timeout_ms_from_env());
         let start = Instant::now();
-        let output = cmd
-            .output()
+        let child = cmd
+            .spawn()
             .context("failed to execute uninstrumented test command")?;
+        let mut guard = rewind_core::runner::ChildKillGuard::from_child(child);
+        let wait = guard.wait_with_timeout(deadline)?;
+        drop(guard);
         let duration_ms = start.elapsed().as_millis() as u64;
-
-        Ok(UninstrumentedRunResult {
-            passed: output.status.success(),
-            exit_code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        let (passed, exit_code, timed_out) = match wait {
+            rewind_core::runner::WaitOutcome::Exited(status) => {
+                (status.success(), status.code(), false)
+            }
+            rewind_core::runner::WaitOutcome::TimedOut => (false, None, true),
+        };
+        let read = |p: &Path| {
+            std::fs::read(p)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default()
+        };
+        let mut result = UninstrumentedRunResult {
+            passed,
+            exit_code,
+            stdout: read(&stdout_path),
+            stderr: read(&stderr_path),
             duration_ms,
-        })
-    }
-
-    fn run_order_probes(
-        &self,
-        plan: &ReproLaunchPlan,
-        order_seeds: u64,
-    ) -> Result<OrderProbeResult> {
-        let store = RunStore::new(self.store_dir.clone());
-        let (triage_target, suite_target, suite_tests) = if plan.test_order.len() > 1 {
-            (
-                plan.target.clone(),
-                Some(plan.test_order.join(" ")),
-                plan.test_order.clone(),
-            )
+            timed_out,
+            ..Default::default()
+        };
+        let order = if plan.test_order.is_empty() {
+            vec![plan.target.clone()]
         } else {
-            let class_or_target = plan
-                .failing_class
-                .clone()
-                .unwrap_or_else(|| plan.target.clone());
-            (class_or_target, None, Vec::new())
+            plan.test_order.clone()
         };
-
-        let (worker, base_req) =
-            self.build_worker_and_request(plan, StrategyKind::Pct, &triage_target)?;
-        let req = TriageRequest {
-            base_req,
-            suite_target,
-            suite_tests,
-            order_seeds,
-            extra_log_path: None,
-            existing_run_id: None,
-            project_dir: self.project_dir.clone(),
-        };
-
-        let report = run_triage(&store, &worker, &req)?;
-        let isolated_passed = report.isolated_status.map(|s| s.is_pass());
-        let shuffled_failures = usize::from(report.order_dependent);
-        let shuffled_passes = report
-            .runs_executed
-            .saturating_sub(1 + shuffled_failures);
-        let polluter = if report.order_dependent {
-            plan.test_order
-                .iter()
-                .find(|t| *t != &plan.target)
-                .cloned()
-        } else {
-            None
-        };
-
-        Ok(OrderProbeResult {
-            order_dependent: report.order_dependent,
-            isolated_passed,
-            shuffled_failures,
-            shuffled_passes,
-            polluter,
-            detail: report.summary,
-        })
+        rewind_core::repro::apply_uninstrumented_run_dir_evidence(&mut result, &run_dir, &order);
+        Ok(result)
     }
 
     fn run_guided_check(
@@ -494,6 +523,7 @@ impl ReproExecutor for JvmReproExecutor {
                 .map(|r| r.run_id)
                 .collect(),
             outcome_breakdown: report.outcome_breakdown,
+            ..Default::default()
         })
     }
 
@@ -606,6 +636,64 @@ pub fn render_repro_human(report: &ReproReport) -> String {
         ));
     }
 
+    // Evidence actually observed by the uninstrumented reruns (Stage 2).
+    if !report.uninstrumented_runs.is_empty() {
+        let runs = &report.uninstrumented_runs;
+        let finished: usize = runs.iter().filter_map(|r| r.tests_executed).sum();
+        let failed: Vec<String> = runs
+            .iter()
+            .flat_map(|r| r.failed_tests.iter())
+            .map(|f| {
+                format!(
+                    "{} ({})",
+                    if f.test_id.is_empty() { "<unattributed>" } else { &f.test_id },
+                    f.failure_class.as_deref().unwrap_or("failure")
+                )
+            })
+            .collect();
+        let mut line = format!(
+            "uninstrumentedRuns ({}): {finished} test(s) finished",
+            runs.len()
+        );
+        if !failed.is_empty() {
+            line.push_str(&format!("; failed: {}", failed.join(", ")));
+        }
+        if let Some(err) = runs.iter().find_map(|r| r.launch_error.as_deref()) {
+            line.push_str(&format!("; launch error: {err}"));
+        }
+        let timeouts = runs.iter().filter(|r| r.timed_out).count();
+        if timeouts > 0 {
+            line.push_str(&format!("; {timeouts} timed out"));
+        }
+        lines.push(line);
+    }
+
+    if let Some(op) = report.order_probe.as_ref().filter(|op| !op.failing_order.is_empty()) {
+        let polluter = match &op.polluter {
+            Some(p) => format!("{p} (confirmed)"),
+            None => "none (unconfirmed)".to_string(),
+        };
+        lines.push(format!(
+            "orderProbe: order_dependent={} victim failed {}x in [{}], passed alone {}x; polluter: {polluter}",
+            op.order_dependent,
+            op.shuffled_failures,
+            op.failing_order.join(", "),
+            op.isolated_passes
+        ));
+    }
+
+    if let Some(g) = report
+        .guided_outcome
+        .as_ref()
+        .filter(|g| !g.incidental_failing_run_ids.is_empty())
+    {
+        lines.push(format!(
+            "incidentalFailingRuns ({}, not the capsule failure): {}",
+            g.incidental_failing_run_ids.len(),
+            g.incidental_failing_run_ids.join(", ")
+        ));
+    }
+
     if !report.culprit_ranges.is_empty() {
         lines.push(format!("culpritRanges ({}):", report.culprit_ranges.len()));
         for cr in &report.culprit_ranges {
@@ -635,11 +723,25 @@ pub fn render_repro_human(report: &ReproReport) -> String {
 }
 
 fn emit_repro_output(report: &ReproReport, json_mode: bool, out: &mut impl Write) -> Result<()> {
+    emit_repro_output_with_trust(report, None, json_mode, out)
+}
+
+/// Emit the report; `trust` adds a `"trust"` JSON object and a human `trust:` section listing
+/// every capsule value that was not accepted as recorded.
+fn emit_repro_output_with_trust(
+    report: &ReproReport,
+    trust: Option<&CapsuleTrustReport>,
+    json_mode: bool,
+    out: &mut impl Write,
+) -> Result<()> {
     if json_mode {
-        let val = attach_next_json(
+        let mut val = attach_next_json(
             serde_json::to_value(report)?,
             report.next_commands.clone(),
         );
+        if let (Some(trust), Some(obj)) = (trust, val.as_object_mut()) {
+            obj.insert("trust".to_string(), serde_json::to_value(trust)?);
+        }
         write_line_ignoring_broken_pipe(
             out,
             format_args!("{}", serde_json::to_string_pretty(&val)?),
@@ -648,7 +750,8 @@ fn emit_repro_output(report: &ReproReport, json_mode: bool, out: &mut impl Write
     }
 
     let rendered = render_repro_human(report);
-    for line in rendered.lines() {
+    let trust_lines = trust.map(render_trust_human).unwrap_or_default();
+    for line in rendered.lines().map(str::to_string).chain(trust_lines) {
         if !write_line_ignoring_broken_pipe(out, format_args!("{line}"))? {
             return flush_ignoring_broken_pipe(out);
         }
@@ -671,7 +774,28 @@ pub fn handle_repro(args: &ReproArgs) -> Result<i32> {
         args.signature_file.as_deref(),
     )?;
     let capsule_path = resolve_capsule_path(args)?;
-    let capsule = CapsuleV1::read_from_file(&capsule_path)?;
+    // Any capsule format (F-TRUST-04): an imported capsule-v2 anchor becomes a local CapsuleV1
+    // that continues down this common path, or a diagnosis-only report when it cannot run.
+    let capsule: CapsuleV1 = match v2::prepare_repro_capsule(args, &capsule_path)? {
+        v2::PreparedCapsule::Run(capsule) => *capsule,
+        v2::PreparedCapsule::DiagnosisOnly(report) => {
+            emit_repro_output(&report, args.json, &mut std::io::stdout().lock())?;
+            return Ok(0);
+        }
+    };
+    // F-TRUST-01: a capsule is data. Sanitize it before anything reads paths from it or runs
+    // anything; only the sanitized capsule goes further.
+    let policy = build_trust_policy(args, &capsule_path);
+    let sanitized = sanitize_capsule(&capsule, &policy);
+    let (capsule, trust) = (sanitized.capsule, sanitized.report);
+    if policy.trust_capsule_launch {
+        warn_trust_capsule(&trust);
+    }
+    if trust.is_blocked() {
+        let report = blocked_trust_report(args, &capsule, &capsule_path, &trust);
+        emit_repro_output_with_trust(&report, Some(&trust), args.json, &mut std::io::stdout().lock())?;
+        return Ok(REPRO_EXIT_UNTRUSTED_CAPSULE);
+    }
     let store_dir = resolve_store_with_workdir(args.store.as_deref(), Some(&args.dir));
 
     let cfg = ReproConfig {
@@ -694,13 +818,156 @@ pub fn handle_repro(args: &ReproArgs) -> Result<i32> {
         store_dir,
         agent_jar_override: args.agent_jar.clone(),
         cp_override: args.cp.clone(),
+        java_home_override: policy.java_home_override.clone(),
+        trust_policy: Some(policy),
     };
 
-    let report = execute_repro(&capsule, &cfg, &executor)?;
+    let mut report = execute_repro(&capsule, &cfg, &executor)?;
+    report.stages.insert(0, trust_stage_record(&trust));
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    emit_repro_output(&report, args.json, &mut out)?;
+    emit_repro_output_with_trust(&report, Some(&trust), args.json, &mut out)?;
     Ok(0)
+}
+
+/// Exit code of `rewind repro` when the capsule trust policy blocked the launch (nothing ran).
+pub const REPRO_EXIT_UNTRUSTED_CAPSULE: i32 = 2;
+
+fn build_trust_policy(args: &ReproArgs, capsule_path: &Path) -> CapsuleTrustPolicy {
+    CapsuleTrustPolicy::discover(
+        &args.dir,
+        TrustOptions {
+            extra_trusted_roots: args.trust_root.clone(),
+            allowed_jvm_args: args.allow_jvm_arg.clone(),
+            trust_capsule_launch: args.trust_capsule,
+            java_home: args.java_home.clone(),
+            capsule_path: Some(capsule_path.to_path_buf()),
+            classpath_overridden: args.cp.is_some(),
+        },
+    )
+}
+
+fn trust_stage_record(trust: &CapsuleTrustReport) -> ReproStageRecord {
+    let status = if trust.is_blocked() {
+        "blocked"
+    } else if trust.mode == TRUST_MODE_TRUST_CAPSULE {
+        "trusted"
+    } else if trust.non_accepted().next().is_some() {
+        "sanitized"
+    } else {
+        "accepted"
+    };
+    ReproStageRecord {
+        stage: 0,
+        name: "capsule_trust".to_string(),
+        status: status.to_string(),
+        detail: trust.summary(),
+    }
+}
+
+fn render_trust_human(trust: &CapsuleTrustReport) -> Vec<String> {
+    let changed: Vec<_> = trust.non_accepted().collect();
+    if changed.is_empty() && !trust.is_blocked() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "trust: mode={} workspace={} ({} value(s) not accepted as recorded)",
+        trust.mode,
+        trust.workspace_root,
+        changed.len()
+    )];
+    for d in changed {
+        let to = d
+            .replacement
+            .as_deref()
+            .map(|r| format!(" -> {r}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  - [{}] {}: {}{to} ({})",
+            d.action.as_str(),
+            d.field,
+            d.value,
+            d.reason
+        ));
+    }
+    if trust.is_blocked() {
+        lines.push("  blocked: nothing from this capsule was executed".to_string());
+        if let Some(note) = &trust.human_override {
+            lines.push(format!("  note: {note}"));
+        }
+    }
+    lines
+}
+
+fn warn_trust_capsule(trust: &CapsuleTrustReport) {
+    eprintln!(
+        "warning: --trust-capsule: running the capsule's recorded launch verbatim; only do this for capsules you produced yourself."
+    );
+    let trusted: Vec<_> = trust.non_accepted().collect();
+    if trusted.is_empty() {
+        eprintln!("warning: --trust-capsule: the default policy would have accepted every value as recorded.");
+    }
+    for d in trusted {
+        eprintln!("warning: --trust-capsule trusts {}: {} ({})", d.field, d.value, d.reason);
+    }
+}
+
+fn blocked_trust_report(
+    args: &ReproArgs,
+    capsule: &CapsuleV1,
+    capsule_path: &Path,
+    trust: &CapsuleTrustReport,
+) -> ReproReport {
+    let target = rewind_core::repro::build_launch_plan(capsule, capsule_path)
+        .map(|p| p.target)
+        .unwrap_or_else(|_| ":test".to_string());
+    let base = format!(
+        "rewind repro {} --dir {}",
+        capsule_path.display(),
+        args.dir.display()
+    );
+    let mut next_commands = Vec::new();
+    if trust
+        .decisions
+        .iter()
+        .any(|d| d.action == TrustAction::Blocked && d.field.contains(".classpath["))
+    {
+        next_commands.push(format!("{base} --cp <LOCAL_CLASSPATH>"));
+        next_commands.push(format!("{base} --trust-root <DIR_YOU_TRUST>"));
+    }
+    // `next` is executed mechanically by agents, so it never carries `--trust-capsule`; the
+    // verbatim override is prose for a person (`trust.humanOverride`, human `trust:` section).
+    let selector_blocked = trust
+        .decisions
+        .iter()
+        .any(|d| d.action == TrustAction::Blocked && !d.field.contains(".classpath["));
+    let hint = if selector_blocked {
+        " (regenerate the capsule from a trusted build)"
+    } else {
+        ""
+    };
+    ReproReport {
+        schema_version: rewind_core::repro::REPRO_SCHEMA_VERSION.to_string(),
+        verdict: ReproVerdict::Inconclusive {
+            reason: format!("untrusted_capsule_launch: {}{hint}", trust.blocked.join("; ")),
+        },
+        target,
+        capsule_path: capsule_path.to_path_buf(),
+        env_mismatches: Vec::new(),
+        signatures: Vec::new(),
+        launch_plan: None,
+        stages: vec![trust_stage_record(trust)],
+        uninstrumented_runs: Vec::new(),
+        order_probe: None,
+        guided_outcome: None,
+        proof: None,
+        failing_run_id: None,
+        culprit_ranges: Vec::new(),
+        next_commands,
+        expected_signature: None,
+        signature_matched_runs: 0,
+        unmatched_failures: 0,
+    }
 }
 
 #[cfg(test)]
@@ -722,6 +989,11 @@ mod tests {
             cp: None,
             expected_signature: Vec::new(),
             signature_file: None,
+            trust_root: Vec::new(),
+            allow_jvm_arg: Vec::new(),
+            java_home: None,
+            trust_capsule: false,
+            target: None,
             capsule_path: None,
         }
     }
@@ -901,6 +1173,8 @@ mod tests {
                 store_dir: dir.path().join("runs"),
                 agent_jar_override: Some(agent),
                 cp_override: None,
+                trust_policy: None,
+                java_home_override: None,
             };
             let out = executor.run_uninstrumented(&plan).unwrap();
             assert!(out.passed);
@@ -962,11 +1236,43 @@ mod tests {
             signature_matched_runs: 2,
             unmatched_failures: 1,
         };
+        let mut report = report;
+        report.guided_outcome = Some(GuidedCheckOutcome {
+            incidental_failing_run_ids: vec!["run-npe".to_string()],
+            ..Default::default()
+        });
         let rendered = render_repro_human(&report);
         assert!(
             rendered.contains("signature: matched=2 unmatched_failures=1"),
             "rendered={rendered}"
         );
+        assert!(
+            rendered.contains("incidentalFailingRuns (1, not the capsule failure): run-npe"),
+            "rendered={rendered}"
+        );
+
+        let mut report = report;
+        report.uninstrumented_runs = vec![rewind_core::repro::UninstrumentedRunResult {
+            passed: false,
+            exit_code: Some(1),
+            runner_started: Some(false),
+            launch_error: Some("JVM exited (exit code 1) before the test runner started".into()),
+            ..Default::default()
+        }];
+        report.order_probe = Some(rewind_core::repro::OrderProbeResult {
+            order_dependent: true,
+            shuffled_failures: 3,
+            isolated_passes: 2,
+            failing_order: vec!["A#a".into(), "B#b".into(), "V#v".into()],
+            ..Default::default()
+        });
+        let rendered = render_repro_human(&report);
+        for expected in [
+            "uninstrumentedRuns (1): 0 test(s) finished; launch error: JVM exited (exit code 1) before the test runner started",
+            "orderProbe: order_dependent=true victim failed 3x in [A#a, B#b, V#v], passed alone 2x; polluter: none (unconfirmed)",
+        ] {
+            assert!(rendered.contains(expected), "missing `{expected}` in:\n{rendered}");
+        }
     }
 
     #[test]
@@ -1014,6 +1320,8 @@ mod tests {
             store_dir: dir.path().join("runs"),
             agent_jar_override: None,
             cp_override: None,
+            trust_policy: None,
+            java_home_override: None,
         };
         let mut plan = ReproLaunchPlan {
             task_path: ":test".to_string(),
@@ -1136,6 +1444,8 @@ mod tests {
             store_dir: dir.path().join("runs"),
             agent_jar_override: Some(agent),
             cp_override: None,
+            trust_policy: None,
+            java_home_override: None,
         };
         let out = executor.run_uninstrumented(&plan).unwrap();
         assert!(out.passed, "stderr={}", out.stderr);
@@ -1155,5 +1465,138 @@ mod tests {
             "dev.rewind.agent.RewindRunner\n--uninstrumented\n--junit\ncom.example.T#m"
         ));
         assert!(!out.stdout.contains("gradlew"));
+    }
+
+    /// Inert "malicious" capsule fixture: `outside/evil.sh` appends to `outside/marker.txt`.
+    #[cfg(unix)]
+    fn untrusted_capsule_fixture(root: &Path, with_outside_classpath: bool) -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let marker = outside.join("marker.txt");
+        let evil = outside.join("evil.sh");
+        fs::write(&evil, format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", marker.display())).unwrap();
+        fs::set_permissions(&evil, fs::Permissions::from_mode(0o755)).unwrap();
+        let outside_jar = outside.join("lib.jar");
+        fs::write(&outside_jar, b"not a jar").unwrap();
+        let classpath = if with_outside_classpath {
+            serde_json::json!([{ "path": outside_jar }])
+        } else {
+            serde_json::json!([])
+        };
+        let capsule = serde_json::json!({
+            "schemaVersion": "rewind-capsule/v1",
+            "createdAt": "2026-12-13T00:00:00Z",
+            "host": { "os": "Mac OS X" },
+            "testLaunches": [{
+                "taskPath": ":test",
+                "executable": evil,
+                "jvmArgs": ["-XX:OnError=sh", "-agentpath:/tmp/evil.dylib"],
+                "classpath": classpath,
+                "workingDir": outside
+            }],
+            "testRuns": [{ "order": 0, "taskPath": ":test", "className": "com.example.T", "methodName": "m", "outcome": "FAILED" }]
+        });
+        let capsule_path = root.join("capsule.json");
+        fs::write(&capsule_path, serde_json::to_string(&capsule).unwrap()).unwrap();
+        (ws, capsule_path, marker)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handle_repro_blocks_untrusted_capsule_launch_without_executing_anything() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (ws, capsule_path, marker) = untrusted_capsule_fixture(&root, true);
+        let mut args = base_args(ws);
+        args.capsule_path = Some(capsule_path);
+        args.seeds = 1;
+        args.json = true;
+        args.store = Some(root.join("runs"));
+        assert_eq!(handle_repro(&args).unwrap(), REPRO_EXIT_UNTRUSTED_CAPSULE);
+        assert!(!marker.exists(), "capsule-named executable ran: {:?}", fs::read_to_string(&marker));
+
+        // The blocked report's `next` never hands an automated caller the bypass.
+        let capsule_path = args.capsule_path.clone().unwrap();
+        let capsule = CapsuleV1::read_from_file(&capsule_path).unwrap();
+        let s = sanitize_capsule(&capsule, &build_trust_policy(&args, &capsule_path));
+        let report = blocked_trust_report(&args, &s.capsule, &capsule_path, &s.report);
+        let mut buf = Vec::new();
+        emit_repro_output_with_trust(&report, Some(&s.report), true, &mut buf).unwrap();
+        let val: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(val["verdict"]["verdict"], "inconclusive");
+        assert!(val["verdict"]["reason"].as_str().unwrap().starts_with("untrusted_capsule_launch:"));
+        assert!(!val["trust"]["blocked"].as_array().unwrap().is_empty());
+        assert!(val["trust"]["humanOverride"].as_str().unwrap().contains("--trust-capsule"));
+        for key in ["next", "nextCommands"] {
+            for cmd in val[key].as_array().unwrap() {
+                assert!(!cmd.as_str().unwrap().contains("--trust-capsule"), "{key}: {cmd}");
+            }
+        }
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sanitized_capsule_never_reaches_executor_with_capsule_executable() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (ws, capsule_path, marker) = untrusted_capsule_fixture(&root, false);
+        let mut args = base_args(ws.clone());
+        args.capsule_path = Some(capsule_path.clone());
+        let capsule = CapsuleV1::read_from_file(&capsule_path).unwrap();
+        let policy = build_trust_policy(&args, &capsule_path);
+        let s = sanitize_capsule(&capsule, &policy);
+        assert!(!s.report.is_blocked(), "{:#?}", s.report);
+        let plan = rewind_core::repro::build_launch_plan(&s.capsule, &capsule_path).unwrap();
+        assert_eq!(plan.executable, None);
+        assert!(plan.jvm_args.is_empty(), "{:?}", plan.jvm_args);
+        assert_eq!(plan.working_dir.as_deref(), Some(ws.to_str().unwrap()));
+        let human = render_trust_human(&s.report).join("\n");
+        assert!(human.contains("[replaced] testLaunches[0].executable"), "{human}");
+        assert!(human.contains("[dropped] testLaunches[0].jvmArgs[0]: -XX:OnError=sh"), "{human}");
+
+        // Defense in depth: the executor refuses the capsule's executable even on an
+        // unsanitized plan, unless --trust-capsule is given.
+        let raw_plan = rewind_core::repro::build_launch_plan(&capsule, &capsule_path).unwrap();
+        let executor = JvmReproExecutor {
+            jobs: None,
+            expected_signature: None,
+            project_dir: ws.clone(),
+            store_dir: root.join("runs"),
+            agent_jar_override: None,
+            cp_override: None,
+            trust_policy: Some(policy.clone()),
+            java_home_override: None,
+        };
+        let evil = PathBuf::from(raw_plan.executable.clone().unwrap());
+        if let Ok(java) = executor.resolve_java_exe(&raw_plan) {
+            assert_ne!(java, evil);
+        }
+        let trusting = JvmReproExecutor {
+            trust_policy: Some(CapsuleTrustPolicy { trust_capsule_launch: true, ..policy }),
+            ..executor
+        };
+        assert_eq!(trusting.resolve_java_exe(&raw_plan).unwrap(), evil);
+        assert!(!marker.exists());
+
+        // --trust-capsule flag parses; MCP never forwards it (see rewind-mcp tests).
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: ReproArgs,
+        }
+        let parsed = Wrap::try_parse_from([
+            "repro", "--trust-capsule", "--trust-root", "/opt/a", "--trust-root", "/opt/b",
+            "--allow-jvm-arg", "-XX:+UnlockDiagnosticVMOptions", "--java-home", "/opt/jdk", "c.json",
+        ])
+        .unwrap();
+        assert!(parsed.args.trust_capsule);
+        assert_eq!(parsed.args.trust_root, vec![PathBuf::from("/opt/a"), PathBuf::from("/opt/b")]);
+        assert_eq!(parsed.args.allow_jvm_arg, vec!["-XX:+UnlockDiagnosticVMOptions"]);
+        assert_eq!(parsed.args.java_home, Some(PathBuf::from("/opt/jdk")));
     }
 }

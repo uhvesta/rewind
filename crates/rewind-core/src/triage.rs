@@ -165,6 +165,23 @@ fn has_state_leak_failure(rec: &RunRecord) -> bool {
     contains_ci_any(&f.kind, PATTERNS) || contains_ci_any(&f.message, PATTERNS)
 }
 
+/// Whether the run recorded the target itself failing, from the per-test `ASSERTION_ENTRY` events
+/// (detail = assertion failure class, empty = pass): `Some(true)` the target failed, `Some(false)`
+/// the target was observed passing, `None` the run recorded no outcome for the target (unknown;
+/// e.g. no per-test events, or a non-assertion failure that emits none).
+fn victim_failed_in_run(run: &TriageRunObservation, target: &str) -> Option<bool> {
+    let mut seen_pass = false;
+    for e in run.events.iter().filter(|e| e.op == "ASSERTION_ENTRY") {
+        if crate::repro::test_id_matches_victim(&e.res, target) {
+            if !e.detail.trim().is_empty() {
+                return Some(true);
+            }
+            seen_pass = true;
+        }
+    }
+    seen_pass.then_some(false)
+}
+
 fn is_external_or_network_io_failure(rec: &RunRecord, stdout: &str, stderr: &str) -> bool {
     if rec.fail_on_external_io {
         return true;
@@ -260,6 +277,122 @@ fn collect_signatures(
         .map(|(s, t)| (s.as_str(), t.as_str()))
         .collect();
     classify_failure_signatures(&refs, project_dir)
+}
+
+/// A JVM run whose target class could not be loaded during setup (`ClassNotFoundException` /
+/// `NoClassDefFoundError` naming the target class): the test never ran because the class is not
+/// on the resolved classpath. Shared by `triage`, `check`, and `why-no-repro` so the wording and
+/// the remedies cannot drift.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClassNotFoundTarget {
+    /// Fully-qualified target class (the part of the target before `#`).
+    pub class_name: String,
+    /// Exception type reported by the setup blocker.
+    pub exception_type: String,
+    /// Number of `-cp` entries in the worker command line, when it is visible there.
+    pub classpath_entries: Option<usize>,
+}
+
+/// Detect a setup-phase class-not-found blocker for the run's own target class.
+pub fn class_not_found_target(rec: &RunRecord) -> Option<ClassNotFoundTarget> {
+    if rec.runtime != RuntimeKind::Jvm || classify_outcome(rec) != OutcomeClass::TargetNotReached {
+        return None;
+    }
+    let blocker = rec.first_blocker.as_ref()?;
+    if !blocker.phase.eq_ignore_ascii_case("setup") {
+        return None;
+    }
+    let exception_type = blocker.exception_type.as_deref()?.trim();
+    if !(exception_type.ends_with("ClassNotFoundException")
+        || exception_type.ends_with("NoClassDefFoundError"))
+    {
+        return None;
+    }
+    let class_name = rec.target.split('#').next().unwrap_or("").trim();
+    if class_name.is_empty() {
+        return None;
+    }
+    let names_target = |s: &str| {
+        let s = s.trim();
+        let s = s.rsplit_once(": ").map_or(s, |(_, tail)| tail).trim();
+        s.replace('/', ".") == class_name
+    };
+    let named = blocker.class_name.as_deref().is_some_and(names_target)
+        || names_target(&blocker.message);
+    if !named {
+        return None;
+    }
+    let classpath_entries = rec
+        .command
+        .iter()
+        .position(|a| a == "-cp" || a == "-classpath" || a == "--class-path")
+        .and_then(|i| rec.command.get(i + 1))
+        .filter(|cp| !cp.starts_with('@'))
+        .map(|cp| std::env::split_paths(cp).filter(|p| !p.as_os_str().is_empty()).count());
+    Some(ClassNotFoundTarget {
+        class_name: class_name.to_string(),
+        exception_type: exception_type.to_string(),
+        classpath_entries,
+    })
+}
+
+/// Batch form of [`class_not_found_target`]: `Some` only when no run in `records` reached the
+/// target as a valid pass/failure and at least one run has the class-not-found setup blocker.
+pub fn batch_class_not_found_target(records: &[RunRecord]) -> Option<ClassNotFoundTarget> {
+    if OutcomeBreakdown::from_records(records).valid_runs() > 0 {
+        return None;
+    }
+    records.iter().find_map(class_not_found_target)
+}
+
+impl ClassNotFoundTarget {
+    /// One-line statement of the problem, e.g. for a `hint:` line.
+    pub fn hint(&self) -> String {
+        let entries = match self.classpath_entries {
+            Some(n) => format!("{n} classpath entries; "),
+            None => String::new(),
+        };
+        format!(
+            "target class {} is not on the resolved classpath ({entries}{} during setup, the test never ran)",
+            self.class_name, self.exception_type
+        )
+    }
+
+    /// Remedies that fix the classpath, ending with a triage re-run. `target_arg` is the target
+    /// as it should appear on a command line (already shell-quoted by the caller if needed).
+    pub fn remedies(&self, target_arg: &str, project_dir: &Path) -> Vec<String> {
+        let has = |name: &str| project_dir.join(name).is_file();
+        let gradle = has("gradlew")
+            || ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
+                .iter()
+                .any(|f| has(f));
+        let maven = has("pom.xml");
+        let cls = &self.class_name;
+        let mut out = Vec::new();
+        if gradle {
+            let gw = if has("gradlew") { "./gradlew" } else { "gradle" };
+            out.push(format!("{gw} testClasses (compile the test classes so {cls} exists)"));
+        }
+        if maven {
+            let mvn = if has("mvnw") { "./mvnw" } else { "mvn" };
+            out.push(format!("{mvn} test-compile (compile the test classes so {cls} exists)"));
+        }
+        if !gradle && !maven {
+            out.push(format!(
+                "Compile the test classes so {cls} exists (e.g. ./gradlew testClasses or mvn test-compile), and check the class name for typos"
+            ));
+        }
+        if gradle || !maven {
+            out.push(format!(
+                "rewind check --gradle-task :<module>:test -- {target_arg} (multi-project Gradle build: select the module that contains {cls})"
+            ));
+        }
+        out.push(format!(
+            "rewind check --cp <classpath> --junit -- {target_arg} (or pass a classpath that contains {cls})"
+        ));
+        out.push(format!("rewind triage -- {target_arg}"));
+        out
+    }
 }
 
 /// Pure, deterministic triage classifier over captured run observations and logs.
@@ -383,8 +516,60 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
         };
     }
 
-    // 2) OrderDependency: isolated pass vs suite fail, --test-order-seed disagreement, or state-leak signal.
-    let isolated_pass_suite_fail = obs
+    // 1b) HarnessError: the target class never loaded (not on the resolved classpath). Only when no
+    // inspected run reached the target, so a class that loads in some probe is not misreported.
+    let any_valid = all_runs.iter().any(|r| {
+        matches!(
+            classify_outcome(&r.record),
+            OutcomeClass::TargetPass | OutcomeClass::TargetFailure
+        )
+    });
+    if let Some((cnf_run, cnf)) = (!any_valid)
+        .then(|| {
+            all_runs
+                .iter()
+                .find_map(|r| class_not_found_target(&r.record).map(|c| (*r, c)))
+        })
+        .flatten()
+    {
+        diagnostics.push(format!(
+            "run {} never reached the target: first blocker phase=setup exception={} class={}",
+            cnf_run.record.run_id, cnf.exception_type, cnf.class_name
+        ));
+        diagnostics.push(cnf.hint());
+        for cmd in cnf.remedies(&obs.target, &obs.project_dir) {
+            push_unique(&mut next_commands, cmd);
+        }
+        return TriageReport {
+            category: TriageCategory::HarnessError,
+            target: obs.target.clone(),
+            summary: format!(
+                "Target class {} is not on the resolved classpath ({}): the test never ran. Compile the test classes or fix the classpath/module selection.",
+                cnf.class_name, cnf.exception_type
+            ),
+            runs_executed: obs.runs_executed,
+            order_dependent: false,
+            zero_steps,
+            unmanaged_threads_observed,
+            unmanaged_thread_names,
+            isolated_status,
+            isolated_run_id,
+            failing_run_id,
+            signatures,
+            recommended_verify_seeds: 0,
+            diagnostics,
+            next_commands,
+        };
+    }
+
+    // 2) OrderDependency: isolated pass vs a suite failure of the victim itself, or
+    // --test-order-seed disagreement. A state-leak signal alone, or a suite failure of another test,
+    // is only a hint (diagnostic + bisect-order pointer), never order dependency of the victim.
+    let suite_victim_failed = obs
+        .suite_run
+        .as_ref()
+        .map(|r| victim_failed_in_run(r, &obs.target));
+    let suite_failed_raw = obs
         .isolated_run
         .as_ref()
         .is_some_and(|r| r.record.status.is_pass())
@@ -392,6 +577,14 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
             .suite_run
             .as_ref()
             .is_some_and(|r| r.record.status.is_test_failure());
+    // `None`: the suite run recorded no per-test outcomes (victim identity unknown), kept as before.
+    let isolated_pass_suite_fail = suite_failed_raw && suite_victim_failed != Some(Some(false));
+    if suite_failed_raw && !isolated_pass_suite_fail {
+        diagnostics.push(format!(
+            "suite run failed while the isolated run passed, but the failing test in the suite was not '{}' (not order pollution of the victim)",
+            obs.target
+        ));
+    }
 
     let order_seed_disagreed = if !obs.order_runs.is_empty() {
         let mut any_pass = obs
@@ -431,7 +624,28 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
         diagnostics
             .push("Brittle test fails alone but passes after a suite state setter".to_string());
     }
-    if brittle || isolated_pass_suite_fail || order_seed_disagreed || state_leak_matched {
+    let order_bisect_cmd = if !obs.suite_tests.is_empty() {
+        format!("rewind bisect-order -- {}", obs.suite_tests.join(" "))
+    } else if let Some(suite) = &obs.suite_target {
+        if suite != &obs.target {
+            format!("rewind bisect-order -- {suite} {}", obs.target)
+        } else {
+            format!("rewind bisect-order -- {suite}")
+        }
+    } else {
+        format!("rewind bisect-order -- {}", obs.target)
+    };
+    let order_confirmed = brittle || isolated_pass_suite_fail || order_seed_disagreed;
+    if !order_confirmed && (state_leak_matched || suite_failed_raw) {
+        if state_leak_matched {
+            diagnostics.push(
+                "failure metadata or logs matched state_leak / static_mutation / order_dependent_state_leak (hint only: order dependence of the target was not observed)"
+                    .to_string(),
+            );
+        }
+        push_unique(&mut next_commands, order_bisect_cmd.clone());
+    }
+    if order_confirmed {
         if isolated_pass_suite_fail {
             diagnostics.push(
                 "isolated run passed while suite run failed, indicating cross-test order pollution"
@@ -451,18 +665,7 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
             );
         }
 
-        let bisect_cmd = if !obs.suite_tests.is_empty() {
-            format!("rewind bisect-order -- {}", obs.suite_tests.join(" "))
-        } else if let Some(suite) = &obs.suite_target {
-            if suite != &obs.target {
-                format!("rewind bisect-order -- {suite} {}", obs.target)
-            } else {
-                format!("rewind bisect-order -- {suite}")
-            }
-        } else {
-            format!("rewind bisect-order -- {}", obs.target)
-        };
-        push_unique(&mut next_commands, bisect_cmd);
+        push_unique(&mut next_commands, order_bisect_cmd);
         if let Some(fid) = &failing_run_id {
             push_unique(&mut next_commands, format!("rewind where {fid}"));
         }
@@ -694,17 +897,22 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
             &mut next_commands,
             format!("rewind audit-blindspots -- {}", obs.target),
         );
+        // `--preempt-on` is a Python-only (rewindpy) flag; never suggest it for a JVM target.
+        let python = all_runs
+            .iter()
+            .any(|r| r.record.runtime == RuntimeKind::Python);
+        let preempt = if python { " --preempt-on line" } else { "" };
         push_unique(
             &mut next_commands,
-            format!(
-                "rewind check --fail-on-unmanaged --preempt-on line -- {}",
-                obs.target
-            ),
+            format!("rewind check --fail-on-unmanaged{preempt} -- {}", obs.target),
         );
         push_unique(
             &mut next_commands,
-            "Verify -javaagent instrumentation and --preempt-on line cover all worker threads"
-                .to_string(),
+            if python {
+                "Verify --preempt-on line covers all worker threads".to_string()
+            } else {
+                "Verify -javaagent instrumentation covers all worker threads".to_string()
+            },
         );
 
         return TriageReport {
@@ -848,7 +1056,9 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
             .record
             .failure
             .as_ref()
-            .is_some_and(|f| is_concurrency_failure_kind(&f.kind));
+            .is_some_and(|f| is_concurrency_failure_kind(&f.kind))
+            // Suspected timing margin under step-cost dilation is a tag, not a failure kind.
+            || fail_obs.record.perturbation_kind.as_deref() == Some("step_cost");
 
         if has_overlap || is_conc_status || is_conc_kind || schedule_flipped {
             let rec_seeds = compute_prior_recommended_seeds(&obs.target, &obs.prior_runs);
@@ -1684,6 +1894,211 @@ exit 2
             .next_commands
             .iter()
             .any(|c| c.contains("-javaagent") || c.contains("--preempt-on line")));
+    }
+
+    fn class_not_found_record(run_id: &str, target: &str, exception: &str, msg: &str) -> RunRecord {
+        let mut rec = dummy_record(run_id, target, RunStatus::Fail, 0);
+        rec.runtime = RuntimeKind::Jvm;
+        rec.command = vec![
+            "java".to_string(),
+            "-cp".to_string(),
+            "/w/.:/w/agent.jar".to_string(),
+            "dev.rewind.agent.RewindRunner".to_string(),
+        ];
+        rec.target_reached = Some(false);
+        rec.first_blocker = Some(crate::schema::BlockerInfo {
+            phase: "setup".to_string(),
+            class_name: Some(msg.to_string()),
+            exception_type: Some(exception.to_string()),
+            message: msg.to_string(),
+            stack_top: None,
+        });
+        rec
+    }
+
+    fn single_run_obs(rec: RunRecord, project_dir: &Path) -> TriageObservations {
+        TriageObservations {
+            target: rec.target.clone(),
+            suite_target: None,
+            suite_tests: Vec::new(),
+            project_dir: project_dir.to_path_buf(),
+            runs_executed: 1,
+            isolated_run: Some(TriageRunObservation {
+                record: rec,
+                events: Vec::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            suite_run: None,
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: None,
+            prior_runs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn class_not_found_target_helper_matches_only_the_target_class_setup_blocker() {
+        let rec = class_not_found_record(
+            "r1",
+            "com.example.NopeTest#x",
+            "java.lang.ClassNotFoundException",
+            "com.example.NopeTest",
+        );
+        assert_eq!(classify_outcome(&rec), OutcomeClass::TargetNotReached);
+        let cnf = class_not_found_target(&rec).expect("class-not-found detected");
+        assert_eq!(cnf.class_name, "com.example.NopeTest");
+        assert_eq!(cnf.classpath_entries, Some(2));
+        assert!(cnf
+            .hint()
+            .starts_with("target class com.example.NopeTest is not on the resolved classpath (2 classpath entries;"));
+
+        // NoClassDefFoundError with a slash-separated internal name also names the target.
+        let ncdf = class_not_found_record(
+            "r2",
+            "com.example.NopeTest#x",
+            "java.lang.NoClassDefFoundError",
+            "com/example/NopeTest",
+        );
+        assert!(class_not_found_target(&ncdf).is_some());
+
+        // A missing dependency class (not the target) is not this case.
+        let dep = class_not_found_record(
+            "r3",
+            "com.example.NopeTest#x",
+            "java.lang.NoClassDefFoundError",
+            "org/apache/Dep",
+        );
+        assert!(class_not_found_target(&dep).is_none());
+
+        // Python runs never match.
+        let mut py = rec.clone();
+        py.runtime = RuntimeKind::Python;
+        assert!(class_not_found_target(&py).is_none());
+
+        // Remedies: generic compile line, --gradle-task, --cp, then triage last.
+        let dir = tempdir().unwrap();
+        let generic = cnf.remedies("com.example.NopeTest#x", dir.path());
+        assert!(generic[0].contains("Compile the test classes"));
+        assert!(generic.iter().any(|c| c.contains("--gradle-task :<module>:test")));
+        assert!(generic.iter().any(|c| c.contains("--cp <classpath> --junit")));
+        assert_eq!(generic.last().unwrap(), "rewind triage -- com.example.NopeTest#x");
+
+        fs::write(dir.path().join("gradlew"), "").unwrap();
+        let gradle = cnf.remedies("T#x", dir.path());
+        assert!(gradle[0].starts_with("./gradlew testClasses"));
+
+        let mvn_dir = tempdir().unwrap();
+        fs::write(mvn_dir.path().join("pom.xml"), "").unwrap();
+        let mvn = cnf.remedies("T#x", mvn_dir.path());
+        assert!(mvn[0].starts_with("mvn test-compile"));
+        assert!(!mvn.iter().any(|c| c.contains("--gradle-task")));
+    }
+
+    #[test]
+    fn triage_class_not_found_target_is_harness_error_with_compile_pointers() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("gradlew"), "").unwrap();
+        let rec = class_not_found_record(
+            "run_cnf",
+            "com.example.NopeTest#x",
+            "java.lang.ClassNotFoundException",
+            "com.example.NopeTest",
+        );
+        let report = classify_triage_observations(&single_run_obs(rec, dir.path()));
+        assert_eq!(report.category, TriageCategory::HarnessError);
+        assert!(
+            report
+                .summary
+                .contains("Target class com.example.NopeTest is not on the resolved classpath"),
+            "{}",
+            report.summary
+        );
+        assert!(report.next_commands[0].starts_with("./gradlew testClasses"));
+        assert!(report.next_commands.iter().any(|c| c.contains("--gradle-task")));
+        assert!(report.next_commands.iter().any(|c| c.contains("--cp <classpath> --junit")));
+        assert_eq!(
+            report.next_commands.last().unwrap(),
+            "rewind triage -- com.example.NopeTest#x"
+        );
+        assert!(!report.next_commands.iter().any(|c| c.contains("audit-blindspots")
+            || c.contains("--fail-on-unmanaged")
+            || c.contains("--preempt-on")));
+    }
+
+    #[test]
+    fn triage_state_leak_signature_alone_is_a_hint_not_order_dependency() {
+        let dir = tempdir().unwrap();
+        let target = "com.example.LeakTest#x";
+        let mut rec = dummy_record("iso_leak", target, RunStatus::Fail, 3);
+        rec.failure = Some(crate::schema::FailureInfo {
+            kind: "assertion".to_string(),
+            message: "static mutation detected in com.example.Registry".to_string(),
+            step: Some(2),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let report = classify_triage_observations(&single_run_obs(rec, dir.path()));
+        assert_ne!(report.category, TriageCategory::OrderDependency);
+        assert!(!report.order_dependent);
+        assert!(report.diagnostics.iter().any(|d| d.contains("state_leak")));
+        assert!(report.next_commands.iter().any(|c| c.starts_with("rewind bisect-order")));
+    }
+
+    #[test]
+    fn triage_suite_failure_of_another_test_is_not_victim_order_dependency() {
+        let dir = tempdir().unwrap();
+        let target = "com.example.VictimTest#v";
+        let assertion = |res: &str, detail: &str| CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "T0".to_string(),
+            kind: EventKind::Step,
+            op: "ASSERTION_ENTRY".to_string(),
+            loc: String::new(),
+            res: res.to_string(),
+            detail: detail.to_string(),
+        };
+        let mut obs = single_run_obs(dummy_record("iso", target, RunStatus::Pass, 3), dir.path());
+        obs.suite_target = Some("com.example.OtherTest#o com.example.VictimTest#v".to_string());
+        obs.runs_executed = 2;
+        obs.suite_run = Some(TriageRunObservation {
+            record: dummy_record("suite", "com.example.OtherTest#o com.example.VictimTest#v", RunStatus::Fail, 3),
+            events: vec![
+                assertion("com.example.OtherTest#o", "java.lang.AssertionError"),
+                assertion(target, ""),
+            ],
+            stdout: String::new(),
+            stderr: String::new(),
+            entropy_reads: 0,
+        });
+        let report = classify_triage_observations(&obs);
+        assert!(!report.order_dependent, "{report:?}");
+        assert_ne!(report.category, TriageCategory::OrderDependency);
+
+        // The same suite run where the victim itself failed is order dependency.
+        obs.suite_run.as_mut().unwrap().events = vec![
+            assertion("com.example.OtherTest#o", ""),
+            assertion(target, "java.lang.AssertionError"),
+        ];
+        let report = classify_triage_observations(&obs);
+        assert!(report.order_dependent);
+        assert_eq!(report.category, TriageCategory::OrderDependency);
+    }
+
+    #[test]
+    fn triage_outside_boundary_jvm_never_suggests_python_preempt_on() {
+        let dir = tempdir().unwrap();
+        let mut rec = dummy_record("run_jvm_zero", "com.example.ZeroTest#x", RunStatus::Pass, 0);
+        rec.runtime = RuntimeKind::Jvm;
+        let report = classify_triage_observations(&single_run_obs(rec, dir.path()));
+        assert_eq!(report.category, TriageCategory::OutsideManagedBoundary);
+        assert!(report.next_commands.iter().any(|c| c.contains("--fail-on-unmanaged")));
+        assert!(!report.next_commands.iter().any(|c| c.contains("--preempt-on")));
     }
 
     #[test]

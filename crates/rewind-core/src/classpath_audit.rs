@@ -1,5 +1,5 @@
 use crate::artifact_diff::read_zip_entries_with_data;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -340,77 +340,129 @@ fn should_skip_resource(norm_path: &str, include_metadata: bool) -> bool {
     !include_metadata && is_benign_metadata_resource(norm_path)
 }
 
-fn scan_classpath(
-    entries: &[PathBuf],
-    include_metadata: bool,
-) -> Result<BTreeMap<String, Vec<ScannedCopy>>> {
-    let mut index: BTreeMap<String, Vec<ScannedCopy>> = BTreeMap::new();
+/// Why a classpath entry contributed nothing to the audit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryProblemKind {
+    /// The path does not exist.
+    Missing,
+    /// The path exists but could not be read or parsed (corrupt/truncated archive, permission
+    /// error, a regular file that is not a JAR/ZIP).
+    Unreadable,
+}
 
-    for (cp_idx, entry) in entries.iter().enumerate() {
-        if !entry.exists() {
-            continue;
+/// A classpath entry that could not be scanned. Never silently dropped: it makes the audit
+/// incomplete.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClasspathEntryProblem {
+    pub classpath_index: usize,
+    pub classpath_entry: String,
+    pub problem: EntryProblemKind,
+    pub reason: String,
+}
+
+const NOT_AN_ARCHIVE: &str = "not a directory or JAR/ZIP archive";
+
+struct ClasspathScan {
+    index: BTreeMap<String, Vec<ScannedCopy>>,
+    readable_entries: usize,
+    problems: Vec<ClasspathEntryProblem>,
+}
+
+/// Scan one classpath entry; `Err` carries the problem without aborting the whole audit.
+fn scan_entry(
+    entry: &Path,
+    include_metadata: bool,
+) -> std::result::Result<Vec<(String, String, Vec<u8>)>, (EntryProblemKind, String)> {
+    let unreadable = |e: &dyn std::fmt::Display| (EntryProblemKind::Unreadable, e.to_string());
+    let meta = match fs::metadata(entry) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err((EntryProblemKind::Missing, "does not exist".to_string()))
         }
-        let cp_label = entry.to_string_lossy().into_owned();
-        if entry.is_dir() {
-            let mut files: Vec<(String, PathBuf)> = Vec::new();
-            for item in WalkDir::new(entry).follow_links(false) {
-                let item = item.with_context(|| {
-                    format!("failed walking classpath directory '{}'", entry.display())
-                })?;
-                if !item.file_type().is_file() {
-                    continue;
-                }
-                let rel = item.path().strip_prefix(entry).with_context(|| {
-                    format!("failed stripping prefix '{}'", entry.display())
-                })?;
-                let norm = rel.to_string_lossy().replace('\\', "/");
-                if should_skip_resource(&norm, include_metadata) {
-                    continue;
-                }
-                files.push((norm, item.path().to_path_buf()));
-            }
-            files.sort_by(|a, b| a.0.cmp(&b.0));
-            for (norm, full_path) in files {
-                let bytes = fs::read(&full_path).with_context(|| {
-                    format!("failed to read classpath file '{}'", full_path.display())
-                })?;
-                let sha256 = sha256_prefixed(&bytes);
-                index.entry(norm).or_default().push(ScannedCopy {
-                    classpath_index: cp_idx,
-                    classpath_entry: cp_label.clone(),
-                    sha256,
-                    bytes,
-                });
-            }
-        } else if entry.is_file() {
-            let raw = fs::read(entry)
-                .with_context(|| format!("failed to read classpath archive '{}'", entry.display()))?;
-            if !is_archive_candidate(entry, &raw) {
+        Err(e) => return Err(unreadable(&e)),
+    };
+    let mut out = Vec::new();
+    if meta.is_dir() {
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        for item in WalkDir::new(entry).follow_links(false) {
+            let item = item.map_err(|e| unreadable(&format!("failed walking directory: {e}")))?;
+            if !item.file_type().is_file() {
                 continue;
             }
-            let zip_entries = read_zip_entries_with_data(&raw).with_context(|| {
-                format!("failed to parse classpath archive '{}'", entry.display())
-            })?;
-            let mut seen_in_jar = BTreeSet::new();
-            for (info, data) in zip_entries {
-                let norm = info.name.replace('\\', "/");
-                if should_skip_resource(&norm, include_metadata) || !seen_in_jar.insert(norm.clone()) {
-                    continue;
-                }
-                let sha256 = info
-                    .content_sha256
-                    .unwrap_or_else(|| sha256_prefixed(&data));
-                index.entry(norm).or_default().push(ScannedCopy {
-                    classpath_index: cp_idx,
-                    classpath_entry: cp_label.clone(),
-                    sha256,
-                    bytes: data,
-                });
+            let Ok(rel) = item.path().strip_prefix(entry) else {
+                continue;
+            };
+            let norm = rel.to_string_lossy().replace('\\', "/");
+            if should_skip_resource(&norm, include_metadata) {
+                continue;
             }
+            files.push((norm, item.path().to_path_buf()));
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (norm, full_path) in files {
+            let bytes = fs::read(&full_path).map_err(|e| {
+                unreadable(&format!("failed to read '{}': {e}", full_path.display()))
+            })?;
+            let sha256 = sha256_prefixed(&bytes);
+            out.push((norm, sha256, bytes));
+        }
+    } else {
+        let raw = fs::read(entry).map_err(|e| unreadable(&e))?;
+        if !is_archive_candidate(entry, &raw) {
+            return Err(unreadable(&NOT_AN_ARCHIVE));
+        }
+        let zip_entries = read_zip_entries_with_data(&raw)
+            .map_err(|e| unreadable(&format!("corrupt or truncated archive: {e:#}")))?;
+        let mut seen_in_jar = BTreeSet::new();
+        for (info, data) in zip_entries {
+            let norm = info.name.replace('\\', "/");
+            if should_skip_resource(&norm, include_metadata) || !seen_in_jar.insert(norm.clone()) {
+                continue;
+            }
+            let sha256 = info
+                .content_sha256
+                .unwrap_or_else(|| sha256_prefixed(&data));
+            out.push((norm, sha256, data));
+        }
+    }
+    Ok(out)
+}
+
+fn scan_classpath(entries: &[PathBuf], include_metadata: bool) -> ClasspathScan {
+    let mut index: BTreeMap<String, Vec<ScannedCopy>> = BTreeMap::new();
+    let mut readable_entries = 0usize;
+    let mut problems = Vec::new();
+
+    for (cp_idx, entry) in entries.iter().enumerate() {
+        let cp_label = entry.to_string_lossy().into_owned();
+        match scan_entry(entry, include_metadata) {
+            Ok(files) => {
+                readable_entries += 1;
+                for (norm, sha256, bytes) in files {
+                    index.entry(norm).or_default().push(ScannedCopy {
+                        classpath_index: cp_idx,
+                        classpath_entry: cp_label.clone(),
+                        sha256,
+                        bytes,
+                    });
+                }
+            }
+            Err((problem, reason)) => problems.push(ClasspathEntryProblem {
+                classpath_index: cp_idx,
+                classpath_entry: cp_label,
+                problem,
+                reason,
+            }),
         }
     }
 
-    Ok(index)
+    ClasspathScan {
+        index,
+        readable_entries,
+        problems,
+    }
 }
 
 fn member_sets(parsed: &ParsedClassFile) -> (BTreeSet<String>, BTreeSet<String>) {
@@ -511,8 +563,16 @@ pub fn detect_classpath_duplicates_with_options(
     entries: &[PathBuf],
     include_metadata: bool,
 ) -> Result<Vec<ClasspathDuplicate>> {
-    let index = scan_classpath(entries, include_metadata)?;
-    Ok(duplicates_from_index(&index))
+    let scan = scan_classpath(entries, include_metadata);
+    // Missing entries are tolerated here (JVM semantics); an unreadable archive is an error.
+    if let Some(p) = scan
+        .problems
+        .iter()
+        .find(|p| p.problem == EntryProblemKind::Unreadable && p.reason != NOT_AN_ARCHIVE)
+    {
+        bail!("classpath entry '{}' is unreadable: {}", p.classpath_entry, p.reason);
+    }
+    Ok(duplicates_from_index(&scan.index))
 }
 
 /// Scan classpath JARs/ZIPs and directories and report duplicate `.class` files and non-metadata resources.
@@ -799,10 +859,214 @@ pub struct LinkageResolution {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClasspathAuditReport {
+    /// Number of classpath entries given (readable or not).
     pub entries_scanned: usize,
     pub resources_indexed: usize,
+    /// Every per-resource duplicate record (identical, byte-different, and ABI-different).
     pub duplicates: Vec<ClasspathDuplicate>,
     pub resolutions: Vec<LinkageResolution>,
+    /// The classpath entries in order, as audited.
+    #[serde(default)]
+    pub classpath_entries: Vec<String>,
+    /// Entries that were scanned successfully.
+    #[serde(default)]
+    pub readable_entries: usize,
+    /// Entries that do not exist.
+    #[serde(default)]
+    pub missing_entries: usize,
+    /// Entries that exist but could not be read or parsed.
+    #[serde(default)]
+    pub unreadable_entries: usize,
+    /// True when any entry is missing or unreadable: the audit did not see the whole classpath.
+    #[serde(default)]
+    pub incomplete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entry_problems: Vec<ClasspathEntryProblem>,
+    /// Duplicates aggregated per (winner entry, shadowed entry) pair, most severe first.
+    #[serde(default)]
+    pub duplicate_pairs: Vec<DuplicatePairSummary>,
+    /// Duplicate `.class` files whose shadowed copy has a different member ABI than the winner.
+    #[serde(default)]
+    pub conflicting_duplicates: usize,
+    /// Duplicates whose bytes are identical to the winner's (not linkage conflicts).
+    #[serde(default)]
+    pub identical_duplicates: usize,
+    /// How the classpath was obtained (set by the CLI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classpath_source: Option<ClasspathSource>,
+    /// Overall verdict (set by the CLI; depends on `--allow-missing`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<ClasspathAuditVerdict>,
+    /// Concrete remediation hints derived from the conflicts found.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fix_hints: Vec<String>,
+}
+
+/// Maximum number of sample resource names kept per duplicate pair; the counts are always exact.
+pub const DUPLICATE_PAIR_SAMPLE_LIMIT: usize = 5;
+
+/// Duplicates aggregated for one (winner entry, shadowed entry) pair.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicatePairSummary {
+    pub winner_index: usize,
+    pub winner_entry: String,
+    pub shadowed_index: usize,
+    pub shadowed_entry: String,
+    /// Resources (classes and other files) present in both entries.
+    pub duplicates: usize,
+    /// Of those, `.class` files.
+    pub classes: usize,
+    /// Duplicates with identical bytes (not linkage conflicts).
+    pub identical_duplicates: usize,
+    /// `.class` duplicates whose bytes differ.
+    pub classes_differ: usize,
+    /// `.class` duplicates with missing/extra members versus the winner (linkage conflicts).
+    pub abi_differ: usize,
+    /// Non-class resources whose bytes differ.
+    pub resources_differ: usize,
+    /// First `DUPLICATE_PAIR_SAMPLE_LIMIT` ABI-different class paths (of `abi_differ`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub abi_conflict_samples: Vec<String>,
+    /// First `DUPLICATE_PAIR_SAMPLE_LIMIT` byte-different resources without an ABI difference.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub differing_samples: Vec<String>,
+}
+
+/// Where the audited classpath came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClasspathSourceKind {
+    /// `--cp` given by the user.
+    Explicit,
+    /// The resolved `Test` task runtime classpath cached by an earlier Gradle probe
+    /// (`.rewind-rt/cache/classpath/*.json`, written by `rewind check`).
+    CachedGradleProbe,
+    /// Heuristic discovery from build output directories, not the resolved runtime classpath.
+    HeuristicDiscovery,
+}
+
+/// How the classpath was obtained, with caveats.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClasspathSource {
+    pub kind: ClasspathSourceKind,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Overall audit verdict. Exit codes: clean 0, conflict 1, incomplete/unusable 2.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClasspathAuditVerdict {
+    /// No ABI-conflicting duplicate and no failed resolution.
+    Clean,
+    /// An ABI-conflicting duplicate, or a query proving shadowing/absence.
+    Conflict,
+    /// Some entries missing/unreadable and `--allow-missing` not given.
+    Incomplete,
+    /// No readable classpath entry at all: nothing was audited.
+    Unusable,
+}
+
+impl ClasspathAuditVerdict {
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::Clean => 0,
+            Self::Conflict => 1,
+            Self::Incomplete | Self::Unusable => 2,
+        }
+    }
+}
+
+impl LinkageResolution {
+    /// True when the resolution proves a problem: the class is absent, or the winning copy
+    /// lacks the member.
+    pub fn proves_problem(&self) -> bool {
+        !self.class_found || self.winner_has_member == Some(false)
+    }
+}
+
+impl ClasspathAuditReport {
+    /// Compute the verdict; `allow_missing` accepts a partial audit when some entries are readable.
+    pub fn compute_verdict(&self, allow_missing: bool) -> ClasspathAuditVerdict {
+        if self.readable_entries == 0 {
+            ClasspathAuditVerdict::Unusable
+        } else if self.incomplete && !allow_missing {
+            ClasspathAuditVerdict::Incomplete
+        } else if self.conflicting_duplicates > 0
+            || self.resolutions.iter().any(LinkageResolution::proves_problem)
+        {
+            ClasspathAuditVerdict::Conflict
+        } else {
+            ClasspathAuditVerdict::Clean
+        }
+    }
+}
+
+/// Aggregate duplicates per (winner, shadowed) pair, most severe pair first.
+pub fn summarize_duplicate_pairs(duplicates: &[ClasspathDuplicate]) -> Vec<DuplicatePairSummary> {
+    let mut pairs: BTreeMap<(usize, usize), DuplicatePairSummary> = BTreeMap::new();
+    for dup in duplicates {
+        for shadowed in &dup.shadowed {
+            let pair = pairs
+                .entry((dup.winner.classpath_index, shadowed.classpath_index))
+                .or_insert_with(|| DuplicatePairSummary {
+                    winner_index: dup.winner.classpath_index,
+                    winner_entry: dup.winner.classpath_entry.clone(),
+                    shadowed_index: shadowed.classpath_index,
+                    shadowed_entry: shadowed.classpath_entry.clone(),
+                    duplicates: 0,
+                    classes: 0,
+                    identical_duplicates: 0,
+                    classes_differ: 0,
+                    abi_differ: 0,
+                    resources_differ: 0,
+                    abi_conflict_samples: Vec::new(),
+                    differing_samples: Vec::new(),
+                });
+            pair.duplicates += 1;
+            if dup.is_class {
+                pair.classes += 1;
+            }
+            if shadowed.sha256 == dup.winner.sha256 {
+                pair.identical_duplicates += 1;
+                continue;
+            }
+            let abi_differs = dup.abi_diff.as_ref().is_some_and(|abi| {
+                abi.diffs
+                    .iter()
+                    .any(|d| d.classpath_entry == shadowed.classpath_entry)
+            });
+            if dup.is_class {
+                pair.classes_differ += 1;
+            } else {
+                pair.resources_differ += 1;
+            }
+            if abi_differs {
+                pair.abi_differ += 1;
+                if pair.abi_conflict_samples.len() < DUPLICATE_PAIR_SAMPLE_LIMIT {
+                    pair.abi_conflict_samples.push(dup.resource_path.clone());
+                }
+            } else if pair.differing_samples.len() < DUPLICATE_PAIR_SAMPLE_LIMIT {
+                pair.differing_samples.push(dup.resource_path.clone());
+            }
+        }
+    }
+    let mut out: Vec<DuplicatePairSummary> = pairs.into_values().collect();
+    out.sort_by(|a, b| {
+        b.abi_differ
+            .cmp(&a.abi_differ)
+            .then((b.classes_differ + b.resources_differ).cmp(&(a.classes_differ + a.resources_differ)))
+            .then(a.winner_index.cmp(&b.winner_index))
+            .then(a.shadowed_index.cmp(&b.shadowed_index))
+    });
+    out
 }
 
 fn match_member_in_class(
@@ -855,12 +1119,20 @@ fn resolve_query(
     query: LinkageQuery,
     index: &BTreeMap<String, Vec<ScannedCopy>>,
     entries_scanned: usize,
+    unscanned_entries: usize,
 ) -> LinkageResolution {
     let resource_path = format!("{}.class", query.class_name.replace('.', "/"));
     let Some(copies) = index.get(&resource_path) else {
+        let caveat = if unscanned_entries > 0 {
+            format!(
+                " {unscanned_entries} missing/unreadable entry/entries were NOT scanned; the class may be there."
+            )
+        } else {
+            String::new()
+        };
         return LinkageResolution {
             diagnosis: format!(
-                "Class '{}' not found on any of the {} scanned classpath entry/entries.",
+                "Class '{}' not found on any of the {} readable classpath entry/entries.{caveat}",
                 query.class_name, entries_scanned
             ),
             query,
@@ -981,7 +1253,11 @@ pub fn audit_classpath_with_options(
     queries: &[String],
     include_metadata: bool,
 ) -> Result<ClasspathAuditReport> {
-    let index = scan_classpath(entries, include_metadata)?;
+    let ClasspathScan {
+        index,
+        readable_entries,
+        problems,
+    } = scan_classpath(entries, include_metadata);
     let duplicates = duplicates_from_index(&index);
 
     let mut resolutions = Vec::new();
@@ -993,14 +1269,37 @@ pub fn audit_classpath_with_options(
             member_name: None,
             member_descriptor: None,
         });
-        resolutions.push(resolve_query(query, &index, entries.len()));
+        resolutions.push(resolve_query(query, &index, readable_entries, problems.len()));
     }
+
+    let duplicate_pairs = summarize_duplicate_pairs(&duplicates);
+    let conflicting_duplicates = duplicates
+        .iter()
+        .filter(|d| d.is_class && d.abi_diff.is_some())
+        .count();
+    let identical_duplicates = duplicate_pairs.iter().map(|p| p.identical_duplicates).sum();
+    let count = |kind| problems.iter().filter(|p| p.problem == kind).count();
 
     Ok(ClasspathAuditReport {
         entries_scanned: entries.len(),
         resources_indexed: index.len(),
         duplicates,
         resolutions,
+        classpath_entries: entries
+            .iter()
+            .map(|e| e.to_string_lossy().into_owned())
+            .collect(),
+        readable_entries,
+        missing_entries: count(EntryProblemKind::Missing),
+        unreadable_entries: count(EntryProblemKind::Unreadable),
+        incomplete: !problems.is_empty(),
+        entry_problems: problems,
+        duplicate_pairs,
+        conflicting_duplicates,
+        identical_duplicates,
+        classpath_source: None,
+        verdict: None,
+        fix_hints: Vec::new(),
     })
 }
 
@@ -1101,6 +1400,208 @@ pub fn discover_project_classpath(project_dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+const GRADLE_BUILD_FILES: &[&str] = &[
+    "settings.gradle",
+    "settings.gradle.kts",
+    "build.gradle",
+    "build.gradle.kts",
+    "gradle.properties",
+    "gradle/libs.versions.toml",
+];
+
+fn canonical_or_self(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// The subset of a cached Gradle probe record (`gradle::GradleTaskProbeMetadata`, snake_case JSON)
+/// that the audit needs. Decoded locally so older records without task/project fields still parse.
+#[derive(Clone, Debug, Default, Deserialize)]
+struct GradleTaskProbeMetadata {
+    #[serde(default)]
+    classpath: Vec<PathBuf>,
+    #[serde(default)]
+    task_path: Option<String>,
+    #[serde(default)]
+    project_dir: Option<PathBuf>,
+}
+
+fn parse_cached_probe_records(bytes: &[u8]) -> Vec<GradleTaskProbeMetadata> {
+    if let Ok(list) = serde_json::from_slice::<Vec<GradleTaskProbeMetadata>>(bytes) {
+        return list;
+    }
+    // Older cache entries hold a single record.
+    serde_json::from_slice::<GradleTaskProbeMetadata>(bytes)
+        .map(|r| vec![r])
+        .unwrap_or_default()
+}
+
+/// Look for a resolved `Test` task runtime classpath for `project_dir` cached by an earlier Gradle
+/// probe (`rewind check` writes `.rewind-rt/cache/classpath/<key>.json` at the Gradle root). Never
+/// launches Gradle. A cache older than any Gradle build file is ignored (recorded in `notes`).
+fn find_cached_gradle_probe(
+    project_dir: &Path,
+    notes: &mut Vec<String>,
+) -> Option<(GradleTaskProbeMetadata, PathBuf)> {
+    let project = canonical_or_self(project_dir);
+    for root in project.ancestors() {
+        let cache_dir = root.join(".rewind-rt/cache/classpath");
+        let Ok(read_dir) = fs::read_dir(&cache_dir) else {
+            continue;
+        };
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = read_dir
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p)))
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (written, file) in files {
+            let Ok(bytes) = fs::read(&file) else { continue };
+            let records = parse_cached_probe_records(&bytes);
+            let matching: Vec<_> = records
+                .into_iter()
+                .filter(|r| !r.classpath.is_empty())
+                .filter(|r| match &r.project_dir {
+                    Some(dir) => canonical_or_self(dir) == project,
+                    None => root == project,
+                })
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            let newer_build_file = [root, project.as_path()]
+                .iter()
+                .flat_map(|d| GRADLE_BUILD_FILES.iter().map(move |f| d.join(f)))
+                .find(|f| {
+                    fs::metadata(f)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|m| m > written)
+                });
+            if let Some(changed) = newer_build_file {
+                notes.push(format!(
+                    "ignored cached Gradle probe {} because {} changed after it was written",
+                    file.display(),
+                    changed.display()
+                ));
+                continue;
+            }
+            let is_test = |r: &GradleTaskProbeMetadata| {
+                r.task_path
+                    .as_deref()
+                    .is_some_and(|t| t == "test" || t.ends_with(":test"))
+            };
+            let mut matching = matching;
+            let pick = matching.iter().position(is_test).unwrap_or(0);
+            return Some((matching.swap_remove(pick), file));
+        }
+    }
+    None
+}
+
+/// Build-tool coordinates guessed from a classpath JAR path.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactCoordinates {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// `gradle` (from the Gradle module cache), `maven` (from `~/.m2/repository`), or `file_name`.
+    pub origin: String,
+}
+
+/// Derive `group:name:version` from a JAR path in the Gradle module cache
+/// (`files-2.1/<group>/<name>/<version>/<hash>/<file>`) or a Maven repository
+/// (`.m2/repository/<group path>/<name>/<version>/<file>`), else `name` and `version` from a
+/// `name-version.jar` file name. Directories and other files yield `None`.
+pub fn artifact_coordinates(entry: &str) -> Option<ArtifactCoordinates> {
+    let norm = entry.replace('\\', "/");
+    if !norm.to_ascii_lowercase().ends_with(".jar") {
+        return None;
+    }
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if let Some(pos) = parts.iter().position(|p| *p == "files-2.1") {
+        if parts.len() == pos + 6 {
+            return Some(ArtifactCoordinates {
+                group: Some(parts[pos + 1].to_string()),
+                name: parts[pos + 2].to_string(),
+                version: Some(parts[pos + 3].to_string()),
+                origin: "gradle".to_string(),
+            });
+        }
+    }
+    if let Some(pos) = parts
+        .windows(2)
+        .position(|w| w[0] == ".m2" && w[1] == "repository")
+    {
+        let rest = &parts[pos + 2..];
+        if rest.len() >= 4 {
+            let n = rest.len();
+            return Some(ArtifactCoordinates {
+                group: Some(rest[..n - 3].join(".")),
+                name: rest[n - 3].to_string(),
+                version: Some(rest[n - 2].to_string()),
+                origin: "maven".to_string(),
+            });
+        }
+    }
+    let file = parts.last()?;
+    let stem = &file[..file.len() - 4];
+    let bytes = stem.as_bytes();
+    let split = (1..bytes.len()).find(|&i| bytes[i - 1] == b'-' && bytes[i].is_ascii_digit());
+    let (name, version) = match split {
+        Some(i) => (&stem[..i - 1], Some(stem[i..].to_string())),
+        None => (stem, None),
+    };
+    Some(ArtifactCoordinates {
+        group: None,
+        name: name.to_string(),
+        version,
+        origin: "file_name".to_string(),
+    })
+}
+
+/// Resolve the classpath to audit for `project_dir` without launching a build tool: the cached
+/// resolved Gradle test runtime classpath when one exists and is current, else heuristic
+/// discovery from build output directories ([`discover_project_classpath`]).
+pub fn resolve_project_classpath(project_dir: &Path) -> (Vec<PathBuf>, ClasspathSource) {
+    let mut notes = Vec::new();
+    if let Some((probe, file)) = find_cached_gradle_probe(project_dir, &mut notes) {
+        let task = probe.task_path.clone();
+        return (
+            probe.classpath,
+            ClasspathSource {
+                kind: ClasspathSourceKind::CachedGradleProbe,
+                description: format!(
+                    "resolved runtime classpath of Gradle task {} cached by an earlier `rewind check` probe",
+                    task.as_deref().unwrap_or("<test>")
+                ),
+                cache_file: Some(file.to_string_lossy().into_owned()),
+                task_path: task,
+                notes,
+            },
+        );
+    }
+    notes.push(
+        "pass the real runtime classpath with --cp, or run `rewind check` in this Gradle project once to cache its resolved test runtime classpath"
+            .to_string(),
+    );
+    (
+        discover_project_classpath(project_dir),
+        ClasspathSource {
+            kind: ClasspathSourceKind::HeuristicDiscovery,
+            description: format!(
+                "heuristic discovery from build output directories under {} (build/classes, build/resources, build/libs, target, lib, libs), not the resolved runtime classpath",
+                project_dir.display()
+            ),
+            cache_file: None,
+            task_path: None,
+            notes,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1643,5 +2144,247 @@ mod tests {
 
         let all_report = audit_classpath_with_options(&entries, &[], true).unwrap();
         assert_eq!(all_report.duplicates.len(), 10);
+    }
+
+    fn api_class(methods: &[&str]) -> Vec<u8> {
+        let specs: Vec<MemberSpec<'_>> = methods
+            .iter()
+            .map(|m| MemberSpec {
+                access_flags: 0x0001,
+                name: m,
+                descriptor: "()V",
+            })
+            .collect();
+        build_minimal_class("com/acme/Api", "java/lang/Object", &[], &[], &specs, false)
+    }
+
+    #[test]
+    fn missing_entry_is_reported_and_makes_audit_incomplete() {
+        let dir = tempdir().unwrap();
+        let jar = dir.path().join("api-1.0.jar");
+        fs::write(&jar, build_stored_jar(&[("com/acme/Api.class", &api_class(&["a"]))])).unwrap();
+        let missing = dir.path().join("not-built/classes");
+        let entries = vec![jar.clone(), missing.clone()];
+
+        let report = audit_classpath(&entries, &[]).unwrap();
+        assert_eq!(report.entries_scanned, 2);
+        assert_eq!(report.readable_entries, 1);
+        assert_eq!(report.missing_entries, 1);
+        assert_eq!(report.unreadable_entries, 0);
+        assert!(report.incomplete);
+        assert_eq!(report.entry_problems.len(), 1);
+        assert_eq!(report.entry_problems[0].classpath_index, 1);
+        assert_eq!(report.entry_problems[0].problem, EntryProblemKind::Missing);
+        assert_eq!(
+            report.entry_problems[0].classpath_entry,
+            missing.to_string_lossy()
+        );
+        assert_eq!(report.compute_verdict(false), ClasspathAuditVerdict::Incomplete);
+        assert_eq!(report.compute_verdict(false).exit_code(), 2);
+        assert_eq!(report.compute_verdict(true), ClasspathAuditVerdict::Clean);
+
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["missingEntries"], 1);
+        assert_eq!(json["unreadableEntries"], 0);
+        assert_eq!(json["incomplete"], true);
+        assert_eq!(json["entryProblems"][0]["problem"], "missing");
+
+        // A class absent from the readable entries is not proven absent from the missing one.
+        let q = audit_classpath(&entries, &["java.lang.ClassNotFoundException: com.acme.Gone".into()])
+            .unwrap();
+        assert!(q.resolutions[0].diagnosis.contains("1 readable"));
+        assert!(q.resolutions[0].diagnosis.contains("NOT scanned"));
+    }
+
+    #[test]
+    fn all_entries_missing_is_unusable_even_with_allow_missing() {
+        let entries = vec![
+            PathBuf::from("/nonexistent/rewind-test/a.jar"),
+            PathBuf::from("/nonexistent/rewind-test/b.jar"),
+        ];
+        let report = audit_classpath(&entries, &[]).unwrap();
+        assert_eq!(report.readable_entries, 0);
+        assert_eq!(report.missing_entries, 2);
+        assert_eq!(report.resources_indexed, 0);
+        assert_eq!(report.compute_verdict(false), ClasspathAuditVerdict::Unusable);
+        assert_eq!(report.compute_verdict(true), ClasspathAuditVerdict::Unusable);
+        assert_eq!(report.compute_verdict(true).exit_code(), 2);
+
+        let empty = audit_classpath(&[], &[]).unwrap();
+        assert_eq!(empty.compute_verdict(true), ClasspathAuditVerdict::Unusable);
+    }
+
+    #[test]
+    fn truncated_jar_is_unreadable_not_dropped_or_fatal() {
+        let dir = tempdir().unwrap();
+        let good = dir.path().join("good.jar");
+        let jar_bytes = build_stored_jar(&[("com/acme/Api.class", &api_class(&["a"]))]);
+        fs::write(&good, &jar_bytes).unwrap();
+        let truncated = dir.path().join("truncated.jar");
+        fs::write(&truncated, &jar_bytes[..jar_bytes.len() / 2]).unwrap();
+        let not_jar = dir.path().join("notes.txt");
+        fs::write(&not_jar, b"hello").unwrap();
+
+        let entries = vec![good.clone(), truncated.clone(), not_jar.clone()];
+        let report = audit_classpath(&entries, &[]).unwrap();
+        assert_eq!(report.readable_entries, 1);
+        assert_eq!(report.unreadable_entries, 2);
+        assert_eq!(report.resources_indexed, 1);
+        let trunc = &report.entry_problems[0];
+        assert_eq!(trunc.classpath_index, 1);
+        assert_eq!(trunc.problem, EntryProblemKind::Unreadable);
+        assert!(trunc.reason.contains("corrupt or truncated"), "{}", trunc.reason);
+        assert_eq!(report.entry_problems[1].reason, NOT_AN_ARCHIVE);
+        assert_eq!(report.compute_verdict(false), ClasspathAuditVerdict::Incomplete);
+
+        // The shuffle-classpath duplicate helper still refuses a corrupt archive.
+        assert!(detect_classpath_duplicates(&[good.clone(), truncated]).is_err());
+        assert!(detect_classpath_duplicates(&[good, not_jar]).is_ok());
+    }
+
+    #[test]
+    fn identical_dir_and_jar_duplicates_are_not_conflicts() {
+        let dir = tempdir().unwrap();
+        let classes = dir.path().join("build/classes/java/main");
+        fs::create_dir_all(classes.join("com/acme")).unwrap();
+        let cls = api_class(&["a"]);
+        fs::write(classes.join("com/acme/Api.class"), &cls).unwrap();
+        fs::write(classes.join("app.properties"), b"x=1").unwrap();
+        let libs = dir.path().join("build/libs");
+        fs::create_dir_all(&libs).unwrap();
+        let jar = libs.join("app-1.0.jar");
+        fs::write(
+            &jar,
+            build_stored_jar(&[("com/acme/Api.class", &cls), ("app.properties", b"x=1")]),
+        )
+        .unwrap();
+
+        let (entries, source) = resolve_project_classpath(dir.path());
+        assert_eq!(source.kind, ClasspathSourceKind::HeuristicDiscovery);
+        assert!(source.description.contains("not the resolved runtime classpath"));
+        assert_eq!(entries, vec![classes.clone(), jar.clone()]);
+
+        let report = audit_classpath(&entries, &[]).unwrap();
+        assert_eq!(report.duplicates.len(), 2);
+        assert_eq!(report.identical_duplicates, 2);
+        assert_eq!(report.conflicting_duplicates, 0);
+        assert_eq!(report.duplicate_pairs.len(), 1);
+        let pair = &report.duplicate_pairs[0];
+        assert_eq!((pair.winner_index, pair.shadowed_index), (0, 1));
+        assert_eq!(pair.duplicates, 2);
+        assert_eq!(pair.classes, 1);
+        assert_eq!(pair.identical_duplicates, 2);
+        assert_eq!(pair.classes_differ + pair.resources_differ + pair.abi_differ, 0);
+        assert_eq!(report.compute_verdict(false), ClasspathAuditVerdict::Clean);
+    }
+
+    #[test]
+    fn abi_conflicting_duplicate_is_aggregated_per_pair_and_is_a_conflict() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("api-1.0.jar");
+        let new = dir.path().join("api-2.0.jar");
+        let same = build_minimal_class("com/acme/Same", "java/lang/Object", &[], &[], &[], false);
+        let same_v2 = build_minimal_class("com/acme/Same", "java/lang/Object", &[], &[], &[], true);
+        fs::write(
+            &old,
+            build_stored_jar(&[
+                ("com/acme/Api.class", &api_class(&["a"])),
+                ("com/acme/Same.class", &same),
+                ("com/acme/Ident.class", &same),
+            ]),
+        )
+        .unwrap();
+        fs::write(
+            &new,
+            build_stored_jar(&[
+                ("com/acme/Api.class", &api_class(&["a", "b"])),
+                ("com/acme/Same.class", &same_v2),
+                ("com/acme/Ident.class", &same),
+            ]),
+        )
+        .unwrap();
+
+        let report = audit_classpath(&[old.clone(), new.clone()], &[]).unwrap();
+        assert_eq!(report.duplicates.len(), 3);
+        assert_eq!(report.conflicting_duplicates, 1);
+        assert_eq!(report.identical_duplicates, 1);
+        let pair = &report.duplicate_pairs[0];
+        assert_eq!(pair.winner_entry, old.to_string_lossy());
+        assert_eq!(pair.shadowed_entry, new.to_string_lossy());
+        assert_eq!(pair.duplicates, 3);
+        assert_eq!(pair.classes_differ, 2);
+        assert_eq!(pair.abi_differ, 1);
+        assert_eq!(pair.abi_conflict_samples, vec!["com/acme/Api.class"]);
+        assert_eq!(pair.differing_samples, vec!["com/acme/Same.class"]);
+        assert_eq!(report.compute_verdict(false), ClasspathAuditVerdict::Conflict);
+        assert_eq!(report.compute_verdict(false).exit_code(), 1);
+    }
+
+    #[test]
+    fn derives_artifact_coordinates_from_jar_paths() {
+        let g = artifact_coordinates(
+            "/u/.gradle/caches/modules-2/files-2.1/com.google.guava/guava/30.1.1-jre/87e0/guava-30.1.1-jre.jar",
+        )
+        .unwrap();
+        assert_eq!(g.group.as_deref(), Some("com.google.guava"));
+        assert_eq!(g.name, "guava");
+        assert_eq!(g.version.as_deref(), Some("30.1.1-jre"));
+        assert_eq!(g.origin, "gradle");
+
+        let m = artifact_coordinates("/u/.m2/repository/org/slf4j/slf4j-api/2.0.9/slf4j-api-2.0.9.jar")
+            .unwrap();
+        assert_eq!(m.group.as_deref(), Some("org.slf4j"));
+        assert_eq!(m.name, "slf4j-api");
+        assert_eq!(m.version.as_deref(), Some("2.0.9"));
+
+        let f = artifact_coordinates("lib/commons-lang3-3.12.0.jar").unwrap();
+        assert_eq!((f.group, f.name.as_str()), (None, "commons-lang3"));
+        assert_eq!(f.version.as_deref(), Some("3.12.0"));
+        assert_eq!(artifact_coordinates("lib/app.jar").unwrap().version, None);
+        assert!(artifact_coordinates("build/classes/java/main").is_none());
+    }
+
+    #[test]
+    fn uses_current_cached_gradle_probe_and_ignores_stale_one() {
+        let dir = tempdir().unwrap();
+        let root = canonical_or_self(dir.path());
+        let cache = root.join(".rewind-rt/cache/classpath");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(root.join("build.gradle"), "plugins { id 'java' }").unwrap();
+        let dep = root.join("deps/lib-1.0.jar");
+        let record = serde_json::json!([{
+            "test_classes_dirs": [],
+            "classpath": [root.join("build/classes/java/test"), dep],
+            "working_dir": null, "jvm_args": [], "system_properties": {}, "environment": {},
+            "java_executable": null, "task_path": ":test", "project_dir": root,
+        }]);
+        let cached = cache.join("k.json");
+        fs::write(&cached, serde_json::to_vec(&record).unwrap()).unwrap();
+        // Make the build file older than the cache entry.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(root.join("build.gradle"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let (entries, source) = resolve_project_classpath(&root);
+        assert_eq!(source.kind, ClasspathSourceKind::CachedGradleProbe);
+        assert_eq!(source.task_path.as_deref(), Some(":test"));
+        assert_eq!(source.cache_file.as_deref(), Some(cached.to_string_lossy().as_ref()));
+        assert_eq!(entries, vec![root.join("build/classes/java/test"), dep]);
+
+        // Editing a build file after the probe makes the cache stale: fall back, and say so.
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(root.join("build.gradle"))
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+        let (_, stale) = resolve_project_classpath(&root);
+        assert_eq!(stale.kind, ClasspathSourceKind::HeuristicDiscovery);
+        assert!(stale.notes.iter().any(|n| n.contains("ignored cached Gradle probe")));
     }
 }

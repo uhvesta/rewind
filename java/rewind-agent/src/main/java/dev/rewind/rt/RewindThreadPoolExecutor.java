@@ -25,7 +25,12 @@ import java.util.concurrent.locks.Condition;
 public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
     private static final List<WeakReference<RewindThreadPoolExecutor>> SESSION_EXECUTORS = new ArrayList<>();
 
-    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
+    // A2:JMM-11: no HB through the bookkeeping lock. execute() publishes the submitter's clock on the task
+    // (taskHb, independent of the user's workQueue type), the worker acquires it before running the task;
+    // worker exits accumulate into exitHb for an awaitTermination() that returns true.
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
+    private final ElementHb taskHb = new ElementHb();
+    private long[] exitHb;
     private final Condition taskAvailable = lock.newCondition();
     private final Condition terminatedCond = lock.newCondition();
     private final BlockingQueue<Runnable> workQueue;
@@ -188,6 +193,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         boolean rejected = false;
         lock.lock();
         try {
+            taskHb.put(command);
             if (shutdown) {
                 rejected = true;
             } else if (workers.size() < corePoolSize) {
@@ -211,6 +217,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 spawnWorkerLocked(command);
             } else {
                 rejected = true;
+            }
+            if (rejected) {
+                taskHb.drop(command);
             }
         } finally {
             if (lock.isHeldByCurrentThread()) {
@@ -265,6 +274,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                         while (true) {
                             task = pollTaskLocked();
                             if (task != null) {
+                                taskHb.take(task);
                                 activeCount++;
                                 countedActive = true;
                                 break;
@@ -308,6 +318,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 } else {
                     lock.lock();
                     try {
+                        taskHb.take(task);
                         activeCount++;
                         countedActive = true;
                     } finally {
@@ -339,6 +350,11 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                         RewindHooks.onWorkerTaskEnd();
                     }
                 } finally {
+                    // JDK FutureTask completes inside task.run(); publish it for Future.get() (A2:JMM-11).
+                    if (task instanceof java.util.concurrent.Future<?>) {
+                        java.util.concurrent.Future<?> f = (java.util.concurrent.Future<?>) task;
+                        if (f.isDone() && !f.isCancelled()) RewindHooks.recordFutureCompletionHb(f);
+                    }
                     task = null;
                     lock.lock();
                     try {
@@ -363,6 +379,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 if (countedActive) {
                     activeCount--;
                 }
+                exitHb = RewindScheduler.mergeClockArrays(exitHb, RewindScheduler.snapshotAndBumpHbClock());
                 workers.remove(Thread.currentThread());
                 Thread currWorker = Thread.currentThread();
                 if (currWorker instanceof RewindThread) {
@@ -435,6 +452,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             List<Runnable> remaining = new ArrayList<>(handoffQueue);
             handoffQueue.clear();
             workQueue.drainTo(remaining);
+            for (Runnable r : remaining) taskHb.drop(r);
             taskAvailable.signalAll();
             for (Thread w : workers) {
                 w.interrupt();
@@ -495,6 +513,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 if (nanos <= 0L) return false;
                 nanos = terminatedCond.awaitNanos(nanos);
             }
+            RewindScheduler.mergeHbClock(exitHb);
             return true;
         } finally {
             if (lock.isHeldByCurrentThread()) {
@@ -513,6 +532,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         lock.lock();
         try {
             boolean removed = handoffQueue.remove(task) || workQueue.remove(task);
+            if (removed) taskHb.drop(task);
             return removed;
         } finally {
             if (lock.isHeldByCurrentThread()) {

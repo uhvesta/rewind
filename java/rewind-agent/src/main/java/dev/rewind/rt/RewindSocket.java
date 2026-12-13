@@ -1,6 +1,8 @@
 package dev.rewind.rt;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
@@ -21,6 +23,32 @@ public class RewindSocket extends Socket {
 
     public RewindSocket(Proxy proxy) {
         super(proxy);
+    }
+
+    /**
+     * Subclasses of {@link Socket} that supply their own (possibly null) {@link java.net.SocketImpl} are rebased
+     * onto this class too, so every protected/public {@code Socket} constructor must exist here (A1:BC-01).
+     */
+    protected RewindSocket(java.net.SocketImpl impl) throws java.net.SocketException {
+        super(impl);
+    }
+
+    /**
+     * Deprecated JDK constructor, kept for constructor parity. It delegates unchanged: {@code stream == false}
+     * selects a datagram transport that only this super constructor can create, so this path connects inside the
+     * JDK constructor rather than through {@link RewindHooks#socketConnect}.
+     */
+    @Deprecated
+    @SuppressWarnings("deprecation")
+    public RewindSocket(String host, int port, boolean stream) throws IOException {
+        super(host, port, stream);
+    }
+
+    /** Deprecated JDK constructor, kept for constructor parity; see {@link #RewindSocket(String, int, boolean)}. */
+    @Deprecated
+    @SuppressWarnings("deprecation")
+    public RewindSocket(InetAddress host, int port, boolean stream) throws IOException {
+        super(host, port, stream);
     }
 
     public RewindSocket(String host, int port) throws IOException {
@@ -136,6 +164,51 @@ public class RewindSocket extends Socket {
      */
     public void setMappedLogicalRemotePort(int port) {
         this.mappedLogicalRemotePort = port;
+    }
+
+    /** Physical remote port (ignores the logical port shown when port isolation translated the connect). */
+    public int getPhysicalPort() {
+        return super.getPort();
+    }
+
+    InputStream rawInputStream() throws IOException {
+        return super.getInputStream();
+    }
+
+    OutputStream rawOutputStream() throws IOException {
+        return super.getOutputStream();
+    }
+
+    /** Streams go through {@link RewindIoReactor} so sockets handed to JDK code are still accounted (NET D-01). */
+    @Override
+    public InputStream getInputStream() throws IOException {
+        return RewindIoReactor.wrapInput(this, super.getInputStream(), "");
+    }
+
+    @Override
+    public OutputStream getOutputStream() throws IOException {
+        return RewindIoReactor.wrapOutput(this, super.getOutputStream(), "");
+    }
+
+    @Override
+    public void close() throws IOException {
+        try {
+            super.close();
+        } finally {
+            RewindIoReactor.onSocketClosed(this);
+        }
+    }
+
+    @Override
+    public void shutdownOutput() throws IOException {
+        super.shutdownOutput();
+        RewindIoReactor.onShutdownOutput(this);
+    }
+
+    @Override
+    public void shutdownInput() throws IOException {
+        super.shutdownInput();
+        RewindIoReactor.onShutdownInput(this);
     }
 
     @Override

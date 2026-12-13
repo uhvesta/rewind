@@ -112,6 +112,28 @@ pub struct IcComparisonSummary {
     pub cp_reordered_identical_count: usize,
     pub findings: Vec<IcDiscrepancy>,
     pub truncated: bool,
+    /// Every discrepancy found, independent of the `max_findings` display limit.
+    #[serde(default)]
+    pub total_findings: usize,
+    /// Discrepancies of kind `class_parse_error` (unreadable/unparseable classes), all of them.
+    #[serde(default)]
+    pub class_parse_errors: usize,
+    /// Missing class directories and directory-walk errors; any entry makes a match impossible.
+    #[serde(default)]
+    pub scan_errors: Vec<String>,
+}
+
+/// Overall outcome of `verify-ic`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IcVerdict {
+    /// Both builds succeeded, at least one class was compared, and nothing diverged.
+    Match,
+    /// At least one class differs between the incremental and the clean build.
+    Diverged,
+    /// Nothing trustworthy was compared (build failure, zero classes, scan errors).
+    #[default]
+    Inconclusive,
 }
 
 /// Configuration for the 2-run incremental vs. clean compilation verifier.
@@ -153,7 +175,20 @@ impl Default for VerifyIcConfig {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifyIcReport {
+    /// True only when `verdict == match`.
     pub clean_matches_incremental: bool,
+    /// `match`, `diverged`, or `inconclusive` (nothing trustworthy was compared).
+    #[serde(default)]
+    pub verdict: IcVerdict,
+    /// Plain-language reason for `verdict`.
+    #[serde(default)]
+    pub verdict_reason: String,
+    /// Every discrepancy found, independent of `max_findings` (which only limits `findings`).
+    #[serde(default)]
+    pub total_findings: usize,
+    /// Missing class directories and directory-walk errors encountered while scanning.
+    #[serde(default)]
+    pub scan_errors: Vec<String>,
     pub incremental_exit_code: i32,
     pub clean_exit_code: i32,
     pub class_dirs_inspected: Vec<String>,
@@ -1669,14 +1704,28 @@ fn infer_class_name_from_rel(rel_inside_dir: &Path) -> String {
     s.strip_suffix(".class").unwrap_or(&s).to_string()
 }
 
-fn collect_class_files(root: &Path, rel_dir: &Path, out: &mut BTreeMap<String, (String, PathBuf, String)>) {
+/// Collects `.class` files under `root/rel_dir`. Returns `false` when the directory does not exist;
+/// directory-walk errors are appended to `scan_errors` instead of being dropped.
+fn collect_class_files(
+    root: &Path,
+    rel_dir: &Path,
+    out: &mut BTreeMap<String, (String, PathBuf, String)>,
+    scan_errors: &mut Vec<String>,
+) -> bool {
     let dir = root.join(rel_dir);
     if !dir.is_dir() {
-        return;
+        return false;
     }
     let dir_posix = to_posix_path(rel_dir);
     let lang_hint = language_hint_for_class_dir(rel_dir).to_string();
-    for entry in WalkDir::new(&dir).into_iter().flatten() {
+    for entry in WalkDir::new(&dir) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                scan_errors.push(format!("failed to walk '{}': {err}", dir.display()));
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -1696,6 +1745,82 @@ fn collect_class_files(root: &Path, rel_dir: &Path, out: &mut BTreeMap<String, (
         let inferred_name = infer_class_name_from_rel(rel_inside);
         out.insert(full_rel, (lang_hint.clone(), path.to_path_buf(), inferred_name));
     }
+    true
+}
+
+/// Lexically normalizes a project-relative class dir. Rejects absolute paths and `..` escapes so a
+/// class dir can only ever be resolved against (and differ between) the two build roots.
+fn normalize_relative_class_dir(rel: &Path) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(os) => out.push(os),
+            Component::ParentDir => {
+                if !out.pop() {
+                    bail!(
+                        "class dir '{}' escapes the project directory",
+                        rel.display()
+                    );
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => bail!(
+                "class dir '{}' must be relative to the project directory",
+                rel.display()
+            ),
+        }
+    }
+    Ok(out)
+}
+
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Converts a user-supplied `--class-dir` into a normalized project-relative path. An absolute path
+/// inside the project is relativized (so it is resolved against both the incremental and the clean
+/// root); an absolute path outside the project, or a relative path escaping it, is an error.
+pub fn relativize_class_dir(project_dir: &Path, class_dir: &Path) -> Result<PathBuf> {
+    if !class_dir.is_absolute() {
+        return normalize_relative_class_dir(class_dir);
+    }
+    let mut project_candidates = vec![lexical_absolute(project_dir)];
+    if let Ok(canon) = fs::canonicalize(project_dir) {
+        project_candidates.push(canon);
+    }
+    let mut dir_candidates = vec![lexical_absolute(class_dir)];
+    if let Ok(canon) = fs::canonicalize(class_dir) {
+        dir_candidates.push(canon);
+    }
+    for dir in &dir_candidates {
+        for project in &project_candidates {
+            if let Ok(rel) = dir.strip_prefix(project) {
+                return normalize_relative_class_dir(rel);
+            }
+        }
+    }
+    bail!(
+        "class dir '{}' is outside the project directory '{}'; pass a path inside the project (absolute or project-relative)",
+        class_dir.display(),
+        project_dir.display()
+    )
 }
 
 struct ClassPairWorkItem {
@@ -1903,6 +2028,19 @@ pub fn compare_compiled_trees(
     if !clean_root.is_dir() {
         bail!("clean_root '{}' is not a directory", clean_root.display());
     }
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(incremental_root), fs::canonicalize(clean_root)) {
+        if a == b {
+            bail!(
+                "incremental_root and clean_root resolve to the same directory '{}'; refusing to compare a build output with itself",
+                a.display()
+            );
+        }
+    }
+    let explicit_dirs = !class_dirs.is_empty();
+    let class_dirs: Vec<PathBuf> = class_dirs
+        .iter()
+        .map(|d| normalize_relative_class_dir(d))
+        .collect::<Result<_>>()?;
 
     let dirs_to_scan: Vec<PathBuf> = if class_dirs.is_empty() {
         let mut union = BTreeSet::new();
@@ -1915,7 +2053,7 @@ pub fn compare_compiled_trees(
         union.into_iter().collect()
     } else {
         let mut unique = BTreeSet::new();
-        for d in class_dirs {
+        for d in &class_dirs {
             unique.insert(d.clone());
         }
         unique.into_iter().collect()
@@ -1923,9 +2061,35 @@ pub fn compare_compiled_trees(
 
     let mut inc_files = BTreeMap::new();
     let mut clean_files = BTreeMap::new();
+    let mut scan_errors = Vec::new();
     for rel_dir in &dirs_to_scan {
-        collect_class_files(incremental_root, rel_dir, &mut inc_files);
-        collect_class_files(clean_root, rel_dir, &mut clean_files);
+        let inc_dir = incremental_root.join(rel_dir);
+        let clean_dir = clean_root.join(rel_dir);
+        if let (Ok(a), Ok(b)) = (fs::canonicalize(&inc_dir), fs::canonicalize(&clean_dir)) {
+            if a == b {
+                bail!(
+                    "class dir '{}' resolves to the same directory '{}' in the incremental and the clean build; refusing to compare a build output with itself",
+                    to_posix_path(rel_dir),
+                    a.display()
+                );
+            }
+        }
+        let inc_present = collect_class_files(incremental_root, rel_dir, &mut inc_files, &mut scan_errors);
+        let clean_present = collect_class_files(clean_root, rel_dir, &mut clean_files, &mut scan_errors);
+        if explicit_dirs {
+            if !inc_present {
+                scan_errors.push(format!(
+                    "class dir '{}' does not exist in the incremental build output",
+                    to_posix_path(rel_dir)
+                ));
+            }
+            if !clean_present {
+                scan_errors.push(format!(
+                    "class dir '{}' does not exist in the clean build output",
+                    to_posix_path(rel_dir)
+                ));
+            }
+        }
     }
 
     let mut all_keys = BTreeSet::new();
@@ -1960,6 +2124,7 @@ pub fn compare_compiled_trees(
 
     let mut summary = IcComparisonSummary {
         classes_compared: outcomes.len(),
+        scan_errors,
         ..Default::default()
     };
     for outcome in outcomes {
@@ -1967,6 +2132,11 @@ pub fn compare_compiled_trees(
             PairOutcome::ExactRawMatch => summary.exact_raw_matches += 1,
             PairOutcome::CpReorderedIdentical => summary.cp_reordered_identical_count += 1,
             PairOutcome::Discrepancy(discrepancy) => {
+                // Count every discrepancy; `max_findings` only limits what is listed.
+                summary.total_findings += 1;
+                if discrepancy.kind == IcDiscrepancyKind::ClassParseError {
+                    summary.class_parse_errors += 1;
+                }
                 if summary.findings.len() < max_findings {
                     summary.findings.push(discrepancy);
                 } else {
@@ -2007,6 +2177,14 @@ where
             cfg.project_dir.display()
         );
     }
+    // Resolve explicit class dirs to project-relative paths before any build runs, so that each
+    // one is joined onto both the incremental and the clean root (an absolute path would otherwise
+    // make both sides point at the incremental output).
+    let explicit_class_dirs: Vec<PathBuf> = cfg
+        .class_dirs
+        .iter()
+        .map(|d| relativize_class_dir(&cfg.project_dir, d))
+        .collect::<Result<_>>()?;
 
     // Run 1 (Incremental): execute directly in cfg.project_dir.
     let mut inc_args = cfg.tasks.clone();
@@ -2030,7 +2208,7 @@ where
     })
     .context("clean Gradle build invocation failed")?;
 
-    let effective_dirs: Vec<PathBuf> = if cfg.class_dirs.is_empty() {
+    let effective_dirs: Vec<PathBuf> = if explicit_class_dirs.is_empty() {
         let mut union = BTreeSet::new();
         for d in discover_compiled_class_dirs(&cfg.project_dir) {
             union.insert(d);
@@ -2041,7 +2219,7 @@ where
         union.into_iter().collect()
     } else {
         let mut unique = BTreeSet::new();
-        for d in &cfg.class_dirs {
+        for d in &explicit_class_dirs {
             unique.insert(d.clone());
         }
         unique.into_iter().collect()
@@ -2072,6 +2250,13 @@ where
         );
         return Ok(VerifyIcReport {
             clean_matches_incremental: false,
+            verdict: IcVerdict::Inconclusive,
+            verdict_reason: format!(
+                "a build failed (incremental exit={}, clean exit={}), so no classes were compared; a failed build is never a match",
+                inc_out.exit_code, clean_out.exit_code
+            ),
+            total_findings: 0,
+            scan_errors: Vec::new(),
             incremental_exit_code: inc_out.exit_code,
             clean_exit_code: clean_out.exit_code,
             class_dirs_inspected,
@@ -2092,33 +2277,87 @@ where
         cfg.max_findings,
     )?;
 
-    let clean_matches_incremental =
-        inc_out.exit_code == 0 && clean_out.exit_code == 0 && cmp.findings.is_empty();
+    let compared_pairs = cmp.exact_raw_matches + cmp.cp_reordered_identical_count;
+    let real_divergences = cmp.total_findings - cmp.class_parse_errors;
+    let (verdict, verdict_reason) = if real_divergences > 0 {
+        (
+            IcVerdict::Diverged,
+            format!(
+                "{} class(es) differ between the incremental and the clean build",
+                real_divergences
+            ),
+        )
+    } else if !cmp.scan_errors.is_empty() {
+        (
+            IcVerdict::Inconclusive,
+            format!(
+                "{} scan error(s) prevented a complete comparison: {}",
+                cmp.scan_errors.len(),
+                cmp.scan_errors.join("; ")
+            ),
+        )
+    } else if cmp.class_parse_errors > 0 {
+        (
+            IcVerdict::Inconclusive,
+            format!(
+                "{} class file(s) could not be read or parsed, so they were not compared",
+                cmp.class_parse_errors
+            ),
+        )
+    } else if compared_pairs == 0 {
+        (
+            IcVerdict::Inconclusive,
+            format!(
+                "no .class files were found to compare in {} class dir(s); check the tasks and --class-dir",
+                effective_dirs.len()
+            ),
+        )
+    } else {
+        (
+            IcVerdict::Match,
+            format!("{compared_pairs} class(es) compared, none differ"),
+        )
+    };
+    let clean_matches_incremental = verdict == IcVerdict::Match;
 
     let mut rem_set = BTreeSet::new();
     for f in &cmp.findings {
         rem_set.insert(f.remediation.clone());
     }
+    if cmp.truncated {
+        rem_set.insert(format!(
+            "Only {} of {} finding(s) are listed; re-run with a larger `--max-findings` to see them all.",
+            cmp.findings.len(),
+            cmp.total_findings
+        ));
+    }
     let remediations: Vec<String> = rem_set.into_iter().collect();
 
-    let summary = if clean_matches_incremental {
-        format!(
+    let summary = match verdict {
+        IcVerdict::Match => format!(
             "Incremental compilation matches clean build across {} classes ({} exact raw, {} CP-reordered identical, 0 false positives).",
             cmp.classes_compared, cmp.exact_raw_matches, cmp.cp_reordered_identical_count
-        )
-    } else {
-        format!(
+        ),
+        IcVerdict::Diverged => format!(
             "Incremental compilation diverged from clean build: {} finding(s) across {} classes ({} exact raw, {} CP-reordered identical){}.",
-            cmp.findings.len(),
+            cmp.total_findings,
             cmp.classes_compared,
             cmp.exact_raw_matches,
             cmp.cp_reordered_identical_count,
             if cmp.truncated { " [truncated]" } else { "" }
-        )
+        ),
+        IcVerdict::Inconclusive => format!(
+            "Inconclusive: {verdict_reason} ({} classes seen, {} exact raw, {} CP-reordered identical).",
+            cmp.classes_compared, cmp.exact_raw_matches, cmp.cp_reordered_identical_count
+        ),
     };
 
     Ok(VerifyIcReport {
         clean_matches_incremental,
+        verdict,
+        verdict_reason,
+        total_findings: cmp.total_findings,
+        scan_errors: cmp.scan_errors,
         incremental_exit_code: inc_out.exit_code,
         clean_exit_code: clean_out.exit_code,
         class_dirs_inspected,
@@ -2804,5 +3043,119 @@ mod tests {
 
         let json = serde_json::to_string(&report).expect("serialize VerifyIcReport");
         assert!(json.contains("cleanMatchesIncremental"));
+        assert_eq!(report.verdict, IcVerdict::Diverged);
+        assert_eq!(report.total_findings, 1);
+        assert!(json.contains("\"verdict\":\"diverged\""));
+    }
+
+    fn ok_output(exit_code: i32) -> GradleInvocationOutput {
+        GradleInvocationOutput {
+            exit_code,
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+
+    /// Incremental run leaves a stale class body; clean run (`--rerun-tasks`) writes a different one.
+    fn divergent_runner(inv: &GradleInvocation) -> Result<GradleInvocationOutput> {
+        let class_dir = inv.work_dir.join("build/classes/java/main/com/acme");
+        fs::create_dir_all(&class_dir)?;
+        let bytes = if inv.args.iter().any(|a| a == "--rerun-tasks") {
+            build_sample_class(false, 12, 10, "fresh", "()V", &[], None)
+        } else {
+            build_sample_class(false, 12, 10, "stale", "(I)V", &[], None)
+        };
+        fs::write(class_dir.join("A.class"), bytes)?;
+        Ok(ok_output(0))
+    }
+
+    #[test]
+    fn test_verify_ic_empty_tree_is_inconclusive_not_match() {
+        let project = tempdir().unwrap();
+        let cfg = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            ..Default::default()
+        };
+        let report = verify_incremental_compilation_with(&cfg, |_| Ok(ok_output(0))).unwrap();
+        assert_eq!(report.classes_compared, 0);
+        assert_eq!(report.verdict, IcVerdict::Inconclusive);
+        assert!(!report.clean_matches_incremental);
+        assert!(report.verdict_reason.contains("no .class files"));
+
+        // A failed build is never a match either.
+        let report = verify_incremental_compilation_with(&cfg, |inv| {
+            Ok(ok_output(if inv.args.iter().any(|a| a == "--rerun-tasks") { 1 } else { 0 }))
+        })
+        .unwrap();
+        assert_eq!(report.verdict, IcVerdict::Inconclusive);
+        assert!(!report.clean_matches_incremental);
+    }
+
+    #[test]
+    fn test_verify_ic_truncated_to_zero_findings_still_diverged() {
+        let project = tempdir().unwrap();
+        let cfg = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            max_findings: 0,
+            ..Default::default()
+        };
+        let report = verify_incremental_compilation_with(&cfg, divergent_runner).unwrap();
+        assert!(report.findings.is_empty());
+        assert!(report.truncated);
+        assert_eq!(report.total_findings, 1);
+        assert_eq!(report.verdict, IcVerdict::Diverged);
+        assert!(!report.clean_matches_incremental);
+    }
+
+    #[test]
+    fn test_verify_ic_absolute_class_dir_is_resolved_against_both_roots() {
+        let project = tempdir().unwrap();
+        let abs_dir = project.path().join("build/classes/java/main");
+        let cfg = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            class_dirs: vec![abs_dir],
+            ..Default::default()
+        };
+        let report = verify_incremental_compilation_with(&cfg, divergent_runner).unwrap();
+        assert_eq!(
+            report.class_dirs_inspected,
+            vec!["build/classes/java/main".to_string()]
+        );
+        assert_eq!(report.verdict, IcVerdict::Diverged);
+        assert_eq!(report.total_findings, 1);
+        assert!(!report.clean_matches_incremental);
+
+        // An explicit class dir that never appears is surfaced, not silently skipped.
+        let cfg = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            class_dirs: vec![PathBuf::from("does/not/exist")],
+            ..Default::default()
+        };
+        let report = verify_incremental_compilation_with(&cfg, divergent_runner).unwrap();
+        assert_eq!(report.verdict, IcVerdict::Inconclusive);
+        assert_eq!(report.scan_errors.len(), 2);
+    }
+
+    #[test]
+    fn test_verify_ic_rejects_class_dir_escaping_project_and_same_roots() {
+        let project = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        for bad in [outside.path().to_path_buf(), PathBuf::from("../elsewhere/classes")] {
+            let cfg = VerifyIcConfig {
+                project_dir: project.path().to_path_buf(),
+                class_dirs: vec![bad],
+                ..Default::default()
+            };
+            let mut called = false;
+            let err = verify_incremental_compilation_with(&cfg, |_| {
+                called = true;
+                Ok(ok_output(0))
+            })
+            .unwrap_err();
+            assert!(!called, "no build may run for an invalid class dir");
+            assert!(err.to_string().contains("project directory"), "{err}");
+        }
+        let err = compare_compiled_trees(project.path(), project.path(), &[], 8).unwrap_err();
+        assert!(err.to_string().contains("same directory"), "{err}");
     }
 }

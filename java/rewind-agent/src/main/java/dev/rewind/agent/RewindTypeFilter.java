@@ -82,14 +82,12 @@ final class RewindTypeFilter {
     private static final ConcurrentHashMap<String, TypeInfo> BOOTSTRAP_TYPE_INFO_CACHE =
             new ConcurrentHashMap<String, TypeInfo>();
 
-    private static final java.util.WeakHashMap<ClassLoader, ConcurrentHashMap<String, TypeInfo>>
-            LOADER_TYPE_INFO_CACHES = new java.util.WeakHashMap<>();
+    private static final WeakLoaderIdentityMap<ConcurrentHashMap<String, TypeInfo>>
+            LOADER_TYPE_INFO_CACHES = new WeakLoaderIdentityMap<>();
 
     private static ConcurrentHashMap<String, TypeInfo> typeCache(ClassLoader loader) {
         if (loader == null) return BOOTSTRAP_TYPE_INFO_CACHE;
-        synchronized (LOADER_TYPE_INFO_CACHES) {
-            return LOADER_TYPE_INFO_CACHES.computeIfAbsent(loader, key -> new ConcurrentHashMap<>());
-        }
+        return LOADER_TYPE_INFO_CACHES.computeIfAbsent(loader, ConcurrentHashMap::new);
     }
 
     private RewindTypeFilter() {
@@ -317,6 +315,12 @@ final class RewindTypeFilter {
     }
 
     static TypeInfo readTypeInfo(ClassLoader loader, String internalName) {
+        TypeInfo info = readTypeInfoUnrecorded(loader, internalName);
+        TransformDependencies.recordTypeInfo(internalName, info);
+        return info;
+    }
+
+    private static TypeInfo readTypeInfoUnrecorded(ClassLoader loader, String internalName) {
         if (internalName == null) {
             return null;
         }
@@ -334,7 +338,11 @@ final class RewindTypeFilter {
                 in = null;
             }
         }
-        if (in == null) {
+        // Only the bootstrap universe may be resolved through the system loader's resources (which
+        // delegate to the boot path first). A non-null loader that cannot serve the bytes is not known
+        // to delegate to the system loader; its own copy of this name may have another hierarchy, so the
+        // answer is "unknown" (null) and each call site takes its conservative branch.
+        if (in == null && loader == null) {
             try {
                 in = ClassLoader.getSystemResourceAsStream(resource);
             } catch (Throwable ignored) {

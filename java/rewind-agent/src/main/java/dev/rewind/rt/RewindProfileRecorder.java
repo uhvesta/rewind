@@ -215,22 +215,18 @@ public final class RewindProfileRecorder {
             return;
         }
         try {
-            long seq = SEQ_GEN.incrementAndGet();
-            long offsetMs = Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
-            Thread cur = Thread.currentThread();
-            String tid = "T" + cur.getId();
-            EventEntry entry = new EventEntry(
-                    seq,
-                    offsetMs,
-                    tid,
-                    kind != null ? kind : "EVENT",
-                    detail,
-                    loc
-            );
+            String tid = "T" + Thread.currentThread().getId();
+            String k = kind != null ? kind : "EVENT";
             synchronized (RING_LOCK) {
                 if (disabled) {
                     return;
                 }
+                // A2:PROF-03: reserve the sequence number and publish the slot in the same critical
+                // section. Taking the sequence before the lock let a thread that stalled between the
+                // two overwrite a newer entry (seq + MAX_EVENTS) with its older one.
+                long seq = SEQ_GEN.incrementAndGet();
+                long offsetMs = Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
+                EventEntry entry = new EventEntry(seq, offsetMs, tid, k, detail, loc);
                 int slot = (int) ((seq - 1L) % MAX_EVENTS);
                 if (RING[slot] != null) {
                     DROPPED_EVENTS.incrementAndGet();

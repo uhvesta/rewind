@@ -52,6 +52,7 @@ final class JUnit4Invoker {
     static boolean tryRun(Class<?> clazz, String methodName, Long testOrderSeed, boolean checkStateLeak)
             throws Throwable {
         if (clazz.isAnnotationPresent(Ignore.class)) {
+            TestRunCounts.skipped();
             return true;
         }
         if (testOrderSeed != null) {
@@ -213,7 +214,21 @@ final class JUnit4Invoker {
             }
 
             @Override
+            public void testIgnored(Description description) {
+                if (description != null && description.isTest()) {
+                    TestRunCounts.skipped();
+                }
+            }
+
+            @Override
             public void testFinished(Description description) {
+                if (description != null && description.isTest()) {
+                    if (assumptionFailedDescs.contains(description)) {
+                        TestRunCounts.skipped();
+                    } else {
+                        TestRunCounts.executed();
+                    }
+                }
                 if (description != null && description.isTest()
                         && !failedDescs.contains(description)
                         && !assumptionFailedDescs.contains(description)) {

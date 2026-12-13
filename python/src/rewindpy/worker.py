@@ -131,23 +131,116 @@ def _load_module_from_path(file_path: Path, project_root: Path | None = None) ->
     return module
 
 
+def _save_std_streams() -> tuple[Any, Any, dict[int, tuple[int, Any]]]:
+    fds: dict[int, tuple[int, Any]] = {}
+    for fd in (1, 2):
+        try:
+            fds[fd] = (os.dup(fd), _orig.orig_os_fstat(fd))
+        except OSError:
+            pass
+    return sys.stdout, sys.stderr, fds
+
+
+def _restore_std_streams(saved: tuple[Any, Any, dict[int, tuple[int, Any]]]) -> None:
+    """Put the worker's real stdout/stderr (objects and fds 1/2) back if pytest capture leaked."""
+    out, err, fds = saved
+    if sys.stdout is not out:
+        sys.stdout = out
+    if sys.stderr is not err:
+        sys.stderr = err
+    for fd, (dup_fd, st) in fds.items():
+        try:
+            cur = _orig.orig_os_fstat(fd)
+            if (cur.st_dev, cur.st_ino) != (st.st_dev, st.st_ino):
+                os.dup2(dup_fd, fd)
+        except OSError:
+            pass
+        finally:
+            _orig.orig_os_close(dup_fd)
+
+
+def _skip_reason(report: Any) -> str:
+    longrepr = getattr(report, "longrepr", None)
+    if isinstance(longrepr, tuple) and len(longrepr) == 3:
+        return str(longrepr[2])
+    return str(longrepr or "skipped").strip().splitlines()[-1] if longrepr else "skipped"
+
+
 def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -> None:
-    """Invoke pytest.main with a plugin that marks target_reached on pytest_runtest_call."""
+    """Invoke pytest.main; the target counts as reached only when a test body ran to an outcome.
+
+    Each item gets its own step/virtual-time budget (scheduler budget scope). After a scheduler
+    abort no further item starts and the rest of pytest runs in cleanup-only mode; the abort
+    stays the run's single result.
+    """
     import pytest
+
+    from .runtime import get_active_session
+    from .scheduler import get_active_scheduler
 
     class _TargetReachedPlugin:
         def __init__(self, fallback: str) -> None:
             self.fallback_name = fallback
             self.first_failure: str | None = None
+            self.executed = 0
+            self.skipped = 0
+            self.first_skip: str | None = None
+            self.selected: int | None = None
+            self.deselected = 0
+            self.not_found: str | None = None
+            self.aborted = False
+
+        def _stop_after_abort(self, session: Any) -> None:
+            sched = get_active_scheduler()
+            if sched is None or not getattr(sched, "_abort_requested", False):
+                return
+            self.aborted = True
+            if session is not None and not getattr(session, "shouldstop", False):
+                session.shouldstop = "rewind: scheduler aborted the run; no further test items"
+            enter = getattr(sched, "enter_cleanup_only", None)
+            if enter is not None:
+                enter()
+
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_collection(self, session: Any) -> Any:
+            outcome = yield
+            excinfo = getattr(outcome, "excinfo", None)
+            exc = excinfo[1] if excinfo else None
+            if isinstance(exc, pytest.UsageError) and "not found" in str(exc):
+                self.not_found = str(exc).strip().splitlines()[0]
+
+        def pytest_deselected(self, items: Any) -> None:
+            self.deselected += len(items)
+
+        def pytest_collection_finish(self, session: Any) -> None:
+            self.selected = len(session.items)
 
         @pytest.hookimpl(tryfirst=True)
-        def pytest_runtest_call(self, item: Any) -> None:
-            mark_active_target_reached(getattr(item, "nodeid", None) or self.fallback_name)
+        def pytest_runtest_protocol(self, item: Any, nextitem: Any) -> None:
+            sched = get_active_scheduler()
+            begin = getattr(sched, "begin_budget_scope", None)
+            if begin is not None:
+                begin(getattr(item, "nodeid", None) or self.fallback_name)
+
+        def pytest_runtest_logreport(self, report: Any) -> None:
+            if report.when == "call" and (report.passed or report.failed or hasattr(report, "wasxfail")):
+                # The call phase ran the body to an outcome (xfail/xpass also executed it).
+                self.executed += 1
+                mark_active_target_reached(getattr(report, "nodeid", None) or self.fallback_name)
+            elif report.skipped and report.when in ("setup", "call"):
+                self.skipped += 1
+                if self.first_skip is None:
+                    self.first_skip = _skip_reason(report)
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_sessionfinish(self, session: Any) -> None:
+            self._stop_after_abort(session)
 
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_makereport(self, item: Any, call: Any) -> Any:
             outcome = yield
             rep = outcome.get_result()
+            self._stop_after_abort(getattr(item, "session", None))
             if self.first_failure is None and getattr(rep, "failed", False):
                 nodeid = getattr(item, "nodeid", None) or self.fallback_name
                 excinfo = getattr(call, "excinfo", None)
@@ -175,14 +268,35 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
         base_args.append("--tb=short")
 
     plugin = _TargetReachedPlugin(fallback_name)
-    rc = pytest.main(
-        [*base_args, *pytest_args],
-        plugins=[plugin],
-    )
-    if rc not in (0, 5):
+    saved_streams = _save_std_streams()
+    try:
+        rc = pytest.main(
+            [*base_args, *pytest_args],
+            plugins=[plugin],
+        )
+    finally:
+        _restore_std_streams(saved_streams)
+    if plugin.aborted:
+        return  # the scheduler's latched abort is the run's one result
+    not_found = rc == 4 and plugin.not_found is not None
+    if rc not in (0, 5) and not not_found:
         if plugin.first_failure:
             raise AssertionError(f"{plugin.first_failure} (pytest exited with code {rc})")
         raise AssertionError(f"pytest exited with code {rc}")
+    if plugin.executed:
+        return
+    if not_found:
+        why = f"no tests collected ({plugin.not_found})"
+    elif rc == 5 or not plugin.selected:
+        why = "no tests collected" + (f", {plugin.deselected} deselected" if plugin.deselected else "")
+    elif plugin.skipped:
+        why = f"all {plugin.skipped} selected tests were skipped: {plugin.first_skip}"
+    else:
+        why = "no test body ran"
+    sys.stderr.write(f"rewindpy.worker: target not reached for {fallback_name}: {why}\n")
+    active = get_active_session()
+    if active is not None:
+        active.mark_target_not_reached(f"{fallback_name} (not run: {why})")
 
 
 def _log_target_failure(target: str) -> None:
@@ -256,10 +370,8 @@ def _run_unittest_target(target: str, project_root: Path) -> None:
 def _validate_script(body: Path) -> None:
     source = body.read_bytes()
     compile(source, str(body), "exec")
-    if b"TestCase" not in source:
-        return
-    # An explicit script override can otherwise report success without running tests.
-    has_case = False
+    # A script that only defines tests runs none of them; refuse instead of reporting success.
+    has_case = has_pytest_tests = False
     for node in ast.parse(source, filename=str(body)).body:
         if isinstance(node, ast.ClassDef):
             for base in node.bases:
@@ -267,12 +379,28 @@ def _validate_script(body: Path) -> None:
                     name = base.id if isinstance(base, ast.Name) else base.attr
                     if name in ("TestCase", "IsolatedAsyncioTestCase"):
                         has_case = True
+            if node.name.startswith("Test"):
+                has_pytest_tests = True
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test"):
+                has_pytest_tests = True
         elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
             continue
-        elif not isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef)):
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and not any(
+            isinstance(sub, ast.Call) for sub in ast.walk(node)
+        ):
+            continue
+        elif not isinstance(node, (ast.Import, ast.ImportFrom)):
             return
     if has_case:
         raise RuntimeError(f"{body} only defines tests. Use --runner unittest")
+    if has_pytest_tests:
+        raise RuntimeError(f"{body} only defines tests and has no __main__ code. Use --runner pytest")
+
+
+def _is_pytest_module_name(arg: str) -> bool:
+    name = Path(arg).name
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
 
 
 def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Callable[[], Any], list[Path]]:
@@ -288,6 +416,9 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
             len(parts) > 1
             or (len(raw_args) > 1 and raw_args[:1] != ["-m"])
             or (len(raw_args) == 1 and raw_args[0].startswith("-"))
+            # A bare pytest-style module (pytest's default test_*.py / *_test.py) is a test target,
+            # never a script: running it with runpy would execute no test (X03).
+            or (len(raw_args) == 1 and _is_pytest_module_name(raw_args[0]))
         )
     )
     if is_pytest_target:
@@ -400,6 +531,18 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
             obj: Any = mod
             if len(parts) == 2:
                 fn = getattr(obj, parts[1])
+                if inspect.iscoroutinefunction(fn) and not inspect.signature(fn).parameters:
+                    # RewindSession.run drives the returned coroutine with asyncio.run.
+                    @functools.wraps(fn)
+                    async def run_async_fn() -> Any:
+                        mark_active_target_reached(target)
+                        try:
+                            return await fn()
+                        except Exception:
+                            _log_target_failure(target)
+                            raise
+
+                    return run_async_fn, include_paths
                 if not isinstance(fn, type) and not inspect.iscoroutinefunction(fn):
                     sig = inspect.signature(fn)
                     if len(sig.parameters) == 0:
@@ -418,6 +561,19 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
                 if not (isinstance(cls, type) and issubclass(cls, unittest.TestCase)):
                     inst = cls()
                     method = getattr(inst, parts[2])
+                    if inspect.iscoroutinefunction(method) and not inspect.signature(method).parameters:
+                        async def run_async_method() -> None:
+                            _call_lifecycle_hook(inst, "setup_method", method)
+                            mark_active_target_reached(target)
+                            try:
+                                await method()
+                            except Exception:
+                                _log_target_failure(target)
+                                raise
+                            finally:
+                                _call_lifecycle_hook(inst, "teardown_method", method)
+
+                        return run_async_method, include_paths
                     if not inspect.iscoroutinefunction(method):
                         sig = inspect.signature(method)
                         if len(sig.parameters) == 0:
@@ -710,11 +866,19 @@ def main(argv: list[str] | None = None) -> int:
     ppid = resolve_parent_pid(fallback_ppid=_orig.orig_os_getppid())
     wall_ms = resolve_wall_timeout_ms(default_ms=120_000)
     watch_stdin = should_watch_stdin_eof(default_piped=True)
+    control_fd = None
+    if watch_stdin:
+        # fd 0 is the parent's silent liveness pipe: move it to a private fd the target never sees and
+        # give the target EOF on stdin (a test reading stdin must not block or steal sentinel bytes).
+        from .scheduler import detach_stdin_sentinel
+
+        control_fd = detach_stdin_sentinel()
     pw = ProcessWatchdog(
         parent_pids=(ppid,) if ppid is not None else (),
         wall_timeout_ms=wall_ms,
-        watch_stdin=watch_stdin,
+        watch_stdin=watch_stdin and control_fd is None,
         wall_grace_ms=2000 if wall_ms >= 5000 else 0,
+        control_fd=control_fd,
     )
     set_active_process_watchdog(pw)
     try:

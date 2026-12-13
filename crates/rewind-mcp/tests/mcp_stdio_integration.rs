@@ -629,7 +629,8 @@ if mode == "replay":
             "exitCode": 0 if status == "pass" else 1,
             "steps": len(lines) - 1,
             "virtualTimeNs": 4000,
-            "failure": None if status == "pass" else {{"kind": "assertion", "message": "race lost", "step": 4}},
+            "failure": None if status == "pass" else {{"kind": "assertion", "message": "race lost", "step": 4,
+                                                        "location": {{"file": "race.py", "line": 12, "function": None}}}},
         }}
 else:
     chose_t1 = (forced_step == 3 and forced_tid == 1)
@@ -654,7 +655,8 @@ else:
         "exitCode": 0 if passed else 1,
         "steps": 4,
         "virtualTimeNs": 4000,
-        "failure": None if passed else {{"kind": "assertion", "message": "race lost", "step": 4}},
+        "failure": None if passed else {{"kind": "assertion", "message": "race lost", "step": 4,
+                                         "location": {{"file": "race.py", "line": 12, "function": None}}}},
     }}
 
 with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
@@ -1136,4 +1138,337 @@ diff --git a/src/main/java/com/example/App.java b/src/main/java/com/example/App.
         "unexpected stderr from rewind-mcp: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn ensure_sibling_bin(mcp_bin: &Path, name: &str) -> PathBuf {
+    let file = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    let sibling = mcp_bin.parent().unwrap().join(file);
+    if !sibling.is_file() {
+        let status = Command::new("cargo")
+            .current_dir(workspace_root())
+            .args(["build", "--bin", name])
+            .status()
+            .expect("cargo build");
+        assert!(status.success(), "cargo build --bin {name} failed");
+    }
+    sibling
+}
+
+/// A stdio session with rewind-mcp (initialize + initialized already sent).
+struct McpSession {
+    child: std::process::Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl McpSession {
+    fn start(envs: &[(&str, &Path)], cwd: Option<&Path>) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rewind-mcp"));
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rewind-mcp");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut s = McpSession { child, stdin, stdout, next_id: 1 };
+        let init = s.request("initialize", json!({"protocolVersion": "2025-03-26",
+            "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}));
+        assert!(init.get("result").is_some(), "{init}");
+        send_notification(&mut s.stdin, json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        s
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        let resp = send_rpc(
+            &mut self.stdin,
+            &mut self.stdout,
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        );
+        assert_eq!(resp["id"], id, "{resp}");
+        resp
+    }
+
+    fn call(&mut self, tool: &str, args: Value) -> Value {
+        self.request("tools/call", json!({"name": tool, "arguments": args}))
+    }
+}
+
+impl Drop for McpSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn minimal_record(run_id: &str, runtime: RuntimeKind) -> RunRecord {
+    RunRecord {
+        format_version: 1,
+        run_id: run_id.to_string(),
+        runtime,
+        runtime_version: "17".to_string(),
+        target: "pkg.FooTest#bar".to_string(),
+        command: Vec::new(),
+        inputs_hash: "sha256:00".to_string(),
+        strategy: StrategyKind::Pct,
+        seed: 0,
+        depth: 3,
+        max_steps: 1000,
+        timeout_virtual_ns: 30_000_000_000,
+        parent_run_id: None,
+        fork_from_step: None,
+        status: RunStatus::Fail,
+        exit_code: 1,
+        steps: 4,
+        virtual_time_ns: 0,
+        event_count: 0,
+        event_hash: "sha256:00".to_string(),
+        failure: None,
+        started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+        duration_ms: 5,
+        detect_external_io: false,
+        fail_on_external_io: false,
+        fault_inject: Vec::new(),
+        granularity: "full".to_string(),
+        virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+        timezone: DEFAULT_TIMEZONE.to_string(),
+        locale: DEFAULT_LOCALE.to_string(),
+        replayable: Some(true),
+        unmanaged_threads_observed: None,
+        unmanaged_thread_names: None,
+        target_reached: None,
+        target_name: None,
+        target_entry: None,
+        assertion_entry: None,
+        causal_boundary_reached: None,
+        valid_completion: None,
+        first_blocker: None,
+        fault_telemetry: None,
+        perturbation_induced: None,
+        perturbation_kind: None,
+        signature_matched: None,
+        matched_signature: None,
+        perturbations: PerturbationConfig::default(),
+    }
+}
+
+/// Option-definition flags of `<bin> <sub> --help` (only lines that define an
+/// option, so flags merely mentioned in prose do not count).
+fn help_flags(bin: &Path, sub: &str) -> std::collections::BTreeSet<String> {
+    let out = Command::new(bin).args([sub, "--help"]).output().unwrap();
+    assert!(out.status.success(), "{} {sub} --help failed", bin.display());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim_start();
+            let t = if t.starts_with('-') && t.get(2..4) == Some(", ") { &t[4..] } else { t };
+            t.strip_prefix("--")
+                .map(|rest| format!("--{}", rest.split([' ', '=', '<']).next().unwrap()))
+        })
+        .collect()
+}
+
+/// A value that satisfies a published property schema.
+fn synth_value(schema: &Value) -> Value {
+    if let Some(e) = schema["enum"].as_array() {
+        return e.last().unwrap().clone();
+    }
+    if schema.get("oneOf").is_some() {
+        return json!(["x"]);
+    }
+    match schema["type"].as_str() {
+        Some("string") => json!("x"),
+        Some("boolean") => json!(true),
+        Some("array") => json!(["x"]),
+        Some("integer") => {
+            let min = schema["minimum"].as_u64().unwrap_or(0).max(1);
+            json!(schema["maximum"].as_u64().map_or(min, |max| min.min(max)))
+        }
+        other => panic!("unsupported schema type {other:?}: {schema}"),
+    }
+}
+
+/// Every option the server forwards for any published property must exist in
+/// the real CLI's `--help`, and every published property must be forwarded
+/// (unless the server consumes it itself). Mock `rewind`, `rewindjvm`,
+/// `rewindpy` record argv; the real binaries supply `--help`.
+#[cfg(unix)]
+#[test]
+fn mcp_stdio_every_forwarded_option_exists_in_cli_help() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mcp_bin = PathBuf::from(env!("CARGO_BIN_EXE_rewind-mcp"));
+    let real: Vec<(&str, PathBuf)> = ["rewind", "rewindjvm", "rewindpy"]
+        .into_iter()
+        .map(|n| (n, ensure_sibling_bin(&mcp_bin, n)))
+        .collect();
+
+    let tmp = tempdir().unwrap();
+    let mock_dir = tmp.path().join("mock");
+    std::fs::create_dir_all(&mock_dir).unwrap();
+    let log = tmp.path().join("argv.log");
+    let mut envs: Vec<(&str, PathBuf)> = vec![("MOCK_LOG", log.clone())];
+    for (name, env_key) in [
+        ("rewind", "REWIND_BIN"),
+        ("rewindjvm", "REWIND_JVM_BIN"),
+        ("rewindpy", "REWIND_PY_BIN"),
+    ] {
+        let p = mock_dir.join(name);
+        std::fs::write(&p, "#!/bin/sh\n{ basename \"$0\"; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; } > \"$MOCK_LOG\"\necho '{}'\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        envs.push((env_key, p));
+    }
+    let store_dir = tmp.path().join("store");
+    let store = RunStore::new(store_dir.clone());
+    for (id, rt) in [("abcd1111", RuntimeKind::Jvm), ("abcd2222", RuntimeKind::Python)] {
+        let (_, dir) = store.allocate_run_dir(id).unwrap();
+        store.write_run_record(&dir, &minimal_record(id, rt)).unwrap();
+    }
+    let env_refs: Vec<(&str, &Path)> = envs.iter().map(|(k, v)| (*k, v.as_path())).collect();
+    let mut s = McpSession::start(&env_refs, None);
+    let list = s.request("tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap().clone();
+
+    // Tools that never spawn the CLI (served in-process from rewind-core).
+    let in_process = [
+        "rewind_events",
+        "rewind_where",
+        "rewind_ls",
+        "rewind_gradle_check_build",
+        "rewind_gradle_diagnose",
+        "rewind_why_no_repro",
+    ];
+    // Properties the server consumes itself (cwd, deadline, positionals, build mode).
+    let server_side = [
+        "working_dir", "timeout_s", "target", "tests", "task", "tasks", "run_id", "capsule",
+        "build", "targeted", "passing_order", "failing_order", "task_order_seed", "output_files",
+    ];
+    let wd = tmp.path().to_string_lossy().into_owned();
+    let store_str = store_dir.to_string_lossy().into_owned();
+    // (tool, overrides, removed properties, properties not forwarded in this route)
+    let mut scenarios: Vec<(String, Value, Vec<&str>, Vec<&str>)> = vec![
+        ("rewind_check".into(), json!({"runtime": "jvm"}),
+            vec!["expected_signature", "signature_file", "preempt_on"], vec!["runtime"]),
+        ("rewind_check".into(), json!({"runtime": "python"}),
+            vec!["expected_signature", "signature_file", "gradle_task", "cp", "junit"], vec!["runtime"]),
+        ("rewind_check".into(), json!({"runtime": "jvm"}), vec![], vec![]),
+        ("rewind_replay".into(), json!({"run_id": "abcd1111", "store": store_str}), vec![], vec!["runtime"]),
+        ("rewind_replay".into(), json!({"run_id": "abcd2222", "store": store_str, "runtime": "python"}),
+            vec![], vec!["runtime"]),
+        ("rewind_fork".into(), json!({"run_id": "abcd1111", "store": store_str}), vec![], vec!["runtime"]),
+        ("rewind_fork".into(), json!({"run_id": "abcd2222", "store": store_str, "runtime": "python"}),
+            vec![], vec!["runtime"]),
+        ("rewind_prove".into(), json!({"mode": "schedule", "build": false}), vec!["verify"],
+            vec!["seeds", "gradle_args"]),
+        ("rewind_prove".into(), json!({"mode": "schedule", "build": false}), vec![],
+            vec!["seeds", "gradle_args", "mode"]),
+        ("rewind_repro".into(), json!({}), vec!["capsule"], vec![]),
+        ("rewind_repro".into(), json!({"last": false}), vec!["project_dir"], vec![]),
+    ];
+    for t in &tools {
+        let name = t["name"].as_str().unwrap();
+        if !in_process.contains(&name) && !scenarios.iter().any(|s| s.0 == name) {
+            scenarios.push((name.to_string(), json!({}), vec![], vec![]));
+        }
+    }
+
+    let mut help_cache = std::collections::HashMap::new();
+    for (tool, overrides, removed, route_server_side) in &scenarios {
+        let def = tools.iter().find(|t| t["name"] == tool.as_str()).unwrap();
+        let props = def["inputSchema"]["properties"].as_object().unwrap();
+        let mut args = serde_json::Map::new();
+        for (k, ps) in props {
+            if !removed.contains(&k.as_str()) && k != "timeout_s" {
+                args.insert(k.clone(), synth_value(ps));
+            }
+        }
+        args.insert("working_dir".into(), json!(wd));
+        for (k, v) in overrides.as_object().unwrap() {
+            args.insert(k.clone(), v.clone());
+        }
+        let _ = std::fs::remove_file(&log);
+        let resp = s.call(tool, Value::Object(args.clone()));
+        assert!(resp.get("error").is_none(), "{tool}: {resp}");
+        let argv: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap_or_else(|_| panic!("{tool} did not spawn the CLI: {resp}"))
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let (bin_name, sub) = (argv[0].clone(), argv[1].clone());
+        let bin = &real.iter().find(|(n, _)| *n == bin_name).unwrap().1;
+        let flags = help_cache
+            .entry((bin_name.clone(), sub.clone()))
+            .or_insert_with(|| help_flags(bin, &sub));
+        let emitted: Vec<String> = argv[2..]
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .filter(|a| a.starts_with("--"))
+            .map(|a| a.split('=').next().unwrap().to_string())
+            .collect();
+        for flag in &emitted {
+            assert!(
+                flags.contains(flag),
+                "{tool} forwards {flag} but `{bin_name} {sub} --help` has no such option"
+            );
+        }
+        for (k, v) in &args {
+            if server_side.contains(&k.as_str())
+                || route_server_side.contains(&k.as_str())
+                || v == &json!(false)
+            {
+                continue;
+            }
+            let kebab = k.replace('_', "-");
+            let mut candidates = vec![format!("--{kebab}"), format!("--{}", kebab.trim_end_matches('s'))];
+            match k.as_str() {
+                "project_dir" => candidates.extend(["--dir".to_string(), "--project-dir".to_string()]),
+                "classpath" => candidates.extend(["--cp".to_string(), "--classpath".to_string()]),
+                "step" => candidates.push("--from".to_string()),
+                _ => {}
+            }
+            assert!(
+                candidates.iter().any(|c| emitted.contains(c)),
+                "{tool}: published property '{k}' is not forwarded to `{bin_name} {sub}` (argv {argv:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn mcp_stdio_rejects_arguments_outside_the_schema_with_invalid_params() {
+    let mut s = McpSession::start(&[], None);
+    let resp = s.call("rewind_where", json!({"run_id": "abcd", "stepp": 3}));
+    assert_eq!(resp["error"]["code"], -32602, "{resp}");
+    let msg = resp["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("unknown argument 'stepp'"), "{msg}");
+    assert!(msg.contains("did you mean 'step'"), "{msg}");
+    assert!(msg.contains("valid arguments: context_window, run_id, step"), "{msg}");
+
+    let resp = s.call("rewind_check", json!({"target": "A#b", "seeds": 0}));
+    assert_eq!(resp["error"]["code"], -32602, "{resp}");
+    let resp = s.call("rewind_check", json!({"target": "A#b", "seeds": 1, "snapshot_mode": "turbo"}));
+    assert_eq!(resp["error"]["code"], -32602, "{resp}");
+
+    let list = s.request("tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 24);
+    for t in tools {
+        let props = t["inputSchema"]["properties"].as_object().unwrap();
+        assert!(!props.contains_key("expectedSignature"), "{}", t["name"]);
+        assert!(!props.contains_key("signatureFile"), "{}", t["name"]);
+    }
 }

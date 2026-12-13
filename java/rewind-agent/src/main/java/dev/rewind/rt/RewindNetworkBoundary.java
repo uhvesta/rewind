@@ -2057,8 +2057,59 @@ public final class RewindNetworkBoundary {
         return buildReplayedHttpResponse(match, httpRequest, bodyHandler, "");
     }
 
-    @SuppressWarnings({"unchecked", "rawtypes"})
     public Object buildReplayedHttpResponse(
+            FaultMatchResult match, Object httpRequest, Object bodyHandler, String loc) throws IOException {
+        java.util.concurrent.CompletableFuture<Object> response =
+                buildReplayedHttpResponseAsync(match, httpRequest, bodyHandler, loc);
+        try {
+            return awaitReplayedHttpResponse(response, loc);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new java.io.InterruptedIOException("interrupted awaiting the replayed HttpResponse body");
+        }
+    }
+
+    /**
+     * Waits for a replayed response with the scheduler's cooperative future wait, so a body that another
+     * managed thread completes can make progress (A2:NET-15). Body failures surface as an
+     * {@link IOException} like {@code HttpClient.send}; {@link RewindAbortError} always propagates.
+     */
+    public Object awaitReplayedHttpResponse(java.util.concurrent.CompletableFuture<Object> response, String loc)
+            throws IOException, InterruptedException {
+        String file = loc != null ? loc : "";
+        int line = 0;
+        int colon = file.lastIndexOf(':');
+        if (colon > 0) {
+            try {
+                line = Integer.parseInt(file.substring(colon + 1));
+                file = file.substring(0, colon);
+            } catch (NumberFormatException ignored) {
+                line = 0;
+            }
+        }
+        try {
+            return RewindHooks.cfGet(response, file, line);
+        } catch (java.util.concurrent.ExecutionException ee) {
+            throw replayedBodyFailure(ee.getCause() != null ? ee.getCause() : ee);
+        }
+    }
+
+    private static IOException replayedBodyFailure(Throwable t) {
+        while (t instanceof java.util.concurrent.CompletionException && t.getCause() != null) {
+            t = t.getCause();
+        }
+        if (t instanceof RewindAbortError) {
+            throw (RewindAbortError) t;
+        }
+        return new IOException(String.valueOf(t.getMessage()), t);
+    }
+
+    /**
+     * Builds a replayed {@code HttpResponse} whose future completes when the body subscriber's
+     * {@code getBody()} stage does; {@code sendAsync} returns it without blocking.
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public java.util.concurrent.CompletableFuture<Object> buildReplayedHttpResponseAsync(
             FaultMatchResult match, Object httpRequest, Object bodyHandler, String loc) throws IOException {
         if (match == null) {
             throw new IllegalArgumentException("match must not be null");
@@ -2105,10 +2156,10 @@ public final class RewindNetworkBoundary {
                 }
             }
             final URI finalUri = reqUri;
-            final Object bodyValue = resolveReplayedHttpBody(rule, bodyHandler, httpHeaders, status, version, cl);
             final Object finalRequest = httpRequest;
 
-            return Proxy.newProxyInstance(
+            return startReplayedHttpBody(rule, bodyHandler, httpHeaders, status, version, cl)
+                    .thenApply(bodyValue -> Proxy.newProxyInstance(
                     responseCls.getClassLoader(),
                     new Class<?>[]{responseCls},
                     new InvocationHandler() {
@@ -2150,7 +2201,9 @@ public final class RewindNetworkBoundary {
                             }
                             return null;
                         }
-                    });
+                    }));
+        } catch (RewindAbortError abort) {
+            throw abort;
         } catch (Throwable t) {
             throw new IOException("Failed to build replayed HttpResponse", t);
         }
@@ -2183,7 +2236,12 @@ public final class RewindNetworkBoundary {
         return null;
     }
 
-    private static Object resolveReplayedHttpBody(
+    /**
+     * Feeds the replayed body to the caller's {@code BodyHandler} and returns its {@code getBody()} stage.
+     * Delivery honours Flow demand and cancellation (see {@link ReplayedBodySubscription}); a failing
+     * handler or subscriber fails the returned future, and {@link RewindAbortError} propagates (A2:NET-15).
+     */
+    private static java.util.concurrent.CompletableFuture<Object> startReplayedHttpBody(
             FaultRule rule,
             Object bodyHandler,
             final Object httpHeaders,
@@ -2191,74 +2249,199 @@ public final class RewindNetworkBoundary {
             final Object version,
             ClassLoader cl) {
         byte[] bodyBytes = rule.resolveResponseBodyBytes();
-        if (bodyHandler != null) {
-            try {
-                Class<?> bhCls = RewindCompat.loadReflectiveClass("java.net.http.HttpResponse$BodyHandler", cl);
-                if (bhCls.isInstance(bodyHandler)) {
-                    Class<?> riCls = RewindCompat.loadReflectiveClass("java.net.http.HttpResponse$ResponseInfo", cl);
-                    Class<?> flowSubCls = RewindCompat.loadReflectiveClass("java.util.concurrent.Flow$Subscriber", cl);
-                    Class<?> flowSubscriptionCls = RewindCompat.loadReflectiveClass(
-                            "java.util.concurrent.Flow$Subscription", cl);
-                    Class<?> bodySubCls = RewindCompat.loadReflectiveClass(
-                            "java.net.http.HttpResponse$BodySubscriber", cl);
-
-                    Object responseInfo = Proxy.newProxyInstance(
-                            riCls.getClassLoader(),
-                            new Class<?>[]{riCls},
-                            new InvocationHandler() {
-                                @Override
-                                public Object invoke(Object proxy, Method method, Object[] args) {
-                                    String name = method.getName();
-                                    if ("statusCode".equals(name)) {
-                                        return Integer.valueOf(status);
-                                    }
-                                    if ("headers".equals(name)) {
-                                        return httpHeaders;
-                                    }
-                                    if ("version".equals(name)) {
-                                        return version;
-                                    }
-                                    return null;
-                                }
-                            });
-
-                    Object subscriber = bhCls.getMethod("apply", riCls).invoke(bodyHandler, responseInfo);
-                    if (subscriber != null) {
-                        Object subscription = Proxy.newProxyInstance(
-                                flowSubscriptionCls.getClassLoader(),
-                                new Class<?>[]{flowSubscriptionCls},
-                                new InvocationHandler() {
-                                    @Override
-                                    public Object invoke(Object proxy, Method method, Object[] args) {
-                                        return null;
-                                    }
-                                });
-                        flowSubCls.getMethod("onSubscribe", flowSubscriptionCls).invoke(subscriber, subscription);
-                        if (bodyBytes.length > 0) {
-                            flowSubCls.getMethod("onNext", Object.class)
-                                    .invoke(subscriber, Collections.singletonList(ByteBuffer.wrap(bodyBytes)));
+        try {
+            Class<?> bhCls = bodyHandler == null ? null
+                    : RewindCompat.loadReflectiveClass("java.net.http.HttpResponse$BodyHandler", cl);
+            if (bhCls == null || !bhCls.isInstance(bodyHandler)) {
+                return java.util.concurrent.CompletableFuture.completedFuture(
+                        (Object) new String(bodyBytes, StandardCharsets.UTF_8));
+            }
+            Class<?> riCls = RewindCompat.loadReflectiveClass("java.net.http.HttpResponse$ResponseInfo", cl);
+            Class<?> flowSubCls = RewindCompat.loadReflectiveClass("java.util.concurrent.Flow$Subscriber", cl);
+            Class<?> flowSubscriptionCls = RewindCompat.loadReflectiveClass(
+                    "java.util.concurrent.Flow$Subscription", cl);
+            Class<?> bodySubCls = RewindCompat.loadReflectiveClass(
+                    "java.net.http.HttpResponse$BodySubscriber", cl);
+            Object responseInfo = Proxy.newProxyInstance(
+                    riCls.getClassLoader(),
+                    new Class<?>[]{riCls},
+                    new InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method method, Object[] args) {
+                            String name = method.getName();
+                            if ("statusCode".equals(name)) {
+                                return Integer.valueOf(status);
+                            }
+                            if ("headers".equals(name)) {
+                                return httpHeaders;
+                            }
+                            if ("version".equals(name)) {
+                                return version;
+                            }
+                            return null;
                         }
-                        flowSubCls.getMethod("onComplete").invoke(subscriber);
-                        Object completionStage = bodySubCls.getMethod("getBody").invoke(subscriber);
-                        if (completionStage instanceof java.util.concurrent.CompletionStage) {
-                            return ((java.util.concurrent.CompletionStage<?>) completionStage)
-                                    .toCompletableFuture()
-                                    .get();
+                    });
+            Object subscriber = invokeUnwrapped(bhCls.getMethod("apply", riCls), bodyHandler, responseInfo);
+            if (subscriber == null) {
+                throw new NullPointerException("BodyHandler.apply returned null");
+            }
+            Object stage = invokeUnwrapped(bodySubCls.getMethod("getBody"), subscriber);
+            if (!(stage instanceof java.util.concurrent.CompletionStage)) {
+                throw new IllegalStateException("BodySubscriber.getBody() returned " + stage);
+            }
+            final java.util.concurrent.CompletableFuture<Object> body = new java.util.concurrent.CompletableFuture<>();
+            ((java.util.concurrent.CompletionStage<?>) stage).whenComplete((v, e) -> {
+                if (e != null) {
+                    body.completeExceptionally(e);
+                } else {
+                    body.complete(v);
+                }
+            });
+            ReplayedBodySubscription subscription =
+                    new ReplayedBodySubscription(subscriber, flowSubCls, flowSubscriptionCls, bodyBytes);
+            subscription.start(Proxy.newProxyInstance(
+                    flowSubscriptionCls.getClassLoader(), new Class<?>[]{flowSubscriptionCls}, subscription));
+            return body;
+        } catch (RewindAbortError abort) {
+            throw abort;
+        } catch (Throwable t) {
+            java.util.concurrent.CompletableFuture<Object> failed = new java.util.concurrent.CompletableFuture<>();
+            failed.completeExceptionally(t);
+            return failed;
+        }
+    }
+
+    private static Object invokeUnwrapped(Method m, Object target, Object... args) throws Throwable {
+        try {
+            return m.invoke(target, args);
+        } catch (InvocationTargetException ite) {
+            throw ite.getCause() != null ? ite.getCause() : ite;
+        }
+    }
+
+    /**
+     * Reactive-Streams-conformant {@code Flow.Subscription} for one replayed body: a single
+     * {@code onNext(List<ByteBuffer>)} only once demand is positive, then {@code onComplete} (immediately
+     * for an empty body); nothing after {@code cancel}; {@code onError(IllegalArgumentException)} for
+     * {@code request(n <= 0)} (rule 3.9). Signals are serialized by a work-in-progress counter that
+     * {@link #start} holds until {@code onSubscribe} returns, so re-entrant {@code request} calls never
+     * recurse. A subscriber method that throws cancels the subscription and the failure propagates.
+     */
+    private static final class ReplayedBodySubscription implements InvocationHandler {
+        private final Object subscriber;
+        private final Method onSubscribe;
+        private final Method onNext;
+        private final Method onError;
+        private final Method onComplete;
+        private final byte[] body;
+        private final java.util.concurrent.atomic.AtomicLong requested = new java.util.concurrent.atomic.AtomicLong();
+        private final java.util.concurrent.atomic.AtomicInteger wip = new java.util.concurrent.atomic.AtomicInteger(1);
+        private volatile boolean cancelled;
+        private volatile Throwable badRequest;
+        private boolean bodySent;   // only touched by the wip owner
+        private boolean terminated; // only touched by the wip owner
+
+        ReplayedBodySubscription(Object subscriber, Class<?> flowSubCls, Class<?> subscriptionCls, byte[] body)
+                throws NoSuchMethodException {
+            this.subscriber = subscriber;
+            this.onSubscribe = flowSubCls.getMethod("onSubscribe", subscriptionCls);
+            this.onNext = flowSubCls.getMethod("onNext", Object.class);
+            this.onError = flowSubCls.getMethod("onError", Throwable.class);
+            this.onComplete = flowSubCls.getMethod("onComplete");
+            this.body = body;
+        }
+
+        void start(Object subscriptionProxy) throws Throwable {
+            signal(onSubscribe, subscriptionProxy);
+            drain(1);
+        }
+
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            String name = method.getName();
+            if ("request".equals(name) && args != null && args.length == 1) {
+                request(((Long) args[0]).longValue());
+                return null;
+            }
+            if ("cancel".equals(name)) {
+                cancelled = true;
+                return null;
+            }
+            if ("equals".equals(name) && args != null && args.length == 1) {
+                return Boolean.valueOf(proxy == args[0]);
+            }
+            if ("hashCode".equals(name)) {
+                return Integer.valueOf(System.identityHashCode(proxy));
+            }
+            if ("toString".equals(name)) {
+                return "ReplayedHttpBodySubscription";
+            }
+            return null;
+        }
+
+        private void request(long n) throws Throwable {
+            if (n <= 0L) {
+                if (badRequest == null) {
+                    badRequest = new IllegalArgumentException(
+                            "Flow.Subscription.request(" + n + "): demand must be positive (Reactive Streams 3.9)");
+                }
+            } else {
+                long cur;
+                long next;
+                do {
+                    cur = requested.get();
+                    next = cur + n;
+                    if (next < 0L) {
+                        next = Long.MAX_VALUE;
+                    }
+                } while (!requested.compareAndSet(cur, next));
+            }
+            if (wip.getAndIncrement() == 0) {
+                drain(1);
+            }
+        }
+
+        private void drain(int missed) throws Throwable {
+            for (;;) {
+                if (!terminated) {
+                    if (cancelled) {
+                        terminated = true;
+                    } else if (badRequest != null) {
+                        terminated = true;
+                        cancelled = true;
+                        signal(onError, badRequest);
+                    } else {
+                        if (!bodySent && body.length == 0) {
+                            bodySent = true;
+                        }
+                        if (!bodySent && requested.get() > 0L) {
+                            bodySent = true;
+                            requested.decrementAndGet();
+                            signal(onNext, Collections.singletonList(ByteBuffer.wrap(body)));
+                        }
+                        if (bodySent && !cancelled) {
+                            terminated = true;
+                            signal(onComplete);
                         }
                     }
                 }
-            } catch (Throwable ignored) {
-                // Fall through to class-name / default resolution below.
-            }
-            String bhName = bodyHandler.getClass().getName();
-            if (bhName.contains("ByteArray")) {
-                return bodyBytes;
-            }
-            if (bhName.contains("InputStream")) {
-                return new ByteArrayInputStream(bodyBytes);
+                missed = wip.addAndGet(-missed);
+                if (missed == 0) {
+                    return;
+                }
             }
         }
-        return new String(bodyBytes, StandardCharsets.UTF_8);
+
+        private void signal(Method m, Object... args) throws Throwable {
+            try {
+                invokeUnwrapped(m, subscriber, args);
+            } catch (Throwable t) {
+                // Rule 2.13 violation: treat the subscription as cancelled and surface the failure.
+                cancelled = true;
+                terminated = true;
+                throw t;
+            }
+        }
     }
 
     private static final class ReplayedHttpURLConnection extends HttpURLConnection {

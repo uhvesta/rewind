@@ -1,7 +1,6 @@
 use anyhow::Result;
 use rewind_core::prng::SplitMix64;
 use rewind_core::runner::{RunRequest, WorkerAdapter, WorkerCommand};
-use rewind_core::schema::{DEFAULT_LOCALE, DEFAULT_TIMEZONE};
 use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -517,20 +516,21 @@ impl WorkerAdapter for JvmWorker {
         if !has_perf_data_flag {
             args.push("-XX:-UsePerfData".to_string());
         }
-        let tz = if req.perturbations.clock_epoch == Some(rewind_core::schema::ClockEpoch::Dst)
-            && (req.timezone.is_empty() || req.timezone == DEFAULT_TIMEZONE)
-        {
-            "America/Los_Angeles"
-        } else if req.timezone.is_empty() {
-            DEFAULT_TIMEZONE
-        } else {
-            req.timezone.as_str()
-        };
-        let locale = if req.locale.is_empty() {
-            DEFAULT_LOCALE
-        } else {
-            req.locale.as_str()
-        };
+        // Same resolution as run.json/worker config (incl. seeded --tz-chaos/--locale-chaos).
+        let tz_owned = rewind_core::prng::perturbation_caps::effective_timezone(
+            req.runtime,
+            req.seed,
+            &req.timezone,
+            &req.perturbations,
+        );
+        let tz = tz_owned.as_str();
+        let locale_owned = rewind_core::prng::perturbation_caps::effective_locale(
+            req.runtime,
+            req.seed,
+            &req.locale,
+            &req.perturbations,
+        );
+        let locale = locale_owned.as_str();
         let (lang, country) = if locale.eq_ignore_ascii_case("ROOT") || locale == "C" {
             ("", "")
         } else if let Some((l, c)) = locale.split_once('_').or_else(|| locale.split_once('-')) {
@@ -564,7 +564,11 @@ impl WorkerAdapter for JvmWorker {
     }
 
     fn build_server_command(&self, req: &RunRequest) -> Result<Option<WorkerCommand>> {
+        // tz/locale chaos launch each seed with its own -Duser.timezone/-Duser.language; a pooled
+        // JVM keeps the zone/locale it was started with, so those runs must launch cold.
         if req.perturbations.scrub_env
+            || req.perturbations.tz_chaos
+            || req.perturbations.locale_chaos
             || req.no_warm_pool
             || is_env_truthy("REWIND_DISABLE_WARM_JVM")
             || is_env_truthy("REWIND_NO_WARM_POOL")
@@ -584,6 +588,24 @@ impl WorkerAdapter for JvmWorker {
         }
         cmd.args.push("--server".to_string());
         Ok(Some(cmd))
+    }
+
+    /// The exact cold launch (java, agent, jvm args, classpath, env overrides, cwd) with any
+    /// per-process `@argfile` normalized back to `-cp <classpath>`. The agent-jar and classpath
+    /// contents are already covered by `inputs_hash`.
+    fn launch_fingerprint(&self, req: &RunRequest) -> String {
+        let Ok(mut cmd) = self.build_command(req, Path::new(""), Path::new("")) else {
+            return "jvm-launch:unbuildable".to_string();
+        };
+        cmd.args = cmd
+            .args
+            .into_iter()
+            .flat_map(|a| match recorded_classpath(&a) {
+                Some(cp) => vec!["-cp".to_string(), cp],
+                None => vec![a],
+            })
+            .collect();
+        rewind_core::runner::worker_command_fingerprint(&cmd, &["jvm"])
     }
 }
 
@@ -677,6 +699,38 @@ mod tests {
     }
 
     #[test]
+    fn cache_launch_fingerprint_tracks_env_cwd_and_args_but_not_argfile_names() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let req = sample_req();
+        let base = sample_worker(vec!["-Xmx256m"]);
+        let fp = base.launch_fingerprint(&req);
+        assert_eq!(fp, base.launch_fingerprint(&req));
+
+        let mut env = base.clone();
+        env.environment = vec![("FOO".to_string(), "1".to_string())];
+        let mut cwd = base.clone();
+        cwd.work_dir = PathBuf::from("/tmp/other");
+        let mut junit = base.clone();
+        junit.junit_mode = true;
+        let args = sample_worker(vec!["-Xmx512m"]);
+        for (label, w) in [("env", env), ("cwd", cwd), ("junit", junit), ("jvm_args", args)] {
+            assert_ne!(fp, w.launch_fingerprint(&req), "{label}");
+        }
+
+        // Long classpaths go through a per-process @argfile; the fingerprint sees the classpath.
+        let mut long = base.clone();
+        long.classpath = (0..64)
+            .map(|i| format!("/tmp/rewind-fp-test/lib{i}.jar"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let long_fp = long.launch_fingerprint(&req);
+        assert_eq!(long_fp, long.launch_fingerprint(&req));
+        let mut long2 = long.clone();
+        long2.classpath.push_str(":/tmp/rewind-fp-test/extra.jar");
+        assert_ne!(long_fp, long2.launch_fingerprint(&req));
+    }
+
+    #[test]
     fn jvm_worker_builds_javaagent_and_rewind_runner_cmd() {
         let worker = sample_worker(vec!["-Xmx256m"]);
         let req = sample_req();
@@ -702,6 +756,28 @@ mod tests {
             ]
         );
         assert_eq!(cmd.env, vec![("TZ".to_string(), "UTC".to_string())]);
+    }
+
+    #[test]
+    fn jvm_worker_launches_seeded_tz_and_locale_chaos_cold() {
+        use rewind_core::prng::perturbation_caps::{chaos_locale_for_seed, chaos_timezone_for_seed};
+        let worker = sample_worker(vec![]);
+        let mut req = sample_req();
+        req.perturbations.tz_chaos = true;
+        req.perturbations.locale_chaos = true;
+        let cmd = worker
+            .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        let zone = chaos_timezone_for_seed(req.seed);
+        let (lang, country) = chaos_locale_for_seed(req.seed).split_once('-').unwrap();
+        assert!(cmd.args.contains(&format!("-Duser.timezone={zone}")), "{:?}", cmd.args);
+        assert!(cmd.args.contains(&format!("-Duser.language={lang}")));
+        assert!(cmd.args.contains(&format!("-Duser.country={country}")));
+        assert_eq!(cmd.env, vec![("TZ".to_string(), zone.to_string())]);
+        assert!(
+            worker.build_server_command(&req).unwrap().is_none(),
+            "a pooled JVM keeps its launch zone/locale, so chaos runs must launch cold"
+        );
     }
 
     #[test]

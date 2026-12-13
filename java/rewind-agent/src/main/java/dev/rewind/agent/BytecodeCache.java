@@ -21,6 +21,8 @@ public final class BytecodeCache {
     private static final byte[] HEX_DIGITS = "0123456789abcdef".getBytes(StandardCharsets.US_ASCII);
 
     private static final ConcurrentHashMap<String, byte[]> L1 = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, String[]> DEPS_L1 = new ConcurrentHashMap<>();
+    private static final String DEPS_HEADER = "rewind-bytecode-deps-v1";
     private static final AtomicLong HITS = new AtomicLong(0L);
     private static final AtomicLong MISSES = new AtomicLong(0L);
 
@@ -152,6 +154,107 @@ public final class BytecodeCache {
         }
     }
 
+    /**
+     * Key under which the transformation of the class with {@code baseKey} is stored when it consulted
+     * exactly the dependencies {@code dependencyValues} (name to value, iterated in sorted order).
+     */
+    public static String dependencyKey(String baseKey, java.util.SortedMap<String, String> dependencyValues) {
+        MessageDigest md = SHA256.get();
+        md.reset();
+        md.update("deps-v1".getBytes(StandardCharsets.UTF_8));
+        md.update((byte) 0);
+        md.update((baseKey != null ? baseKey : "").getBytes(StandardCharsets.UTF_8));
+        for (java.util.Map.Entry<String, String> e : dependencyValues.entrySet()) {
+            md.update((byte) 0);
+            md.update(e.getKey().getBytes(StandardCharsets.UTF_8));
+            md.update((byte) 1);
+            md.update((e.getValue() != null ? e.getValue() : "").getBytes(StandardCharsets.UTF_8));
+        }
+        return toLowerHex(md.digest());
+    }
+
+    /** Dependency names recorded for {@code baseKey}, or null (counted as a miss) if none. */
+    public static String[] getDependencyNames(String baseKey) {
+        if (baseKey == null || baseKey.isEmpty()) {
+            MISSES.incrementAndGet();
+            return null;
+        }
+        String[] cached = DEPS_L1.get(baseKey);
+        if (cached != null) {
+            return cached;
+        }
+        if (isEnabled()) {
+            try {
+                Path target = resolveCacheDir().resolve(baseKey + ".deps");
+                if (Files.isRegularFile(target) && Files.isReadable(target)) {
+                    String text = new String(Files.readAllBytes(target), StandardCharsets.UTF_8);
+                    if (text.startsWith(DEPS_HEADER + "\n")) {
+                        String body = text.substring(DEPS_HEADER.length() + 1);
+                        String[] names = body.isEmpty() ? new String[0] : body.split("\n");
+                        putDepsL1(baseKey, names);
+                        return names;
+                    }
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // Fail gracefully on any cache read error
+            }
+        }
+        MISSES.incrementAndGet();
+        return null;
+    }
+
+    public static void putDependencyNames(String baseKey, java.util.Collection<String> names) {
+        if (baseKey == null || baseKey.isEmpty() || names == null) {
+            return;
+        }
+        String[] arr = names.toArray(new String[0]);
+        putDepsL1(baseKey, arr);
+        if (!isEnabled()) {
+            return;
+        }
+        StringBuilder sb = new StringBuilder(DEPS_HEADER).append('\n');
+        for (int i = 0; i < arr.length; i++) {
+            if (i > 0) {
+                sb.append('\n');
+            }
+            sb.append(arr[i]);
+        }
+        writeAtomically(baseKey, ".deps", sb.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void putDepsL1(String key, String[] names) {
+        if (DEPS_L1.size() >= MAX_L1_ENTRIES) {
+            DEPS_L1.clear();
+        }
+        DEPS_L1.put(key, names);
+    }
+
+    private static void writeAtomically(String key, String suffix, byte[] data) {
+        Path tmp = null;
+        try {
+            Path dir = resolveCacheDir();
+            Files.createDirectories(dir);
+            Path target = dir.resolve(key + suffix);
+            tmp = Files.createTempFile(dir, key + "-", ".tmp");
+            Files.write(tmp, data);
+            try {
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            tmp = null;
+        } catch (IOException | RuntimeException ignored) {
+            // Ignore cache write failures gracefully
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException | RuntimeException ignored) {
+                }
+            }
+        }
+    }
+
     public static long getHits() {
         return HITS.get();
     }
@@ -162,6 +265,7 @@ public final class BytecodeCache {
 
     public static void resetForTests() {
         L1.clear();
+        DEPS_L1.clear();
         HITS.set(0L);
         MISSES.set(0L);
     }

@@ -13,6 +13,9 @@ use std::process::Command;
 use std::time::SystemTime;
 use walkdir::{DirEntry, WalkDir};
 
+/// Capsule trust boundary for `rewind repro` (F-TRUST-01): a capsule is data.
+pub mod trust;
+
 pub const CAPSULE_SCHEMA_VERSION: &str = "rewind-capsule/v1";
 pub const SYNC_SKETCH_SCHEMA_VERSION: &str = "rewind-sync-sketch/v1";
 
@@ -303,6 +306,75 @@ impl CapsuleV1 {
     }
 }
 
+/// Human-readable list of the capsule formats [`load_capsule_file`] accepts.
+pub const ACCEPTED_CAPSULE_FORMATS: &str = "rewind-capsule/v1 JSON (Gradle profile capsule), \
+rewind-bazel-capsule/v1 JSON (`rewind bazel-wrap`), rewind-capsule-v2 binary (magic RWCAP002, \
+`rewind import-failure --out-capsule`)";
+
+/// A capsule decoded by [`load_capsule_file`], tagged with the on-disk format it came from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoadedCapsule {
+    /// `rewind-capsule/v1` JSON with recorded test launches.
+    V1(CapsuleV1),
+    /// `rewind-bazel-capsule/v1` JSON written by `rewind bazel-wrap`.
+    Bazel(crate::bazel_wrap::BazelCapsuleV1),
+    /// Binary `RWCAP002` capsule: an imported failure anchor without launch inputs.
+    V2(crate::capsule_v2::CapsuleV2),
+}
+
+impl LoadedCapsule {
+    /// Stable format identifier (`rewind-capsule/v1`, `rewind-bazel-capsule/v1`, `rewind-capsule-v2`).
+    pub fn format_name(&self) -> &'static str {
+        match self {
+            LoadedCapsule::V1(_) => CAPSULE_SCHEMA_VERSION,
+            LoadedCapsule::Bazel(_) => crate::bazel_wrap::BAZEL_CAPSULE_SCHEMA_VERSION,
+            LoadedCapsule::V2(_) => "rewind-capsule-v2",
+        }
+    }
+}
+
+/// Read a capsule of any supported format, sniffing the `RWCAP002` binary magic before JSON.
+pub fn load_capsule_file(path: &Path) -> Result<LoadedCapsule> {
+    let bytes =
+        fs::read(path).with_context(|| format!("failed to read capsule file {}", path.display()))?;
+    decode_capsule_bytes(&bytes).with_context(|| format!("invalid capsule file {}", path.display()))
+}
+
+/// Decode capsule bytes: binary `RWCAP002` (validated header, slabs, and SHA-256 footer) or JSON
+/// dispatched on `schemaVersion`. Unknown input yields an error listing the accepted formats.
+pub fn decode_capsule_bytes(bytes: &[u8]) -> Result<LoadedCapsule> {
+    use crate::capsule_v2::{CapsuleV2, CAPSULE_V2_MAGIC};
+    let magic_prefix = &bytes[..bytes.len().min(CAPSULE_V2_MAGIC.len())];
+    if magic_prefix.len() >= 4 && CAPSULE_V2_MAGIC.starts_with(magic_prefix) {
+        return CapsuleV2::decode_binary(bytes)
+            .map(LoadedCapsule::V2)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "corrupt or truncated rewind-capsule-v2 binary (magic RWCAP002, {} bytes): {e:#}",
+                    bytes.len()
+                )
+            });
+    }
+    let unrecognized = |why: &str| {
+        anyhow::anyhow!("unrecognized capsule format ({why}); accepted formats: {ACCEPTED_CAPSULE_FORMATS}")
+    };
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| unrecognized("binary data without the RWCAP002 magic header"))?;
+    let text = text.trim_start_matches('\u{feff}');
+    let val: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| unrecognized(&format!("not a JSON document: {e}")))?;
+    match val.get("schemaVersion").and_then(|v| v.as_str()) {
+        Some(CAPSULE_SCHEMA_VERSION) => serde_json::from_value(val)
+            .map(LoadedCapsule::V1)
+            .context("failed to parse rewind-capsule/v1 JSON"),
+        Some(crate::bazel_wrap::BAZEL_CAPSULE_SCHEMA_VERSION) => serde_json::from_value(val)
+            .map(LoadedCapsule::Bazel)
+            .context("failed to parse rewind-bazel-capsule/v1 JSON"),
+        Some(other) => Err(unrecognized(&format!("unsupported schemaVersion '{other}'"))),
+        None => Err(unrecognized("JSON without a schemaVersion field")),
+    }
+}
+
 fn is_skipped_discovery_dir(entry: &DirEntry) -> bool {
     if entry.depth() == 0 || !entry.file_type().is_dir() {
         return false;
@@ -510,25 +582,30 @@ impl LocalEnvSnapshot {
     }
 }
 
-fn detect_java_executable(capsule: &CapsuleV1) -> PathBuf {
-    for launch in &capsule.test_launches {
-        if let Some(exe) = launch.executable.as_deref().filter(|s| !s.trim().is_empty()) {
-            let p = PathBuf::from(exe);
-            if p.is_file() {
-                return p;
-            }
-        }
-        if let Some(home) = launch.jdk_home.as_deref().filter(|s| !s.trim().is_empty()) {
-            let bin = PathBuf::from(home).join("bin").join(if cfg!(windows) {
-                "java.exe"
-            } else {
-                "java"
-            });
-            if bin.is_file() {
-                return bin;
-            }
-        }
-    }
+/// Version of a capsule-named JDK, read only from `<home>/release`: a capsule is data, so the
+/// binaries it names are never executed (F-TRUST-01).
+fn capsule_named_jdk_release_version(capsule: &CapsuleV1) -> Option<String> {
+    capsule.test_launches.iter().find_map(|launch| {
+        let from_home = launch
+            .jdk_home
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let from_exe = launch
+            .executable
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|exe| PathBuf::from(exe).canonicalize().ok())
+            .and_then(|bin| bin.parent().and_then(Path::parent).map(Path::to_path_buf));
+        from_home
+            .into_iter()
+            .chain(from_exe)
+            .find_map(|home| release_version(&home))
+    })
+}
+
+/// The locally resolved `java` (JAVA_HOME, else PATH); never a capsule-named binary.
+fn detect_java_executable() -> PathBuf {
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
         let bin = PathBuf::from(java_home)
             .join("bin")
@@ -569,7 +646,10 @@ pub fn release_version(home: &Path) -> Option<String> {
 }
 
 fn detect_local_jdk_version(capsule: &CapsuleV1) -> Option<String> {
-    let java_bin = detect_java_executable(capsule);
+    if let Some(version) = capsule_named_jdk_release_version(capsule) {
+        return Some(version);
+    }
+    let java_bin = detect_java_executable();
     let resolved = if java_bin == Path::new("java") {
         std::env::var_os("PATH").and_then(|paths| {
             std::env::split_paths(&paths)
@@ -1507,5 +1587,73 @@ mod tests {
         fs::write(&file, "IMPLEMENTOR_VERSION=17").unwrap();
         assert_eq!(release_version(dir.path()).as_deref(), Some("17"));
         assert_ne!(hash_classpath_entry(&file).unwrap().unwrap(), hash);
+    }
+
+    #[test]
+    fn load_capsule_file_round_trips_all_formats_and_names_formats_on_bad_input() {
+        use crate::capsule_v2::{CapsuleV2, FailureAnchor};
+        let dir = tempdir().unwrap();
+        let load = |name: &str, bytes: &[u8]| {
+            let p = dir.path().join(name);
+            fs::write(&p, bytes).unwrap();
+            load_capsule_file(&p)
+        };
+
+        let v1 = r#"{"schemaVersion":"rewind-capsule/v1","createdAt":"t","host":{"os":"Linux"}}"#;
+        match load("v1.json", v1.as_bytes()).unwrap() {
+            LoadedCapsule::V1(c) => {
+                assert_eq!(c, CapsuleV1::from_json_str(v1).unwrap());
+                assert_eq!(c.host.os, "Linux");
+            }
+            other => panic!("expected V1, got {}", other.format_name()),
+        }
+
+        let bazel = serde_json::json!({
+            "schemaVersion": "rewind-bazel-capsule/v1", "timestampUtc": "t",
+            "testTarget": "//pkg:test", "testWorkspace": null, "runtime": "jvm", "seed": 1,
+            "strategy": "pct", "exitCode": 1, "program": "java", "args": [], "injectedArgs": [],
+            "envKeys": [], "redactedEnv": {}, "stdoutExcerpt": "", "stderrExcerpt": "boom",
+            "reproduceCommand": "bazel test //pkg:test"
+        });
+        match load("bz.json", bazel.to_string().as_bytes()).unwrap() {
+            LoadedCapsule::Bazel(b) => assert_eq!(b.test_target.as_deref(), Some("//pkg:test")),
+            other => panic!("expected Bazel, got {}", other.format_name()),
+        }
+
+        let v2 = CapsuleV2 {
+            failure_anchor: FailureAnchor {
+                target_id: "com.acme.FooTest#bar".into(),
+                exception_class: "java.lang.AssertionError".into(),
+                message: "boom".into(),
+                stack_frames: vec!["com.acme.FooTest.bar(FooTest.java:9)".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let encoded = v2.encode_binary();
+        let loaded = load("v2.bin", &encoded[..]).unwrap();
+        assert_eq!(loaded.format_name(), "rewind-capsule-v2");
+        assert_eq!(loaded, LoadedCapsule::V2(v2));
+
+        let mut bad = vec![
+            ("truncated.bin", encoded[..encoded.len() - 7].to_vec(), "rewind-capsule-v2"),
+            ("magic-only.bin", b"RWCAP0".to_vec(), "truncated"),
+            ("schema.json", br#"{"schemaVersion":"rewind-capsule/v9"}"#.to_vec(), "rewind-capsule/v9"),
+            ("noschema.json", br#"{"host":{}}"#.to_vec(), "schemaVersion"),
+            ("garbage.bin", vec![0xff, 0xfe, 0x00, 0x81, 0x9c, 0x01, 0x02, 0x03, 0x04], "RWCAP002"),
+            ("text.txt", b"AssertionError: boom".to_vec(), "not a JSON document"),
+        ];
+        let mut corrupt = encoded.clone();
+        corrupt[40] ^= 0x5a;
+        bad.push(("corrupt.bin", corrupt, "SHA-256 footer mismatch"));
+        for (name, bytes, needle) in bad {
+            let err = format!("{:#}", load(name, &bytes[..]).unwrap_err());
+            assert!(err.contains(needle), "{name}: {err}");
+            assert!(!err.to_ascii_lowercase().contains("utf-8"), "{name}: {err}");
+            assert!(
+                err.contains("accepted formats") || err.contains("RWCAP002"),
+                "{name} must name the formats: {err}"
+            );
+        }
     }
 }

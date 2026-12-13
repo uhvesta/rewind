@@ -1,9 +1,13 @@
 package dev.rewind.rt;
 
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
+import java.io.PrintStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -12,6 +16,13 @@ import java.util.concurrent.ConcurrentHashMap;
  * Records only the first write to each static field per epoch and rolls back
  * dirtied fields in sub-25-microsecond time between warm-daemon runs.
  * Zero external dependencies (java.base only).
+ *
+ * <p>Soundness (F-RTSOUND-06): only the static binding is restored, never the contents of the object it
+ * points to. A static whose declared type is not known to be immutable (any array, any collection, any user
+ * type) can carry state into the next run, so registering one marks the log unsafe and
+ * {@link #rollbackEpoch()} returns {@code false}, which makes the runner retire the shared loader. The unsafe
+ * flag is sticky for the JVM: a new loader generation is not guaranteed to re-register its fields (the
+ * transformer skips registration on bytecode-cache hits), so clearing it per generation would be unsound.
  */
 public final class RewindStaticUndoLog {
 
@@ -23,16 +34,72 @@ public final class RewindStaticUndoLog {
     private static final Set<String> UNSAFE_CLASSES =
             Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
+    /**
+     * Reference types whose instances are immutable, or stateless by contract, so restoring the static
+     * binding restores everything a later run can observe through the field. Descriptor form.
+     */
+    private static final Set<String> IMMUTABLE_REFERENCE_DESCRIPTORS = new HashSet<>(Arrays.asList(
+            "Ljava/lang/String;",
+            "Ljava/lang/Boolean;",
+            "Ljava/lang/Byte;",
+            "Ljava/lang/Character;",
+            "Ljava/lang/Short;",
+            "Ljava/lang/Integer;",
+            "Ljava/lang/Long;",
+            "Ljava/lang/Float;",
+            "Ljava/lang/Double;",
+            "Ljava/lang/Class;",
+            "Ljava/math/BigInteger;",
+            "Ljava/math/BigDecimal;",
+            "Ljava/time/Instant;",
+            "Ljava/time/Duration;",
+            "Ljava/time/Period;",
+            "Ljava/time/LocalDate;",
+            "Ljava/time/LocalTime;",
+            "Ljava/time/LocalDateTime;",
+            "Ljava/time/OffsetDateTime;",
+            "Ljava/time/OffsetTime;",
+            "Ljava/time/ZonedDateTime;",
+            "Ljava/time/ZoneId;",
+            "Ljava/time/ZoneOffset;",
+            "Ljava/time/Year;",
+            "Ljava/time/YearMonth;",
+            "Ljava/time/MonthDay;",
+            "Ljava/time/DayOfWeek;",
+            "Ljava/time/Month;",
+            "Ljava/time/format/DateTimeFormatter;",
+            "Ljava/util/UUID;",
+            "Ljava/util/Locale;",
+            "Ljava/nio/charset/Charset;",
+            "Ljava/util/regex/Pattern;",
+            "Ljava/lang/invoke/MethodHandle;",
+            "Ljava/lang/invoke/VarHandle;",
+            "Ljava/lang/invoke/MethodHandles$Lookup;",
+            "Ljava/util/concurrent/atomic/AtomicIntegerFieldUpdater;",
+            "Ljava/util/concurrent/atomic/AtomicLongFieldUpdater;",
+            "Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;",
+            "Lorg/slf4j/Logger;",
+            "Ljava/util/logging/Logger;",
+            "Ljava/lang/System$Logger;",
+            "Lorg/apache/logging/log4j/Logger;",
+            "Lorg/apache/commons/logging/Log;"));
+
     private static volatile SlotEntry[] slots = new SlotEntry[256];
     private static int slotCount = 0;
 
-    private static SlotEntry[] dirtySlots = new SlotEntry[128];
+    private static UndoRecord[] dirtySlots = new UndoRecord[128];
     private static int dirtyCount = 0;
 
     private static boolean epochRollbackFailed = false;
+    private static String epochFailureReason = null;
     private static volatile boolean lastRollbackClean = true;
     private static volatile long lastRollbackNanos = 0L;
     private static volatile boolean hasUnsafeClassFlag = false;
+    private static volatile String unsafeReason = null;
+    private static String pendingRetireReason = null;
+    private static volatile String retireReason = null;
+    private static volatile int retiredGenerations = 0;
+    private static boolean retireNoticePrinted = false;
 
     static final class SlotEntry {
         final int slotId;
@@ -41,19 +108,12 @@ public final class RewindStaticUndoLog {
         final String descriptor;
         final char kind;
 
+        /** Resolved against {@link #cachedOwnerClass}; replaced when a different class (loader) writes. */
         volatile Field cachedField;
         volatile Class<?> cachedOwnerClass;
         int recordedEpoch = -1;
-
-        boolean origZ;
-        byte origB;
-        char origC;
-        short origS;
-        int origI;
-        long origJ;
-        float origF;
-        double origD;
-        Object origL;
+        /** Owner class whose first write was recorded in {@link #recordedEpoch}; cleared after rollback. */
+        Class<?> recordedOwnerClass;
 
         SlotEntry(int slotId, String ownerInternalName, String fieldName, String descriptor) {
             this.slotId = slotId;
@@ -84,6 +144,29 @@ public final class RewindStaticUndoLog {
         }
     }
 
+    /** One recorded pre-epoch value, bound to the exact {@link Field} (and so class and loader) it was read from. */
+    static final class UndoRecord {
+        final SlotEntry slot;
+        final Field field;
+        final char kind;
+
+        boolean origZ;
+        byte origB;
+        char origC;
+        short origS;
+        int origI;
+        long origJ;
+        float origF;
+        double origD;
+        Object origL;
+
+        UndoRecord(SlotEntry slot, Field field) {
+            this.slot = slot;
+            this.field = field;
+            this.kind = slot.kind;
+        }
+    }
+
     private RewindStaticUndoLog() {
     }
 
@@ -98,6 +181,7 @@ public final class RewindStaticUndoLog {
         String normOwner = normalizeOwner(ownerInternalName);
         String safeName = fieldName != null ? fieldName : "";
         String safeDesc = (descriptor != null && !descriptor.isEmpty()) ? descriptor : "Ljava/lang/Object;";
+        classifyStaticField(normOwner, safeName, safeDesc);
         String key = normOwner + "#" + safeName;
         Integer existing = SLOT_BY_KEY.get(key);
         if (existing != null) {
@@ -123,6 +207,32 @@ public final class RewindStaticUndoLog {
         }
     }
 
+    /**
+     * Marks the log unsafe (sticky) when a static of the given declared type may hold state that restoring the
+     * binding cannot undo. Safe to call for every static field of a class loaded by the shared loader, including
+     * fields only assigned in {@code <clinit>}; allocates no slot.
+     */
+    public static void classifyStaticField(String ownerInternalName, String fieldName, String descriptor) {
+        String desc = (descriptor != null && !descriptor.isEmpty()) ? descriptor : "Ljava/lang/Object;";
+        if (isKnownImmutableDescriptor(desc)) {
+            return;
+        }
+        String owner = normalizeOwner(ownerInternalName);
+        markUnsafe(owner, owner.replace('/', '.') + "." + (fieldName != null ? fieldName : "") + " " + desc
+                + " is not known to be immutable");
+    }
+
+    /** Primitives and allow-listed immutable reference types only; every array is mutable. */
+    static boolean isKnownImmutableDescriptor(String descriptor) {
+        if (descriptor == null || descriptor.isEmpty()) {
+            return false;
+        }
+        if (descriptor.length() == 1) {
+            return "ZBCSIJFD".indexOf(descriptor.charAt(0)) >= 0;
+        }
+        return IMMUTABLE_REFERENCE_DESCRIPTORS.contains(descriptor);
+    }
+
     public static void onBeforePutStatic(Class<?> ownerClass, int slotId) {
         if (!ACTIVE || slotId < 0) {
             return;
@@ -136,7 +246,7 @@ public final class RewindStaticUndoLog {
             return;
         }
         int ep = currentEpoch;
-        if (entry.recordedEpoch == ep) {
+        if (entry.recordedEpoch == ep && entry.recordedOwnerClass == ownerClass) {
             return;
         }
         recordFirstWriteLocked(entry, ownerClass, ep);
@@ -144,61 +254,72 @@ public final class RewindStaticUndoLog {
 
     private static void recordFirstWriteLocked(SlotEntry entry, Class<?> ownerClass, int ep) {
         synchronized (LOG_LOCK) {
-            if (!ACTIVE || entry.recordedEpoch == ep) {
+            if (!ACTIVE || (entry.recordedEpoch == ep && entry.recordedOwnerClass == ownerClass)) {
                 return;
             }
             try {
                 Field f = entry.cachedField;
-                if (f == null) {
+                // WARM-08: never reuse a Field resolved against another class (e.g. the same name defined by a
+                // retired loader). With no owner class (pre-1.5 class files) resolve afresh via the TCCL.
+                if (f == null || ownerClass == null || entry.cachedOwnerClass != ownerClass) {
                     f = resolveField(ownerClass, entry);
                     if (f == null) {
-                        epochRollbackFailed = true;
+                        failEpochLocked(entry.ownerInternalName + "." + entry.fieldName + " could not be resolved");
                         return;
                     }
                     entry.cachedField = f;
-                    entry.cachedOwnerClass = ownerClass != null ? ownerClass : f.getDeclaringClass();
+                    entry.cachedOwnerClass = ownerClass;
                 }
                 if (Modifier.isFinal(f.getModifiers())) {
-                    epochRollbackFailed = true;
+                    failEpochLocked(entry.ownerInternalName + "." + entry.fieldName + " is final");
                     return;
                 }
-                switch (entry.kind) {
+                UndoRecord rec = new UndoRecord(entry, f);
+                switch (rec.kind) {
                     case 'Z':
-                        entry.origZ = f.getBoolean(null);
+                        rec.origZ = f.getBoolean(null);
                         break;
                     case 'B':
-                        entry.origB = f.getByte(null);
+                        rec.origB = f.getByte(null);
                         break;
                     case 'C':
-                        entry.origC = f.getChar(null);
+                        rec.origC = f.getChar(null);
                         break;
                     case 'S':
-                        entry.origS = f.getShort(null);
+                        rec.origS = f.getShort(null);
                         break;
                     case 'I':
-                        entry.origI = f.getInt(null);
+                        rec.origI = f.getInt(null);
                         break;
                     case 'J':
-                        entry.origJ = f.getLong(null);
+                        rec.origJ = f.getLong(null);
                         break;
                     case 'F':
-                        entry.origF = f.getFloat(null);
+                        rec.origF = f.getFloat(null);
                         break;
                     case 'D':
-                        entry.origD = f.getDouble(null);
+                        rec.origD = f.getDouble(null);
                         break;
                     default:
-                        entry.origL = f.get(null);
+                        rec.origL = f.get(null);
                         break;
                 }
                 entry.recordedEpoch = ep;
+                entry.recordedOwnerClass = ownerClass;
                 if (dirtyCount >= dirtySlots.length) {
                     dirtySlots = Arrays.copyOf(dirtySlots, dirtySlots.length * 2);
                 }
-                dirtySlots[dirtyCount++] = entry;
-            } catch (Throwable ignored) {
-                epochRollbackFailed = true;
+                dirtySlots[dirtyCount++] = rec;
+            } catch (Throwable t) {
+                failEpochLocked(entry.ownerInternalName + "." + entry.fieldName + " could not be recorded: " + t);
             }
+        }
+    }
+
+    private static void failEpochLocked(String reason) {
+        epochRollbackFailed = true;
+        if (epochFailureReason == null) {
+            epochFailureReason = reason;
         }
     }
 
@@ -242,14 +363,38 @@ public final class RewindStaticUndoLog {
     }
 
     public static void markUnsafeClass(String ownerInternalName) {
-        if (ownerInternalName != null && !ownerInternalName.isEmpty()) {
-            UNSAFE_CLASSES.add(normalizeOwner(ownerInternalName));
+        String owner = ownerInternalName != null ? normalizeOwner(ownerInternalName) : "";
+        markUnsafe(owner, (owner.isEmpty() ? "<unknown class>" : owner.replace('/', '.'))
+                + " is marked unsafe for static undo");
+    }
+
+    private static void markUnsafe(String owner, String reason) {
+        if (owner != null && !owner.isEmpty()) {
+            UNSAFE_CLASSES.add(owner);
         }
-        hasUnsafeClassFlag = true;
+        synchronized (LOG_LOCK) {
+            if (unsafeReason == null) {
+                unsafeReason = reason;
+            }
+            hasUnsafeClassFlag = true;
+        }
     }
 
     public static boolean hasUnsafeClass() {
         return hasUnsafeClassFlag;
+    }
+
+    /**
+     * Requests that the loader used by the current (or next) epoch is not reused: the next
+     * {@link #rollbackEpoch()} returns {@code false}. One-shot, unlike the unsafe-class flag. For callers that know
+     * the loader is stale for reasons this log cannot see (for example a changed transformation configuration).
+     */
+    public static void requireRetire(String reason) {
+        synchronized (LOG_LOCK) {
+            if (pendingRetireReason == null) {
+                pendingRetireReason = reason != null && !reason.isEmpty() ? reason : "retire requested";
+            }
+        }
     }
 
     public static void beginEpoch() {
@@ -263,81 +408,145 @@ public final class RewindStaticUndoLog {
                     SlotEntry entry = arr[i];
                     if (entry != null) {
                         entry.recordedEpoch = -1;
+                        entry.recordedOwnerClass = null;
                     }
                 }
             }
             currentEpoch = next;
             for (int i = 0; i < dirtyCount; i++) {
-                SlotEntry entry = dirtySlots[i];
-                if (entry != null) {
-                    entry.origL = null;
+                UndoRecord rec = dirtySlots[i];
+                if (rec != null) {
+                    rec.slot.recordedOwnerClass = null;
                 }
                 dirtySlots[i] = null;
             }
             dirtyCount = 0;
             epochRollbackFailed = false;
+            epochFailureReason = null;
             lastRollbackClean = true;
             ACTIVE = true;
         }
     }
 
+    /**
+     * Restores every recorded static and reports whether the loader may be reused for the next run. Returns
+     * {@code false} when a write could not be undone, when any registered static may hold mutable state
+     * (sticky), or when {@link #requireRetire(String)} was called; the caller must then retire the loader.
+     */
     public static boolean rollbackEpoch() {
         synchronized (LOG_LOCK) {
             ACTIVE = false;
             long startNs = System.nanoTime();
             boolean clean = !epochRollbackFailed;
-            for (int i = 0; i < dirtyCount; i++) {
-                SlotEntry entry = dirtySlots[i];
+            // Newest first: two slots may alias one Field (Sub#x resolving to Base.x), and the oldest record
+            // holds the true pre-epoch value, so it must be written last.
+            for (int i = dirtyCount - 1; i >= 0; i--) {
+                UndoRecord rec = dirtySlots[i];
                 dirtySlots[i] = null;
-                if (entry == null) {
+                if (rec == null) {
                     continue;
                 }
                 try {
-                    Field f = entry.cachedField;
-                    if (f == null) {
-                        clean = false;
-                        continue;
-                    }
-                    switch (entry.kind) {
+                    Field f = rec.field;
+                    switch (rec.kind) {
                         case 'Z':
-                            f.setBoolean(null, entry.origZ);
+                            f.setBoolean(null, rec.origZ);
                             break;
                         case 'B':
-                            f.setByte(null, entry.origB);
+                            f.setByte(null, rec.origB);
                             break;
                         case 'C':
-                            f.setChar(null, entry.origC);
+                            f.setChar(null, rec.origC);
                             break;
                         case 'S':
-                            f.setShort(null, entry.origS);
+                            f.setShort(null, rec.origS);
                             break;
                         case 'I':
-                            f.setInt(null, entry.origI);
+                            f.setInt(null, rec.origI);
                             break;
                         case 'J':
-                            f.setLong(null, entry.origJ);
+                            f.setLong(null, rec.origJ);
                             break;
                         case 'F':
-                            f.setFloat(null, entry.origF);
+                            f.setFloat(null, rec.origF);
                             break;
                         case 'D':
-                            f.setDouble(null, entry.origD);
+                            f.setDouble(null, rec.origD);
                             break;
                         default:
-                            f.set(null, entry.origL);
+                            f.set(null, rec.origL);
                             break;
                     }
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
                     clean = false;
+                    if (epochFailureReason == null) {
+                        epochFailureReason = rec.slot.ownerInternalName + "." + rec.slot.fieldName
+                                + " could not be restored: " + t;
+                    }
                 } finally {
-                    entry.origL = null;
+                    rec.origL = null;
+                    rec.slot.recordedOwnerClass = null;
                 }
             }
             dirtyCount = 0;
             lastRollbackNanos = System.nanoTime() - startNs;
             lastRollbackClean = clean;
-            return clean && !hasUnsafeClassFlag;
+            String reason = null;
+            if (hasUnsafeClassFlag) {
+                reason = unsafeReason != null ? unsafeReason : "a class is marked unsafe for static undo";
+            } else if (pendingRetireReason != null) {
+                reason = pendingRetireReason;
+            } else if (!clean) {
+                reason = epochFailureReason != null ? epochFailureReason : "static rollback was incomplete";
+            }
+            pendingRetireReason = null;
+            if (reason == null) {
+                return true;
+            }
+            retireGenerationLocked(reason);
+            return false;
         }
+    }
+
+    /** The caller retires the loader: drop every cached reflective handle so the slot table does not pin it. */
+    private static void retireGenerationLocked(String reason) {
+        retireReason = reason;
+        retiredGenerations++;
+        SlotEntry[] arr = slots;
+        int count = slotCount;
+        for (int i = 0; i < count; i++) {
+            SlotEntry entry = arr[i];
+            if (entry != null) {
+                entry.cachedField = null;
+                entry.cachedOwnerClass = null;
+                entry.recordedOwnerClass = null;
+            }
+        }
+        if (!retireNoticePrinted) {
+            retireNoticePrinted = true;
+            try {
+                // Straight to fd 2: the warm runner redirects System.err to a sink while a run is active.
+                PrintStream err = new PrintStream(new FileOutputStream(FileDescriptor.err), true);
+                err.println("[rewind] static undo log: shared loader retired: " + reason);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** Reason the most recent generation was retired, or {@code null} if no rollback has refused reuse. */
+    public static String getRetireReason() {
+        return retireReason;
+    }
+
+    /** Number of rollbacks that refused reuse (each one retires a loader generation in the runner). */
+    public static int getRetiredGenerations() {
+        return retiredGenerations;
+    }
+
+    static Class<?> cachedOwnerClassForTest(int slotId) {
+        SlotEntry[] arr = slots;
+        SlotEntry entry = slotId >= 0 && slotId < arr.length ? arr[slotId] : null;
+        return entry != null ? entry.cachedOwnerClass : null;
     }
 
     public static int getDirtyCount() {
@@ -365,11 +574,16 @@ public final class RewindStaticUndoLog {
             slotCount = 0;
             dirtyCount = 0;
             epochRollbackFailed = false;
+            epochFailureReason = null;
             lastRollbackClean = true;
             lastRollbackNanos = 0L;
             hasUnsafeClassFlag = false;
+            unsafeReason = null;
+            pendingRetireReason = null;
+            retireReason = null;
+            retiredGenerations = 0;
             slots = new SlotEntry[256];
-            dirtySlots = new SlotEntry[128];
+            dirtySlots = new UndoRecord[128];
             SLOT_BY_KEY.clear();
             UNSAFE_CLASSES.clear();
         }

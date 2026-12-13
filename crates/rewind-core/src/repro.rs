@@ -148,8 +148,28 @@ pub struct ReproLaunchPlan {
     pub capsule_path: PathBuf,
 }
 
+/// One failed test observed in an uninstrumented rerun.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstrumentedTestFailure {
+    /// `Class#method` of the failed test; empty when the runner did not attribute the failure.
+    #[serde(default)]
+    pub test_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Leading stack frames of the failure, when the runner recorded them.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stack_excerpt: String,
+}
+
 /// Outcome of a single uninstrumented test rerun (Stage 2).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+///
+/// `passed` is the raw process exit status. The structured fields say what was actually
+/// observed; `runner_started == None` means the executor reported no structured evidence, and
+/// such a rerun never counts as a test failure.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UninstrumentedRunResult {
     pub passed: bool,
@@ -161,9 +181,88 @@ pub struct UninstrumentedRunResult {
     pub stderr: String,
     #[serde(default)]
     pub duration_ms: u64,
+    /// Test order actually launched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    /// Whether the test runner started a session (`None`: no structured evidence).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_started: Option<bool>,
+    /// Number of distinct tests observed to finish (pass or fail).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests_executed: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passed_tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_tests: Vec<UninstrumentedTestFailure>,
+    /// Why no test was entered (missing class, bad JVM option, classpath problem, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_error: Option<String>,
+    /// The rerun exceeded its wall-clock deadline and its process group was killed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+}
+
+/// Victim-specific outcome of one uninstrumented launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VictimOutcome {
+    /// The victim ran and passed.
+    Passed,
+    /// The victim ran and failed with the capsule's failure (signature match, or any failure of
+    /// the victim when no signature is available).
+    FailedMatching,
+    /// The victim ran and failed with a different failure.
+    FailedUnmatched,
+    /// The runner started but the victim was not observed to run (another test may have failed).
+    NotEntered,
+    /// No test was entered (launch error).
+    LaunchError,
+    /// The launch hit its wall-clock deadline.
+    TimedOut,
+    /// The executor reported no structured evidence.
+    Unknown,
+}
+
+impl VictimOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            VictimOutcome::Passed => "passed",
+            VictimOutcome::FailedMatching => "failed_matching",
+            VictimOutcome::FailedUnmatched => "failed_unmatched",
+            VictimOutcome::NotEntered => "not_entered",
+            VictimOutcome::LaunchError => "launch_error",
+            VictimOutcome::TimedOut => "timed_out",
+            VictimOutcome::Unknown => "unknown",
+        }
+    }
+
+    fn victim_entered(&self) -> bool {
+        matches!(
+            self,
+            VictimOutcome::Passed | VictimOutcome::FailedMatching | VictimOutcome::FailedUnmatched
+        )
+    }
+}
+
+/// One measured launch of the order probe (Stage 3).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderProbeRun {
+    pub order: Vec<String>,
+    /// Probe-local id (`order-<n>`, `uninstrumented-<n>` for Stage 2 reruns of the recorded order).
+    pub run_id: String,
+    /// `recorded`, `shuffled`, `isolated`, `pair`, or `complement`.
+    pub purpose: String,
+    pub victim_outcome: VictimOutcome,
+    pub victim_entered: bool,
 }
 
 /// Outcome of test-order isolation / shuffle probing (Stage 3).
+///
+/// Counts are measured victim outcomes: `shuffled_failures` / `shuffled_passes` count the
+/// victim's matching failures / passes in the failing non-isolated order. `polluter` is only set
+/// after confirmation (`[P, V]` fails with the matching victim failure, `[V]` passes, and the other
+/// predecessors without `P` pass); otherwise it is `None`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderProbeResult {
@@ -178,6 +277,15 @@ pub struct OrderProbeResult {
     pub polluter: Option<String>,
     #[serde(default)]
     pub detail: String,
+    #[serde(default)]
+    pub isolated_passes: usize,
+    #[serde(default)]
+    pub isolated_failures: usize,
+    /// Order in which the victim failed with the matching failure (empty if none was found).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<OrderProbeRun>,
 }
 
 /// Summary of sketch-guided schedule exploration (Stage 3).
@@ -191,6 +299,10 @@ pub struct GuidedCheckOutcome {
     pub failing_run_ids: Vec<String>,
     #[serde(default)]
     pub outcome_breakdown: OutcomeBreakdown,
+    /// Failing runs whose failure does not match the capsule's expected signature (filled by the
+    /// pipeline): separate findings, never proved as the capsule's flake.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incidental_failing_run_ids: Vec<String>,
 }
 
 /// Schema version identifier for `ReproReport` (`rewind-repro/v1`).
@@ -202,6 +314,10 @@ fn default_repro_schema_version() -> String {
 
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Full report emitted by `execute_repro`.
@@ -244,10 +360,12 @@ pub struct ReproReport {
 }
 
 /// Runtime adapter boundary invoked by `execute_repro` for live or mocked execution.
+///
+/// `run_uninstrumented` launches `plan.test_order` (or `plan.target` when empty) without
+/// instrumentation; Stage 3 order probes call it with modified orders, so it must honour the
+/// order and report structured evidence (see [`UninstrumentedRunResult`]).
 pub trait ReproExecutor {
     fn run_uninstrumented(&self, plan: &ReproLaunchPlan) -> Result<UninstrumentedRunResult>;
-    fn run_order_probes(&self, plan: &ReproLaunchPlan, order_seeds: u64)
-        -> Result<OrderProbeResult>;
     fn run_guided_check(
         &self,
         plan: &ReproLaunchPlan,
@@ -777,6 +895,7 @@ fn matches_expected_signature_text(sig: &ExpectedSignature, text: &str) -> bool 
 
 fn evaluate_signature_counts(
     effective_signature: Option<&ExpectedSignature>,
+    victim: &str,
     uninstrumented_runs: &[UninstrumentedRunResult],
     order_probe: Option<&OrderProbeResult>,
     guided_outcome: Option<&GuidedCheckOutcome>,
@@ -792,6 +911,15 @@ fn evaluate_signature_counts(
     let mut unmatched = 0usize;
 
     for run in uninstrumented_runs {
+        if run.runner_started.is_some() {
+            match classify_victim_outcome(run, victim, Some(sig)) {
+                VictimOutcome::FailedMatching => matched += 1,
+                VictimOutcome::FailedUnmatched => unmatched += 1,
+                _ if !run.failed_tests.is_empty() => unmatched += 1,
+                _ => {}
+            }
+            continue;
+        }
         if !run.passed {
             let combined = format!("{}\n{}", run.stdout, run.stderr);
             if matches_expected_signature_text(sig, &combined) {
@@ -803,11 +931,12 @@ fn evaluate_signature_counts(
     }
 
     if let Some(op) = order_probe {
-        if op.order_dependent && op.shuffled_failures > 0 {
-            if matches_expected_signature_text(sig, &op.detail) {
-                matched += op.shuffled_failures;
-            } else {
-                unmatched += op.shuffled_failures;
+        // Stage 2 reruns of the recorded order are already counted above.
+        for r in op.runs.iter().filter(|r| r.purpose != "recorded") {
+            match r.victim_outcome {
+                VictimOutcome::FailedMatching => matched += 1,
+                VictimOutcome::FailedUnmatched => unmatched += 1,
+                _ => {}
             }
         }
     }
@@ -870,6 +999,510 @@ fn evaluate_signature_counts(
     }
 
     (matched, unmatched)
+}
+
+/// Runs of one order needed before it counts as a confirmed failing / passing order.
+const ORDER_CONFIRM_RUNS: usize = 2;
+/// Upper bound on `[P, V]` pair probes spent confirming a polluter.
+const MAX_POLLUTER_PAIR_PROBES: usize = 6;
+/// Stack frames kept per uninstrumented failure.
+const STACK_EXCERPT_LINES: usize = 12;
+
+fn normalize_test_id(id: &str) -> &str {
+    let id = id.trim();
+    id.split('(').next().unwrap_or(id).trim()
+}
+
+/// `id` names the victim (`Class#method`), or a method of the victim class when the victim is a
+/// bare class name.
+pub fn test_id_matches_victim(id: &str, victim: &str) -> bool {
+    let id = normalize_test_id(id);
+    let v = normalize_test_id(victim);
+    if id.is_empty() || v.is_empty() {
+        return false;
+    }
+    id == v
+        || (!v.contains('#') && id.strip_prefix(v).is_some_and(|rest| rest.starts_with('#')))
+}
+
+fn uninstrumented_failure_text(f: &UninstrumentedTestFailure) -> String {
+    format!(
+        "{}: {}\n{}",
+        f.failure_class.as_deref().unwrap_or(""),
+        f.message.as_deref().unwrap_or(""),
+        f.stack_excerpt
+    )
+}
+
+fn uninstrumented_failure_fingerprint(f: &UninstrumentedTestFailure) -> String {
+    let class = f.failure_class.as_deref().unwrap_or("failure");
+    match f.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => format!("{class}: {m}"),
+        None => class.to_string(),
+    }
+}
+
+fn victim_failure<'a>(
+    run: &'a UninstrumentedRunResult,
+    victim: &str,
+) -> Option<&'a UninstrumentedTestFailure> {
+    run.failed_tests
+        .iter()
+        .find(|f| test_id_matches_victim(&f.test_id, victim))
+        .or_else(|| {
+            // A single launched test whose failure the runner did not attribute to an id.
+            (run.order.len() <= 1
+                && run.failed_tests.len() == 1
+                && run.failed_tests[0].test_id.trim().is_empty())
+            .then(|| &run.failed_tests[0])
+        })
+}
+
+/// Classify the victim's outcome in one uninstrumented launch from the structured evidence only:
+/// the process exit status alone never makes a failure.
+pub fn classify_victim_outcome(
+    run: &UninstrumentedRunResult,
+    victim: &str,
+    sig: Option<&ExpectedSignature>,
+) -> VictimOutcome {
+    if run.timed_out {
+        return VictimOutcome::TimedOut;
+    }
+    if run.launch_error.is_some() || run.runner_started == Some(false) {
+        return VictimOutcome::LaunchError;
+    }
+    if run.runner_started.is_none() {
+        return VictimOutcome::Unknown;
+    }
+    if let Some(f) = victim_failure(run, victim) {
+        let Some(sig) = sig.filter(|s| !s.is_empty()) else {
+            return VictimOutcome::FailedMatching;
+        };
+        let mut matched = matches_expected_signature_text(sig, &uninstrumented_failure_text(f));
+        if !matched && f.stack_excerpt.trim().is_empty() && run.failed_tests.len() == 1 {
+            // Only one failure in the launch: the runner's printed stack trace is this failure's.
+            matched =
+                matches_expected_signature_text(sig, &format!("{}\n{}", run.stdout, run.stderr));
+        }
+        return if matched {
+            VictimOutcome::FailedMatching
+        } else {
+            VictimOutcome::FailedUnmatched
+        };
+    }
+    if run.passed_tests.iter().any(|t| test_id_matches_victim(t, victim)) {
+        return VictimOutcome::Passed;
+    }
+    VictimOutcome::NotEntered
+}
+
+/// Fill the structured evidence fields of `result` from what the uninstrumented `RewindRunner`
+/// leaves in its run directory when launched with `REWIND_RUN_DIR=<run_dir>` (no agent needed):
+/// `events.jsonl` (`RUN_START`, then one `ASSERTION_ENTRY` per finished test whose `detail` is the
+/// assertion failure class, or empty for a pass) and `.worker_result.json` (first failure class,
+/// message and stack trace, `targetReached`, setup `firstBlocker`).
+///
+/// Limits: a test that fails with a non-assertion exception gets no `ASSERTION_ENTRY`; only the
+/// first failure of the launch is then attributed (by the launched test's stack frame, or to the
+/// single launched test). `order` is the launched test order.
+pub fn apply_uninstrumented_run_dir_evidence(
+    result: &mut UninstrumentedRunResult,
+    run_dir: &Path,
+    order: &[String],
+) {
+    result.order = order.to_vec();
+    let mut started = false;
+    let mut passed: Vec<String> = Vec::new();
+    let mut failed: Vec<UninstrumentedTestFailure> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(run_dir.join("events.jsonl")) {
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let field = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim();
+            if field("kind") == "RUN_START" {
+                started = true;
+            }
+            if field("op") != "ASSERTION_ENTRY" || field("res").is_empty() {
+                continue;
+            }
+            started = true;
+            let id = field("res").to_string();
+            let detail = field("detail");
+            if failed.iter().any(|f| f.test_id == id) {
+                continue;
+            }
+            if detail.is_empty() {
+                if !passed.contains(&id) {
+                    passed.push(id);
+                }
+            } else {
+                passed.retain(|p| p != &id);
+                failed.push(UninstrumentedTestFailure {
+                    test_id: id,
+                    failure_class: Some(detail.to_string()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    let worker: Option<serde_json::Value> =
+        std::fs::read_to_string(run_dir.join(".worker_result.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok());
+    let mut not_reached: Option<String> = None;
+    if let Some(w) = &worker {
+        started = true;
+        let field = |k: &str| {
+            w.get(k)
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+        };
+        let status = field("status").unwrap_or_default();
+        let class = field("failureClass");
+        let msg = field("failureMessage");
+        let stack = field("stackTrace")
+            .map(|st| st.lines().take(STACK_EXCERPT_LINES).collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default();
+        let target_reached = w.get("targetReached").and_then(|x| x.as_bool());
+        if target_reached == Some(false) && passed.is_empty() && failed.is_empty() {
+            let blocker = w.get("firstBlocker");
+            let b = |k: &str| {
+                blocker
+                    .and_then(|b| b.get(k))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+            };
+            let what = match (b("exceptionType").or(class), b("message").or(msg)) {
+                (Some(t), Some(m)) => format!("{t}: {m}"),
+                (Some(t), None) => t,
+                (None, Some(m)) => m,
+                (None, None) => format!("status={status}"),
+            };
+            let phase = b("phase").map(|p| format!(" during {p}")).unwrap_or_default();
+            not_reached = Some(format!("test runner never entered a test{phase} ({what})"));
+        } else if status != "pass" && (class.is_some() || msg.is_some()) {
+            let frame_owner = order
+                .iter()
+                .find(|t| {
+                    normalize_test_id(t)
+                        .split_once('#')
+                        .is_some_and(|(c, m)| stack.contains(&format!("{c}.{m}(")))
+                })
+                .cloned();
+            let idx = match &frame_owner {
+                Some(owner) => failed
+                    .iter()
+                    .position(|f| test_id_matches_victim(&f.test_id, owner)),
+                None => failed
+                    .iter()
+                    .position(|f| f.message.is_none() && f.failure_class == class),
+            };
+            match idx {
+                Some(i) => {
+                    let f = &mut failed[i];
+                    if f.failure_class.is_none() {
+                        f.failure_class = class;
+                    }
+                    f.message = msg;
+                    f.stack_excerpt = stack;
+                }
+                None => {
+                    let test_id = frame_owner
+                        .or_else(|| (order.len() == 1).then(|| order[0].clone()))
+                        .unwrap_or_default();
+                    passed.retain(|p| !test_id_matches_victim(p, &test_id));
+                    failed.push(UninstrumentedTestFailure {
+                        test_id,
+                        failure_class: class,
+                        message: msg,
+                        stack_excerpt: stack,
+                    });
+                }
+            }
+        }
+    }
+
+    let executed: BTreeSet<&str> = passed
+        .iter()
+        .map(String::as_str)
+        .chain(failed.iter().map(|f| f.test_id.as_str()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let tests_executed = executed.len();
+    result.runner_started = Some(started);
+    result.tests_executed = Some(tests_executed);
+    result.passed_tests = passed;
+    result.failed_tests = failed;
+    if result.timed_out {
+        return;
+    }
+    let exit = result
+        .exit_code
+        .map(|c| format!("exit code {c}"))
+        .unwrap_or_else(|| "killed by a signal".to_string());
+    if let Some(reason) = not_reached {
+        result.launch_error = Some(reason);
+    } else if !started {
+        result.launch_error = Some(format!("JVM exited ({exit}) before the test runner started"));
+    } else if worker.is_none() && tests_executed == 0 && result.failed_tests.is_empty() {
+        result.launch_error = Some(format!(
+            "test runner exited ({exit}) without recording a result or finishing a test"
+        ));
+    }
+}
+
+fn stderr_tail(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(4)..].join(" | ");
+    if tail.chars().count() > 600 {
+        let skip = tail.chars().count() - 600;
+        format!("...{}", tail.chars().skip(skip).collect::<String>())
+    } else {
+        tail
+    }
+}
+
+fn shuffled_order(order: &[String], victim_entry: &str, seed: u64) -> Vec<String> {
+    let mut preds: Vec<String> = order
+        .iter()
+        .filter(|t| t.as_str() != victim_entry)
+        .cloned()
+        .collect();
+    let mut rng = crate::prng::SplitMix64::new(seed);
+    for i in (1..preds.len()).rev() {
+        let j = (rng.next_u64() % (i as u64 + 1)) as usize;
+        preds.swap(i, j);
+    }
+    preds.push(victim_entry.to_string());
+    preds
+}
+
+struct OrderProber<'a> {
+    executor: &'a dyn ReproExecutor,
+    plan: &'a ReproLaunchPlan,
+    sig: Option<&'a ExpectedSignature>,
+    runs: Vec<OrderProbeRun>,
+    launched: usize,
+}
+
+impl OrderProber<'_> {
+    fn record(&mut self, order: Vec<String>, run_id: String, purpose: &str, o: VictimOutcome) {
+        self.runs.push(OrderProbeRun {
+            order,
+            run_id,
+            purpose: purpose.to_string(),
+            victim_outcome: o,
+            victim_entered: o.victim_entered(),
+        });
+    }
+
+    fn launch(&mut self, order: Vec<String>, purpose: &str) -> Result<VictimOutcome> {
+        let mut p = self.plan.clone();
+        p.test_order = order.clone();
+        let r = self.executor.run_uninstrumented(&p)?;
+        let o = classify_victim_outcome(&r, &self.plan.target, self.sig);
+        self.launched += 1;
+        let id = format!("order-{}", self.launched);
+        self.record(order, id, purpose, o);
+        Ok(o)
+    }
+
+    fn count(&self, order: &[String], isolated: bool, o: VictimOutcome) -> usize {
+        self.runs
+            .iter()
+            .filter(|r| {
+                r.order == order && (r.purpose == "isolated") == isolated && r.victim_outcome == o
+            })
+            .count()
+    }
+}
+
+/// Measure order dependence of the victim with uninstrumented launches and the same victim-specific
+/// oracle as Stage 2. `FlakeProven { Order }` needs the victim to fail with the matching failure in
+/// one order at least twice (and never pass there) and to pass alone at least twice (never failing
+/// alone). A polluter is named only after `[P, V]` fails, `[V]` passes and the other predecessors
+/// without `P` pass; otherwise it stays `None`.
+fn measure_order_dependence(
+    executor: &dyn ReproExecutor,
+    plan: &ReproLaunchPlan,
+    sig: Option<&ExpectedSignature>,
+    recorded_runs: &[UninstrumentedRunResult],
+    prior_isolated: &[UninstrumentedRunResult],
+    order_seeds: u64,
+) -> Result<OrderProbeResult> {
+    let victim = plan.target.as_str();
+    let recorded = plan.test_order.clone();
+    let mut res = OrderProbeResult::default();
+    let Some(victim_entry) = recorded
+        .iter()
+        .find(|t| test_id_matches_victim(t, victim))
+        .cloned()
+    else {
+        res.detail = "Recorded fork order does not contain the victim; no order to probe.".into();
+        return Ok(res);
+    };
+    if recorded.len() <= 1 {
+        res.detail = "Recorded fork order has no test before the victim; no order to probe.".into();
+        return Ok(res);
+    }
+    let mut prober = OrderProber {
+        executor,
+        plan,
+        sig,
+        runs: Vec::new(),
+        launched: 0,
+    };
+    for (i, r) in recorded_runs.iter().enumerate() {
+        let o = classify_victim_outcome(r, victim, sig);
+        prober.record(recorded.clone(), format!("uninstrumented-{}", i + 1), "recorded", o);
+    }
+    let iso_order = vec![victim_entry.clone()];
+    for (i, r) in prior_isolated.iter().enumerate() {
+        let o = classify_victim_outcome(r, victim, sig);
+        prober.record(iso_order.clone(), format!("isolated-{}", i + 1), "isolated", o);
+    }
+
+    let mut failing_order = (prober.count(&recorded, false, VictimOutcome::FailedMatching) > 0)
+        .then(|| recorded.clone());
+    let mut shuffles_tried = 0usize;
+    if failing_order.is_none() {
+        let mut tried: BTreeSet<Vec<String>> = BTreeSet::from([recorded.clone()]);
+        for seed in 1..=order_seeds {
+            let o = shuffled_order(&recorded, &victim_entry, seed);
+            if !tried.insert(o.clone()) {
+                continue;
+            }
+            shuffles_tried += 1;
+            if prober.launch(o.clone(), "shuffled")? == VictimOutcome::FailedMatching {
+                failing_order = Some(o);
+                break;
+            }
+        }
+    }
+    let Some(fo) = failing_order else {
+        res.shuffled_passes = prober
+            .runs
+            .iter()
+            .filter(|r| r.purpose != "isolated" && r.victim_outcome == VictimOutcome::Passed)
+            .count();
+        res.detail = format!(
+            "Victim {victim} never failed with the capsule failure in the recorded order ({} run(s)) or in {shuffles_tried} distinct shuffled order(s); no order dependence measured.",
+            recorded_runs.len()
+        );
+        res.runs = prober.runs;
+        return Ok(res);
+    };
+
+    let purpose = if fo == recorded { "recorded_confirm" } else { "shuffled" };
+    let mut extra = 0usize;
+    while prober.count(&fo, false, VictimOutcome::FailedMatching) < ORDER_CONFIRM_RUNS
+        && extra < ORDER_CONFIRM_RUNS
+    {
+        prober.launch(fo.clone(), purpose)?;
+        extra += 1;
+    }
+    while prober.runs.iter().filter(|r| r.purpose == "isolated").count() < ORDER_CONFIRM_RUNS {
+        prober.launch(iso_order.clone(), "isolated")?;
+    }
+
+    let order_fail = prober.count(&fo, false, VictimOutcome::FailedMatching);
+    let order_pass = prober.count(&fo, false, VictimOutcome::Passed);
+    let order_total = prober
+        .runs
+        .iter()
+        .filter(|r| r.order == fo && r.purpose != "isolated")
+        .count();
+    let iso_runs = prober.runs.iter().filter(|r| r.purpose == "isolated").count();
+    let iso_pass = prober.count(&iso_order, true, VictimOutcome::Passed);
+    let iso_fail = prober.count(&iso_order, true, VictimOutcome::FailedMatching)
+        + prober.count(&iso_order, true, VictimOutcome::FailedUnmatched);
+
+    res.failing_order = fo.clone();
+    res.shuffled_failures = order_fail;
+    res.shuffled_passes = order_pass;
+    res.isolated_passes = iso_pass;
+    res.isolated_failures = iso_fail;
+    res.isolated_passed = (iso_runs > 0).then_some(iso_pass > 0 && iso_fail == 0);
+    res.order_dependent = order_fail >= ORDER_CONFIRM_RUNS
+        && order_pass == 0
+        && iso_pass >= ORDER_CONFIRM_RUNS
+        && iso_fail == 0;
+    let measured = format!(
+        "victim {victim} failed with the capsule failure in {order_fail}/{order_total} run(s) of order [{}] and passed alone {iso_pass}/{iso_runs}",
+        fo.join(", ")
+    );
+
+    if !res.order_dependent {
+        res.detail = format!("Order dependence not proven: {measured}.");
+        res.runs = prober.runs;
+        return Ok(res);
+    }
+
+    let preds: Vec<String> = fo.iter().filter(|t| **t != victim_entry).cloned().collect();
+    let mut polluter_note = "polluter: none (unconfirmed)".to_string();
+    if preds.len() == 1 {
+        // The failing order is exactly [P, V] and [V] alone passes.
+        res.polluter = Some(preds[0].clone());
+        polluter_note = format!(
+            "polluter: {} (confirmed: [{}, V] failed {order_fail}x, [V] passed {iso_pass}x)",
+            preds[0], preds[0]
+        );
+    } else {
+        for p in preds.iter().rev().take(MAX_POLLUTER_PAIR_PROBES) {
+            let pair = vec![p.clone(), victim_entry.clone()];
+            if prober.launch(pair, "pair")? != VictimOutcome::FailedMatching {
+                continue;
+            }
+            let mut others: Vec<String> = preds.iter().filter(|t| *t != p).cloned().collect();
+            others.push(victim_entry.clone());
+            if prober.launch(others, "complement")? == VictimOutcome::Passed {
+                res.polluter = Some(p.clone());
+                polluter_note = format!(
+                    "polluter: {p} (confirmed: [{p}, V] failed, [V] passed, the other {} predecessor(s) with V passed)",
+                    preds.len() - 1
+                );
+            } else {
+                polluter_note = format!(
+                    "polluter: none (unconfirmed: [{p}, V] failed but the other predecessors with V also failed; several polluters)"
+                );
+            }
+            break;
+        }
+    }
+    res.detail = format!("Order dependence proven: {measured}; {polluter_note}.");
+    res.runs = prober.runs;
+    Ok(res)
+}
+
+/// Split guided failing runs into those matching the capsule's expected signature and incidental
+/// ones. Without a signature every failure is kept as a candidate (nothing to compare against); a
+/// run whose record cannot be read is incidental (its failure cannot be verified).
+fn split_guided_failures(
+    guided: &GuidedCheckOutcome,
+    sig: Option<&ExpectedSignature>,
+    executor: &dyn ReproExecutor,
+    store_dir: &Path,
+) -> (Vec<String>, Vec<String>) {
+    let Some(sig) = sig.filter(|s| !s.is_empty()) else {
+        return (guided.failing_run_ids.clone(), Vec::new());
+    };
+    let store = RunStore::new(store_dir.to_path_buf());
+    guided.failing_run_ids.iter().cloned().partition(|id| {
+        executor
+            .load_run_record(id)
+            .or_else(|| store.read_run_record(id).ok().map(|(r, _)| r))
+            .is_some_and(|rec| sig.matches_run(&rec))
+    })
 }
 
 fn infer_capsule_target(capsule: &CapsuleV1) -> String {
@@ -991,7 +1624,20 @@ fn parse_flipped_event_site(text: &str) -> Option<(Option<String>, String, u32)>
     if trimmed.is_empty() {
         return None;
     }
-    // Support common `T0@File.java:42(op)` or `File.java:42` formats.
+    // `format_event_summary` output (what `FlippedOrder` holds): `<tid> <KIND> <op> at <loc>[ res=<r>][ (<detail>)]`.
+    if let Some((head, after)) = trimmed.split_once(" at ") {
+        let loc = after
+            .split_once(" res=")
+            .or_else(|| after.split_once(" ("))
+            .map_or(after, |(loc, _)| loc);
+        if let (Some(tid), Some((file, line))) = (
+            head.split_whitespace().next().filter(|_| head.contains(' ')),
+            parse_file_and_line(loc),
+        ) {
+            return Some((Some(tid.to_string()), file, line));
+        }
+    }
+    // Legacy `T0@File.java:42(op)` or `File.java:42` formats.
     let (thread, rest) = if let Some((tid, after)) = trimmed.split_once('@') {
         (Some(tid.trim().to_string()), after)
     } else {
@@ -1090,143 +1736,70 @@ fn compute_culprit_ranges(
 ) -> Vec<CulpritRange> {
     let mut proven_raw: Vec<CulpritRange> = Vec::new();
     let conflicts_by_res = collect_conflicting_resource_events(failing_events);
+    // Resources the proof points at. Conflicting accesses there are only ranked higher (role
+    // `related_conflict`); the proof witnessed the pivot decision and the flipped pair, nothing more.
+    let mut related_res: BTreeSet<String> = BTreeSet::new();
 
-    if let Some(p) = proof {
-        if p.verdict.is_proven() {
-            let deciding_step = p
-                .pivot
-                .as_ref()
-                .map(|pv| pv.step)
-                .or_else(|| p.fail_twin.as_ref().and_then(|ft| ft.failure.as_ref()?.step));
-            let proven_res = p
-                .flipped_order
-                .as_ref()
-                .map(|f| f.shared_resource.as_str())
-                .filter(|s| !s.is_empty());
-
-            if let Some(ref pv) = p.pivot {
-                if let Some((file, line)) = parse_file_and_line(&pv.pass_loc) {
+    // `proven` is reserved for what the proof witnessed: the pivot decision sites and the two events of its
+    // flipped order. A proven verdict without a pivot (e.g. PROVEN_DETERMINISTIC) witnessed no source site.
+    if let Some((p, pv)) = proof
+        .filter(|p| p.verdict.is_proven())
+        .and_then(|p| p.pivot.as_ref().map(|pv| (p, pv)))
+    {
+        let flipped = p.flipped_order.as_ref();
+        let proven_res = flipped
+            .map(|f| f.shared_resource.as_str())
+            .filter(|s| !s.is_empty());
+        for (role, tid, loc, op, who) in [
+            ("pivot_pass", &pv.pass_tid, &pv.pass_loc, &pv.pass_op, "Passing"),
+            ("pivot_fail", &pv.fail_tid, &pv.fail_loc, &pv.fail_op, "Failing"),
+        ] {
+            if let Some((file, line)) = parse_file_and_line(loc) {
+                proven_raw.push(CulpritRange {
+                    file,
+                    start_line: line,
+                    end_line: line,
+                    thread: (!tid.is_empty()).then(|| tid.clone()),
+                    role: role.to_string(),
+                    resource: proven_res.map(str::to_string),
+                    step: Some(pv.step),
+                    proven: true,
+                    label: "proven".to_string(),
+                    rank: None,
+                    detail: format!("{who} twin chose {tid} at step {} ({op})", pv.step),
+                });
+            }
+        }
+        if let Some(flipped) = flipped {
+            for (role, txt) in [
+                ("flipped_first", &flipped.first_event),
+                ("flipped_second", &flipped.second_event),
+            ] {
+                if let Some((thread, file, line)) = parse_flipped_event_site(txt) {
                     proven_raw.push(CulpritRange {
                         file,
                         start_line: line,
                         end_line: line,
-                        thread: (!pv.pass_tid.is_empty()).then(|| pv.pass_tid.clone()),
-                        role: "pivot_pass".to_string(),
+                        thread,
+                        role: role.to_string(),
                         resource: proven_res.map(str::to_string),
                         step: Some(pv.step),
                         proven: true,
                         label: "proven".to_string(),
                         rank: None,
-                        detail: format!(
-                            "Passing twin chose {} at step {} ({})",
-                            pv.pass_tid, pv.step, pv.pass_op
-                        ),
-                    });
-                }
-                if let Some((file, line)) = parse_file_and_line(&pv.fail_loc) {
-                    proven_raw.push(CulpritRange {
-                        file,
-                        start_line: line,
-                        end_line: line,
-                        thread: (!pv.fail_tid.is_empty()).then(|| pv.fail_tid.clone()),
-                        role: "pivot_fail".to_string(),
-                        resource: proven_res.map(str::to_string),
-                        step: Some(pv.step),
-                        proven: true,
-                        label: "proven".to_string(),
-                        rank: None,
-                        detail: format!(
-                            "Failing twin chose {} at step {} ({})",
-                            pv.fail_tid, pv.step, pv.fail_op
-                        ),
+                        detail: format!("Inverted ordering on '{}' ({txt})", flipped.shared_resource),
                     });
                 }
             }
-
-            if let Some(ref flipped) = p.flipped_order {
-                for (role, txt) in [
-                    ("flipped_first", &flipped.first_event),
-                    ("flipped_second", &flipped.second_event),
-                ] {
-                    if let Some((thread, file, line)) = parse_flipped_event_site(txt) {
-                        proven_raw.push(CulpritRange {
-                            file,
-                            start_line: line,
-                            end_line: line,
-                            thread,
-                            role: role.to_string(),
-                            resource: (!flipped.shared_resource.is_empty())
-                                .then(|| flipped.shared_resource.clone()),
-                            step: deciding_step,
-                            proven: true,
-                            label: "proven".to_string(),
-                            rank: None,
-                            detail: format!(
-                                "Inverted ordering on '{}' ({txt})",
-                                flipped.shared_resource
-                            ),
-                        });
-                    }
-                }
-
-                if let Some(ev_list) = conflicts_by_res.get(&flipped.shared_resource) {
-                    for ev in ev_list {
-                        if let Some((file, line)) = parse_file_and_line(&ev.loc) {
-                            proven_raw.push(CulpritRange {
-                                file,
-                                start_line: line,
-                                end_line: line,
-                                thread: (!ev.tid.is_empty()).then(|| ev.tid.clone()),
-                                role: "proven_conflict".to_string(),
-                                resource: Some(ev.res.clone()),
-                                step: Some(ev.step),
-                                proven: true,
-                                label: "proven".to_string(),
-                                rank: None,
-                                detail: format!(
-                                    "Conflicting {} on '{}' by {} at step {}",
-                                    ev.kind, ev.res, ev.tid, ev.step
-                                ),
-                            });
-                        }
-                    }
-                }
-            } else if let Some(ds) = deciding_step {
-                // When flipped_order is absent, attribute conflicting accesses near deciding_step.
-                let pivot_threads: BTreeSet<&str> = p
-                    .pivot
-                    .iter()
-                    .flat_map(|pv| [pv.pass_tid.as_str(), pv.fail_tid.as_str()])
-                    .filter(|t| !t.is_empty())
-                    .collect();
+        }
+        match proven_res {
+            Some(res) => {
+                related_res.insert(res.to_string());
+            }
+            None => {
                 for (res, ev_list) in &conflicts_by_res {
-                    let touches_pivot_thread = ev_list.iter().any(|ev| {
-                        pivot_threads.is_empty()
-                            || pivot_threads.contains(ev.tid.as_str())
-                            || ev.step.abs_diff(ds) <= 8
-                    });
-                    if !touches_pivot_thread {
-                        continue;
-                    }
-                    for ev in ev_list {
-                        if let Some((file, line)) = parse_file_and_line(&ev.loc) {
-                            proven_raw.push(CulpritRange {
-                                file,
-                                start_line: line,
-                                end_line: line,
-                                thread: (!ev.tid.is_empty()).then(|| ev.tid.clone()),
-                                role: "proven_conflict".to_string(),
-                                resource: Some(res.clone()),
-                                step: Some(ev.step),
-                                proven: true,
-                                label: "proven".to_string(),
-                                rank: None,
-                                detail: format!(
-                                    "Conflicting {} on '{}' near deciding step {}",
-                                    ev.kind, res, ds
-                                ),
-                            });
-                        }
+                    if ev_list.iter().any(|ev| ev.step.abs_diff(pv.step) <= 8) {
+                        related_res.insert(res.clone());
                     }
                 }
             }
@@ -1293,20 +1866,33 @@ fn compute_culprit_ranges(
         }
     };
 
-    // 1. Unproved conflicting accesses in failing_events.
+    // 1. Unproved conflicting accesses in failing_events; those on a resource the proof points at rank first.
     for (res, ev_list) in &conflicts_by_res {
+        let related = related_res.contains(res);
         for ev in ev_list {
             if let Some((file, line)) = parse_file_and_line(&ev.loc) {
-                let score = if ev.kind == EventKind::MemWrite { 90 } else { 80 };
+                let base: usize = if ev.kind == EventKind::MemWrite { 90 } else { 80 };
+                let score = base + usize::from(related) * 5;
+                let (role, detail) = if related {
+                    (
+                        "related_conflict",
+                        format!(
+                            "Conflicting {} on '{}' by {} at step {} (related to the proof, not itself witnessed)",
+                            ev.kind, res, ev.tid, ev.step
+                        ),
+                    )
+                } else {
+                    ("unproved_conflict", format!("Unproved conflicting {} on '{}'", ev.kind, res))
+                };
                 insert_candidate(
                     file,
                     line,
                     (!ev.tid.is_empty()).then(|| ev.tid.clone()),
                     score,
-                    "unproved_conflict".to_string(),
+                    role.to_string(),
                     Some(res.clone()),
                     Some(ev.step),
-                    format!("Unproved conflicting {} on '{}'", ev.kind, res),
+                    detail,
                 );
             }
         }
@@ -1496,6 +2082,23 @@ fn build_next_commands(
 }
 
 fn map_proof_to_verdict(proof: &CausalProof) -> ReproVerdict {
+    let proven = matches!(
+        proof.verdict,
+        ProofVerdict::ProvenCausal
+            | ProofVerdict::ProvenPerturbationCausal
+            | ProofVerdict::ProvenInputCausal
+            | ProofVerdict::ProvenBuildCausal
+            | ProofVerdict::ProvenDeterministic
+    );
+    if proven && proof.signature_matched == Some(false) {
+        return ReproVerdict::FlakeSuspected {
+            reason: format!(
+                "The proof ({}) explains a failure that does not match the capsule's expected signature, so it is not a proof of the capsule failure: {}",
+                proof.verdict.as_str(),
+                proof.explanation
+            ),
+        };
+    }
     match proof.verdict {
         ProofVerdict::ProvenCausal => ReproVerdict::FlakeProven {
             kind: FlakeKind::Schedule,
@@ -1713,8 +2316,91 @@ pub fn execute_repro_with_local_env(
     });
 
     let plan = build_launch_plan(capsule, &cfg.capsule_path)?;
+    let sig = effective_signature.as_ref().filter(|s| !s.is_empty());
+    let victim = plan.target.clone();
+    let mut report = ReproReport {
+        schema_version: REPRO_SCHEMA_VERSION.to_string(),
+        verdict: ReproVerdict::Inconclusive {
+            reason: String::new(),
+        },
+        target: victim.clone(),
+        capsule_path: cfg.capsule_path.clone(),
+        env_mismatches: env_mismatches.clone(),
+        signatures,
+        launch_plan: Some(plan.clone()),
+        stages,
+        uninstrumented_runs: Vec::new(),
+        order_probe: None,
+        guided_outcome: None,
+        proof: None,
+        failing_run_id: None,
+        culprit_ranges: Vec::new(),
+        next_commands: Vec::new(),
+        expected_signature: effective_signature.clone(),
+        signature_matched_runs: 0,
+        unmatched_failures: 0,
+    };
+    // Fill signature counts and next commands, then return the report.
+    let finish = |mut report: ReproReport| -> Result<ReproReport> {
+        let (matched, unmatched) = evaluate_signature_counts(
+            report.expected_signature.as_ref(),
+            &report.target,
+            &report.uninstrumented_runs,
+            report.order_probe.as_ref(),
+            report.guided_outcome.as_ref(),
+            report.proof.as_ref(),
+            executor,
+            &cfg.store_dir,
+        );
+        report.signature_matched_runs = matched;
+        report.unmatched_failures = unmatched;
+        let order = report
+            .order_probe
+            .as_ref()
+            .map(|p| p.failing_order.clone())
+            .filter(|o| !o.is_empty())
+            .unwrap_or_else(|| plan.test_order.clone());
+        let mut next = build_next_commands(
+            &report.verdict,
+            &report.target,
+            &cfg.project_dir,
+            report.failing_run_id.as_deref(),
+            report.proof.as_ref(),
+            &report.signatures,
+            &order,
+        );
+        if let Some(op) = report.order_probe.as_ref() {
+            let unconfirmed = (op.order_dependent && op.polluter.is_none())
+                || (!op.order_dependent && op.shuffled_failures > 0 && op.isolated_passes > 0);
+            if unconfirmed {
+                let cmd = format!(
+                    "rewind bisect-order --victim {} -- {}",
+                    report.target,
+                    order.join(" ")
+                );
+                if !next.contains(&cmd) {
+                    next.insert(0, cmd);
+                }
+            }
+        }
+        let incidental = report
+            .guided_outcome
+            .as_ref()
+            .map(|g| g.incidental_failing_run_ids.clone())
+            .unwrap_or_default();
+        for id in &incidental {
+            for cmd in [format!("rewind prove {id}"), format!("rewind where {id}")] {
+                if !next.contains(&cmd) {
+                    next.push(cmd);
+                }
+            }
+        }
+        report.next_commands = next;
+        Ok(report)
+    };
 
     // Stage 2: Rerun exact test launch & test order `deterministic_reruns` times without instrumentation.
+    // Only reruns with structured evidence that the victim was entered and failed count as failures.
     let reruns = if cfg.deterministic_reruns == 0 {
         3
     } else {
@@ -1724,154 +2410,265 @@ pub fn execute_repro_with_local_env(
     for _ in 0..reruns {
         uninstrumented_runs.push(executor.run_uninstrumented(&plan)?);
     }
-    let uninstrumented_failures = uninstrumented_runs.iter().filter(|r| !r.passed).count();
-    let partial_uninstrumented_failure =
-        uninstrumented_failures > 0 && uninstrumented_failures < uninstrumented_runs.len();
+    let outcomes: Vec<VictimOutcome> = uninstrumented_runs
+        .iter()
+        .map(|r| classify_victim_outcome(r, &victim, sig))
+        .collect();
+    let cnt = |o: VictimOutcome| outcomes.iter().filter(|x| **x == o).count();
+    let matching = cnt(VictimOutcome::FailedMatching);
+    let unmatched = cnt(VictimOutcome::FailedUnmatched);
+    let passes = cnt(VictimOutcome::Passed);
+    let launch_errors = cnt(VictimOutcome::LaunchError);
+    let timeouts = cnt(VictimOutcome::TimedOut);
+    let not_entered = cnt(VictimOutcome::NotEntered);
+    let no_evidence = cnt(VictimOutcome::Unknown);
+    let counts = format!(
+        "{victim}: {matching} matching failure(s), {unmatched} different failure(s), {passes} pass(es), {not_entered} not entered, {launch_errors} launch error(s), {timeouts} timeout(s), {no_evidence} without structured evidence"
+    );
+    let victim_str: &str = &victim;
+    let incidental_failures: BTreeSet<String> = uninstrumented_runs
+        .iter()
+        .zip(&outcomes)
+        .flat_map(|(r, o)| {
+            r.failed_tests.iter().filter_map(move |f| {
+                let victim_match = test_id_matches_victim(&f.test_id, victim_str)
+                    && *o == VictimOutcome::FailedMatching;
+                (!victim_match).then(|| {
+                    let id = if f.test_id.is_empty() {
+                        "<unattributed>"
+                    } else {
+                        f.test_id.as_str()
+                    };
+                    format!("{id}: {}", uninstrumented_failure_fingerprint(f))
+                })
+            })
+        })
+        .collect();
+    let incidental_list = incidental_failures
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
 
-    if uninstrumented_failures == uninstrumented_runs.len() {
-        let mut order_probe = None;
-        if plan.test_order.len() > 1 {
-            let mut isolated = plan.clone();
-            isolated.test_order = vec![plan.target.clone()];
-            if executor.run_uninstrumented(&isolated)?.passed {
-                order_probe = Some(OrderProbeResult {
-                    order_dependent: true,
-                    isolated_passed: Some(true),
-                    detail: "Victim passed alone after repeated failures in recorded order".into(),
-                    ..Default::default()
-                });
-            }
+    // (a) No rerun entered the victim and at least one could not launch: infrastructure, never a
+    // verdict about the product.
+    if matching + unmatched + passes == 0 && launch_errors + timeouts + not_entered > 0 {
+        let mut ids = Vec::new();
+        if launch_errors > 0 {
+            ids.push("rerun_launch_error".to_string());
         }
-        stages.push(ReproStageRecord {
+        if timeouts > 0 {
+            ids.push("rerun_timeout".to_string());
+        }
+        if not_entered > 0 {
+            ids.push("victim_not_entered".to_string());
+        }
+        let first = uninstrumented_runs
+            .iter()
+            .zip(&outcomes)
+            .find(|(_, o)| **o != VictimOutcome::Unknown)
+            .map(|(r, o)| {
+                let reason = match o {
+                    VictimOutcome::TimedOut => format!(
+                        "rerun exceeded its wall-clock deadline after {}ms and was killed",
+                        r.duration_ms
+                    ),
+                    VictimOutcome::NotEntered => {
+                        let others = r
+                            .failed_tests
+                            .iter()
+                            .map(uninstrumented_failure_fingerprint)
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        format!(
+                            "test runner started but {victim} did not run (tests finished: {}{})",
+                            r.tests_executed.unwrap_or(0),
+                            if others.is_empty() {
+                                String::new()
+                            } else {
+                                format!("; other failures: {others}")
+                            }
+                        )
+                    }
+                    _ => r
+                        .launch_error
+                        .clone()
+                        .unwrap_or_else(|| "no test was entered".to_string()),
+                };
+                let tail = stderr_tail(&r.stderr);
+                if tail.is_empty() {
+                    reason
+                } else {
+                    format!("{reason}; stderr tail: {tail}")
+                }
+            })
+            .unwrap_or_default();
+        let summary = format!(
+            "{}/{reruns} uninstrumented reruns never entered {victim}: {first}",
+            launch_errors + timeouts + not_entered
+        );
+        report.stages.push(ReproStageRecord {
             stage: 2,
             name: "deterministic_reruns".to_string(),
-            status: if order_probe.is_some() {
-                "order_dependent"
-            } else {
-                "deterministic_failure"
-            }
-            .to_string(),
-            detail: format!("{uninstrumented_failures}/{reruns} uninstrumented reruns failed"),
+            status: "launch_error".to_string(),
+            detail: format!("{summary} ({counts})"),
         });
-        let verdict = if order_probe.is_some() {
-            ReproVerdict::FlakeProven {
-                kind: FlakeKind::Order,
-            }
-        } else {
-            ReproVerdict::DeterministicFailure
+        report.verdict = ReproVerdict::Infrastructure {
+            signature_ids: ids,
+            summary,
         };
-        let culprit_ranges = compute_culprit_ranges(capsule, sketch.as_ref(), None, &[]);
-        let next_commands = build_next_commands(
-            &verdict,
-            &plan.target,
-            &cfg.project_dir,
-            None,
-            None,
-            &signatures,
-            &plan.test_order,
-        );
-        let (signature_matched_runs, unmatched_failures) = evaluate_signature_counts(
-            effective_signature.as_ref(),
-            &uninstrumented_runs,
-            order_probe.as_ref(),
-            None,
-            None,
-            executor,
-            &cfg.store_dir,
-        );
-        return Ok(ReproReport {
-            schema_version: REPRO_SCHEMA_VERSION.to_string(),
-            verdict,
-            target: plan.target.clone(),
-            capsule_path: cfg.capsule_path.clone(),
-            env_mismatches,
-            signatures,
-            launch_plan: Some(plan),
-            stages,
-            uninstrumented_runs,
-            order_probe,
-            guided_outcome: None,
-            proof: None,
-            failing_run_id: None,
-            culprit_ranges,
-            next_commands,
-            expected_signature: effective_signature,
-            signature_matched_runs,
-            unmatched_failures,
-        });
+        report.uninstrumented_runs = uninstrumented_runs;
+        return finish(report);
     }
 
-    stages.push(ReproStageRecord {
+    let mut prior_isolated: Vec<UninstrumentedRunResult> = Vec::new();
+    let victim_fingerprints: BTreeSet<String> = uninstrumented_runs
+        .iter()
+        .filter_map(|r| victim_failure(r, &victim))
+        .map(uninstrumented_failure_fingerprint)
+        .collect();
+    // (b) Every rerun failed the victim with the matching failure (and, without a signature to
+    // compare against, with one identical failure fingerprint).
+    if matching == reruns && (sig.is_some() || victim_fingerprints.len() <= 1) {
+        let mut victim_passed_alone = false;
+        let victim_entry = plan
+            .test_order
+            .iter()
+            .find(|t| test_id_matches_victim(t, &victim))
+            .cloned();
+        if let (true, Some(entry)) = (plan.test_order.len() > 1, victim_entry) {
+            let mut isolated = plan.clone();
+            isolated.test_order = vec![entry];
+            let iso = executor.run_uninstrumented(&isolated)?;
+            victim_passed_alone =
+                classify_victim_outcome(&iso, &victim, sig) == VictimOutcome::Passed;
+            prior_isolated.push(iso);
+        }
+        if !victim_passed_alone {
+            let fp = victim_fingerprints.iter().next().cloned().unwrap_or_default();
+            let alone = if prior_isolated.is_empty() {
+                String::new()
+            } else {
+                "; the victim alone did not pass either".to_string()
+            };
+            report.stages.push(ReproStageRecord {
+                stage: 2,
+                name: "deterministic_reruns".to_string(),
+                status: "deterministic_failure".to_string(),
+                detail: format!(
+                    "failed {matching}/{reruns} uninstrumented reruns with a matching failure of {victim} ({fp}){alone}. Repeated matching failures, not a proof of invariance."
+                ),
+            });
+            report.verdict = ReproVerdict::DeterministicFailure;
+            report.culprit_ranges = compute_culprit_ranges(capsule, sketch.as_ref(), None, &[]);
+            report.uninstrumented_runs = uninstrumented_runs;
+            return finish(report);
+        }
+        // The victim passed alone once: only a hint. The measured order probe below decides.
+    }
+
+    // (c) Every rerun that ran the victim failed it with a different failure: the capsule failure
+    // was not reproduced; the incidental failures are listed, never certified as the capsule's bug.
+    if matching == 0 && passes == 0 && unmatched > 0 {
+        let reason = format!(
+            "Capsule failure not reproduced: {unmatched}/{reruns} uninstrumented rerun(s) failed {victim} with a different failure{}. Incidental failure(s): {incidental_list}",
+            sig.map(|s| format!(" than the expected signature ({})", s.describe()))
+                .unwrap_or_default()
+        );
+        report.stages.push(ReproStageRecord {
+            stage: 2,
+            name: "deterministic_reruns".to_string(),
+            status: "different_failure".to_string(),
+            detail: format!("{reason} ({counts})"),
+        });
+        report.verdict = ReproVerdict::Inconclusive { reason };
+        report.culprit_ranges = compute_culprit_ranges(capsule, sketch.as_ref(), None, &[]);
+        report.uninstrumented_runs = uninstrumented_runs;
+        return finish(report);
+    }
+
+    let partial_uninstrumented_failure = matching > 0 && matching < reruns;
+    report.stages.push(ReproStageRecord {
         stage: 2,
         name: "deterministic_reruns".to_string(),
-        status: if partial_uninstrumented_failure {
-            "intermittent".to_string()
+        status: if matching == reruns {
+            if prior_isolated.is_empty() {
+                "differing_failures"
+            } else {
+                "order_hint"
+            }
+        } else if partial_uninstrumented_failure {
+            "intermittent"
+        } else if passes == reruns {
+            "all_passed"
         } else {
-            "all_passed".to_string()
-        },
-        detail: format!("{uninstrumented_failures}/{reruns} uninstrumented reruns failed"),
+            "not_reproduced"
+        }
+        .to_string(),
+        detail: format!(
+            "{matching}/{reruns} uninstrumented reruns failed with a matching failure ({counts}){}",
+            if incidental_list.is_empty() {
+                String::new()
+            } else {
+                format!("; incidental: {incidental_list}")
+            }
+        ),
     });
 
-    // Stage 3: Order probes, then sketch-guided schedule exploration.
+    // Stage 3: measured order probes, then sketch-guided schedule exploration.
     let order_seeds = if cfg.order_seeds == 0 { 3 } else { cfg.order_seeds };
-    let order_probe = executor.run_order_probes(&plan, order_seeds)?;
+    let order_probe = measure_order_dependence(
+        executor,
+        &plan,
+        sig,
+        &uninstrumented_runs,
+        &prior_isolated,
+        order_seeds,
+    )?;
+    report.uninstrumented_runs = uninstrumented_runs;
+    let order_suspected = !order_probe.order_dependent
+        && order_probe.shuffled_failures > 0
+        && order_probe.isolated_passes > 0;
     if order_probe.order_dependent {
-        stages.push(ReproStageRecord {
+        report.stages.push(ReproStageRecord {
             stage: 3,
             name: "order_and_guided_search".to_string(),
             status: "order_dependent".to_string(),
             detail: order_probe.detail.clone(),
         });
-        let verdict = ReproVerdict::FlakeProven {
+        report.verdict = ReproVerdict::FlakeProven {
             kind: FlakeKind::Order,
         };
-        let culprit_ranges = compute_culprit_ranges(capsule, sketch.as_ref(), None, &[]);
-        let next_commands = build_next_commands(
-            &verdict,
-            &plan.target,
-            &cfg.project_dir,
-            None,
-            None,
-            &signatures,
-            &plan.test_order,
-        );
-        let (signature_matched_runs, unmatched_failures) = evaluate_signature_counts(
-            effective_signature.as_ref(),
-            &uninstrumented_runs,
-            Some(&order_probe),
-            None,
-            None,
-            executor,
-            &cfg.store_dir,
-        );
-        return Ok(ReproReport {
-            schema_version: REPRO_SCHEMA_VERSION.to_string(),
-            verdict,
-            target: plan.target.clone(),
-            capsule_path: cfg.capsule_path.clone(),
-            env_mismatches,
-            signatures,
-            launch_plan: Some(plan),
-            stages,
-            uninstrumented_runs,
-            order_probe: Some(order_probe),
-            guided_outcome: None,
-            proof: None,
-            failing_run_id: None,
-            culprit_ranges,
-            next_commands,
-            expected_signature: effective_signature,
-            signature_matched_runs,
-            unmatched_failures,
-        });
+        report.culprit_ranges = compute_culprit_ranges(capsule, sketch.as_ref(), None, &[]);
+        report.order_probe = Some(order_probe);
+        return finish(report);
     }
+    report.stages.push(ReproStageRecord {
+        stage: 3,
+        name: "order_probe".to_string(),
+        status: if order_suspected {
+            "order_suspected"
+        } else if order_probe.runs.is_empty() {
+            "skipped"
+        } else {
+            "not_order_dependent"
+        }
+        .to_string(),
+        detail: order_probe.detail.clone(),
+    });
+    let order_note = if order_suspected {
+        format!(" Order suspected but not proven: {}", order_probe.detail)
+    } else {
+        String::new()
+    };
+    report.order_probe = Some(order_probe);
 
     let seeds = if cfg.seeds == 0 { 200 } else { cfg.seeds };
     let guided_outcome =
         executor.run_guided_check(&plan, sketch.as_ref(), seeds, cfg.jobs)?;
 
     if guided_outcome.failed == 0 || guided_outcome.failing_run_ids.is_empty() {
-        stages.push(ReproStageRecord {
+        report.stages.push(ReproStageRecord {
             stage: 3,
             name: "order_and_guided_search".to_string(),
             status: "not_reproduced".to_string(),
@@ -1886,76 +2683,67 @@ pub fn execute_repro_with_local_env(
         } else {
             format!(" Environment mismatches: {}", env_mismatches.join("; "))
         };
-        let verdict = if partial_uninstrumented_failure {
+        report.verdict = if partial_uninstrumented_failure || order_suspected {
             ReproVerdict::FlakeSuspected {
                 reason: format!(
-                    "Uninstrumented reruns failed {uninstrumented_failures}/{reruns} times, but {seeds} instrumented schedule(s) did not reproduce the failure.{env_suffix}"
+                    "Uninstrumented reruns failed with a matching failure {matching}/{reruns} times, but {seeds} instrumented schedule(s) did not reproduce the failure.{order_note}{env_suffix}"
                 ),
             }
         } else {
             ReproVerdict::Inconclusive {
                 reason: format!(
-                    "Failure did not reproduce across {reruns} uninstrumented rerun(s), {order_seeds} order probe(s), or {} guided schedule(s).{env_suffix}",
+                    "Failure did not reproduce across {reruns} uninstrumented rerun(s) ({counts}), the order probe, or {} guided schedule(s).{env_suffix}",
                     guided_outcome.total_schedules
                 ),
             }
         };
-        let culprit_ranges = compute_culprit_ranges(capsule, sketch.as_ref(), None, &[]);
-        let next_commands = build_next_commands(
-            &verdict,
-            &plan.target,
-            &cfg.project_dir,
-            None,
-            None,
-            &signatures,
-            &plan.test_order,
-        );
-        let (signature_matched_runs, unmatched_failures) = evaluate_signature_counts(
-            effective_signature.as_ref(),
-            &uninstrumented_runs,
-            Some(&order_probe),
-            Some(&guided_outcome),
-            None,
-            executor,
-            &cfg.store_dir,
-        );
-        return Ok(ReproReport {
-            schema_version: REPRO_SCHEMA_VERSION.to_string(),
-            verdict,
-            target: plan.target.clone(),
-            capsule_path: cfg.capsule_path.clone(),
-            env_mismatches,
-            signatures,
-            launch_plan: Some(plan),
-            stages,
-            uninstrumented_runs,
-            order_probe: Some(order_probe),
-            guided_outcome: Some(guided_outcome),
-            proof: None,
-            failing_run_id: None,
-            culprit_ranges,
-            next_commands,
-            expected_signature: effective_signature,
-            signature_matched_runs,
-            unmatched_failures,
-        });
+        report.culprit_ranges = compute_culprit_ranges(capsule, sketch.as_ref(), None, &[]);
+        report.guided_outcome = Some(guided_outcome);
+        return finish(report);
     }
 
-    let failing_run_id = guided_outcome.failing_run_ids[0].clone();
-    stages.push(ReproStageRecord {
+    // Split guided failures before Stage 4: only a failure matching the capsule's signature may be
+    // proved as the capsule's flake; the others are incidental findings.
+    let mut guided_outcome = guided_outcome;
+    let (matching_ids, incidental_ids) =
+        split_guided_failures(&guided_outcome, sig, executor, &cfg.store_dir);
+    guided_outcome.incidental_failing_run_ids = incidental_ids;
+    let incidental_count = guided_outcome.incidental_failing_run_ids.len();
+    let Some(failing_run_id) = matching_ids.first().cloned() else {
+        let reason = format!(
+            "Capsule failure not reproduced: {incidental_count} guided failure(s) did not match the expected signature ({}). Incidental failing run(s), separate findings: {}",
+            sig.map(|s| s.describe()).unwrap_or_default(),
+            guided_outcome.incidental_failing_run_ids.join(", ")
+        );
+        report.stages.push(ReproStageRecord {
+            stage: 3,
+            name: "order_and_guided_search".to_string(),
+            status: "incidental_only".to_string(),
+            detail: reason.clone(),
+        });
+        report.verdict = ReproVerdict::Inconclusive { reason };
+        report.culprit_ranges = compute_culprit_ranges(capsule, sketch.as_ref(), None, &[]);
+        report.guided_outcome = Some(guided_outcome);
+        return finish(report);
+    };
+    report.stages.push(ReproStageRecord {
         stage: 3,
         name: "order_and_guided_search".to_string(),
         status: "reproduced".to_string(),
         detail: format!(
-            "Reproduced {} failure(s) out of {} schedule(s); primary failing_run_id={}",
-            guided_outcome.failed, guided_outcome.total_schedules, failing_run_id
+            "Reproduced {} failure(s) out of {} schedule(s) ({} matching the capsule signature, {} incidental); primary failing_run_id={}",
+            guided_outcome.failed,
+            guided_outcome.total_schedules,
+            matching_ids.len(),
+            incidental_count,
+            failing_run_id
         ),
     });
 
     // Stage 4: Run counterfactual causal proof on the failing run and map ProofVerdict.
     let proof = executor.run_prove(&plan, &failing_run_id)?;
-    let verdict = map_proof_to_verdict(&proof);
-    stages.push(ReproStageRecord {
+    report.verdict = map_proof_to_verdict(&proof);
+    report.stages.push(ReproStageRecord {
         stage: 4,
         name: "causal_proof".to_string(),
         status: proof.verdict.as_str().to_string(),
@@ -1963,10 +2751,17 @@ pub fn execute_repro_with_local_env(
     });
 
     // Stage 5: Compute proven culprit ranges + ranked unproven candidates.
-    let failing_events = executor.load_run_events(&failing_run_id);
+    // Candidate conflicts come from the proof's own fail twin when it is loadable; otherwise from the guided
+    // failing run (only ever as unproven candidates: `proven` comes from the proof's pivot/flipped order).
+    let failing_events = proof
+        .fail_twin
+        .as_ref()
+        .map(|ft| executor.load_run_events(&ft.run_id))
+        .filter(|events| !events.is_empty())
+        .unwrap_or_else(|| executor.load_run_events(&failing_run_id));
     let culprit_ranges =
         compute_culprit_ranges(capsule, sketch.as_ref(), Some(&proof), &failing_events);
-    stages.push(ReproStageRecord {
+    report.stages.push(ReproStageRecord {
         stage: 5,
         name: "culprit_attribution".to_string(),
         status: "ok".to_string(),
@@ -1977,47 +2772,11 @@ pub fn execute_repro_with_local_env(
             culprit_ranges.iter().filter(|c| !c.proven).count()
         ),
     });
-
-    let next_commands = build_next_commands(
-        &verdict,
-        &plan.target,
-        &cfg.project_dir,
-        Some(&failing_run_id),
-        Some(&proof),
-        &signatures,
-        &plan.test_order,
-    );
-
-    let (signature_matched_runs, unmatched_failures) = evaluate_signature_counts(
-        effective_signature.as_ref(),
-        &uninstrumented_runs,
-        Some(&order_probe),
-        Some(&guided_outcome),
-        Some(&proof),
-        executor,
-        &cfg.store_dir,
-    );
-
-    Ok(ReproReport {
-        schema_version: REPRO_SCHEMA_VERSION.to_string(),
-        verdict,
-        target: plan.target.clone(),
-        capsule_path: cfg.capsule_path.clone(),
-        env_mismatches,
-        signatures,
-        launch_plan: Some(plan),
-        stages,
-        uninstrumented_runs,
-        order_probe: Some(order_probe),
-        guided_outcome: Some(guided_outcome),
-        proof: Some(proof),
-        failing_run_id: Some(failing_run_id),
-        culprit_ranges,
-        next_commands,
-        expected_signature: effective_signature,
-        signature_matched_runs,
-        unmatched_failures,
-    })
+    report.culprit_ranges = culprit_ranges;
+    report.guided_outcome = Some(guided_outcome);
+    report.proof = Some(proof);
+    report.failing_run_id = Some(failing_run_id);
+    finish(report)
 }
 
 #[cfg(test)]
@@ -2238,7 +2997,6 @@ mod tests {
 
     struct MockExecutor {
         uninstrumented: RefCell<VecDeque<UninstrumentedRunResult>>,
-        order_probe: OrderProbeResult,
         guided: GuidedCheckOutcome,
         proof: Option<CausalProof>,
         events_by_run: BTreeMap<String, Vec<CanonicalEvent>>,
@@ -2256,15 +3014,8 @@ mod tests {
                     stdout: String::new(),
                     stderr: String::new(),
                     duration_ms: 10,
+                    ..Default::default()
                 }))
-        }
-
-        fn run_order_probes(
-            &self,
-            _plan: &ReproLaunchPlan,
-            _order_seeds: u64,
-        ) -> Result<OrderProbeResult> {
-            Ok(self.order_probe.clone())
         }
 
         fn run_guided_check(
@@ -2331,14 +3082,6 @@ mod tests {
 
         let exec = MockExecutor {
             uninstrumented: RefCell::new(VecDeque::new()),
-            order_probe: OrderProbeResult {
-                order_dependent: false,
-                isolated_passed: None,
-                shuffled_failures: 0,
-                shuffled_passes: 0,
-                polluter: None,
-                detail: String::new(),
-            },
             guided: GuidedCheckOutcome::default(),
             proof: None,
             events_by_run: BTreeMap::new(),
@@ -2399,14 +3142,6 @@ mod tests {
 
         let exec = MockExecutor {
             uninstrumented: RefCell::new(VecDeque::new()),
-            order_probe: OrderProbeResult {
-                order_dependent: false,
-                isolated_passed: None,
-                shuffled_failures: 0,
-                shuffled_passes: 0,
-                polluter: None,
-                detail: String::new(),
-            },
             guided: GuidedCheckOutcome::default(),
             proof: None,
             events_by_run: BTreeMap::new(),
@@ -2430,47 +3165,38 @@ mod tests {
     fn stage2_consistent_failures_emit_deterministic_failure() {
         let dir = tempdir().unwrap();
         let (cap, cap_path) = sample_capsule(dir.path());
-        let fail_res = UninstrumentedRunResult {
-            passed: false,
-            exit_code: Some(1),
-            stdout: String::new(),
-            stderr: "AssertionError".to_string(),
-            duration_ms: 20,
-        };
-        let exec = MockExecutor {
-            uninstrumented: RefCell::new(VecDeque::from(vec![
-                fail_res.clone(),
-                fail_res.clone(),
-                fail_res.clone(),
-                fail_res,
-            ])),
-            order_probe: OrderProbeResult {
-                order_dependent: false,
-                isolated_passed: None,
-                shuffled_failures: 0,
-                shuffled_passes: 0,
-                polluter: None,
-                detail: String::new(),
-            },
-            guided: GuidedCheckOutcome::default(),
-            proof: None,
-            events_by_run: BTreeMap::new(),
-        };
-        let cfg = ReproConfig {
-            project_dir: dir.path().to_path_buf(),
-            capsule_path: cap_path,
-            deterministic_reruns: 3,
-            ..Default::default()
-        };
+        // Every launch, the victim alone included, fails with the capsule's failure.
+        let exec = ScriptedExecutor::new(|order| victim_fail_run(order));
+        let cfg = repro_cfg(dir.path(), cap_path.clone());
         let report =
             execute_repro_with_local_env(&cap, &cfg, &matching_local_env(), true, &exec).unwrap();
 
         assert_eq!(report.verdict, ReproVerdict::DeterministicFailure);
         assert_eq!(report.uninstrumented_runs.len(), 3);
         assert!(report.order_probe.is_none());
-        exec.uninstrumented
-            .borrow_mut()
-            .extend(report.uninstrumented_runs.clone());
+        let stage2 = report.stages.iter().find(|s| s.stage == 2).unwrap();
+        assert!(
+            stage2
+                .detail
+                .contains("failed 3/3 uninstrumented reruns with a matching failure"),
+            "{}",
+            stage2.detail
+        );
+        assert!(stage2.detail.contains("not a proof of invariance"));
+        assert!(report
+            .culprit_ranges
+            .iter()
+            .any(|c| c.file == "RaceTest.java" && c.start_line == 88 && !c.proven));
+
+        // Same failures but the victim passes alone: only a hint, decided by the measured probe
+        // (recorded order fails 3/3, alone passes 2/2, single predecessor => confirmed polluter).
+        let exec = ScriptedExecutor::new(|order| {
+            if order.len() > 1 {
+                victim_fail_run(order)
+            } else {
+                victim_pass_run(order)
+            }
+        });
         let victim =
             execute_repro_with_local_env(&cap, &cfg, &matching_local_env(), true, &exec).unwrap();
         assert_eq!(
@@ -2479,50 +3205,114 @@ mod tests {
                 kind: FlakeKind::Order
             }
         );
+        let op = victim.order_probe.as_ref().unwrap();
+        assert_eq!((op.shuffled_failures, op.isolated_passes), (3, 2));
+        assert_eq!(op.polluter.as_deref(), Some("com.example.AlphaTest#testOk"));
         assert!(victim.next_commands.iter().all(|c| !c.contains("--target")));
-        assert!(report
-            .culprit_ranges
-            .iter()
-            .any(|c| c.file == "RaceTest.java" && c.start_line == 88 && !c.proven));
+    }
+
+    /// Capsule whose recorded fork order is `[AlphaTest, OtherForkTest, RaceTest(victim)]`.
+    fn three_test_capsule(dir: &Path) -> (CapsuleV1, PathBuf) {
+        let (mut cap, cap_path) = sample_capsule(dir);
+        cap.test_runs[1].fork = Some("Gradle Test Executor 1".to_string());
+        (cap, cap_path)
+    }
+
+    const A: &str = "com.example.AlphaTest#testOk";
+    const B: &str = "com.example.OtherForkTest#testOtherFork";
+
+    /// Victim fails iff one of `polluters` ran before it.
+    fn polluted_by(polluters: &'static [&'static str]) -> impl Fn(&[String]) -> UninstrumentedRunResult {
+        move |order: &[String]| {
+            let vpos = order.iter().position(|t| t == VICTIM).unwrap();
+            if order[..vpos].iter().any(|t| polluters.contains(&t.as_str())) {
+                victim_fail_run(order)
+            } else {
+                victim_pass_run(order)
+            }
+        }
     }
 
     #[test]
-    fn stage3_order_dependent_emits_flake_proven_order() {
+    fn r03_polluter_is_confirmed_by_pair_and_complement_not_guessed() {
         let dir = tempdir().unwrap();
-        let (cap, cap_path) = sample_capsule(dir.path());
-        let exec = MockExecutor {
-            uninstrumented: RefCell::new(VecDeque::new()),
-            order_probe: OrderProbeResult {
-                order_dependent: true,
-                isolated_passed: Some(true),
-                shuffled_failures: 2,
-                shuffled_passes: 1,
-                polluter: Some("com.example.AlphaTest#testOk".to_string()),
-                detail: "Isolated pass, failed after AlphaTest".to_string(),
-            },
-            guided: GuidedCheckOutcome::default(),
-            proof: None,
-            events_by_run: BTreeMap::new(),
-        };
-        let cfg = ReproConfig {
-            project_dir: dir.path().to_path_buf(),
-            capsule_path: cap_path,
-            deterministic_reruns: 2,
-            ..Default::default()
-        };
+        let (cap, cap_path) = three_test_capsule(dir.path());
+        let cfg = repro_cfg(dir.path(), cap_path);
+        assert_eq!(
+            build_launch_plan(&cap, &cfg.capsule_path).unwrap().test_order,
+            vec![A, B, VICTIM]
+        );
+
+        // Only B pollutes V: the old adapter named the first non-target test (A).
+        const ONLY_B: &[&str] = &[B];
+        const ONLY_A: &[&str] = &[A];
+        for (polluters, expected) in [(ONLY_B, B), (ONLY_A, A)] {
+            let exec = ScriptedExecutor::new(polluted_by(polluters));
+            let report =
+                execute_repro_with_local_env(&cap, &cfg, &matching_local_env(), true, &exec)
+                    .unwrap();
+            assert_eq!(
+                report.verdict,
+                ReproVerdict::FlakeProven {
+                    kind: FlakeKind::Order
+                },
+                "{polluters:?}"
+            );
+            let op = report.order_probe.as_ref().unwrap();
+            assert_eq!(op.polluter.as_deref(), Some(expected), "{}", op.detail);
+            assert!(op.runs.iter().any(|r| r.purpose == "pair"
+                && r.order == vec![expected.to_string(), VICTIM.to_string()]
+                && r.victim_outcome == VictimOutcome::FailedMatching));
+            assert!(op.runs.iter().any(|r| r.purpose == "complement"
+                && r.victim_outcome == VictimOutcome::Passed));
+            assert!(op.runs.iter().all(|r| r.victim_entered));
+        }
+
+        // Both A and B pollute: no single polluter can be confirmed => none, bisect-order pointer.
+        let exec = ScriptedExecutor::new(polluted_by(&[A, B]));
         let report =
             execute_repro_with_local_env(&cap, &cfg, &matching_local_env(), true, &exec).unwrap();
-
         assert_eq!(
             report.verdict,
             ReproVerdict::FlakeProven {
                 kind: FlakeKind::Order
             }
         );
-        assert!(report
-            .next_commands
-            .iter()
-            .any(|c| c.contains("bisect-order")));
+        let op = report.order_probe.as_ref().unwrap();
+        assert_eq!(op.polluter, None, "{}", op.detail);
+        assert!(op.detail.contains("polluter: none (unconfirmed"), "{}", op.detail);
+        assert!(report.next_commands[0].starts_with("rewind bisect-order --victim"));
+    }
+
+    #[test]
+    fn r03_one_failure_in_order_is_not_order_proof() {
+        let dir = tempdir().unwrap();
+        let (cap, cap_path) = three_test_capsule(dir.path());
+        let cfg = repro_cfg(dir.path(), cap_path);
+        // Recorded order: fail, pass, pass, then passes; victim alone always passes.
+        let n = std::rc::Rc::new(RefCell::new(0usize));
+        let n2 = n.clone();
+        let exec = ScriptedExecutor::new(move |order| {
+            let mut k = n2.borrow_mut();
+            *k += 1;
+            if order.len() > 1 && *k == 1 {
+                victim_fail_run(order)
+            } else {
+                victim_pass_run(order)
+            }
+        });
+        let report =
+            execute_repro_with_local_env(&cap, &cfg, &matching_local_env(), true, &exec).unwrap();
+        assert!(
+            matches!(report.verdict, ReproVerdict::FlakeSuspected { .. }),
+            "{:?}",
+            report.verdict
+        );
+        let op = report.order_probe.as_ref().unwrap();
+        assert!(!op.order_dependent);
+        assert_eq!(op.polluter, None);
+        assert_eq!(op.shuffled_failures, 1);
+        assert!(op.isolated_passes >= 2);
     }
 
     #[test]
@@ -2532,31 +3322,12 @@ mod tests {
         let (cap, cap_path) = sample_capsule(dir.path());
 
         // Partial uninstrumented failure + 0 guided failures -> FlakeSuspected
+        let recorded = vec![A.to_string(), VICTIM.to_string()];
         let exec_partial = MockExecutor {
             uninstrumented: RefCell::new(VecDeque::from(vec![
-                UninstrumentedRunResult {
-                    passed: false,
-                    exit_code: Some(1),
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    duration_ms: 10,
-                },
-                UninstrumentedRunResult {
-                    passed: true,
-                    exit_code: Some(0),
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    duration_ms: 10,
-                },
+                victim_fail_run(&recorded),
+                victim_pass_run(&recorded),
             ])),
-            order_probe: OrderProbeResult {
-                order_dependent: false,
-                isolated_passed: Some(true),
-                shuffled_failures: 0,
-                shuffled_passes: 3,
-                polluter: None,
-                detail: "no order dependency".to_string(),
-            },
             guided: GuidedCheckOutcome {
                 total_schedules: 20,
                 passed: 20,
@@ -2566,6 +3337,7 @@ mod tests {
                     target_pass: 20,
                     ..Default::default()
                 },
+                incidental_failing_run_ids: vec![],
             },
             proof: None,
             events_by_run: BTreeMap::new(),
@@ -2588,7 +3360,6 @@ mod tests {
         // All uninstrumented pass + 0 guided failures + env mismatch -> Inconclusive listing env_mismatches
         let exec_none = MockExecutor {
             uninstrumented: RefCell::new(VecDeque::new()),
-            order_probe: exec_partial.order_probe.clone(),
             guided: exec_partial.guided.clone(),
             proof: None,
             events_by_run: BTreeMap::new(),
@@ -2688,14 +3459,6 @@ mod tests {
 
         let exec = MockExecutor {
             uninstrumented: RefCell::new(VecDeque::new()),
-            order_probe: OrderProbeResult {
-                order_dependent: false,
-                isolated_passed: Some(true),
-                shuffled_failures: 0,
-                shuffled_passes: 3,
-                polluter: None,
-                detail: "ok".to_string(),
-            },
             guided: GuidedCheckOutcome {
                 total_schedules: 5,
                 passed: 4,
@@ -2706,6 +3469,7 @@ mod tests {
                     target_failure: 1,
                     ..Default::default()
                 },
+                incidental_failing_run_ids: vec![],
             },
             proof: Some(sample_proof(ProofVerdict::ProvenCausal, None)),
             events_by_run: BTreeMap::from([("fail-1".to_string(), events)]),
@@ -2715,6 +3479,8 @@ mod tests {
             capsule_path: cap_path,
             deterministic_reruns: 1,
             seeds: 5,
+            // An explicitly empty signature: no comparison, every guided failure is a candidate.
+            expected_signature: Some(ExpectedSignature::default()),
             ..Default::default()
         };
 
@@ -2746,7 +3512,13 @@ mod tests {
             .all(|c| c.label == "proven" && c.rank.is_none()));
         assert!(proven
             .iter()
-            .any(|c| c.file == "Counter.java" && c.start_line == 14 && c.end_line == 16 && c.thread.as_deref() == Some("T0")));
+            .any(|c| c.file == "Counter.java" && c.start_line == 14 && c.end_line == 14 && c.thread.as_deref() == Some("T0")));
+        // Counter.java:16 (T0 write on `count`) was never witnessed by the proof: a ranked related candidate.
+        assert!(report.culprit_ranges.iter().any(|c| c.file == "Counter.java"
+            && c.start_line == 16
+            && c.thread.as_deref() == Some("T0")
+            && c.role == "related_conflict"
+            && !c.proven));
         assert!(proven
             .iter()
             .any(|c| c.file == "Counter.java" && c.start_line == 28 && c.thread.as_deref() == Some("T1")));
@@ -2827,6 +3599,145 @@ mod tests {
         ));
     }
 
+    fn culprit_ev(step: u64, tid: &str, kind: EventKind, loc: &str, res: &str) -> CanonicalEvent {
+        CanonicalEvent {
+            step,
+            t: step * 10,
+            tid: tid.to_string(),
+            kind,
+            op: if kind == EventKind::MemRead { "read" } else { "write" }.to_string(),
+            loc: loc.to_string(),
+            res: res.to_string(),
+            detail: String::new(),
+        }
+    }
+
+    fn culprit_pivot_proof(flipped: Option<FlippedOrder>) -> CausalProof {
+        let mut p = sample_proof(ProofVerdict::ProvenCausal, None);
+        p.pivot = Some(ProofPivot {
+            step: 3,
+            pass_tid: "T0".to_string(),
+            pass_loc: "Counter.java:14".to_string(),
+            pass_op: "write".to_string(),
+            fail_tid: "T1".to_string(),
+            fail_loc: "Counter.java:100".to_string(),
+            fail_op: "read".to_string(),
+        });
+        p.flipped_order = flipped;
+        p
+    }
+
+    fn proven_roles(ranges: &[CulpritRange]) -> Vec<String> {
+        let mut roles: Vec<String> = ranges.iter().filter(|c| c.proven).map(|c| c.role.clone()).collect();
+        roles.sort();
+        roles
+    }
+
+    /// F-PROOF-09 (A4:R05): of five conflicting accesses on the flipped resource only the flipped pair was
+    /// witnessed; the other three stay ranked candidates.
+    #[test]
+    fn culprit_ranges_prove_only_pivot_and_flipped_pair() {
+        let dir = tempdir().unwrap();
+        let (cap, _) = sample_capsule(dir.path());
+        let events = vec![
+            culprit_ev(4, "T1", EventKind::MemRead, "Counter.java:200", "count"),
+            culprit_ev(5, "T0", EventKind::MemWrite, "Counter.java:300", "count"),
+            culprit_ev(6, "T0", EventKind::MemRead, "Counter.java:400", "count"),
+            culprit_ev(7, "T1", EventKind::MemWrite, "Counter.java:500", "count"),
+            culprit_ev(8, "T2", EventKind::MemWrite, "Counter.java:600", "count"),
+        ];
+        let proof = culprit_pivot_proof(Some(FlippedOrder {
+            first_event: crate::events::format_event_summary(&events[0]),
+            second_event: crate::events::format_event_summary(&events[1]),
+            shared_resource: "count".to_string(),
+        }));
+        let ranges = compute_culprit_ranges(&cap, None, Some(&proof), &events);
+        assert_eq!(
+            proven_roles(&ranges),
+            vec!["flipped_first", "flipped_second", "pivot_fail", "pivot_pass"],
+            "ranges: {ranges:#?}"
+        );
+        for c in ranges.iter().filter(|c| c.proven) {
+            assert_eq!(c.label, "proven");
+        }
+        let related: Vec<u32> = ranges
+            .iter()
+            .filter(|c| c.role == "related_conflict")
+            .map(|c| c.start_line)
+            .collect();
+        assert_eq!(related.len(), 3, "ranges: {ranges:#?}");
+        for line in [400, 500, 600] {
+            assert!(related.contains(&line), "line {line} missing from {related:?}");
+        }
+        for c in ranges.iter().filter(|c| c.role == "related_conflict") {
+            assert!(!c.proven && c.label == "candidate" && c.rank.is_some());
+        }
+    }
+
+    /// F-PROOF-09: flipped-order sites parse both from `format_event_summary` output and the legacy form.
+    #[test]
+    fn culprit_ranges_parse_flipped_event_site_both_forms() {
+        let ev = culprit_ev(4, "T1", EventKind::MemRead, "Counter.java:28", "count");
+        let summary = crate::events::format_event_summary(&ev);
+        assert_eq!(
+            parse_flipped_event_site(&summary),
+            Some((Some("T1".to_string()), "Counter.java".to_string(), 28)),
+            "summary {summary:?}"
+        );
+        let mut jvm = culprit_ev(5, "T0", EventKind::MemWrite, "com.x.Counter.inc(Counter.java:14)", "count");
+        jvm.detail = "v=3".to_string();
+        assert_eq!(
+            parse_flipped_event_site(&crate::events::format_event_summary(&jvm)),
+            Some((Some("T0".to_string()), "Counter.java".to_string(), 14))
+        );
+        assert_eq!(
+            parse_flipped_event_site("T1@Counter.java:28(read)"),
+            Some((Some("T1".to_string()), "Counter.java".to_string(), 28))
+        );
+        assert_eq!(
+            parse_flipped_event_site("Counter.java:9"),
+            Some((None, "Counter.java".to_string(), 9))
+        );
+    }
+
+    /// F-PROOF-09: a proven verdict without a pivot (deterministic proof) witnessed no source site.
+    #[test]
+    fn culprit_ranges_deterministic_proof_without_pivot_proves_nothing() {
+        let dir = tempdir().unwrap();
+        let (cap, _) = sample_capsule(dir.path());
+        let mut proof = sample_proof(ProofVerdict::ProvenDeterministic, None);
+        proof.pivot = None;
+        proof.flipped_order = None;
+        proof.fail_twin.as_mut().unwrap().failure =
+            Some(serde_json::from_str(r#"{"kind":"assertion","message":"boom","step":5}"#).unwrap());
+        let events = vec![
+            culprit_ev(3, "T0", EventKind::MemWrite, "Counter.java:200", "count"),
+            culprit_ev(4, "T1", EventKind::MemRead, "Counter.java:300", "count"),
+            culprit_ev(40, "T0", EventKind::MemWrite, "Cache.java:10", "cacheMap"),
+            culprit_ev(41, "T2", EventKind::MemRead, "Cache.java:90", "cacheMap"),
+        ];
+        let ranges = compute_culprit_ranges(&cap, None, Some(&proof), &events);
+        assert!(proven_roles(&ranges).is_empty(), "ranges: {ranges:#?}");
+        assert!(ranges.iter().any(|c| c.file == "Cache.java" && !c.proven));
+    }
+
+    /// F-PROOF-09: without a flipped order only the pivot decision sites are proven.
+    #[test]
+    fn culprit_ranges_without_flipped_order_prove_only_pivot_sites() {
+        let dir = tempdir().unwrap();
+        let (cap, _) = sample_capsule(dir.path());
+        let proof = culprit_pivot_proof(None);
+        let events = vec![
+            culprit_ev(4, "T1", EventKind::MemRead, "Counter.java:200", "count"),
+            culprit_ev(5, "T0", EventKind::MemWrite, "Counter.java:300", "count"),
+            culprit_ev(30, "T0", EventKind::MemWrite, "Cache.java:10", "cacheMap"),
+            culprit_ev(31, "T2", EventKind::MemRead, "Cache.java:90", "cacheMap"),
+        ];
+        let ranges = compute_culprit_ranges(&cap, None, Some(&proof), &events);
+        assert_eq!(proven_roles(&ranges), vec!["pivot_fail", "pivot_pass"], "ranges: {ranges:#?}");
+        assert!(ranges.iter().any(|c| c.file == "Counter.java" && c.start_line == 300 && !c.proven));
+    }
+
     #[test]
     fn failure_outcome_matching_and_synthetic_suite_target_match_build_service_output() {
         let dir = tempdir().unwrap();
@@ -2848,14 +3759,6 @@ mod tests {
 
         let exec = MockExecutor {
             uninstrumented: RefCell::new(VecDeque::new()),
-            order_probe: OrderProbeResult {
-                order_dependent: false,
-                isolated_passed: None,
-                shuffled_failures: 0,
-                shuffled_passes: 0,
-                polluter: None,
-                detail: String::new(),
-            },
             guided: GuidedCheckOutcome::default(),
             proof: None,
             events_by_run: BTreeMap::new(),
@@ -2912,13 +3815,6 @@ mod tests {
         impl ReproExecutor for RecordAwareMockExecutor {
             fn run_uninstrumented(&self, plan: &ReproLaunchPlan) -> Result<UninstrumentedRunResult> {
                 self.inner.run_uninstrumented(plan)
-            }
-            fn run_order_probes(
-                &self,
-                plan: &ReproLaunchPlan,
-                order_seeds: u64,
-            ) -> Result<OrderProbeResult> {
-                self.inner.run_order_probes(plan, order_seeds)
             }
             fn run_guided_check(
                 &self,
@@ -3022,6 +3918,7 @@ mod tests {
                         stdout: String::new(),
                         stderr: "AssertionError: stale read at com.example.RaceTest.testRace(RaceTest.java:88)".to_string(),
                         duration_ms: 10,
+                        ..Default::default()
                     },
                     UninstrumentedRunResult {
                         passed: true,
@@ -3029,16 +3926,9 @@ mod tests {
                         stdout: String::new(),
                         stderr: String::new(),
                         duration_ms: 10,
+                        ..Default::default()
                     },
                 ])),
-                order_probe: OrderProbeResult {
-                    order_dependent: false,
-                    isolated_passed: Some(true),
-                    shuffled_failures: 0,
-                    shuffled_passes: 3,
-                    polluter: None,
-                    detail: String::new(),
-                },
                 guided: GuidedCheckOutcome {
                     total_schedules: 5,
                     passed: 3,
@@ -3049,6 +3939,7 @@ mod tests {
                         target_failure: 2,
                         ..Default::default()
                     },
+                    incidental_failing_run_ids: vec![],
                 },
                 proof: Some(sample_proof(ProofVerdict::ProvenCausal, None)),
                 events_by_run: BTreeMap::new(),
@@ -3077,5 +3968,454 @@ mod tests {
         assert_eq!(decoded.expected_signature, report.expected_signature);
         assert_eq!(decoded.signature_matched_runs, 2);
         assert_eq!(decoded.unmatched_failures, 1);
+    }
+
+    // ---- F-CORE-03 (A4:R02, R03, R04): evidence-gated verdicts --------------------------------
+
+    /// Deterministic fake: the outcome of each uninstrumented launch is a pure function of the
+    /// launched test order, so order probes are reproducible without sleeps or wall clocks.
+    struct ScriptedExecutor {
+        uninstrumented: Box<dyn Fn(&[String]) -> UninstrumentedRunResult>,
+        launches: RefCell<Vec<Vec<String>>>,
+        guided: GuidedCheckOutcome,
+        records: BTreeMap<String, RunRecord>,
+        proof: Option<CausalProof>,
+        proved: RefCell<Vec<String>>,
+    }
+
+    impl ScriptedExecutor {
+        fn new(f: impl Fn(&[String]) -> UninstrumentedRunResult + 'static) -> Self {
+            Self {
+                uninstrumented: Box::new(f),
+                launches: RefCell::new(Vec::new()),
+                guided: GuidedCheckOutcome::default(),
+                records: BTreeMap::new(),
+                proof: None,
+                proved: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ReproExecutor for ScriptedExecutor {
+        fn run_uninstrumented(&self, plan: &ReproLaunchPlan) -> Result<UninstrumentedRunResult> {
+            let order = if plan.test_order.is_empty() {
+                vec![plan.target.clone()]
+            } else {
+                plan.test_order.clone()
+            };
+            self.launches.borrow_mut().push(order.clone());
+            Ok((self.uninstrumented)(&order))
+        }
+        fn run_guided_check(
+            &self,
+            _plan: &ReproLaunchPlan,
+            _sketch: Option<&SyncSketchV1>,
+            _seeds: u64,
+            _jobs: Option<usize>,
+        ) -> Result<GuidedCheckOutcome> {
+            Ok(self.guided.clone())
+        }
+        fn run_prove(&self, _plan: &ReproLaunchPlan, failing_run_id: &str) -> Result<CausalProof> {
+            self.proved.borrow_mut().push(failing_run_id.to_string());
+            self.proof
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("missing scripted proof"))
+        }
+        fn load_run_events(&self, _run_id: &str) -> Vec<CanonicalEvent> {
+            Vec::new()
+        }
+        fn load_run_record(&self, run_id: &str) -> Option<RunRecord> {
+            self.records.get(run_id).cloned()
+        }
+    }
+
+    const VICTIM: &str = "com.example.RaceTest#testRace";
+    const VICTIM_FAILURE: &str =
+        "java.lang.AssertionError: stale read\n\tat com.example.RaceTest.testRace(RaceTest.java:88)";
+
+    /// The JVM never reached a test: missing main class / bad option / classpath problem.
+    fn launch_error_run() -> UninstrumentedRunResult {
+        UninstrumentedRunResult {
+            passed: false,
+            exit_code: Some(1),
+            stderr: "Error: Could not find or load main class dev.rewind.agent.RewindRunner"
+                .to_string(),
+            duration_ms: 5,
+            runner_started: Some(false),
+            tests_executed: Some(0),
+            launch_error: Some(
+                "JVM exited (exit code 1) before the test runner started".to_string(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    /// Every test in `order` ran; the victim failed with the capsule's failure.
+    fn victim_fail_run(order: &[String]) -> UninstrumentedRunResult {
+        let mut r = victim_pass_run(order);
+        r.passed = false;
+        r.exit_code = Some(1);
+        r.passed_tests.retain(|t| t != VICTIM);
+        r.failed_tests.push(UninstrumentedTestFailure {
+            test_id: VICTIM.to_string(),
+            failure_class: Some("java.lang.AssertionError".to_string()),
+            message: Some("stale read".to_string()),
+            stack_excerpt: VICTIM_FAILURE.to_string(),
+        });
+        r.stderr = VICTIM_FAILURE.to_string();
+        r
+    }
+
+    /// Every test in `order` ran and passed.
+    fn victim_pass_run(order: &[String]) -> UninstrumentedRunResult {
+        UninstrumentedRunResult {
+            passed: true,
+            exit_code: Some(0),
+            duration_ms: 5,
+            order: order.to_vec(),
+            runner_started: Some(true),
+            tests_executed: Some(order.len()),
+            passed_tests: order.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn exit_zero_run() -> UninstrumentedRunResult {
+        victim_pass_run(&[VICTIM.to_string()])
+    }
+
+    #[test]
+    fn r02_run_dir_evidence_parses_runner_events_and_worker_result() {
+        let dir = tempdir().unwrap();
+        let order = vec![A.to_string(), VICTIM.to_string()];
+        // Recorded shape of `RewindRunner --junit` without an agent (REWIND_RUN_DIR set).
+        fs::write(
+            dir.path().join("events.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                r#"{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"session.start","loc":"","res":"","detail":"seed=0"}"#,
+                format_args!(r#"{{"step":0,"t":0,"tid":"T0","kind":"STEP","op":"ASSERTION_ENTRY","loc":"","res":"{A}","detail":""}}"#),
+                format_args!(r#"{{"step":0,"t":0,"tid":"T0","kind":"STEP","op":"ASSERTION_ENTRY","loc":"","res":"{VICTIM}","detail":"java.lang.AssertionError"}}"#),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".worker_result.json"),
+            serde_json::json!({
+                "status": "fail", "exitCode": 1, "targetReached": true,
+                "failureClass": "java.lang.AssertionError", "failureMessage": "stale read",
+                "stackTrace": VICTIM_FAILURE,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut r = UninstrumentedRunResult {
+            passed: false,
+            exit_code: Some(1),
+            ..Default::default()
+        };
+        apply_uninstrumented_run_dir_evidence(&mut r, dir.path(), &order);
+        assert_eq!(r.runner_started, Some(true));
+        assert_eq!(r.tests_executed, Some(2));
+        assert_eq!(r.passed_tests, vec![A.to_string()]);
+        assert_eq!(r.failed_tests.len(), 1);
+        assert_eq!(r.failed_tests[0].test_id, VICTIM);
+        assert_eq!(r.failed_tests[0].message.as_deref(), Some("stale read"));
+        assert!(r.launch_error.is_none());
+        let (cap, _) = sample_capsule(dir.path());
+        let sig = extract_expected_signature_from_capsule(&cap).unwrap();
+        assert_eq!(
+            classify_victim_outcome(&r, VICTIM, Some(&sig)),
+            VictimOutcome::FailedMatching
+        );
+        let other = ExpectedSignature::from_exprs(&["assert:cache is null".to_string()]);
+        assert_eq!(
+            classify_victim_outcome(&r, VICTIM, Some(&other)),
+            VictimOutcome::FailedUnmatched
+        );
+        assert_eq!(classify_victim_outcome(&r, A, None), VictimOutcome::Passed);
+
+        // Missing test class: setup blocker, target never reached => launch error.
+        let cnf = tempdir().unwrap();
+        fs::write(
+            cnf.path().join(".worker_result.json"),
+            serde_json::json!({
+                "status": "fail", "exitCode": 1, "targetReached": false,
+                "failureClass": "java.lang.ClassNotFoundException", "failureMessage": "demo.NopeTest",
+                "firstBlocker": {"phase": "setup", "exceptionType": "java.lang.ClassNotFoundException", "message": "demo.NopeTest"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut r = UninstrumentedRunResult {
+            passed: false,
+            exit_code: Some(1),
+            ..Default::default()
+        };
+        apply_uninstrumented_run_dir_evidence(&mut r, cnf.path(), &["demo.NopeTest#x".to_string()]);
+        assert_eq!(
+            r.launch_error.as_deref(),
+            Some("test runner never entered a test during setup (java.lang.ClassNotFoundException: demo.NopeTest)")
+        );
+        assert_eq!(classify_victim_outcome(&r, "demo.NopeTest#x", None), VictimOutcome::LaunchError);
+
+        // JVM never started (bad option): nothing written.
+        let empty = tempdir().unwrap();
+        let mut r = UninstrumentedRunResult {
+            passed: false,
+            exit_code: Some(1),
+            ..Default::default()
+        };
+        apply_uninstrumented_run_dir_evidence(&mut r, empty.path(), &order);
+        assert_eq!(r.runner_started, Some(false));
+        assert!(r.launch_error.as_deref().unwrap().contains("before the test runner started"));
+
+        // Timed out: never a launch error, never a failure.
+        let mut r = UninstrumentedRunResult {
+            timed_out: true,
+            ..Default::default()
+        };
+        apply_uninstrumented_run_dir_evidence(&mut r, empty.path(), &order);
+        assert!(r.launch_error.is_none());
+        assert_eq!(classify_victim_outcome(&r, VICTIM, None), VictimOutcome::TimedOut);
+
+        // A non-assertion failure without ASSERTION_ENTRY is attributed by the test's stack frame.
+        let npe = tempdir().unwrap();
+        fs::write(
+            npe.path().join(".worker_result.json"),
+            serde_json::json!({
+                "status": "fail", "targetReached": true,
+                "failureClass": "java.lang.NullPointerException", "failureMessage": "boom",
+                "stackTrace": "java.lang.NullPointerException: boom\n\tat com.example.AlphaTest.testOk(AlphaTest.java:3)",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut r = UninstrumentedRunResult::default();
+        apply_uninstrumented_run_dir_evidence(&mut r, npe.path(), &order);
+        assert_eq!(r.failed_tests[0].test_id, A);
+        assert_eq!(classify_victim_outcome(&r, VICTIM, None), VictimOutcome::NotEntered);
+    }
+
+    #[test]
+    fn r02_all_reruns_failing_a_different_test_or_failure_is_not_deterministic() {
+        let dir = tempdir().unwrap();
+        let (cap, cap_path) = sample_capsule(dir.path());
+        let exec = ScriptedExecutor::new(|order| {
+            let mut r = victim_fail_run(order);
+            r.failed_tests[0].message = Some("expected:<10> but was:<5>".to_string());
+            r.failed_tests[0].stack_excerpt = String::new();
+            r.stderr = String::new();
+            r
+        });
+        let report = execute_repro_with_local_env(
+            &cap,
+            &repro_cfg(dir.path(), cap_path),
+            &matching_local_env(),
+            true,
+            &exec,
+        )
+        .unwrap();
+        match &report.verdict {
+            ReproVerdict::Inconclusive { reason } => {
+                assert!(reason.contains("Capsule failure not reproduced"), "{reason}");
+                assert!(reason.contains("expected:<10> but was:<5>"), "{reason}");
+            }
+            other => panic!("expected Inconclusive, got {other:?}"),
+        }
+        assert_eq!(report.unmatched_failures, 3);
+        assert_eq!(report.signature_matched_runs, 0);
+    }
+
+    fn repro_cfg(dir: &Path, cap_path: PathBuf) -> ReproConfig {
+        ReproConfig {
+            project_dir: dir.to_path_buf(),
+            store_dir: dir.join("runs"),
+            capsule_path: cap_path,
+            deterministic_reruns: 3,
+            seeds: 5,
+            ..Default::default()
+        }
+    }
+
+    fn guided_fail_record(run_id: &str, msg: &str) -> RunRecord {
+        use crate::schema::{
+            FailureInfo, PerturbationConfig, RuntimeKind, StrategyKind, DEFAULT_LOCALE,
+            DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+        };
+        RunRecord {
+            format_version: 1,
+            run_id: run_id.to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "17".to_string(),
+            target: VICTIM.to_string(),
+            command: vec![],
+            inputs_hash: "sha256:cap".to_string(),
+            strategy: StrategyKind::Guided,
+            seed: 1,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps: 5,
+            virtual_time_ns: 100,
+            event_count: 2,
+            event_hash: "h".to_string(),
+            failure: Some(FailureInfo {
+                kind: "exception".to_string(),
+                message: msg.to_string(),
+                step: Some(5),
+                thread: Some("T1".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            started_at_utc: "2026-12-12T00:00:00Z".to_string(),
+            duration_ms: 5,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: vec![],
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: None,
+            target_entry: Some(true),
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: Some(true),
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        }
+    }
+
+    #[test]
+    fn r02_launch_errors_on_every_rerun_are_infrastructure_not_deterministic_failure() {
+        let dir = tempdir().unwrap();
+        let (cap, cap_path) = sample_capsule(dir.path());
+        let exec = ScriptedExecutor::new(|_| launch_error_run());
+        let report = execute_repro_with_local_env(
+            &cap,
+            &repro_cfg(dir.path(), cap_path),
+            &matching_local_env(),
+            true,
+            &exec,
+        )
+        .unwrap();
+        match &report.verdict {
+            ReproVerdict::Infrastructure { summary, .. } => {
+                assert!(summary.contains("never entered"), "{summary}");
+                assert!(summary.contains("Could not find or load main class"), "{summary}");
+            }
+            other => panic!("launch errors must not certify a product bug, got {other:?}"),
+        }
+        assert!(report.next_commands.iter().all(|c| !c.contains("bisect-order")));
+    }
+
+    #[test]
+    fn r02_single_isolated_exit_zero_after_launch_errors_is_not_order_proof() {
+        let dir = tempdir().unwrap();
+        let (cap, cap_path) = sample_capsule(dir.path());
+        // Recorded order [AlphaTest, RaceTest] never enters a test; the victim alone exits 0.
+        let exec = ScriptedExecutor::new(|order| {
+            if order.len() > 1 {
+                launch_error_run()
+            } else {
+                exit_zero_run()
+            }
+        });
+        let report = execute_repro_with_local_env(
+            &cap,
+            &repro_cfg(dir.path(), cap_path),
+            &matching_local_env(),
+            true,
+            &exec,
+        )
+        .unwrap();
+        assert!(
+            !matches!(
+                report.verdict,
+                ReproVerdict::FlakeProven { .. } | ReproVerdict::DeterministicFailure
+            ),
+            "got {:?}",
+            report.verdict
+        );
+        assert!(report.order_probe.as_ref().is_none_or(|p| !p.order_dependent));
+    }
+
+    #[test]
+    fn r04_guided_failures_that_do_not_match_the_capsule_signature_are_not_proved() {
+        let dir = tempdir().unwrap();
+        let (cap, cap_path) = sample_capsule(dir.path());
+        let mut exec = ScriptedExecutor::new(|_| exit_zero_run());
+        exec.guided = GuidedCheckOutcome {
+            total_schedules: 5,
+            passed: 4,
+            failed: 1,
+            failing_run_ids: vec!["fail-npe".to_string()],
+            outcome_breakdown: OutcomeBreakdown {
+                target_pass: 4,
+                target_failure: 1,
+                ..Default::default()
+            },
+            incidental_failing_run_ids: vec![],
+        };
+        exec.records.insert(
+            "fail-npe".to_string(),
+            guided_fail_record("fail-npe", "java.lang.NullPointerException: cache is null"),
+        );
+        exec.proof = Some(sample_proof(ProofVerdict::ProvenCausal, None));
+        let report = execute_repro_with_local_env(
+            &cap,
+            &repro_cfg(dir.path(), cap_path),
+            &matching_local_env(),
+            true,
+            &exec,
+        )
+        .unwrap();
+        assert!(exec.proved.borrow().is_empty(), "proved {:?}", exec.proved.borrow());
+        match &report.verdict {
+            ReproVerdict::Inconclusive { reason } => {
+                assert!(reason.contains("not reproduced"), "{reason}");
+                assert!(reason.contains("fail-npe"), "{reason}");
+            }
+            other => panic!("expected Inconclusive, got {other:?}"),
+        }
+        assert!(report.failing_run_id.is_none());
+        assert_eq!(
+            report.guided_outcome.as_ref().unwrap().incidental_failing_run_ids,
+            vec!["fail-npe".to_string()]
+        );
+        assert!(report.next_commands.iter().any(|c| c == "rewind prove fail-npe"));
+    }
+
+    #[test]
+    fn r04_proof_with_unmatched_signature_never_maps_to_flake_proven() {
+        let mut proof = sample_proof(ProofVerdict::ProvenCausal, None);
+        proof.signature_matched = Some(false);
+        assert!(
+            matches!(map_proof_to_verdict(&proof), ReproVerdict::FlakeSuspected { .. }),
+            "got {:?}",
+            map_proof_to_verdict(&proof)
+        );
+        proof.signature_matched = Some(true);
+        assert_eq!(
+            map_proof_to_verdict(&proof),
+            ReproVerdict::FlakeProven {
+                kind: FlakeKind::Schedule
+            }
+        );
     }
 }

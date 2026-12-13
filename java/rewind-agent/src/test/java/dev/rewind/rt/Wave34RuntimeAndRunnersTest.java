@@ -243,6 +243,100 @@ class Wave34RuntimeAndRunnersTest {
         assertFalse(RewindCapsuleV2Recorder.verifyBinarySha256(corrupted));
     }
 
+    private static void recordOnShortLivedThread(long resourceId, long[] threadIdOut) throws InterruptedException {
+        Thread t = new Thread(() -> {
+            if (threadIdOut != null) {
+                threadIdOut[0] = Thread.currentThread().getId();
+            }
+            RewindCapsuleV2Recorder.recordSync(RewindCapsuleV2Recorder.SyncOpKind.LOCK, resourceId, 1);
+        });
+        t.start();
+        t.join();
+    }
+
+    /** A2:PROF-06: 2,000 short-lived threads over 200 resets must not grow the ring registry (64 KiB each). */
+    @Test
+    void capsuleV2RingRegistryStaysBoundedUnderThreadChurn() throws Exception {
+        RewindCapsuleV2Recorder.configure(null);
+        RewindCapsuleV2Recorder.resetOnPass();
+        int baseline = RewindCapsuleV2Recorder.ringRegistrySize();
+        int maxSeen = baseline;
+        for (int gen = 0; gen < 200; gen++) {
+            for (int i = 0; i < 10; i++) {
+                recordOnShortLivedThread(1000L + i, null);
+            }
+            maxSeen = Math.max(maxSeen, RewindCapsuleV2Recorder.ringRegistrySize());
+            RewindCapsuleV2Recorder.resetOnPass();
+        }
+        int after = RewindCapsuleV2Recorder.ringRegistrySize();
+        assertTrue(after <= baseline,
+                "rings of dead threads must be released at reset: baseline=" + baseline + " after=" + after);
+        assertTrue(maxSeen <= baseline + 10,
+                "registry may hold at most one generation of dead rings: baseline=" + baseline + " max=" + maxSeen);
+    }
+
+    /** A2:PROF-06: a dead thread's current-generation records stay dumpable until the next reset. */
+    @Test
+    void capsuleV2DeadThreadRingSurvivesUntilNextReset() throws Exception {
+        RewindCapsuleV2Recorder.configure(null);
+        int before = RewindCapsuleV2Recorder.ringRegistrySize();
+        long[] deadTid = new long[1];
+        recordOnShortLivedThread(4321L, deadTid);
+        // A second registration runs the opportunistic prune; the dead ring holds current data and must stay.
+        recordOnShortLivedThread(9999L, null);
+        assertEquals(before + 2, RewindCapsuleV2Recorder.ringRegistrySize());
+        boolean found = false;
+        for (RewindCapsuleV2Recorder.SyncRingEntry e : RewindCapsuleV2Recorder.snapshotSyncEntries()) {
+            if (e.threadId == deadTid[0] && e.resourceId == 4321L) {
+                found = true;
+            }
+        }
+        assertTrue(found, "dump before the reset must contain the dead thread's records");
+        RewindCapsuleV2Recorder.resetOnPass();
+        assertEquals(before, RewindCapsuleV2Recorder.ringRegistrySize());
+        assertTrue(RewindCapsuleV2Recorder.snapshotSyncEntries().isEmpty());
+    }
+
+    /** A2:PROF-06: a live thread keeps its single ring across resets (no re-registration, no pruning). */
+    @Test
+    void capsuleV2LongLivedThreadKeepsOneRingAcrossResets() throws Exception {
+        RewindCapsuleV2Recorder.configure(null);
+        java.util.concurrent.SynchronousQueue<Integer> go = new java.util.concurrent.SynchronousQueue<>();
+        java.util.concurrent.SynchronousQueue<Long> done = new java.util.concurrent.SynchronousQueue<>();
+        Thread worker = new Thread(() -> {
+            try {
+                while (true) {
+                    int round = go.take();
+                    if (round < 0) {
+                        return;
+                    }
+                    done.put(RewindCapsuleV2Recorder.recordSync(
+                            RewindCapsuleV2Recorder.SyncOpKind.LOCK, 5000L + round, round));
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, "capsule-long-lived");
+        worker.start();
+        go.put(0);
+        assertTrue(done.take() > 0L);
+        int size = RewindCapsuleV2Recorder.ringRegistrySize();
+        for (int round = 1; round <= 50; round++) {
+            RewindCapsuleV2Recorder.resetOnPass();
+            go.put(round);
+            assertTrue(done.take() > 0L);
+            assertEquals(size, RewindCapsuleV2Recorder.ringRegistrySize());
+            List<RewindCapsuleV2Recorder.SyncRingEntry> entries = RewindCapsuleV2Recorder.snapshotSyncEntries();
+            assertEquals(1, entries.size());
+            assertEquals(worker.getId(), entries.get(0).threadId);
+            assertEquals(5000L + round, entries.get(0).resourceId);
+        }
+        go.put(-1);
+        worker.join();
+        RewindCapsuleV2Recorder.resetOnPass();
+        assertEquals(size - 1, RewindCapsuleV2Recorder.ringRegistrySize());
+    }
+
     @Test
     void capsuleV2PassResetZeroDiskWritesAndFreezeBeforeTeardown(@TempDir Path tempDir) {
         Path passPath = tempDir.resolve("never-created/capsule-v2.bin");
@@ -288,6 +382,80 @@ class Wave34RuntimeAndRunnersTest {
         assertTrue(RewindCapsuleV2Recorder.getFailureAnchor().frozenBeforeTeardown);
         assertEquals("assert failed", RewindCapsuleV2Recorder.getFailureAnchor().message);
         assertEquals("Target#m", RewindCapsuleV2Recorder.getFailureAnchor().targetId);
+    }
+
+    private static long recordSyncOnNewThread(RewindCapsuleV2Recorder.SyncOpKind[] kinds, long[] resources)
+            throws InterruptedException {
+        final long[] last = new long[1];
+        Thread t = new Thread(() -> {
+            for (int i = 0; i < kinds.length; i++) {
+                last[0] = RewindCapsuleV2Recorder.recordSync(kinds[i], resources[i], i);
+            }
+        });
+        t.start();
+        t.join();
+        return last[0];
+    }
+
+    /** A2:PROF-07: unpark(t) releases to t's park (not the reverse); resetOnPass drops old epochs. */
+    @Test
+    void capsuleV2UnparkHappensBeforeParkAndResetOnPassClearsEpochs() throws Exception {
+        RewindCapsuleV2Recorder.configure(null);
+        RewindCapsuleV2Recorder.SyncOpKind lock = RewindCapsuleV2Recorder.SyncOpKind.LOCK;
+        long parked = 4242L;
+        // Unparker: ten unrelated acquires raise its epoch to 10, then unpark(parked) at epoch 11.
+        long unparkClock = recordSyncOnNewThread(
+                new RewindCapsuleV2Recorder.SyncOpKind[]{lock, lock, lock, lock, lock, lock, lock, lock, lock, lock,
+                        RewindCapsuleV2Recorder.SyncOpKind.UNPARK},
+                new long[]{9001L, 9002L, 9003L, 9004L, 9005L, 9006L, 9007L, 9008L, 9009L, 9010L, parked});
+        assertEquals(11L, unparkClock);
+        long parkClock = recordSyncOnNewThread(
+                new RewindCapsuleV2Recorder.SyncOpKind[]{RewindCapsuleV2Recorder.SyncOpKind.PARK},
+                new long[]{parked});
+        assertTrue(parkClock > unparkClock,
+                "park must acquire the unparker's epoch: park=" + parkClock + " unpark=" + unparkClock);
+
+        long released = 777L;
+        long unlockClock = recordSyncOnNewThread(
+                new RewindCapsuleV2Recorder.SyncOpKind[]{lock, lock, lock, RewindCapsuleV2Recorder.SyncOpKind.UNLOCK},
+                new long[]{9101L, 9102L, 9103L, released});
+        assertEquals(4L, unlockClock);
+        RewindCapsuleV2Recorder.resetOnPass();
+        long nextTestLock = recordSyncOnNewThread(
+                new RewindCapsuleV2Recorder.SyncOpKind[]{lock}, new long[]{released});
+        assertEquals(1L, nextTestLock, "a passing test's epochs must not order the next test's events");
+    }
+
+    /** A2:PROF-08: empty frames are bounded by a frame budget; truncation and eviction are counted. */
+    @Test
+    void capsuleV2WireSlabBoundsFrameCountAndCountsLoss() {
+        RewindCapsuleV2Recorder.configure(null);
+        int max = RewindCapsuleV2Recorder.WIRE_SLAB_MAX_FRAMES;
+        for (int i = 0; i < max + 1000; i++) {
+            RewindCapsuleV2Recorder.recordWireFrame(
+                    i,
+                    RewindCapsuleV2Recorder.WireProtocol.TCP,
+                    RewindCapsuleV2Recorder.WireDirection.INBOUND,
+                    new byte[0]);
+        }
+        List<RewindCapsuleV2Recorder.WireFrame> frames = RewindCapsuleV2Recorder.snapshotWireFrames();
+        assertEquals(max, frames.size(), "empty frames must not grow the slab past its frame budget");
+        assertEquals(1000L, frames.get(0).connId, "oldest frames are evicted first");
+        assertEquals(1000L, RewindCapsuleV2Recorder.getWireFramesEvicted());
+        assertEquals(0L, RewindCapsuleV2Recorder.getWireFramesTruncated());
+
+        RewindCapsuleV2Recorder.recordWireFrame(
+                1L,
+                RewindCapsuleV2Recorder.WireProtocol.HTTP,
+                RewindCapsuleV2Recorder.WireDirection.OUTBOUND,
+                new byte[RewindCapsuleV2Recorder.WIRE_SLAB_MAX_BYTES + 10]);
+        assertEquals(1L, RewindCapsuleV2Recorder.getWireFramesTruncated());
+        assertTrue(RewindCapsuleV2Recorder.getWireSlabBytesUsed() <= RewindCapsuleV2Recorder.WIRE_SLAB_MAX_BYTES);
+        assertTrue(RewindCapsuleV2Recorder.snapshotWireFrames().size() <= max);
+
+        RewindCapsuleV2Recorder.resetOnPass();
+        assertEquals(0L, RewindCapsuleV2Recorder.getWireFramesEvicted());
+        assertEquals(0L, RewindCapsuleV2Recorder.getWireFramesTruncated());
     }
 
     // =========================================================================

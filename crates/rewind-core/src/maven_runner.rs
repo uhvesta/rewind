@@ -127,6 +127,10 @@ pub struct MavenInstallConfig {
     pub agent_jar: Option<PathBuf>,
     pub profile_tier: String,
     pub always_on: bool,
+    /// Local Maven repository to resolve the extension from; `None` detects the one Maven would use
+    /// (see [`maven_local_repository`]).
+    #[serde(default)]
+    pub local_repository: Option<PathBuf>,
 }
 
 impl Default for MavenInstallConfig {
@@ -139,6 +143,7 @@ impl Default for MavenInstallConfig {
             agent_jar: None,
             profile_tier: DEFAULT_MAVEN_PROFILE_TIER.to_string(),
             always_on: true,
+            local_repository: None,
         }
     }
 }
@@ -153,6 +158,15 @@ pub struct MavenInstallStatus {
     pub extension_version: Option<String>,
     pub extensions_xml_path: PathBuf,
     pub jvm_config_path: PathBuf,
+    /// Whether the configured extension jar exists in the local Maven repository. `installed`
+    /// only says the files are configured; Maven fails to start when this is false.
+    #[serde(default)]
+    pub resolvable: bool,
+    /// Jar path checked in the local repository for the configured (or default) version.
+    #[serde(default)]
+    pub extension_artifact_path: Option<PathBuf>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -548,15 +562,105 @@ pub fn collect_maven_test_reports(module: &MavenModule) -> Result<MavenTestRunSu
     Ok(summary)
 }
 
+/// What works for Maven today, stated wherever always-on Maven capture is refused.
+pub const MAVEN_SUPPORTED_TODAY: &str = "What works for Maven today: run a test under Rewind with `rewind check` from the Maven project root after `mvn test-compile` (Rewind reads the Maven test classpath from target/), and import a Surefire/Failsafe failure with `rewind import-failure --input target/surefire-reports/TEST-<Class>.xml`.";
+
+/// Local Maven repository Maven itself would use for `project_dir`: `-Dmaven.repo.local=` from
+/// `.mvn/maven.config`, `.mvn/jvm.config` or `MAVEN_OPTS`, then `<localRepository>` in
+/// `~/.m2/settings.xml`, then `~/.m2/repository`. Read-only.
+pub fn maven_local_repository(project_dir: &Path) -> Option<PathBuf> {
+    const PROP: &str = "-Dmaven.repo.local=";
+    let mut sources: Vec<String> = Vec::new();
+    for name in ["maven.config", "jvm.config"] {
+        if let Ok(raw) = fs::read_to_string(project_dir.join(".mvn").join(name)) {
+            sources.push(raw);
+        }
+    }
+    if let Ok(opts) = std::env::var("MAVEN_OPTS") {
+        sources.push(opts);
+    }
+    for raw in &sources {
+        if let Some(value) = raw
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix(PROP))
+            .map(|v| v.trim_matches('"'))
+            .filter(|v| !v.is_empty())
+        {
+            let p = PathBuf::from(value);
+            return Some(if p.is_relative() { project_dir.join(p) } else { p });
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    let m2 = home.join(".m2");
+    if let Ok(settings) = fs::read_to_string(m2.join("settings.xml")) {
+        if let Some(repo) = extract_simple_tag_text(&settings, "localRepository") {
+            if !repo.contains("${") {
+                return Some(PathBuf::from(repo));
+            }
+        }
+    }
+    Some(m2.join("repository"))
+}
+
+/// Path of `<group>:<artifact>:<version>`'s jar inside a local Maven repository.
+pub fn maven_artifact_jar_path(repo: &Path, group_id: &str, artifact_id: &str, version: &str) -> PathBuf {
+    let mut p = repo.to_path_buf();
+    for part in group_id.split('.') {
+        p.push(part);
+    }
+    p.join(artifact_id)
+        .join(version)
+        .join(format!("{artifact_id}-{version}.jar"))
+}
+
+fn extension_artifact_for(cfg: &MavenInstallConfig) -> Option<PathBuf> {
+    let repo = cfg
+        .local_repository
+        .clone()
+        .or_else(|| maven_local_repository(&cfg.project_dir))?;
+    Some(maven_artifact_jar_path(
+        &repo,
+        &cfg.extension_group_id,
+        &cfg.extension_artifact_id,
+        &cfg.extension_version,
+    ))
+}
+
 /// Install or update the idempotent Rewind always-on configuration in `.mvn/extensions.xml` and `.mvn/jvm.config`.
+///
+/// Refuses, writing nothing, unless `project_dir` has a `pom.xml` and the extension jar resolves
+/// from the local Maven repository: Maven refuses to start when a core extension cannot be resolved.
 pub fn install_maven_always_on(cfg: &MavenInstallConfig) -> Result<MavenInstallResult> {
+    if !cfg.project_dir.join("pom.xml").is_file() {
+        bail!(
+            "no pom.xml in '{}': install-maven only configures Maven projects; nothing was written",
+            cfg.project_dir.display()
+        );
+    }
+    let coords = format!(
+        "{}:{}:{}",
+        cfg.extension_group_id, cfg.extension_artifact_id, cfg.extension_version
+    );
+    let artifact = extension_artifact_for(cfg);
+    if !artifact.as_deref().is_some_and(Path::is_file) {
+        bail!(
+            "the Rewind Maven extension ({coords}) is not shipped with this release of Rewind and was not found in the local Maven repository ({}). Always-on Maven failure capture is therefore unavailable; nothing was written to '{}' (Maven refuses to start when a core extension in .mvn/extensions.xml cannot be resolved). {MAVEN_SUPPORTED_TODAY}",
+            artifact
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "no local repository found".to_string()),
+            cfg.project_dir.join(".mvn").display()
+        );
+    }
+
     let previous = maven_install_status(&cfg.project_dir)?;
     let mvn_dir = cfg.project_dir.join(".mvn");
-    fs::create_dir_all(&mvn_dir)
-        .with_context(|| format!("failed to create {}", mvn_dir.display()))?;
 
     let mut modified_files = Vec::new();
 
+    // Read and validate both files before writing either, so a failure leaves no partial install.
     let extensions_path = mvn_dir.join("extensions.xml");
     let existing_ext = if extensions_path.is_file() {
         Some(
@@ -567,12 +671,6 @@ pub fn install_maven_always_on(cfg: &MavenInstallConfig) -> Result<MavenInstallR
         None
     };
     let next_ext = upsert_extensions_xml(existing_ext.as_deref(), cfg)?;
-    if existing_ext.as_deref() != Some(next_ext.as_str()) {
-        fs::write(&extensions_path, &next_ext)
-            .with_context(|| format!("failed to write {}", extensions_path.display()))?;
-        modified_files.push(extensions_path);
-    }
-
     let jvm_config_path = mvn_dir.join("jvm.config");
     let existing_jvm = if jvm_config_path.is_file() {
         Some(
@@ -583,6 +681,15 @@ pub fn install_maven_always_on(cfg: &MavenInstallConfig) -> Result<MavenInstallR
         None
     };
     let next_jvm = upsert_jvm_config(existing_jvm.as_deref(), cfg);
+
+    fs::create_dir_all(&mvn_dir)
+        .with_context(|| format!("failed to create {}", mvn_dir.display()))?;
+    if existing_ext.as_deref() != Some(next_ext.as_str()) {
+        fs::write(&extensions_path, &next_ext)
+            .with_context(|| format!("failed to write {}", extensions_path.display()))?;
+        modified_files.push(extensions_path);
+    }
+
     if existing_jvm.as_deref() != Some(next_jvm.as_str()) {
         fs::write(&jvm_config_path, &next_jvm)
             .with_context(|| format!("failed to write {}", jvm_config_path.display()))?;
@@ -597,7 +704,8 @@ pub fn install_maven_always_on(cfg: &MavenInstallConfig) -> Result<MavenInstallR
         "installed"
     };
 
-    let status = maven_install_status(&cfg.project_dir)?;
+    let status =
+        maven_install_status_with_repo(&cfg.project_dir, cfg.local_repository.as_deref())?;
     Ok(MavenInstallResult {
         action: action.to_string(),
         status,
@@ -665,6 +773,14 @@ pub fn uninstall_maven_always_on(project_dir: &Path) -> Result<MavenInstallResul
 
 /// Inspect the current Rewind always-on Maven installation status for `project_dir`.
 pub fn maven_install_status(project_dir: &Path) -> Result<MavenInstallStatus> {
+    maven_install_status_with_repo(project_dir, None)
+}
+
+/// Like [`maven_install_status`], resolving the extension from `local_repository` when given.
+pub fn maven_install_status_with_repo(
+    project_dir: &Path,
+    local_repository: Option<&Path>,
+) -> Result<MavenInstallStatus> {
     let mvn_dir = project_dir.join(".mvn");
     let extensions_xml_path = mvn_dir.join("extensions.xml");
     let jvm_config_path = mvn_dir.join("jvm.config");
@@ -699,6 +815,34 @@ pub fn maven_install_status(project_dir: &Path) -> Result<MavenInstallStatus> {
         }
     }
 
+    let version = extension_version
+        .clone()
+        .unwrap_or_else(|| DEFAULT_MAVEN_EXTENSION_VERSION.to_string());
+    let extension_artifact_path = local_repository
+        .map(Path::to_path_buf)
+        .or_else(|| maven_local_repository(project_dir))
+        .map(|repo| {
+            maven_artifact_jar_path(
+                &repo,
+                DEFAULT_MAVEN_EXTENSION_GROUP_ID,
+                DEFAULT_MAVEN_EXTENSION_ARTIFACT_ID,
+                &version,
+            )
+        });
+    let resolvable = extension_artifact_path.as_deref().is_some_and(Path::is_file);
+    let mut warnings = Vec::new();
+    if extensions_xml_configured && !resolvable {
+        warnings.push(format!(
+            "{} configures {DEFAULT_MAVEN_EXTENSION_GROUP_ID}:{DEFAULT_MAVEN_EXTENSION_ARTIFACT_ID}:{version}, which does not resolve from the local Maven repository ({}); the Rewind Maven extension is not shipped with this release and Maven will fail to start. Repair with `rewind install-maven --dir {} --uninstall`.",
+            extensions_xml_path.display(),
+            extension_artifact_path
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "no local repository found".to_string()),
+            project_dir.display()
+        ));
+    }
+
     Ok(MavenInstallStatus {
         installed: extensions_xml_configured && jvm_config_configured,
         extensions_xml_configured,
@@ -707,6 +851,9 @@ pub fn maven_install_status(project_dir: &Path) -> Result<MavenInstallStatus> {
         extension_version,
         extensions_xml_path,
         jvm_config_path,
+        resolvable,
+        extension_artifact_path,
+        warnings,
     })
 }
 
@@ -1589,10 +1736,14 @@ mod tests {
 "#;
         fs::write(mvn_dir.join("extensions.xml"), existing_ext).unwrap();
         fs::write(mvn_dir.join("jvm.config"), "-Xmx2g -XX:+UseG1GC\n").unwrap();
+        write_minimal_pom(dir.path());
+        let repo = TempDir::new().unwrap();
+        publish_fake_extension(repo.path(), DEFAULT_MAVEN_EXTENSION_VERSION);
 
         let cfg = MavenInstallConfig {
             project_dir: dir.path().to_path_buf(),
             agent_jar: Some(PathBuf::from("/opt/rewind/rewind-agent.jar")),
+            local_repository: Some(repo.path().to_path_buf()),
             ..Default::default()
         };
 
@@ -1640,13 +1791,19 @@ mod tests {
     #[test]
     fn uninstall_removes_files_when_only_rewind_entries_existed() {
         let dir = TempDir::new().unwrap();
+        write_minimal_pom(dir.path());
+        let repo = TempDir::new().unwrap();
+        publish_fake_extension(repo.path(), DEFAULT_MAVEN_EXTENSION_VERSION);
         let cfg = MavenInstallConfig {
             project_dir: dir.path().to_path_buf(),
+            local_repository: Some(repo.path().to_path_buf()),
             ..Default::default()
         };
 
         let installed = install_maven_always_on(&cfg).unwrap();
         assert_eq!(installed.action, "installed");
+        assert!(installed.status.resolvable);
+        assert!(installed.status.warnings.is_empty());
         assert!(installed.status.extensions_xml_path.is_file());
         assert!(installed.status.jvm_config_path.is_file());
 
@@ -1659,5 +1816,92 @@ mod tests {
         let noop = uninstall_maven_always_on(dir.path()).unwrap();
         assert_eq!(noop.action, "noop");
         assert!(noop.modified_files.is_empty());
+    }
+
+    fn write_minimal_pom(dir: &Path) {
+        fs::write(
+            dir.join("pom.xml"),
+            "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>demo</artifactId><version>1.0</version></project>\n",
+        )
+        .unwrap();
+    }
+
+    fn publish_fake_extension(repo: &Path, version: &str) {
+        let jar = maven_artifact_jar_path(
+            repo,
+            DEFAULT_MAVEN_EXTENSION_GROUP_ID,
+            DEFAULT_MAVEN_EXTENSION_ARTIFACT_ID,
+            version,
+        );
+        fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        fs::write(jar, b"PK\x05\x06").unwrap();
+    }
+
+    #[test]
+    fn install_refuses_and_writes_nothing_when_extension_unresolvable() {
+        let dir = TempDir::new().unwrap();
+        write_minimal_pom(dir.path());
+        let empty_repo = TempDir::new().unwrap();
+        let cfg = MavenInstallConfig {
+            project_dir: dir.path().to_path_buf(),
+            local_repository: Some(empty_repo.path().to_path_buf()),
+            ..Default::default()
+        };
+        let err = install_maven_always_on(&cfg).unwrap_err().to_string();
+        assert!(err.contains("not shipped with this release"), "{err}");
+        assert!(err.contains("rewind import-failure"), "{err}");
+        assert!(!dir.path().join(".mvn").exists(), "nothing may be written");
+    }
+
+    #[test]
+    fn install_refuses_without_pom_before_any_write() {
+        let dir = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        publish_fake_extension(repo.path(), DEFAULT_MAVEN_EXTENSION_VERSION);
+        let cfg = MavenInstallConfig {
+            project_dir: dir.path().to_path_buf(),
+            local_repository: Some(repo.path().to_path_buf()),
+            ..Default::default()
+        };
+        let err = install_maven_always_on(&cfg).unwrap_err().to_string();
+        assert!(err.contains("no pom.xml"), "{err}");
+        assert!(!dir.path().join(".mvn").exists());
+    }
+
+    #[test]
+    fn status_distinguishes_configured_from_resolvable() {
+        let dir = TempDir::new().unwrap();
+        write_minimal_pom(dir.path());
+        let repo = TempDir::new().unwrap();
+        publish_fake_extension(repo.path(), DEFAULT_MAVEN_EXTENSION_VERSION);
+        let cfg = MavenInstallConfig {
+            project_dir: dir.path().to_path_buf(),
+            local_repository: Some(repo.path().to_path_buf()),
+            ..Default::default()
+        };
+        install_maven_always_on(&cfg).unwrap();
+
+        let ok = maven_install_status_with_repo(dir.path(), Some(repo.path())).unwrap();
+        assert!(ok.installed && ok.resolvable && ok.warnings.is_empty());
+
+        // Same configuration, but the artifact is not in this repository: configured, unresolvable.
+        let empty_repo = TempDir::new().unwrap();
+        let broken = maven_install_status_with_repo(dir.path(), Some(empty_repo.path())).unwrap();
+        assert!(broken.installed);
+        assert!(!broken.resolvable);
+        assert_eq!(broken.warnings.len(), 1);
+        assert!(broken.warnings[0].contains("--uninstall"));
+
+        // `.mvn/maven.config` -Dmaven.repo.local is honoured by the auto-detected repository.
+        fs::write(
+            dir.path().join(".mvn/maven.config"),
+            format!("-Dmaven.repo.local={}\n", repo.path().display()),
+        )
+        .unwrap();
+        assert_eq!(
+            maven_local_repository(dir.path()).as_deref(),
+            Some(repo.path())
+        );
+        assert!(maven_install_status(dir.path()).unwrap().resolvable);
     }
 }

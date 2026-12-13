@@ -496,4 +496,111 @@ class ExternalBoundaryTest {
             assertEquals("pass", failSched.endSession(failErr).status);
         }
     }
+
+    // ---- A2:WARM-05: async work of an earlier session must not be adopted by the next session ----
+
+    private static RewindScheduler.SessionResult runSessionB(Path runDir, Runnable midpoint) throws Throwable {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = runDir;
+        cfg.seed = 11L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        RewindScheduler.SessionResult res;
+        try {
+            RewindHooks.threadSleep(5L, "SessionB.java", 1);
+            if (midpoint != null) {
+                midpoint.run();
+            }
+            RewindHooks.threadSleep(5L, "SessionB.java", 2);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            res = sched.endSession(err);
+        }
+        return res;
+    }
+
+    @Test
+    void lateAsyncTaskFromEarlierSessionRunsUnmanagedAndLeavesNextSessionUntouched(@TempDir Path dir)
+            throws Throwable {
+        RewindScheduler.SessionResult clean = runSessionB(dir.resolve("b-clean"), null);
+        assertEquals("pass", clean.status);
+
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(2);
+        java.util.concurrent.atomic.AtomicInteger ran = new java.util.concurrent.atomic.AtomicInteger();
+        try {
+            // Hold the real (unmanaged, long-lived) worker before any session starts.
+            pool.execute(() -> {
+                try {
+                    gate.await();
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+
+            RewindScheduler.SessionConfig cfgA = new RewindScheduler.SessionConfig();
+            cfgA.runDir = dir.resolve("a");
+            cfgA.seed = 3L;
+            RewindScheduler schedA = RewindScheduler.startSession(cfgA);
+            RewindScheduler.SessionResult resA;
+            Throwable errA = null;
+            try {
+                Runnable lateTask = RewindAsyncBoundary.wrapSubmitRunnable(pool, () -> {
+                    ran.incrementAndGet();
+                    RewindHooks.threadYield("Late.java", 20);
+                    done.countDown();
+                }, "execute", "Late.java", 7);
+                pool.execute(lateTask);
+                schedA.recordAsyncEnqueuedPending(RewindAsyncBoundary.submittedToken(lateTask));
+                Runnable lateCallback = RewindAsyncBoundary.wrapCallbackRunnable(new Object(), () -> {
+                    ran.incrementAndGet();
+                    RewindHooks.threadYield("Late.java", 21);
+                    done.countDown();
+                }, "thenRun", "Late.java", 9);
+                pool.execute(lateCallback);
+            } catch (Throwable t) {
+                errA = t;
+                throw t;
+            } finally {
+                resA = schedA.endSession(errA);
+            }
+            assertEquals("pass", resA.status);
+            assertEquals(1, resA.pendingAsyncTasksAtEnd,
+                    "A must report its submitted-but-unstarted external task: it will run in whatever comes next");
+            assertEquals(0, ran.get());
+
+            RewindScheduler.SessionResult resB = runSessionB(dir.resolve("b-late"), () -> {
+                gate.countDown(); // the late work of session A now runs while B is active
+                try {
+                    assertTrue(done.await(10, TimeUnit.SECONDS),
+                            "late tasks must run (unmanaged), not be parked waiting for a turn in B");
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+            });
+
+            assertEquals(2, ran.get(), "the late delegates must still run");
+            assertEquals("pass", resB.status, "a late task is a lifecycle fact, never B's verdict");
+            assertEquals(clean.eventHash, resB.eventHash, "B's eventHash must not depend on what A left behind");
+            assertEquals(clean.eventCount, resB.eventCount);
+            assertEquals(clean.adoptedThreadsCount, resB.adoptedThreadsCount);
+            assertEquals(clean.unmanagedThreadsObserved, resB.unmanagedThreadsObserved);
+            assertEquals(clean.replayable, resB.replayable);
+            assertEquals(2, resB.lateForeignAsyncTasks);
+            assertNotNull(resB.lateForeignAsyncFirstLoc);
+            assertTrue(resB.lateForeignAsyncFirstLoc.startsWith("Late.java:"), resB.lateForeignAsyncFirstLoc);
+            assertNotNull(resB.retireReason, "a worker that ran an earlier session's task must not be reused");
+            assertEquals(0, clean.lateForeignAsyncTasks);
+
+            List<EventLog.CanonicalEvent> events = EventLog.readAll(dir.resolve("b-late").resolve("events.jsonl"));
+            assertTrue(events.stream().noneMatch(e -> "ADOPT".equals(e.op)
+                    || (e.loc != null && e.loc.startsWith("Late.java"))), "no event of the late task may enter B");
+        } finally {
+            gate.countDown();
+            pool.shutdownNow();
+        }
+    }
 }

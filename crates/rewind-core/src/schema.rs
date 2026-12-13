@@ -30,6 +30,8 @@ pub enum StrategyKind {
     Starve,
     Exhaustive,
     Guided,
+    /// BCI-targeted scheduling (`RewindScheduler.Strategy.SURGICAL`, rewindpy `"surgical"`).
+    Surgical,
     Replay,
     Fork,
 }
@@ -45,6 +47,7 @@ impl fmt::Display for StrategyKind {
             StrategyKind::Starve => write!(f, "starve"),
             StrategyKind::Exhaustive => write!(f, "exhaustive"),
             StrategyKind::Guided => write!(f, "guided"),
+            StrategyKind::Surgical => write!(f, "surgical"),
             StrategyKind::Replay => write!(f, "replay"),
             StrategyKind::Fork => write!(f, "fork"),
         }
@@ -418,6 +421,54 @@ pub struct PerturbationConfig {
     pub net_replay: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub propagate_children: bool,
+    /// Effective scheduler calibration the worker received (record-only: `run.json` key
+    /// `calibration`). Not a perturbation: ignored by [`PerturbationConfig::is_default`],
+    /// `hash::feed_perturbations` (so `inputsHash` and cache keys are unchanged), and never
+    /// copied into the worker config.
+    #[serde(default, skip_serializing_if = "RunCalibration::is_empty")]
+    pub calibration: RunCalibration,
+}
+
+/// Effective PCT/conflict calibration handed to a worker (`pctHorizon`, conflict sites,
+/// concurrent step window), recorded in `run.json` so a run's schedule inputs are auditable.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunCalibration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pct_horizon: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_concurrent_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_concurrent_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub conflict_site_count: u64,
+    /// Lowercase SHA-256 hex of the conflict sites joined with `\n` (absent when there are none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_sites_digest: Option<String>,
+}
+
+impl RunCalibration {
+    /// Build the record of an effective calibration from the values given to a worker.
+    pub fn from_parts(
+        pct_horizon: Option<u64>,
+        conflict_sites: &[String],
+        first_concurrent_step: Option<u64>,
+        last_concurrent_step: Option<u64>,
+    ) -> Self {
+        Self {
+            pct_horizon,
+            first_concurrent_step,
+            last_concurrent_step,
+            conflict_site_count: conflict_sites.len() as u64,
+            conflict_sites_digest: (!conflict_sites.is_empty())
+                .then(|| crate::hash::sha256_hex(conflict_sites.join("\n").as_bytes())),
+        }
+    }
+
+    /// `true` when no calibration was applied.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl PerturbationConfig {
@@ -1142,6 +1193,47 @@ pub struct WorkerResult {
     pub first_blocker: Option<BlockerInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "fault_telemetry")]
     pub fault_telemetry: Option<FaultTelemetry>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "instrumentation_gaps"
+    )]
+    pub instrumentation_gaps: Option<InstrumentationGaps>,
+}
+
+/// One class the agent could not instrument (`kind == "uninstrumented"`) or instrumented at a
+/// coarser granularity than requested (`kind == "degraded"`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstrumentationGap {
+    #[serde(rename = "class")]
+    pub class_name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default, alias = "code_source")]
+    pub code_source: String,
+    #[serde(default)]
+    pub application: bool,
+}
+
+impl InstrumentationGap {
+    pub fn is_uninstrumented(&self) -> bool {
+        self.kind.is_empty() || self.kind == "uninstrumented"
+    }
+}
+
+/// Worker-side instrumentation coverage ledger: exact `count`, detailed `gaps` capped by the agent.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstrumentationGaps {
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default)]
+    pub gaps: Vec<InstrumentationGap>,
 }
 
 impl WorkerResult {
@@ -1161,6 +1253,9 @@ pub enum OutcomeClass {
     EnvironmentFailure,
     HarnessError,
     TargetNotReached,
+    /// The run hit `--max-steps` before finishing: censored search-limit data (a long or
+    /// livelocked schedule), neither a pass nor a product failure.
+    StepBudgetExhausted,
 }
 
 impl OutcomeClass {
@@ -1173,6 +1268,7 @@ impl OutcomeClass {
             OutcomeClass::EnvironmentFailure => "environment_failure",
             OutcomeClass::HarnessError => "harness_error",
             OutcomeClass::TargetNotReached => "target_not_reached",
+            OutcomeClass::StepBudgetExhausted => "step_budget_exhausted",
         }
     }
 
@@ -1198,6 +1294,9 @@ pub struct OutcomeBreakdown {
     pub environment_failure: usize,
     pub harness_error: usize,
     pub target_not_reached: usize,
+    /// Runs that hit `--max-steps` (censored; excluded from `valid_runs()`).
+    #[serde(default)]
+    pub step_budget_exhausted: usize,
 }
 
 impl OutcomeBreakdown {
@@ -1210,6 +1309,7 @@ impl OutcomeBreakdown {
             OutcomeClass::EnvironmentFailure => self.environment_failure += 1,
             OutcomeClass::HarnessError => self.harness_error += 1,
             OutcomeClass::TargetNotReached => self.target_not_reached += 1,
+            OutcomeClass::StepBudgetExhausted => self.step_budget_exhausted += 1,
         }
     }
 
@@ -1235,6 +1335,7 @@ impl OutcomeBreakdown {
             + self.environment_failure
             + self.harness_error
             + self.target_not_reached
+            + self.step_budget_exhausted
     }
 
     /// Number of invalid/non-target runs (`total_runs() - valid_runs()`).
@@ -1243,14 +1344,17 @@ impl OutcomeBreakdown {
             + self.environment_failure
             + self.harness_error
             + self.target_not_reached
+            + self.step_budget_exhausted
     }
 
     /// Upper bound on failure probability at 95% confidence over `valid_runs()`,
-    /// returning `None` if any target failure or harness error occurred, if `valid_runs() == 0`,
-    /// or if `distinct_schedules <= 1`.
+    /// returning `None` if any target failure, harness error or step-budget exhaustion occurred
+    /// (censored schedules may be exactly the failing ones), if `valid_runs() == 0`, or if
+    /// `distinct_schedules <= 1`.
     pub fn confidence_bound_95(&self, distinct_schedules: usize) -> Option<f64> {
         if self.target_failure == 0
             && self.harness_error == 0
+            && self.step_budget_exhausted == 0
             && self.valid_runs() > 0
             && distinct_schedules > 1
         {
@@ -1432,7 +1536,13 @@ pub fn tag_perturbation_and_signature(
         record.signature_matched = Some(matched);
         record.matched_signature = if matched { Some(sig.describe()) } else { None };
     }
-    if !record.status.is_pass() {
+    // A `--max-steps` budget stop is a search limit, never perturbation-induced.
+    let budget_stop = record.status == RunStatus::Timeout
+        && record
+            .failure
+            .as_ref()
+            .is_some_and(is_step_budget_exhausted_failure);
+    if !record.status.is_pass() && !budget_stop {
         let pert_kind = explicit_perturbation_kind
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1607,6 +1717,23 @@ fn is_target_not_reached_failure(f: &FailureInfo) -> bool {
         .any(|p| kind_lower.contains(p) || msg_lower.contains(p))
 }
 
+/// Failure kind the JVM and Python workers emit when a run exceeds `--max-steps`.
+pub const STEP_BUDGET_EXHAUSTED_KIND: &str = "step_budget_exhausted";
+
+/// Returns `true` when `f` is a `--max-steps` budget stop: the typed
+/// [`STEP_BUDGET_EXHAUSTED_KIND`], or a legacy record (kind `timeout` / `max_steps` /
+/// `max_steps_exceeded`) whose message is the workers' budget text
+/// (`max_steps exceeded (N)` on the JVM, `Exceeded maxSteps (N)` in Python).
+pub fn is_step_budget_exhausted_failure(f: &FailureInfo) -> bool {
+    let kind = f.kind.trim().to_ascii_lowercase();
+    if kind == STEP_BUDGET_EXHAUSTED_KIND {
+        return true;
+    }
+    let msg = f.message.trim_start();
+    matches!(kind.as_str(), "timeout" | "max_steps" | "max_steps_exceeded")
+        && (msg.starts_with("max_steps exceeded") || msg.starts_with("Exceeded maxSteps"))
+}
+
 /// Classify a [`RunRecord`] into its canonical [`OutcomeClass`] using strict priority order:
 /// 0. `InstrumentationAbort` (instrumentation linkage/bytecode corruption signals, before `HarnessError`)
 /// 1. `HarnessError`
@@ -1614,8 +1741,10 @@ fn is_target_not_reached_failure(f: &FailureInfo) -> bool {
 /// 3. `EnvironmentFailure` (exit 137, wall_timeout, infra/bind_collision signatures; excluding `port_leak`)
 /// 4. `TargetNotReached` (`target_reached == Some(false)` or 0-tests-collected messages)
 /// 5. `InstrumentationAbort` (remaining `RunStatus::Error`)
-/// 6. `TargetPass` (`RunStatus::Pass`)
-/// 7. `TargetFailure` (`Fail | Deadlock | Timeout`)
+/// 6. `StepBudgetExhausted` (`RunStatus::Timeout` with a `--max-steps` budget stop)
+/// 7. `TargetPass` (`RunStatus::Pass` that entered the target and completed validly), else
+///    `TargetNotReached` (`target_entry == Some(false)` or `valid_completion == Some(false)`)
+/// 8. `TargetFailure` (`Fail | Deadlock | Timeout`)
 pub fn classify_outcome(record: &RunRecord) -> OutcomeClass {
     if record_has_instrumentation_linkage_corruption(record) {
         return OutcomeClass::InstrumentationAbort;
@@ -1655,11 +1784,224 @@ pub fn classify_outcome(record: &RunRecord) -> OutcomeClass {
         return OutcomeClass::InstrumentationAbort;
     }
 
+    if record.status == RunStatus::Timeout
+        && record
+            .failure
+            .as_ref()
+            .is_some_and(is_step_budget_exhausted_failure)
+    {
+        return OutcomeClass::StepBudgetExhausted;
+    }
+
     if record.status == RunStatus::Pass {
+        if record.target_entry == Some(false) || record.valid_completion == Some(false) {
+            return OutcomeClass::TargetNotReached;
+        }
         return OutcomeClass::TargetPass;
     }
 
     OutcomeClass::TargetFailure
+}
+
+/// Evidence class of a run that counts as an observation about the target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum EvidenceKind {
+    Pass,
+    Failure,
+}
+
+/// Why a run does not count as evidence about the target (see [`evidence_eligibility`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum EvidenceIneligible {
+    /// `classify_outcome` is `InstrumentationAbort`.
+    InstrumentationAbort,
+    /// `classify_outcome` is `EnvironmentFailure`.
+    EnvironmentFailure,
+    /// `classify_outcome` is `HarnessError`.
+    HarnessError,
+    /// `classify_outcome` is `TargetNotReached`, or `target_reached == Some(false)`.
+    TargetNotReached,
+    /// `classify_outcome` is `StepBudgetExhausted` (censored search-limit stop).
+    StepBudgetExhausted,
+    /// `target_entry == Some(false)`.
+    TargetNotEntered,
+    /// `valid_completion == Some(false)` that is not a scheduler-abort echo.
+    InvalidCompletion,
+    /// A `first_blocker` that is not a scheduler-abort echo.
+    SetupBlocker,
+    /// `replayable == Some(false)`.
+    NotReplayable,
+    /// `unmanaged_threads_observed > 0`.
+    UnmanagedThreads,
+}
+
+impl EvidenceIneligible {
+    /// Stable `snake_case` reason code.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EvidenceIneligible::InstrumentationAbort => "instrumentation_abort",
+            EvidenceIneligible::EnvironmentFailure => "environment_failure",
+            EvidenceIneligible::HarnessError => "harness_error",
+            EvidenceIneligible::TargetNotReached => "target_not_reached",
+            EvidenceIneligible::StepBudgetExhausted => "step_budget_exhausted",
+            EvidenceIneligible::TargetNotEntered => "target_not_entered",
+            EvidenceIneligible::InvalidCompletion => "invalid_completion",
+            EvidenceIneligible::SetupBlocker => "setup_blocker",
+            EvidenceIneligible::NotReplayable => "not_replayable",
+            EvidenceIneligible::UnmanagedThreads => "unmanaged_threads",
+        }
+    }
+}
+
+impl fmt::Display for EvidenceIneligible {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The one shared rule for "does this run count as evidence about the target": a passing
+/// control, a failing twin, a confidence sample, a bisection endpoint. Checks, in order:
+/// the outcome class must be `TargetPass` or `TargetFailure`; `target_reached` and
+/// `target_entry` must not be `Some(false)`; a pass must have no `first_blocker` and must not
+/// have `valid_completion == Some(false)`; a failure with a `first_blocker` or
+/// `valid_completion == Some(false)` is only eligible when [`is_schedule_verdict_failure`]
+/// identifies them as the scheduler-abort echo; `replayable` must not be `Some(false)`; and no
+/// unmanaged thread may have been observed. Unknown (`None`) fields are not disqualifying.
+pub fn evidence_eligibility(record: &RunRecord) -> Result<EvidenceKind, EvidenceIneligible> {
+    let kind = match classify_outcome(record) {
+        OutcomeClass::TargetPass => EvidenceKind::Pass,
+        OutcomeClass::TargetFailure => EvidenceKind::Failure,
+        OutcomeClass::InstrumentationAbort => return Err(EvidenceIneligible::InstrumentationAbort),
+        OutcomeClass::EnvironmentFailure => return Err(EvidenceIneligible::EnvironmentFailure),
+        OutcomeClass::HarnessError => return Err(EvidenceIneligible::HarnessError),
+        OutcomeClass::TargetNotReached => return Err(EvidenceIneligible::TargetNotReached),
+        OutcomeClass::StepBudgetExhausted => return Err(EvidenceIneligible::StepBudgetExhausted),
+    };
+    if record.target_reached == Some(false) {
+        return Err(EvidenceIneligible::TargetNotReached);
+    }
+    if record.target_entry == Some(false) {
+        return Err(EvidenceIneligible::TargetNotEntered);
+    }
+    let abort_echo = kind == EvidenceKind::Failure && is_schedule_verdict_failure(record);
+    if record.first_blocker.is_some() && !abort_echo {
+        return Err(EvidenceIneligible::SetupBlocker);
+    }
+    if record.valid_completion == Some(false) && !abort_echo {
+        return Err(EvidenceIneligible::InvalidCompletion);
+    }
+    if record.replayable == Some(false) {
+        return Err(EvidenceIneligible::NotReplayable);
+    }
+    if record.unmanaged_threads_observed.unwrap_or(0) > 0 {
+        return Err(EvidenceIneligible::UnmanagedThreads);
+    }
+    Ok(kind)
+}
+
+/// User-facing guidance for runs in `records` that exhausted the step budget, or `None` when
+/// none did. Names the largest `--max-steps` among them and the first such run for `rewind where`.
+pub fn step_budget_exhausted_guidance(records: &[RunRecord]) -> Option<String> {
+    let exhausted: Vec<&RunRecord> = records
+        .iter()
+        .filter(|r| classify_outcome(r) == OutcomeClass::StepBudgetExhausted)
+        .collect();
+    let first = exhausted.first()?;
+    let max_steps = exhausted.iter().map(|r| r.max_steps).max().unwrap_or(first.max_steps);
+    Some(format!(
+        "{} run(s) exhausted the step budget (--max-steps {max_steps}): not a pass and not a product failure; raise --max-steps, or investigate a livelock with `rewind where {}`",
+        exhausted.len(),
+        first.run_id
+    ))
+}
+
+/// Mirrors the agent's `@<hex>` scrubbing of `firstBlocker` text (`replaceAll("@[0-9a-fA-F]+", "@...")`).
+fn scrub_identity_hashes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '@' && chars.peek().is_some_and(|n| n.is_ascii_hexdigit()) {
+            while chars.peek().is_some_and(|n| n.is_ascii_hexdigit()) {
+                chars.next();
+            }
+            out.push_str("...");
+        }
+    }
+    out
+}
+
+/// Returns `true` when `record` is a scheduler verdict failure inside the test target: a
+/// scheduler-detected deadlock, or a scheduler virtual-clock timeout (never a wall-clock watchdog
+/// kill), on a replayable run that entered the target and took `steps > 0`.
+///
+/// The JVM agent marks every scheduler abort `validCompletion=false` and echoes the abort into
+/// `firstBlocker` (phase `target`, exception `RewindAbortError` or the abort kind, same message).
+/// That echo is not a setup blocker: such runs are schedule-dependent target failures and must get
+/// fork bisection, `schedule_step` localization and a counterfactual proof attempt. A genuine
+/// earlier blocker (another phase, exception or message) still disqualifies the run.
+///
+/// A `--max-steps` budget stop is never a schedule verdict: it classifies as
+/// [`OutcomeClass::StepBudgetExhausted`] (censored data), so this returns `false` for it.
+pub fn is_schedule_verdict_failure(record: &RunRecord) -> bool {
+    classify_outcome(record) == OutcomeClass::TargetFailure && is_in_target_scheduler_abort(record)
+}
+
+/// Returns `true` when `record` ended in a scheduler abort inside the target (deadlock,
+/// virtual-time timeout, or `--max-steps` budget stop) whose `firstBlocker`, if any, is only the
+/// agent's echo of that abort. Used by `rewind where` to localize such runs at a schedule step
+/// instead of as a setup blocker; unlike [`is_schedule_verdict_failure`] it also accepts
+/// step-budget exhaustion (a livelock is investigated at its schedule steps).
+pub fn is_in_target_scheduler_abort(record: &RunRecord) -> bool {
+    let failure = record.failure.as_ref();
+    let kind = failure.map(|f| f.kind.trim().to_ascii_lowercase());
+    let status_ok = match record.status {
+        RunStatus::Deadlock => kind.as_deref().is_none_or(|k| k == "deadlock"),
+        RunStatus::Timeout => {
+            kind.as_deref().is_some_and(|k| {
+                matches!(
+                    k,
+                    "timeout"
+                        | "virtual_timeout"
+                        | "max_steps"
+                        | "max_steps_exceeded"
+                        | STEP_BUDGET_EXHAUSTED_KIND
+                )
+            }) && failure.is_some_and(|f| !f.message.to_ascii_lowercase().contains("wall"))
+        }
+        _ => false,
+    };
+    if !status_ok
+        || !record.is_replayable()
+        || record.steps == 0
+        || record.target_reached == Some(false)
+        || record.target_entry == Some(false)
+        || record.unmanaged_threads_observed.unwrap_or(0) > 0
+        || !matches!(
+            classify_outcome(record),
+            OutcomeClass::TargetFailure | OutcomeClass::StepBudgetExhausted
+        )
+    {
+        return false;
+    }
+    let Some(blocker) = record.first_blocker.as_ref() else {
+        return true;
+    };
+    let Some(f) = failure else {
+        return false;
+    };
+    if !blocker.phase.trim().eq_ignore_ascii_case("target") {
+        return false;
+    }
+    let exception_is_abort_echo = blocker.exception_type.as_deref().is_none_or(|ex| {
+        let ex = ex.trim();
+        ex.is_empty()
+            || ex == "RewindAbortError"
+            || ex.ends_with(".RewindAbortError")
+            || ex.eq_ignore_ascii_case(f.kind.trim())
+    });
+    exception_is_abort_echo
+        && scrub_identity_hashes(blocker.message.trim()) == scrub_identity_hashes(f.message.trim())
 }
 
 #[cfg(test)]
@@ -2486,6 +2828,235 @@ mod tests {
         }
     }
 
+    fn abort_echo_blocker(exception_type: &str, message: &str) -> BlockerInfo {
+        BlockerInfo {
+            phase: "target".to_string(),
+            class_name: Some("Suite#test".to_string()),
+            exception_type: Some(exception_type.to_string()),
+            message: message.to_string(),
+            stack_top: None,
+        }
+    }
+
+    #[test]
+    fn schedule_verdict_failure_accepts_deadlock_and_scheduler_timeouts_with_abort_echo() {
+        let msg = "deadlock detected: T1 (holds [lock:1], waits for lock:2) -> T2 (holds [lock:2], waits for lock:1)";
+        let mut dl = base_test_record(RunStatus::Deadlock);
+        dl.failure = Some(make_failure("deadlock", msg));
+        dl.target_reached = Some(true);
+        dl.target_entry = Some(true);
+        dl.valid_completion = Some(false);
+        assert!(is_schedule_verdict_failure(&dl), "no blocker at all");
+        dl.first_blocker = Some(abort_echo_blocker("dev.rewind.rt.RewindAbortError", msg));
+        assert!(is_schedule_verdict_failure(&dl), "RewindAbortError echo");
+        dl.first_blocker = Some(abort_echo_blocker("deadlock", msg));
+        assert!(is_schedule_verdict_failure(&dl), "recordFirstBlockerFromAbortLocked echo");
+        // Outcome counting is unchanged.
+        assert_eq!(classify_outcome(&dl), OutcomeClass::TargetFailure);
+
+        // Agent scrubs identity hashes in firstBlocker text only.
+        let mut hashed = base_test_record(RunStatus::Deadlock);
+        hashed.failure = Some(make_failure("deadlock", "deadlock on Object@1a2b3c"));
+        hashed.first_blocker =
+            Some(abort_echo_blocker("dev.rewind.rt.RewindAbortError", "deadlock on Object@..."));
+        assert!(is_schedule_verdict_failure(&hashed));
+
+        for (kind, m) in [
+            ("timeout", "virtual timeout exceeded (1000ns)"),
+            ("virtual_timeout", "virtual time exceeded"),
+        ] {
+            let mut to = base_test_record(RunStatus::Timeout);
+            to.failure = Some(make_failure(kind, m));
+            to.valid_completion = Some(false);
+            to.first_blocker = Some(abort_echo_blocker("dev.rewind.rt.RewindAbortError", m));
+            assert!(is_schedule_verdict_failure(&to), "{kind}: {m}");
+        }
+    }
+
+    #[test]
+    fn schedule_verdict_failure_rejects_genuine_blockers_wall_timeouts_and_non_replayable() {
+        let msg = "deadlock detected: T1 -> T2";
+        let mk = || {
+            let mut r = base_test_record(RunStatus::Deadlock);
+            r.failure = Some(make_failure("deadlock", msg));
+            r.valid_completion = Some(false);
+            r.first_blocker = Some(abort_echo_blocker("dev.rewind.rt.RewindAbortError", msg));
+            r
+        };
+        assert!(is_schedule_verdict_failure(&mk()));
+
+        let mut setup = mk();
+        setup.first_blocker.as_mut().unwrap().phase = "setup".to_string();
+        assert!(!is_schedule_verdict_failure(&setup), "setup-phase blocker");
+
+        let mut other = mk();
+        other.first_blocker = Some(abort_echo_blocker("java.net.BindException", msg));
+        assert!(!is_schedule_verdict_failure(&other), "different exception");
+
+        let mut other_msg = mk();
+        other_msg.first_blocker.as_mut().unwrap().message = "earlier abort".to_string();
+        assert!(!is_schedule_verdict_failure(&other_msg), "different message");
+
+        let mut non_replayable = mk();
+        non_replayable.replayable = Some(false);
+        assert!(!is_schedule_verdict_failure(&non_replayable));
+
+        let mut unmanaged = mk();
+        unmanaged.unmanaged_threads_observed = Some(1);
+        assert!(!is_schedule_verdict_failure(&unmanaged));
+
+        let mut not_reached = mk();
+        not_reached.target_reached = Some(false);
+        assert!(!is_schedule_verdict_failure(&not_reached));
+
+        let mut zero_steps = mk();
+        zero_steps.steps = 0;
+        assert!(!is_schedule_verdict_failure(&zero_steps));
+
+        let mut wall = base_test_record(RunStatus::Timeout);
+        wall.failure = Some(make_failure("wall_timeout", "exceeded 120000ms"));
+        assert!(!is_schedule_verdict_failure(&wall));
+
+        let mut fail = base_test_record(RunStatus::Fail);
+        fail.failure = Some(make_failure("assertion", "expected 1 got 2"));
+        assert!(!is_schedule_verdict_failure(&fail), "plain assertion is not a scheduler verdict");
+    }
+
+    #[test]
+    fn step_budget_exhausted_is_not_a_target_failure() {
+        // Typed kind plus the legacy JVM / Python shapes (kind `timeout`, budget message).
+        for (kind, msg) in [
+            ("timeout", "max_steps exceeded (100)"),
+            ("timeout", "Exceeded maxSteps (100)"),
+            ("max_steps", "max_steps exceeded (100)"),
+            ("step_budget_exhausted", "max_steps exceeded (100)"),
+        ] {
+            let mut rec = base_test_record(RunStatus::Timeout);
+            rec.failure = Some(make_failure(kind, msg));
+            rec.valid_completion = Some(false);
+            rec.first_blocker = Some(abort_echo_blocker("dev.rewind.rt.RewindAbortError", msg));
+            assert_eq!(
+                classify_outcome(&rec),
+                OutcomeClass::StepBudgetExhausted,
+                "{kind}: {msg}"
+            );
+            assert!(!is_schedule_verdict_failure(&rec), "{kind}: {msg}");
+            assert!(is_in_target_scheduler_abort(&rec), "{kind}: {msg}");
+            assert_eq!(
+                evidence_eligibility(&rec),
+                Err(EvidenceIneligible::StepBudgetExhausted)
+            );
+        }
+        // A virtual-time timeout and a wall timeout are not budget stops.
+        let mut vt = base_test_record(RunStatus::Timeout);
+        vt.failure = Some(make_failure("timeout", "virtual timeout exceeded (1000ns)"));
+        assert_eq!(classify_outcome(&vt), OutcomeClass::TargetFailure);
+        let mut wall = base_test_record(RunStatus::Timeout);
+        wall.failure = Some(make_failure("wall_timeout", "max_steps exceeded (100)"));
+        assert_eq!(classify_outcome(&wall), OutcomeClass::EnvironmentFailure);
+        // A Fail whose message quotes the budget text stays a product failure.
+        let mut quoted = base_test_record(RunStatus::Fail);
+        quoted.failure = Some(make_failure("timeout", "max_steps exceeded (100)"));
+        assert_eq!(classify_outcome(&quoted), OutcomeClass::TargetFailure);
+    }
+
+    #[test]
+    fn step_budget_exhausted_breakdown_is_invalid_and_blocks_confidence() {
+        let mut budget = base_test_record(RunStatus::Timeout);
+        budget.failure = Some(make_failure("step_budget_exhausted", "max_steps exceeded (12)"));
+        budget.max_steps = 12;
+        budget.run_id = "budget1".to_string();
+        let mut records: Vec<RunRecord> =
+            (0..10).map(|_| base_test_record(RunStatus::Pass)).collect();
+        records.push(budget);
+        let bd = OutcomeBreakdown::from_records(&records);
+        assert_eq!(bd.step_budget_exhausted, 1);
+        assert_eq!(bd.target_failure, 0);
+        assert_eq!(bd.valid_runs(), 10);
+        assert_eq!(bd.invalid_runs(), 1);
+        assert_eq!(bd.total_runs(), 11);
+        assert_eq!(bd.confidence_bound_95(5), None);
+        let val = serde_json::to_value(bd).unwrap();
+        assert_eq!(val["stepBudgetExhausted"], 1);
+        // Old JSON without the field still parses.
+        let old: OutcomeBreakdown = serde_json::from_str(
+            r#"{"targetPass":1,"targetFailure":0,"instrumentationAbort":0,"environmentFailure":0,"harnessError":0,"targetNotReached":0}"#,
+        )
+        .unwrap();
+        assert_eq!(old.step_budget_exhausted, 0);
+        assert_eq!(OutcomeClass::StepBudgetExhausted.to_string(), "step_budget_exhausted");
+        assert!(!OutcomeClass::StepBudgetExhausted.is_valid_run());
+        let note = step_budget_exhausted_guidance(&records).unwrap();
+        assert_eq!(
+            note,
+            "1 run(s) exhausted the step budget (--max-steps 12): not a pass and not a product failure; raise --max-steps, or investigate a livelock with `rewind where budget1`"
+        );
+        assert_eq!(step_budget_exhausted_guidance(&records[..10]), None);
+    }
+
+    #[test]
+    fn evidence_eligibility_pass_without_target_entry_or_valid_completion_is_not_target_pass() {
+        let mut no_entry = base_test_record(RunStatus::Pass);
+        no_entry.target_entry = Some(false);
+        assert_eq!(classify_outcome(&no_entry), OutcomeClass::TargetNotReached);
+        let mut invalid = base_test_record(RunStatus::Pass);
+        invalid.valid_completion = Some(false);
+        assert_eq!(classify_outcome(&invalid), OutcomeClass::TargetNotReached);
+        assert_eq!(OutcomeBreakdown::from_records(&[no_entry, invalid]).valid_runs(), 0);
+    }
+
+    #[test]
+    fn evidence_eligibility_is_the_shared_rule() {
+        use EvidenceIneligible as E;
+        assert_eq!(
+            evidence_eligibility(&base_test_record(RunStatus::Pass)),
+            Ok(EvidenceKind::Pass)
+        );
+        let mut fail = base_test_record(RunStatus::Fail);
+        fail.failure = Some(make_failure("assertion", "expected 1 got 2"));
+        assert_eq!(evidence_eligibility(&fail), Ok(EvidenceKind::Failure));
+
+        let mut pass_blocker = base_test_record(RunStatus::Pass);
+        pass_blocker.first_blocker = Some(abort_echo_blocker("java.lang.Error", "boom"));
+        assert_eq!(evidence_eligibility(&pass_blocker), Err(E::SetupBlocker));
+
+        let mut fail_blocker = fail.clone();
+        fail_blocker.first_blocker = Some(abort_echo_blocker("java.lang.Error", "boom"));
+        assert_eq!(evidence_eligibility(&fail_blocker), Err(E::SetupBlocker));
+
+        let mut fail_invalid = fail.clone();
+        fail_invalid.valid_completion = Some(false);
+        assert_eq!(evidence_eligibility(&fail_invalid), Err(E::InvalidCompletion));
+
+        // The scheduler-abort echo of a deadlock is eligible failure evidence.
+        let msg = "deadlock detected: T1 -> T2";
+        let mut dl = base_test_record(RunStatus::Deadlock);
+        dl.failure = Some(make_failure("deadlock", msg));
+        dl.valid_completion = Some(false);
+        dl.first_blocker = Some(abort_echo_blocker("dev.rewind.rt.RewindAbortError", msg));
+        assert_eq!(evidence_eligibility(&dl), Ok(EvidenceKind::Failure));
+
+        let mut not_entered = fail.clone();
+        not_entered.target_entry = Some(false);
+        assert_eq!(evidence_eligibility(&not_entered), Err(E::TargetNotEntered));
+
+        let mut not_reached = base_test_record(RunStatus::Pass);
+        not_reached.target_reached = Some(false);
+        assert_eq!(evidence_eligibility(&not_reached), Err(E::TargetNotReached));
+
+        let mut non_replayable = fail.clone();
+        non_replayable.replayable = Some(false);
+        assert_eq!(evidence_eligibility(&non_replayable), Err(E::NotReplayable));
+
+        let mut unmanaged = base_test_record(RunStatus::Pass);
+        unmanaged.unmanaged_threads_observed = Some(2);
+        assert_eq!(evidence_eligibility(&unmanaged), Err(E::UnmanagedThreads));
+
+        let harness = base_test_record(RunStatus::HarnessError);
+        assert_eq!(evidence_eligibility(&harness), Err(E::HarnessError));
+        assert_eq!(E::NotReplayable.as_str(), "not_replayable");
+    }
+
     #[test]
     fn outcome_breakdown_counts_valid_runs_and_computes_confidence_over_valid_runs_only() {
         let mut not_reached = base_test_record(RunStatus::Pass);
@@ -2570,6 +3141,7 @@ mod tests {
             environment_failure: 3,
             harness_error: 0,
             target_not_reached: 4,
+            step_budget_exhausted: 0,
         };
         let bd_val = serde_json::to_value(bd).unwrap();
         assert_eq!(bd_val["targetPass"], 5);

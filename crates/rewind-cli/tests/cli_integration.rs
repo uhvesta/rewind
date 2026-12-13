@@ -137,7 +137,11 @@ fn diagnose_emits_next_pointers_in_text_and_json() {
         .unwrap();
     assert!(text_out.status.success());
     let text = String::from_utf8_lossy(&text_out.stdout);
-    assert!(text.contains("next: rewind check --runtime jvm --junit --seeds 50 -- com.example.RaceTest#flaky"));
+    // Complete command: run from the project with the Test task resolving the classpath.
+    assert!(text.contains(
+        " && rewind check --runtime jvm --junit --gradle-task :app:test --seeds 50 -- com.example.RaceTest#flaky"
+    ));
+    assert!(text.contains("next: rewind why-failed --dir"));
     assert!(text.contains("next: rewind check-build --dir"));
     assert!(text.contains(":gen:buildArtifact"));
 
@@ -149,7 +153,7 @@ fn diagnose_emits_next_pointers_in_text_and_json() {
     assert!(json_out.status.success());
     let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
     let next = parsed["next"].as_array().unwrap();
-    assert_eq!(next.len(), 2);
+    assert_eq!(next.len(), 3);
     assert!(next[0]
         .as_str()
         .unwrap()
@@ -157,7 +161,11 @@ fn diagnose_emits_next_pointers_in_text_and_json() {
     assert!(next[1]
         .as_str()
         .unwrap()
-        .contains("rewind check-build"));
+        .starts_with("rewind why-failed --dir"));
+    assert!(next[2]
+        .as_str()
+        .unwrap()
+        .starts_with("rewind check-build --dir"));
 }
 
 #[test]
@@ -2572,6 +2580,11 @@ fi
 
 if [ "$forced_step" = "2" ] && [ "$forced_tid" = "1" ]; then
   write_pass_events
+  # Like a real worker, record T1 as the thread scheduled at decision 2 (record index 1).
+  # header: magic, version 1, flags 0, seed 0; records (tid, kind): (0,0) (1,0) (0,0) (0,0)
+  printf "RWND\001\000\000\000" > "$run_dir/schedule.bin"
+  printf "\000\000\000\000\000\000\000\000" >> "$run_dir/schedule.bin"
+  printf "\000\000\001\000\000\000\000\000" >> "$run_dir/schedule.bin"
   cat > "$run_dir/.worker_result.json" <<'EOF'
 {{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":40,"failure":null}}
 EOF

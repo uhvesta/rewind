@@ -101,11 +101,28 @@ pub struct ConfigCacheRunSummary {
     pub reported_problem_count: usize,
 }
 
+/// What the cold run actually established about the configuration-cache entry.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigCacheProofMode {
+    /// Cold run stored a fresh entry and the warm run reused it (full proof).
+    StoreThenReuse,
+    /// Cold run reused an entry that already existed (e.g. `--no-clear-cache`): only reuse
+    /// was observed; problems recorded when that entry was originally stored are not re-checked.
+    ReuseOnly,
+    /// Neither a store nor a reuse was observed in the cold run.
+    #[default]
+    NotEstablished,
+}
+
 /// Result of the 2-run cold -> warm Gradle Configuration Cache verification.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifyConfigCacheReport {
     pub passed: bool,
+    /// `store_then_reuse`, `reuse_only` or `not_established` (see [`ConfigCacheProofMode`]).
+    #[serde(default)]
+    pub proof_mode: ConfigCacheProofMode,
     pub cold_run: ConfigCacheRunSummary,
     pub warm_run: ConfigCacheRunSummary,
     pub report_files: Vec<String>,
@@ -611,6 +628,26 @@ where
 
     dedup_findings(&mut findings);
 
+    // Gradle printed a non-zero problem count but neither stdout nor any report file gave
+    // details: never let that become a clean pass. Record a synthetic finding that explains it.
+    let reported_problems = cold_run
+        .reported_problem_count
+        .max(warm_run.reported_problem_count);
+    if reported_problems > 0 && findings.is_empty() {
+        let kind = ConfigCacheFindingKind::OtherProblem;
+        findings.push(ConfigCacheFinding {
+            kind,
+            location: None,
+            input_name: None,
+            message: format!(
+                "Gradle reported {reported_problems} configuration cache problem(s) but no detail report was found (cold run: {}, warm run: {})",
+                cold_run.reported_problem_count, warm_run.reported_problem_count
+            ),
+            remediation: remediation_for_finding(kind, None, None),
+            source: "problem-count".to_string(),
+        });
+    }
+
     let mut incompatible_task_set = BTreeSet::new();
     let mut undeclared_input_set = BTreeSet::new();
     let mut remediation_set = BTreeSet::new();
@@ -637,10 +674,21 @@ where
         && warm_run.exit_code == 0
         && warm_run.cache_reused
         && !warm_run.cache_discarded
+        && cold_run.reported_problem_count == 0
+        && warm_run.reported_problem_count == 0
         && findings.is_empty();
+
+    let proof_mode = if cold_run.cache_stored {
+        ConfigCacheProofMode::StoreThenReuse
+    } else if cold_run.cache_reused {
+        ConfigCacheProofMode::ReuseOnly
+    } else {
+        ConfigCacheProofMode::NotEstablished
+    };
 
     let summary = build_summary(
         passed,
+        proof_mode,
         &cfg.tasks,
         &cold_run,
         &warm_run,
@@ -651,6 +699,7 @@ where
 
     Ok(VerifyConfigCacheReport {
         passed,
+        proof_mode,
         cold_run,
         warm_run,
         report_files,
@@ -683,8 +732,10 @@ fn build_gradle_args(cfg: &VerifyConfigCacheConfig) -> Vec<String> {
     args
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_summary(
     passed: bool,
+    proof_mode: ConfigCacheProofMode,
     tasks: &[String],
     cold_run: &ConfigCacheRunSummary,
     warm_run: &ConfigCacheRunSummary,
@@ -693,10 +744,21 @@ fn build_summary(
     undeclared_inputs: &[String],
 ) -> String {
     if passed {
-        return format!(
-            "Configuration cache proof PASSED: cold run stored cache and warm run reused cache for [{}] with 0 problems.",
-            tasks.join(", ")
+        let problems = format!(
+            "{} problem(s) reported in the cold run and {} in the warm run",
+            cold_run.reported_problem_count, warm_run.reported_problem_count
         );
+        return if proof_mode == ConfigCacheProofMode::ReuseOnly {
+            format!(
+                "Configuration cache reuse check PASSED (reuse_only, not a store-then-reuse proof): cold run reused an existing entry and warm run reused it for [{}] with {problems}; problems recorded when that entry was stored were not re-checked (rerun without --no-clear-cache for a full proof).",
+                tasks.join(", ")
+            )
+        } else {
+            format!(
+                "Configuration cache proof PASSED: cold run stored cache and warm run reused cache for [{}] with {problems}.",
+                tasks.join(", ")
+            )
+        };
     }
 
     let mut reasons = Vec::new();
@@ -704,6 +766,18 @@ fn build_summary(
         reasons.push(format!("cold run exited {}", cold_run.exit_code));
     } else if !cold_run.cache_stored && !cold_run.cache_reused {
         reasons.push("cold run did not store configuration cache".to_string());
+    }
+    if cold_run.reported_problem_count > 0 {
+        reasons.push(format!(
+            "cold run reported {} configuration cache problem(s)",
+            cold_run.reported_problem_count
+        ));
+    }
+    if warm_run.reported_problem_count > 0 {
+        reasons.push(format!(
+            "warm run reported {} configuration cache problem(s)",
+            warm_run.reported_problem_count
+        ));
     }
     if cold_run.cache_discarded {
         reasons.push("cold run discarded configuration cache".to_string());
@@ -1581,5 +1655,95 @@ mod tests {
             discover_config_cache_reports(dir.path()),
             vec![html_path]
         );
+    }
+
+    fn two_run_report(
+        cfg: &VerifyConfigCacheConfig,
+        cold_stdout: &str,
+        warm_stdout: &str,
+    ) -> VerifyConfigCacheReport {
+        let mut call = 0usize;
+        verify_config_cache_with(cfg, |_| {
+            call += 1;
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: if call == 1 { cold_stdout } else { warm_stdout }.to_string(),
+                stderr: String::new(),
+            })
+        })
+        .expect("verify_config_cache_with should succeed")
+    }
+
+    #[test]
+    fn reported_problems_without_detail_report_fail_with_synthetic_finding() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let report = two_run_report(
+            &cfg,
+            "BUILD SUCCESSFUL in 1s\nConfiguration cache entry stored with 2 problems.",
+            "Reusing configuration cache.\nBUILD SUCCESSFUL in 1s\nConfiguration cache entry reused.",
+        );
+
+        assert!(!report.passed, "reported problems must never pass: {report:?}");
+        assert_eq!(report.cold_run.reported_problem_count, 2);
+        assert!(report.warm_run.cache_reused);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].kind, ConfigCacheFindingKind::OtherProblem);
+        assert!(report.findings[0].message.contains(
+            "Gradle reported 2 configuration cache problem(s) but no detail report was found"
+        ));
+        assert!(report.summary.contains("FAILED"));
+        assert!(report
+            .summary
+            .contains("cold run reported 2 configuration cache problem(s)"));
+        assert!(!report.summary.contains("0 problems"));
+    }
+
+    #[test]
+    fn zero_reported_problems_store_then_reuse_passes() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let report = two_run_report(
+            &cfg,
+            "Configuration cache entry stored.",
+            "Configuration cache entry reused.",
+        );
+
+        assert!(report.passed);
+        assert_eq!(report.proof_mode, ConfigCacheProofMode::StoreThenReuse);
+        assert!(report.findings.is_empty());
+        assert!(report.summary.contains("PASSED"));
+        assert!(report.summary.contains("cold run stored cache"));
+        assert!(report
+            .summary
+            .contains("0 problem(s) reported in the cold run and 0 in the warm run"));
+    }
+
+    #[test]
+    fn no_clear_cache_cold_reuse_is_labelled_reuse_only() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            clear_cache_before_cold_run: false,
+            ..Default::default()
+        };
+        let report = two_run_report(
+            &cfg,
+            "Reusing configuration cache.\nConfiguration cache entry reused.",
+            "Reusing configuration cache.\nConfiguration cache entry reused.",
+        );
+
+        assert!(report.passed);
+        assert_eq!(report.proof_mode, ConfigCacheProofMode::ReuseOnly);
+        assert!(report.summary.contains("reuse_only"));
+        assert!(!report.summary.contains("cold run stored"));
+        let json = serde_json::to_value(&report).expect("serialize report");
+        assert_eq!(json["proofMode"], "reuse_only");
     }
 }

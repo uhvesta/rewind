@@ -90,11 +90,47 @@ pub struct CacheVerifyRunSummary {
     pub from_cache_tasks: Vec<String>,
 }
 
+/// Verdict of the build-cache relocatability verification.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheRelocationVerdict {
+    /// dirB got at least one FROM-CACHE hit and every compared output matched the clean build.
+    Relocatable,
+    /// The cache did not relocate: dirB missed entries dirA stored, the restored build failed,
+    /// an output was missing, or an output embeds an absolute workspace path.
+    NotRelocatable,
+    /// Cache keys relocated (FROM-CACHE hits in dirB), but restored outputs differ from a clean
+    /// build in content without an embedded path: a reproducibility defect, not a relocation one.
+    NotReproducible,
+    /// Nothing was proven: no FROM-CACHE hit and nothing stored, or no outputs were compared.
+    #[default]
+    Inconclusive,
+}
+
 /// Result of the 3-run build-cache relocatability verification.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifyCacheReport {
+    /// `true` only when `verdict == relocatable`.
     pub relocatable: bool,
+    #[serde(default)]
+    pub verdict: CacheRelocationVerdict,
+    /// Why the verdict is not `relocatable` (absent when relocatable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict_reason: Option<String>,
+    /// Number of cache entries dirA stored in the isolated local build cache.
+    #[serde(default)]
+    pub cache_entries_stored: usize,
+    /// Outputs compared between cached dirB and clean dirB_clean.
+    #[serde(default)]
+    pub compared_outputs: usize,
+    /// Outputs that were byte-identical (only differing outputs are listed in `diffs`).
+    #[serde(default)]
+    pub identical_outputs: usize,
+    /// Outputs that differ from the clean build without an embedded absolute path
+    /// (timestamps or other non-deterministic content).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_reproducible_outputs: Vec<String>,
     pub from_cache_observed: bool,
     pub embedded_absolute_path: bool,
     pub cache_dir: String,
@@ -146,7 +182,17 @@ impl Default for AuditRelocatabilityConfig {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditRelocatabilityReport {
+    /// `true` only when `verdict == relocatable`.
     pub relocatable: bool,
+    /// `relocatable`, `not_relocatable` (path-dependent output: embedded path, differing
+    /// content or missing output) or `inconclusive` (no outputs compared).
+    #[serde(default)]
+    pub verdict: CacheRelocationVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict_reason: Option<String>,
+    /// Outputs compared between the two workspaces.
+    #[serde(default)]
+    pub compared_outputs: usize,
     pub embedded_absolute_path: bool,
     pub dir_a: String,
     pub dir_b: String,
@@ -329,12 +375,19 @@ fn copy_symlink_entry(src: &Path, dst: &Path, root: &Path) -> Result<()> {
 }
 
 /// Locate `gradlew` or `gradlew.bat` inside `project_dir`.
+///
+/// The returned path is absolute: callers also set `current_dir(project_dir)`, and on Unix a
+/// relative program path such as `sub/gradlew` is resolved against the *new* working
+/// directory (`sub/sub/gradlew`), so a relative `--dir sub` must never leak through.
 pub(crate) fn resolve_gradlew(project_dir: &Path) -> Result<PathBuf> {
     #[cfg(windows)]
     let candidates = ["gradlew.bat", "gradlew"];
     #[cfg(not(windows))]
     let candidates = ["gradlew", "gradlew.bat"];
 
+    let project_dir = &project_dir.canonicalize().with_context(|| {
+        format!("cannot resolve project_dir '{}'", project_dir.display())
+    })?;
     for name in candidates {
         let p = project_dir.join(name);
         if p.is_file() {
@@ -681,6 +734,8 @@ where
             excerpt(&out_a.stdout, &out_a.stderr)
         );
     }
+    // Measured before dirB runs (dirB pushes its own misses into the same cache).
+    let cache_entries_stored = count_build_cache_entries(&cache_dir);
 
     // Run 2: restore from isolated cache in longer path dirB.
     let mut args_b = cfg.tasks.clone();
@@ -746,6 +801,15 @@ where
         ));
         return Ok(VerifyCacheReport {
             relocatable: false,
+            verdict: CacheRelocationVerdict::NotRelocatable,
+            verdict_reason: Some(format!(
+                "the build restored from the relocated cache failed in dirB (exit code {})",
+                out_b.exit_code
+            )),
+            cache_entries_stored,
+            compared_outputs: 0,
+            identical_outputs: 0,
+            non_reproducible_outputs: Vec::new(),
             from_cache_observed,
             embedded_absolute_path: false,
             cache_dir: cache_dir.to_string_lossy().into_owned(),
@@ -771,29 +835,114 @@ where
         cfg.max_diff_entries,
     )?;
     let (mismatched, timestamps) = cmp.relocation_counts();
-    let relocatable = mismatched == 0;
-    let summary = if relocatable {
-        if from_cache_observed {
+    let compared_outputs = cmp.diffs.len();
+    let identical_outputs = cmp.diffs.iter().filter(|d| d.identical).count();
+    let differing: Vec<OutputArtifactDiff> =
+        cmp.diffs.into_iter().filter(|d| !d.identical).collect();
+    let is_timestamp_only = |d: &OutputArtifactDiff| {
+        d.report
+            .as_ref()
+            .is_some_and(|r| r.kind == ArtifactDiffKind::TimestampOnly)
+    };
+    // Outputs absent on one side, or embedding a workspace path, are relocation failures.
+    let relocation_breaking: Vec<&str> = differing
+        .iter()
+        .filter(|d| {
+            d.report.is_none() || d.categories.contains(&DiffCategory::EmbeddedAbsolutePath)
+        })
+        .map(|d| d.relative_path.as_str())
+        .collect();
+    let non_reproducible_outputs: Vec<String> = differing
+        .iter()
+        .filter(|d| {
+            d.report.is_some() && !d.categories.contains(&DiffCategory::EmbeddedAbsolutePath)
+        })
+        .map(|d| d.relative_path.clone())
+        .collect();
+    let content_non_reproducible: Vec<&str> = differing
+        .iter()
+        .filter(|d| {
+            d.report.is_some()
+                && !is_timestamp_only(d)
+                && !d.categories.contains(&DiffCategory::EmbeddedAbsolutePath)
+        })
+        .map(|d| d.relative_path.as_str())
+        .collect();
+    let checked = format!(
+        "{compared_outputs} output(s) compared, {identical_outputs} identical, {timestamps} timestamp-only"
+    );
+
+    let (verdict, verdict_reason, summary) = if !from_cache_observed && cache_entries_stored > 0 {
+        let reason = format!(
+            "dirA stored {cache_entries_stored} build-cache entr(ies) but dirB at a different path got no FROM-CACHE hit: cache keys are path-sensitive"
+        );
+        (
+            CacheRelocationVerdict::NotRelocatable,
+            Some(reason.clone()),
+            format!("Build cache is NOT relocatable: {reason} ({checked})."),
+        )
+    } else if !from_cache_observed {
+        let reason = "no FROM-CACHE hit in dirB and dirA stored no build-cache entries (build cache disabled, or no cacheable task ran)".to_string();
+        (
+            CacheRelocationVerdict::Inconclusive,
+            Some(reason.clone()),
+            format!("Build-cache relocatability INCONCLUSIVE: {reason}; nothing was restored from cache ({checked})."),
+        )
+    } else if compared_outputs == 0 {
+        let reason = "FROM-CACHE hits were observed but no build outputs were discovered to compare (pass --output-path)".to_string();
+        (
+            CacheRelocationVerdict::Inconclusive,
+            Some(reason.clone()),
+            format!("Build-cache relocatability INCONCLUSIVE: {reason}."),
+        )
+    } else if !relocation_breaking.is_empty() {
+        let reason = format!(
+            "{} output(s) restored from cache are missing or embed an absolute workspace path: {}",
+            relocation_breaking.len(),
+            relocation_breaking.join(", ")
+        );
+        (
+            CacheRelocationVerdict::NotRelocatable,
+            Some(reason.clone()),
+            format!("Build cache is NOT relocatable: {reason} ({checked})."),
+        )
+    } else if mismatched > 0 {
+        let reason = format!(
+            "cache keys relocated (FROM-CACHE hits in dirB) but {} output(s) are not reproducible (content differs from a clean build without an embedded path): {}",
+            content_non_reproducible.len(),
+            content_non_reproducible.join(", ")
+        );
+        (
+            CacheRelocationVerdict::NotReproducible,
+            Some(reason.clone()),
+            format!("Build-cache key relocated, but outputs are NOT reproducible: {reason} ({checked})."),
+        )
+    } else {
+        let ts_note = if timestamps > 0 {
             format!(
-                "Build cache is relocatable across distinct workspace paths ({} output(s) checked, {timestamps} timestamp-only, FROM-CACHE observed).",
-                cmp.diffs.len()
+                "; {timestamps} output(s) differ only in timestamps: {}",
+                non_reproducible_outputs.join(", ")
             )
         } else {
+            String::new()
+        };
+        (
+            CacheRelocationVerdict::Relocatable,
+            None,
             format!(
-                "Outputs match clean build ({} output(s) checked, {timestamps} timestamp-only), but no FROM-CACHE hit was observed in dirB.",
-                cmp.diffs.len()
-            )
-        }
-    } else {
-        format!(
-            "Build cache is NOT relocatable: {mismatched} of {} output(s) differed between cached dirB and clean dirB_clean (embedded_absolute_path={}).",
-            cmp.diffs.len(),
-            cmp.embedded_absolute_path
+                "Build cache is relocatable across distinct workspace paths ({checked}, FROM-CACHE observed{ts_note})."
+            ),
         )
     };
 
     Ok(VerifyCacheReport {
-        relocatable,
+        relocatable: verdict == CacheRelocationVerdict::Relocatable,
+        verdict,
+        verdict_reason,
+        cache_entries_stored,
+        compared_outputs,
+        identical_outputs,
+        non_reproducible_outputs,
         from_cache_observed,
         embedded_absolute_path: cmp.embedded_absolute_path,
         cache_dir: cache_dir.to_string_lossy().into_owned(),
@@ -801,12 +950,29 @@ where
         dir_b: dir_b.to_string_lossy().into_owned(),
         dir_b_clean: dir_b_clean.to_string_lossy().into_owned(),
         runs,
-        diffs: cmp.diffs,
+        diffs: differing,
         categories: cmp.categories,
         remediations: cmp.remediations,
         failure_detail: None,
         summary,
     })
+}
+
+/// Count entries in an isolated Gradle local build cache directory (ignores Gradle's
+/// `gc.properties`, lock files and hidden files).
+fn count_build_cache_entries(cache_dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            !(name == "gc.properties" || name.ends_with(".lock") || name.starts_with('.'))
+        })
+        .count()
 }
 
 fn report_from_vm_matrix(
@@ -901,6 +1067,13 @@ fn report_from_vm_matrix(
 
     AuditRelocatabilityReport {
         relocatable: matrix.relocatable,
+        verdict: if matrix.relocatable {
+            CacheRelocationVerdict::Relocatable
+        } else {
+            CacheRelocationVerdict::NotRelocatable
+        },
+        verdict_reason: None,
+        compared_outputs: diffs.len(),
         embedded_absolute_path: matrix.embedded_absolute_path,
         dir_a,
         dir_b,
@@ -1008,22 +1181,61 @@ where
 
     let cmp = compare_build_outputs(&dir_a, &dir_b, &cfg.output_paths, cfg.max_diff_entries)?;
     let (mismatched, timestamps) = cmp.relocation_counts();
-    let relocatable = mismatched == 0;
-    let summary = if relocatable {
-        format!(
-            "Dual-path relocatability audit passed ({} output(s) checked, {timestamps} timestamp-only).",
-            cmp.diffs.len()
+    let compared_outputs = cmp.diffs.len();
+    let (verdict, verdict_reason, summary) = if compared_outputs == 0 {
+        let searched = if cfg.output_paths.is_empty() {
+            format!(
+                "searched every `build/` directory under '{}' and '{}'",
+                dir_a.display(),
+                dir_b.display()
+            )
+        } else {
+            format!("--output-path {}", cfg.output_paths.join(", "))
+        };
+        let reason = format!("no build outputs were found to compare ({searched})");
+        (
+            CacheRelocationVerdict::Inconclusive,
+            Some(reason.clone()),
+            format!("Dual-path relocatability audit INCONCLUSIVE: {reason}; pass --output-path or a task that produces outputs."),
+        )
+    } else if mismatched > 0 {
+        let names: Vec<&str> = cmp
+            .diffs
+            .iter()
+            .filter(|d| {
+                !d.identical
+                    && !d
+                        .report
+                        .as_ref()
+                        .is_some_and(|r| r.kind == ArtifactDiffKind::TimestampOnly)
+            })
+            .map(|d| d.relative_path.as_str())
+            .collect();
+        let reason = format!(
+            "{mismatched} output(s) depend on the workspace path (embedded_absolute_path={}): {}",
+            cmp.embedded_absolute_path,
+            names.join(", ")
+        );
+        (
+            CacheRelocationVerdict::NotRelocatable,
+            Some(reason.clone()),
+            format!("Dual-path relocatability audit found {mismatched} differing output(s) out of {compared_outputs}: {reason}."),
         )
     } else {
-        format!(
-            "Dual-path relocatability audit found {mismatched} differing output(s) out of {} (embedded_absolute_path={}).",
-            cmp.diffs.len(),
-            cmp.embedded_absolute_path
+        (
+            CacheRelocationVerdict::Relocatable,
+            None,
+            format!(
+                "Dual-path relocatability audit passed ({compared_outputs} output(s) checked, {timestamps} timestamp-only)."
+            ),
         )
     };
 
     Ok(AuditRelocatabilityReport {
-        relocatable,
+        relocatable: verdict == CacheRelocationVerdict::Relocatable,
+        verdict,
+        verdict_reason,
+        compared_outputs,
         embedded_absolute_path: cmp.embedded_absolute_path,
         dir_a: dir_a.to_string_lossy().into_owned(),
         dir_b: dir_b.to_string_lossy().into_owned(),
@@ -1229,11 +1441,267 @@ mod tests {
         .unwrap();
 
         assert!(!report.relocatable);
+        assert_eq!(report.verdict, CacheRelocationVerdict::NotRelocatable);
         assert!(report.from_cache_observed);
         assert!(report.embedded_absolute_path);
         assert!(report
             .categories
             .contains(&DiffCategory::EmbeddedAbsolutePath));
+        assert!(report.summary.contains("NOT relocatable"));
+        assert!(report.summary.contains("build/generated/meta.txt"));
+    }
+
+    /// Mock 3-run Gradle: `stored` writes a cache entry in run A, `hit` marks run B FROM-CACHE,
+    /// and `write(run, work_dir)` produces outputs (run: 0 = A, 1 = B cached, 2 = B clean).
+    fn run_mock_verify_cache(
+        output_paths: Vec<String>,
+        stored: bool,
+        hit: bool,
+        write: impl Fn(usize, &Path) -> Result<()>,
+    ) -> VerifyCacheReport {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["build".to_string()],
+            output_paths,
+            gradle_args: Vec::new(),
+            max_diff_entries: 32,
+        };
+        let mut call = 0usize;
+        verify_build_cache_with_runner(&cfg, |inv| {
+            let run = call;
+            call += 1;
+            if run == 0 && stored {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                fs::write(cache_dir.join("0123456789abcdef0123456789abcdef"), b"entry")?;
+            }
+            write(run, &inv.work_dir)?;
+            let task = if run == 1 && hit {
+                "> Task :jar FROM-CACHE"
+            } else {
+                "> Task :jar"
+            };
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: format!("{task}\nBUILD SUCCESSFUL\n"),
+                stderr: String::new(),
+            })
+        })
+        .unwrap()
+    }
+
+    fn write_out(dir: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
+        let p = dir.join(rel);
+        fs::create_dir_all(p.parent().unwrap())?;
+        fs::write(p, bytes)?;
+        Ok(())
+    }
+
+    #[test]
+    fn verify_cache_zero_hits_nothing_stored_is_inconclusive() {
+        let report = run_mock_verify_cache(Vec::new(), false, false, |_, dir| {
+            write_out(dir, "build/libs/app.txt", b"fixed\n")
+        });
+        assert!(!report.relocatable);
+        assert_eq!(report.verdict, CacheRelocationVerdict::Inconclusive);
+        assert!(!report.from_cache_observed);
+        assert_eq!(report.compared_outputs, 1);
+        assert_eq!(report.identical_outputs, 1);
+        assert!(report.diffs.is_empty(), "identical outputs are counted, not listed");
+        assert!(report.verdict_reason.unwrap().contains("no FROM-CACHE hit"));
+        assert!(report.summary.contains("INCONCLUSIVE"));
+    }
+
+    #[test]
+    fn verify_cache_stored_but_missed_is_not_relocatable() {
+        let report = run_mock_verify_cache(Vec::new(), true, false, |_, dir| {
+            write_out(dir, "build/libs/app.txt", b"fixed\n")
+        });
+        assert!(!report.relocatable);
+        assert_eq!(report.verdict, CacheRelocationVerdict::NotRelocatable);
+        assert_eq!(report.cache_entries_stored, 1);
+        assert!(report.summary.contains("path-sensitive"));
+    }
+
+    #[test]
+    fn verify_cache_hits_but_zero_outputs_is_inconclusive() {
+        let report = run_mock_verify_cache(Vec::new(), true, true, |_, _| Ok(()));
+        assert!(!report.relocatable);
+        assert_eq!(report.verdict, CacheRelocationVerdict::Inconclusive);
+        assert!(report.from_cache_observed);
+        assert_eq!(report.compared_outputs, 0);
+        assert!(report.verdict_reason.unwrap().contains("no build outputs"));
+    }
+
+    #[test]
+    fn verify_cache_hits_with_timestamp_and_manifest_diff_is_not_reproducible() {
+        let report = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            // Cached dirB carries dirA's jar (time 1, manifest stamp A); the clean build
+            // produces time 2 and a different Bnd-LastModified value. No path is embedded.
+            let (time, stamp): (u16, &[u8]) = if run == 2 {
+                (2, b"Bnd-LastModified: 222\n")
+            } else {
+                (1, b"Bnd-LastModified: 111\n")
+            };
+            write_out(
+                dir,
+                "build/libs/app.jar",
+                &build_test_stored_zip(&[("META-INF/MANIFEST.MF", stamp, 0, time, 33)]),
+            )?;
+            write_out(
+                dir,
+                "build/libs/plain.jar",
+                &build_test_stored_zip(&[("x", b"x", 0, if run == 2 { 2 } else { 1 }, 33)]),
+            )?;
+            write_out(dir, "build/libs/same.txt", b"same\n")
+        });
+        assert!(!report.relocatable);
+        assert_eq!(report.verdict, CacheRelocationVerdict::NotReproducible);
+        assert!(!report.embedded_absolute_path);
+        assert_eq!(report.compared_outputs, 3);
+        assert_eq!(report.identical_outputs, 1);
+        assert_eq!(report.diffs.len(), 2);
+        assert_eq!(
+            report.non_reproducible_outputs,
+            vec!["build/libs/app.jar".to_string(), "build/libs/plain.jar".to_string()]
+        );
+        assert!(report.summary.contains("key relocated"));
+        assert!(report.summary.contains("NOT reproducible"));
+        assert!(report.summary.contains("build/libs/app.jar"));
+        assert!(!report.summary.contains("NOT relocatable"));
+    }
+
+    #[test]
+    fn verify_cache_hits_with_timestamp_only_diff_is_relocatable_and_named() {
+        let report = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            write_out(
+                dir,
+                "build/libs/plain.jar",
+                &build_test_stored_zip(&[("x", b"x", 0, if run == 2 { 2 } else { 1 }, 33)]),
+            )
+        });
+        assert!(report.relocatable);
+        assert_eq!(report.verdict, CacheRelocationVerdict::Relocatable);
+        assert_eq!(report.non_reproducible_outputs, vec!["build/libs/plain.jar".to_string()]);
+        assert!(report.summary.contains("differ only in timestamps"));
+    }
+
+    fn audit_cfg(proj: &Path) -> AuditRelocatabilityConfig {
+        AuditRelocatabilityConfig {
+            project_dir: proj.to_path_buf(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn audit_relocatability_zero_outputs_is_inconclusive() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        let report = audit_relocatability_with_runner(&audit_cfg(proj.path()), |_| {
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "BUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(!report.relocatable);
+        assert_eq!(report.verdict, CacheRelocationVerdict::Inconclusive);
+        assert_eq!(report.compared_outputs, 0);
+        assert!(report.summary.contains("INCONCLUSIVE"));
+        assert!(report.summary.contains("no build outputs were found to compare"));
+        assert!(report.summary.contains("b-relocatability-longer-path"));
+    }
+
+    #[test]
+    fn audit_relocatability_failing_build_is_an_error_not_a_pass() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        let mut call = 0;
+        let err = audit_relocatability_with_runner(&audit_cfg(proj.path()), |inv| {
+            call += 1;
+            write_out(&inv.work_dir, "build/libs/app.txt", b"x")?;
+            Ok(GradleInvocationOutput {
+                exit_code: if call == 2 { 1 } else { 0 },
+                stdout: "BUILD FAILED\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("failed with exit code 1"), "{err}");
+    }
+
+    #[test]
+    fn audit_relocatability_separates_path_dependent_from_timestamp_only() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        let mut call = 0u16;
+        let report = audit_relocatability_with_runner(&audit_cfg(proj.path()), |inv| {
+            call += 1;
+            write_out(
+                &inv.work_dir,
+                "build/libs/plain.jar",
+                &build_test_stored_zip(&[("x", b"x", 0, call, 33)]),
+            )?;
+            Ok(GradleInvocationOutput::default())
+        })
+        .unwrap();
+        assert_eq!(report.verdict, CacheRelocationVerdict::Relocatable);
+        assert!(report.relocatable);
+
+        let report = audit_relocatability_with_runner(&audit_cfg(proj.path()), |inv| {
+            let payload = format!("workspace={}\n", inv.work_dir.display());
+            write_out(&inv.work_dir, "build/generated/meta.txt", payload.as_bytes())?;
+            Ok(GradleInvocationOutput::default())
+        })
+        .unwrap();
+        assert_eq!(report.verdict, CacheRelocationVerdict::NotRelocatable);
+        assert!(report.verdict_reason.unwrap().contains("build/generated/meta.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_gradlew_command_resolves_relative_nested_dir_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let gradlew = sub.join("gradlew");
+        fs::write(&gradlew, "#!/bin/sh\npwd\n").unwrap();
+        fs::set_permissions(&gradlew, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // A relative `sub` must resolve to `<root>/sub/gradlew`, not `sub/sub/gradlew`.
+        let relative = pathdiff_relative(root.path());
+        let out = run_gradlew_command(&GradleInvocation {
+            work_dir: relative.join("sub"),
+            args: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+        assert_eq!(
+            PathBuf::from(out.stdout.trim()).canonicalize().unwrap(),
+            sub.canonicalize().unwrap()
+        );
+    }
+
+    /// Express `target` relative to the process cwd (`../..` prefix) without changing cwd.
+    fn pathdiff_relative(target: &Path) -> PathBuf {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let target = target.canonicalize().unwrap();
+        let common = cwd
+            .components()
+            .zip(target.components())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut rel = PathBuf::new();
+        for _ in common..cwd.components().count() {
+            rel.push("..");
+        }
+        for comp in target.components().skip(common) {
+            rel.push(comp);
+        }
+        rel
     }
 
     #[test]

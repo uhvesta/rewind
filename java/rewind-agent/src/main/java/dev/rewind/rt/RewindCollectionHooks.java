@@ -11,6 +11,8 @@ import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
@@ -18,6 +20,7 @@ import java.util.Dictionary;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.Hashtable;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.ListIterator;
@@ -33,7 +36,9 @@ import java.util.SortedSet;
 import java.util.Spliterator;
 import java.util.Stack;
 import java.util.Vector;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.function.BiConsumer;
@@ -137,6 +142,11 @@ public final class RewindCollectionHooks {
             SHADOW_MUTEX_ALIASES.clear();
             expungeAliasesLocked();
         }
+        synchronized (PUB_LOCK) {
+            PUB_TABLES.clear();
+            PUB_VIEWS.clear();
+            expungePubLocked();
+        }
     }
 
     private static Object resolveMutexLocked(Object obj) {
@@ -218,11 +228,277 @@ public final class RewindCollectionHooks {
         return RewindScheduler.isActive() ? Long.MAX_VALUE : threshold;
     }
 
+    /** ConcurrentHashMap bulk traversal: observes every published mapping, then serializes the operation. */
+    private static long chmBulk(Object map, long threshold) {
+        pubObserveAll(map);
+        return chmThreshold(threshold);
+    }
+
+    // ---- Publication edges for concurrent collections (A2:JMM-13) ----
+    //
+    // java.util.concurrent "Memory Consistency Properties": actions in a thread before placing an object into a
+    // concurrent collection happen-before actions after the access or removal of that element in another thread.
+    // Concurrent maps keep one publication clock per key slot (the key's hashCode; colliding keys and repeated
+    // stores to one key join their clocks, which can only hide, never invent, a race). Element collections
+    // (non-blocking java.util.concurrent queues, deques, copy-on-write and skip-list collections) keep one
+    // clock per element identity. A successful store commits the writer's snapshot right after the real op
+    // returned; an op that observes a mapping or element (a hit, a removal returning it) merges that slot; a
+    // bulk traversal merges the join of every live slot. Misses, size(), isEmpty(), contains(value) and
+    // containsKey()==false create no edge. A removal drops the slot, so a later reader of "absent" gets no edge
+    // from the remover. Known gaps: keys whose hashCode disagrees with a ConcurrentSkipListMap comparator, and
+    // set-membership queries (contains), create no edge. Only active under race detection or stale reads, and
+    // never calls user equals/hashCode while holding PUB_LOCK (map slots are computed before the real op).
+
+    private static final int PUB_NONE = 0;
+    private static final int PUB_MAP = 1;
+    private static final int PUB_ELEMENTS = 2;
+
+    private static final ClassValue<Integer> PUB_KIND = new ClassValue<Integer>() {
+        @Override
+        protected Integer computeValue(Class<?> type) {
+            if (ConcurrentMap.class.isAssignableFrom(type)) {
+                return PUB_MAP;
+            }
+            if (Collection.class.isAssignableFrom(type) && !BlockingQueue.class.isAssignableFrom(type)) {
+                for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+                    if (c.getName().startsWith("java.util.concurrent.")) {
+                        return PUB_ELEMENTS;
+                    }
+                }
+            }
+            return PUB_NONE;
+        }
+    };
+
+    private static final class PubTable {
+        final Map<Object, long[]> clocks;
+
+        PubTable(boolean identity) {
+            this.clocks = identity ? new IdentityHashMap<>() : new HashMap<>();
+        }
+    }
+
+    private static final Object PUB_LOCK = new Object();
+    private static final ReferenceQueue<Object> PUB_QUEUE = new ReferenceQueue<>();
+    private static final Map<WeakIdentityKey, PubTable> PUB_TABLES = new HashMap<>();
+    private static final Map<WeakIdentityKey, WeakReference<Object>> PUB_VIEWS = new HashMap<>();
+
+    private static void expungePubLocked() {
+        WeakIdentityKey ref;
+        while ((ref = (WeakIdentityKey) PUB_QUEUE.poll()) != null) {
+            PUB_TABLES.remove(ref);
+            PUB_VIEWS.remove(ref);
+        }
+    }
+
+    private static boolean pubEnabled() {
+        return RewindScheduler.isDetectRacesActive() || RewindScheduler.isStaleReadsActive();
+    }
+
+    private static boolean pubMap(Object map) {
+        return map != null && pubEnabled() && PUB_KIND.get(map.getClass()) == PUB_MAP;
+    }
+
+    /** Slot of a concurrent-map key, or null when untracked. Call before the real op (may run user hashCode). */
+    private static Object pubMapSlot(Object map, Object key) {
+        return key != null && pubMap(map) ? (Object) key.hashCode() : null;
+    }
+
+    /** Slot of a concurrent-collection element (its identity), or null when untracked. */
+    private static Object pubElementSlot(Object col, Object element) {
+        return element != null && col != null && pubEnabled()
+                && PUB_KIND.get(col.getClass()) == PUB_ELEMENTS ? element : null;
+    }
+
+    /** An element returned by an access ({@code drop=false}) or a removal ({@code drop=true}). */
+    private static <E> E pubObserveElement(Object col, E element, boolean drop) {
+        pubObserve(col, pubElementSlot(col, element), drop);
+        return element;
+    }
+
+    /** Commits the publication of {@code element} when the real insertion succeeded. */
+    private static boolean pubAdded(Object col, Object element, boolean added) {
+        if (added) {
+            pubPublish(col, pubElementSlot(col, element));
+        }
+        return added;
+    }
+
+    /** Removal of an element by occurrence: observes and forgets it when it was the identical object. */
+    private static boolean pubRemoved(Object col, Object element, boolean removed) {
+        if (removed) {
+            pubObserve(col, pubElementSlot(col, element), true);
+        }
+        return removed;
+    }
+
+    private static PubTable pubTableLocked(Object col, boolean create) {
+        PubTable table = PUB_TABLES.get(new WeakIdentityKey(col, null));
+        if (table == null && create) {
+            expungePubLocked();
+            table = new PubTable(PUB_KIND.get(col.getClass()) != PUB_MAP);
+            PUB_TABLES.put(new WeakIdentityKey(col, PUB_QUEUE), table);
+        }
+        return table;
+    }
+
+    /** Store side: joins the writer's clock into every given slot. Commit right after the real op returned. */
+    private static void pubPublish(Object col, Object slot) {
+        if (slot != null) {
+            pubPublishAll(col, java.util.Collections.singletonList(slot));
+        }
+    }
+
+    private static void pubPublishAll(Object col, Collection<?> slots) {
+        if (slots == null || slots.isEmpty()) {
+            return;
+        }
+        long[] snap = RewindScheduler.snapshotAndBumpHbClock();
+        if (snap == null) {
+            return;
+        }
+        synchronized (PUB_LOCK) {
+            Map<Object, long[]> clocks = pubTableLocked(col, true).clocks;
+            for (Object slot : slots) {
+                if (slot != null) {
+                    clocks.put(slot, vcJoin(clocks.get(slot), snap));
+                }
+            }
+        }
+    }
+
+    /** Observe side: merges the slot's publication clock; {@code drop} also forgets it (removal). */
+    private static void pubObserve(Object col, Object slot, boolean drop) {
+        if (slot == null) {
+            return;
+        }
+        long[] clock;
+        synchronized (PUB_LOCK) {
+            PubTable table = pubTableLocked(col, false);
+            if (table == null) {
+                return;
+            }
+            clock = drop ? table.clocks.remove(slot) : table.clocks.get(slot);
+        }
+        RewindScheduler.mergeHbClock(clock);
+    }
+
+    /** Bulk traversal of a concurrent collection, or of a registered view of a concurrent map. */
+    private static void pubObserveAll(Object col) {
+        if (col == null || !pubEnabled()) {
+            return;
+        }
+        long[] join = null;
+        synchronized (PUB_LOCK) {
+            Object target = col;
+            WeakReference<Object> viewOf = PUB_VIEWS.get(new WeakIdentityKey(col, null));
+            if (viewOf != null && viewOf.get() != null) {
+                target = viewOf.get();
+            }
+            PubTable table = pubTableLocked(target, false);
+            if (table == null) {
+                return;
+            }
+            for (long[] clock : table.clocks.values()) {
+                join = vcJoin(join, clock);
+            }
+        }
+        RewindScheduler.mergeHbClock(join);
+    }
+
+    /** A bulk store (replaceAll): every live slot now also carries the writer's clock. */
+    private static void pubRepublishAll(Object col) {
+        if (col == null || !pubEnabled()) {
+            return;
+        }
+        List<Object> slots;
+        synchronized (PUB_LOCK) {
+            PubTable table = pubTableLocked(col, false);
+            if (table == null) {
+                return;
+            }
+            slots = new ArrayList<>(table.clocks.keySet());
+        }
+        pubPublishAll(col, slots);
+    }
+
+    private static void pubClear(Object col) {
+        if (col == null || !pubEnabled()) {
+            return;
+        }
+        synchronized (PUB_LOCK) {
+            PubTable table = pubTableLocked(col, false);
+            if (table != null) {
+                table.clocks.clear();
+            }
+        }
+    }
+
+    private static void pubRegisterView(Object view, Object map) {
+        if (view == null || view == map || !pubMap(map)) {
+            return;
+        }
+        synchronized (PUB_LOCK) {
+            expungePubLocked();
+            PUB_VIEWS.put(new WeakIdentityKey(view, PUB_QUEUE), new WeakReference<>(map));
+        }
+    }
+
+    /** Map slots for a bulk store, computed before the real op. */
+    private static List<Object> pubMapSlots(Object map, Map<?, ?> source) {
+        if (source == null || !pubMap(map)) {
+            return null;
+        }
+        List<Object> slots = new ArrayList<>(source.size());
+        for (Object key : source.keySet()) {
+            if (key != null) {
+                slots.add(key.hashCode());
+            }
+        }
+        return slots;
+    }
+
+    /** Element slots for a bulk add, computed before the real op. */
+    private static List<Object> pubElementSlots(Object col, Collection<?> source) {
+        if (source == null || col == null || !pubEnabled() || PUB_KIND.get(col.getClass()) != PUB_ELEMENTS) {
+            return null;
+        }
+        List<Object> slots = new ArrayList<>(source.size());
+        for (Object e : source) {
+            if (e != null) {
+                slots.add(e);
+            }
+        }
+        return slots;
+    }
+
+    private static long[] vcJoin(long[] a, long[] b) {
+        if (a == null) {
+            return b;
+        }
+        if (b == null) {
+            return a;
+        }
+        long[] out = Arrays.copyOf(a, Math.max(a.length, b.length));
+        for (int i = 0; i < b.length; i++) {
+            if (b[i] > out[i]) {
+                out[i] = b[i];
+            }
+        }
+        return out;
+    }
+
     // ---- Object.toString on collections/maps/StringBuffer ----
 
     public static String objectToString(Object target, String sourceFile, int line) {
         Object lockToken = acquireShadow(target, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
+            if (RewindScheduler.isCollectionShuffleActive()) {
+                String shuffled = RewindShuffleSinks.renderIfShuffled(target);
+                if (shuffled != null) {
+                    return shuffled;
+                }
+            }
             return target.toString();
         } finally {
             releaseShadow(target, lockToken, sourceFile, line);
@@ -240,6 +516,7 @@ public final class RewindCollectionHooks {
         }
         Object lockToken = acquireShadow(iterable, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
+            pubObserveAll(iterable);
             return RewindHooks.iterableIterator(iterable);
         } finally {
             releaseShadow(iterable, lockToken, sourceFile, line);
@@ -253,6 +530,7 @@ public final class RewindCollectionHooks {
         }
         Object lockToken = acquireShadow(iterable, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
+            pubObserveAll(iterable);
             iterable.forEach(action);
         } finally {
             releaseShadow(iterable, lockToken, sourceFile, line);
@@ -266,6 +544,7 @@ public final class RewindCollectionHooks {
         }
         Object lockToken = acquireShadow(iterable, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
+            pubObserveAll(iterable);
             return iterable.spliterator();
         } finally {
             releaseShadow(iterable, lockToken, sourceFile, line);
@@ -312,6 +591,7 @@ public final class RewindCollectionHooks {
     public static Object[] collectionToArray(Collection<?> col, String sourceFile, int line) {
         Object lockToken = acquireShadow(col, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
+            pubObserveAll(col);
             return RewindHooks.collectionToArray(col);
         } finally {
             releaseShadow(col, lockToken, sourceFile, line);
@@ -321,6 +601,7 @@ public final class RewindCollectionHooks {
     public static <T> T[] collectionToArray(Collection<?> col, T[] a, String sourceFile, int line) {
         Object lockToken = acquireShadow(col, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
+            pubObserveAll(col);
             return RewindHooks.collectionToArray(col, a);
         } finally {
             releaseShadow(col, lockToken, sourceFile, line);
@@ -332,6 +613,7 @@ public final class RewindCollectionHooks {
             Collection<?> col, IntFunction<T[]> generator, String sourceFile, int line) {
         Object lockToken = acquireShadow(col, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
+            pubObserveAll(col);
             if (COLLECTION_TO_ARRAY_INT_FN != null) {
                 try {
                     return (T[]) COLLECTION_TO_ARRAY_INT_FN.invoke(col, generator);
@@ -355,18 +637,24 @@ public final class RewindCollectionHooks {
     }
 
     public static <E> boolean collectionAdd(Collection<E> col, E e, String sourceFile, int line) {
+        Object slot = pubElementSlot(col, e);
         Object lockToken = acquireShadow(col, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return col.add(e);
+            boolean added = col.add(e);
+            if (added) pubPublish(col, slot);
+            return added;
         } finally {
             releaseShadow(col, lockToken, sourceFile, line);
         }
     }
 
     public static boolean collectionRemove(Collection<?> col, Object o, String sourceFile, int line) {
+        Object slot = pubElementSlot(col, o);
         Object lockToken = acquireShadow(col, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return col.remove(o);
+            boolean removed = col.remove(o);
+            if (removed) pubObserve(col, slot, true);
+            return removed;
         } finally {
             releaseShadow(col, lockToken, sourceFile, line);
         }
@@ -384,9 +672,12 @@ public final class RewindCollectionHooks {
 
     public static <E> boolean collectionAddAll(
             Collection<E> col, Collection<? extends E> c, String sourceFile, int line) {
+        List<Object> slots = pubElementSlots(col, c);
         Object lockToken = acquireShadow(col, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return col.addAll(c);
+            boolean changed = col.addAll(c);
+            if (changed) pubPublishAll(col, slots);
+            return changed;
         } finally {
             releaseShadow(col, lockToken, sourceFile, line);
         }
@@ -426,6 +717,7 @@ public final class RewindCollectionHooks {
         Object lockToken = acquireShadow(col, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
             col.clear();
+            pubClear(col);
         } finally {
             releaseShadow(col, lockToken, sourceFile, line);
         }
@@ -452,6 +744,7 @@ public final class RewindCollectionHooks {
     public static <T> Stream<T> collectionStream(Collection<T> col, String sourceFile, int line) {
         Object lockToken = acquireShadow(col, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
+            pubObserveAll(col);
             return RewindHooks.collectionStream(col);
         } finally {
             releaseShadow(col, lockToken, sourceFile, line);
@@ -461,6 +754,7 @@ public final class RewindCollectionHooks {
     public static <T> Stream<T> collectionParallelStream(Collection<T> col, String sourceFile, int line) {
         Object lockToken = acquireShadow(col, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
+            pubObserveAll(col);
             return RewindHooks.collectionParallelStream(col);
         } finally {
             releaseShadow(col, lockToken, sourceFile, line);
@@ -471,9 +765,12 @@ public final class RewindCollectionHooks {
 
     public static <E> boolean listAddAll(
             List<E> list, int index, Collection<? extends E> c, String sourceFile, int line) {
+        List<Object> slots = pubElementSlots(list, c);
         Object lockToken = acquireShadow(list, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return list.addAll(index, c);
+            boolean changed = list.addAll(index, c);
+            if (changed) pubPublishAll(list, slots);
+            return changed;
         } finally {
             releaseShadow(list, lockToken, sourceFile, line);
         }
@@ -502,25 +799,30 @@ public final class RewindCollectionHooks {
     public static <E> E listGet(List<E> list, int index, String sourceFile, int line) {
         Object lockToken = acquireShadow(list, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
-            return list.get(index);
+            return pubObserveElement(list, list.get(index), false);
         } finally {
             releaseShadow(list, lockToken, sourceFile, line);
         }
     }
 
     public static <E> E listSet(List<E> list, int index, E element, String sourceFile, int line) {
+        Object slot = pubElementSlot(list, element);
         Object lockToken = acquireShadow(list, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return list.set(index, element);
+            E prev = pubObserveElement(list, list.set(index, element), true);
+            pubPublish(list, slot);
+            return prev;
         } finally {
             releaseShadow(list, lockToken, sourceFile, line);
         }
     }
 
     public static <E> void listAdd(List<E> list, int index, E element, String sourceFile, int line) {
+        Object slot = pubElementSlot(list, element);
         Object lockToken = acquireShadow(list, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
             list.add(index, element);
+            pubPublish(list, slot);
         } finally {
             releaseShadow(list, lockToken, sourceFile, line);
         }
@@ -529,7 +831,7 @@ public final class RewindCollectionHooks {
     public static <E> E listRemove(List<E> list, int index, String sourceFile, int line) {
         Object lockToken = acquireShadow(list, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return list.remove(index);
+            return pubObserveElement(list, list.remove(index), true);
         } finally {
             releaseShadow(list, lockToken, sourceFile, line);
         }
@@ -768,7 +1070,7 @@ public final class RewindCollectionHooks {
     public static <E> boolean queueOffer(Queue<E> q, E e, String sourceFile, int line) {
         Object lockToken = acquireShadow(q, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return q.offer(e);
+            return pubAdded(q, e, q.offer(e));
         } finally {
             releaseShadow(q, lockToken, sourceFile, line);
         }
@@ -777,7 +1079,7 @@ public final class RewindCollectionHooks {
     public static <E> E queueRemove(Queue<E> q, String sourceFile, int line) {
         Object lockToken = acquireShadow(q, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return q.remove();
+            return pubObserveElement(q, q.remove(), true);
         } finally {
             releaseShadow(q, lockToken, sourceFile, line);
         }
@@ -786,7 +1088,7 @@ public final class RewindCollectionHooks {
     public static <E> E queuePoll(Queue<E> q, String sourceFile, int line) {
         Object lockToken = acquireShadow(q, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return q.poll();
+            return pubObserveElement(q, q.poll(), true);
         } finally {
             releaseShadow(q, lockToken, sourceFile, line);
         }
@@ -795,7 +1097,7 @@ public final class RewindCollectionHooks {
     public static <E> E queueElement(Queue<E> q, String sourceFile, int line) {
         Object lockToken = acquireShadow(q, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
-            return q.element();
+            return pubObserveElement(q, q.element(), false);
         } finally {
             releaseShadow(q, lockToken, sourceFile, line);
         }
@@ -804,7 +1106,7 @@ public final class RewindCollectionHooks {
     public static <E> E queuePeek(Queue<E> q, String sourceFile, int line) {
         Object lockToken = acquireShadow(q, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
-            return q.peek();
+            return pubObserveElement(q, q.peek(), false);
         } finally {
             releaseShadow(q, lockToken, sourceFile, line);
         }
@@ -814,6 +1116,7 @@ public final class RewindCollectionHooks {
         Object lockToken = acquireShadow(d, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
             d.addFirst(e);
+            pubAdded(d, e, true);
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -823,6 +1126,7 @@ public final class RewindCollectionHooks {
         Object lockToken = acquireShadow(d, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
             d.addLast(e);
+            pubAdded(d, e, true);
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -831,7 +1135,7 @@ public final class RewindCollectionHooks {
     public static <E> boolean dequeOfferFirst(Deque<E> d, E e, String sourceFile, int line) {
         Object lockToken = acquireShadow(d, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return d.offerFirst(e);
+            return pubAdded(d, e, d.offerFirst(e));
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -840,7 +1144,7 @@ public final class RewindCollectionHooks {
     public static <E> boolean dequeOfferLast(Deque<E> d, E e, String sourceFile, int line) {
         Object lockToken = acquireShadow(d, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return d.offerLast(e);
+            return pubAdded(d, e, d.offerLast(e));
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -849,7 +1153,7 @@ public final class RewindCollectionHooks {
     public static <E> E dequeRemoveFirst(Deque<E> d, String sourceFile, int line) {
         Object lockToken = acquireShadow(d, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return d.removeFirst();
+            return pubObserveElement(d, d.removeFirst(), true);
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -858,7 +1162,7 @@ public final class RewindCollectionHooks {
     public static <E> E dequeRemoveLast(Deque<E> d, String sourceFile, int line) {
         Object lockToken = acquireShadow(d, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return d.removeLast();
+            return pubObserveElement(d, d.removeLast(), true);
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -867,7 +1171,7 @@ public final class RewindCollectionHooks {
     public static <E> E dequePollFirst(Deque<E> d, String sourceFile, int line) {
         Object lockToken = acquireShadow(d, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return d.pollFirst();
+            return pubObserveElement(d, d.pollFirst(), true);
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -876,7 +1180,7 @@ public final class RewindCollectionHooks {
     public static <E> E dequePollLast(Deque<E> d, String sourceFile, int line) {
         Object lockToken = acquireShadow(d, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return d.pollLast();
+            return pubObserveElement(d, d.pollLast(), true);
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -885,7 +1189,7 @@ public final class RewindCollectionHooks {
     public static <E> E dequeGetFirst(Deque<E> d, String sourceFile, int line) {
         Object lockToken = acquireShadow(d, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
-            return d.getFirst();
+            return pubObserveElement(d, d.getFirst(), false);
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -894,7 +1198,7 @@ public final class RewindCollectionHooks {
     public static <E> E dequeGetLast(Deque<E> d, String sourceFile, int line) {
         Object lockToken = acquireShadow(d, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
-            return d.getLast();
+            return pubObserveElement(d, d.getLast(), false);
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -903,7 +1207,7 @@ public final class RewindCollectionHooks {
     public static <E> E dequePeekFirst(Deque<E> d, String sourceFile, int line) {
         Object lockToken = acquireShadow(d, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
-            return d.peekFirst();
+            return pubObserveElement(d, d.peekFirst(), false);
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -912,7 +1216,7 @@ public final class RewindCollectionHooks {
     public static <E> E dequePeekLast(Deque<E> d, String sourceFile, int line) {
         Object lockToken = acquireShadow(d, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
-            return d.peekLast();
+            return pubObserveElement(d, d.peekLast(), false);
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -922,7 +1226,7 @@ public final class RewindCollectionHooks {
             Deque<?> d, Object o, String sourceFile, int line) {
         Object lockToken = acquireShadow(d, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return d.removeFirstOccurrence(o);
+            return pubRemoved(d, o, d.removeFirstOccurrence(o));
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -932,7 +1236,7 @@ public final class RewindCollectionHooks {
             Deque<?> d, Object o, String sourceFile, int line) {
         Object lockToken = acquireShadow(d, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return d.removeLastOccurrence(o);
+            return pubRemoved(d, o, d.removeLastOccurrence(o));
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -942,6 +1246,7 @@ public final class RewindCollectionHooks {
         Object lockToken = acquireShadow(d, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
             d.push(e);
+            pubAdded(d, e, true);
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -950,7 +1255,7 @@ public final class RewindCollectionHooks {
     public static <E> E dequePop(Deque<E> d, String sourceFile, int line) {
         Object lockToken = acquireShadow(d, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return d.pop();
+            return pubObserveElement(d, d.pop(), true);
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
         }
@@ -960,6 +1265,7 @@ public final class RewindCollectionHooks {
             Deque<E> d, String sourceFile, int line) {
         Object lockToken = acquireShadow(d, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
+            pubObserveAll(d);
             return d.descendingIterator();
         } finally {
             releaseShadow(d, lockToken, sourceFile, line);
@@ -1187,7 +1493,7 @@ public final class RewindCollectionHooks {
             CopyOnWriteArrayList<E> list, E e, String sourceFile, int line) {
         Object lockToken = acquireShadow(list, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return list.addIfAbsent(e);
+            return pubAdded(list, e, list.addIfAbsent(e));
         } finally {
             releaseShadow(list, lockToken, sourceFile, line);
         }
@@ -1195,9 +1501,12 @@ public final class RewindCollectionHooks {
 
     public static <E> int cowAddAllAbsent(
             CopyOnWriteArrayList<E> list, Collection<? extends E> c, String sourceFile, int line) {
+        List<Object> slots = pubElementSlots(list, c);
         Object lockToken = acquireShadow(list, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return list.addAllAbsent(c);
+            int added = list.addAllAbsent(c);
+            if (added > 0) pubPublishAll(list, slots);
+            return added;
         } finally {
             releaseShadow(list, lockToken, sourceFile, line);
         }
@@ -1239,9 +1548,12 @@ public final class RewindCollectionHooks {
 
     public static boolean mapContainsKey(Map<?, ?> map, Object key, String sourceFile, int line) {
         RewindHooks.recordMapCta(map, key, false, sourceFile, line);
+        Object slot = pubMapSlot(map, key);
         Object lockToken = acquireShadow(map, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
-            return map.containsKey(key);
+            boolean present = map.containsKey(key);
+            if (present) pubObserve(map, slot, false);
+            return present;
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1258,9 +1570,12 @@ public final class RewindCollectionHooks {
 
     public static <V> V mapGet(Map<?, V> map, Object key, String sourceFile, int line) {
         RewindHooks.recordMapCta(map, key, false, sourceFile, line);
+        Object slot = pubMapSlot(map, key);
         Object lockToken = acquireShadow(map, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
-            return map.get(key);
+            V value = map.get(key);
+            if (value != null) pubObserve(map, slot, false);
+            return value;
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1269,9 +1584,13 @@ public final class RewindCollectionHooks {
     public static <K, V> V mapPut(
             Map<K, V> map, K key, V value, String sourceFile, int line) {
         RewindHooks.recordMapCta(map, key, true, sourceFile, line);
+        Object slot = pubMapSlot(map, key);
         Object lockToken = acquireShadow(map, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return map.put(key, value);
+            V prev = map.put(key, value);
+            if (prev != null) pubObserve(map, slot, false);
+            pubPublish(map, slot);
+            return prev;
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1279,9 +1598,12 @@ public final class RewindCollectionHooks {
 
     public static <V> V mapRemove(Map<?, V> map, Object key, String sourceFile, int line) {
         RewindHooks.recordMapCta(map, key, true, sourceFile, line);
+        Object slot = pubMapSlot(map, key);
         Object lockToken = acquireShadow(map, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return map.remove(key);
+            V removed = map.remove(key);
+            if (removed != null) pubObserve(map, slot, true);
+            return removed;
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1289,9 +1611,11 @@ public final class RewindCollectionHooks {
 
     public static <K, V> void mapPutAll(
             Map<K, V> map, Map<? extends K, ? extends V> m, String sourceFile, int line) {
+        List<Object> slots = pubMapSlots(map, m);
         Object lockToken = acquireShadow(map, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
             map.putAll(m);
+            pubPublishAll(map, slots);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1301,6 +1625,7 @@ public final class RewindCollectionHooks {
         Object lockToken = acquireShadow(map, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
             map.clear();
+            pubClear(map);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1312,10 +1637,13 @@ public final class RewindCollectionHooks {
         try {
             set = map.keySet();
             registerAlias(set, map);
+            pubRegisterView(set, map);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
-        return RewindHooks.wrapMapKeySetIfShuffle(map, set);
+        Set<K> view = RewindHooks.wrapMapKeySetIfShuffle(map, set);
+        pubRegisterView(view, map);
+        return view;
     }
 
     public static <K, V> Collection<V> mapValues(Map<K, V> map, String sourceFile, int line) {
@@ -1324,10 +1652,13 @@ public final class RewindCollectionHooks {
         try {
             values = map.values();
             registerAlias(values, map);
+            pubRegisterView(values, map);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
-        return RewindHooks.wrapMapValuesIfShuffle(map, values);
+        Collection<V> view = RewindHooks.wrapMapValuesIfShuffle(map, values);
+        pubRegisterView(view, map);
+        return view;
     }
 
     public static <K, V> Set<Map.Entry<K, V>> mapEntrySet(
@@ -1337,10 +1668,13 @@ public final class RewindCollectionHooks {
         try {
             set = map.entrySet();
             registerAlias(set, map);
+            pubRegisterView(set, map);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
-        return RewindHooks.wrapMapEntrySetIfShuffle(map, set);
+        Set<Map.Entry<K, V>> view = RewindHooks.wrapMapEntrySetIfShuffle(map, set);
+        pubRegisterView(view, map);
+        return view;
     }
 
     public static boolean mapEquals(Map<?, ?> map, Object o, String sourceFile, int line) {
@@ -1363,9 +1697,12 @@ public final class RewindCollectionHooks {
 
     public static <K, V> V mapGetOrDefault(
             Map<K, V> map, Object key, V defaultValue, String sourceFile, int line) {
+        Object slot = pubMapSlot(map, key);
         Object lockToken = acquireShadow(map, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
-            return map.getOrDefault(key, defaultValue);
+            V value = map.getOrDefault(key, defaultValue);
+            if (value != null && value != defaultValue) pubObserve(map, slot, false);
+            return value;
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1379,6 +1716,7 @@ public final class RewindCollectionHooks {
         }
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
+            pubObserveAll(map);
             RewindHooks.runMapForEachBody(map, action);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
@@ -1390,7 +1728,9 @@ public final class RewindCollectionHooks {
             String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
+            pubObserveAll(map);
             map.replaceAll(function);
+            pubRepublishAll(map);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1398,9 +1738,16 @@ public final class RewindCollectionHooks {
 
     public static <K, V> V mapPutIfAbsent(
             Map<K, V> map, K key, V value, String sourceFile, int line) {
+        Object slot = pubMapSlot(map, key);
         Object lockToken = acquireShadow(map, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return map.putIfAbsent(key, value);
+            V existing = map.putIfAbsent(key, value);
+            if (existing != null) {
+                pubObserve(map, slot, false);
+            } else {
+                pubPublish(map, slot);
+            }
+            return existing;
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1409,9 +1756,12 @@ public final class RewindCollectionHooks {
     public static boolean mapRemove(
             Map<?, ?> map, Object key, Object value, String sourceFile, int line) {
         RewindHooks.recordMapCta(map, key, true, sourceFile, line);
+        Object slot = pubMapSlot(map, key);
         Object lockToken = acquireShadow(map, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return map.remove(key, value);
+            boolean removed = map.remove(key, value);
+            if (removed) pubObserve(map, slot, true);
+            return removed;
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1420,9 +1770,15 @@ public final class RewindCollectionHooks {
     public static <K, V> boolean mapReplace(
             Map<K, V> map, K key, V oldValue, V newValue, String sourceFile, int line) {
         RewindHooks.recordMapCta(map, key, true, sourceFile, line);
+        Object slot = pubMapSlot(map, key);
         Object lockToken = acquireShadow(map, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return map.replace(key, oldValue, newValue);
+            boolean replaced = map.replace(key, oldValue, newValue);
+            if (replaced) {
+                pubObserve(map, slot, false);
+                pubPublish(map, slot);
+            }
+            return replaced;
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1431,9 +1787,15 @@ public final class RewindCollectionHooks {
     public static <K, V> V mapReplace(
             Map<K, V> map, K key, V value, String sourceFile, int line) {
         RewindHooks.recordMapCta(map, key, true, sourceFile, line);
+        Object slot = pubMapSlot(map, key);
         Object lockToken = acquireShadow(map, LockMode.CONDITIONAL_CHM_MUTATE, sourceFile, line);
         try {
-            return map.replace(key, value);
+            V prev = map.replace(key, value);
+            if (prev != null) {
+                pubObserve(map, slot, false);
+                pubPublish(map, slot);
+            }
+            return prev;
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1442,9 +1804,23 @@ public final class RewindCollectionHooks {
     public static <K, V> V mapComputeIfAbsent(
             Map<K, V> map, K key, Function<? super K, ? extends V> mappingFunction,
             String sourceFile, int line) {
+        Object slot = mappingFunction != null ? pubMapSlot(map, key) : null;
+        boolean[] stored = new boolean[1];
+        Function<? super K, ? extends V> fn = slot == null ? mappingFunction : (K k) -> {
+            stored[0] = true;
+            return mappingFunction.apply(k);
+        };
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.computeIfAbsent(key, mappingFunction);
+            V value = map.computeIfAbsent(key, fn);
+            if (value != null) {
+                if (stored[0]) {
+                    pubPublish(map, slot);
+                } else {
+                    pubObserve(map, slot, false);
+                }
+            }
+            return value;
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1453,9 +1829,22 @@ public final class RewindCollectionHooks {
     public static <K, V> V mapComputeIfPresent(
             Map<K, V> map, K key, BiFunction<? super K, ? super V, ? extends V> remappingFunction,
             String sourceFile, int line) {
+        Object slot = remappingFunction != null ? pubMapSlot(map, key) : null;
+        boolean[] present = new boolean[1];
+        BiFunction<? super K, ? super V, ? extends V> fn = slot == null ? remappingFunction : (K k, V old) -> {
+            present[0] = true;
+            pubObserve(map, slot, false);
+            return remappingFunction.apply(k, old);
+        };
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.computeIfPresent(key, remappingFunction);
+            V value = map.computeIfPresent(key, fn);
+            if (value != null) {
+                pubPublish(map, slot);
+            } else if (present[0]) {
+                pubObserve(map, slot, true);
+            }
+            return value;
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1464,9 +1853,24 @@ public final class RewindCollectionHooks {
     public static <K, V> V mapCompute(
             Map<K, V> map, K key, BiFunction<? super K, ? super V, ? extends V> remappingFunction,
             String sourceFile, int line) {
+        Object slot = remappingFunction != null ? pubMapSlot(map, key) : null;
+        boolean[] present = new boolean[1];
+        BiFunction<? super K, ? super V, ? extends V> fn = slot == null ? remappingFunction : (K k, V old) -> {
+            if (old != null) {
+                present[0] = true;
+                pubObserve(map, slot, false);
+            }
+            return remappingFunction.apply(k, old);
+        };
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.compute(key, remappingFunction);
+            V value = map.compute(key, fn);
+            if (value != null) {
+                pubPublish(map, slot);
+            } else if (present[0]) {
+                pubObserve(map, slot, true);
+            }
+            return value;
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1476,9 +1880,22 @@ public final class RewindCollectionHooks {
             Map<K, V> map, K key, V value,
             BiFunction<? super V, ? super V, ? extends V> remappingFunction,
             String sourceFile, int line) {
+        Object slot = remappingFunction != null && value != null ? pubMapSlot(map, key) : null;
+        boolean[] present = new boolean[1];
+        BiFunction<? super V, ? super V, ? extends V> fn = slot == null ? remappingFunction : (V old, V given) -> {
+            present[0] = true;
+            pubObserve(map, slot, false);
+            return remappingFunction.apply(old, given);
+        };
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.merge(key, value, remappingFunction);
+            V merged = map.merge(key, value, fn);
+            if (merged != null) {
+                pubPublish(map, slot);
+            } else if (present[0]) {
+                pubObserve(map, slot, true);
+            }
+            return merged;
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -1999,7 +2416,7 @@ public final class RewindCollectionHooks {
             BiConsumer<? super K, ? super V> action, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            map.forEach(chmThreshold(parallelismThreshold), action);
+            map.forEach(chmBulk(map, parallelismThreshold), action);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2011,7 +2428,7 @@ public final class RewindCollectionHooks {
             Consumer<? super U> action, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            map.forEach(chmThreshold(parallelismThreshold), transformer, action);
+            map.forEach(chmBulk(map, parallelismThreshold), transformer, action);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2023,7 +2440,7 @@ public final class RewindCollectionHooks {
             String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.search(chmThreshold(parallelismThreshold), searchFunction);
+            return map.search(chmBulk(map, parallelismThreshold), searchFunction);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2036,7 +2453,7 @@ public final class RewindCollectionHooks {
             String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduce(chmThreshold(parallelismThreshold), transformer, reducer);
+            return map.reduce(chmBulk(map, parallelismThreshold), transformer, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2048,7 +2465,7 @@ public final class RewindCollectionHooks {
             double basis, DoubleBinaryOperator reducer, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceToDouble(chmThreshold(parallelismThreshold), transformer, basis, reducer);
+            return map.reduceToDouble(chmBulk(map, parallelismThreshold), transformer, basis, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2060,7 +2477,7 @@ public final class RewindCollectionHooks {
             long basis, LongBinaryOperator reducer, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceToLong(chmThreshold(parallelismThreshold), transformer, basis, reducer);
+            return map.reduceToLong(chmBulk(map, parallelismThreshold), transformer, basis, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2072,7 +2489,7 @@ public final class RewindCollectionHooks {
             int basis, IntBinaryOperator reducer, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceToInt(chmThreshold(parallelismThreshold), transformer, basis, reducer);
+            return map.reduceToInt(chmBulk(map, parallelismThreshold), transformer, basis, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2083,7 +2500,7 @@ public final class RewindCollectionHooks {
             Consumer<? super K> action, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            map.forEachKey(chmThreshold(parallelismThreshold), action);
+            map.forEachKey(chmBulk(map, parallelismThreshold), action);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2095,7 +2512,7 @@ public final class RewindCollectionHooks {
             Consumer<? super U> action, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            map.forEachKey(chmThreshold(parallelismThreshold), transformer, action);
+            map.forEachKey(chmBulk(map, parallelismThreshold), transformer, action);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2106,7 +2523,7 @@ public final class RewindCollectionHooks {
             Function<? super K, ? extends U> searchFunction, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.searchKeys(chmThreshold(parallelismThreshold), searchFunction);
+            return map.searchKeys(chmBulk(map, parallelismThreshold), searchFunction);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2117,7 +2534,7 @@ public final class RewindCollectionHooks {
             BiFunction<? super K, ? super K, ? extends K> reducer, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceKeys(chmThreshold(parallelismThreshold), reducer);
+            return map.reduceKeys(chmBulk(map, parallelismThreshold), reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2130,7 +2547,7 @@ public final class RewindCollectionHooks {
             String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceKeys(chmThreshold(parallelismThreshold), transformer, reducer);
+            return map.reduceKeys(chmBulk(map, parallelismThreshold), transformer, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2142,7 +2559,7 @@ public final class RewindCollectionHooks {
             double basis, DoubleBinaryOperator reducer, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceKeysToDouble(chmThreshold(parallelismThreshold), transformer, basis, reducer);
+            return map.reduceKeysToDouble(chmBulk(map, parallelismThreshold), transformer, basis, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2154,7 +2571,7 @@ public final class RewindCollectionHooks {
             long basis, LongBinaryOperator reducer, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceKeysToLong(chmThreshold(parallelismThreshold), transformer, basis, reducer);
+            return map.reduceKeysToLong(chmBulk(map, parallelismThreshold), transformer, basis, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2166,7 +2583,7 @@ public final class RewindCollectionHooks {
             int basis, IntBinaryOperator reducer, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceKeysToInt(chmThreshold(parallelismThreshold), transformer, basis, reducer);
+            return map.reduceKeysToInt(chmBulk(map, parallelismThreshold), transformer, basis, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2177,7 +2594,7 @@ public final class RewindCollectionHooks {
             Consumer<? super V> action, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            map.forEachValue(chmThreshold(parallelismThreshold), action);
+            map.forEachValue(chmBulk(map, parallelismThreshold), action);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2189,7 +2606,7 @@ public final class RewindCollectionHooks {
             Consumer<? super U> action, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            map.forEachValue(chmThreshold(parallelismThreshold), transformer, action);
+            map.forEachValue(chmBulk(map, parallelismThreshold), transformer, action);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2200,7 +2617,7 @@ public final class RewindCollectionHooks {
             Function<? super V, ? extends U> searchFunction, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.searchValues(chmThreshold(parallelismThreshold), searchFunction);
+            return map.searchValues(chmBulk(map, parallelismThreshold), searchFunction);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2211,7 +2628,7 @@ public final class RewindCollectionHooks {
             BiFunction<? super V, ? super V, ? extends V> reducer, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceValues(chmThreshold(parallelismThreshold), reducer);
+            return map.reduceValues(chmBulk(map, parallelismThreshold), reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2224,7 +2641,7 @@ public final class RewindCollectionHooks {
             String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceValues(chmThreshold(parallelismThreshold), transformer, reducer);
+            return map.reduceValues(chmBulk(map, parallelismThreshold), transformer, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2236,7 +2653,7 @@ public final class RewindCollectionHooks {
             double basis, DoubleBinaryOperator reducer, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceValuesToDouble(chmThreshold(parallelismThreshold), transformer, basis, reducer);
+            return map.reduceValuesToDouble(chmBulk(map, parallelismThreshold), transformer, basis, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2248,7 +2665,7 @@ public final class RewindCollectionHooks {
             long basis, LongBinaryOperator reducer, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceValuesToLong(chmThreshold(parallelismThreshold), transformer, basis, reducer);
+            return map.reduceValuesToLong(chmBulk(map, parallelismThreshold), transformer, basis, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2260,7 +2677,7 @@ public final class RewindCollectionHooks {
             int basis, IntBinaryOperator reducer, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceValuesToInt(chmThreshold(parallelismThreshold), transformer, basis, reducer);
+            return map.reduceValuesToInt(chmBulk(map, parallelismThreshold), transformer, basis, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2271,7 +2688,7 @@ public final class RewindCollectionHooks {
             Consumer<? super Map.Entry<K, V>> action, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            map.forEachEntry(chmThreshold(parallelismThreshold), action);
+            map.forEachEntry(chmBulk(map, parallelismThreshold), action);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2283,7 +2700,7 @@ public final class RewindCollectionHooks {
             Consumer<? super U> action, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            map.forEachEntry(chmThreshold(parallelismThreshold), transformer, action);
+            map.forEachEntry(chmBulk(map, parallelismThreshold), transformer, action);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2294,7 +2711,7 @@ public final class RewindCollectionHooks {
             Function<Map.Entry<K, V>, ? extends U> searchFunction, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.searchEntries(chmThreshold(parallelismThreshold), searchFunction);
+            return map.searchEntries(chmBulk(map, parallelismThreshold), searchFunction);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2306,7 +2723,7 @@ public final class RewindCollectionHooks {
             String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceEntries(chmThreshold(parallelismThreshold), reducer);
+            return map.reduceEntries(chmBulk(map, parallelismThreshold), reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2319,7 +2736,7 @@ public final class RewindCollectionHooks {
             String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceEntries(chmThreshold(parallelismThreshold), transformer, reducer);
+            return map.reduceEntries(chmBulk(map, parallelismThreshold), transformer, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2331,7 +2748,7 @@ public final class RewindCollectionHooks {
             double basis, DoubleBinaryOperator reducer, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceEntriesToDouble(chmThreshold(parallelismThreshold), transformer, basis, reducer);
+            return map.reduceEntriesToDouble(chmBulk(map, parallelismThreshold), transformer, basis, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2343,7 +2760,7 @@ public final class RewindCollectionHooks {
             long basis, LongBinaryOperator reducer, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceEntriesToLong(chmThreshold(parallelismThreshold), transformer, basis, reducer);
+            return map.reduceEntriesToLong(chmBulk(map, parallelismThreshold), transformer, basis, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }
@@ -2355,7 +2772,7 @@ public final class RewindCollectionHooks {
             int basis, IntBinaryOperator reducer, String sourceFile, int line) {
         Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
-            return map.reduceEntriesToInt(chmThreshold(parallelismThreshold), transformer, basis, reducer);
+            return map.reduceEntriesToInt(chmBulk(map, parallelismThreshold), transformer, basis, reducer);
         } finally {
             releaseShadow(map, lockToken, sourceFile, line);
         }

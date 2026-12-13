@@ -38,6 +38,19 @@ impl WorkerAdapter for EnvOverlayAdapter<'_> {
     fn build_server_command(&self, _req: &RunRequest) -> Result<Option<WorkerCommand>> {
         Ok(None)
     }
+
+    fn launch_fingerprint(&self, req: &RunRequest) -> String {
+        let overlay = crate::runner::worker_command_fingerprint(
+            &WorkerCommand {
+                program: String::new(),
+                args: Vec::new(),
+                env: self.env_overrides.clone(),
+                cwd: None,
+            },
+            &[],
+        );
+        format!("{}+overlay:{overlay}", self.inner.launch_fingerprint(req))
+    }
 }
 
 /// A unique sleep or timed-wait site discovered in a canonical event trace.

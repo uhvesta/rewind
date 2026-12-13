@@ -124,6 +124,10 @@ pub fn execute_bisect_parallel_with_backend(
     args: &BisectParallelArgs,
     backend: &(dyn CliBackend + Sync),
 ) -> Result<BisectParallelExecution> {
+    rewind_cli_common::cli::validate_cli_strategy(
+        args.strategy,
+        args.perturbations.target_bci_set.as_deref(),
+    )?;
     if args.tests.is_empty() {
         bail!("bisect-parallel requires at least one test in <TESTS>");
     }
@@ -527,6 +531,7 @@ mod tests {
                 valid_completion: None,
                 first_blocker: None,
                 fault_telemetry: None,
+                instrumentation_gaps: None,
             };
             fs::write(
                 run_dir.join(".worker_result.json"),

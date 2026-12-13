@@ -37,11 +37,7 @@ public final class RewindJUnit4Rule implements TestRule {
     }
 
     private static boolean isRewindEnabled() {
-        if (Boolean.parseBoolean(System.getProperty("rewind.active", "false"))) {
-            return true;
-        }
-        String env = System.getenv("REWIND_ACTIVE");
-        return "true".equalsIgnoreCase(env) || "1".equals(env);
+        return dev.rewind.rt.RewindAutoSession.isActivationRequested();
     }
 
     private static long parseSeedsCount() {

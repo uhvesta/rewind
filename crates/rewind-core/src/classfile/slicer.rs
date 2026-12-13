@@ -51,13 +51,168 @@ pub enum BreakpointRole {
 }
 
 impl BreakpointRole {
-    fn as_upper_str(self) -> &'static str {
+    /// Every role, in wire order. The agent's `RewindSurgicalStrategy.Role.parse` must accept
+    /// each `as_upper_str` value (pinned by `SurgicalTargetSpecParseTest.RUST_ROLES`).
+    pub const ALL: [BreakpointRole; 3] = [
+        BreakpointRole::WindowOpenAfter,
+        BreakpointRole::WindowCloseBefore,
+        BreakpointRole::ConflictWrite,
+    ];
+
+    pub fn as_upper_str(self) -> &'static str {
         match self {
             BreakpointRole::WindowOpenAfter => "WINDOW_OPEN_AFTER",
             BreakpointRole::WindowCloseBefore => "WINDOW_CLOSE_BEFORE",
             BreakpointRole::ConflictWrite => "CONFLICT_WRITE",
         }
     }
+
+    /// Same spellings the agent accepts: upper/lower case, `-` or `_`, or role code 0/1/2.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().replace('-', "_").as_str() {
+            "WINDOW_OPEN_AFTER" | "0" => Some(BreakpointRole::WindowOpenAfter),
+            "WINDOW_CLOSE_BEFORE" | "1" => Some(BreakpointRole::WindowCloseBefore),
+            "CONFLICT_WRITE" | "2" => Some(BreakpointRole::ConflictWrite),
+            _ => None,
+        }
+    }
+}
+
+impl SurgicalBreakpoint {
+    /// JVM internal class name (`a/b/C`), as the agent normalizes it.
+    fn internal_class_name(&self) -> String {
+        self.class_name
+            .trim()
+            .replace('.', "/")
+            .trim_start_matches('/')
+            .to_string()
+    }
+
+    /// `a/b/C#method#desc@bci:ROLE`: identical to the agent's `TargetBci.key`, which is the
+    /// site key the transformer emits at surgical points and the scheduler matches conflict
+    /// sites against.
+    pub fn site_key(&self) -> String {
+        format!(
+            "{}#{}#{}@{}:{}",
+            self.internal_class_name(),
+            self.method_name.trim(),
+            self.descriptor.trim(),
+            self.bci,
+            self.role.as_upper_str()
+        )
+    }
+}
+
+fn validated_breakpoint(
+    token: &str,
+    class_name: Option<String>,
+    method_name: Option<String>,
+    descriptor: Option<String>,
+    bci: Option<u64>,
+    role: Option<&str>,
+    line: Option<u16>,
+    field_ref: Option<String>,
+) -> Result<SurgicalBreakpoint> {
+    let nonblank = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let class_name = nonblank(class_name)
+        .ok_or_else(|| anyhow::anyhow!("missing class name in breakpoint `{token}`"))?;
+    let method_name = nonblank(method_name)
+        .ok_or_else(|| anyhow::anyhow!("missing method name in breakpoint `{token}`"))?;
+    let descriptor = nonblank(descriptor)
+        .filter(|d| d.starts_with('('))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing or invalid method descriptor (e.g. `(I)V`) in breakpoint `{token}`"
+            )
+        })?;
+    let bci = bci
+        .and_then(|b| u32::try_from(b).ok())
+        .ok_or_else(|| anyhow::anyhow!("missing or invalid bci in breakpoint `{token}`"))?;
+    let raw_role = role.ok_or_else(|| anyhow::anyhow!("missing role in breakpoint `{token}`"))?;
+    let role = BreakpointRole::parse(raw_role).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown role `{raw_role}` in breakpoint `{token}` (expected one of {})",
+            BreakpointRole::ALL.map(BreakpointRole::as_upper_str).join(", ")
+        )
+    })?;
+    Ok(SurgicalBreakpoint {
+        class_name,
+        method_name,
+        descriptor,
+        bci,
+        role,
+        line,
+        field_ref,
+    })
+}
+
+fn breakpoint_from_json(idx: usize, v: &serde_json::Value) -> Result<SurgicalBreakpoint> {
+    let token = v.to_string();
+    let obj = v
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("breakpoint #{idx} is not a JSON object: `{token}`"))?;
+    let get_str = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(|x| x.as_str()))
+            .map(str::to_string)
+    };
+    let bci = match obj.get("bci") {
+        Some(serde_json::Value::Number(n)) => n.as_u64(),
+        Some(serde_json::Value::String(s)) => s.trim().parse().ok(),
+        _ => None,
+    };
+    let role_code;
+    let role = match obj.get("role") {
+        Some(serde_json::Value::String(s)) => Some(s.as_str()),
+        Some(serde_json::Value::Number(n)) => {
+            role_code = n.to_string();
+            Some(role_code.as_str())
+        }
+        _ => None,
+    };
+    validated_breakpoint(
+        &token,
+        get_str(&["className", "class", "owner"]),
+        get_str(&["methodName", "method"]),
+        get_str(&["descriptor", "desc", "methodDesc"]),
+        bci,
+        role,
+        obj.get("line")
+            .and_then(|x| x.as_u64())
+            .and_then(|l| u16::try_from(l).ok()),
+        get_str(&["fieldRef"]),
+    )
+    .with_context(|| format!("breakpoint #{idx}"))
+}
+
+/// Compact token `Class#method#desc@bci:ROLE` (canonical) or `Class#method:desc@bci:ROLE`.
+fn breakpoint_from_compact(token: &str) -> Result<SurgicalBreakpoint> {
+    let (before_role, role) = token
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow::anyhow!("missing `:ROLE` in breakpoint `{token}`"))?;
+    let (sig, bci) = before_role
+        .rsplit_once('@')
+        .ok_or_else(|| anyhow::anyhow!("missing `@bci` in breakpoint `{token}`"))?;
+    let (class_name, rest) = sig
+        .split_once('#')
+        .ok_or_else(|| anyhow::anyhow!("missing `Class#method` in breakpoint `{token}`"))?;
+    let (method, desc) = if let Some((m, d)) = rest.split_once('#') {
+        (m, Some(d))
+    } else if let Some(i) = rest.find(":(") {
+        (&rest[..i], Some(&rest[i + 1..]))
+    } else {
+        (rest, None)
+    };
+    validated_breakpoint(
+        token,
+        Some(class_name.to_string()),
+        Some(method.to_string()),
+        desc.map(str::to_string),
+        bci.trim().parse().ok(),
+        Some(role),
+        None,
+        None,
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -81,32 +236,110 @@ pub struct TargetBciSet {
 }
 
 impl TargetBciSet {
+    /// Breakpoints sorted and de-duplicated by their site key, so every input spelling of
+    /// the same set yields the same conflict sites and wire form.
+    fn canonical_breakpoints(&self) -> Vec<(String, &SurgicalBreakpoint)> {
+        let mut keyed: Vec<(String, &SurgicalBreakpoint)> =
+            self.breakpoints.iter().map(|bp| (bp.site_key(), bp)).collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        keyed.dedup_by(|a, b| a.0 == b.0);
+        keyed
+    }
+
+    /// Conflict sites in the agent's site-key format (`Class#method#desc@bci:ROLE`).
     pub fn to_conflict_sites(&self) -> Vec<String> {
-        self.breakpoints
-            .iter()
-            .map(|bp| {
+        self.canonical_breakpoints()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    /// Canonical single-line JSON array handed to the JVM (`-Drewind.targetBciSet=`): only
+    /// the fields the agent's parser reads, internal class names, sorted, fixed key order.
+    pub fn to_canonical_wire(&self) -> String {
+        let js = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+        let items: Vec<String> = self
+            .canonical_breakpoints()
+            .into_iter()
+            .map(|(_, bp)| {
                 format!(
-                    "{}#{}:{}@{}:{}",
-                    bp.class_name,
-                    bp.method_name,
-                    bp.descriptor,
+                    "{{\"className\":{},\"methodName\":{},\"descriptor\":{},\"bci\":{},\"role\":\"{}\"}}",
+                    js(bp.internal_class_name().as_str()),
+                    js(bp.method_name.trim()),
+                    js(bp.descriptor.trim()),
                     bp.bci,
                     bp.role.as_upper_str()
                 )
             })
-            .collect()
+            .collect();
+        format!("[{}]", items.join(","))
     }
 
+    /// Resolve a `--target-bci-set` value: a path to a `slice-crash --output-bci-set` file,
+    /// an inline JSON object (`{"breakpoints":[...]}`), an inline JSON array of breakpoints,
+    /// or a comma-separated compact list (`Class#method#desc@bci:ROLE`). Every breakpoint is
+    /// validated (class, method, descriptor, bci, known role); an empty set is an error.
     pub fn from_path_or_json(spec: &str) -> Result<Self> {
         let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("--target-bci-set is empty");
+        }
         let path = Path::new(trimmed);
-        let json_str = if path.is_file() {
-            fs::read_to_string(path)
-                .with_context(|| format!("failed to read TargetBciSet JSON from {trimmed}"))?
+        let (content, origin) = if path.is_file() {
+            let text = fs::read_to_string(path)
+                .with_context(|| format!("failed to read target-bci-set file '{trimmed}'"))?;
+            (text, format!("file '{trimmed}'"))
+        } else if trimmed.starts_with('[') || trimmed.starts_with('{') {
+            (trimmed.to_string(), "inline JSON".to_string())
+        } else if !trimmed.contains('#') {
+            anyhow::bail!(
+                "--target-bci-set '{trimmed}' is neither a readable file nor a breakpoint spec (`Class#method#desc@bci:ROLE`)"
+            );
         } else {
-            trimmed.to_string()
+            (trimmed.to_string(), "compact list".to_string())
         };
-        serde_json::from_str(&json_str).context("failed to parse TargetBciSet JSON")
+        Self::parse_content(content.trim())
+            .with_context(|| format!("invalid --target-bci-set ({origin})"))
+    }
+
+    fn parse_content(content: &str) -> Result<Self> {
+        let mut set = TargetBciSet::default();
+        if content.starts_with('{') || content.starts_with('[') {
+            let value: serde_json::Value =
+                serde_json::from_str(content).context("malformed JSON")?;
+            let list = match &value {
+                serde_json::Value::Array(list) => list,
+                serde_json::Value::Object(obj) => {
+                    let strings = |key: &str| -> Vec<String> {
+                        obj.get(key)
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|s| s.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    set.causal_shared_reads = strings("causalSharedReads");
+                    set.causal_mutators = strings("causalMutators");
+                    obj.get("breakpoints")
+                        .and_then(|b| b.as_array())
+                        .ok_or_else(|| anyhow::anyhow!("JSON object has no \"breakpoints\" array"))?
+                }
+                _ => anyhow::bail!("expected a JSON object or array"),
+            };
+            for (idx, item) in list.iter().enumerate() {
+                set.breakpoints.push(breakpoint_from_json(idx, item)?);
+            }
+        } else {
+            for token in content.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                set.breakpoints.push(breakpoint_from_compact(token)?);
+            }
+        }
+        if set.breakpoints.is_empty() {
+            anyhow::bail!("contains no breakpoints; nothing to arm");
+        }
+        Ok(set)
     }
 }
 
@@ -2636,7 +2869,7 @@ Caused by: org.opentest4j.AssertionFailedError: expected: <10> but was: <7>
         let sites = set.to_conflict_sites();
         assert_eq!(
             sites,
-            vec!["com.example.Foo#bar:()V@4:WINDOW_OPEN_AFTER".to_string()]
+            vec!["com/example/Foo#bar#()V@4:WINDOW_OPEN_AFTER".to_string()]
         );
 
         let json = serde_json::to_string(&set).unwrap();
@@ -2648,6 +2881,77 @@ Caused by: org.opentest4j.AssertionFailedError: expected: <10> but was: <7>
             TargetBciSet::from_path_or_json(tmp.path().to_str().unwrap()).unwrap(),
             set
         );
+    }
+
+    /// Verbatim `slice-crash --output-bci-set` output from the PREEMPT seedflake corpus;
+    /// the agent-side `SurgicalTargetSpecParseTest` parses the same text and pins the same
+    /// canonical wire string.
+    const SLICE_CRASH_OUTPUT: &str = r#"{
+  "breakpoints": [
+    {
+      "className": "seed.bad.JsonLike",
+      "methodName": "reflect",
+      "descriptor": "(Ljava/lang/Object;)Ljava/lang/String;",
+      "bci": 78,
+      "role": "WINDOW_CLOSE_BEFORE",
+      "line": 11,
+      "fieldRef": null
+    }
+  ],
+  "causalSharedReads": [],
+  "causalMutators": []
+}"#;
+    const CANONICAL_WIRE: &str = r#"[{"className":"seed/bad/JsonLike","methodName":"reflect","descriptor":"(Ljava/lang/Object;)Ljava/lang/String;","bci":78,"role":"WINDOW_CLOSE_BEFORE"}]"#;
+
+    #[test]
+    fn slicer_target_bci_canonical_wire_is_exact_and_input_form_independent() {
+        let from_inline_object = TargetBciSet::from_path_or_json(SLICE_CRASH_OUTPUT).unwrap();
+        assert_eq!(from_inline_object.to_canonical_wire(), CANONICAL_WIRE);
+        assert_eq!(
+            from_inline_object.to_conflict_sites(),
+            vec!["seed/bad/JsonLike#reflect#(Ljava/lang/Object;)Ljava/lang/String;@78:WINDOW_CLOSE_BEFORE"]
+        );
+
+        let tmp = NamedTempFile::new().unwrap();
+        fs::write(tmp.path(), SLICE_CRASH_OUTPUT).unwrap();
+        let spellings = [
+            tmp.path().to_str().unwrap().to_string(),
+            CANONICAL_WIRE.to_string(),
+            r#"[{"class":"seed/bad/JsonLike","method":"reflect","desc":"(Ljava/lang/Object;)Ljava/lang/String;","bci":"78","role":1}]"#.to_string(),
+            "seed.bad.JsonLike#reflect#(Ljava/lang/Object;)Ljava/lang/String;@78:WINDOW_CLOSE_BEFORE".to_string(),
+            " seed.bad.JsonLike#reflect:(Ljava/lang/Object;)Ljava/lang/String;@78:window-close-before, ".to_string(),
+        ];
+        for spec in &spellings {
+            let set = TargetBciSet::from_path_or_json(spec).unwrap();
+            assert_eq!(set.to_canonical_wire(), CANONICAL_WIRE, "spec: {spec}");
+            assert_eq!(
+                set.to_conflict_sites(),
+                from_inline_object.to_conflict_sites(),
+                "spec: {spec}"
+            );
+        }
+
+        // Every role the Rust side can emit round-trips through `parse`.
+        for role in BreakpointRole::ALL {
+            assert_eq!(BreakpointRole::parse(role.as_upper_str()), Some(role));
+        }
+    }
+
+    #[test]
+    fn slicer_target_bci_rejects_invalid_specs_naming_the_token() {
+        let cases: &[(&str, &str)] = &[
+            ("a.B#m#()V@3:WINDOW_SIDEWAYS", "WINDOW_SIDEWAYS"),
+            ("a.B#m@3:CONFLICT_WRITE", "descriptor"),
+            ("a.B#m#()V@x:CONFLICT_WRITE", "bci"),
+            (r#"{"causalMutators":[]}"#, "breakpoints"),
+            (r#"{"breakpoints":[]}"#, "no breakpoints"),
+            ("/definitely/missing/target-bci.json", "neither a readable file"),
+            ("", "empty"),
+        ];
+        for (spec, needle) in cases {
+            let err = format!("{:#}", TargetBciSet::from_path_or_json(spec).unwrap_err());
+            assert!(err.contains(needle), "spec `{spec}`: {err}");
+        }
     }
 
     #[test]

@@ -535,7 +535,8 @@ pub fn cluster_runs(
             OutcomeClass::HarnessError
             | OutcomeClass::InstrumentationAbort
             | OutcomeClass::EnvironmentFailure
-            | OutcomeClass::TargetNotReached => {
+            | OutcomeClass::TargetNotReached
+            | OutcomeClass::StepBudgetExhausted => {
                 continue;
             }
             OutcomeClass::TargetFailure => {

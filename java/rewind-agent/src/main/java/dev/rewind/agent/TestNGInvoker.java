@@ -513,6 +513,7 @@ final class TestNGInvoker {
         @Override
         public void onTestSuccess(ITestResult result) {
             executedOrSkipped.incrementAndGet();
+            TestRunCounts.executed();
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
                 sched.markAssertionEntry(resolveTestId(result), null);
@@ -522,6 +523,7 @@ final class TestNGInvoker {
         @Override
         public void onTestFailure(ITestResult result) {
             executedOrSkipped.incrementAndGet();
+            TestRunCounts.executed();
             PendingLeak current = pendingLeak.get();
             if (current != null) {
                 current.hadFailure = true;
@@ -532,16 +534,19 @@ final class TestNGInvoker {
         @Override
         public void onTestSkipped(ITestResult result) {
             executedOrSkipped.incrementAndGet();
+            TestRunCounts.skipped();
         }
 
         @Override
         public void onTestFailedButWithinSuccessPercentage(ITestResult result) {
             executedOrSkipped.incrementAndGet();
+            TestRunCounts.executed();
         }
 
         @Override
         public void onTestFailedWithTimeout(ITestResult result) {
             executedOrSkipped.incrementAndGet();
+            TestRunCounts.executed();
             PendingLeak current = pendingLeak.get();
             if (current != null) {
                 current.hadFailure = true;

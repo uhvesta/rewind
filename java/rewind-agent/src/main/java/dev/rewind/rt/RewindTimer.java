@@ -22,7 +22,8 @@ public class RewindTimer extends Timer {
     static final int STATE_EXECUTED = 2;
     static final int STATE_CANCELLED = 3;
 
-    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
+    // A2:JMM-11: no HB through the bookkeeping lock; schedule -> run travels through RewindExecutor's queue.
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final List<TimerEntry> entries = new ArrayList<>();
     private final RewindExecutor executor;
     private volatile boolean cancelled = false;

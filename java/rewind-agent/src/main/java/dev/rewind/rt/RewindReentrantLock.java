@@ -27,8 +27,13 @@ public class RewindReentrantLock extends ReentrantLock {
         this(fair, false);
     }
 
+    /**
+     * Internal (runtime bookkeeping) locks default to NO happens-before transfer (A2:JMM-11): a primitive
+     * built on one must model the edges its JDK contract promises explicitly via
+     * {@link RewindScheduler#snapshotAndBumpHbClock()} / {@link RewindScheduler#mergeHbClock(long[])}.
+     */
     RewindReentrantLock(boolean fair, boolean internal) {
-        this(fair, internal, true);
+        this(fair, internal, !internal);
     }
 
     RewindReentrantLock(boolean fair, boolean internal, boolean transferHb) {
@@ -50,78 +55,185 @@ public class RewindReentrantLock extends ReentrantLock {
         return null;
     }
 
+    // F-RTSOUND-03 (A2:WARM-06): the session whose virtual lock table manages this lock. A hold taken there stays
+    // virtual until it is released, even after that session aborts or finishes: unlock, hold queries and
+    // Condition calls are answered from that table instead of the AQS superclass the thread never acquired.
+    private volatile RewindScheduler virtualSession;
+
+    private RewindScheduler managedSched() {
+        RewindScheduler sched = activeManagedSched();
+        if (sched != null && virtualSession != sched) {
+            virtualSession = sched;
+        }
+        return sched;
+    }
+
+    /** Outside a live managed session: virtual holds the current thread still has on this lock. */
+    private int detachedHoldCount() {
+        RewindScheduler prev = virtualSession;
+        return prev != null ? prev.detachedLockHoldCount(this) : 0;
+    }
+
+    /**
+     * Acquire path outside a live managed session. A managed thread of an aborted session unwinds with
+     * RewindAbortError, like every other hook. Once the managing session is aborted or finished, a thread that
+     * still holds the lock virtually re-enters that hold (returns 1), and anyone else waits until no live thread
+     * holds it virtually (timeoutNs: -1 forever, 0 no wait), then returns 0 to take the real lock, or -1 on
+     * timeout. Unmanaged threads of a live session keep plain JDK semantics (returns 0).
+     */
+    private int detachedAcquire(long timeoutNs, boolean interruptible) throws InterruptedException {
+        RewindScheduler cur = RewindScheduler.current();
+        if (cur != null) {
+            cur.checkAbortedForManagedThread();
+        }
+        RewindScheduler prev = virtualSession;
+        if (prev == null || !prev.isAbortedOrFinished()) {
+            return 0;
+        }
+        if (prev.reenterDetachedLockHold(this)) {
+            return 1;
+        }
+        long deadline = timeoutNs > 0L ? System.nanoTime() + timeoutNs : 0L;
+        boolean interrupted = false;
+        try {
+            while (prev.isDetachedLockHeldByOther(this)) {
+                if (timeoutNs == 0L) {
+                    return -1;
+                }
+                if (Thread.interrupted()) {
+                    if (interruptible) {
+                        throw new InterruptedException();
+                    }
+                    interrupted = true;
+                }
+                long parkNs = 1_000_000L;
+                if (timeoutNs > 0L) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0L) {
+                        return -1;
+                    }
+                    parkNs = Math.min(parkNs, remaining);
+                }
+                java.util.concurrent.locks.LockSupport.parkNanos(this, parkNs);
+            }
+            return 0;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private int detachedAcquireUninterruptibly(long timeoutNs) {
+        try {
+            return detachedAcquire(timeoutNs, false);
+        } catch (InterruptedException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    /** Condition.await outside a live session: never wait on AQS state while the lock is held virtually. */
+    void checkDetachedAwait() {
+        RewindScheduler cur = RewindScheduler.current();
+        if (cur != null) {
+            cur.checkAbortedForManagedThread();
+        }
+        if (detachedHoldCount() > 0) {
+            throw new RewindAbortError("aborted",
+                    "Condition.await on a lock still held virtually from an ended Rewind session");
+        }
+    }
+
     @Override
     public void lock() {
-        RewindScheduler sched = activeManagedSched();
+        RewindScheduler sched = managedSched();
         if (sched != null) {
             sched.lockAcquire(this, fair, false, -1L, callerLoc());
-        } else {
+        } else if (detachedAcquireUninterruptibly(-1L) != 1) {
             super.lock();
         }
     }
 
     @Override
     public void lockInterruptibly() throws InterruptedException {
-        RewindScheduler sched = activeManagedSched();
+        RewindScheduler sched = managedSched();
         if (sched != null) {
             sched.lockAcquireInterruptibly(this, fair, callerLoc());
-        } else {
+        } else if (detachedAcquire(-1L, true) != 1) {
             super.lockInterruptibly();
         }
     }
 
     @Override
     public boolean tryLock() {
-        RewindScheduler sched = activeManagedSched();
+        RewindScheduler sched = managedSched();
         if (sched != null) {
             return sched.tryLock(this, fair, 0L, callerLoc());
+        }
+        int detached = detachedAcquireUninterruptibly(0L);
+        if (detached != 0) {
+            return detached > 0;
         }
         return super.tryLock();
     }
 
     @Override
     public boolean tryLock(long timeout, TimeUnit unit) throws InterruptedException {
-        RewindScheduler sched = activeManagedSched();
+        RewindScheduler sched = managedSched();
+        long ns = Math.max(0L, unit.toNanos(timeout));
         if (sched != null) {
-            long ns = Math.max(0L, unit.toNanos(timeout));
             return sched.tryLockInterruptibly(this, fair, ns, callerLoc());
         }
-        return super.tryLock(timeout, unit);
+        long start = System.nanoTime();
+        int detached = detachedAcquire(ns, true);
+        if (detached != 0) {
+            return detached > 0;
+        }
+        return super.tryLock(Math.max(0L, ns - (System.nanoTime() - start)), TimeUnit.NANOSECONDS);
     }
 
     @Override
     public void unlock() {
-        RewindScheduler sched = activeManagedSched();
+        RewindScheduler sched = managedSched();
         if (sched != null) {
             sched.lockRelease(this, callerLoc());
-        } else {
-            super.unlock();
+            return;
         }
+        RewindScheduler prev = virtualSession;
+        if (prev != null && prev.releaseDetachedLockHold(this)) {
+            return;
+        }
+        super.unlock();
     }
 
     @Override
     public boolean isHeldByCurrentThread() {
-        RewindScheduler sched = activeManagedSched();
+        RewindScheduler sched = managedSched();
         if (sched != null) {
             return sched.isLockHeldByCurrentThread(this);
         }
-        return super.isHeldByCurrentThread();
+        return detachedHoldCount() > 0 || super.isHeldByCurrentThread();
     }
 
     @Override
     public int getHoldCount() {
-        RewindScheduler sched = activeManagedSched();
+        RewindScheduler sched = managedSched();
         if (sched != null) {
             return sched.getLockHoldCount(this);
         }
-        return super.getHoldCount();
+        int detached = detachedHoldCount();
+        return detached > 0 ? detached : super.getHoldCount();
     }
 
     @Override
     public boolean isLocked() {
-        RewindScheduler sched = activeManagedSched();
+        RewindScheduler sched = managedSched();
         if (sched != null) {
             return sched.isLocked(this);
+        }
+        RewindScheduler prev = virtualSession;
+        if (prev != null && (prev.detachedLockHoldCount(this) > 0 || prev.isDetachedLockHeldByOther(this))) {
+            return true;
         }
         return super.isLocked();
     }
@@ -176,6 +288,9 @@ public class RewindReentrantLock extends ReentrantLock {
         if (sched != null) {
             return sched.hasConditionWaiters(this, rc);
         }
+        if (detachedHoldCount() > 0) {
+            return false;
+        }
         return super.hasWaiters(rc.fallback);
     }
 
@@ -186,6 +301,9 @@ public class RewindReentrantLock extends ReentrantLock {
         if (sched != null) {
             return sched.getConditionWaitQueueLength(this, rc);
         }
+        if (detachedHoldCount() > 0) {
+            return 0;
+        }
         return super.getWaitQueueLength(rc.fallback);
     }
 
@@ -195,6 +313,9 @@ public class RewindReentrantLock extends ReentrantLock {
         RewindScheduler sched = activeManagedSched();
         if (sched != null) {
             return sched.getConditionWaitingThreads(this, rc);
+        }
+        if (detachedHoldCount() > 0) {
+            return java.util.Collections.emptyList();
         }
         return super.getWaitingThreads(rc.fallback);
     }
@@ -232,6 +353,7 @@ public class RewindReentrantLock extends ReentrantLock {
         public void await() throws InterruptedException {
             RewindScheduler sched = activeSched();
             if (sched == null) {
+                lock.checkDetachedAwait();
                 fallback.await();
                 return;
             }
@@ -243,6 +365,7 @@ public class RewindReentrantLock extends ReentrantLock {
         public void awaitUninterruptibly() {
             RewindScheduler sched = activeSched();
             if (sched == null) {
+                lock.checkDetachedAwait();
                 fallback.awaitUninterruptibly();
                 return;
             }
@@ -257,6 +380,7 @@ public class RewindReentrantLock extends ReentrantLock {
         public long awaitNanos(long nanosTimeout) throws InterruptedException {
             RewindScheduler sched = activeSched();
             if (sched == null) {
+                lock.checkDetachedAwait();
                 return fallback.awaitNanos(nanosTimeout);
             }
             if (Thread.interrupted()) throw new InterruptedException();
@@ -278,6 +402,7 @@ public class RewindReentrantLock extends ReentrantLock {
         public boolean await(long time, TimeUnit unit) throws InterruptedException {
             RewindScheduler sched = activeSched();
             if (sched == null) {
+                lock.checkDetachedAwait();
                 return fallback.await(time, unit);
             }
             if (Thread.interrupted()) throw new InterruptedException();
@@ -289,6 +414,7 @@ public class RewindReentrantLock extends ReentrantLock {
         public boolean awaitUntil(Date deadline) throws InterruptedException {
             RewindScheduler sched = activeSched();
             if (sched == null) {
+                lock.checkDetachedAwait();
                 return fallback.awaitUntil(deadline);
             }
             if (Thread.interrupted()) throw new InterruptedException();
@@ -301,7 +427,11 @@ public class RewindReentrantLock extends ReentrantLock {
         public void signal() {
             RewindScheduler sched = activeSched();
             if (sched == null) {
-                fallback.signal();
+                // Held virtually after the session: there are no virtual waiters left to wake, and the AQS
+                // condition requires an AQS hold this thread does not have.
+                if (lock.detachedHoldCount() == 0) {
+                    fallback.signal();
+                }
                 return;
             }
             sched.conditionSignal(this, false, callerLoc());
@@ -311,7 +441,9 @@ public class RewindReentrantLock extends ReentrantLock {
         public void signalAll() {
             RewindScheduler sched = activeSched();
             if (sched == null) {
-                fallback.signalAll();
+                if (lock.detachedHoldCount() == 0) {
+                    fallback.signalAll();
+                }
                 return;
             }
             sched.conditionSignal(this, true, callerLoc());

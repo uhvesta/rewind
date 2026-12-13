@@ -858,7 +858,8 @@ pub fn execute_guided_check_with_config(
             OutcomeClass::HarnessError
             | OutcomeClass::EnvironmentFailure
             | OutcomeClass::InstrumentationAbort
-            | OutcomeClass::TargetNotReached => {}
+            | OutcomeClass::TargetNotReached
+            | OutcomeClass::StepBudgetExhausted => {}
         }
     }
 

@@ -1011,6 +1011,118 @@ fn candidate_in_dep_set(candidate: &str, deps: &BTreeSet<String>) -> bool {
     deps.iter().any(|d| d.starts_with(&inner_prefix))
 }
 
+fn path_file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Returns `true` if `path` is a build or dependency manifest. Coverage does not model the
+/// build, so a change here can affect any test regardless of coverage data.
+pub fn is_build_manifest_path(path: &str) -> bool {
+    let norm = normalize_path(path);
+    let name = path_file_name(&norm);
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        name,
+        "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+            | "gradle.properties"
+            | "gradle-wrapper.properties"
+            | "BUILD"
+            | "BUILD.bazel"
+            | "MODULE.bazel"
+            | "WORKSPACE"
+            | "WORKSPACE.bazel"
+            | "Cargo.toml"
+            | "Cargo.lock"
+            | "pyproject.toml"
+            | "uv.lock"
+            | "poetry.lock"
+            | "Pipfile"
+            | "Pipfile.lock"
+            | "setup.py"
+            | "setup.cfg"
+            | "package.json"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "yarn.lock"
+            | "pnpm-lock.yaml"
+    ) || name.ends_with(".bzl")
+        || name.ends_with(".versions.toml")
+        || (lower.starts_with("requirements") && lower.ends_with(".txt"))
+}
+
+/// Returns `true` if `path` is documentation, licence, or repo metadata that cannot affect
+/// test execution. Anything under a source/test/resource directory is never inert (a `.txt`
+/// or `.md` there may be a test input), nor are CI workflows or build manifests.
+pub fn is_inert_path(path: &str) -> bool {
+    let norm = normalize_path(path);
+    if norm.is_empty() || is_build_manifest_path(&norm) {
+        return false;
+    }
+    let components: Vec<&str> = norm.split('/').collect();
+    let (dirs, name) = components.split_at(components.len() - 1);
+    let name = name[0];
+    if dirs.iter().any(|d| {
+        matches!(
+            *d,
+            "src" | "test" | "tests" | "testdata" | "test-data" | "resources" | "fixtures"
+        )
+    }) {
+        return false;
+    }
+    if norm.starts_with(".github/workflows/") {
+        return false;
+    }
+    if matches!(dirs.first(), Some(&"docs") | Some(&"doc")) {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    if [
+        "LICENSE",
+        "NOTICE",
+        "CHANGELOG",
+        "CONTRIBUTING",
+        "AUTHORS",
+        "CODEOWNERS",
+        ".GITIGNORE",
+        ".GITATTRIBUTES",
+        ".EDITORCONFIG",
+    ]
+    .iter()
+    .any(|p| upper.starts_with(p))
+    {
+        return true;
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "md" | "markdown"
+                | "txt"
+                | "adoc"
+                | "rst"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "svg"
+                | "ico"
+        ),
+        _ => false,
+    }
+}
+
+/// Returns `true` if the diff is non-empty and every changed path (including rename sources)
+/// is inert per [`is_inert_path`].
+fn diff_is_inert(diff: &DiffSummary) -> bool {
+    !diff.files.is_empty()
+        && diff.files.iter().all(|f| {
+            is_inert_path(&f.path) && f.old_path.as_deref().map(is_inert_path).unwrap_or(true)
+        })
+}
+
 /// Classifies a single test failure using DeFlaker-style diff, coverage, stack, and flake-axis signals.
 pub fn classify_failure(
     diff: &DiffSummary,
@@ -1115,6 +1227,14 @@ pub fn classify_failure(
     let has_coverage_data = !coverage.covered_files.is_empty()
         || !coverage.dependent_classes.is_empty()
         || !coverage.transitive_deps.is_empty();
+    let mut changed_manifests: Vec<&str> = Vec::new();
+    for f in &diff.files {
+        for p in std::iter::once(f.path.as_str()).chain(f.old_path.as_deref()) {
+            if is_build_manifest_path(p) && !changed_manifests.contains(&p) {
+                changed_manifests.push(p);
+            }
+        }
+    }
 
     let (classification, confidence, rationale) = if has_direct_overlap {
         let conf = if has_line_overlap && direct_stack_hit {
@@ -1153,6 +1273,35 @@ pub fn classify_failure(
                 ),
             )
         }
+    } else if !changed_manifests.is_empty() {
+        (
+            DiffClassification::NeedsVerification,
+            0.55,
+            format!(
+                "build/dependency manifest changed ({}): can affect any test; verify on base commit",
+                changed_manifests.join(", ")
+            ),
+        )
+    } else if diff_is_inert(diff) {
+        (
+            DiffClassification::PreExistingFlake,
+            0.95,
+            format!(
+                "diff changes only documentation/metadata files ({}): cannot affect test execution",
+                diff.changed_paths().join(", ")
+            ),
+        )
+    } else if let (Some(axis), false) = (effective_flake_axis, has_coverage_data) {
+        (
+            DiffClassification::NeedsVerification,
+            0.50,
+            format!(
+                "flake axis {:?} shows the failure is nondeterministic, but without coverage or \
+                 dependency data it does not show the diff did not introduce it; supply --coverage \
+                 or reproduce the failing seed on the base commit",
+                axis
+            ),
+        )
     } else if let Some(axis) = effective_flake_axis {
         let conf = if observed_flake_axis.is_some() {
             0.92
@@ -1605,5 +1754,171 @@ diff --git a/src/main/kotlin/com/acme/Repo.kt b/src/main/kotlin/com/acme/Repo.kt
         assert_eq!(verdicts[1].classification, DiffClassification::PreExistingFlake);
         assert_eq!(verdicts[2].test_id, "T3");
         assert_eq!(verdicts[2].classification, DiffClassification::NeedsVerification);
+    }
+
+    fn diff_of_paths(paths: &[&str]) -> DiffSummary {
+        DiffSummary {
+            files: paths
+                .iter()
+                .map(|p| ChangedFileDiff {
+                    path: p.to_string(),
+                    old_path: None,
+                    is_new_file: false,
+                    is_deleted: false,
+                    added_lines: vec![LineRange::new(40, 44)],
+                    removed_lines: vec![],
+                    touched_symbols: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    fn unrelated_coverage(test_id: &str) -> TestCoverageProfile {
+        let mut cov = TestCoverageProfile {
+            test_id: test_id.to_string(),
+            ..Default::default()
+        };
+        cov.covered_files.insert(
+            "src/main/java/com/acme/Unrelated.java".to_string(),
+            vec![LineRange::new(1, 20)],
+        );
+        cov
+    }
+
+    #[test]
+    fn classify_flake_axis_without_coverage_needs_verification() {
+        // Regression for F-PREEMPT-09: a flake axis alone is no evidence the test does not
+        // execute the changed code.
+        let diff = diff_of_paths(&["src/main/java/com/acme/Clock.java"]);
+        let cov = TestCoverageProfile {
+            test_id: "com.acme.OrderTest#testPay".to_string(),
+            ..Default::default()
+        };
+        let frames = vec!["com.acme.OrderService.pay(OrderService.java:42)".to_string()];
+        let verdict =
+            classify_failure(&diff, &cov, &frames, Some(FlakeAxis::ThreadOrAsyncScheduleRace));
+        assert_eq!(verdict.classification, DiffClassification::NeedsVerification);
+        assert!((verdict.confidence - 0.50).abs() < f64::EPSILON);
+        assert!(verdict.rationale.contains("--coverage"));
+        assert!(verdict.rationale.contains("base commit"));
+
+        // Known (profile) axis without coverage data behaves the same.
+        let cov_known = TestCoverageProfile {
+            test_id: "com.acme.OrderTest#testPay".to_string(),
+            known_flake_axis: Some(FlakeAxis::TestOrderPollution),
+            ..Default::default()
+        };
+        let verdict = classify_failure(&diff, &cov_known, &[], None);
+        assert_eq!(verdict.classification, DiffClassification::NeedsVerification);
+        assert!((verdict.confidence - 0.50).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn classify_flake_axis_with_coverage_no_overlap_is_pre_existing_flake() {
+        let diff = diff_of_paths(&["src/main/java/com/acme/Clock.java"]);
+        let cov = unrelated_coverage("com.acme.OrderTest#testPay");
+        let verdict =
+            classify_failure(&diff, &cov, &[], Some(FlakeAxis::ThreadOrAsyncScheduleRace));
+        assert_eq!(verdict.classification, DiffClassification::PreExistingFlake);
+        assert!((verdict.confidence - 0.92).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn classify_readme_only_diff_is_pre_existing_flake_with_and_without_axis() {
+        let diff = diff_of_paths(&["README.md", "docs/guide/setup.adoc", "LICENSE"]);
+        let cov = TestCoverageProfile {
+            test_id: "com.acme.OrderTest#testPay".to_string(),
+            ..Default::default()
+        };
+        let frames = vec!["com.acme.OrderTest.testPay(OrderTest.java:12)".to_string()];
+        for axis in [None, Some(FlakeAxis::ThreadOrAsyncScheduleRace)] {
+            let verdict = classify_failure(&diff, &cov, &frames, axis);
+            assert_eq!(verdict.classification, DiffClassification::PreExistingFlake);
+            assert!((verdict.confidence - 0.95).abs() < f64::EPSILON);
+            assert!(verdict.rationale.contains("README.md"));
+            assert!(verdict.rationale.contains("cannot affect test execution"));
+        }
+    }
+
+    #[test]
+    fn inert_path_rules() {
+        for p in [
+            "README.md",
+            "CHANGELOG",
+            "LICENSE-APACHE",
+            "NOTICE.txt",
+            ".gitignore",
+            ".github/CODEOWNERS",
+            ".github/ISSUE_TEMPLATE/bug.md",
+            "docs/index.html",
+            "doc/arch.png",
+            "a/README.rst",
+        ] {
+            assert!(is_inert_path(p), "{p} should be inert");
+        }
+        for p in [
+            "src/test/resources/orders.json",
+            "src/test/resources/expected.txt",
+            "src/main/resources/messages.md",
+            "module/src/main/resources/banner.txt",
+            "tests/data/golden.txt",
+            ".github/workflows/ci.yml",
+            "requirements-dev.txt",
+            "pom.xml",
+            "gradle/libs.versions.toml",
+            "src/main/java/com/acme/Clock.java",
+            "Makefile",
+            "",
+        ] {
+            assert!(!is_inert_path(p), "{p} should not be inert");
+        }
+        // Empty diff is not inert (keeps the missing-data behaviour).
+        assert!(!diff_is_inert(&DiffSummary::default()));
+        // Rename from code into docs is not inert.
+        let mut renamed = diff_of_paths(&["docs/Old.md"]);
+        renamed.files[0].old_path = Some("src/main/java/com/acme/Old.java".to_string());
+        assert!(!diff_is_inert(&renamed));
+    }
+
+    #[test]
+    fn classify_test_resource_diff_is_not_inert() {
+        let diff = diff_of_paths(&["src/test/resources/orders.json"]);
+        let cov = TestCoverageProfile {
+            test_id: "com.acme.OrderTest#testPay".to_string(),
+            ..Default::default()
+        };
+        let verdict = classify_failure(&diff, &cov, &[], None);
+        assert_eq!(verdict.classification, DiffClassification::NeedsVerification);
+        assert!((verdict.confidence - 0.30).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn classify_build_manifest_only_diff_needs_verification_even_with_coverage() {
+        let diff = diff_of_paths(&["pom.xml"]);
+        let cov = unrelated_coverage("com.acme.OrderTest#testPay");
+        let verdict =
+            classify_failure(&diff, &cov, &[], Some(FlakeAxis::ThreadOrAsyncScheduleRace));
+        assert_eq!(verdict.classification, DiffClassification::NeedsVerification);
+        assert!((verdict.confidence - 0.55).abs() < f64::EPSILON);
+        assert!(verdict.rationale.contains("build/dependency manifest changed (pom.xml)"));
+        // Manifest plus docs is still a manifest change, never inert.
+        let diff = diff_of_paths(&["README.md", "gradle/libs.versions.toml"]);
+        let verdict = classify_failure(&diff, &cov, &[], None);
+        assert_eq!(verdict.classification, DiffClassification::NeedsVerification);
+        assert!((verdict.confidence - 0.55).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn classify_mixed_readme_and_code_with_stack_hit_is_likely_regression() {
+        let diff = diff_of_paths(&["README.md", "src/main/java/com/acme/OrderService.java"]);
+        let cov = TestCoverageProfile {
+            test_id: "com.acme.OrderTest#testPay".to_string(),
+            ..Default::default()
+        };
+        let frames = vec!["com.acme.OrderService.pay(OrderService.java:42)".to_string()];
+        let verdict =
+            classify_failure(&diff, &cov, &frames, Some(FlakeAxis::ThreadOrAsyncScheduleRace));
+        assert_eq!(verdict.classification, DiffClassification::LikelyRegression);
+        assert!((verdict.confidence - 0.90).abs() < f64::EPSILON);
     }
 }

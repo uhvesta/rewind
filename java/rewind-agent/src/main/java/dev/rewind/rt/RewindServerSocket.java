@@ -4,7 +4,9 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.SocketAddress;
+import java.net.SocketException;
 
 /**
  * ServerSocket subclass that routes constructor binds through {@link RewindHooks#serverSocketCtorBind},
@@ -90,6 +92,38 @@ public class RewindServerSocket extends ServerSocket {
             super.close();
         } finally {
             RewindHooks.onServerSocketClosed(phys);
+            RewindIoReactor.onListenerClosed(this);
         }
+    }
+
+    /** Cooperative accept through {@link RewindIoReactor} (NET D-01); accepted sockets are {@link RewindSocket}s. */
+    @Override
+    public Socket accept() throws IOException {
+        return acceptAt("");
+    }
+
+    Socket acceptAt(String loc) throws IOException {
+        if (isClosed()) {
+            throw new SocketException("Socket is closed");
+        }
+        if (!isBound()) {
+            throw new SocketException("Socket is not bound yet");
+        }
+        return RewindIoReactor.accept(this, this::rawAccept, loc);
+    }
+
+    Socket rawAccept() throws IOException {
+        RewindSocket s = new RewindSocket();
+        try {
+            implAccept(s);
+        } catch (IOException | RuntimeException | Error e) {
+            try {
+                s.close();
+            } catch (IOException sup) {
+                e.addSuppressed(sup);
+            }
+            throw e;
+        }
+        return s;
     }
 }

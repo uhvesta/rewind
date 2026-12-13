@@ -1,3 +1,7 @@
+/// Gradle failure parsing shared by `diagnose` and `why-failed` (deepest concrete cause,
+/// console failure blocks, compiler errors, worker exits).
+pub mod failure;
+
 use crate::prng::SplitMix64;
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -10,6 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -40,6 +45,28 @@ pub struct GradleCheckBuildParams {
     pub targeted: bool,
 }
 
+/// How check-build provides the task-order plugin and treats stale outputs. The default injects
+/// the rewind init script found by [`resolve_rewind_gradle_init_script`] when the build does not
+/// apply `dev.rewind.jvm`, and cleans outputs left by earlier seeds. Deserializes from the same
+/// arguments object as [`GradleCheckBuildParams`] (MCP).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct CheckBuildOptions {
+    /// Explicit rewind init script (`rewind-init.gradle.kts`) injected with `-I` so the build
+    /// records `task-order.txt` without applying `dev.rewind.jvm` itself.
+    #[serde(default)]
+    pub init_script: Option<String>,
+    /// Never inject a rewind init script (rely on the build applying `dev.rewind.jvm`).
+    #[serde(default)]
+    pub no_init_script: bool,
+    /// Init script used only when neither `init_script`, the build itself, nor
+    /// [`resolve_rewind_gradle_init_script`] provides the plugin (the CLI extracts its embedded copy).
+    #[serde(skip)]
+    pub init_script_fallback: Option<String>,
+    /// Keep outputs left by earlier seeds (do not pass `-Prewind.cleanStaleOutputs=true`).
+    #[serde(default)]
+    pub keep_stale_outputs: bool,
+}
+
 impl Default for GradleCheckBuildParams {
     fn default() -> Self {
         Self {
@@ -64,12 +91,20 @@ fn default_seeds() -> u64 {
     10
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct ConflictingTaskPair {
     pub earlier_in_pass: String,
     pub later_in_pass: String,
     pub pass_count: usize,
     pub fail_count: usize,
+    /// Paths both tasks touch, from the plugin's overlap audit (`hermeticity-report.json`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared_paths: Vec<String>,
+    /// Overlap kind from that audit, e.g. `write_write_overlap`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlap_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlap_remediation: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -105,6 +140,88 @@ pub struct GradleCheckBuildReport {
     pub first_passing: Option<GradlePassingSummary>,
     pub conflicting_task_pairs: Vec<ConflictingTaskPair>,
     pub diagnosis: String,
+    /// Machine-readable verdict; `not_verified` and `harness_error` mean nothing was verified.
+    pub status: CheckBuildStatus,
+    /// True iff at least one seed recorded a task order (`task-order.txt`).
+    pub task_order_verified: bool,
+    /// Where the task-order plugin came from: `build`, `init_script:<path>`, or `none`.
+    pub plugin_source: String,
+    /// Run without the rewind init script and `-Prewind.*` properties, made when every seed
+    /// failed without recording a task order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_run: Option<GradleControlRun>,
+    /// Largest number of stale declared outputs the plugin deleted before one seed
+    /// (`# rewind cleanedStaleOutputs=<n>` in `task-order.txt`); `None` when no seed reported it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_outputs_cleaned: Option<u64>,
+    /// Requested `output_files` that no passing seed produced (nothing was compared for them).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_outputs: Vec<String>,
+    /// Content-level explanation of each output path that had more than one variant.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub output_diffs: Vec<OutputDiffExplanation>,
+}
+
+/// Why two saved variants of one `output_files` path differ (from `artifact_diff`).
+#[derive(Clone, Debug, Serialize)]
+pub struct OutputDiffExplanation {
+    pub path: String,
+    /// Saved copy of the first variant (under `<project>/.rewind/check-build/variants/`).
+    pub variant_a: String,
+    /// Saved copy of the first variant that differs from `variant_a`.
+    pub variant_b: String,
+    pub seeds_a: Vec<u64>,
+    pub seeds_b: Vec<u64>,
+    /// True when two seeds with the identical task order produced different bytes for `path`.
+    pub same_order_differs: bool,
+    pub categories: Vec<String>,
+    pub entries: Vec<OutputDiffEntry>,
+    pub remediations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct OutputDiffEntry {
+    pub path: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckBuildStatus {
+    /// Every seed passed with a recorded task order and at most one output variant.
+    Clean,
+    /// Pass/fail or output variants separate along task order.
+    OrderDependent,
+    /// Outputs differ between seeds that ran the identical task order.
+    NondeterministicOutput,
+    /// Every seed failed (and, when a control run was made, the build fails without rewind too).
+    AllFailed,
+    /// No seed recorded a task order: no permutation was verified.
+    NotVerified,
+    /// The build passes without rewind but fails with the injected init script.
+    HarnessError,
+}
+
+impl CheckBuildStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::OrderDependent => "order_dependent",
+            Self::NondeterministicOutput => "nondeterministic_output",
+            Self::AllFailed => "all_failed",
+            Self::NotVerified => "not_verified",
+            Self::HarnessError => "harness_error",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GradleControlRun {
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error_excerpt: String,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +245,64 @@ pub fn parse_task_order_text(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Value of a `# rewind <key>=<value>` header token in `task-order.txt`, if present.
+pub fn parse_task_order_header_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines()
+        .map(str::trim)
+        .filter_map(|line| line.strip_prefix('#'))
+        .flat_map(str::split_whitespace)
+        .find_map(|tok| {
+            tok.strip_prefix(key)
+                .and_then(|rest| rest.strip_prefix('='))
+        })
+}
+
+/// `cleanedStaleOutputs` reported by the plugin when `-Prewind.cleanStaleOutputs=true` was honoured.
+pub fn parse_task_order_cleaned_stale_outputs(text: &str) -> Option<u64> {
+    parse_task_order_header_value(text, "cleanedStaleOutputs").and_then(|v| v.parse().ok())
+}
+
+/// Hash of a directory tree: sorted relative paths and file contents (no timestamps).
+fn hash_output_dir_tree(root: &Path) -> Result<String> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries =
+            fs::read_dir(&dir).with_context(|| format!("failed to list {}", dir.display()))?;
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                stack.push(path);
+            } else {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((rel, path));
+            }
+        }
+    }
+    files.sort();
+    let mut hasher = Sha256::new();
+    for (rel, path) in files {
+        let content = if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+            fs::read_link(&path)?.to_string_lossy().into_owned().into_bytes()
+        } else {
+            fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?
+        };
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(Sha256::digest(&content));
+        hasher.update(b"\n");
+    }
+    Ok(format!("sha256-tree:{}", hex::encode(hasher.finalize())))
+}
+
+/// Hash each requested output: `sha256:<hex>` for a file, `sha256-tree:<hex>` for a directory
+/// (an empty directory is a value), `missing` when the path does not exist.
 pub(crate) fn hash_output_files(project_dir: &Path, output_files: &[String]) -> Result<BTreeMap<String, String>> {
     let mut hashes = BTreeMap::new();
     for rel in output_files {
@@ -137,6 +312,8 @@ pub(crate) fn hash_output_files(project_dir: &Path, output_files: &[String]) -> 
                 fs::read(&p).with_context(|| format!("failed to read output file {}", p.display()))?;
             let digest = Sha256::digest(&bytes);
             format!("sha256:{}", hex::encode(digest))
+        } else if p.is_dir() {
+            hash_output_dir_tree(&p)?
         } else {
             "missing".to_string()
         };
@@ -161,10 +338,409 @@ pub(crate) fn build_error_excerpt(stdout: &[u8], stderr: &[u8]) -> String {
         &lines[..]
     };
     let joined = tail.join("\n");
-    if joined.len() > 2000 {
-        joined[joined.len() - 2000..].to_string()
+    tail_on_char_boundary(&joined, 2000).to_string()
+}
+
+/// Last `max_bytes` bytes of `s`, moved forward to the next UTF-8 character boundary.
+fn tail_on_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+const REWIND_INIT_SCRIPT_NAME: &str = "rewind-init.gradle.kts";
+
+/// Plugin jar locations `rewind-init.gradle.kts` tries, relative to its own directory.
+const INIT_SCRIPT_RELATIVE_PLUGIN_JARS: [&str; 3] = [
+    "../lib/rewind-gradle-plugin.jar",
+    "../libs/rewind-gradle-plugin-0.1.0.jar",
+    "../../../build/libs/rewind-gradle-plugin-0.1.0.jar",
+];
+
+/// Inputs of [`resolve_rewind_gradle_init_script_with`], normally read from the environment.
+#[derive(Clone, Debug, Default)]
+pub struct InitScriptLookupRoots {
+    /// `REWIND_GRADLE_INIT_SCRIPT`.
+    pub env_init_script: Option<PathBuf>,
+    /// `REWIND_HOME`.
+    pub rewind_home: Option<PathBuf>,
+    /// `HOME` (the `~/.rewind` install).
+    pub user_home: Option<PathBuf>,
+    /// The running executable.
+    pub current_exe: Option<PathBuf>,
+    /// `REWIND_PLUGIN_JAR`, which the init script honours before its relative lookups.
+    pub plugin_jar_env: Option<PathBuf>,
+}
+
+impl InitScriptLookupRoots {
+    pub fn from_env() -> Self {
+        let env_path = |key: &str| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            env_init_script: env_path("REWIND_GRADLE_INIT_SCRIPT"),
+            rewind_home: env_path("REWIND_HOME"),
+            user_home: env_path("HOME"),
+            current_exe: std::env::current_exe().ok(),
+            plugin_jar_env: env_path("REWIND_PLUGIN_JAR"),
+        }
+    }
+}
+
+/// The `dev.rewind.jvm` plugin jar that `script` (a `rewind-init.gradle.kts`) would load, if any.
+fn init_script_plugin_jar(script: &Path, roots: &InitScriptLookupRoots) -> Option<PathBuf> {
+    if let Some(jar) = roots.plugin_jar_env.as_ref().filter(|j| j.is_file()) {
+        return Some(jar.clone());
+    }
+    let dir = script.parent()?;
+    for rel in INIT_SCRIPT_RELATIVE_PLUGIN_JARS {
+        let jar = dir.join(rel);
+        if jar.is_file() {
+            return Some(jar);
+        }
+    }
+    let home = roots
+        .rewind_home
+        .clone()
+        .or_else(|| roots.user_home.as_ref().map(|h| h.join(".rewind")))?;
+    Some(home.join("lib/rewind-gradle-plugin.jar")).filter(|j| j.is_file())
+}
+
+/// Locate a `rewind-init.gradle.kts` whose plugin jar is present, in this order:
+/// `REWIND_GRADLE_INIT_SCRIPT`; `$REWIND_HOME/gradle/`; `~/.rewind/gradle/`; `<exe_dir>/../gradle/`;
+/// `<exe_dir>/gradle/`; a rewind source tree above the executable
+/// (`java/rewind-gradle-plugin/src/main/resources/`, jar in `java/rewind-gradle-plugin/build/libs/`).
+pub fn resolve_rewind_gradle_init_script() -> Option<PathBuf> {
+    resolve_rewind_gradle_init_script_with(&InitScriptLookupRoots::from_env()).0
+}
+
+/// Like [`resolve_rewind_gradle_init_script`] with explicit roots; also returns every
+/// candidate looked at, in order.
+pub fn resolve_rewind_gradle_init_script_with(
+    roots: &InitScriptLookupRoots,
+) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = &roots.env_init_script {
+        candidates.push(p.clone());
+    }
+    if let Some(h) = &roots.rewind_home {
+        candidates.push(h.join("gradle").join(REWIND_INIT_SCRIPT_NAME));
+    }
+    if let Some(h) = &roots.user_home {
+        candidates.push(h.join(".rewind/gradle").join(REWIND_INIT_SCRIPT_NAME));
+    }
+    if let Some(exe_dir) = roots.current_exe.as_deref().and_then(Path::parent) {
+        candidates.push(exe_dir.join("../gradle").join(REWIND_INIT_SCRIPT_NAME));
+        candidates.push(exe_dir.join("gradle").join(REWIND_INIT_SCRIPT_NAME));
+        for anc in exe_dir.ancestors().take(8) {
+            let src = anc
+                .join("java/rewind-gradle-plugin/src/main/resources")
+                .join(REWIND_INIT_SCRIPT_NAME);
+            if src.is_file() {
+                candidates.push(src);
+                break;
+            }
+        }
+    }
+    let found = candidates
+        .iter()
+        .find(|c| c.is_file() && init_script_plugin_jar(c, roots).is_some())
+        .map(|c| fs::canonicalize(c).unwrap_or_else(|_| c.clone()));
+    (found, candidates)
+}
+
+/// How check-build makes the task-order plugin (`dev.rewind.jvm`) present in the build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PluginProvision {
+    /// The build applies `dev.rewind.jvm` itself.
+    Build,
+    /// The user's `gradle_args` already pass a `rewind-init` script.
+    UserInitScript(PathBuf),
+    /// check-build adds `-I <script>`.
+    Injected(PathBuf),
+    /// Injection disabled (`no_init_script`).
+    Disabled,
+    /// No `settings.gradle[.kts]` / `build.gradle[.kts]` in the project directory: an init script
+    /// is only injected when asked for explicitly.
+    NotGradleProject,
+    /// No usable init script was found; the candidates looked at.
+    NotFound(Vec<PathBuf>),
+}
+
+impl PluginProvision {
+    fn source_label(&self) -> String {
+        match self {
+            Self::Build => "build".to_string(),
+            Self::UserInitScript(p) | Self::Injected(p) => format!("init_script:{}", p.display()),
+            Self::Disabled | Self::NotGradleProject | Self::NotFound(_) => "none".to_string(),
+        }
+    }
+}
+
+/// The `rewind-init` script named by `-I`/`--init-script` in user Gradle args, if any.
+fn user_rewind_init_script(gradle_args: &[String]) -> Option<PathBuf> {
+    let mut iter = gradle_args.iter();
+    while let Some(arg) = iter.next() {
+        let value = if arg == "-I" || arg == "--init-script" {
+            iter.next().map(String::as_str)
+        } else if let Some(v) = arg.strip_prefix("--init-script=") {
+            Some(v)
+        } else {
+            arg.strip_prefix("-I").filter(|v| !v.is_empty())
+        };
+        if let Some(v) = value {
+            let name = Path::new(v).file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.contains("rewind-init") {
+                return Some(PathBuf::from(v));
+            }
+        }
+    }
+    None
+}
+
+const PLUGIN_SCAN_FILE_CAP: usize = 200;
+const PLUGIN_SCAN_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn file_mentions_rewind_plugin(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= PLUGIN_SCAN_MAX_FILE_BYTES => {}
+        _ => return false,
+    }
+    fs::read_to_string(path).is_ok_and(|s| s.contains("dev.rewind.jvm"))
+}
+
+/// Bounded text scan for the literal `dev.rewind.jvm` in the build's root settings/build files,
+/// `gradle/libs.versions.toml`, first-level subproject build files, and `buildSrc/` / `build-logic/`.
+fn build_applies_rewind_plugin(project_dir: &Path) -> bool {
+    let build_files = [
+        "settings.gradle",
+        "settings.gradle.kts",
+        "build.gradle",
+        "build.gradle.kts",
+    ];
+    if build_files
+        .iter()
+        .chain(std::iter::once(&"gradle/libs.versions.toml"))
+        .any(|f| file_mentions_rewind_plugin(&project_dir.join(f)))
+    {
+        return true;
+    }
+    let mut scanned = 0usize;
+    if let Ok(entries) = fs::read_dir(project_dir) {
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                !n.starts_with('.') && n != "build" && n != "buildSrc" && n != "build-logic"
+            })
+            .map(|e| e.path())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            for f in ["build.gradle", "build.gradle.kts"] {
+                let p = dir.join(f);
+                if p.is_file() {
+                    scanned += 1;
+                    if file_mentions_rewind_plugin(&p) {
+                        return true;
+                    }
+                }
+            }
+            if scanned >= PLUGIN_SCAN_FILE_CAP {
+                break;
+            }
+        }
+    }
+    for logic in ["buildSrc", "build-logic"] {
+        let mut stack = vec![(project_dir.join(logic), 0usize)];
+        let mut files = 0usize;
+        while let Some((dir, depth)) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    if depth < 8 && !name.starts_with('.') && name != "build" {
+                        stack.push((path, depth + 1));
+                    }
+                } else if ft.is_file()
+                    && [".gradle", ".kts", ".groovy", ".kt", ".java", ".toml"]
+                        .iter()
+                        .any(|ext| name.ends_with(ext))
+                {
+                    files += 1;
+                    if file_mentions_rewind_plugin(&path) {
+                        return true;
+                    }
+                    if files >= PLUGIN_SCAN_FILE_CAP {
+                        stack.clear();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn absolute_path(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
     } else {
-        joined
+        std::env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    }
+}
+
+/// Decide once per check-build call how the task-order plugin is provided.
+fn decide_plugin_provision(
+    project_dir: &Path,
+    params: &GradleCheckBuildParams,
+    options: &CheckBuildOptions,
+    roots: &InitScriptLookupRoots,
+) -> Result<PluginProvision> {
+    if let Some(p) = user_rewind_init_script(&params.gradle_args) {
+        return Ok(PluginProvision::UserInitScript(p));
+    }
+    if let Some(explicit) = options.init_script.as_deref().filter(|s| !s.trim().is_empty()) {
+        let p = absolute_path(Path::new(explicit));
+        if !p.is_file() {
+            bail!("init script '{}' does not exist", p.display());
+        }
+        return Ok(PluginProvision::Injected(p));
+    }
+    if build_applies_rewind_plugin(project_dir) {
+        return Ok(PluginProvision::Build);
+    }
+    if options.no_init_script {
+        return Ok(PluginProvision::Disabled);
+    }
+    if !["settings.gradle.kts", "settings.gradle", "build.gradle.kts", "build.gradle"]
+        .iter()
+        .any(|f| project_dir.join(f).is_file())
+    {
+        return Ok(PluginProvision::NotGradleProject);
+    }
+    let (found, searched) = resolve_rewind_gradle_init_script_with(roots);
+    if let Some(p) = found {
+        return Ok(PluginProvision::Injected(p));
+    }
+    if let Some(fallback) = options
+        .init_script_fallback
+        .as_deref()
+        .map(|s| absolute_path(Path::new(s)))
+        .filter(|p| p.is_file())
+    {
+        return Ok(PluginProvision::Injected(fallback));
+    }
+    Ok(PluginProvision::NotFound(searched))
+}
+
+/// Gradle args without `-Prewind.*` properties (for the control run).
+fn strip_rewind_gradle_args(gradle_args: &[String]) -> Vec<String> {
+    gradle_args
+        .iter()
+        .filter(|a| !a.starts_with("-Prewind.") && !a.starts_with("-Drewind."))
+        .cloned()
+        .collect()
+}
+
+/// One build of the requested tasks without the rewind init script and without `-Prewind.*`.
+fn execute_control_gradle_run(
+    project_dir: &Path,
+    gradlew: &Path,
+    params: &GradleCheckBuildParams,
+) -> Result<GradleControlRun> {
+    let mut args = params.tasks.clone();
+    args.push("--rerun-tasks".to_string());
+    let user_args = strip_rewind_gradle_args(&params.gradle_args);
+    if !user_args
+        .iter()
+        .any(|a| a == "--build-cache" || a == "--no-build-cache")
+    {
+        args.push("--no-build-cache".to_string());
+    }
+    args.extend(user_args);
+    let jdk_env = resolve_jdk_env_for_snapshot(
+        &params.snapshot,
+        &crate::jdk_toolchain::default_toolchains_root(),
+    )
+    .unwrap_or_default();
+    let spec = crate::snapshot::SnapshotCommandSpec {
+        program: gradlew.display().to_string(),
+        args,
+        env: jdk_env,
+        cwd: Some(project_dir.to_path_buf()),
+    };
+    let started = Instant::now();
+    let (exit_code, stdout, stderr) = execute_snapshot_command_output(&spec)?;
+    Ok(GradleControlRun {
+        exit_code,
+        duration_ms: started.elapsed().as_millis() as u64,
+        error_excerpt: if exit_code != 0 {
+            build_error_excerpt(&stdout, &stderr)
+        } else {
+            String::new()
+        },
+    })
+}
+
+fn short_excerpt(excerpt: &str) -> String {
+    let trimmed = tail_on_char_boundary(excerpt.trim(), 600);
+    trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Diagnosis for `not_verified`: why no task order was recorded and how to provide the plugin.
+fn not_verified_diagnosis(
+    provision: &PluginProvision,
+    total_seeds: usize,
+    passed: usize,
+    failed: usize,
+) -> String {
+    let head = format!(
+        "No task-order permutation was verified: {passed}/{total_seeds} seeds passed and {failed} failed, but no seed wrote build/reports/rewind/task-order.txt (unique_task_orders=0)."
+    );
+    let how = "Supply the plugin with `--init-script <rewind-init.gradle.kts>` (MCP: `init_script`), install one with `rewind install-gradle --dir <dir>` and pass `<dir>/gradle/rewind-init.gradle.kts`, or apply the `dev.rewind.jvm` plugin in the build.";
+    match provision {
+        PluginProvision::Build => format!(
+            "{head} The build applies dev.rewind.jvm, yet it recorded no task: check that the requested tasks actually executed and that the applied plugin version honours -Prewind.taskOrderSeed."
+        ),
+        PluginProvision::UserInitScript(p) | PluginProvision::Injected(p) => format!(
+            "{head} The init script {} was passed with -I, yet no task was recorded: check that it loads the dev.rewind.jvm plugin jar (rewind.pluginJar / REWIND_PLUGIN_JAR / ../lib/rewind-gradle-plugin.jar next to it) and that the requested tasks executed.",
+            p.display()
+        ),
+        PluginProvision::Disabled => format!(
+            "{head} Init-script injection was disabled (`--no-init-script`) and the build does not apply dev.rewind.jvm. {how}"
+        ),
+        PluginProvision::NotGradleProject => format!(
+            "{head} The project directory has no settings.gradle[.kts] or build.gradle[.kts], so no init script was injected automatically. {how}"
+        ),
+        PluginProvision::NotFound(searched) => {
+            let looked: Vec<String> = searched.iter().map(|p| p.display().to_string()).collect();
+            format!(
+                "{head} The build does not apply dev.rewind.jvm and no rewind-init.gradle.kts with its plugin jar was found (looked in: {}). {how}",
+                if looked.is_empty() {
+                    "REWIND_GRADLE_INIT_SCRIPT, $REWIND_HOME/gradle, ~/.rewind/gradle, next to the rewind binary".to_string()
+                } else {
+                    looked.join(", ")
+                }
+            )
+        }
     }
 }
 
@@ -964,16 +1540,86 @@ fn execute_snapshot_command_output(
     ))
 }
 
+const MAX_SAVED_VARIANTS_PER_PATH: usize = 4;
+/// Outside `build/` so check-build never adds files to the build directory it is testing.
+const CHECK_BUILD_VARIANTS_DIR: &str = ".rewind/check-build/variants";
+const HERMETICITY_REPORT_REL: &str = "build/reports/rewind/hermeticity-report.json";
+
+#[derive(Clone, Debug)]
+struct SavedVariant {
+    hash: String,
+    saved: PathBuf,
+}
+
+/// State shared by every seed of one check-build call (also across parallel clones).
+struct CheckBuildRunState {
+    /// The real project directory (variants are saved here, never in a clone).
+    project_dir: PathBuf,
+    /// Seed that runs with `-Prewind.auditTaskOverlap=true`.
+    audit_seed: Option<u64>,
+    stale_cleaned: Mutex<Vec<u64>>,
+    variants: Mutex<BTreeMap<String, Vec<SavedVariant>>>,
+    overlap_report: Mutex<Option<String>>,
+}
+
+impl CheckBuildRunState {
+    fn new(project_dir: &Path, audit_seed: Option<u64>) -> Self {
+        Self {
+            project_dir: project_dir.to_path_buf(),
+            audit_seed,
+            stale_cleaned: Mutex::new(Vec::new()),
+            variants: Mutex::new(BTreeMap::new()),
+            overlap_report: Mutex::new(None),
+        }
+    }
+
+    /// Copy each output file whose hash was not seen before for its path into
+    /// `<project>/.rewind/check-build/variants/<path>/<sha12>.<ext>` (at most 4 per path).
+    fn save_new_variants(&self, work_dir: &Path, hashes: &BTreeMap<String, String>) {
+        let mut variants = self.variants.lock().unwrap_or_else(|e| e.into_inner());
+        for (rel, hash) in hashes {
+            let Some(hex) = hash.strip_prefix("sha256:") else {
+                continue;
+            };
+            let known = variants.entry(rel.clone()).or_default();
+            if known.len() >= MAX_SAVED_VARIANTS_PER_PATH || known.iter().any(|v| &v.hash == hash) {
+                continue;
+            }
+            let sanitized: String = rel
+                .chars()
+                .map(|c| if matches!(c, '/' | '\\' | ':') { '_' } else { c })
+                .collect();
+            let ext = Path::new(rel)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("bin");
+            let dir = self.project_dir.join(CHECK_BUILD_VARIANTS_DIR).join(sanitized);
+            let dest = dir.join(format!("{}.{ext}", &hex[..hex.len().min(12)]));
+            if fs::create_dir_all(&dir).is_ok() && fs::copy(work_dir.join(rel), &dest).is_ok() {
+                known.push(SavedVariant {
+                    hash: hash.clone(),
+                    saved: dest,
+                });
+            }
+        }
+    }
+}
+
 fn execute_single_gradle_run(
     work_dir: &Path,
     gradlew: &Path,
     params: &GradleCheckBuildParams,
     spec: &BuildRunSpec,
     turbo_cache_init: Option<&Path>,
+    state: &CheckBuildRunState,
 ) -> Result<SeedBuildOutcome> {
     let task_order_path = work_dir.join("build/reports/rewind/task-order.txt");
     if task_order_path.exists() {
         let _ = fs::remove_file(&task_order_path);
+    }
+    let audit_this_seed = state.audit_seed == Some(spec.seed);
+    if audit_this_seed {
+        let _ = fs::remove_file(work_dir.join(HERMETICITY_REPORT_REL));
     }
 
     let mut args = params.tasks.clone();
@@ -996,6 +1642,14 @@ fn execute_single_gradle_run(
         if !order.is_empty() {
             args.push(format!("-Prewind.taskOrder={}", order.join(",")));
         }
+    }
+    if audit_this_seed
+        && !params
+            .gradle_args
+            .iter()
+            .any(|a| a.starts_with("-Prewind.auditTaskOverlap"))
+    {
+        args.push("-Prewind.auditTaskOverlap=true".to_string());
     }
     args.extend(params.gradle_args.iter().cloned());
     for extra in crate::build_snapshot::build_gradle_snapshot_args(&params.snapshot, None) {
@@ -1088,12 +1742,28 @@ fn execute_single_gradle_run(
     let task_order = if task_order_path.is_file() {
         let raw = fs::read_to_string(&task_order_path)
             .with_context(|| format!("failed to read {}", task_order_path.display()))?;
+        if let Some(n) = parse_task_order_cleaned_stale_outputs(&raw) {
+            state
+                .stale_cleaned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(n);
+        }
         parse_task_order_text(&raw)
     } else {
         Vec::new()
     };
+    if audit_this_seed {
+        if let Ok(raw) = fs::read_to_string(work_dir.join(HERMETICITY_REPORT_REL)) {
+            *state
+                .overlap_report
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(raw);
+        }
+    }
 
     let output_hashes = hash_output_files(work_dir, &params.output_files)?;
+    state.save_new_variants(work_dir, &output_hashes);
     let error_excerpt = if exit_code != 0 {
         build_error_excerpt(&stdout_bytes, &stderr_bytes)
     } else {
@@ -1178,6 +1848,7 @@ fn execute_wave(
     pool: Option<&rayon::ThreadPool>,
     wave_seq: &mut u64,
     turbo_cache_init: Option<&Path>,
+    state: &CheckBuildRunState,
 ) -> Result<Vec<SeedBuildOutcome>> {
     if let (Some(root), Some(thread_pool)) = (clones_root, pool) {
         if specs.len() > 1 {
@@ -1205,6 +1876,7 @@ fn execute_wave(
                             params,
                             spec,
                             turbo_cache_init,
+                            state,
                         )
                     })
                     .collect()
@@ -1230,6 +1902,7 @@ fn execute_wave(
                 params,
                 spec,
                 turbo_cache_init,
+                state,
             )?);
         } else {
             out.push(execute_single_gradle_run(
@@ -1238,13 +1911,30 @@ fn execute_wave(
                 params,
                 spec,
                 turbo_cache_init,
+                state,
             )?);
         }
     }
     Ok(out)
 }
 
+/// [`run_gradle_check_build_with_options`] with default [`CheckBuildOptions`].
 pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleCheckBuildReport> {
+    run_gradle_check_build_with_options(params, &CheckBuildOptions::default())
+}
+
+pub fn run_gradle_check_build_with_options(
+    params: &GradleCheckBuildParams,
+    options: &CheckBuildOptions,
+) -> Result<GradleCheckBuildReport> {
+    run_gradle_check_build_with_roots(params, options, &InitScriptLookupRoots::from_env())
+}
+
+fn run_gradle_check_build_with_roots(
+    params: &GradleCheckBuildParams,
+    options: &CheckBuildOptions,
+    lookup_roots: &InitScriptLookupRoots,
+) -> Result<GradleCheckBuildReport> {
     if params.tasks.is_empty() {
         bail!("'tasks' must contain at least one Gradle task");
     }
@@ -1259,6 +1949,34 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
     let project_dir = fs::canonicalize(&raw_project_dir)
         .with_context(|| format!("failed to canonicalize project_dir '{}'", raw_project_dir.display()))?;
     let gradlew = resolve_gradlew(&project_dir)?;
+    let provision = decide_plugin_provision(&project_dir, params, options, lookup_roots)?;
+    let original_params = params;
+    let mut effective_params = params.clone();
+    if let PluginProvision::Injected(script) = &provision {
+        effective_params
+            .gradle_args
+            .splice(0..0, ["-I".to_string(), script.display().to_string()]);
+    }
+    let clean_stale_requested = !options.keep_stale_outputs;
+    if clean_stale_requested
+        && !params
+            .gradle_args
+            .iter()
+            .any(|a| a.starts_with("-Prewind.cleanStaleOutputs"))
+    {
+        effective_params
+            .gradle_args
+            .push("-Prewind.cleanStaleOutputs=true".to_string());
+    }
+    let params = &effective_params;
+    // Variants saved by an earlier check-build call would be misattributed to this one.
+    let _ = fs::remove_dir_all(project_dir.join(CHECK_BUILD_VARIANTS_DIR));
+    let audit_overlaps = !matches!(
+        provision,
+        PluginProvision::Disabled | PluginProvision::NotGradleProject | PluginProvision::NotFound(_)
+    );
+    let run_state =
+        CheckBuildRunState::new(&project_dir, audit_overlaps.then_some(params.base_seed));
     let stop_on_conflict = params.stop_on_conflict.unwrap_or(false);
     let has_output_files = !params.output_files.is_empty();
     let overall_started = Instant::now();
@@ -1340,6 +2058,7 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
                 pool.as_ref(),
                 &mut wave_seq,
                 turbo_cache_init.as_deref(),
+                &run_state,
             )?;
             for outcome in wave_outcomes {
                 tracker.record(outcome);
@@ -1364,6 +2083,7 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
             pool.as_ref(),
             &mut wave_seq,
             turbo_cache_init.as_deref(),
+            &run_state,
         )?;
         for outcome in first_outcomes {
             tracker.record(outcome);
@@ -1496,6 +2216,7 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
                 pool.as_ref(),
                 &mut wave_seq,
                 turbo_cache_init.as_deref(),
+                &run_state,
             )?;
             for outcome in wave_outcomes {
                 tracker.record(outcome);
@@ -1504,6 +2225,45 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
     }
 
     let mut report = summarize_gradle_outcomes(&tracker.outcomes, has_output_files);
+    report.plugin_source = provision.source_label();
+    annotate_check_build_report(&mut report, &tracker.outcomes, &run_state, clean_stale_requested);
+    match report.status {
+        CheckBuildStatus::NotVerified if !report.task_order_verified => {
+            report.diagnosis =
+                not_verified_diagnosis(&provision, report.total_seeds, report.passed, report.failed);
+        }
+        CheckBuildStatus::AllFailed if !report.task_order_verified => {
+            if let PluginProvision::Injected(script) = &provision {
+                // Every seed failed before recording a task order: check whether the injected
+                // plugin itself broke the build.
+                let control = execute_control_gradle_run(&project_dir, &gradlew, original_params)?;
+                let seed_excerpt = report
+                    .first_failure
+                    .as_ref()
+                    .map(|f| short_excerpt(&f.error_excerpt))
+                    .unwrap_or_default();
+                if control.exit_code == 0 {
+                    report.status = CheckBuildStatus::HarnessError;
+                    report.diagnosis = format!(
+                        "Harness error: all {} seeds failed with the injected init script {} and none recorded a task order, but the same build passes without rewind (control run exit 0). Nothing about task order was verified; the rewind plugin broke this build. Seed error: {}",
+                        report.total_seeds,
+                        script.display(),
+                        if seed_excerpt.is_empty() { "(no output)" } else { seed_excerpt.as_str() }
+                    );
+                } else {
+                    let control_excerpt = short_excerpt(&control.error_excerpt);
+                    report.diagnosis = format!(
+                        "All {} seeds failed and a control run without the rewind init script and without -Prewind.* properties failed too (exit {}): the failure is independent of task order. Run `rewind diagnose` to see why the build fails. Control error: {}",
+                        report.total_seeds,
+                        control.exit_code,
+                        if control_excerpt.is_empty() { "(no output)" } else { control_excerpt.as_str() }
+                    );
+                }
+                report.control_run = Some(control);
+            }
+        }
+        _ => {}
+    }
     report.total_duration_ms = overall_started.elapsed().as_millis() as u64;
     Ok(report)
 }
@@ -1557,6 +2317,52 @@ pub fn summarize_gradle_outcomes(
         output_hashes: o.output_hashes.clone(),
     });
 
+    let passed_n = passed_runs.len();
+    let failed_n = failed_runs.len();
+    let task_order_verified = outcomes.iter().any(|o| !o.task_order.is_empty());
+
+    // Output paths whose bytes differ between seeds that ran the identical task order: such a
+    // difference cannot be attributed to task order.
+    let mut output_paths: BTreeSet<&str> = BTreeSet::new();
+    for o in outcomes {
+        output_paths.extend(o.output_hashes.keys().map(String::as_str));
+    }
+    let same_order_paths: Vec<String> = output_paths
+        .iter()
+        .filter(|path| {
+            let mut by_order: HashMap<&[String], BTreeSet<&str>> = HashMap::new();
+            for o in outcomes.iter().filter(|o| !o.task_order.is_empty()) {
+                if let Some(h) = o.output_hashes.get(**path) {
+                    by_order.entry(o.task_order.as_slice()).or_default().insert(h.as_str());
+                }
+            }
+            by_order.values().any(|hashes| hashes.len() > 1)
+        })
+        .map(|p| p.to_string())
+        .collect();
+
+    // Requested outputs that no passing seed produced (nothing was compared), and outputs absent
+    // in only some passing seeds (that absence is itself a variant).
+    let mut missing_outputs: Vec<String> = Vec::new();
+    let mut partially_absent: Vec<(String, Vec<u64>)> = Vec::new();
+    let mut hashed_in_every_pass = false;
+    if has_output_files && !passed_runs.is_empty() {
+        for path in &output_paths {
+            let absent: Vec<u64> = passed_runs
+                .iter()
+                .filter(|o| o.output_hashes.get(*path).is_none_or(|h| h == "missing"))
+                .map(|o| o.seed)
+                .collect();
+            if absent.len() == passed_runs.len() {
+                missing_outputs.push(path.to_string());
+            } else if absent.is_empty() {
+                hashed_in_every_pass = true;
+            } else {
+                partially_absent.push((path.to_string(), absent));
+            }
+        }
+    }
+
     let mut analyzed_by_output_diff = false;
     let conflicting_task_pairs = if !passed_runs.is_empty() && !failed_runs.is_empty() {
         let pass_orders: Vec<&[String]> =
@@ -1566,25 +2372,39 @@ pub fn summarize_gradle_outcomes(
         analyze_task_order_conflicts(&pass_orders, &fail_orders)
     } else if output_variants > 1 {
         analyzed_by_output_diff = true;
+        // Only outputs that are consistent within each task order may be blamed on task order.
+        let keyed: Vec<(BTreeMap<&str, &str>, &SeedBuildOutcome)> = outcomes
+            .iter()
+            .map(|o| {
+                let key = o
+                    .output_hashes
+                    .iter()
+                    .filter(|(p, _)| !same_order_paths.contains(*p))
+                    .map(|(p, h)| (p.as_str(), h.as_str()))
+                    .collect();
+                (key, o)
+            })
+            .collect();
         // Group runs by output hashes: compare the most frequent variant against the rest.
-        let mut counts: BTreeMap<&BTreeMap<String, String>, usize> = BTreeMap::new();
-        for o in outcomes {
-            *counts.entry(&o.output_hashes).or_insert(0) += 1;
+        let mut counts: BTreeMap<&BTreeMap<&str, &str>, usize> = BTreeMap::new();
+        for (k, _) in &keyed {
+            *counts.entry(k).or_insert(0) += 1;
         }
-        let baseline = counts
-            .into_iter()
-            .max_by_key(|(_, c)| *c)
-            .map(|(k, _)| k);
-        if let Some(base_hashes) = baseline {
-            let group_a: Vec<&[String]> = outcomes
+        if counts.len() > 1 {
+            let base = counts
                 .iter()
-                .filter(|o| &o.output_hashes == base_hashes)
-                .map(|o| o.task_order.as_slice())
+                .max_by_key(|(_, c)| **c)
+                .map(|(k, _)| (*k).clone())
+                .unwrap_or_default();
+            let group_a: Vec<&[String]> = keyed
+                .iter()
+                .filter(|(k, _)| *k == base)
+                .map(|(_, o)| o.task_order.as_slice())
                 .collect();
-            let group_b: Vec<&[String]> = outcomes
+            let group_b: Vec<&[String]> = keyed
                 .iter()
-                .filter(|o| &o.output_hashes != base_hashes)
-                .map(|o| o.task_order.as_slice())
+                .filter(|(k, _)| *k != base)
+                .map(|(_, o)| o.task_order.as_slice())
                 .collect();
             analyze_task_order_conflicts(&group_a, &group_b)
         } else {
@@ -1594,20 +2414,110 @@ pub fn summarize_gradle_outcomes(
         Vec::new()
     };
 
-    let diagnosis = build_diagnosis(
+    let status = classify_check_build_status(
         total_seeds,
-        passed_runs.len(),
-        failed_runs.len(),
+        passed_n,
+        failed_n,
         output_variants,
-        analyzed_by_output_diff,
-        &conflicting_task_pairs,
-        outcomes.iter().any(|o| !o.task_order.is_empty()),
+        task_order_verified,
     );
+    let status = match status {
+        // A pass/fail split stays order_dependent; otherwise an output nobody produced means
+        // the output comparison verified nothing.
+        CheckBuildStatus::Clean | CheckBuildStatus::OrderDependent
+            if !missing_outputs.is_empty() && failed_n == 0 =>
+        {
+            CheckBuildStatus::NotVerified
+        }
+        CheckBuildStatus::OrderDependent if failed_n == 0 && !same_order_paths.is_empty() => {
+            CheckBuildStatus::NondeterministicOutput
+        }
+        other => other,
+    };
+
+    let mut diagnosis = if !task_order_verified && status == CheckBuildStatus::NotVerified {
+        not_verified_diagnosis(
+            &PluginProvision::NotFound(Vec::new()),
+            total_seeds,
+            passed_n,
+            failed_n,
+        )
+    } else if status == CheckBuildStatus::NotVerified {
+        String::new()
+    } else if status == CheckBuildStatus::NondeterministicOutput {
+        let mut d = format!(
+            "Same task order, different bytes: order-independent nondeterminism in the task that writes {} ({output_variants} output variants across {total_seeds} seeds).",
+            same_order_paths.join(", ")
+        );
+        if !conflicting_task_pairs.is_empty() {
+            d.push(' ');
+            d.push_str(&build_diagnosis(
+                total_seeds,
+                passed_n,
+                failed_n,
+                output_variants,
+                analyzed_by_output_diff,
+                &conflicting_task_pairs,
+                task_order_verified,
+                unique_task_orders,
+                has_output_files,
+                hashed_in_every_pass,
+            ));
+        }
+        d
+    } else {
+        build_diagnosis(
+            total_seeds,
+            passed_n,
+            failed_n,
+            output_variants,
+            analyzed_by_output_diff,
+            &conflicting_task_pairs,
+            task_order_verified,
+            unique_task_orders,
+            has_output_files,
+            hashed_in_every_pass,
+        )
+    };
+    if !missing_outputs.is_empty() {
+        if !diagnosis.is_empty() {
+            diagnosis.push(' ');
+        }
+        diagnosis.push_str(&format!(
+            "Requested output(s) {} were not produced by any passing seed, so nothing was compared for them: check the path (relative to the project directory; a directory is hashed as a tree).",
+            missing_outputs.join(", ")
+        ));
+    }
+    for (path, seeds) in &partially_absent {
+        let orders: BTreeSet<String> = outcomes
+            .iter()
+            .filter(|o| seeds.contains(&o.seed) && !o.task_order.is_empty())
+            .map(|o| o.task_order.join(","))
+            .collect();
+        diagnosis.push_str(&format!(
+            " {path} was absent in passing seeds {seeds:?}{}.",
+            if orders.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (task orders: {})",
+                    orders.into_iter().collect::<Vec<_>>().join(" | ")
+                )
+            }
+        ));
+    }
 
     GradleCheckBuildReport {
+        status,
+        task_order_verified,
+        plugin_source: "none".to_string(),
+        control_run: None,
+        stale_outputs_cleaned: None,
+        missing_outputs,
+        output_diffs: Vec::new(),
         total_seeds,
-        passed: passed_runs.len(),
-        failed: failed_runs.len(),
+        passed: passed_n,
+        failed: failed_n,
         output_variants,
         unique_task_orders,
         total_duration_ms,
@@ -1700,6 +2610,7 @@ pub fn analyze_task_order_conflicts(
                         later_in_pass: later.to_string(),
                         pass_count: pass_match,
                         fail_count: fail_match,
+                        ..Default::default()
                     });
                 } else if pass_match > pass_opp && fail_match > fail_opp {
                     let score = (pass_match as f64 / pass_total as f64)
@@ -1711,6 +2622,7 @@ pub fn analyze_task_order_conflicts(
                             later_in_pass: later.to_string(),
                             pass_count: pass_match,
                             fail_count: fail_match,
+                            ..Default::default()
                         },
                     ));
                 }
@@ -1749,6 +2661,307 @@ pub fn analyze_task_order_conflicts(
     top
 }
 
+/// Bytes of `entry` inside a ZIP/JAR, or of the whole file when it is not an archive.
+fn read_artifact_entry_bytes(path: &Path, entry: &str) -> Option<Vec<u8>> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        crate::artifact_diff::read_zip_entries_with_data(&bytes)
+            .ok()?
+            .into_iter()
+            .find(|(info, _)| info.name == entry)
+            .map(|(_, data)| data)
+    } else {
+        Some(bytes)
+    }
+}
+
+/// First line pair that differs between two texts (`None` when identical).
+fn first_differing_line_pair(a: &str, b: &str) -> Option<(String, String)> {
+    let (mut la, mut lb) = (a.lines(), b.lines());
+    loop {
+        match (la.next(), lb.next()) {
+            (None, None) => return None,
+            (x, y) if x == y => continue,
+            (x, y) => {
+                return Some((
+                    x.unwrap_or("<end of file>").to_string(),
+                    y.unwrap_or("<end of file>").to_string(),
+                ))
+            }
+        }
+    }
+}
+
+const TEXT_DIFF_MAX_BYTES: usize = 64 * 1024;
+
+/// For a small UTF-8 text entry (manifest, `.properties`, ...), its first differing line pair.
+fn first_differing_text_lines(path_a: &Path, path_b: &Path, entry: &str) -> Option<(String, String)> {
+    let a = read_artifact_entry_bytes(path_a, entry)?;
+    let b = read_artifact_entry_bytes(path_b, entry)?;
+    if a.len() > TEXT_DIFF_MAX_BYTES || b.len() > TEXT_DIFF_MAX_BYTES {
+        return None;
+    }
+    first_differing_line_pair(std::str::from_utf8(&a).ok()?, std::str::from_utf8(&b).ok()?)
+}
+
+fn serde_label<T: Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// True when two seeds with the identical recorded task order produced different bytes for `path`.
+fn output_differs_within_same_order(outcomes: &[SeedBuildOutcome], path: &str) -> bool {
+    let mut by_order: HashMap<&[String], &str> = HashMap::new();
+    for o in outcomes.iter().filter(|o| !o.task_order.is_empty()) {
+        let Some(h) = o.output_hashes.get(path) else {
+            continue;
+        };
+        if let Some(prev) = by_order.insert(o.task_order.as_slice(), h.as_str()) {
+            if prev != h {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Compare the first two saved variants of each output path with `artifact_diff`.
+fn explain_output_variants(
+    outcomes: &[SeedBuildOutcome],
+    state: &CheckBuildRunState,
+) -> Vec<OutputDiffExplanation> {
+    let variants = state.variants.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for (path, saved) in variants.iter() {
+        let (Some(a), Some(b)) = (saved.first(), saved.get(1)) else {
+            continue;
+        };
+        let seeds_with = |hash: &str| -> Vec<u64> {
+            outcomes
+                .iter()
+                .filter(|o| o.output_hashes.get(path).is_some_and(|h| h == hash))
+                .map(|o| o.seed)
+                .collect()
+        };
+        let mut explanation = OutputDiffExplanation {
+            path: path.clone(),
+            variant_a: a.saved.display().to_string(),
+            variant_b: b.saved.display().to_string(),
+            seeds_a: seeds_with(&a.hash),
+            seeds_b: seeds_with(&b.hash),
+            same_order_differs: output_differs_within_same_order(outcomes, path),
+            categories: Vec::new(),
+            entries: Vec::new(),
+            remediations: Vec::new(),
+        };
+        match crate::artifact_diff::diff_artifacts(&a.saved, &b.saved, 500) {
+            Ok(diff) => {
+                use crate::artifact_diff::EntryDiffKind;
+                explanation.categories = diff.categories.iter().map(serde_label).collect();
+                explanation.remediations = diff.remediations.clone();
+                // Content changes say more than timestamp-only or ordering entries.
+                let rank = |k: EntryDiffKind| match k {
+                    EntryDiffKind::ContentChanged
+                    | EntryDiffKind::OnlyInA
+                    | EntryDiffKind::OnlyInB => 0,
+                    EntryDiffKind::MetadataChanged | EntryDiffKind::OrderChanged => 1,
+                    EntryDiffKind::TimestampChanged => 2,
+                };
+                let mut entries: Vec<&crate::artifact_diff::ArtifactEntryDiff> =
+                    diff.entry_diffs.iter().collect();
+                entries.sort_by_key(|e| rank(e.kind));
+                explanation.entries = entries
+                    .into_iter()
+                    .take(5)
+                    .map(|e| {
+                        let mut detail = e.detail.clone();
+                        if e.kind == EntryDiffKind::ContentChanged {
+                            if let Some((la, lb)) =
+                                first_differing_text_lines(&a.saved, &b.saved, &e.path)
+                            {
+                                detail = format!("{detail}; first differing line: `{la}` vs `{lb}`");
+                            }
+                        }
+                        OutputDiffEntry {
+                            path: e.path.clone(),
+                            kind: serde_label(&e.kind),
+                            detail,
+                        }
+                    })
+                    .collect();
+            }
+            Err(err) => {
+                explanation.entries.push(OutputDiffEntry {
+                    path: path.clone(),
+                    kind: "diff_error".to_string(),
+                    detail: format!("{err:#}"),
+                });
+            }
+        }
+        out.push(explanation);
+    }
+    out
+}
+
+/// `(task_a, task_b, kind, paths, remediation)` from a `hermeticity-report.json` `taskOverlaps` list.
+fn parse_task_overlaps(raw: &str) -> Vec<(String, String, String, Vec<String>, String)> {
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = root.get("taskOverlaps").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let field = |obj: &serde_json::Map<String, Value>, keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    items
+        .iter()
+        .filter_map(Value::as_object)
+        .filter_map(|obj| {
+            let a = field(obj, &["taskA", "producerTask", "task_a"]);
+            let b = field(obj, &["taskB", "consumerTask", "task_b"]);
+            if a.is_empty() || b.is_empty() || a == b {
+                return None;
+            }
+            let mut paths: Vec<String> = obj
+                .get("overlappingPaths")
+                .and_then(Value::as_array)
+                .map(|v| v.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let single = field(obj, &["overlappingPath"]);
+            if !single.is_empty() && !paths.contains(&single) {
+                paths.push(single);
+            }
+            Some((
+                a,
+                b,
+                field(obj, &["kind"]),
+                paths,
+                field(obj, &["remediation"]),
+            ))
+        })
+        .collect()
+}
+
+fn overlap_task_matches(report_task: &str, pair_task: &str) -> bool {
+    report_task == pair_task
+        || (!report_task.contains(':') && pair_task.rsplit(':').next() == Some(report_task))
+}
+
+/// Attach the overlap audit to matching conflicting pairs and lead the diagnosis with it.
+fn annotate_pairs_with_overlaps(report: &mut GradleCheckBuildReport, raw: &str) {
+    let overlaps = parse_task_overlaps(raw);
+    let mut leads: Vec<String> = Vec::new();
+    for pair in &mut report.conflicting_task_pairs {
+        let found = overlaps.iter().find(|(a, b, ..)| {
+            (overlap_task_matches(a, &pair.earlier_in_pass)
+                && overlap_task_matches(b, &pair.later_in_pass))
+                || (overlap_task_matches(a, &pair.later_in_pass)
+                    && overlap_task_matches(b, &pair.earlier_in_pass))
+        });
+        let Some((_, _, kind, paths, remediation)) = found else {
+            continue;
+        };
+        pair.shared_paths = paths.clone();
+        pair.overlap_kind = Some(kind.clone()).filter(|k| !k.is_empty());
+        pair.overlap_remediation = Some(remediation.clone()).filter(|r| !r.is_empty());
+        let shared = if paths.is_empty() {
+            "overlapping paths".to_string()
+        } else {
+            paths.join(", ")
+        };
+        let verb = if kind == "write_write_overlap" {
+            "write"
+        } else {
+            "touch"
+        };
+        leads.push(format!(
+            "Both {} and {} {verb} {shared}: give each task its own output, or make one depend on the other.{}",
+            pair.earlier_in_pass,
+            pair.later_in_pass,
+            if remediation.is_empty() {
+                String::new()
+            } else {
+                format!(" ({remediation})")
+            }
+        ));
+    }
+    if !leads.is_empty() {
+        report.diagnosis = format!("{} {}", leads.join(" "), report.diagnosis);
+    }
+}
+
+/// Fill the report fields that need run state: stale-output cleaning, saved output variants,
+/// and the overlap audit of the first seed.
+fn annotate_check_build_report(
+    report: &mut GradleCheckBuildReport,
+    outcomes: &[SeedBuildOutcome],
+    state: &CheckBuildRunState,
+    clean_stale_requested: bool,
+) {
+    report.stale_outputs_cleaned = state
+        .stale_cleaned
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .max();
+    if clean_stale_requested && report.stale_outputs_cleaned.is_none() && report.task_order_verified
+    {
+        report.diagnosis.push_str(
+            " Stale-output cleaning was requested (-Prewind.cleanStaleOutputs=true) but no seed reported `# rewind cleanedStaleOutputs` in task-order.txt: the rewind plugin in use predates it, so outputs left by earlier seeds may have masked a missing task dependency.",
+        );
+    }
+
+    report.output_diffs = explain_output_variants(outcomes, state);
+    if report.status == CheckBuildStatus::NondeterministicOutput {
+        if let Some(d) = report.output_diffs.iter().find(|d| d.same_order_differs) {
+            if let Some(top) = d.entries.first() {
+                report.diagnosis.push_str(&format!(
+                    " Top difference in {}: {} {} ({}).",
+                    d.path, top.path, top.kind, top.detail
+                ));
+            }
+            if let Some(fix) = d.remediations.first() {
+                report.diagnosis.push_str(&format!(" Remediation: {fix}"));
+            }
+        }
+    }
+
+    let overlap = state
+        .overlap_report
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(raw) = overlap {
+        annotate_pairs_with_overlaps(report, &raw);
+    }
+}
+
+fn classify_check_build_status(
+    total_seeds: usize,
+    passed: usize,
+    failed: usize,
+    output_variants: usize,
+    task_order_verified: bool,
+) -> CheckBuildStatus {
+    if total_seeds > 0 && failed == total_seeds {
+        CheckBuildStatus::AllFailed
+    } else if !task_order_verified {
+        CheckBuildStatus::NotVerified
+    } else if (passed > 0 && failed > 0) || output_variants > 1 {
+        CheckBuildStatus::OrderDependent
+    } else {
+        CheckBuildStatus::Clean
+    }
+}
+
 fn index_map(order: &[String]) -> HashMap<&str, usize> {
     let mut map = HashMap::with_capacity(order.len());
     for (idx, task) in order.iter().enumerate() {
@@ -1757,6 +2970,24 @@ fn index_map(order: &[String]) -> HashMap<&str, usize> {
     map
 }
 
+/// `tasks.named("x") { mustRunAfter(":y") }` for the build file of `later`'s project.
+fn format_must_run_after_hint(later: &str, earlier: &str) -> String {
+    let (later_project, later_name) = match later.rfind(':') {
+        Some(i) => (&later[..i], &later[i + 1..]),
+        None => ("", later),
+    };
+    let earlier_project = earlier.rfind(':').map_or("", |i| &earlier[..i]);
+    let named = format!("tasks.named(\"{later_name}\") {{ mustRunAfter(\"{earlier}\") }}");
+    if later_project.is_empty() || later_project == earlier_project {
+        // Root project, or both tasks in one project: goes in that project's build file.
+        named
+    } else {
+        // `:p:x` is configured from `p`'s build file, or from the root via `project(":p")`.
+        format!("project(\"{later_project}\").{named}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_diagnosis(
     total_seeds: usize,
     passed: usize,
@@ -1765,26 +2996,35 @@ fn build_diagnosis(
     analyzed_by_output_diff: bool,
     pairs: &[ConflictingTaskPair],
     had_task_order: bool,
+    unique_task_orders: usize,
+    has_output_files: bool,
+    hashed_in_every_pass: bool,
 ) -> String {
     if failed == 0 && output_variants <= 1 {
         if !had_task_order {
             return format!(
-                "All {total_seeds} runs exited 0, but build/reports/rewind/task-order.txt was not produced (unique_task_orders=0); no task-order permutation was verified. Apply the dev.rewind.jvm Gradle plugin or run `rewind install-gradle --always-on`."
+                "All {total_seeds} runs exited 0, but build/reports/rewind/task-order.txt was not produced (unique_task_orders=0); no task-order permutation was verified. Pass `--init-script <rewind-init.gradle.kts>` or apply the dev.rewind.jvm Gradle plugin."
             );
         }
-        return format!(
-            "All {total_seeds} task-order seeds passed cleanly{}.",
-            if output_variants == 1 {
-                " with deterministic output hashes (1 variant)"
-            } else {
-                ""
-            }
-        );
+        return if has_output_files && hashed_in_every_pass {
+            format!(
+                "All {total_seeds} task-order seeds passed cleanly across {unique_task_orders} task order(s) with deterministic output hashes (1 variant)."
+            )
+        } else {
+            format!(
+                "All {total_seeds} task-order seeds passed cleanly across {unique_task_orders} task order(s); build outputs were not compared (only exit codes and task order). Pass --output-file to check that artifacts are byte-identical."
+            )
+        };
     }
 
     if passed == 0 {
         return format!(
-            "All {total_seeds} task-order seeds failed (no passing seed to compare ordering against)."
+            "All {total_seeds} task-order seeds failed (no passing seed to compare ordering against){}. Run `rewind diagnose` to see why the build fails.",
+            if had_task_order {
+                ""
+            } else {
+                "; no seed recorded a task order either"
+            }
         );
     }
 
@@ -1810,10 +3050,17 @@ fn build_diagnosis(
         .iter()
         .take(5)
         .map(|p| {
-            format!(
-                "{} -> {} (passed {}x, failed {}x when reversed)",
-                p.earlier_in_pass, p.later_in_pass, p.pass_count, p.fail_count
-            )
+            if analyzed_by_output_diff {
+                format!(
+                    "{} -> {} (variant A in {} seeds, variant B in {} seeds when reversed)",
+                    p.earlier_in_pass, p.later_in_pass, p.pass_count, p.fail_count
+                )
+            } else {
+                format!(
+                    "{} -> {} (passed {}x, failed {}x when reversed)",
+                    p.earlier_in_pass, p.later_in_pass, p.pass_count, p.fail_count
+                )
+            }
         })
         .collect();
 
@@ -1828,8 +3075,8 @@ fn build_diagnosis(
     };
 
     let hint = format!(
-        "Suggested fix: declare an explicit dependency or `{}.configure {{ mustRunAfter({}) }}`.",
-        pairs[0].later_in_pass, pairs[0].earlier_in_pass
+        "Suggested fix: declare an explicit dependency or `{}`.",
+        format_must_run_after_hint(&pairs[0].later_in_pass, &pairs[0].earlier_in_pass)
     );
 
     format!(
@@ -1855,12 +3102,33 @@ pub struct DiagnosedFailedTask {
     pub task_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_type: Option<String>,
+    /// The concrete root cause when known, otherwise Gradle's top-level message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack_trace: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack_frames_omitted: Option<usize>,
+    /// Deepest concrete cause (skips wrappers such as "Execution failed for task").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_cause: Option<String>,
+    /// Gradle's top-level wrapper message ("Execution failed for task ':x'.").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrapper_message: Option<String>,
+    /// Root-cause kind (`missing_file`, `missing_class`, `compilation`, `dependency_not_found`,
+    /// `dependency_resolution_network`, `script_evaluation`, `task_failure`, `generic`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_cause_kind: Option<String>,
+    /// Gradle's `* Where:` location from the console log.
+    #[serde(rename = "where", skip_serializing_if = "Option::is_none")]
+    pub where_location: Option<crate::gradle::failure::GradleWhere>,
+    /// First compiler errors from the console log (compilation failures).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compiler_errors: Vec<crate::gradle::failure::CompilerError>,
+    /// The task's forked worker died (report `processLedger` / `crashDiagnostics`, or Gradle's
+    /// `Gradle Test Executor N` pseudo-test): exit code, signal, duration and heap arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_exit: Option<crate::gradle::failure::WorkerExit>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -1910,6 +3178,21 @@ pub struct GradleDiagnoseReport {
     pub failed_tests: Vec<DiagnosedFailedTest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failure_classifications: Vec<crate::log_signatures::LogSignatureMatch>,
+    /// Failures parsed from Gradle's console failure block (`--log`), including
+    /// configuration-time failures that never produce a `failure-report.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log_failures: Vec<crate::gradle::failure::GradleLogFailure>,
+    /// Which evidence decided `status` (report, JUnit XML, console log), including a note when
+    /// the console log and failure-report.json disagree (the log wins).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    /// `hangAnalysis` of failure-report.json, passed through when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hang_analysis: Option<Value>,
+    /// failure-report.json was written by a previous build (its failed tasks are absent from
+    /// this build's console log) and was ignored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_stale: bool,
     pub next_actions: Vec<DiagnoseNextAction>,
 }
 
@@ -1961,6 +3244,18 @@ impl RawFailureDetail {
         non_empty_opt(self.message.clone())
             .or_else(|| non_empty_opt(self.description.clone()))
             .or_else(|| self.causes.iter().find_map(RawFailureDetail::best_message))
+    }
+}
+
+impl crate::gradle::failure::CauseNode for RawFailureDetail {
+    fn texts(&self) -> Vec<&str> {
+        [self.message.as_deref(), self.description.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+    fn children(&self) -> &[Self] {
+        &self.causes
     }
 }
 
@@ -2021,6 +3316,42 @@ struct RawFailureReport {
     failed_tasks: Vec<RawFailedTaskEntry>,
     #[serde(default, alias = "failedTests")]
     failed_tests: Vec<RawFailedTest>,
+    #[serde(default, alias = "crashDiagnostics")]
+    crash_diagnostics: Option<RawCrashDiagnostics>,
+    #[serde(default, alias = "processLedger")]
+    process_ledger: Option<Vec<RawLedgerEntry>>,
+    #[serde(default, alias = "hangAnalysis")]
+    hang_analysis: Option<Value>,
+}
+
+/// `crashDiagnostics` of a Layer 0 failure report (worker / JVM crash evidence).
+#[derive(Debug, Default, Deserialize)]
+struct RawCrashDiagnostics {
+    #[serde(default, alias = "crashKind")]
+    crash_kind: Option<String>,
+    #[serde(default, alias = "exitCode")]
+    exit_code: Option<i64>,
+    #[serde(default)]
+    signal: Option<String>,
+    #[serde(default, alias = "hsErrExcerpt")]
+    hs_err_excerpt: Option<Value>,
+}
+
+/// One `processLedger` entry: a forked process (worker daemon, test worker) of a task.
+#[derive(Debug, Default, Deserialize)]
+struct RawLedgerEntry {
+    #[serde(default, alias = "taskPath")]
+    task_path: Option<String>,
+    #[serde(default, alias = "taskType")]
+    task_type: Option<String>,
+    #[serde(default)]
+    argv: Option<Vec<String>>,
+    #[serde(default, alias = "exitCode")]
+    exit_code: Option<i64>,
+    #[serde(default)]
+    signal: Option<String>,
+    #[serde(default, alias = "durationMs")]
+    duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -2060,8 +3391,9 @@ fn truncate_stack_trace(raw: Option<&str>, max_frames: usize) -> (Option<String>
     if lines.len() <= max_frames {
         return (Some(lines.join("\n")), None);
     }
-    let omitted = lines.len() - max_frames;
-    (Some(lines[..max_frames].join("\n")), Some(omitted))
+    // Keep `Caused by:` sections below the cut: the real cause usually lives there.
+    let (kept, omitted) = crate::gradle::failure::truncate_stack_keep_causes(&lines, max_frames);
+    (Some(kept), (omitted > 0).then_some(omitted))
 }
 
 /// Normalize JUnit 5 display method suffixes such as `myTest()` or `paramTest(int)[1]`
@@ -2663,17 +3995,34 @@ pub fn run_gradle_diagnose_with_log(
         }
 
         for entry in &rep.failed_tasks {
-            let (task_path, failure_type, message, raw_stack) = match entry {
-                RawFailedTaskEntry::Path(p) => (p.trim().to_string(), None, None, None),
+            let (task_path, failure_type, wrapper, root, chain, raw_stack) = match entry {
+                RawFailedTaskEntry::Path(p) => {
+                    (p.trim().to_string(), None, None, None, Vec::new(), None)
+                }
                 RawFailedTaskEntry::Obj(obj) => {
                     let st = obj.stack_trace.as_ref().map(RawStackTrace::as_string);
-                    let msg = non_empty_opt(obj.message.clone()).or_else(|| {
+                    let wrapper = non_empty_opt(obj.message.clone()).or_else(|| {
                         obj.failures.iter().find_map(RawFailureDetail::best_message)
                     });
+                    let root = crate::gradle::failure::deepest_concrete_in(&obj.failures)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            wrapper.clone().filter(|m| {
+                                !crate::gradle::failure::is_wrapper_message(m)
+                            })
+                        });
+                    let mut chain: Vec<String> = wrapper.iter().cloned().collect();
+                    for m in crate::gradle::failure::flatten_chain(&obj.failures) {
+                        if !chain.contains(&m) {
+                            chain.push(m);
+                        }
+                    }
                     (
                         obj.path.trim().to_string(),
                         non_empty_opt(obj.failure_type.clone()),
-                        msg,
+                        wrapper,
+                        root,
+                        chain,
                         non_empty_opt(st),
                     )
                 }
@@ -2683,12 +4032,26 @@ pub fn run_gradle_diagnose_with_log(
             }
             let (stack_trace, stack_frames_omitted) =
                 truncate_stack_trace(raw_stack.as_deref(), params.max_stack_frames);
+            let root_cause_kind = (!chain.is_empty()).then(|| {
+                crate::gradle::failure::classify_cause_chain(
+                    Some(&task_path),
+                    &chain,
+                    root.as_deref(),
+                    false,
+                )
+            });
             failed_tasks.push(DiagnosedFailedTask {
                 task_path,
                 failure_type,
-                message,
+                message: root.clone().or_else(|| wrapper.clone()),
                 stack_trace,
                 stack_frames_omitted,
+                wrapper_message: wrapper.filter(|w| Some(w) != root.as_ref()),
+                root_cause: root,
+                root_cause_kind,
+                where_location: None,
+                compiler_errors: Vec::new(),
+                worker_exit: None,
             });
         }
     }
@@ -2704,7 +4067,7 @@ pub fn run_gradle_diagnose_with_log(
         test_candidates.extend(parsed);
     }
 
-    let failed_tests = merge_test_candidates(test_candidates, params.max_stack_frames);
+    let mut failed_tests = merge_test_candidates(test_candidates, params.max_stack_frames);
 
     let project_dir_str = project_dir.to_string_lossy().into_owned();
     let resolved_log_path = match log_path {
@@ -2724,32 +4087,220 @@ pub fn run_gradle_diagnose_with_log(
         None
     };
 
+    // Gradle's console failure block: attach `* Where:` and the concrete cause to the failed
+    // tasks, and surface failures that never reached failure-report.json (configuration time).
+    let log_analysis = extra_log
+        .as_ref()
+        .map(|(_, body)| crate::gradle::failure::parse_gradle_log(body));
+    // A failure-report.json left by a previous build (this build failed before Layer 0 wrote
+    // one, e.g. at configuration time) is not this build's evidence.
+    let report_stale = match (&log_analysis, &extra_log, &raw_report) {
+        (Some(la), Some((_, body)), Some(_)) => {
+            let report_tasks: Vec<String> =
+                failed_tasks.iter().map(|t| t.task_path.clone()).collect();
+            !crate::gradle::failure::report_matches_log(la, body, &report_tasks)
+        }
+        _ => false,
+    };
+    let stale_report_tasks: Vec<String> = if report_stale {
+        let tasks = failed_tasks.iter().map(|t| t.task_path.clone()).collect();
+        failed_tasks.clear();
+        seen_failed_tasks.clear();
+        failed_tests.clear();
+        tasks
+    } else {
+        Vec::new()
+    };
+    let raw_report = raw_report.filter(|_| !report_stale);
+    let mut log_failures: Vec<crate::gradle::failure::GradleLogFailure> = Vec::new();
+    if let Some(ref la) = log_analysis {
+        log_failures = la.failures.clone();
+        for lf in &la.failures {
+            let Some(ref tp) = lf.task_path else {
+                continue;
+            };
+            if !seen_failed_tasks.contains(tp) {
+                seen_failed_tasks.insert(tp.clone());
+                failed_tasks.push(DiagnosedFailedTask {
+                    task_path: tp.clone(),
+                    failure_type: None,
+                    message: lf.root_cause.clone().or_else(|| lf.what_went_wrong.first().cloned()),
+                    stack_trace: None,
+                    stack_frames_omitted: None,
+                    root_cause: lf.root_cause.clone(),
+                    wrapper_message: lf
+                        .what_went_wrong
+                        .first()
+                        .filter(|w| lf.root_cause.as_ref() != Some(*w))
+                        .cloned(),
+                    root_cause_kind: None,
+                    where_location: None,
+                    compiler_errors: Vec::new(),
+                    worker_exit: None,
+                });
+            }
+        }
+        // `> Task :x FAILED` without a matching failure block (truncated or custom logs).
+        for tp in &la.failed_task_headers {
+            if seen_failed_tasks.insert(tp.clone()) {
+                failed_tasks.push(DiagnosedFailedTask {
+                    task_path: tp.clone(),
+                    failure_type: None,
+                    message: None,
+                    stack_trace: None,
+                    stack_frames_omitted: None,
+                    root_cause: None,
+                    wrapper_message: None,
+                    root_cause_kind: None,
+                    where_location: None,
+                    compiler_errors: Vec::new(),
+                    worker_exit: None,
+                });
+            }
+        }
+        for task in &mut failed_tasks {
+            if let Some(lf) = la.failure_for_task(&task.task_path) {
+                if task.where_location.is_none() {
+                    task.where_location = lf.where_location.clone();
+                }
+                if task.root_cause.is_none() && lf.root_cause.is_some() {
+                    task.root_cause = lf.root_cause.clone();
+                    task.message = lf.root_cause.clone();
+                }
+                // The log block sees compiler output and resolution details the report lacks.
+                if task.root_cause_kind.is_none()
+                    || matches!(
+                        task.root_cause_kind.as_deref(),
+                        Some("task_failure" | "generic")
+                    )
+                {
+                    task.root_cause_kind = Some(lf.kind.clone());
+                }
+            }
+            if task.root_cause_kind.as_deref() == Some("compilation")
+                || (task.root_cause.is_none()
+                    && la.compiler_error_count > 0
+                    && task
+                        .task_path
+                        .rsplit(':')
+                        .next()
+                        .is_some_and(|l| l.starts_with("compile")))
+            {
+                task.root_cause_kind = Some("compilation".to_string());
+                task.compiler_errors = la.compiler_errors.clone();
+                // `Compilation failed; see the compiler error output` only points elsewhere: the
+                // first compiler error is the root cause, the Gradle message its wrapper.
+                let generic = task.root_cause.as_deref().is_none_or(|r| {
+                    r.starts_with("Compilation failed")
+                        || r.starts_with("Compilation error")
+                        || crate::gradle::failure::is_wrapper_message(r)
+                });
+                if let Some(first) = la.compiler_errors.first().filter(|_| generic) {
+                    if task.wrapper_message.is_none() {
+                        task.wrapper_message = task.root_cause.take();
+                    }
+                    task.root_cause = Some(first.display());
+                    task.message = Some(first.display());
+                }
+            }
+        }
+    }
+
+    // Worker deaths: `processLedger` / `crashDiagnostics` name the signal and exit code that
+    // Gradle's own message ("finished with non-zero exit value 143") only hints at.
+    let hang_analysis = raw_report
+        .as_ref()
+        .and_then(|r| r.hang_analysis.clone())
+        .filter(|v| !v.is_null());
+    if let Some(ref rep) = raw_report {
+        apply_worker_exits(rep, &mut failed_tasks);
+    }
+    // `Gradle Test Executor N` / `failed to execute tests` is Gradle's pseudo-test for a test
+    // worker that died: it is not a selectable test, it is the task's root cause.
+    let pseudo_tests: Vec<DiagnosedFailedTest> = {
+        let (pseudo, real): (Vec<_>, Vec<_>) = std::mem::take(&mut failed_tests)
+            .into_iter()
+            .partition(|t| {
+                crate::gradle::failure::is_test_worker_pseudo_test(&t.class_name, &t.method_name)
+            });
+        failed_tests = real;
+        pseudo
+    };
+    for pt in &pseudo_tests {
+        apply_test_worker_crash(pt, raw_report.as_ref(), &mut failed_tasks, &mut seen_failed_tasks);
+    }
+
     let mut owned_sig_sources: Vec<(String, String)> = Vec::new();
+    // Keyword signatures only see failure-relevant log text (failure block, failed task and
+    // failed test output), never the lines of passing tests or a successful build.
+    let sig_log: Option<(String, String)> = match (&extra_log, &log_analysis) {
+        (Some((src, body)), Some(la)) => la
+            .signature_text(body)
+            .map(|text| (src.clone(), text.to_string())),
+        _ => None,
+    };
     let sig_inputs = collect_signature_inputs(
         &failed_tasks,
         &failed_tests,
-        extra_log.as_ref(),
+        sig_log.as_ref(),
         &mut owned_sig_sources,
     );
     let failure_classifications =
         crate::log_signatures::classify_failure_signatures(&sig_inputs, &project_dir);
 
     let mut next_actions: Vec<DiagnoseNextAction> = Vec::new();
+    // Tests whose own failure text is a port bind collision go first, with the port-leak detector.
+    let bind_sources: BTreeSet<&str> = failure_classifications
+        .iter()
+        .filter(|m| m.id == "bind_collision")
+        .map(|m| m.source.as_str())
+        .collect();
+    let mut port_actions: Vec<DiagnoseNextAction> = Vec::new();
+    let mut test_actions: Vec<DiagnoseNextAction> = Vec::new();
     for ft in &failed_tests {
-        next_actions.push(DiagnoseNextAction {
-            tool: "rewind_check".to_string(),
-            args: json!({
-                "target": format!("{}#{}", ft.class_name, ft.method_name),
-                "runtime": "jvm",
-                "seeds": 50
-            }),
-            reason: "Determine if test failure is a concurrency/timing flake and find decidingStep"
-                .to_string(),
+        let target = format!("{}#{}", ft.class_name, ft.method_name);
+        let port = bind_sources.contains(format!("test:{target}").as_str());
+        let mut args = json!({
+            "target": target,
+            "runtime": "jvm",
+            "seeds": 50,
+            "working_dir": project_dir_str,
         });
+        if let Some(tp) = &ft.task_path {
+            args["gradle_task"] = json!(tp);
+        }
+        if port {
+            args["detect_port_leaks"] = json!(true);
+            let task = ft.task_path.as_deref().unwrap_or("the Test task");
+            let mut reason = format!(
+                "{target} failed binding a port (BindException): re-run it under Rewind with the port-leak detector to find the leaked or hard-coded port"
+            );
+            if xml_files_scanned > 1 {
+                reason.push_str(&format!(
+                    "; {xml_files_scanned} JUnit XML files show several test classes ran in {task}: with {task}'s maxParallelForks > 1 they can bind the same fixed port at once (set maxParallelForks = 1 to confirm, or bind port 0)"
+                ));
+            }
+            port_actions.push(DiagnoseNextAction {
+                tool: "rewind_check".to_string(),
+                args,
+                reason,
+            });
+        } else {
+            test_actions.push(DiagnoseNextAction {
+                tool: "rewind_check".to_string(),
+                args,
+                reason:
+                    "Determine if test failure is a concurrency/timing flake and find decidingStep"
+                        .to_string(),
+            });
+        }
     }
+    next_actions.extend(port_actions);
+    next_actions.extend(test_actions);
 
     for task in &failed_tasks {
-        let covered_by_test_failures = !failed_tests.is_empty()
+        let covered_by_test_failures = task.worker_exit.is_none()
+            && !failed_tests.is_empty()
             && (failed_tests
                 .iter()
                 .any(|ft| ft.task_path.as_deref() == Some(task.task_path.as_str()))
@@ -2757,15 +4308,54 @@ pub fn run_gradle_diagnose_with_log(
         if covered_by_test_failures {
             continue;
         }
+        next_actions.push(diagnose_task_next_action(
+            task,
+            &project_dir_str,
+            extra_log.as_ref().map(|(p, _)| p.as_str()),
+            log_analysis
+                .as_ref()
+                .and_then(|la| la.failure_for_task(&task.task_path)),
+        ));
+        // Unclassified or missing-file/class failures: a task-order / missing-dependency flake
+        // is still plausible, so re-running shuffled builds comes second. Classified causes
+        // (compilation, dependency, configuration, dead worker) get no check-build.
+        if matches!(
+            task.root_cause_kind.as_deref(),
+            None | Some("task_failure" | "generic" | "missing_file" | "missing_class")
+        ) {
+            next_actions.push(DiagnoseNextAction {
+                tool: "rewind_gradle_check_build".to_string(),
+                args: json!({
+                    "project_dir": project_dir_str,
+                    "tasks": [task.task_path],
+                    "seeds": 10
+                }),
+                reason: "If a re-run of the same command passes, the failure may depend on task order: re-run shuffled builds to detect a task-order / missing-dependency flake"
+                    .to_string(),
+            });
+        }
+    }
+    // Configuration-time failures (no task): fix the build script at `* Where:`.
+    for lf in log_failures.iter().filter(|f| f.task_path.is_none()) {
         next_actions.push(DiagnoseNextAction {
-            tool: "rewind_gradle_check_build".to_string(),
+            tool: "fix_build_script".to_string(),
             args: json!({
                 "project_dir": project_dir_str,
-                "tasks": [task.task_path],
-                "seeds": 10
+                "where": lf.where_location,
+                "root_cause": lf.root_cause,
             }),
-            reason: "Determine if task failure is a task-order / missing-dependency build flake"
-                .to_string(),
+            reason: format!(
+                "Configuration-time failure ({}){}: {}",
+                lf.kind,
+                lf.where_location
+                    .as_ref()
+                    .map(|w| format!(" at {}", w.display()))
+                    .unwrap_or_default(),
+                lf.root_cause
+                    .as_deref()
+                    .or(lf.what_went_wrong.first().map(String::as_str))
+                    .unwrap_or("see the log")
+            ),
         });
     }
 
@@ -2779,12 +4369,60 @@ pub fn run_gradle_diagnose_with_log(
     let report_status = raw_report
         .as_ref()
         .and_then(|r| non_empty_opt(r.status.clone()));
-    let has_failures =
-        !failed_tests.is_empty() || !failed_tasks.is_empty() || !failure_classifications.is_empty();
+    let log_says_failed = log_analysis.as_ref().is_some_and(|la| la.build_failed);
+    let has_failures = !failed_tests.is_empty()
+        || !failed_tasks.is_empty()
+        || !failure_classifications.is_empty()
+        || !log_failures.is_empty()
+        || log_says_failed;
     let report_indicates_pass = matches!(
         report_status.as_deref().map(str::to_ascii_lowercase).as_deref(),
         Some("passed" | "pass" | "success" | "ok" | "no_failures_found")
     );
+    let mut evidence: Vec<String> = Vec::new();
+    if report_stale {
+        evidence.push(format!(
+            "failure-report.json is stale: its failed task(s) {} do not appear in this console log (a previous build wrote it); ignored",
+            stale_report_tasks.join(", ")
+        ));
+    } else if report_found {
+        evidence.push(format!(
+            "failure-report.json (status={})",
+            report_status.as_deref().unwrap_or("unset")
+        ));
+    }
+    if hang_analysis.is_some() {
+        evidence.push("failure-report.json hangAnalysis present (see hang_analysis)".to_string());
+    }
+    for task in failed_tasks.iter().filter(|t| t.worker_exit.is_some()) {
+        evidence.push(format!(
+            "worker exit of {} from failure-report.json processLedger/crashDiagnostics or the Gradle Test Executor pseudo-test",
+            task.task_path
+        ));
+    }
+    if xml_files_scanned > 0 {
+        evidence.push(format!("{xml_files_scanned} JUnit XML file(s)"));
+    }
+    if let (Some((src, _)), Some(la)) = (&extra_log, &log_analysis) {
+        let outcome = if la.build_failed {
+            "build failed"
+        } else if la.build_succeeded {
+            "BUILD SUCCESSFUL"
+        } else {
+            "no build outcome"
+        };
+        evidence.push(format!(
+            "console log {src} ({outcome}, {} failure block(s))",
+            la.failures.len()
+        ));
+        if la.build_failed && !report_stale && (!report_found || report_indicates_pass) {
+            evidence.push(if report_found {
+                "failure-report.json says the build passed but the console log shows a failure; the log wins".to_string()
+            } else {
+                "no failure-report.json (configuration-time failures and stale-report cleanup leave none); status comes from the console log".to_string()
+            });
+        }
+    }
 
     let status = if has_failures {
         report_status
@@ -2796,22 +4434,31 @@ pub fn run_gradle_diagnose_with_log(
         "no_failures_found".to_string()
     };
 
+    // A dead worker is more specific than the report's generic `task_failure`.
+    let worker_kind = failed_tasks
+        .iter()
+        .filter(|t| t.worker_exit.is_some())
+        .find_map(|t| t.root_cause_kind.clone());
     let kind = if status == "no_failures_found" {
         None
     } else {
         raw_report
             .as_ref()
             .and_then(|r| non_empty_opt(r.kind.clone()))
+            .filter(|k| worker_kind.is_none() || !matches!(k.as_str(), "task_failure" | "test_failure"))
+            .or(worker_kind)
             .or_else(|| {
                 if !failed_tests.is_empty() {
                     Some("test_failure".to_string())
                 } else if !failed_tasks.is_empty() {
                     Some("build_failure".to_string())
+                } else if log_failures.iter().any(|f| f.task_path.is_none()) {
+                    Some("configuration_failure".to_string())
                 } else if failure_classifications.iter().any(|m| {
                     m.category == crate::log_signatures::SignatureCategory::Infra
                 }) {
                     Some("infra_failure".to_string())
-                } else if !failure_classifications.is_empty() {
+                } else if !failure_classifications.is_empty() || log_says_failed {
                     Some("build_failure".to_string())
                 } else {
                     None
@@ -2845,8 +4492,354 @@ pub fn run_gradle_diagnose_with_log(
         failed_tasks,
         failed_tests,
         failure_classifications,
+        log_failures,
+        evidence,
+        hang_analysis,
+        report_stale,
         next_actions,
     })
+}
+
+/// JVM heap/stack options of a worker's argv (what `maxHeapSize` / `jvmArgs` produced).
+fn worker_heap_args(argv: Option<&[String]>) -> Vec<String> {
+    argv.unwrap_or(&[])
+        .iter()
+        .filter(|a| {
+            a.starts_with("-Xmx")
+                || a.starts_with("-Xms")
+                || a.starts_with("-Xss")
+                || a.starts_with("-XX:MaxRAM")
+                || a.starts_with("-XX:MaxMetaspaceSize")
+        })
+        .cloned()
+        .collect()
+}
+
+/// `Gradle Worker Daemon 1` from `Process 'Gradle Worker Daemon 1' finished with ...`.
+fn worker_process_name(task: &DiagnosedFailedTask, is_test: bool) -> String {
+    [&task.root_cause, &task.wrapper_message, &task.message]
+        .into_iter()
+        .flatten()
+        .find_map(|m| {
+            let rest = m.split_once("Process '")?.1;
+            Some(rest.split('\'').next()?.to_string())
+        })
+        .unwrap_or_else(|| {
+            if is_test {
+                "test worker JVM".to_string()
+            } else {
+                "Gradle worker process".to_string()
+            }
+        })
+}
+
+/// Make a dead worker (`processLedger` signal / non-zero exit, `crashDiagnostics`) the root
+/// cause of its task; Gradle's own message becomes the wrapper.
+fn apply_worker_exits(rep: &RawFailureReport, failed_tasks: &mut [DiagnosedFailedTask]) {
+    let crash = rep.crash_diagnostics.as_ref();
+    let crash_kind = crash.and_then(|c| non_empty_opt(c.crash_kind.clone()));
+    let apply = |task: &mut DiagnosedFailedTask,
+                     is_test: bool,
+                     exit_code: Option<i64>,
+                     signal: Option<String>,
+                     duration_ms: Option<u64>,
+                     jvm_args: Vec<String>| {
+        let process = worker_process_name(task, is_test);
+        let description = crate::gradle::failure::describe_worker_exit(
+            &task.task_path,
+            &process,
+            exit_code,
+            signal.as_deref(),
+            duration_ms,
+        );
+        if let Some(previous) = task.root_cause.take() {
+            task.wrapper_message = Some(previous);
+        }
+        task.root_cause = Some(description.clone());
+        task.message = Some(description);
+        task.root_cause_kind = Some(
+            if is_test {
+                "test_worker_crash"
+            } else {
+                "worker_crash"
+            }
+            .to_string(),
+        );
+        task.worker_exit = Some(crate::gradle::failure::WorkerExit {
+            process,
+            exit_code,
+            signal,
+            duration_ms,
+            crash_kind: crash_kind.clone(),
+            jvm_args,
+            test_report: None,
+        });
+    };
+    for entry in rep.process_ledger.as_deref().unwrap_or(&[]) {
+        let signal = non_empty_opt(entry.signal.clone());
+        if signal.is_none() && !entry.exit_code.is_some_and(|c| c != 0) {
+            continue;
+        }
+        let Some(tp) = entry.task_path.as_deref() else {
+            continue;
+        };
+        let Some(task) = failed_tasks.iter_mut().find(|t| t.task_path == tp) else {
+            continue;
+        };
+        let is_test = entry.task_type.as_deref() == Some("Test");
+        apply(
+            task,
+            is_test,
+            entry.exit_code,
+            signal,
+            entry.duration_ms,
+            worker_heap_args(entry.argv.as_deref()),
+        );
+    }
+    // crashDiagnostics without a ledger entry: it belongs to the only failed task.
+    if let (Some(c), [task]) = (crash, &mut *failed_tasks) {
+        let crashed = crash_kind.is_some()
+            || non_empty_opt(c.signal.clone()).is_some()
+            || c.exit_code.is_some_and(|x| x != 0)
+            || c.hs_err_excerpt.as_ref().is_some_and(|v| !v.is_null());
+        if crashed && task.worker_exit.is_none() {
+            let is_test = is_test_task_path(&task.task_path);
+            apply(task, is_test, c.exit_code, non_empty_opt(c.signal.clone()), None, Vec::new());
+        }
+    }
+}
+
+/// Gradle's `Gradle Test Executor N` / `failed to execute tests` pseudo-test: the test worker
+/// JVM died. The deepest `Caused by:` (e.g. an OutOfMemoryError) is the root cause when it
+/// survived; otherwise say the worker terminated abnormally and point at its heap settings.
+fn apply_test_worker_crash(
+    pt: &DiagnosedFailedTest,
+    rep: Option<&RawFailureReport>,
+    failed_tasks: &mut Vec<DiagnosedFailedTask>,
+    seen_failed_tasks: &mut BTreeSet<String>,
+) {
+    let tp = pt.task_path.clone().unwrap_or_else(|| ":test".to_string());
+    if seen_failed_tasks.insert(tp.clone()) {
+        failed_tasks.push(DiagnosedFailedTask {
+            task_path: tp.clone(),
+            failure_type: None,
+            message: None,
+            stack_trace: None,
+            stack_frames_omitted: None,
+            root_cause: None,
+            wrapper_message: None,
+            root_cause_kind: None,
+            where_location: None,
+            compiler_errors: Vec::new(),
+            worker_exit: None,
+        });
+    }
+    let Some(task) = failed_tasks.iter_mut().find(|t| t.task_path == tp) else {
+        return;
+    };
+    let ledger = rep
+        .and_then(|r| r.process_ledger.as_deref())
+        .and_then(|l| l.iter().find(|e| e.task_path.as_deref() == Some(tp.as_str())));
+    let jvm_args = worker_heap_args(ledger.and_then(|e| e.argv.as_deref()));
+    // `There were failing tests. See the report at: ...` is a wrapper, so look at the whole chain.
+    let report_chain: Vec<String> = rep
+        .map(|r| {
+            r.failed_tasks
+                .iter()
+                .filter_map(|e| match e {
+                    RawFailedTaskEntry::Obj(o) if o.path.trim() == tp => {
+                        Some(crate::gradle::failure::flatten_chain(&o.failures))
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        })
+        .unwrap_or_default();
+    let test_report = [&task.root_cause, &task.wrapper_message, &task.message]
+        .into_iter()
+        .flatten()
+        .chain(report_chain.iter())
+        .find_map(|m| {
+            let r = m.split_once("See the report at: ")?.1.trim();
+            Some(r.strip_prefix("file://").unwrap_or(r).to_string())
+        });
+    if let Some(we) = task.worker_exit.as_mut() {
+        // The ledger already named the signal / exit code; add the heap and report pointers.
+        if we.jvm_args.is_empty() {
+            we.jvm_args = jvm_args;
+        }
+        we.test_report = we.test_report.take().or(test_report);
+        return;
+    }
+    let texts: Vec<&str> = [&pt.message, &pt.stack_trace, &task.stack_trace]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    let cause = pt
+        .stack_trace
+        .as_deref()
+        .and_then(crate::gradle::failure::deepest_caused_by)
+        .or_else(|| {
+            texts.iter().find_map(|t| {
+                t.lines()
+                    .find(|l| l.contains("OutOfMemoryError"))
+                    .map(|l| l.trim().to_string())
+            })
+        });
+    let description = match cause {
+        Some(c) => format!("test worker JVM of {tp} failed: {c}"),
+        None => format!(
+            "test worker JVM of {tp} terminated abnormally ({} could not complete; no OutOfMemoryError or other cause survived in the JUnit XML or failure-report.json)",
+            pt.class_name
+        ),
+    };
+    if let Some(previous) = task.root_cause.take() {
+        task.wrapper_message = Some(previous);
+    }
+    task.root_cause = Some(description.clone());
+    task.message = Some(description);
+    task.root_cause_kind = Some("test_worker_crash".to_string());
+    task.worker_exit = Some(crate::gradle::failure::WorkerExit {
+        process: format!("test worker JVM ({})", pt.class_name),
+        exit_code: ledger.and_then(|e| e.exit_code),
+        signal: ledger.and_then(|e| non_empty_opt(e.signal.clone())),
+        duration_ms: ledger.and_then(|e| e.duration_ms),
+        crash_kind: None,
+        jvm_args,
+        test_report,
+    });
+}
+
+/// Next action for a failed non-test task, chosen from its root-cause kind: a missing
+/// file/class makes an undeclared task dependency plausible (`rewind why-failed` names the
+/// producer); a compilation error points at the first compiler error (re-running shuffled builds
+/// cannot help); anything else goes to `rewind why-failed`.
+fn diagnose_task_next_action(
+    task: &DiagnosedFailedTask,
+    project_dir_str: &str,
+    log_path: Option<&str>,
+    log_failure: Option<&crate::gradle::failure::GradleLogFailure>,
+) -> DiagnoseNextAction {
+    let why_failed = |reason: String| DiagnoseNextAction {
+        tool: "rewind_why_failed".to_string(),
+        args: json!({ "project_dir": project_dir_str, "log": log_path }),
+        reason,
+    };
+    match task.root_cause_kind.as_deref() {
+        Some("dependency_not_found") => {
+            let coordinate = task
+                .root_cause
+                .as_deref()
+                .and_then(|r| r.split_once("Could not find "))
+                .map(|(_, c)| c.trim().trim_end_matches('.').to_string());
+            // `Could not resolve all files for configuration ':core:compileClasspath'.`
+            let configuration = log_failure.and_then(|f| {
+                f.what_went_wrong.iter().find_map(|l| {
+                    let rest = l.split_once("for configuration '")?.1;
+                    Some(rest.split('\'').next()?.to_string())
+                })
+            });
+            let searched: Vec<String> = log_failure
+                .map(|f| {
+                    f.details
+                        .iter()
+                        .filter(|d| d.contains("://"))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            DiagnoseNextAction {
+                tool: "check_dependency".to_string(),
+                args: json!({
+                    "project_dir": project_dir_str,
+                    "task": task.task_path,
+                    "coordinate": coordinate,
+                    "configuration": configuration,
+                    "searched_locations": searched,
+                }),
+                reason: format!(
+                    "Dependency {} was not found in the configured repositories{}: check the coordinate (group:artifact:version) and the repositories {{}} block; this is not a network failure",
+                    coordinate.as_deref().unwrap_or("<unknown>"),
+                    if searched.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (searched: {})", searched.join(", "))
+                    }
+                ),
+            }
+        }
+        Some("missing_file" | "missing_class") => why_failed(format!(
+            "{} failed on a missing {}: an undeclared producer -> consumer task dependency is plausible; why-failed matches the missing path against recorded task outputs",
+            task.task_path,
+            if task.root_cause_kind.as_deref() == Some("missing_class") { "class" } else { "file" }
+        )),
+        Some("compilation") => {
+            let first = task.compiler_errors.first();
+            DiagnoseNextAction {
+                tool: "fix_compile_error".to_string(),
+                args: json!({
+                    "project_dir": project_dir_str,
+                    "task": task.task_path,
+                    "file": first.map(|c| c.file.clone()),
+                    "line": first.map(|c| c.line),
+                    "message": first.map(|c| c.message.clone()),
+                }),
+                reason: match first {
+                    Some(c) => format!("Compilation failed: fix {} then re-run {}", c.display(), task.task_path),
+                    None => format!(
+                        "Compilation failed in {}; pass the console log (--log) to locate the first compiler error",
+                        task.task_path
+                    ),
+                },
+            }
+        }
+        Some("worker_crash" | "test_worker_crash") => {
+            let we = task.worker_exit.clone().unwrap_or_default();
+            let heap = if we.jvm_args.is_empty() {
+                String::new()
+            } else {
+                format!(" (the worker ran with {})", we.jvm_args.join(" "))
+            };
+            let reason = if we.signal.is_some() {
+                format!(
+                    "{}: a signal from outside the worker killed it (CI step timeout, OOM killer or a cancelled build); find what sent it, re-running a shuffled build cannot help. Re-run {} with --info to see the worker's last output",
+                    task.root_cause.as_deref().unwrap_or("worker killed"),
+                    task.task_path
+                )
+            } else if task.root_cause_kind.as_deref() == Some("test_worker_crash") {
+                format!(
+                    "{}: check the Test task's maxHeapSize/jvmArgs{heap}{}; re-run {} with --info to see the worker's stderr",
+                    task.root_cause.as_deref().unwrap_or("test worker crashed"),
+                    we.test_report
+                        .as_deref()
+                        .map(|r| format!(" and the test report {r}"))
+                        .unwrap_or_default(),
+                    task.task_path
+                )
+            } else {
+                format!(
+                    "{}: check the worker's heap settings{heap}; re-run {} with --info to see its last output",
+                    task.root_cause.as_deref().unwrap_or("worker crashed"),
+                    task.task_path
+                )
+            };
+            DiagnoseNextAction {
+                tool: "inspect_worker_crash".to_string(),
+                args: json!({
+                    "project_dir": project_dir_str,
+                    "task": task.task_path,
+                    "worker_exit": we,
+                }),
+                reason,
+            }
+        }
+        _ => why_failed(format!(
+            "Trace the cause of {} through the task chain and build reports",
+            task.task_path
+        )),
+    }
 }
 
 /// Metadata describing a Gradle `Test` task and its associated source set.
@@ -3884,9 +5877,23 @@ pub struct GradleTaskProbeMetadata {
     pub system_properties: BTreeMap<String, String>,
     pub environment: BTreeMap<String, String>,
     pub java_executable: Option<PathBuf>,
+    /// Full Gradle path of the probed `Test` task (e.g. `:subproject-b:test`).
+    #[serde(default)]
+    pub task_path: Option<String>,
+    /// Absolute directory of the project that owns the probed task.
+    #[serde(default)]
+    pub project_dir: Option<PathBuf>,
 }
 
+/// Parse the first `Test` task record printed by the classpath probe init script.
 pub fn parse_gradle_task_probe(output: &str) -> Result<GradleTaskProbeMetadata> {
+    Ok(parse_gradle_task_probes(output)?.swap_remove(0))
+}
+
+/// Parse every `Test` task record printed by the classpath probe init script. A record starts at
+/// each `REWIND_TEST_TASK_PATH=` line; output without such a line is a single record.
+pub fn parse_gradle_task_probes(output: &str) -> Result<Vec<GradleTaskProbeMetadata>> {
+    let mut records = Vec::new();
     let mut data = GradleTaskProbeMetadata::default();
     for line in output.lines() {
         let Some((key, value)) = line.trim_start().split_once('=') else {
@@ -3898,6 +5905,14 @@ pub fn parse_gradle_task_probe(output: &str) -> Result<GradleTaskProbeMetadata> 
                 .collect()
         };
         match key {
+            "REWIND_TEST_TASK_PATH" => {
+                let prev = std::mem::take(&mut data);
+                if !prev.classpath.is_empty() || prev.task_path.is_some() {
+                    records.push(prev);
+                }
+                data.task_path = Some(value.to_owned()).filter(|v| !v.is_empty());
+            }
+            "REWIND_TEST_PROJECT_DIR" if !value.is_empty() => data.project_dir = Some(value.into()),
             "REWIND_TEST_CLASSES_DIRS" => data.test_classes_dirs = paths(),
             "REWIND_TEST_CLASSPATH" => data.classpath = paths(),
             "REWIND_TEST_WORKING_DIR" if !value.is_empty() => data.working_dir = Some(value.into()),
@@ -3910,18 +5925,199 @@ pub fn parse_gradle_task_probe(output: &str) -> Result<GradleTaskProbeMetadata> 
             _ => {}
         }
     }
-    if data.classpath.is_empty() {
+    records.push(data);
+    records.retain(|r| !r.classpath.is_empty());
+    if records.is_empty() {
         bail!("Gradle returned no Test classpath");
     }
-    Ok(data)
+    Ok(records)
 }
 
-/// Cache only task-specific environment overrides, never the inherited process environment.
+/// The `Test` task chosen among several probe records, plus a one-line note when the choice was
+/// ambiguous or a fallback.
+#[derive(Clone, Debug)]
+pub struct GradleProbeSelection {
+    pub probe: GradleTaskProbeMetadata,
+    pub warning: Option<String>,
+}
+
+/// Derive the test class from a CLI target: first whitespace-separated target, without the
+/// `#method` part or a JUnit-style `(...)` suffix.
+pub fn gradle_target_class(target: &str) -> Option<String> {
+    let first = target.split_whitespace().next()?;
+    let cls = first.split('#').next().unwrap_or(first);
+    let cls = cls.split('(').next().unwrap_or(cls).trim();
+    (!cls.is_empty()).then(|| cls.to_owned())
+}
+
+/// Candidate `.class` paths (relative) for a binary or canonical class name: `a.b.Outer.Inner`
+/// maps to `a/b/Outer/Inner.class`, then `a/b/Outer$Inner.class`, and so on.
+fn class_file_candidates(class: &str) -> Vec<PathBuf> {
+    let comps: Vec<&str> = class.split('.').filter(|c| !c.is_empty()).collect();
+    if comps.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for split in (1..comps.len()).rev() {
+        let mut p: PathBuf = comps[..split].iter().collect();
+        p.push(format!("{}.class", comps[split..].join("$")));
+        out.push(p);
+    }
+    if comps.len() == 1 {
+        out.push(PathBuf::from(format!("{}.class", comps[0])));
+    }
+    out
+}
+
+/// Find a source file for `class` under `<project_dir>/src/<sourceSet>/<lang>/`; returns the
+/// source set name and the file.
+fn find_class_source(project_dir: &Path, class: &str) -> Option<(String, PathBuf)> {
+    let outer = class.split('$').next().unwrap_or(class);
+    let comps: Vec<&str> = outer.split('.').filter(|c| !c.is_empty()).collect();
+    let mut rels = Vec::new();
+    for len in (1..=comps.len()).rev() {
+        if len < 2 && comps.len() > 1 {
+            break;
+        }
+        rels.push(comps[..len].iter().collect::<PathBuf>());
+    }
+    let mut source_sets: Vec<_> = fs::read_dir(project_dir.join("src"))
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    source_sets.sort();
+    for rel in &rels {
+        for ss in &source_sets {
+            for (lang, ext) in [
+                ("java", "java"),
+                ("kotlin", "kt"),
+                ("groovy", "groovy"),
+                ("scala", "scala"),
+            ] {
+                let mut file = project_dir.join("src").join(ss).join(lang).join(rel);
+                file.set_extension(ext);
+                if file.is_file() {
+                    return Some((ss.clone(), file));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Pick the probed `Test` task that owns `target_class` (see `gradle_target_class`).
+///
+/// One probe wins outright. Otherwise the probe whose `testClassesDirs` contain the class file
+/// wins (first in probe order when several do, with a warning). When the class is compiled
+/// nowhere but its source exists in exactly one project, this fails with the `testClasses`
+/// command to run. Else the root project's task (or the first) is used, with a warning.
+pub fn select_gradle_task_probe(
+    mut probes: Vec<GradleTaskProbeMetadata>,
+    root: &Path,
+    target_class: Option<&str>,
+) -> Result<GradleProbeSelection> {
+    if probes.is_empty() {
+        bail!("Gradle returned no Test task");
+    }
+    if probes.len() == 1 {
+        return Ok(GradleProbeSelection {
+            probe: probes.swap_remove(0),
+            warning: None,
+        });
+    }
+    let path_of = |p: &GradleTaskProbeMetadata| p.task_path.clone().unwrap_or_else(|| "?".into());
+    let candidates = probes.iter().map(path_of).collect::<Vec<_>>().join(", ");
+    let class = target_class.map(str::trim).filter(|c| !c.is_empty());
+    if let Some(class) = class {
+        let files = class_file_candidates(class);
+        let hits: Vec<usize> = (0..probes.len())
+            .filter(|&i| {
+                probes[i]
+                    .test_classes_dirs
+                    .iter()
+                    .any(|d| files.iter().any(|f| d.join(f).is_file()))
+            })
+            .collect();
+        if let Some(&first) = hits.first() {
+            let warning = (hits.len() > 1).then(|| {
+                let tasks: Vec<_> = hits.iter().map(|&i| path_of(&probes[i])).collect();
+                format!(
+                    "test class {class} is compiled in several Gradle Test tasks ({}); using {}. Pass --gradle-task <path> to choose another.",
+                    tasks.join(", "),
+                    tasks[0]
+                )
+            });
+            return Ok(GradleProbeSelection {
+                probe: probes.swap_remove(first),
+                warning,
+            });
+        }
+        let sources: Vec<(usize, String, PathBuf)> = (0..probes.len())
+            .filter_map(|i| {
+                let dir = probes[i].project_dir.as_deref()?;
+                let (ss, file) = find_class_source(dir, class)?;
+                Some((i, ss, file))
+            })
+            .collect();
+        if let [(i, ss, file)] = sources.as_slice() {
+            let probe = &probes[*i];
+            let task_path = path_of(probe);
+            let project_path = task_path.rsplit_once(':').map_or("", |(p, _)| p);
+            let classes_task = match ss.as_str() {
+                "main" => "classes".to_owned(),
+                "test" => "testClasses".to_owned(),
+                other => format!("{other}Classes"),
+            };
+            let expected = probe
+                .test_classes_dirs
+                .iter()
+                .find(|d| d.components().any(|c| c.as_os_str() == ss.as_str()))
+                .or(probe.test_classes_dirs.first())
+                .map_or_else(|| "<testClassesDirs>".into(), |d| d.display().to_string());
+            bail!(
+                "test class {class} is not compiled (source: {}, expected under {expected}). Run `./gradlew {project_path}:{classes_task}` first (task {task_path}), then retry.",
+                file.display()
+            );
+        }
+    }
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let root = canon(root);
+    let idx = probes
+        .iter()
+        .position(|p| p.project_dir.as_deref().is_some_and(|d| canon(d) == root))
+        .unwrap_or(0);
+    let chosen = path_of(&probes[idx]);
+    let what = class.map_or_else(
+        || "no target class given".to_owned(),
+        |c| format!("could not locate test class {c} in any Gradle Test task"),
+    );
+    Ok(GradleProbeSelection {
+        probe: probes.swap_remove(idx),
+        warning: Some(format!(
+            "{what} (candidates: {candidates}); using {chosen}. Pass --gradle-task <path> to choose another."
+        )),
+    })
+}
+
+/// Probe a single `Test` task; with several matches, the root project's task (or the first).
 pub fn probe_gradle_task(
     root: &Path,
     task: &GradleTestTaskInfo,
     props: &GradleForwardedProperties,
 ) -> Result<GradleTaskProbeMetadata> {
+    let probes = probe_gradle_tasks(root, task, props)?;
+    Ok(select_gradle_task_probe(probes, root, None)?.probe)
+}
+
+/// Probe every `Test` task matching `task` (one record per project for a bare task name).
+/// Cache only task-specific environment overrides, never the inherited process environment.
+pub fn probe_gradle_tasks(
+    root: &Path,
+    task: &GradleTestTaskInfo,
+    props: &GradleForwardedProperties,
+) -> Result<Vec<GradleTaskProbeMetadata>> {
     use std::io::Write;
     let root = root.canonicalize()?;
     let wrapper = resolve_gradlew(&root)?;
@@ -3957,8 +6153,9 @@ pub fn probe_gradle_task(
     let cache = root.join(".rewind-rt/cache/classpath");
     let dest = cache.join(format!("{key}.json"));
     if let Ok(bytes) = fs::read(&dest) {
-        if let Ok(data) = serde_json::from_slice::<GradleTaskProbeMetadata>(&bytes) {
-            if !data.classpath.is_empty() {
+        // An older single-object cache entry fails to parse as a list: treat it as a miss.
+        if let Ok(data) = serde_json::from_slice::<Vec<GradleTaskProbeMetadata>>(&bytes) {
+            if !data.is_empty() && data.iter().all(|d| !d.classpath.is_empty()) {
                 return Ok(data);
             }
         }
@@ -3987,7 +6184,7 @@ pub fn probe_gradle_task(
         if !output.status.success() {
             bail!("Gradle probe exited with {}", output.status);
         }
-        let data = parse_gradle_task_probe(&String::from_utf8(output.stdout)?)?;
+        let data = parse_gradle_task_probes(&String::from_utf8(output.stdout)?)?;
         fs::write(&tmp, serde_json::to_vec(&data)?)?;
         fs::rename(&tmp, &dest)?;
         Ok(data)
@@ -4042,6 +6239,8 @@ pub fn build_gradle_classpath_probe_init_script(
          \x20           {matcher}\n\
          \x20       }}.all {{ t ->\n\
          {prop_lines}\
+         \x20           println(\"REWIND_TEST_TASK_PATH=\" + t.path)\n\
+         \x20           println(\"REWIND_TEST_PROJECT_DIR=\" + proj.projectDir.absolutePath)\n\
          \x20           println(\"REWIND_TEST_WORKING_DIR=\" + t.workingDir.absolutePath)\n\
          \x20           println(\"REWIND_TEST_JVM_ARGS_JSON=\" + groovy.json.JsonOutput.toJson(t.allJvmArgs))\n\
          \x20           println(\"REWIND_TEST_SYSPROPS_JSON=\" + groovy.json.JsonOutput.toJson(t.systemProperties.collectEntries {{ k,v -> [(k):String.valueOf(v)] }}))\n\
@@ -4149,6 +6348,7 @@ mod tests {
                 later_in_pass: ":use".to_string(),
                 pass_count: 3,
                 fail_count: 3,
+                ..Default::default()
             }]
         );
         assert!(report.diagnosis.contains(":gen -> :use"));
@@ -4200,6 +6400,7 @@ mod tests {
                 later_in_pass: ":writeB".to_string(),
                 pass_count: 2,
                 fail_count: 1,
+                ..Default::default()
             }]
         );
         assert!(report.diagnosis.contains("Nondeterministic build outputs"));
@@ -4244,6 +6445,7 @@ mod tests {
                 later_in_pass: ":subproject-b:consumeSharedArtifact".to_string(),
                 pass_count: 1,
                 fail_count: 1,
+                ..Default::default()
             }]
         );
     }
@@ -4325,6 +6527,7 @@ fi
                 later_in_pass: ":compile".to_string(),
                 pass_count: 2,
                 fail_count: 2,
+                ..Default::default()
             }]
         );
     }
@@ -4396,6 +6599,7 @@ fi
                 later_in_pass: ":compile".to_string(),
                 pass_count: 1,
                 fail_count: 1,
+                ..Default::default()
             }]
         );
     }
@@ -4455,6 +6659,574 @@ exit 0
         assert_eq!(report.failed, 0);
         assert_eq!(report.output_variants, 2);
         assert_eq!(report.unique_task_orders, 2);
+    }
+
+    #[cfg(unix)]
+    fn check_build_fake_gradlew(proj: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let gradlew = proj.join("gradlew");
+        let script = format!(
+            "#!/bin/sh\nhas_i=0\nseed=0\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    -I) has_i=1 ;;\n    -Prewind.taskOrderSeed=*) seed=\"${{arg#-Prewind.taskOrderSeed=}}\" ;;\n  esac\ndone\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/args.log\"\n{body}\n"
+        );
+        fs::write(&gradlew, script).unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn check_build_args_log(proj: &Path) -> Vec<String> {
+        fs::read_to_string(proj.join("args.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A rewind install layout `<root>/gradle/rewind-init.gradle.kts` + `<root>/lib/rewind-gradle-plugin.jar`.
+    fn check_build_fake_install(root: &Path) -> PathBuf {
+        fs::create_dir_all(root.join("gradle")).unwrap();
+        fs::create_dir_all(root.join("lib")).unwrap();
+        let script = root.join("gradle/rewind-init.gradle.kts");
+        fs::write(&script, "// rewind init").unwrap();
+        fs::write(root.join("lib/rewind-gradle-plugin.jar"), b"PK").unwrap();
+        script
+    }
+
+    const CHECK_BUILD_WRITE_ORDER: &str = "mkdir -p build/reports/rewind\nprintf ':a\\tSUCCESS\\n:b\\tSUCCESS\\n' > build/reports/rewind/task-order.txt\nexit 0";
+
+    #[test]
+    fn check_build_error_excerpt_cuts_on_char_boundary() {
+        // 1999 ASCII bytes + multi-byte chars around the 2000-byte cut.
+        let mut text = "x".repeat(10);
+        text.push_str(&"é€😀".repeat(400));
+        for shift in 0..4 {
+            let s = format!("{}{}", "a".repeat(shift), text);
+            let excerpt = build_error_excerpt(s.as_bytes(), b"");
+            assert!(excerpt.len() <= 2000);
+            assert!(s.ends_with(&excerpt));
+        }
+        assert_eq!(tail_on_char_boundary("ab€", 2), "");
+        assert_eq!(tail_on_char_boundary("ab€", 3), "€");
+    }
+
+    #[test]
+    fn check_build_resolver_order_and_plugin_jar_requirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let env_script = check_build_fake_install(&root.join("env"));
+        let rewind_home_script = check_build_fake_install(&root.join("rh"));
+        let home_script = check_build_fake_install(&root.join("home/.rewind"));
+        let exe_script = check_build_fake_install(&root.join("prefix"));
+        fs::create_dir_all(root.join("prefix/bin")).unwrap();
+        // A source tree above the executable.
+        let src = root.join("tree/java/rewind-gradle-plugin/src/main/resources");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("rewind-init.gradle.kts"), "// src").unwrap();
+        fs::create_dir_all(root.join("tree/target/debug")).unwrap();
+
+        let canon = |p: &Path| fs::canonicalize(p).unwrap();
+        let mut roots = InitScriptLookupRoots {
+            env_init_script: Some(env_script.clone()),
+            rewind_home: Some(root.join("rh")),
+            user_home: Some(root.join("home")),
+            current_exe: Some(root.join("prefix/bin/rewind")),
+            plugin_jar_env: None,
+        };
+        assert_eq!(resolve_rewind_gradle_init_script_with(&roots).0, Some(canon(&env_script)));
+        roots.env_init_script = None;
+        assert_eq!(
+            resolve_rewind_gradle_init_script_with(&roots).0,
+            Some(canon(&rewind_home_script))
+        );
+        roots.rewind_home = None;
+        assert_eq!(resolve_rewind_gradle_init_script_with(&roots).0, Some(canon(&home_script)));
+        roots.user_home = None;
+        assert_eq!(resolve_rewind_gradle_init_script_with(&roots).0, Some(canon(&exe_script)));
+
+        // Source tree: rejected until the plugin jar is built.
+        roots.current_exe = Some(root.join("tree/target/debug/rewind"));
+        let (found, searched) = resolve_rewind_gradle_init_script_with(&roots);
+        assert_eq!(found, None);
+        assert!(searched.iter().any(|p| p.ends_with("src/main/resources/rewind-init.gradle.kts")));
+        let libs = root.join("tree/java/rewind-gradle-plugin/build/libs");
+        fs::create_dir_all(&libs).unwrap();
+        fs::write(libs.join("rewind-gradle-plugin-0.1.0.jar"), b"PK").unwrap();
+        assert_eq!(
+            resolve_rewind_gradle_init_script_with(&roots).0,
+            Some(canon(&src.join("rewind-init.gradle.kts")))
+        );
+
+        // A script whose jar is missing is skipped in favour of the next candidate.
+        fs::remove_file(root.join("rh/lib/rewind-gradle-plugin.jar")).unwrap();
+        roots.rewind_home = Some(root.join("rh"));
+        roots.user_home = Some(root.join("home"));
+        assert_eq!(resolve_rewind_gradle_init_script_with(&roots).0, Some(canon(&home_script)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_build_injects_init_script_from_resolver_and_explicit_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        check_build_fake_gradlew(&proj, CHECK_BUILD_WRITE_ORDER);
+        let script = check_build_fake_install(&dir.path().join("rh"));
+        let roots = InitScriptLookupRoots {
+            rewind_home: Some(dir.path().join("rh")),
+            ..Default::default()
+        };
+        let params = GradleCheckBuildParams {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: vec!["build".to_string()],
+            seeds: 2,
+            ..Default::default()
+        };
+        let defaults = CheckBuildOptions::default();
+        // Not a Gradle project (no settings/build file): nothing is injected automatically.
+        let report = run_gradle_check_build_with_roots(&params, &defaults, &roots).unwrap();
+        assert!(check_build_args_log(&proj).iter().all(|l| !l.contains("-I ")));
+        assert_eq!(report.plugin_source, "none");
+        fs::remove_file(proj.join("args.log")).unwrap();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"p\"\n").unwrap();
+
+        let report = run_gradle_check_build_with_roots(&params, &defaults, &roots).unwrap();
+        let canon_script = fs::canonicalize(&script).unwrap();
+        let expected = format!("-I {}", canon_script.display());
+        let log = check_build_args_log(&proj);
+        assert_eq!(log.len(), 2);
+        assert!(log.iter().all(|l| l.contains(&expected)), "{log:?}");
+        assert_eq!(report.plugin_source, format!("init_script:{}", canon_script.display()));
+        assert_eq!(report.status, CheckBuildStatus::Clean);
+        assert!(report.task_order_verified);
+
+        // Explicit path wins over the resolver and is used even when no jar sits next to it.
+        let explicit = dir.path().join("explicit-rewind-init.gradle.kts");
+        fs::write(&explicit, "// explicit").unwrap();
+        fs::remove_file(proj.join("args.log")).unwrap();
+        let params = GradleCheckBuildParams { seeds: 1, ..params };
+        let explicit_opts = CheckBuildOptions {
+            init_script: Some(explicit.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let report = run_gradle_check_build_with_roots(&params, &explicit_opts, &roots).unwrap();
+        assert!(check_build_args_log(&proj)[0].contains(&format!("-I {}", explicit.display())));
+        assert_eq!(report.plugin_source, format!("init_script:{}", explicit.display()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_build_does_not_inject_when_user_build_or_flag_provides_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        check_build_fake_gradlew(&proj, CHECK_BUILD_WRITE_ORDER);
+        check_build_fake_install(&dir.path().join("rh"));
+        let roots = InitScriptLookupRoots {
+            rewind_home: Some(dir.path().join("rh")),
+            ..Default::default()
+        };
+        let base = GradleCheckBuildParams {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: vec!["build".to_string()],
+            seeds: 1,
+            ..Default::default()
+        };
+        let count_i = |proj: &Path| {
+            let log = check_build_args_log(proj);
+            let _ = fs::remove_file(proj.join("args.log"));
+            log[0].split(' ').filter(|a| *a == "-I").count()
+        };
+
+        // (a) the user already passes a rewind-init script.
+        let user = GradleCheckBuildParams {
+            gradle_args: vec!["-I".to_string(), "/opt/x/rewind-init.gradle.kts".to_string()],
+            ..base.clone()
+        };
+        let defaults = CheckBuildOptions::default();
+        let report = run_gradle_check_build_with_roots(&user, &defaults, &roots).unwrap();
+        assert_eq!(count_i(&proj), 1);
+        assert_eq!(report.plugin_source, "init_script:/opt/x/rewind-init.gradle.kts");
+
+        // (c) injection disabled.
+        let disabled = CheckBuildOptions {
+            no_init_script: true,
+            ..Default::default()
+        };
+        let report = run_gradle_check_build_with_roots(&base, &disabled, &roots).unwrap();
+        assert_eq!(count_i(&proj), 0);
+        assert_eq!(report.plugin_source, "none");
+
+        // (b) the build applies dev.rewind.jvm (here in a first-level subproject).
+        fs::create_dir_all(proj.join("sub")).unwrap();
+        fs::write(
+            proj.join("sub/build.gradle.kts"),
+            "plugins { id(\"dev.rewind.jvm\") }\n",
+        )
+        .unwrap();
+        let report = run_gradle_check_build_with_roots(&base, &defaults, &roots).unwrap();
+        assert_eq!(count_i(&proj), 0);
+        assert_eq!(report.plugin_source, "build");
+        fs::remove_dir_all(proj.join("sub")).unwrap();
+        fs::create_dir_all(proj.join("build-logic/src/main/kotlin")).unwrap();
+        fs::write(
+            proj.join("build-logic/src/main/kotlin/conv.gradle.kts"),
+            "plugins { id(\"dev.rewind.jvm\") }\n",
+        )
+        .unwrap();
+        assert!(build_applies_rewind_plugin(&proj));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_build_reports_not_verified_without_task_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path();
+        check_build_fake_gradlew(proj, "exit 0");
+        let params = GradleCheckBuildParams {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: vec!["jar".to_string()],
+            seeds: 2,
+            ..Default::default()
+        };
+        let report = run_gradle_check_build_with_roots(
+            &params,
+            &CheckBuildOptions::default(),
+            &InitScriptLookupRoots::default(),
+        )
+        .unwrap();
+        assert_eq!(report.passed, 2);
+        assert_eq!(report.status, CheckBuildStatus::NotVerified);
+        assert!(!report.task_order_verified);
+        assert_eq!(report.plugin_source, "none");
+        assert!(report.diagnosis.contains("--init-script"), "{}", report.diagnosis);
+        assert!(!report.diagnosis.contains("--always-on"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["status"], "not_verified");
+        assert_eq!(json["task_order_verified"], false);
+        assert!(json.get("control_run").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_build_harness_error_vs_all_failed_via_control_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let script = check_build_fake_install(&dir.path().join("rh"));
+        let params = GradleCheckBuildParams {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: vec!["build".to_string()],
+            seeds: 2,
+            gradle_args: vec!["-Prewind.extra=1".to_string()],
+            ..Default::default()
+        };
+        let opts = CheckBuildOptions {
+            init_script: Some(script.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let roots = InitScriptLookupRoots::default();
+
+        // Fails only when the init script is injected.
+        check_build_fake_gradlew(
+            &proj,
+            "if [ \"$has_i\" -eq 1 ]; then echo 'Credentials required for this build could not be resolved' >&2; exit 1; fi\nexit 0",
+        );
+        let report = run_gradle_check_build_with_roots(&params, &opts, &roots).unwrap();
+        assert_eq!(report.status, CheckBuildStatus::HarnessError);
+        assert_eq!(report.control_run.as_ref().unwrap().exit_code, 0);
+        assert!(report.diagnosis.contains("passes without rewind"), "{}", report.diagnosis);
+        assert!(report.diagnosis.contains("Credentials required"));
+        let log = check_build_args_log(&proj);
+        assert_eq!(log.len(), 3);
+        assert!(!log[2].contains("-I") && !log[2].contains("-Prewind."), "{}", log[2]);
+
+        // Fails regardless of rewind.
+        fs::remove_file(proj.join("args.log")).unwrap();
+        check_build_fake_gradlew(&proj, "echo 'compilation failed' >&2\nexit 1");
+        let report = run_gradle_check_build_with_roots(&params, &opts, &roots).unwrap();
+        assert_eq!(report.status, CheckBuildStatus::AllFailed);
+        assert_eq!(report.control_run.as_ref().unwrap().exit_code, 1);
+        assert!(report.diagnosis.contains("independent of task order"));
+        assert!(report.diagnosis.contains("rewind diagnose"));
+        assert!(report.diagnosis.contains("compilation failed"));
+
+        // No injection: no control run.
+        fs::remove_file(proj.join("args.log")).unwrap();
+        let no_inject = CheckBuildOptions {
+            no_init_script: true,
+            ..Default::default()
+        };
+        let report = run_gradle_check_build_with_roots(&params, &no_inject, &roots).unwrap();
+        assert_eq!(report.status, CheckBuildStatus::AllFailed);
+        assert!(report.control_run.is_none());
+        assert_eq!(check_build_args_log(&proj).len(), 2);
+    }
+
+    #[test]
+    fn check_build_parses_cleaned_stale_outputs_header() {
+        let txt = "# rewind task order seed=4\n# rewind cleanedStaleOutputs=7\n:gen\tExecuted\n:use\tExecuted\n";
+        assert_eq!(parse_task_order_cleaned_stale_outputs(txt), Some(7));
+        assert_eq!(parse_task_order_header_value(txt, "seed"), Some("4"));
+        assert_eq!(parse_task_order_text(txt), vec![":gen", ":use"]);
+        assert_eq!(parse_task_order_cleaned_stale_outputs("# rewind task order seed=1\n:a\n"), None);
+        assert_eq!(parse_task_order_cleaned_stale_outputs("# rewind cleanedStaleOutputs=x\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_build_requests_stale_output_cleaning_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path();
+        check_build_fake_gradlew(
+            proj,
+            "mkdir -p build/reports/rewind\nprintf '# rewind task order seed=%s\\n# rewind cleanedStaleOutputs=%s\\n:a\\n:b\\n' \"$seed\" \"$((seed + 1))\" > build/reports/rewind/task-order.txt\nexit 0",
+        );
+        let roots = InitScriptLookupRoots::default();
+        let params = GradleCheckBuildParams {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: vec!["build".to_string()],
+            seeds: 3,
+            ..Default::default()
+        };
+        let defaults = CheckBuildOptions::default();
+        let report = run_gradle_check_build_with_roots(&params, &defaults, &roots).unwrap();
+        let log = check_build_args_log(proj);
+        assert_eq!(log.len(), 3);
+        assert!(log.iter().all(|l| l.contains("-Prewind.cleanStaleOutputs=true")), "{log:?}");
+        assert_eq!(report.stale_outputs_cleaned, Some(3));
+        assert!(!report.diagnosis.contains("predates"));
+        assert_eq!(serde_json::to_value(&report).unwrap()["stale_outputs_cleaned"], 3);
+
+        // Opt out: no property, nothing reported.
+        fs::remove_file(proj.join("args.log")).unwrap();
+        check_build_fake_gradlew(proj, CHECK_BUILD_WRITE_ORDER);
+        let keep = CheckBuildOptions {
+            keep_stale_outputs: true,
+            ..Default::default()
+        };
+        let report = run_gradle_check_build_with_roots(&params, &keep, &roots).unwrap();
+        assert!(check_build_args_log(proj)
+            .iter()
+            .all(|l| !l.contains("cleanStaleOutputs")));
+        assert_eq!(report.stale_outputs_cleaned, None);
+        assert!(!report.diagnosis.contains("predates"));
+
+        // Requested, but the plugin wrote no header (older plugin).
+        let report = run_gradle_check_build_with_roots(&params, &defaults, &roots).unwrap();
+        assert_eq!(report.stale_outputs_cleaned, None);
+        assert!(report.diagnosis.contains("predates"), "{}", report.diagnosis);
+    }
+
+    #[test]
+    fn check_build_hashes_directory_outputs_as_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        fs::create_dir_all(out.join("sub")).unwrap();
+        let rels = vec!["out".to_string(), "absent".to_string()];
+        let empty = hash_output_files(dir.path(), &rels).unwrap();
+        assert!(empty["out"].starts_with("sha256-tree:"));
+        assert_eq!(empty["absent"], "missing");
+        fs::write(out.join("sub/a.txt"), "one").unwrap();
+        let one = hash_output_files(dir.path(), &rels).unwrap();
+        assert_ne!(one["out"], empty["out"]);
+        // Rewriting identical content (new mtime) keeps the hash.
+        fs::write(out.join("sub/a.txt"), "one").unwrap();
+        assert_eq!(hash_output_files(dir.path(), &rels).unwrap()["out"], one["out"]);
+        fs::write(out.join("sub/a.txt"), "two").unwrap();
+        assert_ne!(hash_output_files(dir.path(), &rels).unwrap()["out"], one["out"]);
+    }
+
+    #[cfg(unix)]
+    fn check_build_run_outputs(body: &str, output_files: &[&str], seeds: u64) -> (GradleCheckBuildReport, PathBuf, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = fs::canonicalize(dir.path()).unwrap();
+        check_build_fake_gradlew(&proj, body);
+        let params = GradleCheckBuildParams {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: vec!["pack".to_string()],
+            seeds,
+            output_files: output_files.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let report = run_gradle_check_build_with_roots(
+            &params,
+            &CheckBuildOptions::default(),
+            &InitScriptLookupRoots::default(),
+        )
+        .unwrap();
+        (report, proj, dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_build_missing_or_directory_outputs_are_not_certified() {
+        let writes_jar = format!(
+            "mkdir -p build/libs\necho same > build/libs/app.jar\n{CHECK_BUILD_WRITE_ORDER}"
+        );
+        // A typo'd path that no seed produced: nothing was compared.
+        let (report, _, _d) = check_build_run_outputs(&writes_jar, &["build/libs/typo.jar"], 4);
+        assert_eq!(report.passed, 4);
+        assert_eq!(report.status, CheckBuildStatus::NotVerified);
+        assert_eq!(report.missing_outputs, vec!["build/libs/typo.jar"]);
+        assert!(report.diagnosis.contains("build/libs/typo.jar"), "{}", report.diagnosis);
+        assert!(!report.diagnosis.contains("deterministic output hashes"));
+
+        // A directory is hashed as a tree and can be certified.
+        let (report, _, _d) = check_build_run_outputs(&writes_jar, &["build/libs"], 3);
+        assert_eq!(report.status, CheckBuildStatus::Clean);
+        assert_eq!(report.output_variants, 1);
+        assert!(report.diagnosis.contains("deterministic output hashes"), "{}", report.diagnosis);
+        assert!(report.first_passing.unwrap().output_hashes["build/libs"].starts_with("sha256-tree:"));
+
+        // No output requested: the diagnosis must not imply determinism.
+        let (report, _, _d) = check_build_run_outputs(&writes_jar, &[], 2);
+        assert_eq!(report.status, CheckBuildStatus::Clean);
+        assert!(report.diagnosis.contains("outputs were not compared"), "{}", report.diagnosis);
+        assert!(!report.diagnosis.contains("deterministic output hashes"));
+
+        // Absent in some passing seeds: a variant, reported with the seeds.
+        let sometimes = format!(
+            "mkdir -p build/libs\nif [ $((seed % 2)) -eq 0 ]; then echo same > build/libs/app.jar; else rm -f build/libs/app.jar; fi\n{CHECK_BUILD_WRITE_ORDER}"
+        );
+        let (report, _, _d) = check_build_run_outputs(&sometimes, &["build/libs/app.jar"], 2);
+        assert_eq!(report.output_variants, 2);
+        assert!(report.missing_outputs.is_empty());
+        assert_ne!(report.status, CheckBuildStatus::Clean);
+        assert!(
+            report.diagnosis.contains("build/libs/app.jar was absent in passing seeds [1]"),
+            "{}",
+            report.diagnosis
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_build_same_order_different_bytes_is_nondeterministic_output() {
+        let body = format!(
+            "mkdir -p build/out\nprintf 'version=1\\nbuilt=%s\\n' \"$seed\" > build/out/info.properties\n{CHECK_BUILD_WRITE_ORDER}"
+        );
+        let (report, proj, _d) = check_build_run_outputs(&body, &["build/out/info.properties"], 3);
+        assert_eq!(report.unique_task_orders, 1);
+        assert_eq!(report.output_variants, 3);
+        assert_eq!(report.status, CheckBuildStatus::NondeterministicOutput);
+        assert!(report.conflicting_task_pairs.is_empty());
+        assert!(
+            report.diagnosis.contains("Same task order, different bytes"),
+            "{}",
+            report.diagnosis
+        );
+        assert_eq!(report.output_diffs.len(), 1);
+        let d = &report.output_diffs[0];
+        assert!(d.same_order_differs);
+        assert_eq!(d.seeds_a, vec![0]);
+        assert_eq!(d.seeds_b, vec![1]);
+        assert!(Path::new(&d.variant_a).starts_with(proj.join(CHECK_BUILD_VARIANTS_DIR)));
+        assert_eq!(fs::read_to_string(&d.variant_a).unwrap(), "version=1\nbuilt=0\n");
+        assert_eq!(fs::read_to_string(&d.variant_b).unwrap(), "version=1\nbuilt=1\n");
+        assert_eq!(d.entries[0].kind, "content_changed");
+        assert!(d.entries[0].detail.contains("`built=0` vs `built=1`"), "{:?}", d.entries);
+        assert!(report.diagnosis.contains("built=0"), "{}", report.diagnosis);
+        // Three variants saved (cap is 4 per path).
+        let saved = fs::read_dir(proj.join(CHECK_BUILD_VARIANTS_DIR).join("build_out_info.properties"))
+            .unwrap()
+            .count();
+        assert_eq!(saved, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_build_order_dependent_output_keeps_pairs_and_fixes_hint_syntax() {
+        let body = "mkdir -p build/reports/rewind build/out\nif [ $((seed % 2)) -eq 0 ]; then\n  printf ':writeA\\n:writeB\\n' > build/reports/rewind/task-order.txt; printf b > build/out/flavor.txt\nelse\n  printf ':writeB\\n:writeA\\n' > build/reports/rewind/task-order.txt; printf a > build/out/flavor.txt\nfi\nexit 0";
+        let (report, _, _d) = check_build_run_outputs(body, &["build/out/flavor.txt"], 3);
+        assert_eq!(report.status, CheckBuildStatus::OrderDependent);
+        assert_eq!(report.conflicting_task_pairs.len(), 1);
+        let pair = &report.conflicting_task_pairs[0];
+        assert_eq!((pair.earlier_in_pass.as_str(), pair.later_in_pass.as_str()), (":writeA", ":writeB"));
+        assert!(report.diagnosis.contains("variant A in 2 seeds, variant B in 1 seeds when reversed"), "{}", report.diagnosis);
+        assert!(report.diagnosis.contains("tasks.named(\"writeB\") { mustRunAfter(\":writeA\") }"), "{}", report.diagnosis);
+        assert!(!report.diagnosis.contains(".configure"));
+        assert_eq!(report.output_diffs.len(), 1);
+        assert!(!report.output_diffs[0].same_order_differs);
+        assert_eq!(
+            format_must_run_after_hint(":app:zip", ":lib:gen"),
+            "project(\":app\").tasks.named(\"zip\") { mustRunAfter(\":lib:gen\") }"
+        );
+        assert_eq!(
+            format_must_run_after_hint(":app:zip", ":app:gen"),
+            "tasks.named(\"zip\") { mustRunAfter(\":app:gen\") }"
+        );
+    }
+
+    #[test]
+    fn check_build_parses_task_overlaps_in_both_schemas() {
+        let raw = r#"{"taskOverlaps":[
+            {"kind":"write_write_overlap","taskA":":stampA","taskB":":stampB","overlappingPath":"build/stamp/flavor.txt","remediation":"Assign distinct outputs"},
+            {"kind":"write_write_overlap","producerTask":":x","consumerTask":":y","overlappingPaths":["a","b"]}
+        ]}"#;
+        let parsed = parse_task_overlaps(raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].3, vec!["build/stamp/flavor.txt"]);
+        assert_eq!(parsed[1].0, ":x");
+        assert_eq!(parsed[1].3, vec!["a", "b"]);
+        assert!(parse_task_overlaps("not json").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_build_attaches_shared_paths_from_overlap_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let script = check_build_fake_install(&dir.path().join("rh"));
+        check_build_fake_gradlew(
+            &proj,
+            r#"mkdir -p build/reports/rewind build/stamp
+for arg in "$@"; do
+  if [ "$arg" = "-Prewind.auditTaskOverlap=true" ]; then
+    printf '{"taskOverlaps":[{"kind":"write_write_overlap","taskA":":stampA","taskB":":stampB","pathA":"build/stamp/flavor.txt","pathB":"build/stamp/flavor.txt","overlappingPath":"build/stamp/flavor.txt","severity":"error","detail":"d","remediation":"Assign distinct output directories/files to :stampA and :stampB."}]}' > build/reports/rewind/hermeticity-report.json
+  fi
+done
+if [ $((seed % 2)) -eq 0 ]; then
+  printf ':stampA\n:stampB\n:zipIt\n' > build/reports/rewind/task-order.txt; printf B > build/stamp/flavor.txt
+else
+  printf ':stampB\n:stampA\n:zipIt\n' > build/reports/rewind/task-order.txt; printf A > build/stamp/flavor.txt
+fi
+exit 0"#,
+        );
+        let params = GradleCheckBuildParams {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: vec!["zipIt".to_string()],
+            seeds: 3,
+            output_files: vec!["build/stamp/flavor.txt".to_string()],
+            ..Default::default()
+        };
+        let opts = CheckBuildOptions {
+            init_script: Some(script.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let report =
+            run_gradle_check_build_with_roots(&params, &opts, &InitScriptLookupRoots::default())
+                .unwrap();
+        let audited = check_build_args_log(&proj)
+            .iter()
+            .filter(|l| l.contains("-Prewind.auditTaskOverlap=true"))
+            .count();
+        assert_eq!(audited, 1);
+        assert_eq!(report.conflicting_task_pairs.len(), 1);
+        let pair = &report.conflicting_task_pairs[0];
+        assert_eq!(pair.shared_paths, vec!["build/stamp/flavor.txt"]);
+        assert_eq!(pair.overlap_kind.as_deref(), Some("write_write_overlap"));
+        assert!(pair.overlap_remediation.as_deref().unwrap().contains("distinct output"));
+        assert!(
+            report
+                .diagnosis
+                .starts_with("Both :stampA and :stampB write build/stamp/flavor.txt: give each task its own output, or make one depend on the other."),
+            "{}",
+            report.diagnosis
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["conflicting_task_pairs"][0]["shared_paths"][0], "build/stamp/flavor.txt");
     }
 
     #[test]
@@ -4545,14 +7317,12 @@ exit 0
         // Only `rewind_check` should be suggested (not redundant `rewind_gradle_check_build` for `:test`)
         assert_eq!(report.next_actions.len(), 1);
         assert_eq!(report.next_actions[0].tool, "rewind_check");
-        assert_eq!(
-            report.next_actions[0].args,
-            json!({
-                "target": "com.example.CounterTest#counterBuggy",
-                "runtime": "jvm",
-                "seeds": 50
-            })
-        );
+        let args = &report.next_actions[0].args;
+        assert_eq!(args["target"], "com.example.CounterTest#counterBuggy");
+        assert_eq!(args["runtime"], "jvm");
+        assert_eq!(args["seeds"], 50);
+        assert_eq!(args["working_dir"], json!(report.project_dir));
+        assert!(args.get("detect_port_leaks").is_none());
     }
 
     #[test]
@@ -4602,16 +7372,28 @@ exit 0
             report.failed_tasks[0].task_path,
             ":subproject-b:consumeSharedArtifact"
         );
-        assert_eq!(report.next_actions.len(), 1);
-        assert_eq!(report.next_actions[0].tool, "rewind_gradle_check_build");
+        assert_eq!(
+            report.failed_tasks[0].root_cause.as_deref(),
+            Some("Missing shared artifact produced by :subproject-a")
+        );
+        assert_eq!(report.failed_tasks[0].root_cause_kind.as_deref(), Some("task_failure"));
+        // A generic task failure goes to why-failed first; shuffled builds come second.
+        assert_eq!(report.next_actions.len(), 2);
+        assert_eq!(report.next_actions[0].tool, "rewind_why_failed");
         assert_eq!(
             report.next_actions[0].args,
+            json!({ "project_dir": report.project_dir, "log": null })
+        );
+        assert_eq!(report.next_actions[1].tool, "rewind_gradle_check_build");
+        assert_eq!(
+            report.next_actions[1].args,
             json!({
                 "project_dir": report.project_dir,
                 "tasks": [":subproject-b:consumeSharedArtifact"],
                 "seeds": 10
             })
         );
+        assert!(report.next_actions[1].reason.contains("may depend on task order"));
     }
 
     #[test]
@@ -4816,12 +7598,15 @@ exit 0
             Some("Execution failed for task ':gen:buildArtifact'.")
         );
 
-        // Next actions: 1 rewind_check for AppTest#flakyRace + 1 rewind_gradle_check_build for :gen:buildArtifact
-        assert_eq!(report.next_actions.len(), 2);
+        // Next actions: rewind_check for AppTest#flakyRace, then rewind_why_failed and
+        // rewind_gradle_check_build for the unclassified :gen:buildArtifact failure.
+        assert_eq!(report.next_actions.len(), 3);
         assert_eq!(report.next_actions[0].tool, "rewind_check");
         assert_eq!(report.next_actions[0].args["target"], "com.example.AppTest#flakyRace");
-        assert_eq!(report.next_actions[1].tool, "rewind_gradle_check_build");
-        assert_eq!(report.next_actions[1].args["tasks"], json!([":gen:buildArtifact"]));
+        assert_eq!(report.next_actions[1].tool, "rewind_why_failed");
+        assert!(report.next_actions[1].reason.contains(":gen:buildArtifact"));
+        assert_eq!(report.next_actions[2].tool, "rewind_gradle_check_build");
+        assert_eq!(report.next_actions[2].args["tasks"], json!([":gen:buildArtifact"]));
     }
 
     #[test]
@@ -5064,6 +7849,7 @@ exit 0
                 later_in_pass: ":consume".to_string(),
                 pass_count: 1,
                 fail_count: 1,
+                ..Default::default()
             }),
             "expected (:produce -> :consume) in {:?}",
             report.conflicting_task_pairs
@@ -5237,6 +8023,7 @@ fi
                 later_in_pass: ":use".to_string(),
                 pass_count: 1,
                 fail_count: 1,
+                ..Default::default()
             }]
         );
 
@@ -5321,7 +8108,7 @@ fi
         assert!(report
             .next_actions
             .iter()
-            .any(|a| a.tool == "rewind_gradle_check_build"));
+            .any(|a| a.tool == "rewind_why_failed"));
         assert!(report.next_actions.iter().any(|a| a.tool == "gradle_cli"));
         assert!(report
             .next_actions
@@ -5359,6 +8146,503 @@ fi
         );
         assert_eq!(report.next_actions.len(), 1);
         assert_eq!(report.next_actions[0].tool, "gradle_cli");
+    }
+
+    fn diagnose_dir_with_log(
+        report: Option<serde_json::Value>,
+        log: &str,
+    ) -> (tempfile::TempDir, GradleDiagnoseReport) {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path();
+        if let Some(r) = report {
+            let report_dir = proj.join("build/reports/rewind");
+            fs::create_dir_all(&report_dir).unwrap();
+            fs::write(report_dir.join("failure-report.json"), r.to_string()).unwrap();
+        }
+        let log_file = proj.join("console.log");
+        fs::write(&log_file, log).unwrap();
+        let rep = run_gradle_diagnose_with_log(
+            &GradleDiagnoseParams {
+                project_dir: Some(proj.to_string_lossy().into_owned()),
+                report_path: None,
+                max_stack_frames: 15,
+            },
+            Some(&log_file),
+        )
+        .unwrap();
+        (dir, rep)
+    }
+
+    #[test]
+    fn diagnose_reports_nested_root_cause_where_and_why_failed_next_action() {
+        // Shape of a real dev.rewind.diagnose report (LMAX disruptor, Gradle 8.10): the
+        // concrete cause is nested under the TaskExecutionException wrapper.
+        let report = json!({
+            "schemaVersion": "rewind-diagnose/v1",
+            "status": "failed",
+            "kind": "task_failure",
+            "executedTasks": [":verifyBuildInfo"],
+            "failedTasks": [{
+                "taskPath": ":verifyBuildInfo",
+                "failures": [{
+                    "message": "Execution failed for task ':verifyBuildInfo'.",
+                    "description": "org.gradle.api.tasks.TaskExecutionException: Execution failed for task ':verifyBuildInfo'.\n\tat org.gradle.Foo.bar(Foo.java:1)",
+                    "causes": [{
+                        "message": "Cannot read build info: /w/build/geninfo/build-info.properties (No such file or directory)",
+                        "description": "org.gradle.api.GradleException: Cannot read build info\n\tat a.B.c(B.java:2)",
+                        "causes": []
+                    }]
+                }]
+            }],
+            "failedTests": []
+        });
+        let log = "> Task :verifyBuildInfo FAILED\n\nFAILURE: Build failed with an exception.\n\n* Where:\nScript '/w/inject.gradle' line: 16\n\n* What went wrong:\nExecution failed for task ':verifyBuildInfo'.\n> Cannot read build info: /w/build/geninfo/build-info.properties (No such file or directory)\n\n* Try:\n> Run with --stacktrace option to get the stack trace.\n\nBUILD FAILED in 9s\n";
+        let (_d, rep) = diagnose_dir_with_log(Some(report.clone()), log);
+        assert_eq!(rep.status, "failed");
+        let t = &rep.failed_tasks[0];
+        let cause = "Cannot read build info: /w/build/geninfo/build-info.properties (No such file or directory)";
+        assert_eq!(t.message.as_deref(), Some(cause));
+        assert_eq!(t.root_cause.as_deref(), Some(cause));
+        assert_eq!(
+            t.wrapper_message.as_deref(),
+            Some("Execution failed for task ':verifyBuildInfo'.")
+        );
+        assert_eq!(t.root_cause_kind.as_deref(), Some("missing_file"));
+        assert_eq!(
+            t.where_location.as_ref().map(|w| w.display()),
+            Some("/w/inject.gradle:16".to_string())
+        );
+        assert_eq!(rep.next_actions.len(), 2);
+        assert_eq!(rep.next_actions[1].tool, "rewind_gradle_check_build");
+        assert_eq!(rep.next_actions[0].tool, "rewind_why_failed");
+        assert!(rep.next_actions[0].args["log"]
+            .as_str()
+            .unwrap()
+            .ends_with("console.log"));
+        let v = serde_json::to_value(&rep).unwrap();
+        assert_eq!(v["failed_tasks"][0]["where"]["line"], 16);
+        assert_eq!(v["failed_tasks"][0]["root_cause"], cause);
+
+        // Without the log the report alone still yields the concrete cause (no `where`).
+        let dir = tempfile::tempdir().unwrap();
+        let rd = dir.path().join("build/reports/rewind");
+        fs::create_dir_all(&rd).unwrap();
+        fs::write(rd.join("failure-report.json"), report.to_string()).unwrap();
+        let rep = run_gradle_diagnose(&GradleDiagnoseParams {
+            project_dir: Some(dir.path().to_string_lossy().into_owned()),
+            report_path: None,
+            max_stack_frames: 15,
+        })
+        .unwrap();
+        assert_eq!(rep.failed_tasks[0].root_cause.as_deref(), Some(cause));
+        assert!(rep.failed_tasks[0].where_location.is_none());
+    }
+
+    #[test]
+    fn diagnose_log_only_configuration_failure_is_failed_not_no_failures_found() {
+        let log = "\nFAILURE: Build failed with an exception.\n\n* Where:\nBuild file '/w/app/build.gradle' line: 42\n\n* What went wrong:\nA problem occurred evaluating root project 'app'.\n> Could not get unknown property 'releaseVersion' for root project 'app' of type org.gradle.api.Project.\n\n* Try:\n> Run with --stacktrace option to get the stack trace.\n\nBUILD FAILED in 1s\n";
+        let (_d, rep) = diagnose_dir_with_log(None, log);
+        assert!(!rep.report_found);
+        assert_eq!(rep.status, "failed");
+        assert_eq!(rep.kind.as_deref(), Some("configuration_failure"));
+        assert!(rep.failed_tasks.is_empty());
+        assert_eq!(rep.log_failures.len(), 1);
+        assert_eq!(rep.log_failures[0].kind, "script_evaluation");
+        assert_eq!(rep.next_actions[0].tool, "fix_build_script");
+        assert!(rep.next_actions[0].reason.contains("/w/app/build.gradle:42"));
+        assert!(rep
+            .next_actions
+            .iter()
+            .all(|a| a.tool != "rewind_gradle_check_build"));
+    }
+
+    const HEALTHY_TRAP_LOG: &str = "> Task :compileKotlin\nw: file:///w/app/src/main/kotlin/ErrorMapper.kt:12:5 Parameter 'error' is never used\n> Task :test\nMetaspaceUsageTest > reportsMetaspace() PASSED\nLatencyTest > p99 percentile under 5ms PASSED\nRetryTest > logs \"Could not resolve host, retrying\" PASSED\nOutOfMemoryErrorHandlerTest > handles java.lang.OutOfMemoryError: Java heap space PASSED\nConnectionTest > Connection refused is retried PASSED\n> Task :jmh\nResult \"Bench.run\": 99.9th percentile 12.3 ns/op\nBUILD SUCCESSFUL in 12s\n7 actionable tasks: 7 executed\n";
+
+    #[test]
+    fn diagnose_failed_logs_without_report_are_failures_and_passing_logs_are_not() {
+        // Dependency that does not exist: failure with the coordinate, not an HTTP error.
+        let baddep = "> Task :compileJava FAILED\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':compileJava'.\n> Could not resolve all files for configuration ':compileClasspath'.\n   > Could not find com.example:does-not-exist:1.2.3.\n     Searched in the following locations:\n       - https://repo.maven.apache.org/maven2/com/example/does-not-exist/1.2.3/does-not-exist-1.2.3.pom\n     Required by:\n         root project :\n\n* Try:\n> Run with --stacktrace option to get the stack trace.\n\nBUILD FAILED in 2s\n";
+        let (_d, rep) = diagnose_dir_with_log(None, baddep);
+        assert_eq!(rep.status, "failed");
+        assert_eq!(rep.failed_tasks[0].task_path, ":compileJava");
+        assert_eq!(
+            rep.failed_tasks[0].root_cause_kind.as_deref(),
+            Some("dependency_not_found")
+        );
+        assert_eq!(
+            rep.failed_tasks[0].root_cause.as_deref(),
+            Some("Could not find com.example:does-not-exist:1.2.3.")
+        );
+        assert!(
+            rep.failure_classifications
+                .iter()
+                .all(|c| c.category != crate::log_signatures::SignatureCategory::Infra),
+            "{:?}",
+            rep.failure_classifications
+        );
+        let dep = rep
+            .next_actions
+            .iter()
+            .find(|a| a.tool == "check_dependency")
+            .expect("check_dependency action");
+        assert_eq!(dep.args["coordinate"], "com.example:does-not-exist:1.2.3");
+        assert_eq!(dep.args["configuration"], ":compileClasspath");
+        assert!(dep.args["searched_locations"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("https://repo.maven.apache.org/"));
+        assert!(rep.evidence.iter().any(|e| e.contains("no failure-report.json")));
+
+        // A passing log full of trap words yields nothing.
+        let (_d, rep) = diagnose_dir_with_log(None, HEALTHY_TRAP_LOG);
+        assert_eq!(rep.status, "no_failures_found");
+        assert!(rep.failure_classifications.is_empty(), "{:?}", rep.failure_classifications);
+        assert!(rep.kind.is_none());
+
+        // The same trap lines inside a FAILED build are not reported as the cause.
+        let failed_with_traps = format!(
+            "{}CounterTest > increments() FAILED\n    java.lang.AssertionError: expected:<2> but was:<1>\n> Task :test FAILED\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':test'.\n> There were failing tests. See the report at: file:///w/build/reports/tests/test/index.html\n\nBUILD FAILED in 4s\n",
+            HEALTHY_TRAP_LOG.replace("BUILD SUCCESSFUL in 12s\n7 actionable tasks: 7 executed\n", "")
+        );
+        let (_d, rep) = diagnose_dir_with_log(None, &failed_with_traps);
+        assert_eq!(rep.status, "failed");
+        for trap in [
+            "jvm_out_of_memory",
+            "dependency_resolve_http_error",
+            "network_connection_error",
+            "statistical_assertion",
+            "kotlin_compilation_error",
+        ] {
+            assert!(
+                rep.failure_classifications.iter().all(|c| c.id != trap),
+                "trap {trap} reported: {:?}",
+                rep.failure_classifications
+            );
+        }
+
+        // Report says passed (or is stale) but the log shows BUILD FAILED: the log wins.
+        let (_d, rep) = diagnose_dir_with_log(
+            Some(json!({"status": "passed", "failedTasks": [], "failedTests": []})),
+            "> Task :app:run FAILED\n\nBUILD FAILED in 1s\n",
+        );
+        assert_eq!(rep.status, "failed");
+        assert_eq!(rep.failed_tasks.len(), 1);
+        assert_eq!(rep.failed_tasks[0].task_path, ":app:run");
+        assert!(rep.evidence.iter().any(|e| e.contains("the log wins")), "{:?}", rep.evidence);
+    }
+
+    #[test]
+    fn diagnose_compile_failure_points_at_first_compiler_error_not_check_build() {
+        let log = "> Task :core:compileJava FAILED\n/w/core/src/main/java/a/B.java:17: error: incompatible types: String cannot be converted to int\n        int x = \"s\";\n                ^\n1 error\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':core:compileJava'.\n> Compilation failed; see the compiler error output for details.\n\nBUILD FAILED in 3s\n";
+        let (_d, rep) = diagnose_dir_with_log(None, log);
+        assert_eq!(rep.status, "failed");
+        assert_eq!(rep.failed_tasks.len(), 1);
+        let t = &rep.failed_tasks[0];
+        assert_eq!(t.task_path, ":core:compileJava");
+        assert_eq!(t.root_cause_kind.as_deref(), Some("compilation"));
+        assert_eq!(
+            t.root_cause.as_deref(),
+            Some("/w/core/src/main/java/a/B.java:17: incompatible types: String cannot be converted to int")
+        );
+        assert!(rep
+            .next_actions
+            .iter()
+            .all(|a| a.tool != "rewind_gradle_check_build"));
+        assert_eq!(rep.next_actions[0].tool, "fix_compile_error");
+        assert_eq!(rep.next_actions[0].args["line"], 17);
+    }
+
+    /// Like `diagnose_dir_with_log`, plus extra files (JUnit XML) relative to the project.
+    fn diagnose_dir_with_files(
+        report: Option<serde_json::Value>,
+        log: &str,
+        files: &[(&str, &str)],
+        max_stack_frames: usize,
+    ) -> (tempfile::TempDir, GradleDiagnoseReport) {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path();
+        if let Some(r) = report {
+            let report_dir = proj.join("build/reports/rewind");
+            fs::create_dir_all(&report_dir).unwrap();
+            fs::write(report_dir.join("failure-report.json"), r.to_string()).unwrap();
+        }
+        for (rel, body) in files {
+            let p = proj.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        let log_file = proj.join("console.log");
+        fs::write(&log_file, log).unwrap();
+        let rep = run_gradle_diagnose_with_log(
+            &GradleDiagnoseParams {
+                project_dir: Some(proj.to_string_lossy().into_owned()),
+                report_path: None,
+                max_stack_frames,
+            },
+            Some(&log_file),
+        )
+        .unwrap();
+        (dir, rep)
+    }
+
+    /// Trimmed from a real disruptor `:injTest` run with `maxHeapSize = "32m"` (Gradle 8.10).
+    fn t_oom_report() -> serde_json::Value {
+        json!({
+            "schemaVersion": "rewind-diagnose/v1",
+            "status": "failed",
+            "kind": "task_failure",
+            "executedTasks": [":compileInjTestJava", ":injTestClasses", ":injTest"],
+            "failedTasks": [{
+                "taskPath": ":injTest",
+                "durationMs": 479,
+                "failures": [{
+                    "message": "Execution failed for task ':injTest'.",
+                    "causes": [{
+                        "message": "There were failing tests. See the report at: file:///w/build/reports/tests/injTest/index.html",
+                        "causes": []
+                    }]
+                }]
+            }],
+            "failedTests": [],
+            "crashDiagnostics": null,
+            "processLedger": [{
+                "taskPath": ":injTest",
+                "taskType": "Test",
+                "argv": ["java", "-Xmx32m", "-Dfile.encoding=UTF-8", "-ea"],
+                "exitCode": null,
+                "signal": null,
+                "failed": true,
+                "durationMs": 479,
+                "stderrTail": ["Execution failed for task ':injTest'."]
+            }],
+            "hangAnalysis": null
+        })
+    }
+
+    const T_OOM_LOG: &str = "> Task :injTest FAILED\n[rewind-diagnose] Failure report: file:///w/build/reports/rewind/failure-report.json\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':injTest'.\n> There were failing tests. See the report at: file:///w/build/reports/tests/injTest/index.html\n\nBUILD FAILED in 4s\n";
+
+    fn executor_xml(trace: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"Gradle Test Executor 1\" tests=\"1\" failures=\"1\">\n  <testcase name=\"failed to execute tests\" classname=\"Gradle Test Executor 1\" time=\"0.0\">\n    <failure message=\"org.gradle.api.internal.tasks.testing.TestSuiteExecutionException: Could not complete execution for Gradle Test Executor 1.\" type=\"org.gradle.api.internal.tasks.testing.TestSuiteExecutionException\">{trace}</failure>\n  </testcase>\n</testsuite>\n"
+        )
+    }
+
+    #[test]
+    fn diagnose_test_executor_pseudo_test_is_a_worker_crash_not_a_check_target() {
+        let frames: String = (0..40)
+            .map(|i| format!("\tat org.gradle.Worker.m{i}(Worker.java:{i})\n"))
+            .collect();
+        let bare = format!("org.gradle.api.internal.tasks.testing.TestSuiteExecutionException: Could not complete execution for Gradle Test Executor 1.\n{frames}");
+        let (_d, rep) = diagnose_dir_with_files(
+            Some(t_oom_report()),
+            T_OOM_LOG,
+            &[("build/test-results/injTest/TEST-Gradle Test Executor 1.xml", &executor_xml(&bare))],
+            15,
+        );
+        assert_eq!(rep.status, "failed");
+        assert_eq!(rep.kind.as_deref(), Some("test_worker_crash"));
+        assert!(rep.failed_tests.is_empty(), "the pseudo-test is not a failed test");
+        assert!(rep.next_actions.iter().all(|a| a.tool != "rewind_check"));
+        let t = &rep.failed_tasks[0];
+        assert_eq!(t.task_path, ":injTest");
+        assert_eq!(t.root_cause_kind.as_deref(), Some("test_worker_crash"));
+        assert!(t.root_cause.as_deref().unwrap().contains("terminated abnormally"), "{:?}", t.root_cause);
+        let we = t.worker_exit.as_ref().unwrap();
+        assert_eq!(we.jvm_args, vec!["-Xmx32m".to_string()]);
+        assert_eq!(we.test_report.as_deref(), Some("/w/build/reports/tests/injTest/index.html"));
+        let first = &rep.next_actions[0];
+        assert_eq!(first.tool, "inspect_worker_crash");
+        assert!(first.reason.contains("maxHeapSize/jvmArgs"), "{}", first.reason);
+        assert!(first.reason.contains("-Xmx32m"));
+        assert!(first.reason.contains("/w/build/reports/tests/injTest/index.html"));
+
+        // An OutOfMemoryError below the frame cut survives truncation and becomes the cause.
+        let oom = format!("{bare}Caused by: java.lang.OutOfMemoryError: Java heap space\n\tat injtest.Hog.fill(Hog.java:9)\n\tat injtest.Hog.run(Hog.java:4)\n\t... 30 more\n");
+        let (_d, rep) = diagnose_dir_with_files(
+            Some(t_oom_report()),
+            T_OOM_LOG,
+            &[("build/test-results/injTest/TEST-Gradle Test Executor 1.xml", &executor_xml(&oom))],
+            15,
+        );
+        let t = &rep.failed_tasks[0];
+        assert_eq!(
+            t.root_cause.as_deref(),
+            Some("test worker JVM of :injTest failed: java.lang.OutOfMemoryError: Java heap space")
+        );
+        assert!(rep.next_actions.iter().all(|a| a.tool != "rewind_check"));
+    }
+
+    #[test]
+    fn diagnose_sigterm_worker_from_process_ledger_is_the_root_cause() {
+        // Trimmed from a disruptor `:compileJava` whose worker daemon was killed after 910 s.
+        let report = json!({
+            "schemaVersion": "rewind-diagnose/v1",
+            "status": "failed",
+            "kind": "task_failure",
+            "executedTasks": [":compileJava"],
+            "failedTasks": [{
+                "taskPath": ":compileJava",
+                "failures": [{
+                    "message": "Execution failed for task ':compileJava'.",
+                    "causes": [{
+                        "message": "Failed to run Gradle Worker Daemon",
+                        "causes": [{
+                            "message": "Process 'Gradle Worker Daemon 1' finished with non-zero exit value 143",
+                            "causes": []
+                        }]
+                    }]
+                }]
+            }],
+            "failedTests": [],
+            "crashDiagnostics": {"crashKind": "sigterm", "exitCode": 143, "signal": "SIGTERM", "hsErrLogs": [], "hsErrExcerpt": null},
+            "processLedger": [{
+                "taskPath": ":compileJava",
+                "argv": [],
+                "exitCode": 143,
+                "signal": "SIGTERM",
+                "durationMs": 910154,
+                "failed": true
+            }],
+            "hangAnalysis": null
+        });
+        let log = "> Task :compileJava FAILED\n[rewind-diagnose] Failure report: file:///w/build/reports/rewind/failure-report.json\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':compileJava'.\n> Failed to run Gradle Worker Daemon\n   > Process 'Gradle Worker Daemon 1' finished with non-zero exit value 143\n\nBUILD FAILED in 15m 14s\n";
+        let (_d, rep) = diagnose_dir_with_log(Some(report), log);
+        assert_eq!(rep.kind.as_deref(), Some("worker_crash"));
+        let t = &rep.failed_tasks[0];
+        assert_eq!(
+            t.root_cause.as_deref(),
+            Some("Gradle Worker Daemon 1 of :compileJava was terminated by SIGTERM (exit 143) after 910 s")
+        );
+        assert_eq!(
+            t.wrapper_message.as_deref(),
+            Some("Process 'Gradle Worker Daemon 1' finished with non-zero exit value 143")
+        );
+        let we = t.worker_exit.as_ref().unwrap();
+        assert_eq!(we.crash_kind.as_deref(), Some("sigterm"));
+        assert_eq!(we.duration_ms, Some(910_154));
+        assert!(rep.next_actions.iter().all(|a| a.tool != "rewind_gradle_check_build"));
+        assert_eq!(rep.next_actions[0].tool, "inspect_worker_crash");
+        assert!(rep.next_actions[0].reason.contains("SIGTERM"));
+    }
+
+    #[test]
+    fn diagnose_names_real_cause_for_compile_dependency_and_stale_config_reports() {
+        let compile_report = json!({
+            "schemaVersion": "rewind-diagnose/v1",
+            "status": "failed",
+            "kind": "task_failure",
+            "executedTasks": [":compileJava"],
+            "failedTasks": [{
+                "taskPath": ":compileJava",
+                "failures": [{
+                    "message": "Execution failed for task ':compileJava'.",
+                    "causes": [{"message": "Compilation failed; see the compiler error output for details.", "causes": []}]
+                }]
+            }],
+            "failedTests": []
+        });
+        // ce: the first compiler error is the cause, not "Compilation failed".
+        let ce_log = "> Task :compileJava\n/w/src/main/java/com/lmax/disruptor/RingBuffer.java:252: error: cannot find symbol\n    public long next()  { return sequencer.nextt(); }\n                                          ^\n  symbol:   method nextt()\n  location: variable sequencer of type Sequencer\n1 error\n\n> Task :compileJava FAILED\n[rewind-diagnose] Failure report: file:///w/build/reports/rewind/failure-report.json\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':compileJava'.\n> Compilation failed; see the compiler error output for details.\n\nBUILD FAILED in 15s\n";
+        let (_d, rep) = diagnose_dir_with_log(Some(compile_report.clone()), ce_log);
+        let t = &rep.failed_tasks[0];
+        assert_eq!(
+            t.root_cause.as_deref(),
+            Some("/w/src/main/java/com/lmax/disruptor/RingBuffer.java:252: cannot find symbol (symbol: method nextt())")
+        );
+        assert!(t.wrapper_message.is_some());
+        assert_eq!(rep.next_actions[0].tool, "fix_compile_error");
+
+        // cf: configuration failure next to the previous build's (compile) report.
+        let cf_log = "FAILURE: Build failed with an exception.\n\n* Where:\nScript '/w/inject.gradle' line: 133\n\n* What went wrong:\nA problem occurred evaluating script.\n> Could not get unknown property 'releaseSigningKeyId' for root project 'disruptor' of type org.gradle.api.Project.\n\n* Try:\n> Run with --stacktrace option to get the stack trace.\n\nBUILD FAILED in 11s\n";
+        let (_d, rep) = diagnose_dir_with_log(Some(compile_report), cf_log);
+        assert_eq!(rep.status, "failed");
+        assert_eq!(rep.kind.as_deref(), Some("configuration_failure"));
+        assert!(rep.failed_tasks.is_empty(), "stale :compileJava reported: {:?}", rep.failed_tasks);
+        assert!(rep.evidence.iter().any(|e| e.contains("stale")), "{:?}", rep.evidence);
+        assert_eq!(rep.next_actions[0].tool, "fix_build_script");
+        assert!(rep.next_actions[0].reason.contains("/w/inject.gradle:133"), "{}", rep.next_actions[0].reason);
+        assert!(rep.next_actions[0].reason.contains("releaseSigningKeyId"));
+
+        // bd: the unresolved coordinate, not an HTTP/infra error.
+        let bd_report = json!({
+            "schemaVersion": "rewind-diagnose/v1",
+            "status": "failed",
+            "kind": "task_failure",
+            "executedTasks": [":compileJava", ":classes", ":compileTestJava"],
+            "failedTasks": [{
+                "taskPath": ":compileTestJava",
+                "failures": [{
+                    "message": "Execution failed for task ':compileTestJava'.",
+                    "causes": [{
+                        "message": "Could not resolve all files for configuration ':testCompileClasspath'.",
+                        "causes": [{
+                            "message": "Could not find org.hamcrest:hamcrest:99.9.\nSearched in the following locations:\n  - https://repo.maven.apache.org/maven2/org/hamcrest/hamcrest/99.9/hamcrest-99.9.pom\nRequired by:\n    root project :",
+                            "causes": []
+                        }]
+                    }]
+                }]
+            }],
+            "failedTests": []
+        });
+        let bd_log = "> Task :compileTestJava FAILED\n[rewind-diagnose] Failure report: file:///w/build/reports/rewind/failure-report.json\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':compileTestJava'.\n> Could not resolve all files for configuration ':testCompileClasspath'.\n   > Could not find org.hamcrest:hamcrest:99.9.\n     Searched in the following locations:\n       - https://repo.maven.apache.org/maven2/org/hamcrest/hamcrest/99.9/hamcrest-99.9.pom\n     Required by:\n         root project :\n\nBUILD FAILED in 12s\n";
+        let (_d, rep) = diagnose_dir_with_log(Some(bd_report), bd_log);
+        let t = &rep.failed_tasks[0];
+        assert_eq!(t.root_cause.as_deref(), Some("Could not find org.hamcrest:hamcrest:99.9."));
+        assert_eq!(t.root_cause_kind.as_deref(), Some("dependency_not_found"));
+        assert!(rep
+            .failure_classifications
+            .iter()
+            .all(|m| m.id != "dependency_resolve_http_error"));
+        assert_eq!(rep.next_actions[0].tool, "check_dependency");
+        assert_eq!(rep.next_actions[0].args["coordinate"], "org.hamcrest:hamcrest:99.9");
+    }
+
+    #[test]
+    fn diagnose_port_collision_leads_with_port_leak_check_and_names_max_parallel_forks() {
+        let report = json!({
+            "schemaVersion": "rewind-diagnose/v1",
+            "status": "failed",
+            "kind": "test_failure",
+            "executedTasks": [":injTest"],
+            "failedTasks": [{
+                "taskPath": ":injTest",
+                "failures": [{
+                    "message": "Execution failed for task ':injTest'.",
+                    "causes": [{"message": "There were failing tests. See the report at: file:///w/build/reports/tests/injTest/index.html", "causes": []}]
+                }]
+            }],
+            "failedTests": [{
+                "className": "injtest.PortATest",
+                "methodName": "bindsFixedPort",
+                "taskPath": ":injTest",
+                "message": "Address already in use",
+                "failureType": "java.net.BindException"
+            }]
+        });
+        let log = "> Task :injTest\n\nPortATest > bindsFixedPort() FAILED\n    java.net.BindException at PortATest.java:6\n\n2 tests completed, 1 failed\n\n> Task :injTest FAILED\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':injTest'.\n> There were failing tests. See the report at: file:///w/build/reports/tests/injTest/index.html\n\nBUILD FAILED in 10s\n";
+        let a = "<testsuite name=\"injtest.PortATest\"><testcase name=\"bindsFixedPort()\" classname=\"injtest.PortATest\"><failure message=\"Address already in use\" type=\"java.net.BindException\">java.net.BindException: Address already in use\n\tat injtest.PortATest.bindsFixedPort(PortATest.java:6)</failure></testcase></testsuite>";
+        let b = "<testsuite name=\"injtest.PortBTest\"><testcase name=\"bindsFixedPort()\" classname=\"injtest.PortBTest\"/></testsuite>";
+        let (_d, rep) = diagnose_dir_with_files(
+            Some(report),
+            log,
+            &[
+                ("build/test-results/injTest/TEST-injtest.PortATest.xml", a),
+                ("build/test-results/injTest/TEST-injtest.PortBTest.xml", b),
+            ],
+            15,
+        );
+        assert_eq!(rep.xml_files_scanned, 2);
+        let first = &rep.next_actions[0];
+        assert_eq!(first.tool, "rewind_check");
+        assert_eq!(first.args["target"], "injtest.PortATest#bindsFixedPort");
+        assert_eq!(first.args["detect_port_leaks"], true);
+        assert_eq!(first.args["gradle_task"], ":injTest");
+        assert!(first.reason.contains("maxParallelForks"), "{}", first.reason);
+        assert!(rep
+            .failure_classifications
+            .iter()
+            .flat_map(|m| &m.next_commands)
+            .all(|c| !c.contains("--detect-port-leaks") || c.ends_with("-- injtest.PortATest#bindsFixedPort")));
     }
 
     #[test]
@@ -5926,6 +9210,100 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
         assert_eq!(probe.working_dir.unwrap(), Path::new("/work"));
         assert!(parse_gradle_task_probe("REWIND_TEST_ENV_JSON={").is_err());
         assert!(parse_gradle_task_probe("BUILD SUCCESSFUL").is_err());
+    }
+
+    #[test]
+    fn gradle_task_probe_parses_one_record_per_task() {
+        let text = "noise\nREWIND_TEST_TASK_PATH=:test\nREWIND_TEST_PROJECT_DIR=/r\nREWIND_TEST_CLASSES_DIRS=/r/c\nREWIND_TEST_CLASSPATH=/r/c:/lib.jar\n\
+                    REWIND_TEST_TASK_PATH=:sub:test\nREWIND_TEST_PROJECT_DIR=/r/sub\nREWIND_TEST_CLASSES_DIRS=/r/sub/c\nREWIND_TEST_CLASSPATH=/r/sub/c\n";
+        let probes = parse_gradle_task_probes(text).unwrap();
+        assert_eq!(probes.len(), 2);
+        assert_eq!(probes[0].task_path.as_deref(), Some(":test"));
+        assert_eq!(probes[0].project_dir.as_deref(), Some(Path::new("/r")));
+        assert_eq!(probes[0].classpath.len(), 2);
+        assert_eq!(probes[1].task_path.as_deref(), Some(":sub:test"));
+        assert_eq!(probes[1].test_classes_dirs, vec![PathBuf::from("/r/sub/c")]);
+        // Single-task wrapper keeps working and returns the first record.
+        assert_eq!(parse_gradle_task_probe(text).unwrap().task_path.as_deref(), Some(":test"));
+        // Older output without task paths is one record.
+        let old = parse_gradle_task_probes("REWIND_TEST_CLASSPATH=/a.jar\nREWIND_TEST_WORKING_DIR=/w\n").unwrap();
+        assert_eq!(old.len(), 1);
+        assert!(old[0].task_path.is_none());
+        // An old single-object cache entry is not a valid list (treated as a cache miss).
+        let single = serde_json::to_vec(&old[0]).unwrap();
+        assert!(serde_json::from_slice::<Vec<GradleTaskProbeMetadata>>(&single).is_err());
+        let legacy = br#"{"test_classes_dirs":[],"classpath":["/a.jar"],"working_dir":null,"jvm_args":[],"system_properties":{},"environment":{},"java_executable":null}"#;
+        assert!(serde_json::from_slice::<GradleTaskProbeMetadata>(legacy).unwrap().task_path.is_none());
+        let script = build_gradle_classpath_probe_init_script(
+            &make_gradle_test_task_info("test"),
+            &GradleForwardedProperties::default(),
+        );
+        assert!(script.contains("REWIND_TEST_TASK_PATH=\" + t.path"));
+        assert!(script.contains("REWIND_TEST_PROJECT_DIR=\" + proj.projectDir.absolutePath"));
+        assert!(gradle_target_class("dev.x.FooTest#m(int)").as_deref() == Some("dev.x.FooTest"));
+        assert_eq!(gradle_target_class("a.B(x) c.D").as_deref(), Some("a.B"));
+    }
+
+    #[test]
+    fn gradle_task_probe_selects_task_owning_target_class() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let probe = |path: &str, rel: &str| GradleTaskProbeMetadata {
+            task_path: Some(path.into()),
+            project_dir: Some(root.join(rel)),
+            test_classes_dirs: vec![root.join(rel).join("build/classes/java/test")],
+            classpath: vec![root.join(rel).join("lib.jar")],
+            ..Default::default()
+        };
+        let touch = |p: PathBuf| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"").unwrap();
+        };
+        let probes = || vec![probe(":test", ""), probe(":a:test", "a"), probe(":b:test", "b")];
+        touch(root.join("build/classes/java/test/p/RootTest.class"));
+        touch(root.join("b/build/classes/java/test/p/BTest.class"));
+        touch(root.join("b/build/classes/java/test/p/Outer$Inner.class"));
+        let pick = |class: Option<&str>| select_gradle_task_probe(probes(), root, class);
+        // (a) a single probe wins outright.
+        let one = select_gradle_task_probe(vec![probe(":b:test", "b")], root, Some("p.Nope")).unwrap();
+        assert_eq!(one.probe.task_path.as_deref(), Some(":b:test"));
+        assert!(one.warning.is_none());
+        // (b) the task whose testClassesDirs hold the class, incl. root and nested classes.
+        let sel = pick(Some("p.BTest")).unwrap();
+        assert_eq!(sel.probe.task_path.as_deref(), Some(":b:test"));
+        assert!(sel.warning.is_none());
+        assert_eq!(pick(Some("p.RootTest")).unwrap().probe.task_path.as_deref(), Some(":test"));
+        assert_eq!(pick(Some("p.Outer.Inner")).unwrap().probe.task_path.as_deref(), Some(":b:test"));
+        assert_eq!(pick(Some("p.Outer$Inner")).unwrap().probe.task_path.as_deref(), Some(":b:test"));
+        // (b) ambiguity: first in probe order, with a warning.
+        touch(root.join("a/build/classes/java/test/p/BTest.class"));
+        let sel = pick(Some("p.BTest")).unwrap();
+        assert_eq!(sel.probe.task_path.as_deref(), Some(":a:test"));
+        assert!(sel.warning.unwrap().contains(":a:test, :b:test"));
+        // (c) source present in exactly one project but not compiled: actionable error.
+        touch(root.join("a/src/test/java/p/ATest.java"));
+        let err = pick(Some("p.ATest")).unwrap_err().to_string();
+        assert!(err.contains("test class p.ATest is not compiled"), "{err}");
+        assert!(err.contains("./gradlew :a:testClasses"), "{err}");
+        assert!(err.contains("task :a:test"), "{err}");
+        touch(root.join("src/test/kotlin/p/RootOnlyTest.kt"));
+        let err = pick(Some("p.RootOnlyTest.Nested")).unwrap_err().to_string();
+        assert!(err.contains("./gradlew :testClasses"), "{err}");
+        // (d) located nowhere: root project's task, with a warning naming candidates.
+        for class in [Some("p.Missing"), Some("Missing"), None] {
+            let sel = pick(class).unwrap();
+            assert_eq!(sel.probe.task_path.as_deref(), Some(":test"));
+            let warning = sel.warning.unwrap();
+            assert!(warning.contains(":test, :a:test, :b:test"), "{warning}");
+            assert!(warning.contains("--gradle-task"), "{warning}");
+        }
+        let no_root = select_gradle_task_probe(
+            vec![probe(":b:test", "b"), probe(":a:test", "a")],
+            root,
+            Some("p.Missing"),
+        )
+        .unwrap();
+        assert_eq!(no_root.probe.task_path.as_deref(), Some(":b:test"));
     }
 
     #[test]

@@ -252,7 +252,7 @@ def test_fork_server_forwards_new_fields_across_modes(
         )
         assert rc_i == 0
         resps_i = [json.loads(ln) for ln in out_i.getvalue().splitlines() if ln.strip()]
-        assert resps_i[0]["mode"] == "in_process_fallback"
+        assert resps_i[0]["mode"] == "subprocess_fallback"
         assert resps_i[0]["eventHash"] == resp_p["eventHash"]
         assert not (inproc_dir / "events.jsonl").exists()
         assert resps_i[1]["eventHash"] == resp_p["eventHash"]

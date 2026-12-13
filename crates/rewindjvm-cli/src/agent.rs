@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use rewind_core::gradle::{
-    extract_forwarded_gradle_properties, probe_gradle_task, resolve_gradle_test_task,
-    GradleTaskProbeMetadata,
+    extract_forwarded_gradle_properties, gradle_target_class, probe_gradle_tasks,
+    resolve_gradle_test_task, select_gradle_task_probe, GradleTaskProbeMetadata,
 };
 use rewind_core::hash::sha256_hex;
 use rewind_core::jdk_toolchain::{
@@ -41,11 +41,49 @@ pub fn find_java_executable() -> Result<PathBuf> {
         for dir in env::split_paths(&path_var) {
             let cand = dir.join("java");
             if cand.is_file() {
-                return Ok(cand);
+                return Ok(resolve_macos_java_stub(
+                    cand,
+                    cfg!(target_os = "macos"),
+                    query_macos_java_home,
+                ));
             }
         }
     }
     bail!("could not locate 'java' executable (checked JAVA_HOME/bin/java and PATH)")
+}
+
+/// Apple's `/usr/bin/java` is a launcher stub that re-resolves the JDK on every exec
+/// (~20 ms per JVM launch) and has no `release` file beside it (forcing a `java -version`
+/// spawn in `query_java_version`). When the PATH hit is that stub, ask `java_home` once for
+/// the default JDK (the same selection the stub makes, honoring `JAVA_VERSION`) and use its
+/// `bin/java`; on any failure keep the stub.
+fn resolve_macos_java_stub(
+    candidate: PathBuf,
+    is_macos: bool,
+    java_home: impl FnOnce() -> Option<String>,
+) -> PathBuf {
+    if !is_macos || candidate != Path::new("/usr/bin/java") {
+        return candidate;
+    }
+    match java_home() {
+        Some(home) if !home.trim().is_empty() => {
+            let real = PathBuf::from(home.trim()).join("bin").join("java");
+            if real.is_file() {
+                real
+            } else {
+                candidate
+            }
+        }
+        _ => candidate,
+    }
+}
+
+fn query_macos_java_home() -> Option<String> {
+    let out = Command::new("/usr/libexec/java_home").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
 }
 
 pub fn query_java_version(java_exe: &Path) -> Result<String> {
@@ -441,17 +479,24 @@ pub fn resolve_classpath_with_gradle_task(
     work_dir: &Path,
     gradle_task: Option<&str>,
 ) -> (Vec<PathBuf>, String) {
-    let (entries, cp, _) = resolve_launch(cli_cp, agent_jar, work_dir, gradle_task, &[]);
-    (entries, cp)
+    match resolve_launch(cli_cp, agent_jar, work_dir, gradle_task, &[], None) {
+        Ok((entries, cp, _)) => (entries, cp),
+        Err(_) => heuristic_classpath(cli_cp, agent_jar, work_dir, gradle_task),
+    }
 }
 
+/// Resolve classpath and Gradle `Test` task metadata. `target` (a CLI test target such as
+/// `pkg.Cls#method`) picks the task that owns the class when several projects match; the only
+/// error is a target class whose source exists but is not compiled (Gradle probe failures fall
+/// back to heuristics).
 pub(crate) fn resolve_launch(
     cli_cp: Option<&str>,
     agent_jar: &Path,
     root: &Path,
     task: Option<&str>,
     args: &[String],
-) -> (Vec<PathBuf>, String, GradleTaskProbeMetadata) {
+    target: Option<&str>,
+) -> Result<(Vec<PathBuf>, String, GradleTaskProbeMetadata)> {
     let explicit_cp = cli_cp.is_some() || env::var("CLASSPATH").is_ok_and(|s| !s.trim().is_empty());
     let task = task.map(str::trim).filter(|t| !t.is_empty());
     let mut meta = GradleTaskProbeMetadata::default();
@@ -462,9 +507,14 @@ pub(crate) fn resolve_launch(
     if task.is_some() || (!explicit_cp && is_gradle) {
         let info = resolve_gradle_test_task(root, task);
         let props = extract_forwarded_gradle_properties(args);
-        if let Ok(probe) = probe_gradle_task(root, &info, &props) {
-            selected = Some(info.task_path);
-            meta = probe;
+        if let Ok(probes) = probe_gradle_tasks(root, &info, &props) {
+            let class = target.and_then(gradle_target_class);
+            let selection = select_gradle_task_probe(probes, root, class.as_deref())?;
+            if let Some(warning) = &selection.warning {
+                eprintln!("warning: {warning}");
+            }
+            selected = Some(selection.probe.task_path.clone().unwrap_or(info.task_path));
+            meta = selection.probe;
         }
     } else if !explicit_cp && root.join("pom.xml").is_file() {
         let mvn_cp = probe_maven_classpath(root);
@@ -533,7 +583,7 @@ pub(crate) fn resolve_launch(
             meta.jvm_args.push(arg.clone());
         }
     }
-    (entries, cp, meta)
+    Ok((entries, cp, meta))
 }
 
 fn heuristic_classpath(
@@ -628,11 +678,29 @@ pub(crate) fn discover_launch(
     jdk_version: Option<u16>,
     gradle_task: Option<&str>,
     args: &[String],
+    target: Option<&str>,
 ) -> Result<DiscoveredJvmEnv> {
     let root = env::current_dir().context("failed to determine current working directory")?;
+    discover_launch_at(&root, cli_cp, cli_agent_jar, jdk_vendor, jdk_version, gradle_task, args, target)
+}
+
+/// The launch resolution `rewind check` performs from the current directory (Gradle/Maven probe,
+/// classpath heuristics, local JDK), rooted at `root` instead.
+#[allow(clippy::too_many_arguments)]
+pub fn discover_launch_at(
+    root: &Path,
+    cli_cp: Option<&str>,
+    cli_agent_jar: Option<&Path>,
+    jdk_vendor: Option<JdkVendor>,
+    jdk_version: Option<u16>,
+    gradle_task: Option<&str>,
+    args: &[String],
+    target: Option<&str>,
+) -> Result<DiscoveredJvmEnv> {
+    let root = root.to_path_buf();
     let agent_jar = find_agent_jar(cli_agent_jar, &root)?;
     let (classpath_entries, classpath_string, meta) =
-        resolve_launch(cli_cp, &agent_jar, &root, gradle_task, args);
+        resolve_launch(cli_cp, &agent_jar, &root, gradle_task, args, target)?;
     let java_exe = if jdk_vendor.is_some() || jdk_version.is_some() {
         resolve_cached_java_executable(jdk_vendor, jdk_version)?
     } else {
@@ -659,7 +727,7 @@ pub fn discover_jvm_env(
     cli_cp: Option<&str>,
     cli_agent_jar: Option<&Path>,
 ) -> Result<DiscoveredJvmEnv> {
-    discover_launch(cli_cp, cli_agent_jar, None, None, None, &[])
+    discover_launch(cli_cp, cli_agent_jar, None, None, None, &[], None)
 }
 
 /// Discover the JVM environment, optionally selecting a cached hermetic JDK toolchain.
@@ -696,6 +764,7 @@ pub fn discover_jvm_env_with_toolchain_and_gradle_task(
         jdk_version,
         gradle_task,
         &[],
+        None,
     )
 }
 
@@ -780,6 +849,50 @@ pub(crate) mod tests {
     fn sha16_for(bytes: &[u8]) -> String {
         let digest = sha256_hex(bytes);
         digest[..digest.len().min(16)].to_string()
+    }
+
+    #[test]
+    fn resolve_macos_java_stub_uses_java_home_only_for_the_stub() {
+        let root = TestTempDir::new("macos-java-stub");
+        let jdk = root.path().join("jdk");
+        let real = jdk.join("bin").join("java");
+        write_fake_file(&real, b"java");
+        let stub = PathBuf::from("/usr/bin/java");
+        let home_ok = || Some(format!("{}\n", jdk.display()));
+
+        // Stub + java_home ok -> real JDK binary.
+        assert_eq!(resolve_macos_java_stub(stub.clone(), true, home_ok), real);
+        // Stub + java_home failure / empty output / nonexistent dir -> stub unchanged.
+        assert_eq!(resolve_macos_java_stub(stub.clone(), true, || None), stub);
+        assert_eq!(
+            resolve_macos_java_stub(stub.clone(), true, || Some(" \n".to_string())),
+            stub
+        );
+        let missing = root.path().join("missing").display().to_string();
+        assert_eq!(
+            resolve_macos_java_stub(stub.clone(), true, move || Some(missing)),
+            stub
+        );
+        // Not macOS -> stub path untouched, java_home never asked.
+        assert_eq!(
+            resolve_macos_java_stub(stub.clone(), false, || panic!("java_home invoked")),
+            stub
+        );
+        // Non-stub candidate -> unchanged, java_home never asked.
+        assert_eq!(
+            resolve_macos_java_stub(real.clone(), true, || panic!("java_home invoked")),
+            real
+        );
+    }
+
+    #[test]
+    fn find_java_executable_prefers_java_home_unchanged() {
+        let env_guard = EnvVarGuard::acquire(&["JAVA_HOME"]);
+        let root = TestTempDir::new("find-java-home");
+        let java = root.path().join("bin").join("java");
+        write_fake_file(&java, b"java");
+        env_guard.set("JAVA_HOME", root.path());
+        assert_eq!(find_java_executable().unwrap(), java);
     }
 
     #[test]
@@ -1185,7 +1298,9 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
                 root,
                 Some(":sub:test"),
                 &[prop.to_owned()],
+                None,
             )
+            .unwrap()
         };
         let (entries, _, meta) = run("-Px=1");
         assert!(entries.contains(&PathBuf::from("/lib.jar")));
@@ -1210,5 +1325,59 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
                 .count(),
             3
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gradle_probe_multiproject_selects_module_owning_target_class() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestTempDir::new("probe-multi");
+        let root = fs_canon(dir.path());
+        let r = root.display();
+        // Root and :b each have a `test` task; only :b has the target class compiled, and the
+        // root project is printed last (the old parser let the last record win).
+        let wrapper = root.join("gradlew");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n\
+                 echo 'REWIND_TEST_TASK_PATH=:b:test'\n\
+                 echo 'REWIND_TEST_PROJECT_DIR={r}/b'\n\
+                 echo 'REWIND_TEST_CLASSES_DIRS={r}/b/classes'\n\
+                 echo 'REWIND_TEST_CLASSPATH={r}/b/classes:/b-lib.jar'\n\
+                 echo 'REWIND_TEST_TASK_PATH=:test'\n\
+                 echo 'REWIND_TEST_PROJECT_DIR={r}'\n\
+                 echo 'REWIND_TEST_CLASSES_DIRS={r}/classes'\n\
+                 echo 'REWIND_TEST_CLASSPATH={r}/classes:/root-lib.jar'\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        write_fake_file(&root.join("b/classes/p/BTest.class"), b"");
+        let launch = |target: &str| {
+            resolve_launch(None, Path::new("/agent.jar"), &root, None, &[], Some(target))
+        };
+        let (entries, _, meta) = launch("p.BTest#m").unwrap();
+        assert!(entries.contains(&PathBuf::from("/b-lib.jar")), "{entries:?}");
+        assert!(!entries.contains(&PathBuf::from("/root-lib.jar")), "{entries:?}");
+        assert!(meta.jvm_args.contains(&"-Drewind.gradleTask=:b:test".into()));
+        // Replay passes the recorded full task path: still resolves :b:test.
+        let (_, _, meta) = resolve_launch(
+            None,
+            Path::new("/agent.jar"),
+            &root,
+            Some(":b:test"),
+            &[],
+            Some("p.BTest#m"),
+        )
+        .unwrap();
+        assert!(meta.jvm_args.contains(&"-Drewind.gradleTask=:b:test".into()));
+        // Not found anywhere: deterministic fallback to the root project's task.
+        let (_, _, meta) = launch("p.Missing#m").unwrap();
+        assert!(meta.jvm_args.contains(&"-Drewind.gradleTask=:test".into()));
+        // Source present but not compiled: fail before launching, with the command to run.
+        write_fake_file(&root.join("src/test/java/p/RootTest.java"), b"");
+        let err = launch("p.RootTest#m").unwrap_err().to_string();
+        assert!(err.contains("./gradlew :testClasses"), "{err}");
     }
 }

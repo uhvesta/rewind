@@ -23,7 +23,7 @@ use rewind_core::confirm::{execute_confirm, ConfirmReport, ConfirmStatus};
 use rewind_core::manifest::InputManifest;
 use rewind_core::replay_fork::{reconstruct_junit_execution_order, ReplayForkPlan};
 use rewind_core::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
-use rewind_core::scan::{scan_directory, ScanFinding, ScanReport};
+use rewind_core::scan::{scan_directory, ScanFinding, ScanReport, SmellKind};
 use rewind_core::schema::{
     RunRecord, RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
@@ -335,6 +335,11 @@ pub struct ScanArgs {
     #[arg(long, default_value_t = 50, value_name = "N")]
     pub limit: usize,
 
+    /// Also show and rank `low` findings (production-only clock/locale/sleep/random smells no
+    /// scanned test reaches, volatile singletons, port constants). JSON always carries them.
+    #[arg(long)]
+    pub include_low: bool,
+
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
@@ -394,7 +399,7 @@ fn unmanaged_block_ms_from_env() -> u64 {
         .unwrap_or(2000)
 }
 
-fn build_check_args(
+pub(crate) fn build_check_args(
     target: Vec<String>,
     store: Option<PathBuf>,
     seed: u64,
@@ -435,7 +440,7 @@ fn build_check_args(
     }
 }
 
-fn build_run_request_from_ctx(
+pub(crate) fn build_run_request_from_ctx(
     ctx: ResolvedRunContext,
     strategy: StrategyKind,
     seed: u64,
@@ -521,6 +526,7 @@ fn resolve_target_execution(
     jvm: &JvmCliExtra,
     python: &PythonCliExtra,
 ) -> Result<TargetExecutionSetup> {
+    rewind_cli_common::cli::validate_cli_strategy(strategy, None)?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let runtime = infer_check_runtime(runtime_choice, &target, jvm, python, &cwd);
     let check_args = build_check_args(
@@ -1503,6 +1509,7 @@ pub fn handle_replay_fork(args: &ReplayForkArgs) -> Result<i32> {
 }
 
 fn handle_replay_fork_to_writer(args: &ReplayForkArgs, out: &mut impl Write) -> Result<i32> {
+    rewind_cli_common::cli::validate_cli_strategy(args.strategy, None)?;
     let plan = reconstruct_junit_execution_order(&args.junit_xml_dir, args.hostname.as_deref())?;
 
     let (executed, store_dir) = if args.dry_run {
@@ -1769,30 +1776,57 @@ fn handle_cluster_to_writer(args: &ClusterArgs, out: &mut impl Write) -> Result<
 // 7. rewind scan
 // ============================================================================
 
-fn is_python_dir_target(report_root: &str, target: &str) -> bool {
-    target.ends_with('/')
-        || matches!(target.trim_end_matches('/'), "tests" | "test")
-        || Path::new(report_root).join(target).is_dir()
+/// Perturbation flag that makes `rewind check` exercise a smell (`None` for `sleep`, which
+/// has its own `rewind sleep-sweep`).
+fn scan_kind_check_flag(kind: SmellKind) -> Option<&'static str> {
+    match kind {
+        SmellKind::Sleep => None,
+        SmellKind::WallClock => Some("--clock-epoch midnight"),
+        SmellKind::DefaultTimezone => Some("--tz-chaos"),
+        SmellKind::DefaultLocale => Some("--locale-chaos"),
+        SmellKind::ReflectionOrder => Some("--collection-shuffle"),
+        SmellKind::StaticMutableCollection | SmellKind::MutableStaticField => {
+            Some("--test-order-seed 1")
+        }
+        _ => Some("--all-deterministic"),
+    }
 }
 
 fn build_scan_next_pointers(report: &ScanReport) -> Vec<String> {
     let mut next = Vec::new();
-    for target in report.next_targets.iter().take(5) {
-        let cmd = if is_python_dir_target(&report.root, target) {
-            format!(
-                "rewind check --runtime python --all-deterministic --seeds 50 -- {}",
-                shell_quote_arg(target)
-            )
+    for check in report.next_checks.iter().take(5) {
+        let runtime = if check.runtime == "python" {
+            "--runtime python"
         } else {
-            format!(
-                "rewind check --all-deterministic --seeds 50 -- {}",
-                shell_quote_arg(target)
-            )
+            // The classpath is auto-resolved inside a Gradle/Maven project.
+            "--runtime jvm --junit"
         };
-        next.push(cmd);
+        let target = shell_quote_arg(&check.target);
+        let mut flags: Vec<&str> = Vec::new();
+        for flag in check.kinds.iter().filter_map(|k| scan_kind_check_flag(*k)) {
+            if !flags.contains(&flag) {
+                flags.push(flag);
+            }
+        }
+        if !flags.is_empty() {
+            next.push(format!(
+                "rewind check {runtime} --seeds 50 {} -- {target}",
+                flags.join(" ")
+            ));
+        }
+        if check.kinds.contains(&SmellKind::Sleep) {
+            next.push(format!("rewind sleep-sweep {runtime} -- {target}"));
+        }
     }
     if next.is_empty() {
-        next.push("rewind check --all-deterministic --seeds 50 -- <target>".to_string());
+        if report.findings.iter().any(|f| f.is_low()) {
+            next.push(format!(
+                "rewind scan --dir {} --include-low",
+                shell_quote_arg(&report.root)
+            ));
+        } else {
+            next.push("rewind check --all-deterministic --seeds 50 -- <target>".to_string());
+        }
     }
     next
 }
@@ -1800,27 +1834,48 @@ fn build_scan_next_pointers(report: &ScanReport) -> Vec<String> {
 fn write_scan_output(
     report: &ScanReport,
     limit: usize,
+    include_low: bool,
     next: &[String],
     json_mode: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     let total_findings = report.findings.len();
+    // `low` findings are excluded from the text listing and from `--limit` ranking unless
+    // `--include-low`; findings are already ranked by score, so lows sort last anyway.
+    let ranked: Vec<&ScanFinding> = report
+        .findings
+        .iter()
+        .filter(|f| include_low || !f.is_low())
+        .collect();
+    let low_hidden = total_findings - ranked.len();
     let shown: Vec<&ScanFinding> = if limit == 0 {
-        report.findings.iter().collect()
+        ranked.clone()
     } else {
-        report.findings.iter().take(limit).collect()
+        ranked.iter().take(limit).copied().collect()
     };
-    let truncated = total_findings > shown.len();
+    let truncated = ranked.len() > shown.len();
 
     if json_mode {
+        // JSON always carries the low findings (after the ranked ones), with their severity.
+        let mut json_findings = shown.clone();
+        if !include_low {
+            let lows = report.findings.iter().filter(|f| f.is_low());
+            if limit == 0 {
+                json_findings.extend(lows);
+            } else {
+                json_findings.extend(lows.take(limit));
+            }
+        }
         let val = json!({
             "root": report.root,
             "filesScanned": report.files_scanned,
             "totalFindings": total_findings,
             "truncated": truncated,
-            "findings": shown,
+            "findings": json_findings,
             "countsByKind": report.counts_by_kind,
+            "countsBySeverity": report.counts_by_severity,
             "nextTargets": report.next_targets,
+            "nextChecks": report.next_checks,
         });
         return write_json_with_next(out, val, next.to_vec());
     }
@@ -1828,13 +1883,25 @@ fn write_scan_output(
     let mut keep = write_line_ignoring_broken_pipe(
         out,
         format_args!(
-            "scan: root={} files_scanned={} total_findings={} shown={}",
+            "scan: root={} files_scanned={} total_findings={} shown={} low_hidden={}",
             report.root,
             report.files_scanned,
             total_findings,
-            shown.len()
+            shown.len(),
+            low_hidden
         ),
     )?;
+
+    if keep && !report.counts_by_severity.is_empty() {
+        let counts: Vec<String> = ["high", "medium", "low"]
+            .iter()
+            .map(|sev| format!("{sev}={}", report.counts_by_severity.get(*sev).unwrap_or(&0)))
+            .collect();
+        keep = write_line_ignoring_broken_pipe(
+            out,
+            format_args!("severity: {}", counts.join(", ")),
+        )?;
+    }
 
     if keep && !report.counts_by_kind.is_empty() {
         let counts: Vec<String> = report
@@ -1855,8 +1922,8 @@ fn write_scan_output(
         keep = write_line_ignoring_broken_pipe(
             out,
             format_args!(
-                "  [{}] {} at {}:{} — {}",
-                f.severity, f.kind, f.file, f.line, f.message
+                "  [{}] {} at {}:{} ({}) — {}",
+                f.severity, f.kind, f.file, f.line, f.scope, f.message
             ),
         )?;
     }
@@ -1866,7 +1933,16 @@ fn write_scan_output(
             out,
             format_args!(
                 "  ... ({} more finding(s); pass --limit 0 for all)",
-                total_findings - shown.len()
+                ranked.len() - shown.len()
+            ),
+        )?;
+    }
+
+    if keep && low_hidden > 0 {
+        keep = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "  ... ({low_hidden} low-severity finding(s) hidden; pass --include-low to list them)"
             ),
         )?;
     }
@@ -1887,7 +1963,7 @@ pub fn handle_scan(args: &ScanArgs) -> Result<i32> {
 fn handle_scan_to_writer(args: &ScanArgs, out: &mut impl Write) -> Result<i32> {
     let report = scan_directory(&args.dir)?;
     let next = build_scan_next_pointers(&report);
-    write_scan_output(&report, args.limit, &next, args.json, out)?;
+    write_scan_output(&report, args.limit, args.include_low, &next, args.json, out)?;
     Ok(0)
 }
 
@@ -2247,6 +2323,7 @@ public class TimerTest {
         let text_args = ScanArgs {
             dir: dir.path().to_path_buf(),
             limit: 2,
+            include_low: false,
             json: false,
         };
         let mut text_buf = Vec::new();
@@ -2257,11 +2334,20 @@ public class TimerTest {
         assert!(text_out.contains("counts:"));
         assert!(text_out.contains("[high] sleep at"));
         assert!(text_out.contains("more finding(s)"));
-        assert!(text_out.contains("next: rewind check --all-deterministic --seeds 50 -- com.acme.TimerTest"));
+        // Smell-matched, runnable pointers: static state -> test order, random -> deterministic
+        // perturbations, sleep -> sleep-sweep; JVM targets run through JUnit.
+        assert!(
+            text_out.contains(
+                "next: rewind check --runtime jvm --junit --seeds 50 --test-order-seed 1 --all-deterministic -- com.acme.TimerTest"
+            ),
+            "{text_out}"
+        );
+        assert!(text_out.contains("next: rewind sleep-sweep --runtime jvm --junit -- com.acme.TimerTest"));
 
         let json_args = ScanArgs {
             dir: dir.path().to_path_buf(),
             limit: 10,
+            include_low: false,
             json: true,
         };
         let mut json_buf = Vec::new();
@@ -2270,11 +2356,14 @@ public class TimerTest {
         assert_eq!(parsed["totalFindings"], 3);
         assert_eq!(parsed["findings"].as_array().unwrap().len(), 3);
         assert!(parsed["countsByKind"]["sleep"].as_u64().unwrap() >= 1);
+        assert_eq!(parsed["countsBySeverity"]["high"], 2);
+        assert_eq!(parsed["findings"][0]["scope"], "test");
+        assert_eq!(parsed["nextChecks"][0]["target"], "com.acme.TimerTest");
         let next = parsed["next"].as_array().unwrap();
         assert!(next[0]
             .as_str()
             .unwrap()
-            .starts_with("rewind check --all-deterministic --seeds 50 -- "));
+            .starts_with("rewind check --runtime jvm --junit --seeds 50 "));
 
         // Also exercise public `handle_scan` wrapper directly.
         assert_eq!(handle_scan(&json_args).unwrap(), 0);
@@ -2314,17 +2403,18 @@ public class TimerTest {
         let args = ScanArgs {
             dir: root.to_path_buf(),
             limit: 50,
+            include_low: false,
             json: false,
         };
         let mut buf = Vec::new();
         assert_eq!(handle_scan_to_writer(&args, &mut buf).unwrap(), 0);
         let text = String::from_utf8(buf).unwrap();
         assert!(
-            text.contains("next: rewind check --all-deterministic --seeds 50 -- tests/test_metrics.py"),
+            text.contains("next: rewind sleep-sweep --runtime python -- tests/test_metrics.py"),
             "unexpected scan output:\n{text}"
         );
         assert!(
-            text.contains("next: rewind check --all-deterministic --seeds 50 -- com.acme.FooTest"),
+            text.contains("next: rewind sleep-sweep --runtime jvm --junit -- com.acme.FooTest"),
             "unexpected scan output:\n{text}"
         );
 
@@ -2334,12 +2424,13 @@ public class TimerTest {
         fs::create_dir_all(dir_only.path().join("tests")).unwrap();
         fs::write(
             dir_only.path().join("src/pkg/worker.py"),
-            "import time\ntime.sleep(0.05)\n",
+            "CACHE = {}\n",
         )
         .unwrap();
         let dir_args = ScanArgs {
             dir: dir_only.path().to_path_buf(),
             limit: 50,
+            include_low: false,
             json: false,
         };
         let mut dir_buf = Vec::new();
@@ -2347,10 +2438,42 @@ public class TimerTest {
         let dir_text = String::from_utf8(dir_buf).unwrap();
         assert!(
             dir_text.contains(
-                "next: rewind check --runtime python --all-deterministic --seeds 50 -- tests/"
+                "next: rewind check --runtime python --seeds 50 --test-order-seed 1 -- tests/"
             ),
             "unexpected dir fallback output:\n{dir_text}"
         );
+
+        // A production-only sleep no scanned test reaches is `low`: hidden from text output by
+        // default (with a hint), listed with `--include-low`, always present in JSON.
+        let low_only = tempdir().unwrap();
+        fs::create_dir_all(low_only.path().join("src/main/java/com/acme")).unwrap();
+        fs::write(
+            low_only.path().join("src/main/java/com/acme/Timer.java"),
+            "package com.acme;\npublic class Timer {\n    void tick() throws Exception { Thread.sleep(10); }\n}\n",
+        )
+        .unwrap();
+        let mut low_args = ScanArgs {
+            dir: low_only.path().to_path_buf(),
+            limit: 50,
+            include_low: false,
+            json: false,
+        };
+        let mut low_buf = Vec::new();
+        assert_eq!(handle_scan_to_writer(&low_args, &mut low_buf).unwrap(), 0);
+        let low_text = String::from_utf8(low_buf).unwrap();
+        assert!(low_text.contains("low_hidden=1"), "{low_text}");
+        assert!(!low_text.contains("[low] sleep"), "{low_text}");
+        assert!(low_text.contains("--include-low"), "{low_text}");
+        low_args.include_low = true;
+        let mut low_buf = Vec::new();
+        assert_eq!(handle_scan_to_writer(&low_args, &mut low_buf).unwrap(), 0);
+        assert!(String::from_utf8(low_buf).unwrap().contains("[low] sleep at"));
+        low_args.include_low = false;
+        low_args.json = true;
+        let mut low_buf = Vec::new();
+        assert_eq!(handle_scan_to_writer(&low_args, &mut low_buf).unwrap(), 0);
+        let parsed: Value = serde_json::from_slice(&low_buf).unwrap();
+        assert_eq!(parsed["findings"][0]["severity"], "low");
     }
 
     #[test]

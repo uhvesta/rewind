@@ -28,7 +28,10 @@ import java.util.function.Function;
  * under RewindScheduler.
  */
 public class RewindCompletableFuture<T> extends CompletableFuture<T> {
-    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
+    // Bookkeeping lock only (A2:JMM-11): it must not order threads. The JDK's edges are explicit below:
+    // completionHb (completion -> readers and dependents), the registration clock captured in
+    // onCompleteInternal (registrant -> dependent action), and per-input clocks in fan-in stages.
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final Condition doneCond = lock.newCondition();
     private final AtomicBoolean signalAttached = new AtomicBoolean(false);
     private boolean attaching = false;
@@ -180,6 +183,23 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         }
     }
 
+    /**
+     * complete/completeExceptionally/cancel: the clock is captured before the JDK CAS (dependents may run
+     * inside it), and withdrawn when the CAS lost, so readers only ever merge the winning completion
+     * (A2:JMM-15). Returns {@code changed}.
+     */
+    private boolean settleCompletionHb(boolean captured, boolean changed) {
+        if (captured && !changed) {
+            completionHb = null;
+        }
+        return changed;
+    }
+
+    /** obtrude*: the obtrusion replaces the completion, so readers order after the obtruder (A2:JMM-15). */
+    private void replaceCompletionHb() {
+        completionHb = RewindScheduler.snapshotAndBumpHbClock();
+    }
+
     private void signalDone() {
         captureCompletionHb();
         RewindScheduler sched = RewindScheduler.current();
@@ -248,8 +268,9 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
     @Override
     public boolean complete(T value) {
-        if (!isDone()) captureCompletionHb();
-        boolean changed = super.complete(value);
+        boolean captured = !isDone();
+        if (captured) captureCompletionHb();
+        boolean changed = settleCompletionHb(captured, super.complete(value));
         if (changed) {
             signalDone();
         }
@@ -259,8 +280,9 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     @Override
     public boolean completeExceptionally(Throwable ex) {
         Objects.requireNonNull(ex);
-        if (!isDone()) captureCompletionHb();
-        boolean changed = super.completeExceptionally(ex);
+        boolean captured = !isDone();
+        if (captured) captureCompletionHb();
+        boolean changed = settleCompletionHb(captured, super.completeExceptionally(ex));
         if (changed) {
             this.recordedEx = ex;
             signalDone();
@@ -270,8 +292,9 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
     @Override
     public boolean cancel(boolean mayInterruptIfRunning) {
-        if (!isDone()) captureCompletionHb();
-        boolean changed = super.cancel(mayInterruptIfRunning);
+        boolean captured = !isDone();
+        if (captured) captureCompletionHb();
+        boolean changed = settleCompletionHb(captured, super.cancel(mayInterruptIfRunning));
         if (changed) {
             signalDone();
         }
@@ -283,7 +306,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         this.recordedEx = null;
         this.completeTid = null;
         completeEmitted.set(false);
-        captureCompletionHb();
+        replaceCompletionHb();
         super.obtrudeValue(value);
         signalDone();
     }
@@ -294,7 +317,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         this.recordedEx = ex;
         this.completeTid = null;
         completeEmitted.set(false);
-        captureCompletionHb();
+        replaceCompletionHb();
         super.obtrudeException(ex);
         signalDone();
     }
@@ -313,7 +336,12 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 if (pendingCallbacks == null) {
                     pendingCallbacks = new ArrayList<>();
                 }
-                pendingCallbacks.add(action);
+                // Registering a dependent happens-before its action, which runs on the completer.
+                long[] regHb = RewindScheduler.snapshotAndBumpHbClock();
+                pendingCallbacks.add(regHb == null ? action : () -> {
+                    RewindScheduler.mergeHbClock(regHb);
+                    action.run();
+                });
                 hasPendingCallbacks = true;
             }
         } finally {
@@ -339,9 +367,22 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     @SuppressWarnings("unchecked")
     private static <X> void attachCompletionConsumer(
             CompletionStage<X> stage, BiConsumer<? super X, ? super Throwable> consumer) {
+        attachCompletionConsumer(stage, null, consumer);
+    }
+
+    /**
+     * With a non-null {@code winner} gate only the first input to complete reaches the consumer, and only
+     * that input's outcome (and completion clock) is read: a losing input must not order the action.
+     */
+    @SuppressWarnings("unchecked")
+    private static <X> void attachCompletionConsumer(
+            CompletionStage<X> stage, AtomicBoolean winner, BiConsumer<? super X, ? super Throwable> consumer) {
         if (stage instanceof RewindCompletableFuture<?>) {
             RewindCompletableFuture<X> rcf = (RewindCompletableFuture<X>) stage;
             rcf.onCompleteInternal(() -> {
+                if (winner != null && !winner.compareAndSet(false, true)) {
+                    return;
+                }
                 if (rcf.isCompletedExceptionally()) {
                     Throwable ex = rcf.readExceptionOutcome();
                     consumer.accept(null, ex != null ? ex : new CompletionException(new IllegalStateException()));
@@ -351,7 +392,15 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             });
             return;
         }
-        stage.whenComplete(consumer);
+        if (winner == null) {
+            stage.whenComplete(consumer);
+        } else {
+            stage.whenComplete((x, ex) -> {
+                if (winner.compareAndSet(false, true)) {
+                    consumer.accept(x, ex);
+                }
+            });
+        }
     }
 
     private static <X> void attachStageToChild(CompletionStage<X> stage, CompletableFuture<X> child) {
@@ -600,9 +649,16 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         final AtomicReference<Throwable> errA = new AtomicReference<>();
         final AtomicReference<U> valB = new AtomicReference<>();
         final AtomicReference<Throwable> errB = new AtomicReference<>();
+        // Each input's callback snapshots its thread (which merged that input's completion clock); the
+        // last one merges both, so the action is ordered after BOTH completions (A2:JMM-16). The internal
+        // atomics above are not instrumented and create no edge.
+        final AtomicReference<long[]> hbA = new AtomicReference<>();
+        final AtomicReference<long[]> hbB = new AtomicReference<>();
 
         Runnable onOneDone = () -> {
             if (remaining.decrementAndGet() == 0) {
+                RewindScheduler.mergeHbClock(hbA.get());
+                RewindScheduler.mergeHbClock(hbB.get());
                 Throwable exA = errA.get();
                 if (exA != null) {
                     child.completeExceptionally(wrapCompletionException(exA));
@@ -627,6 +683,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             } else {
                 valA.set(getNow(null));
             }
+            hbA.set(RewindScheduler.snapshotAndBumpHbClock());
             onOneDone.run();
         });
 
@@ -636,6 +693,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             } else {
                 valB.set(u);
             }
+            hbB.set(RewindScheduler.snapshotAndBumpHbClock());
             onOneDone.run();
         });
 
@@ -652,10 +710,9 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         CompletableFuture<V> child = newIncompleteFuture();
         final AtomicBoolean won = new AtomicBoolean(false);
 
+        // The gate is taken before the winner's outcome is read (attachCompletionConsumer), so the action merges
+        // exactly the winning input's completion clock and never a loser's.
         BiConsumer<Object, Throwable> onWinner = (val, ex) -> {
-            if (!won.compareAndSet(false, true)) {
-                return;
-            }
             if (ex != null) {
                 child.completeExceptionally(wrapCompletionException(ex));
                 return;
@@ -665,15 +722,8 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         };
 
         List<Runnable> registrations = new ArrayList<>(2);
-        registrations.add(() -> onCompleteInternal(() -> {
-            if (isCompletedExceptionally()) {
-                Throwable ex = readExceptionOutcome();
-                onWinner.accept(null, ex != null ? ex : new CompletionException(new IllegalStateException()));
-            } else {
-                onWinner.accept(getNow(null), null);
-            }
-        }));
-        registrations.add(() -> attachCompletionConsumer(other, (u, ex) -> onWinner.accept(u, ex)));
+        registrations.add(() -> attachCompletionConsumer(this, won, (t, ex) -> onWinner.accept(t, ex)));
+        registrations.add(() -> attachCompletionConsumer(other, won, (u, ex) -> onWinner.accept(u, ex)));
 
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null && RewindScheduler.isActive()) {
@@ -1310,12 +1360,19 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         RewindCompletableFuture<Void> result = new RewindCompletableFuture<>();
         final AtomicInteger remaining = new AtomicInteger(cfs.length);
         final AtomicReference<Throwable> firstError = new AtomicReference<>();
+        // Per-input clocks: the last input's callback merges every input's completion (A2:JMM-16).
+        final long[][] inputHb = new long[cfs.length][];
         for (int i = 0; i < cfs.length; i++) {
+            final int idx = i;
             cfs[i].whenComplete((v, ex) -> {
                 if (ex != null) {
                     firstError.compareAndSet(null, wrapCompletionException(ex));
                 }
+                inputHb[idx] = RewindScheduler.snapshotAndBumpHbClock();
                 if (remaining.decrementAndGet() == 0) {
+                    for (long[] hb : inputHb) {
+                        RewindScheduler.mergeHbClock(hb);
+                    }
                     Throwable err = firstError.get();
                     if (err != null) {
                         result.completeExceptionally(err);
@@ -1335,15 +1392,20 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         }
         if (!isDone() && RewindScheduler.isActive()) {
             ensureSignalAttached();
-            lock.lockInterruptibly();
+            RewindExecutor compensated = RewindForkJoinPoolSupport.beginCompensatedBlock();
             try {
-                while (!isDone() && RewindScheduler.isActive()) {
-                    doneCond.await();
+                lock.lockInterruptibly();
+                try {
+                    while (!isDone() && RewindScheduler.isActive()) {
+                        doneCond.await();
+                    }
+                } finally {
+                    if (lock.isHeldByCurrentThread()) {
+                        lock.unlock();
+                    }
                 }
             } finally {
-                if (lock.isHeldByCurrentThread()) {
-                    lock.unlock();
-                }
+                RewindForkJoinPoolSupport.endCompensatedBlock(compensated);
             }
         }
         try {
@@ -1368,19 +1430,24 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 throw new TimeoutException();
             }
             boolean timedOut = false;
-            lock.lockInterruptibly();
+            RewindExecutor compensated = RewindForkJoinPoolSupport.beginCompensatedBlock();
             try {
-                while (!isDone() && RewindScheduler.isActive()) {
-                    if (nanos <= 0L) {
-                        timedOut = true;
-                        break;
+                lock.lockInterruptibly();
+                try {
+                    while (!isDone() && RewindScheduler.isActive()) {
+                        if (nanos <= 0L) {
+                            timedOut = true;
+                            break;
+                        }
+                        nanos = doneCond.awaitNanos(nanos);
                     }
-                    nanos = doneCond.awaitNanos(nanos);
+                } finally {
+                    if (lock.isHeldByCurrentThread()) {
+                        lock.unlock();
+                    }
                 }
             } finally {
-                if (lock.isHeldByCurrentThread()) {
-                    lock.unlock();
-                }
+                RewindForkJoinPoolSupport.endCompensatedBlock(compensated);
             }
             if (timedOut && !isDone()) {
                 throw new TimeoutException();
@@ -1398,6 +1465,8 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         if (!isDone() && RewindScheduler.isActive()) {
             ensureSignalAttached();
             boolean interrupted = false;
+            // JDK: a ForkJoin worker blocking in join() is compensated via managedBlock (A2:CON-01).
+            RewindExecutor compensated = RewindForkJoinPoolSupport.beginCompensatedBlock();
             lock.lock();
             try {
                 while (!isDone() && RewindScheduler.isActive()) {
@@ -1411,6 +1480,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 if (lock.isHeldByCurrentThread()) {
                     lock.unlock();
                 }
+                RewindForkJoinPoolSupport.endCompensatedBlock(compensated);
                 if (interrupted) {
                     Thread.currentThread().interrupt();
                 }

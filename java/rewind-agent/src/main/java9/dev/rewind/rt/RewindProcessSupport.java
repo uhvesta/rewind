@@ -18,14 +18,33 @@ public final class RewindProcessSupport {
         return ProcessHandle.current().pid();
     }
 
+    /** {@link #processLiveness}: the process positively exists. */
+    public static final int ALIVE = 1;
+    /** {@link #processLiveness}: the OS positively reported that no such process exists. */
+    public static final int DEAD = 0;
+    /** {@link #processLiveness}: inspection failed or is unsupported; says nothing about the process. */
+    public static final int UNKNOWN = -1;
+
     public static boolean isProcessAlive(long pid) {
+        return processLiveness(pid) == ALIVE;
+    }
+
+    /**
+     * Tri-state liveness (A1:MR-04). {@link ProcessHandle#of} answering "no such pid" or a handle that is no
+     * longer alive is {@link #DEAD}; any inspection error is {@link #UNKNOWN}, never death.
+     */
+    public static int processLiveness(long pid) {
         if (pid <= 0L) {
-            return false;
+            return UNKNOWN;
         }
         try {
-            return ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+            Optional<ProcessHandle> h = ProcessHandle.of(pid);
+            if (!h.isPresent()) {
+                return DEAD;
+            }
+            return h.get().isAlive() ? ALIVE : DEAD;
         } catch (Throwable ignored) {
-            return false;
+            return UNKNOWN;
         }
     }
 

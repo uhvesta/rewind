@@ -117,19 +117,40 @@ pub fn reconstruct_where_from_store(
 
     let file = File::open(&events_path)
         .with_context(|| format!("failed to open {}", events_path.display()))?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(1 << 16, file);
 
-    let events_iter = reader
-        .lines()
-        .enumerate()
-        .filter_map(|(idx, line_res)| match line_res {
-            Ok(line) if line.is_empty() => None,
-            Ok(line) => Some(
-                serde_json::from_str::<CanonicalEvent>(&line)
-                    .with_context(|| format!("failed to parse event at line {}", idx + 1)),
-            ),
-            Err(e) => Some(Err(e).context("failed reading events.jsonl")),
-        });
+    // Same line semantics as `BufRead::lines()` (strip "\n" then one "\r"; invalid UTF-8 is a
+    // read error) but with one reused line buffer, and the canonical fast parser first. `where`
+    // does not enforce canonical form, so anything the fast parser declines goes to serde.
+    let mut line = String::new();
+    let mut idx = 0usize;
+    let events_iter = std::iter::from_fn(move || loop {
+        line.clear();
+        let line_no = idx + 1;
+        idx += 1;
+        match reader.read_line(&mut line) {
+            Ok(0) => return None,
+            Ok(_) => {
+                if line.ends_with('\n') {
+                    line.pop();
+                    if line.ends_with('\r') {
+                        line.pop();
+                    }
+                }
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(ev) = crate::events::parse_canonical_line(&line) {
+                    return Some(Ok(ev));
+                }
+                return Some(
+                    serde_json::from_str::<CanonicalEvent>(&line)
+                        .with_context(|| format!("failed to parse event at line {line_no}")),
+                );
+            }
+            Err(e) => return Some(Err(e).context("failed reading events.jsonl")),
+        }
+    });
 
     reconstruct_where_from_iter(&record, step, win_start, win_end, events_iter)
 }
@@ -208,10 +229,14 @@ where
         );
     }
 
-    let is_setup_blocker = record.first_blocker.is_some()
-        || record.valid_completion == Some(false)
-        || record.target_entry == Some(false)
-        || (step == 0 && !record.status.is_pass() && !has_non_start_end_event);
+    // A scheduler deadlock / virtual-time timeout / step-budget stop inside the target is
+    // localized at a schedule step, not as a setup blocker, even though the agent echoes the
+    // abort into `firstBlocker` (a budget stop is investigated as a possible livelock).
+    let is_setup_blocker = !crate::schema::is_in_target_scheduler_abort(record)
+        && (record.first_blocker.is_some()
+            || record.valid_completion == Some(false)
+            || record.target_entry == Some(false)
+            || (step == 0 && !record.status.is_pass() && !has_non_start_end_event));
 
     let (localization_kind, blocker_localization) = if is_setup_blocker {
         let blocker = record.first_blocker.clone().or_else(|| {
@@ -913,6 +938,48 @@ mod tests {
     }
 
     #[test]
+    fn where_from_store_accepts_non_canonical_lines_and_keeps_line_numbers() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let events = vec![
+            ev(0, 0, "T0", EventKind::RunStart, "start", "", "", ""),
+            ev(1, 0, "T0", EventKind::SyncAcquire, "lock.acquire", "x.py:1", "L1", ""),
+            ev(2, 0, "T1", EventKind::SyncBlock, "lock.block", "x.py:\u{1}10", "L1", "owner=T0"),
+            ev(3, 0, "T0", EventKind::SyncRelease, "lock.release", "x.py:2", "L1", "woke=T1"),
+        ];
+        let canonical = serialize_events(&events).unwrap();
+        let lines: Vec<String> =
+            std::str::from_utf8(&canonical).unwrap().lines().map(str::to_string).collect();
+        // `where` is lenient: whitespace, CRLF, blank lines and `\u` escapes all still parse.
+        let lenient = format!(
+            "{}\r\n\n{}\n{}\n\n{}",
+            lines[0],
+            lines[1].replace(",\"t\":", ", \"t\": "),
+            lines[2],
+            lines[3].replace("lock.release", "lock\\u002erelease")
+        );
+        let (run_id, run_dir) = store.allocate_run_dir("lenient").unwrap();
+        let mut rec = make_record(&run_id, 3, RunStatus::Pass);
+        rec.event_count = events.len() as u64;
+        store.write_run_record(&run_dir, &rec).unwrap();
+        let mut snaps = Vec::new();
+        for bytes in [canonical.clone(), lenient.into_bytes()] {
+            fs::write(run_dir.join("events.jsonl"), bytes).unwrap();
+            let snap = reconstruct_where_from_store(&store, &run_id, 3, 5).unwrap();
+            snaps.push(serde_json::to_value(&snap).unwrap());
+        }
+        assert_eq!(snaps[0], snaps[1]);
+        assert_eq!(snaps[0]["event_at_step"]["op"], "lock.release");
+
+        let (run_id, run_dir) = store.allocate_run_dir("badline").unwrap();
+        let rec = make_record(&run_id, 3, RunStatus::Pass);
+        store.write_run_record(&run_dir, &rec).unwrap();
+        fs::write(run_dir.join("events.jsonl"), format!("{}\n\nnot json\n", lines[0])).unwrap();
+        let err = reconstruct_where_from_store(&store, &run_id, 3, 5).unwrap_err();
+        assert_eq!(err.to_string(), "failed to parse event at line 3");
+    }
+
+    #[test]
     fn where_tracks_connection_reuse_and_idle_age() {
         let dir = tempdir().unwrap();
         let store = RunStore::new(dir.path().to_path_buf());
@@ -1250,6 +1317,117 @@ mod tests {
         let snap = reconstruct_where_from_iter(&rec, 2, 0, 3, events.into_iter().map(Ok)).unwrap();
         assert_eq!(snap.localization_kind.as_deref(), Some("schedule_step"));
         assert_eq!(snap.blocker_localization, None);
+    }
+
+    fn lock_order_deadlock_record(status: RunStatus, kind: &str, message: &str) -> RunRecord {
+        let mut rec = make_record("deadlock-run", 5, status);
+        rec.target_reached = Some(true);
+        rec.target_entry = Some(true);
+        rec.valid_completion = Some(false);
+        rec.failure = Some(FailureInfo {
+            kind: kind.to_string(),
+            message: message.to_string(),
+            step: Some(5),
+            thread: Some("T1".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        // The agent's echo of the scheduler abort (RewindScheduler.recordFirstBlockerLocked).
+        rec.first_blocker = Some(BlockerInfo {
+            phase: "target".to_string(),
+            class_name: Some("com.example.TransferTest#transferBuggy".to_string()),
+            exception_type: Some("dev.rewind.rt.RewindAbortError".to_string()),
+            message: message.to_string(),
+            stack_top: None,
+        });
+        rec
+    }
+
+    fn lock_order_deadlock_events() -> Vec<CanonicalEvent> {
+        vec![
+            ev(0, 0, "T0", EventKind::RunStart, "start", "", "", ""),
+            ev(1, 0, "T1", EventKind::SyncAcquire, "monitor.enter", "Transfer.java:10", "lock:1", ""),
+            ev(2, 0, "T2", EventKind::SyncAcquire, "monitor.enter", "Transfer.java:10", "lock:2", ""),
+            ev(3, 0, "T1", EventKind::SyncBlock, "monitor.enter", "Transfer.java:11", "lock:2", ""),
+            ev(4, 0, "T2", EventKind::SyncBlock, "monitor.enter", "Transfer.java:11", "lock:1", ""),
+            ev(5, 0, "T1", EventKind::RunEnd, "deadlock", "", "", ""),
+        ]
+    }
+
+    #[test]
+    fn where_localizes_schedule_verdict_deadlock_and_timeout_as_schedule_step() {
+        let msg = "deadlock detected: T1 (holds [lock:1], waits for lock:2) -> T2 (holds [lock:2], waits for lock:1)";
+        let rec = lock_order_deadlock_record(RunStatus::Deadlock, "deadlock", msg);
+        let snap = reconstruct_where_from_iter(
+            &rec,
+            2,
+            0,
+            5,
+            lock_order_deadlock_events().into_iter().map(Ok),
+        )
+        .unwrap();
+        assert_eq!(snap.localization_kind.as_deref(), Some("schedule_step"));
+        assert_eq!(snap.blocker_localization, None);
+        assert_eq!(snap.threads["T1"].held_resources, vec!["lock:1".to_string()]);
+        assert_eq!(snap.threads["T2"].held_resources, vec!["lock:2".to_string()]);
+
+        let snap_end = reconstruct_where_from_iter(
+            &rec,
+            4,
+            0,
+            5,
+            lock_order_deadlock_events().into_iter().map(Ok),
+        )
+        .unwrap();
+        assert_eq!(snap_end.threads["T1"].waiting_on.as_deref(), Some("lock:2"));
+        assert_eq!(snap_end.threads["T2"].waiting_on.as_deref(), Some("lock:1"));
+
+        let to = lock_order_deadlock_record(RunStatus::Timeout, "timeout", "max_steps exceeded (100000)");
+        let snap_to = reconstruct_where_from_iter(
+            &to,
+            2,
+            0,
+            5,
+            lock_order_deadlock_events().into_iter().map(Ok),
+        )
+        .unwrap();
+        assert_eq!(snap_to.localization_kind.as_deref(), Some("schedule_step"));
+    }
+
+    #[test]
+    fn where_localizes_setup_blocker_for_deadlock_with_genuine_earlier_blocker() {
+        let msg = "deadlock detected: T1 -> T2";
+        let mut rec = lock_order_deadlock_record(RunStatus::Deadlock, "deadlock", msg);
+        rec.first_blocker = Some(BlockerInfo {
+            phase: "before_each".to_string(),
+            class_name: Some("com.example.TransferTest".to_string()),
+            exception_type: Some("java.net.BindException".to_string()),
+            message: "Address already in use".to_string(),
+            stack_top: None,
+        });
+        let snap = reconstruct_where_from_iter(
+            &rec,
+            2,
+            0,
+            5,
+            lock_order_deadlock_events().into_iter().map(Ok),
+        )
+        .unwrap();
+        assert_eq!(snap.localization_kind.as_deref(), Some("setup_blocker"));
+        assert_eq!(snap.blocker_localization.as_ref().unwrap().phase, "before_each");
+
+        let mut wall = lock_order_deadlock_record(RunStatus::Timeout, "wall_timeout", "exceeded 60000ms");
+        wall.first_blocker = None;
+        let snap_wall = reconstruct_where_from_iter(
+            &wall,
+            2,
+            0,
+            5,
+            lock_order_deadlock_events().into_iter().map(Ok),
+        )
+        .unwrap();
+        assert_eq!(snap_wall.localization_kind.as_deref(), Some("setup_blocker"));
     }
 
     #[test]

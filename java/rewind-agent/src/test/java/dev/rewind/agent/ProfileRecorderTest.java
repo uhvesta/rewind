@@ -880,4 +880,206 @@ public class ProfileRecorderTest {
                     "Expected jfrEnabled=true when -Drewind.profile.jfr=true on JDK 11+: " + json);
         }
     }
+
+    private static void awaitState(Thread t, Thread.State state) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (t.getState() != state) {
+            assertTrue(System.nanoTime() < deadline, t.getName() + " never reached " + state);
+            Thread.yield();
+        }
+    }
+
+    private static List<Map<String, Object>> jsonEvents(Path out) throws IOException {
+        Map<String, Object> json = RewindRunner.parseJsonObject(Files.readString(out, StandardCharsets.UTF_8));
+        List<Map<String, Object>> events = new ArrayList<>();
+        for (Object o : (List<?>) json.get("events")) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> ev = (Map<String, Object>) o;
+            events.add(ev);
+        }
+        return events;
+    }
+
+    /**
+     * A2:PROF-03: a tier1 recorder that stalls between taking its sequence number and publishing its
+     * slot must not overwrite a newer event. Deterministic construction: hold the ring monitor, let a
+     * second recorder block on it, record a full ring re-entrantly, release. The exported ring must be
+     * the newest MAX_EVENTS sequence numbers without a gap, and must include the late event.
+     */
+    @Test
+    void tier1StalledRecorderCannotOverwriteNewerEventWithOlderSequence(@TempDir Path tempDir) throws Exception {
+        Path eventsOut = tempDir.resolve("tier1-late.json");
+        RewindProfileRecorder.configure(eventsOut, "false", 3_600_000L);
+        RewindProfileRecorder.start();
+        java.lang.reflect.Field lockField = RewindProfileRecorder.class.getDeclaredField("RING_LOCK");
+        lockField.setAccessible(true);
+        Object ringLock = lockField.get(null);
+        Thread late = new Thread(() -> RewindProfileRecorder.recordEvent("LATE", "late", null), "tier1-late");
+        synchronized (ringLock) {
+            late.start();
+            awaitState(late, Thread.State.BLOCKED);
+            for (int i = 0; i < RewindProfileRecorder.MAX_EVENTS; i++) {
+                RewindProfileRecorder.recordEvent("FILL", "fill-" + i, null);
+            }
+        }
+        late.join(TimeUnit.SECONDS.toMillis(30));
+        assertFalse(late.isAlive());
+        RewindProfileRecorder.markFailure("late-target", null);
+        RewindProfileRecorder.flushNow();
+
+        List<Map<String, Object>> events = jsonEvents(eventsOut);
+        assertEquals(RewindProfileRecorder.MAX_EVENTS, events.size());
+        boolean sawLate = false;
+        long prev = -1L;
+        for (Map<String, Object> ev : events) {
+            long seq = ((Number) ev.get("seq")).longValue();
+            if (prev >= 0L) {
+                assertEquals(prev + 1L, seq, "ring must hold the newest sequence numbers without a gap");
+            }
+            prev = seq;
+            sawLate |= "LATE".equals(ev.get("kind"));
+        }
+        assertTrue(sawLate, "the late event was published after the fill, so it is among the newest");
+    }
+
+    /**
+     * A2:PROF-05: the tier2 export must not read a ring while its owner keeps wrapping it. A writer
+     * hammers the recorder during flushNow(); the exported records of that thread must form one
+     * contiguous window of its history (loc "L<i>" encodes the write index), not a mix of generations.
+     */
+    @Test
+    void tier2FlushFreezesWritersSoExportedRingIsOneConsistentWindow(@TempDir Path tempDir) throws Exception {
+        Path sketchOut = tempDir.resolve("tier2-race.json");
+        RewindSyncSketchRecorder.configure(sketchOut, 1, 64);
+        RewindSyncSketchRecorder.start();
+        RewindSyncSketchRecorder.markFailure("race-target", null);
+        Object future = new Object();
+        java.util.concurrent.atomic.AtomicLong written = new java.util.concurrent.atomic.AtomicLong();
+        java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread writer = new Thread(() -> {
+            long i = 0L;
+            while (!stop.get()) {
+                RewindSyncSketchRecorder.onFutureRegister(future, "L" + i);
+                written.lazySet(++i);
+            }
+        }, "tier2-race-writer");
+        writer.start();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (written.get() < 8L * RewindSyncSketchRecorder.PER_THREAD_CAP) {
+            assertTrue(System.nanoTime() < deadline, "writer made no progress");
+            Thread.yield();
+        }
+        try {
+            RewindSyncSketchRecorder.flushNow();
+        } finally {
+            stop.set(true);
+            writer.join(TimeUnit.SECONDS.toMillis(30));
+        }
+
+        String tid = "T" + writer.getId();
+        List<Long> idx = new ArrayList<>();
+        for (Map<String, Object> ev : jsonEvents(sketchOut)) {
+            if (tid.equals(ev.get("tid"))) {
+                idx.add(Long.parseLong(((String) ev.get("loc")).substring(1)));
+            }
+        }
+        assertEquals(RewindSyncSketchRecorder.PER_THREAD_CAP - 1, idx.size(),
+                "full ring minus the slot an in-flight writer may be overwriting");
+        for (int k = 1; k < idx.size(); k++) {
+            assertEquals(idx.get(k - 1) + 1L, (long) idx.get(k),
+                    "exported records must be one contiguous window of the writer's history, at " + k);
+        }
+    }
+
+    /**
+     * A2:PROF-04: past the 4,096-ring limit, a new thread takes over the ring of an exited thread
+     * (newest evidence retained) instead of being silently dropped; after a failure is marked, new
+     * threads are excluded instead (post-failure teardown cannot evict pre-failure evidence) and the
+     * exclusion is reported.
+     */
+    @Test
+    void tier2RingRetentionKeepsNewestThreadsAndAccountsForExcludedOnes(@TempDir Path tempDir) throws Exception {
+        Path sketchOut = tempDir.resolve("tier2-retention.json");
+        RewindSyncSketchRecorder.configure(sketchOut, 1, 64);
+        RewindSyncSketchRecorder.start();
+        Object future = new Object();
+        int threads = 4096 + 200;
+        for (int i = 0; i < threads; i++) {
+            String loc = "thread-" + i;
+            Thread t = new Thread(() -> RewindSyncSketchRecorder.onFutureRegister(future, loc));
+            t.start();
+            t.join();
+        }
+        RewindSyncSketchRecorder.markFailure("retention-target", null);
+        Thread post = new Thread(() -> RewindSyncSketchRecorder.onFutureRegister(future, "post-failure"));
+        post.start();
+        post.join();
+        RewindSyncSketchRecorder.flushNow();
+
+        Map<String, Object> json = RewindRunner.parseJsonObject(Files.readString(sketchOut, StandardCharsets.UTF_8));
+        Set<Object> locs = new HashSet<>();
+        for (Map<String, Object> ev : jsonEvents(sketchOut)) {
+            locs.add(ev.get("loc"));
+        }
+        assertTrue(locs.contains("thread-" + (threads - 1)), "newest pre-failure thread must be retained");
+        assertFalse(locs.contains("post-failure"));
+        assertEquals(200L, ((Number) json.get("evictedThreadRings")).longValue());
+        assertEquals(200L, ((Number) json.get("evictedEvents")).longValue());
+        assertEquals(1L, ((Number) json.get("excludedThreads")).longValue());
+        assertEquals(1L, ((Number) json.get("excludedEvents")).longValue());
+        assertEquals(201L, ((Number) json.get("droppedEvents")).longValue());
+    }
+
+    /**
+     * A2:PROF-04: the bounded export must keep exactly the window the sort-everything export kept:
+     * the newest 4,096 events at or before the failure clock, or the oldest 4,096 when fewer than
+     * that precede the failure.
+     */
+    @Test
+    void tier2BoundedExportKeepsTheFailureAnchoredWindow(@TempDir Path tempDir) throws Exception {
+        int cap = RewindSyncSketchRecorder.PER_THREAD_CAP;
+        for (int failAfter : new int[]{9, 1}) {
+            RewindSyncSketchRecorder.resetForTests();
+            Path sketchOut = tempDir.resolve("tier2-window-" + failAfter + ".json");
+            RewindSyncSketchRecorder.configure(sketchOut, 1, 64);
+            RewindSyncSketchRecorder.start();
+            Object future = new Object();
+            for (int t = 0; t < 10; t++) {
+                if (t == failAfter) {
+                    RewindSyncSketchRecorder.markFailure("window-target", null);
+                }
+                Thread w = new Thread(() -> {
+                    for (int i = 0; i < cap; i++) {
+                        RewindSyncSketchRecorder.onFutureRegister(future, "w");
+                    }
+                });
+                w.start();
+                w.join();
+            }
+            RewindSyncSketchRecorder.flushNow();
+            Map<String, Object> json =
+                    RewindRunner.parseJsonObject(Files.readString(sketchOut, StandardCharsets.UTF_8));
+            List<Map<String, Object>> events = jsonEvents(sketchOut);
+            assertEquals(4096, events.size());
+            long prev = 0L;
+            for (Map<String, Object> ev : events) {
+                long clock = ((Number) ev.get("logicalClock")).longValue();
+                assertTrue(clock > prev, "events must be sorted by clock");
+                prev = clock;
+            }
+            long failClock = (long) failAfter * cap;
+            long first = ((Number) events.get(0).get("logicalClock")).longValue();
+            long last = ((Number) events.get(events.size() - 1).get("logicalClock")).longValue();
+            long failureSeq = ((Number) json.get("failureSeq")).longValue();
+            if (failAfter == 9) {
+                assertEquals(failClock, last, "window must end at the failure clock");
+                assertEquals(4096L, failureSeq);
+            } else {
+                assertTrue(first <= 2L, "fewer than 4096 events precede the failure: keep the oldest");
+                assertTrue(last > failClock);
+                assertEquals(cap - 1L, failureSeq, "events at or before the failure clock in the window");
+            }
+            assertEquals(10L * cap - 4096L, ((Number) json.get("droppedEvents")).longValue());
+        }
+    }
 }

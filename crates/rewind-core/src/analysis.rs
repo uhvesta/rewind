@@ -89,10 +89,11 @@ pub fn is_blocker_or_non_target_run(
     failing_run: &RunRecord,
     failing_events: &[CanonicalEvent],
 ) -> bool {
-    failing_run.valid_completion == Some(false)
-        || failing_run.first_blocker.is_some()
-        || failing_run.target_entry == Some(false)
-        || classify_outcome(failing_run) != OutcomeClass::TargetFailure
+    // Shared eligibility rule: a scheduler deadlock / virtual-time timeout inside the target is
+    // the canonical schedule-dependent failure (its `validCompletion=false` + `firstBlocker` echo
+    // does not suppress bisection); step-budget stops, blockers, non-replayable and unmanaged runs
+    // are not evidence.
+    crate::schema::evidence_eligibility(failing_run) != Ok(crate::schema::EvidenceKind::Failure)
         || (failing_run.steps == 0 && !has_meaningful_target_events(failing_events))
 }
 
@@ -145,6 +146,12 @@ fn format_blocker_or_non_target_warning(
         return format!(
             "Run '{}' ended with non-target outcome '{}' (status={}); skipping fork bisection and omitting synthetic decidingStep.",
             failing_run.run_id, outcome, failing_run.status
+        );
+    }
+    if let Err(reason) = crate::schema::evidence_eligibility(failing_run) {
+        return format!(
+            "Run '{}' is not eligible as failure evidence ({reason}); skipping fork bisection and omitting synthetic decidingStep.",
+            failing_run.run_id
         );
     }
     if failing_run.steps == 0 && !has_meaningful_target_events(failing_events) {
@@ -475,9 +482,17 @@ pub fn analyze_failure(
                 } else {
                     consecutive_divergences = 0;
                     if rec.status.is_pass() {
+                        // A pass is not a failure either way, but only an evidence-eligible
+                        // pass (complete, no blocker, target entered, replayable, managed) may
+                        // become the passing fork / bound the deciding step.
                         all_failed = false;
-                        passing_runs.push(rec.clone());
-                        passing_candidates.push(rec);
+                        if crate::evidence::is_evidence_eligible(
+                            &rec,
+                            crate::evidence::EvidenceRole::PassingTwin,
+                        ) {
+                            passing_runs.push(rec.clone());
+                            passing_candidates.push(rec);
+                        }
                     }
                 }
             }
@@ -869,6 +884,50 @@ fi
         assert_eq!(div.step, 5);
         assert!(div.expected.contains("T0"));
         assert!(div.actual.contains("T1"));
+    }
+
+    /// `MockRaceAdapter`, except every passing run reports `validCompletion=false`.
+    struct InvalidPassRaceAdapter;
+
+    impl WorkerAdapter for InvalidPassRaceAdapter {
+        fn build_command(
+            &self,
+            req: &RunRequest,
+            run_dir: &Path,
+            config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let mut cmd = MockRaceAdapter.build_command(req, run_dir, config_path)?;
+            let patched = cmd.args[1].replace(
+                r#""failure":null}"#,
+                r#""failure":null,"validCompletion":false}"#,
+            );
+            assert_ne!(patched, cmd.args[1]);
+            cmd.args[1] = patched;
+            Ok(cmd)
+        }
+    }
+
+    /// F-PROOF-08: a `pass` fork with `validCompletion=false` is not evidence and must never be
+    /// taken as the passing side of the deciding-step search (before: decidingStep 5 with that
+    /// fork as `passing_fork_run_id`).
+    #[test]
+    fn deciding_step_search_rejects_pass_fork_with_invalid_completion() {
+        let _env_lock = crate::runner::KEEP_PROBES_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = InvalidPassRaceAdapter;
+        let mut base_req = make_blocker_template_req("app.py::test_race");
+        base_req.runtime = RuntimeKind::Python;
+        base_req.seed = 42;
+        let fail_rec = execute_single_run(&store, &adapter, &base_req).unwrap();
+        assert_eq!(fail_rec.status, RunStatus::Fail);
+        let (_, fail_dir) = store.resolve_run(&fail_rec.run_id).unwrap();
+
+        let analysis =
+            analyze_failure(&store, &adapter, &base_req, &fail_rec, &fail_dir, &[], None).unwrap();
+        assert_eq!(analysis.passing_fork_run_id, None);
+        assert_eq!(analysis.passing_fork_step, None);
+        assert_eq!(analysis.deciding_step, None);
     }
 
     #[test]
@@ -2189,6 +2248,84 @@ done
         assert_eq!(analysis.deciding_step, None);
         assert_eq!(analysis.samples_executed, 0);
         assert!(analysis.confidence_warning.is_some());
+    }
+
+    /// Shape the JVM agent writes for a scheduler abort inside the target: status deadlock /
+    /// timeout, `validCompletion=false`, and a `firstBlocker` echoing the abort (phase `target`).
+    fn make_schedule_verdict_record(status: RunStatus, kind: &str, message: &str) -> RunRecord {
+        let mut rec = make_blocker_test_record("schedule-verdict", 17);
+        rec.status = status;
+        rec.failure = Some(FailureInfo {
+            kind: kind.into(),
+            message: message.into(),
+            step: Some(17),
+            thread: Some("T1".into()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        rec.valid_completion = Some(false);
+        rec.first_blocker = Some(crate::schema::BlockerInfo {
+            phase: "target".to_string(),
+            class_name: Some(rec.target.clone()),
+            exception_type: Some("dev.rewind.rt.RewindAbortError".to_string()),
+            message: message.to_string(),
+            stack_top: None,
+        });
+        rec
+    }
+
+    #[test]
+    fn analyze_failure_bisects_schedule_verdict_deadlock_and_timeout_despite_abort_echo() {
+        let deadlock = make_schedule_verdict_record(
+            RunStatus::Deadlock,
+            "deadlock",
+            "deadlock detected: T1 (holds [lock:1], waits for lock:2) -> T2 (holds [lock:2], waits for lock:1)",
+        );
+        assert!(!is_blocker_or_non_target_run(&deadlock, &[]));
+
+        // A `--max-steps` budget stop is censored data, never bisected (F-CORE-01).
+        for kind in ["timeout", "step_budget_exhausted"] {
+            let max_steps =
+                make_schedule_verdict_record(RunStatus::Timeout, kind, "max_steps exceeded (100)");
+            assert!(is_blocker_or_non_target_run(&max_steps, &[]), "{kind}");
+        }
+
+        // Echo written via recordFirstBlockerFromAbortLocked: exceptionType is the abort kind.
+        let mut vtimeout = make_schedule_verdict_record(
+            RunStatus::Timeout,
+            "timeout",
+            "virtual timeout exceeded (1000000000ns)",
+        );
+        vtimeout.first_blocker.as_mut().unwrap().exception_type = Some("timeout".to_string());
+        assert!(!is_blocker_or_non_target_run(&vtimeout, &[]));
+    }
+
+    #[test]
+    fn analyze_failure_keeps_blocker_for_schedule_verdict_with_genuine_blocker_or_wall_timeout() {
+        let msg = "deadlock detected: T1 -> T2";
+        let mut setup = make_schedule_verdict_record(RunStatus::Deadlock, "deadlock", msg);
+        setup.first_blocker.as_mut().unwrap().phase = "before_each".to_string();
+        assert!(is_blocker_or_non_target_run(&setup, &[]));
+
+        let mut other_exc = make_schedule_verdict_record(RunStatus::Deadlock, "deadlock", msg);
+        {
+            let b = other_exc.first_blocker.as_mut().unwrap();
+            b.exception_type = Some("java.lang.IllegalStateException".to_string());
+            b.message = "pool closed".to_string();
+        }
+        assert!(is_blocker_or_non_target_run(&other_exc, &[]));
+
+        let wall = make_schedule_verdict_record(RunStatus::Timeout, "wall_timeout", "exceeded 60000ms");
+        assert!(is_blocker_or_non_target_run(&wall, &[]));
+
+        let mut non_replayable = make_schedule_verdict_record(RunStatus::Deadlock, "deadlock", msg);
+        non_replayable.replayable = Some(false);
+        assert!(is_blocker_or_non_target_run(&non_replayable, &[]));
+
+        let mut zero_steps = make_schedule_verdict_record(RunStatus::Deadlock, "deadlock", msg);
+        zero_steps.steps = 0;
+        assert!(is_blocker_or_non_target_run(&zero_steps, &[]));
     }
 
     #[test]

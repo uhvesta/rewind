@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
 use rewind_cli_common::commands::{flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe};
 use rewind_core::bazel_wrap::{
-    run_bazel_wrap, BazelTargetKind, BazelWrapConfig, BazelWrapReport,
+    BazelTargetKind, BazelWrapConfig, BazelWrapReport,
 };
 use rewind_core::capsule_v2::FlakeAxis;
 use rewind_core::classify_diff::{
@@ -18,15 +18,13 @@ use rewind_core::maven_runner::{
     install_maven_always_on, maven_install_status, uninstall_maven_always_on, MavenInstallConfig,
     MavenInstallResult, MavenInstallStatus, DEFAULT_MAVEN_EXTENSION_VERSION,
 };
-use rewind_core::unleash::{
-    build_ranked_proof_report, discover_project, prune_pure_tests, BuildSystemKind,
-    DiscoveryManifest, FlakeCandidate, ProbeArm, RiskVector, TestRiskProfile,
-    ThompsonBanditAllocator, UnleashProofReport,
-};
 use rewind_core::verify_config_cache::{
     verify_config_cache, ConfigCacheProblemsMode, VerifyConfigCacheConfig, VerifyConfigCacheReport,
 };
-use rewind_core::verify_ic::{verify_incremental_compilation, VerifyIcConfig, VerifyIcReport};
+use rewind_core::verify_ic::{
+    verify_incremental_compilation, IcVerdict, VerifyIcConfig, VerifyIcReport,
+};
+use rewindjvm_cli::JvmCliExtra;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,9 +85,44 @@ pub struct UnleashArgs {
     #[arg(long, default_value = ".", value_name = "PATH")]
     pub dir: PathBuf,
 
-    /// Maximum deterministic Thompson-bandit probe budget.
-    #[arg(long, default_value_t = 32, value_name = "N")]
+    /// Compiled test-class directory to hunt in (repeatable). Default: each Gradle/Maven
+    /// module's `build/classes/*/test` or `target/test-classes`; nothing is compiled for you.
+    #[arg(long = "test-classes", value_name = "DIR")]
+    pub test_classes: Vec<PathBuf>,
+
+    /// Maximum probe executions (baselines, replays and twins are not counted); 0 = auto
+    /// (sized from the planned probes and capped by `--time-budget`).
+    #[arg(long, default_value_t = 0, value_name = "N")]
     pub budget: usize,
+
+    /// Wall-clock budget for the hunt (e.g. `15m`, `90s`); stops starting new probes after it.
+    #[arg(long = "time-budget", default_value = "15m", value_name = "DURATION")]
+    pub time_budget: String,
+
+    /// Seeds tried per probe (order arms use at least 4).
+    #[arg(long = "seeds-per-probe", default_value_t = 3, value_name = "N")]
+    pub seeds_per_probe: usize,
+
+    /// Concurrent probe JVMs.
+    #[arg(long, default_value_t = 2, value_name = "N")]
+    pub jobs: usize,
+
+    /// Only hunt test classes matching this glob (`*` and `?`, repeatable).
+    #[arg(long, value_name = "GLOB")]
+    pub include: Vec<String>,
+
+    /// Skip test classes matching this glob (repeatable).
+    #[arg(long, value_name = "GLOB")]
+    pub exclude: Vec<String>,
+
+    /// Restrict the bandit to these arms (comma-separated): nondex_shuffle, tuscan_order,
+    /// clock_deadline_margin, pos_schedule, syncp_race_witness, stale_reads_weak_cas.
+    #[arg(long, value_delimiter = ',', value_name = "ARM")]
+    pub arms: Vec<String>,
+
+    /// Enumerate and profile test classes and print the probe plan without running any JVM.
+    #[arg(long = "plan-only")]
+    pub plan_only: bool,
 
     /// Deterministic PRNG seed for Thompson bandit allocation.
     #[arg(long, default_value_t = 0, value_name = "U64")]
@@ -100,271 +133,34 @@ pub struct UnleashArgs {
     pub profiles: Option<PathBuf>,
 
     /// Optional JSON file of `Vec<FlakeCandidate>` to evaluate through Phase 3 quarantine gates.
+    /// Every candidate's `failTwinRunId` / `passTwinRunId` / `replayRunId` must exist in `--store`
+    /// with the claimed outcome and `eventHash`; otherwise it is rejected as `no_run_evidence`.
     #[arg(long, value_name = "PATH")]
     pub candidates: Option<PathBuf>,
 
-    /// Write the `rewind-proof/v1` ranked report JSON to this path.
+    /// Run store holding the evidence runs (default: `REWIND_STORE` or `.rewind-rt/runs`).
+    #[arg(long, value_name = "PATH")]
+    pub store: Option<PathBuf>,
+
+    /// Write the full report JSON (verdict, flakes with repro commands, the `rewind-proof/v1`
+    /// ranked proof report) to this path.
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
 
-    /// Emit machine-readable `rewind-proof/v1` JSON including `"next"` pointers.
+    /// Emit the machine-readable report JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
+
+    #[command(flatten, next_help_heading = "JVM Options")]
+    pub jvm: JvmCliExtra,
 }
 
-fn format_build_system(kind: BuildSystemKind) -> &'static str {
-    match kind {
-        BuildSystemKind::Gradle => "gradle",
-        BuildSystemKind::Maven => "maven",
-        BuildSystemKind::Bazel => "bazel",
-        BuildSystemKind::PythonUv => "python-uv",
-        BuildSystemKind::PythonPoetry => "python-poetry",
-        BuildSystemKind::PythonPytest => "python-pytest",
-        BuildSystemKind::PythonUnittest => "python-unittest",
-    }
-}
+#[path = "unleash_exec.rs"]
+mod unleash_exec;
 
-fn format_probe_arm(arm: ProbeArm) -> &'static str {
-    match arm {
-        ProbeArm::PosSchedule => "pos_schedule",
-        ProbeArm::SurgicalSchedule => "surgical_schedule",
-        ProbeArm::SyncPRaceWitness => "syncp_race_witness",
-        ProbeArm::StaleReadsWeakCas => "stale_reads_weak_cas",
-        ProbeArm::NonDexShuffle => "nondex_shuffle",
-        ProbeArm::ClockDeadlineMargin => "clock_deadline_margin",
-        ProbeArm::TuscanOrder => "tuscan_order",
-    }
-}
-
-fn build_unleash_next(
-    dir: &Path,
-    manifest: &DiscoveryManifest,
-    proof_report: &UnleashProofReport,
-) -> Vec<String> {
-    let mut next = Vec::new();
-    let has_gradle = manifest
-        .build_systems
-        .contains(&BuildSystemKind::Gradle);
-    if let Some(top) = proof_report.admitted_flakes.first() {
-        push_unique_next(
-            &mut next,
-            format!(
-                "rewind check --all-deterministic --seeds 200 -- {}",
-                shell_quote_arg(&top.test_id)
-            ),
-        );
-        push_unique_next(
-            &mut next,
-            format!("rewind triage -- {}", shell_quote_arg(&top.test_id)),
-        );
-    } else if let Some(first_suite) = manifest.suites.first() {
-        if first_suite.runtime == "python" {
-            push_unique_next(
-                &mut next,
-                format!(
-                    "rewind check --runtime python --all-deterministic --seeds 50 -- {}",
-                    shell_quote_arg(&first_suite.task_or_target)
-                ),
-            );
-        } else {
-            push_unique_next(
-                &mut next,
-                format!("rewind scan --dir {}", shell_quote_arg(&dir.to_string_lossy())),
-            );
-        }
-        if has_gradle {
-            push_unique_next(
-                &mut next,
-                format!(
-                    "rewind audit-bytecode --project-dir {} --gradle",
-                    shell_quote_arg(&dir.to_string_lossy())
-                ),
-            );
-        }
-    } else {
-        if has_gradle {
-            push_unique_next(
-                &mut next,
-                format!(
-                    "rewind audit-bytecode --project-dir {} --gradle",
-                    shell_quote_arg(&dir.to_string_lossy())
-                ),
-            );
-        }
-        push_unique_next(
-            &mut next,
-            format!("rewind scan --dir {}", shell_quote_arg(&dir.to_string_lossy())),
-        );
-    }
-    next
-}
-
-fn render_unleash_lines(
-    manifest: &DiscoveryManifest,
-    probe_plan: &[ProbeArm],
-    proof_report: &UnleashProofReport,
-    out_path: Option<&Path>,
-) -> Vec<String> {
-    let systems = if manifest.build_systems.is_empty() {
-        "none".to_string()
-    } else {
-        manifest
-            .build_systems
-            .iter()
-            .copied()
-            .map(format_build_system)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    let mut arm_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for arm in probe_plan {
-        *arm_counts.entry(format_probe_arm(*arm)).or_default() += 1;
-    }
-    let arm_summary = if arm_counts.is_empty() {
-        "none".to_string()
-    } else {
-        arm_counts
-            .into_iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    let prune = &proof_report.prune_report;
-    let mut lines = vec![
-        format!(
-            "unleash ({}): root={} build_systems=[{}] suites={}",
-            proof_report.schema_version,
-            manifest.repo_root,
-            systems,
-            manifest.suites.len()
-        ),
-        format!(
-            "phase-1 prune: total={} pruned_pure={} retained_concurrency={} retained_order_pollution={} edges={}",
-            prune.total_tests,
-            prune.pruned_pure_tests.len(),
-            prune.retained_for_concurrency.len(),
-            prune.retained_for_order_pollution.len(),
-            prune.pollution_edges.len()
-        ),
-        format!(
-            "phase-2 bandit: budget={} allocations=[{}]",
-            probe_plan.len(),
-            arm_summary
-        ),
-        format!(
-            "phase-3 quarantine: admitted={} rejected={}",
-            proof_report.admitted_flakes.len(),
-            proof_report.rejected_candidates.len()
-        ),
-    ];
-
-    for (idx, flake) in proof_report.admitted_flakes.iter().take(5).enumerate() {
-        lines.push(format!(
-            "  #{}: {} (severity={:.2}, arm={}, axis={:?}, culprit={})",
-            idx + 1,
-            flake.test_id,
-            flake.severity_score,
-            format_probe_arm(flake.arm),
-            flake.axis,
-            flake.culprit_loc.as_deref().unwrap_or("unknown")
-        ));
-    }
-
-    if let Some(path) = out_path {
-        lines.push(format!("wrote proof report: {}", path.display()));
-    }
-
-    lines
-}
-
-/// CLI handler for `rewind unleash`.
+/// CLI handler for `rewind unleash` (execution lives in `unleash_exec`).
 pub fn handle_unleash(args: &UnleashArgs) -> Result<i32> {
-    let manifest = discover_project(&args.dir)?;
-
-    let profiles: Vec<TestRiskProfile> = if let Some(ref profiles_path) = args.profiles {
-        let raw = fs::read_to_string(profiles_path).with_context(|| {
-            format!("failed to read profiles JSON '{}'", profiles_path.display())
-        })?;
-        serde_json::from_str(&raw).with_context(|| {
-            format!("failed to parse profiles JSON '{}'", profiles_path.display())
-        })?
-    } else {
-        manifest
-            .suites
-            .iter()
-            .map(|suite| TestRiskProfile {
-                test_id: suite.id.clone(),
-                risk: RiskVector {
-                    threads: 1,
-                    ..RiskVector::default()
-                },
-                avg_cost_ms: 100.0,
-                ..TestRiskProfile::default()
-            })
-            .collect()
-    };
-    let prune_report = prune_pure_tests(&profiles);
-
-    let mut bandit = ThompsonBanditAllocator::new(args.seed);
-    let probe_plan = bandit.allocate_budget(args.budget, &ProbeArm::ALL);
-
-    let candidates: Vec<FlakeCandidate> = if let Some(ref candidates_path) = args.candidates {
-        let raw = fs::read_to_string(candidates_path).with_context(|| {
-            format!(
-                "failed to read candidates JSON '{}'",
-                candidates_path.display()
-            )
-        })?;
-        serde_json::from_str(&raw).with_context(|| {
-            format!(
-                "failed to parse candidates JSON '{}'",
-                candidates_path.display()
-            )
-        })?
-    } else {
-        Vec::new()
-    };
-    let proof_report = build_ranked_proof_report(candidates, prune_report);
-
-    if let Some(ref out_path) = args.out {
-        ensure_parent_dir(out_path)?;
-        let serialized = format!("{}\n", serde_json::to_string_pretty(&proof_report)?);
-        fs::write(out_path, serialized).with_context(|| {
-            format!(
-                "failed to write rewind-proof/v1 report to '{}'",
-                out_path.display()
-            )
-        })?;
-    }
-
-    let next = build_unleash_next(&args.dir, &manifest, &proof_report);
-    let exit_code = if proof_report.admitted_flakes.is_empty() {
-        0
-    } else {
-        1
-    };
-
-    if args.json {
-        let value = json!({
-            "schemaVersion": proof_report.schema_version,
-            "discovery": manifest,
-            "probePlan": probe_plan,
-            "proofReport": proof_report,
-        });
-        emit_json_with_next(value, next)?;
-    } else {
-        let lines = render_unleash_lines(
-            &manifest,
-            &probe_plan,
-            &proof_report,
-            args.out.as_deref(),
-        );
-        emit_text_with_next(&lines, &next)?;
-    }
-
-    Ok(exit_code)
+    unleash_exec::run_unleash(args)
 }
 
 // ---------------------------------------------------------------------------
@@ -391,7 +187,8 @@ pub struct BazelWrapArgs {
     #[arg(long, default_value = "pct", value_name = "STRATEGY")]
     pub strategy: String,
 
-    /// Explicit path to `rewind-agent-all.jar` for JVM Bazel targets.
+    /// Explicit path to `rewind-agent-all.jar` for JVM Bazel targets (default: `REWIND_AGENT_JAR`,
+    /// else the agent embedded in this binary). JVM targets are refused when no readable agent is found.
     #[arg(long, value_name = "PATH")]
     pub agent_jar: Option<PathBuf>,
 
@@ -415,6 +212,12 @@ pub struct BazelWrapArgs {
     #[arg(long)]
     pub always_emit_report: bool,
 
+    /// Also store the tail of the test's stdout/stderr in the capsule (bounded, with known
+    /// secrets and secret-looking patterns redacted). Off by default: the full output is
+    /// already in Bazel's test.log, and the wrapper cannot recognise secrets it was not told about.
+    #[arg(long)]
+    pub capture_output: bool,
+
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
@@ -424,14 +227,16 @@ pub struct BazelWrapArgs {
     pub command: Vec<String>,
 }
 
+/// Parse `--env KEY=VALUE` pairs. Errors never echo the entry: it may hold a secret.
 fn parse_env_pairs(raw_pairs: &[String]) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
-    for entry in raw_pairs {
+    for (idx, entry) in raw_pairs.iter().enumerate() {
+        let n = idx + 1;
         let Some((key, val)) = entry.split_once('=') else {
-            bail!("invalid --env entry '{entry}': expected KEY=VALUE");
+            bail!("invalid --env entry #{n} (value not shown): expected KEY=VALUE");
         };
         if key.trim().is_empty() {
-            bail!("invalid --env entry '{entry}': empty variable name");
+            bail!("invalid --env entry #{n} (value not shown): empty variable name");
         }
         map.insert(key.to_string(), val.to_string());
     }
@@ -472,7 +277,13 @@ pub fn handle_bazel_wrap(args: &BazelWrapArgs) -> Result<i32> {
     let cfg = BazelWrapConfig {
         seed: args.seed,
         strategy: args.strategy.clone(),
-        agent_jar: args.agent_jar.clone(),
+        agent_jar: args.agent_jar.clone().or_else(|| {
+            // JVM targets default to the agent embedded in this binary (after REWIND_AGENT_JAR).
+            let jvm = rewind_core::bazel_wrap::detect_bazel_target_kind(&args.command, runtime_override)
+                == BazelTargetKind::Jvm;
+            jvm.then(|| rewindjvm_cli::agent::find_agent_jar(None, Path::new(".")).ok())
+                .flatten()
+        }),
         rewindpy_path: args.rewindpy_path.clone(),
         runtime_override,
         extra_jvm_args: args.extra_jvm_args.clone(),
@@ -480,27 +291,35 @@ pub fn handle_bazel_wrap(args: &BazelWrapArgs) -> Result<i32> {
         always_emit_report: args.always_emit_report,
         test_command: args.command.clone(),
     };
+    let opts = rewind_core::bazel_wrap::BazelWrapOptions {
+        output_excerpts: args.capture_output,
+    };
 
-    let report = run_bazel_wrap(&cfg)?;
+    let report = rewind_core::bazel_wrap::run_bazel_wrap_with_opts(&cfg, &opts)?;
     let next = build_bazel_wrap_next(&report);
 
     if args.json {
         emit_json_with_next(serde_json::to_value(&report)?, next)?;
     } else {
-        let mut lines = vec![format!(
-            "bazel-wrap: runtime={:?} exit_code={} passed={} program={}",
-            report.target_kind, report.exit_code, report.passed, report.invocation.program
-        )];
-        if let Some(ref cap) = report.capsule_path {
-            lines.push(format!("capsule: {}", cap.display()));
-        }
-        if let Some(ref durable_cap) = report.testlogs_capsule_path {
-            lines.push(format!("testlogs_capsule: {}", durable_cap.display()));
-        }
-        emit_text_with_next(&lines, &next)?;
+        emit_text_with_next(&render_bazel_wrap_lines(&report), &next)?;
     }
 
     Ok(report.exit_code)
+}
+
+/// Human-mode lines. Built only from the report's public (scrubbed) fields.
+fn render_bazel_wrap_lines(report: &BazelWrapReport) -> Vec<String> {
+    let mut lines = vec![format!(
+        "bazel-wrap: runtime={:?} exit_code={} passed={} program={}",
+        report.target_kind, report.exit_code, report.passed, report.invocation.program
+    )];
+    if let Some(ref cap) = report.capsule_path {
+        lines.push(format!("capsule: {}", cap.display()));
+    }
+    if let Some(ref durable_cap) = report.testlogs_capsule_path {
+        lines.push(format!("testlogs_capsule: {}", durable_cap.display()));
+    }
+    lines
 }
 
 // ---------------------------------------------------------------------------
@@ -514,28 +333,35 @@ pub struct InstallMavenArgs {
     #[arg(long, default_value = ".", value_name = "PATH")]
     pub dir: PathBuf,
 
-    /// Install idempotent always-on failure-only profiling into `.mvn/extensions.xml` and `.mvn/jvm.config`.
+    /// Configure always-on failure-only profiling in `.mvn/extensions.xml` and `.mvn/jvm.config`.
+    /// Requires `pom.xml` and the `dev.rewind:rewind-maven-extension` jar in the local Maven
+    /// repository; that extension is not shipped with this release, so this refuses (exit 1,
+    /// nothing written) unless you have the jar. Without any operation flag, install-maven only
+    /// prints the status and exits 2. Mutually exclusive with `--uninstall` and `--status`.
     #[arg(long)]
     pub always_on: bool,
 
     /// Remove Rewind's managed entries from `.mvn/extensions.xml` and `.mvn/jvm.config`.
-    #[arg(long)]
+    /// Mutually exclusive with `--always-on` and `--status`.
+    #[arg(long, conflicts_with = "always_on")]
     pub uninstall: bool,
 
-    /// Inspect whether always-on Maven profiling is installed without modifying files.
-    #[arg(long)]
+    /// Read-only: inspect whether always-on Maven profiling is configured (`installed`) and whether
+    /// the extension resolves from the local Maven repository (`resolvable`); always exits 0.
+    /// Mutually exclusive with `--always-on` and `--uninstall`.
+    #[arg(long, conflicts_with_all = ["always_on", "uninstall"])]
     pub status: bool,
 
-    /// Profiling tier (`tier0`, `tier1`, `tier2`).
-    #[arg(long, default_value = "tier0", value_name = "TIER")]
+    /// Profiling tier (`tier0`, `tier1`, `tier2`); install only.
+    #[arg(long, default_value = "tier0", value_name = "TIER", conflicts_with_all = ["uninstall", "status"])]
     pub profile_tier: String,
 
-    /// Explicit path to `rewind-agent-all.jar`.
-    #[arg(long, value_name = "PATH")]
+    /// Explicit path to `rewind-agent-all.jar`; install only.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["uninstall", "status"])]
     pub agent_jar: Option<PathBuf>,
 
-    /// Version of `dev.rewind:rewind-maven-extension` to configure.
-    #[arg(long, default_value = DEFAULT_MAVEN_EXTENSION_VERSION, value_name = "VER")]
+    /// Version of `dev.rewind:rewind-maven-extension` to configure; install only.
+    #[arg(long, default_value = DEFAULT_MAVEN_EXTENSION_VERSION, value_name = "VER", conflicts_with_all = ["uninstall", "status"])]
     pub extension_version: String,
 
     /// Emit machine-readable JSON including `"next"` pointers.
@@ -546,8 +372,9 @@ pub struct InstallMavenArgs {
 fn format_maven_status_lines(status: &MavenInstallStatus) -> Vec<String> {
     vec![
         format!(
-            "install-maven: installed={} extensions_xml={} jvm_config={} tier={} version={}",
+            "install-maven: installed={} resolvable={} extensions_xml={} jvm_config={} tier={} version={}",
             status.installed,
+            status.resolvable,
             status.extensions_xml_configured,
             status.jvm_config_configured,
             status.profile_tier.as_deref().unwrap_or("none"),
@@ -556,37 +383,56 @@ fn format_maven_status_lines(status: &MavenInstallStatus) -> Vec<String> {
         format!("  extensions.xml: {}", status.extensions_xml_path.display()),
         format!("  jvm.config: {}", status.jvm_config_path.display()),
     ]
+    .into_iter()
+    .chain(status.warnings.iter().map(|w| format!("  warning: {w}")))
+    .collect()
 }
 
 fn format_maven_result_lines(res: &MavenInstallResult) -> Vec<String> {
     let mut lines = vec![format!(
-        "install-maven: action={} installed={} modified_files={}",
+        "install-maven: action={} installed={} tier={} modified_files={}",
         res.action,
         res.status.installed,
+        res.status.profile_tier.as_deref().unwrap_or("none"),
         res.modified_files.len()
     )];
-    lines.extend(format_maven_status_lines(&res.status));
+    lines.extend(format_maven_status_lines(&res.status).into_iter().skip(1));
     for path in &res.modified_files {
         lines.push(format!("  modified: {}", path.display()));
     }
     lines
 }
 
+/// Rejects more than one of `--always-on`, `--uninstall`, `--status` (clap enforces this on the
+/// command line; this guards direct callers).
+fn ensure_single_installer_op(always_on: bool, uninstall: bool, status: bool) -> Result<()> {
+    if [always_on, uninstall, status].iter().filter(|set| **set).count() > 1 {
+        bail!("--always-on, --uninstall and --status are mutually exclusive; pass one operation per invocation");
+    }
+    Ok(())
+}
+
 /// CLI handler for `rewind install-maven`.
 pub fn handle_install_maven(args: &InstallMavenArgs) -> Result<i32> {
-    if args.uninstall && (args.always_on || args.status) {
-        bail!("--uninstall cannot be combined with --always-on or --status");
-    }
+    ensure_single_installer_op(args.always_on, args.uninstall, args.status)?;
 
     let dir_arg = shell_quote_arg(&args.dir.to_string_lossy());
-    let next = vec![
-        format!("rewind install-maven --dir {dir_arg} --status"),
-        format!("rewind repro --last --dir {dir_arg}"),
-    ];
+    let next = if args.uninstall {
+        vec![format!("rewind install-maven --dir {dir_arg} --status")]
+    } else {
+        vec![
+            format!("rewind install-maven --dir {dir_arg} --status"),
+            format!("rewind repro --last --dir {dir_arg}"),
+            format!("rewind install-maven --dir {dir_arg} --uninstall"),
+        ]
+    };
 
-    if args.status {
+    let bare = !args.always_on && !args.uninstall && !args.status;
+    if args.status || bare {
         let status = maven_install_status(&args.dir)?;
-        let status_next = if status.installed {
+        let status_next = if status.extensions_xml_configured && !status.resolvable {
+            vec![format!("rewind install-maven --dir {dir_arg} --uninstall")]
+        } else if status.installed {
             vec![
                 format!("rewind repro --last --dir {dir_arg}"),
                 format!("rewind install-maven --dir {dir_arg} --uninstall"),
@@ -598,6 +444,13 @@ pub fn handle_install_maven(args: &InstallMavenArgs) -> Result<i32> {
             emit_json_with_next(serde_json::to_value(&status)?, status_next)?;
         } else {
             emit_text_with_next(&format_maven_status_lines(&status), &status_next)?;
+        }
+        if bare {
+            // Never mutate `.mvn/` without an explicit `--always-on`.
+            eprintln!(
+                "install-maven: no action requested; pass --always-on, --status, or --uninstall (nothing was changed)"
+            );
+            return Ok(2);
         }
         return Ok(0);
     }
@@ -636,20 +489,23 @@ pub struct InstallPytestArgs {
     #[arg(long, default_value = ".", value_name = "PATH")]
     pub dir: PathBuf,
 
-    /// Install idempotent always-on failure-only pytest hook in `conftest.py` and `.rewind/pytest_always_on.json`.
+    /// Install idempotent always-on failure-only pytest hook in `conftest.py` and `.rewind/pytest_always_on.json`
+    /// (also the default when no operation flag is given). Mutually exclusive with `--uninstall` and `--status`.
     #[arg(long)]
     pub always_on: bool,
 
     /// Remove Rewind's managed always-on block from `conftest.py` and delete `.rewind/pytest_always_on.json`.
-    #[arg(long)]
+    /// Mutually exclusive with `--always-on` and `--status`.
+    #[arg(long, conflicts_with = "always_on")]
     pub uninstall: bool,
 
-    /// Report current always-on pytest installation status without modifying files.
-    #[arg(long)]
+    /// Read-only: report current always-on pytest installation status; always exits 0.
+    /// Mutually exclusive with `--always-on` and `--uninstall`.
+    #[arg(long, conflicts_with_all = ["always_on", "uninstall"])]
     pub status: bool,
 
-    /// Profiling tier (`tier0`, `tier1`, `tier2`).
-    #[arg(long, default_value = "tier0", value_name = "TIER")]
+    /// Profiling tier (`tier0`, `tier1`, `tier2`); install only.
+    #[arg(long, default_value = "tier0", value_name = "TIER", conflicts_with_all = ["uninstall", "status"])]
     pub profile_tier: String,
 
     /// Emit machine-readable JSON including `"next"` pointers.
@@ -935,12 +791,13 @@ fn format_pytest_status_lines(status: &PytestInstallStatus) -> Vec<String> {
 
 fn format_pytest_result_lines(res: &PytestInstallResult) -> Vec<String> {
     let mut lines = vec![format!(
-        "install-pytest: action={} installed={} modified_files={}",
+        "install-pytest: action={} installed={} tier={} modified_files={}",
         res.action,
         res.status.installed,
+        res.status.profile_tier.as_deref().unwrap_or("none"),
         res.modified_files.len()
     )];
-    lines.extend(format_pytest_status_lines(&res.status));
+    lines.extend(format_pytest_status_lines(&res.status).into_iter().skip(1));
     for path in &res.modified_files {
         lines.push(format!("  modified: {}", path.display()));
     }
@@ -949,18 +806,25 @@ fn format_pytest_result_lines(res: &PytestInstallResult) -> Vec<String> {
 
 /// CLI handler for `rewind install-pytest`.
 pub fn handle_install_pytest(args: &InstallPytestArgs) -> Result<i32> {
-    if args.uninstall && (args.always_on || args.status) {
-        bail!("--uninstall cannot be combined with --always-on or --status");
-    }
+    ensure_single_installer_op(args.always_on, args.uninstall, args.status)?;
 
     let dir_arg = shell_quote_arg(&args.dir.to_string_lossy());
-    let next = vec![
-        format!("rewind install-pytest --dir {dir_arg} --status"),
-        "rewind check --runtime python -- <TEST_TARGET>".to_string(),
-    ];
+    let status_cmd = format!("rewind install-pytest --dir {dir_arg} --status");
+    let check_cmd = "rewind check --runtime python -- <TEST_TARGET>".to_string();
+    let uninstall_cmd = format!("rewind install-pytest --dir {dir_arg} --uninstall");
+    let next = if args.uninstall {
+        vec![status_cmd]
+    } else {
+        vec![status_cmd, check_cmd.clone(), uninstall_cmd.clone()]
+    };
 
     if args.status {
         let status = pytest_install_status(&args.dir)?;
+        let next = if status.installed {
+            vec![check_cmd, uninstall_cmd]
+        } else {
+            vec![format!("rewind install-pytest --dir {dir_arg} --always-on")]
+        };
         if args.json {
             emit_json_with_next(serde_json::to_value(&status)?, next)?;
         } else {
@@ -1109,7 +973,8 @@ pub struct VerifyIcArgs {
     #[arg(long, default_value = ".", value_name = "PATH")]
     pub dir: PathBuf,
 
-    /// Explicit compiled class output directories to compare (auto-discovered if omitted).
+    /// Explicit compiled class output directories to compare (auto-discovered if omitted). Must
+    /// lie inside `--dir`; absolute paths are converted to project-relative ones.
     #[arg(long = "class-dir", value_name = "PATH")]
     pub class_dirs: Vec<PathBuf>,
 
@@ -1117,7 +982,8 @@ pub struct VerifyIcArgs {
     #[arg(long = "gradle-arg", value_name = "ARG")]
     pub gradle_args: Vec<String>,
 
-    /// Maximum class discrepancies to report.
+    /// Maximum class discrepancies to list (display only: `totalFindings` and the verdict always
+    /// count every discrepancy).
     #[arg(long, default_value_t = 128, value_name = "N")]
     pub max_findings: usize,
 
@@ -1133,9 +999,10 @@ pub struct VerifyIcArgs {
 fn render_verify_ic_lines(report: &VerifyIcReport) -> Vec<String> {
     let mut lines = vec![
         format!(
-            "verify-ic: clean_matches_incremental={} ({})",
-            report.clean_matches_incremental, report.summary
+            "verify-ic: verdict={:?} clean_matches_incremental={} ({})",
+            report.verdict, report.clean_matches_incremental, report.summary
         ),
+        format!("  reason: {}", report.verdict_reason),
         format!(
             "  incremental_exit={} clean_exit={} classes_compared={} exact_raw_matches={} cp_reordered_identical={}",
             report.incremental_exit_code,
@@ -1145,12 +1012,17 @@ fn render_verify_ic_lines(report: &VerifyIcReport) -> Vec<String> {
             report.cp_reordered_identical_count
         ),
         format!(
-            "  class_dirs_inspected={} findings={} truncated={}",
+            "  class_dirs_inspected={} findings={} total_findings={} truncated={} scan_errors={}",
             report.class_dirs_inspected.len(),
             report.findings.len(),
-            report.truncated
+            report.total_findings,
+            report.truncated,
+            report.scan_errors.len()
         ),
     ];
+    for err in report.scan_errors.iter().take(5) {
+        lines.push(format!("  scan_error: {err}"));
+    }
     for f in report.findings.iter().take(10) {
         lines.push(format!(
             "  - [{:?}] {} ({})",
@@ -1194,11 +1066,16 @@ pub fn handle_verify_ic(args: &VerifyIcArgs) -> Result<i32> {
         emit_text_with_next(&render_verify_ic_lines(&report), &next)?;
     }
 
-    Ok(if report.clean_matches_incremental {
-        0
-    } else {
-        1
-    })
+    Ok(verify_ic_exit_code(&report))
+}
+
+/// `verify-ic` exit codes: 0 match, 1 diverged, 2 inconclusive (nothing trustworthy compared).
+fn verify_ic_exit_code(report: &VerifyIcReport) -> i32 {
+    match report.verdict {
+        IcVerdict::Match if report.clean_matches_incremental => 0,
+        IcVerdict::Diverged => 1,
+        _ => 2,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1208,15 +1085,20 @@ pub fn handle_verify_ic(args: &VerifyIcArgs) -> Result<i32> {
 /// CLI arguments for `rewind import-failure`.
 #[derive(Clone, Debug, Args)]
 pub struct ImportFailureArgs {
-    /// Path to CI console log or JUnit XML file to import.
-    #[arg(long, value_name = "PATH")]
+    /// Path to CI console log or JUnit XML file to import (exclusive with `--log`).
+    #[arg(long, value_name = "PATH", conflicts_with = "log")]
     pub input: Option<PathBuf>,
 
-    /// Inline CI log, traceback, or JUnit XML text.
+    /// Inline CI log, traceback, or JUnit XML text (exclusive with `--input`).
     #[arg(long, value_name = "TEXT")]
     pub log: Option<String>,
 
-    /// Write synthesized binary `capsule-v2.bin` to this path.
+    /// Which failure to export when the input holds several (JUnit XML): 0-based index or exact
+    /// test id (`pkg.Class#method`). Default: the first one, with a notice giving the count.
+    #[arg(long, value_name = "N|TEST_ID")]
+    pub select: Option<String>,
+
+    /// Write synthesized binary `capsule-v2.bin` (failure anchor only; no launch inputs) to this path.
     #[arg(long, value_name = "PATH")]
     pub out_capsule: Option<PathBuf>,
 
@@ -1224,7 +1106,8 @@ pub struct ImportFailureArgs {
     #[arg(long, value_name = "PATH")]
     pub out_signature: Option<PathBuf>,
 
-    /// Write synthesized `FaultSpecV1` JSON (when inferred) to this path.
+    /// Write synthesized `FaultSpecV1` JSON to this path when one is inferred; otherwise the
+    /// output reports that none was inferred and a file left at this path by an earlier run is removed.
     #[arg(long, value_name = "PATH")]
     pub out_fault_spec: Option<PathBuf>,
 
@@ -1233,30 +1116,48 @@ pub struct ImportFailureArgs {
     pub json: bool,
 }
 
+/// Only commands that run as printed: `repro` for a JVM (or unknown, with a marked
+/// `--target` placeholder) anchor, `check` for a known JVM/pytest test id.
 fn build_import_failure_next(
-    imported: &[ImportedFailure],
+    selected: Option<&ImportedFailure>,
     capsule_path: Option<&Path>,
+    signature_path: Option<&Path>,
 ) -> Vec<String> {
     let mut next = Vec::new();
+    let Some(item) = selected else {
+        return next;
+    };
+    let target = item.capsule.failure_anchor.target_id.trim();
+    let target = (!target.is_empty()
+        && target != "unknown_target"
+        && crate::repro_cmd::v2::validate_target(target).is_ok())
+    .then_some(target);
+    let is_python = target.is_some_and(crate::repro_cmd::v2::is_pytest_target);
+    let is_jvm = target.is_some_and(crate::repro_cmd::v2::is_jvm_test_target);
     if let Some(cap) = capsule_path {
-        push_unique_next(
-            &mut next,
-            format!("rewind repro {}", shell_quote_arg(&cap.to_string_lossy())),
-        );
-    }
-    if let Some(first) = imported.first() {
-        let target_id = first.capsule.failure_anchor.target_id.trim();
-        if !target_id.is_empty() {
-            let flags = if first.recommended_flags.is_empty() {
-                "--all-deterministic".to_string()
-            } else {
-                first.recommended_flags.join(" ")
-            };
+        let cap = shell_quote_arg(&cap.to_string_lossy());
+        if is_jvm {
+            push_unique_next(&mut next, format!("rewind repro {cap}"));
+        } else if !is_python {
             push_unique_next(
                 &mut next,
-                format!("rewind check {flags} -- {}", shell_quote_arg(target_id)),
+                format!("rewind repro {cap} --target {}", shell_quote_arg("<pkg.Class#method>")),
             );
         }
+    }
+    if let Some(t) = target.filter(|_| is_jvm || is_python) {
+        let mut cmd = "rewind check --seeds 200".to_string();
+        if item.recommended_flags.is_empty() {
+            cmd.push_str(" --all-deterministic");
+        }
+        for flag in &item.recommended_flags {
+            cmd.push(' ');
+            cmd.push_str(&shell_quote_arg(flag));
+        }
+        if let Some(sig) = signature_path {
+            cmd.push_str(&format!(" --signature-file {}", shell_quote_arg(&sig.to_string_lossy())));
+        }
+        push_unique_next(&mut next, format!("{cmd} -- {}", shell_quote_arg(t)));
     }
     next
 }
@@ -1299,16 +1200,64 @@ fn render_import_failure_lines(
 /// CLI handler for `rewind import-failure`.
 pub fn handle_import_failure(args: &ImportFailureArgs) -> Result<i32> {
     let imported: Vec<ImportedFailure> = match (&args.input, &args.log) {
-        (Some(path), _) => import_from_file(path)?,
-        (None, Some(text)) => vec![import_from_log(text)?],
+        (Some(_), Some(_)) => bail!("import-failure takes --input <PATH> or --log <TEXT>, not both"),
+        (Some(path), None) => import_from_file(path)?,
+        (None, Some(text)) => {
+            if rewind_core::import_failure::detect_ci_log_format(text)
+                == rewind_core::import_failure::CiLogFormat::JunitXml
+            {
+                rewind_core::import_failure::import_from_junit_xml(text)?
+            } else {
+                vec![import_from_log(text)?]
+            }
+        }
         (None, None) => bail!("import-failure requires either --input <PATH> or --log <TEXT>"),
     };
+
+    let selected_index = match args.select.as_deref().map(str::trim) {
+        None => 0,
+        Some(sel) => sel
+            .parse::<usize>()
+            .ok()
+            .filter(|i| *i < imported.len())
+            .or_else(|| {
+                imported
+                    .iter()
+                    .position(|f| f.capsule.failure_anchor.target_id.trim() == sel)
+            })
+            .with_context(|| {
+                let ids: Vec<String> = imported
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| format!("[{i}] {}", f.capsule.failure_anchor.target_id))
+                    .collect();
+                format!(
+                    "--select '{sel}' matches none of the {} imported failure(s): {}",
+                    imported.len(),
+                    ids.join(", ")
+                )
+            })?,
+    };
+    let selection_note = (imported.len() > 1 && args.select.is_none()).then(|| {
+        format!(
+            "{} failures imported; outputs hold failure [0] ({}) only. Export another with --select <N|TEST_ID> (N = 0..{})",
+            imported.len(),
+            imported[0].capsule.failure_anchor.target_id,
+            imported.len() - 1
+        )
+    });
 
     let mut capsule_path: Option<PathBuf> = None;
     let mut signature_path: Option<PathBuf> = None;
     let mut fault_spec_path: Option<PathBuf> = None;
+    let mut stale_fault_spec_removed = false;
+    let fault_spec_status = match (&args.out_fault_spec, imported.get(selected_index)) {
+        (None, _) => "not_requested",
+        (Some(_), Some(item)) if item.fault_spec.is_some() => "written",
+        (Some(_), _) => "not_inferred",
+    };
 
-    if let Some(first) = imported.first() {
+    if let Some(first) = imported.get(selected_index) {
         if let Some(ref out_cap) = args.out_capsule {
             ensure_parent_dir(out_cap)?;
             fs::write(out_cap, first.capsule.encode_binary()).with_context(|| {
@@ -1334,28 +1283,61 @@ pub fn handle_import_failure(args: &ImportFailureArgs) -> Result<i32> {
                     format!("failed to write fault spec JSON to '{}'", out_spec.display())
                 })?;
                 fault_spec_path = Some(out_spec.clone());
+            } else if out_spec.is_file() {
+                // A spec from an earlier import must not look like this failure's output.
+                fs::remove_file(out_spec).with_context(|| {
+                    format!("failed to remove stale fault spec '{}'", out_spec.display())
+                })?;
+                stale_fault_spec_removed = true;
             }
         }
     }
 
-    let next = build_import_failure_next(&imported, capsule_path.as_deref());
+    let next = build_import_failure_next(
+        imported.get(selected_index),
+        capsule_path.as_deref(),
+        signature_path.as_deref(),
+    );
 
     if args.json {
         let value = json!({
             "count": imported.len(),
+            "selectedIndex": (!imported.is_empty()).then_some(selected_index),
+            "selectionNote": selection_note,
             "imported": imported,
             "capsulePath": capsule_path,
             "signaturePath": signature_path,
             "faultSpecPath": fault_spec_path,
+            "faultSpecStatus": fault_spec_status,
+            "staleFaultSpecRemoved": stale_fault_spec_removed,
         });
         emit_json_with_next(value, next)?;
     } else {
-        let lines = render_import_failure_lines(
+        let mut lines = render_import_failure_lines(
             &imported,
             capsule_path.as_deref(),
             signature_path.as_deref(),
             fault_spec_path.as_deref(),
         );
+        if imported.len() > 1 {
+            lines.insert(1, format!("selected: [{selected_index}]"));
+        }
+        if let Some(ref note) = selection_note {
+            lines.insert(1, format!("NOTE: {note}"));
+        }
+        if fault_spec_status == "not_inferred" {
+            lines.push(format!(
+                "fault-spec: none inferred for the selected failure; nothing written{}",
+                if stale_fault_spec_removed {
+                    " (removed a stale file left at that path by an earlier run)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        if imported.is_empty() {
+            lines.push("no failing testcases found; nothing written".to_string());
+        }
         emit_text_with_next(&lines, &next)?;
     }
 
@@ -1636,6 +1618,14 @@ mod tests {
             "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>demo</artifactId><version>1.0.0</version></project>\n",
         )
         .expect("write pom.xml");
+        // Point Maven (and therefore Rewind's resolution check) at an isolated local repository.
+        let repo = tempdir().expect("repo tempdir");
+        fs::create_dir_all(root.join(".mvn")).expect("mkdir .mvn");
+        fs::write(
+            root.join(".mvn/maven.config"),
+            format!("-Dmaven.repo.local={}\n", repo.path().display()),
+        )
+        .expect("write maven.config");
 
         let install_args = InstallMavenArgs {
             dir: root.to_path_buf(),
@@ -1647,9 +1637,33 @@ mod tests {
             extension_version: DEFAULT_MAVEN_EXTENSION_VERSION.to_string(),
             json: true,
         };
+        // The extension is not in the repository: refuse and write nothing.
+        let err = handle_install_maven(&install_args).expect_err("unresolvable extension");
+        assert!(format!("{err:#}").contains("not shipped with this release"));
+        assert!(!root.join(".mvn/extensions.xml").exists());
+        assert!(!root.join(".mvn/jvm.config").exists());
+
+        // A bare invocation never mutates `.mvn/`.
+        let bare_args = InstallMavenArgs {
+            always_on: false,
+            json: false,
+            ..install_args.clone()
+        };
+        assert_eq!(handle_install_maven(&bare_args).expect("bare install-maven"), 2);
+        assert!(!root.join(".mvn/extensions.xml").exists());
+
+        let jar = rewind_core::maven_runner::maven_artifact_jar_path(
+            repo.path(),
+            "dev.rewind",
+            "rewind-maven-extension",
+            DEFAULT_MAVEN_EXTENSION_VERSION,
+        );
+        fs::create_dir_all(jar.parent().unwrap()).expect("mkdir repo path");
+        fs::write(&jar, b"PK\x05\x06").expect("write fake extension jar");
         assert_eq!(handle_install_maven(&install_args).expect("install maven"), 0);
 
         let st_installed = maven_install_status(root).expect("maven status");
+        assert!(st_installed.resolvable);
         assert!(st_installed.installed);
         assert!(st_installed.extensions_xml_configured);
         assert!(st_installed.jvm_config_configured);
@@ -1688,6 +1702,55 @@ mod tests {
     }
 
     #[test]
+    fn install_maven_and_pytest_cli_reject_conflicting_operations() {
+        use clap::Parser;
+        #[derive(Parser, Debug)]
+        struct MavenCli {
+            #[command(flatten)]
+            args: InstallMavenArgs,
+        }
+        #[derive(Parser, Debug)]
+        struct PytestCli {
+            #[command(flatten)]
+            args: InstallPytestArgs,
+        }
+        let bad: [&[&str]; 4] = [
+            &["x", "--uninstall", "--always-on"],
+            &["x", "--status", "--always-on"],
+            &["x", "--status", "--uninstall"],
+            &["x", "--status", "--profile-tier", "tier1"],
+        ];
+        for argv in bad {
+            for err in [
+                MavenCli::try_parse_from(argv).unwrap_err(),
+                PytestCli::try_parse_from(argv).unwrap_err(),
+            ] {
+                assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{argv:?}");
+                assert_eq!(err.exit_code(), 2);
+            }
+        }
+        assert!(MavenCli::try_parse_from(["x", "--uninstall", "--agent-jar", "a.jar"]).is_err());
+        for ok in [&["x", "--status", "--json"][..], &["x", "--always-on", "--profile-tier", "tier1"], &["x", "--uninstall"]] {
+            MavenCli::try_parse_from(ok).unwrap_or_else(|e| panic!("maven {ok:?}: {e}"));
+            PytestCli::try_parse_from(ok).unwrap_or_else(|e| panic!("pytest {ok:?}: {e}"));
+        }
+
+        // Direct callers get the same rule (status no longer silently wins over --always-on).
+        let tmp = tempdir().expect("tempdir");
+        let err = handle_install_pytest(&InstallPytestArgs {
+            dir: tmp.path().to_path_buf(),
+            always_on: true,
+            uninstall: false,
+            status: true,
+            profile_tier: "tier0".to_string(),
+            json: false,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("mutually exclusive"));
+        assert!(!tmp.path().join("conftest.py").exists());
+    }
+
+    #[test]
     fn import_failure_writes_roundtripping_capsule_signature_and_fault_spec() {
         let tmp = tempdir().expect("tempdir");
         let cap_path = tmp.path().join("out").join("capsule-v2.bin");
@@ -1708,6 +1771,7 @@ https://gradle.com/s/abcdef123456";
         let args = ImportFailureArgs {
             input: None,
             log: Some(log.to_string()),
+            select: None,
             out_capsule: Some(cap_path.clone()),
             out_signature: Some(sig_path.clone()),
             out_fault_spec: Some(spec_path.clone()),
@@ -1735,6 +1799,94 @@ https://gradle.com/s/abcdef123456";
     }
 
     #[test]
+    fn import_failure_next_commands_run_as_printed_and_never_name_unknown_target() {
+        let cap = Path::new("/tmp/out dir/v2.bin");
+        let sig = Path::new("/tmp/sig.json");
+        let next_for = |log: &str| {
+            let item = import_from_log(log).unwrap();
+            let next = build_import_failure_next(Some(&item), Some(cap), Some(sig));
+            crate::repro_cmd::v2::assert_next_commands_parse(&next);
+            next
+        };
+
+        let unknown = next_for("AssertionError: boom");
+        assert_eq!(
+            unknown,
+            vec!["rewind repro '/tmp/out dir/v2.bin' --target '<pkg.Class#method>'".to_string()]
+        );
+
+        let jvm = next_for(
+            "com.acme.RaceTest > testCount() FAILED\n    java.util.ConcurrentModificationException: race condition\n        at com.acme.RaceTest.testCount(RaceTest.java:12)",
+        );
+        assert_eq!(jvm[0], "rewind repro '/tmp/out dir/v2.bin'");
+        assert!(jvm[1].starts_with("rewind check --seeds 200 --strategy pct --detect-races"), "{jvm:?}");
+        assert!(jvm[1].ends_with("--signature-file /tmp/sig.json -- com.acme.RaceTest#testCount"));
+
+        let py = next_for("FAILED tests/test_counter.py::test_counter_buggy - assert 1987 == 2000");
+        assert_eq!(py.len(), 1, "{py:?}");
+        assert!(py[0].ends_with("-- tests/test_counter.py::test_counter_buggy"));
+
+        let net = next_for(
+            "com.acme.PaymentGatewayTest > testChargeRetry() FAILED\n    okhttp3.internal.http2.StreamResetException: stream was reset: RST_STREAM\n        at com.acme.PaymentGatewayTest.testChargeRetry(PaymentGatewayTest.kt:29)",
+        );
+        assert!(net[1].contains("--fault-spec '"), "{net:?}");
+    }
+
+    #[test]
+    fn import_failure_rejects_input_with_log_selects_among_failures_and_drops_stale_fault_spec() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: ImportFailureArgs,
+        }
+        let err = Wrap::try_parse_from(["import-failure", "--input", "a.log", "--log", "x"])
+            .err()
+            .expect("--input with --log must be rejected");
+        assert!(err.to_string().contains("cannot be used with"), "{err}");
+
+        let tmp = tempdir().expect("tempdir");
+        let xml = r#"<testsuite name="s">
+<testcase classname="com.acme.ATest" name="one"><failure type="java.lang.AssertionError" message="a">java.lang.AssertionError: a
+    at com.acme.ATest.one(ATest.java:7)</failure></testcase>
+<testcase classname="com.acme.BTest" name="two()"><failure type="java.lang.IllegalStateException" message="b"/></testcase>
+</testsuite>"#;
+        let cap_path = tmp.path().join("cap.bin");
+        let spec_path = tmp.path().join("fault.json");
+        let run = |select: Option<&str>, input: Option<PathBuf>, log: Option<&str>| {
+            handle_import_failure(&ImportFailureArgs {
+                input,
+                log: log.map(str::to_string),
+                select: select.map(str::to_string),
+                out_capsule: Some(cap_path.clone()),
+                out_signature: None,
+                out_fault_spec: Some(spec_path.clone()),
+                json: true,
+            })
+        };
+        let anchor = || {
+            CapsuleV2::decode_binary(&fs::read(&cap_path).unwrap())
+                .unwrap()
+                .failure_anchor
+                .target_id
+        };
+
+        let both = run(None, Some(tmp.path().join("x.log")), Some("boom")).unwrap_err();
+        assert!(both.to_string().contains("not both"));
+
+        fs::write(&spec_path, "{\"stale\":true}").unwrap();
+        run(None, None, Some(xml)).unwrap();
+        assert_eq!(anchor(), "com.acme.ATest#one");
+        assert!(!spec_path.exists(), "stale fault spec must not survive an import that inferred none");
+        run(Some("1"), None, Some(xml)).unwrap();
+        assert_eq!(anchor(), "com.acme.BTest#two");
+        run(Some("com.acme.ATest#one"), None, Some(xml)).unwrap();
+        assert_eq!(anchor(), "com.acme.ATest#one");
+        let err = run(Some("7"), None, Some(xml)).unwrap_err().to_string();
+        assert!(err.contains("matches none of the 2") && err.contains("[1] com.acme.BTest#two"), "{err}");
+    }
+
+    #[test]
     fn classify_diff_identifies_regression_and_preexisting_flake() {
         let diff_text = "\
 diff --git a/src/main/java/com/acme/OrderService.java b/src/main/java/com/acme/OrderService.java
@@ -1756,11 +1908,16 @@ index 1111111..2222222 100644
         let regression_frames =
             vec!["com.acme.OrderService.placeOrder(OrderService.java:41)".to_string()];
 
-        // 2. Untouched test with observed flake axis -> PreExistingFlake
-        let flake_profile = TestCoverageProfile {
+        // 2. Test untouched per coverage, with observed flake axis -> PreExistingFlake
+        // (a flake axis without coverage data is only NeedsVerification).
+        let mut flake_profile = TestCoverageProfile {
             test_id: "com.acme.CacheTest#testConcurrentPut".to_string(),
             ..TestCoverageProfile::default()
         };
+        flake_profile.covered_files.insert(
+            "src/main/java/com/acme/Cache.java".to_string(),
+            vec![rewind_core::classify_diff::LineRange::new(1, 30)],
+        );
         let flake_frames = vec!["com.acme.Cache.put(Cache.java:18)".to_string()];
 
         let verdicts = classify_failures_batch(
@@ -1807,20 +1964,100 @@ index 1111111..2222222 100644
 
         let args = UnleashArgs {
             dir: root.to_path_buf(),
+            test_classes: Vec::new(),
             budget: 8,
+            time_budget: "15m".to_string(),
+            seeds_per_probe: 3,
+            jobs: 2,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            arms: Vec::new(),
+            plan_only: false,
             seed: 42,
             profiles: None,
             candidates: None,
+            store: Some(root.join("store")),
             out: Some(out_path.clone()),
             json: true,
+            jvm: JvmCliExtra::default(),
         };
-        assert_eq!(handle_unleash(&args).expect("unleash"), 0);
+        // Nothing is compiled: unleash must not build the project, it reports inconclusive (2)
+        // with the command that compiles the test classes.
+        assert_eq!(handle_unleash(&args).expect("unleash"), 2);
+        assert!(!root.join("build").exists());
 
-        let raw = fs::read_to_string(&out_path).expect("read unleash-proof.json");
-        let parsed: UnleashProofReport =
-            serde_json::from_str(&raw).expect("parse UnleashProofReport");
-        assert_eq!(parsed.schema_version, "rewind-proof/v1");
-        assert!(parsed.admitted_flakes.is_empty());
-        assert_eq!(parsed.prune_report.total_tests, 1);
+        let raw = fs::read_to_string(&out_path).expect("read unleash report");
+        let parsed: Value = serde_json::from_str(&raw).expect("parse unleash report");
+        assert_eq!(parsed["schemaVersion"], "rewind-proof/v1");
+        assert_eq!(parsed["verdict"], "inconclusive");
+        assert!(parsed["flakes"].as_array().unwrap().is_empty());
+        let hint = parsed["notCompiled"][0]["buildCommand"].as_str().unwrap();
+        assert!(hint.starts_with("./gradlew "), "{hint}");
+        assert!(parsed["inconclusiveReason"]
+            .as_str()
+            .unwrap()
+            .contains("no compiled test classes"));
+    }
+
+    #[test]
+    fn bazel_wrap_sentinels_never_reach_json_human_lines_next_or_capsule() {
+        use rewind_core::bazel_wrap::{BazelProcessOutput, BazelTestEnv};
+        let tmp = tempdir().expect("tempdir");
+        let bazel_env = BazelTestEnv {
+            test_undeclared_outputs_dir: Some(tmp.path().join("undecl")),
+            test_target: Some("//demo:test".to_string()),
+            ..Default::default()
+        };
+        let extra_env = parse_env_pairs(&[
+            "API_TOKEN=SENTINEL_s3cr3t_VALUE".to_string(),
+            "DB_URL=postgres://u:SENTINEL_pw@h/db".to_string(),
+        ])
+        .expect("env pairs");
+        for capture_output in [false, true] {
+            let cfg = BazelWrapConfig {
+                extra_env: extra_env.clone(),
+                extra_jvm_args: vec!["-Dapp.secret.key=SENTINEL_jvmarg".to_string()],
+                test_command: vec![
+                    "/nonexistent/demo_test".to_string(),
+                    "--password=SENTINEL_argpw".to_string(),
+                ],
+                ..Default::default()
+            };
+            let opts = rewind_core::bazel_wrap::BazelWrapOptions {
+                output_excerpts: capture_output,
+            };
+            let report = rewind_core::bazel_wrap::run_bazel_wrap_with_options(
+                &cfg,
+                &opts,
+                &bazel_env,
+                |_| {
+                Ok(BazelProcessOutput {
+                    exit_code: 3,
+                    stdout: "token SENTINEL_s3cr3t_VALUE\n".to_string(),
+                    stderr: "arg=--password=SENTINEL_argpw pw=SENTINEL_pw\n".to_string(),
+                })
+            })
+            .expect("bazel-wrap");
+            let next = build_bazel_wrap_next(&report);
+            let json = serde_json::to_string(&attach_next_json(
+                serde_json::to_value(&report).unwrap(),
+                next.clone(),
+            ))
+            .unwrap();
+            assert!(!json.contains("SENTINEL"), "json leaked: {json}");
+            let human = render_bazel_wrap_lines(&report).join("\n");
+            assert!(!human.contains("SENTINEL"), "human leaked: {human}");
+            let next_text = next.join("\n");
+            assert!(!next_text.contains("SENTINEL"), "next leaked: {next_text}");
+            let capsule = fs::read(report.capsule_path.as_ref().expect("capsule")).unwrap();
+            let capsule = String::from_utf8_lossy(&capsule);
+            assert!(!capsule.contains("SENTINEL"), "capsule leaked: {capsule}");
+            assert!(json.contains("API_TOKEN"), "env keys are kept: {json}");
+        }
+        // Error messages never echo the --env entry.
+        let err = parse_env_pairs(&["=SENTINEL_x".to_string()]).unwrap_err().to_string();
+        assert!(!err.contains("SENTINEL"), "{err}");
+        let err = parse_env_pairs(&["SENTINEL_noeq".to_string()]).unwrap_err().to_string();
+        assert!(!err.contains("SENTINEL"), "{err}");
     }
 }

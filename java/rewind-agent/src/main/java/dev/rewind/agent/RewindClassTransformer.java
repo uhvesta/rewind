@@ -758,6 +758,23 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "signalAll"
     );
 
+    /** NET D-01: {@code Socket.close/shutdownOutput/shutdownInput()V} call sites route through RewindIoReactor. */
+    static String socketLifecycleHook(String name, String desc) {
+        if (!"()V".equals(desc)) {
+            return null;
+        }
+        if ("close".equals(name)) {
+            return "socketClose";
+        }
+        if ("shutdownOutput".equals(name)) {
+            return "socketShutdownOutput";
+        }
+        if ("shutdownInput".equals(name)) {
+            return "socketShutdownInput";
+        }
+        return null;
+    }
+
     private static boolean shouldEmitRewindLocSet(int opcode, String owner, String name, String descriptor) {
         if (LOCK_LOC_OWNERS.contains(owner)) {
             return !"<init>".equals(name) && LOCK_LOC_METHODS.contains(name);
@@ -842,7 +859,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             RewindSurgicalStrategy.TargetSpec surgicalSpec
     ) {
         boolean surgicalMode = surgicalSpec != null && !surgicalSpec.isEmpty();
-        return "v8|gran=" + (granProp != null ? granProp : "field")
+        return "v9|gran=" + (granProp != null ? granProp : "field")
                 + "|ls=" + lineStepsEnabled
                 + "|sr=" + staleReadsProp
                 + "|undo=" + staticUndoLogEnabled
@@ -850,7 +867,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 + "|jniObs=" + jniObserve
                 + "|csum=" + (summaryIndex != null ? summaryIndex.getFingerprint() : "empty")
                 + "|surg=" + (surgicalMode ? surgicalSpec.fingerprint() : "none")
-                + "|inv=" + dev.rewind.rt.RewindHooks.ANY_FIELD_INVALIDATED;
+                + "|inv=" + dev.rewind.rt.RewindHooks.invalidatedFieldsFingerprint();
     }
 
     private static String effectiveAgentFingerprint() {
@@ -984,6 +1001,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return null;
         }
         if (Boolean.TRUE.equals(IN_TRANSFORM.get())) {
+            // A class defined while another transform runs on this thread stays uninstrumented for good.
+            if (!isExcluded(className, protectionDomain)) {
+                dev.rewind.rt.RewindInstrumentationCoverage.record(
+                        className, dev.rewind.rt.RewindInstrumentationCoverage.KIND_UNINSTRUMENTED,
+                        "reentrant_load: defined while another class was being transformed",
+                        codeSourceText(protectionDomain));
+            }
             return null;
         }
         IN_TRANSFORM.set(Boolean.TRUE);
@@ -996,6 +1020,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if (isParentRunner || excludedTestEngine) {
                     return applyFrameworkLifecycleHooks(
                             loader, classfileBuffer, isParentRunner, excludedTestEngine, true);
+                }
+                if (FrameworkLifecycleClassVisitor.isAutoSessionEntryClass(className)) {
+                    return applyFrameworkLifecycleHooks(loader, classfileBuffer, false, false, true);
                 }
                 return null;
             }
@@ -1044,7 +1071,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         String fileName = jarPath.getFileName() != null ? jarPath.getFileName().toString() : "";
                         if (fileName.endsWith(".jar") && Files.isRegularFile(jarPath)) {
                             byte[] jarCached = PreTransformedJarCache.lookupClass(
-                                    jarPath, className, effectiveAgentFingerprint(), jarTransformFlags);
+                                    jarPath, className, effectiveAgentFingerprint(), jarTransformFlags,
+                                    classfileBuffer);
                             if (jarCached != null) {
                                 registerTransformedUserClass(className, loader, metaInfo);
                                 dev.rewind.rt.RewindScheduler.recordClassTransformEvent(className, null);
@@ -1062,14 +1090,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 String hierarchyFp = fieldMetaCache.computeHierarchyFingerprint(loader, className);
                 String transformFlags = jarTransformFlags
                         + "|hier=" + hierarchyFp
+                        + "|te=" + isTestEngineImpl
                         + (staticUndoLogEnabled ? "|undoSalt=" + PROCESS_UNDO_SALT : "");
                 cacheKey = BytecodeCache.computeKey(classfileBuffer, effectiveAgentFingerprint(), transformFlags);
-                byte[] cached = BytecodeCache.get(cacheKey);
+                byte[] cached = TransformDependencies.lookup(cacheKey, loader, fieldMetaCache);
                 if (cached != null) {
                     registerTransformedUserClass(className, loader, metaInfo);
                     dev.rewind.rt.RewindScheduler.recordClassTransformEvent(className, null);
                     return cached;
                 }
+                TransformDependencies.begin();
             }
 
             TwoPassMethodAnalyzer.ClassAnalysis classAnalysis = TwoPassMethodAnalyzer.analyze(
@@ -1081,6 +1111,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     jniObserve,
                     staticUndoLogEnabled,
                     surgicalSpec);
+            skippedSubstitutions(cr, classAnalysis, codeSourceText(protectionDomain));
 
             int preferredWriterFlags = (classAnalysis.canUseComputeMaxs && !surgicalMode)
                     ? ClassWriter.COMPUTE_MAXS
@@ -1097,6 +1128,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         LAST_WRITER_MODE = "COMPUTE_MAXS";
                     } catch (org.objectweb.asm.MethodTooLargeException oversized) {
                         throw oversized;
+                    } catch (UnresolvableHierarchyException unresolved) {
+                        throw unresolved;
                     } catch (RuntimeException computeMaxsErr) {
                         transformed = transformWithFlags(
                                 cr, loader, ClassWriter.COMPUTE_FRAMES, syncGranularity, staleReadsProp,
@@ -1115,6 +1148,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
             } catch (org.objectweb.asm.MethodTooLargeException oversized) {
                 if (syncGranularity && !staleReadsProp) throw oversized;
+                dev.rewind.rt.RewindInstrumentationCoverage.record(
+                        className, dev.rewind.rt.RewindInstrumentationCoverage.KIND_DEGRADED,
+                        "method_too_large: fell back to sync granularity (" + oversized.getMethodName() + ")",
+                        codeSourceText(protectionDomain));
                 transformed = transformWithFlags(
                         cr, loader, ClassWriter.COMPUTE_FRAMES, true, false,
                         metaInfo, descriptorRegistry, false, staticUndoLogEnabled,
@@ -1128,20 +1165,42 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             loader, transformed, false, true, false);
                 }
                 if (cacheEnabled && cacheKey != null) {
-                    BytecodeCache.put(cacheKey, transformed);
+                    TransformDependencies.store(cacheKey, transformed);
                 }
                 registerTransformedUserClass(className, loader, metaInfo);
                 dev.rewind.rt.RewindScheduler.recordClassTransformEvent(className, null);
             }
             return transformed;
+        } catch (UnresolvableHierarchyException unresolved) {
+            // Expected for loaders that cannot describe their types: the class is defined exactly as supplied
+            // (never with a guessed stack map frame) and the coverage ledger is the record; no warning line.
+            dev.rewind.rt.RewindInstrumentationCoverage.record(
+                    className, dev.rewind.rt.RewindInstrumentationCoverage.KIND_UNINSTRUMENTED,
+                    "unresolvable_hierarchy: " + unresolved.type1 + "," + unresolved.type2,
+                    codeSourceText(protectionDomain));
+            return null;
         } catch (Throwable t) {
+            dev.rewind.rt.RewindInstrumentationCoverage.record(
+                    className, dev.rewind.rt.RewindInstrumentationCoverage.KIND_UNINSTRUMENTED,
+                    "transform_error: " + t, codeSourceText(protectionDomain));
             dev.rewind.rt.RewindScheduler.recordClassTransformEvent(className, t);
             System.err.println("[rewind-agent] Warning: failed to transform " + className + ": " + t);
             return null;
         } finally {
             dev.rewind.rt.RewindScheduler.touchHeartbeat();
+            TransformDependencies.clear();
             IN_TRANSFORM.set(Boolean.FALSE);
         }
+    }
+
+    private static String codeSourceText(ProtectionDomain pd) {
+        try {
+            if (pd != null && pd.getCodeSource() != null && pd.getCodeSource().getLocation() != null) {
+                return pd.getCodeSource().getLocation().toExternalForm();
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static boolean isHighVolumeUtilityLibrary(String internalName) {
@@ -1200,8 +1259,15 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         private static final String PARENT_RUNNER_RUN_LEAF_DESC =
                 "(Lorg/junit/runners/model/Statement;Lorg/junit/runner/Description;Lorg/junit/runner/notification/RunNotifier;)V";
 
+        // Agent-only auto-session entry points (rewind bazel-wrap / -Drewind.active=true without RewindRunner).
+        private static final String JUPITER_REGISTRY = "org/junit/jupiter/engine/extension/MutableExtensionRegistry";
+        private static final String TESTNG_MAIN = "org/testng/TestNG";
+        private static final String JUNIT4_RUN_NOTIFIER = "org/junit/runner/notification/RunNotifier";
+        private static final String AUTO_SESSION = "dev/rewind/rt/RewindAutoSession";
+
         private final boolean isParentRunner;
         private final boolean isTestEngineImpl;
+        private String internalName = "";
         private boolean modified;
 
         FrameworkLifecycleClassVisitor(
@@ -1211,15 +1277,64 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             this.isTestEngineImpl = isTestEngineImpl;
         }
 
+        static boolean isAutoSessionEntryClass(String className) {
+            return JUPITER_REGISTRY.equals(className)
+                    || TESTNG_MAIN.equals(className)
+                    || JUNIT4_RUN_NOTIFIER.equals(className);
+        }
+
         boolean isModified() {
             return modified;
+        }
+
+        @Override
+        public void visit(int version, int access, String name, String signature, String superName,
+                          String[] interfaces) {
+            internalName = name != null ? name : "";
+            super.visit(version, access, name, signature, superName, interfaces);
         }
 
         @Override
         public MethodVisitor visitMethod(
                 int access, String name, String descriptor, String signature, String[] exceptions) {
             MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
-            if (mv == null || (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE | Opcodes.ACC_STATIC)) != 0) {
+            if (mv == null || (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
+                return mv;
+            }
+            final boolean isStatic = (access & Opcodes.ACC_STATIC) != 0;
+            if (isStatic
+                    && JUPITER_REGISTRY.equals(internalName)
+                    && "createRegistryWithDefaultExtensions".equals(name)
+                    && descriptor.endsWith(")L" + JUPITER_REGISTRY + ";")) {
+                modified = true;
+                return new AdviceAdapter(Opcodes.ASM9, mv, access, name, descriptor) {
+                    @Override
+                    protected void onMethodExit(int opcode) {
+                        if (opcode == Opcodes.ARETURN) {
+                            mv.visitInsn(Opcodes.DUP);
+                            mv.visitMethodInsn(Opcodes.INVOKESTATIC, AUTO_SESSION,
+                                    "onJupiterRegistryCreated", "(Ljava/lang/Object;)V", false);
+                        }
+                    }
+                };
+            }
+            final boolean testNgRun = !isStatic && TESTNG_MAIN.equals(internalName)
+                    && "run".equals(name) && "()V".equals(descriptor);
+            final boolean notifierStarted = !isStatic && JUNIT4_RUN_NOTIFIER.equals(internalName)
+                    && "fireTestStarted".equals(name) && "(Lorg/junit/runner/Description;)V".equals(descriptor);
+            if (testNgRun || notifierStarted) {
+                modified = true;
+                return new AdviceAdapter(Opcodes.ASM9, mv, access, name, descriptor) {
+                    @Override
+                    protected void onMethodEnter() {
+                        mv.visitVarInsn(Opcodes.ALOAD, testNgRun ? 0 : 1);
+                        mv.visitMethodInsn(Opcodes.INVOKESTATIC, AUTO_SESSION,
+                                testNgRun ? "onTestNGRunEnter" : "onJUnit4TestStarted",
+                                "(Ljava/lang/Object;)V", false);
+                    }
+                };
+            }
+            if (isStatic) {
                 return mv;
             }
             if (isTestEngineImpl
@@ -1373,6 +1488,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 cw, loader, fieldMetaCache, syncGranularity, staleReadsEnabled, hasMutableStaticFields,
                 descriptorRegistry, lineStepsEnabled, staticUndoLogEnabled, summaryIndex, surgicalSpec,
                 classAnalysis, writerFlags == ClassWriter.COMPUTE_MAXS);
+        cv.skippedSubstitutions = skippedSubstitutions(cr, classAnalysis, null);
         cr.accept(cv, ClassReader.EXPAND_FRAMES);
         return cw.toByteArray();
     }
@@ -1436,6 +1552,114 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         RewindTypeFilter.cacheTypeInfo(name, superName, interfaces, isInterface);
     }
 
+    /** The JDK type -> Rewind replacement table used for superclass, NEW, constructor and handle substitution. */
+    static Map<String, String> constructorSubstitutions() {
+        Map<String, String> m = new HashMap<>(TYPE_REWRITES);
+        m.put("java/util/Random", REWIND_RANDOM);
+        return Collections.unmodifiableMap(m);
+    }
+
+    static String substitutionFor(String owner) {
+        if (owner == null) {
+            return null;
+        }
+        String r = TYPE_REWRITES.get(owner);
+        return r != null ? r : ("java/util/Random".equals(owner) ? REWIND_RANDOM : null);
+    }
+
+    private static final Set<String> UNRESOLVED_REPLACEMENT = Collections.unmodifiableSet(new HashSet<String>());
+    private static final ConcurrentHashMap<String, Set<String>> REPLACEMENT_CTORS =
+            new ConcurrentHashMap<String, Set<String>>();
+
+    /**
+     * Public/protected constructor descriptors the replacement class declares on the running JDK (multi-release
+     * variant included), or null when it cannot be resolved. The class is not initialised.
+     */
+    static Set<String> replacementConstructors(String replacementInternalName) {
+        Set<String> cached = REPLACEMENT_CTORS.get(replacementInternalName);
+        if (cached == null) {
+            Set<String> descs = new HashSet<String>();
+            try {
+                Class<?> c = Class.forName(replacementInternalName.replace('/', '.'), false,
+                        RewindClassTransformer.class.getClassLoader());
+                for (java.lang.reflect.Constructor<?> ctor : c.getDeclaredConstructors()) {
+                    if ((ctor.getModifiers() & (java.lang.reflect.Modifier.PUBLIC
+                            | java.lang.reflect.Modifier.PROTECTED)) != 0) {
+                        descs.add(Type.getConstructorDescriptor(ctor));
+                    }
+                }
+                cached = Collections.unmodifiableSet(descs);
+            } catch (Throwable unresolved) {
+                cached = UNRESOLVED_REPLACEMENT;
+            }
+            Set<String> raced = REPLACEMENT_CTORS.putIfAbsent(replacementInternalName, cached);
+            if (raced != null) {
+                cached = raced;
+            }
+        }
+        return cached == UNRESOLVED_REPLACEMENT ? null : cached;
+    }
+
+    /**
+     * Owners whose substitution must be skipped in this class because the replacement lacks a constructor the class
+     * uses (A1:BC-01). Decided once per class, before any instruction is emitted, so an owner is substituted either
+     * everywhere in the class (superclass, NEW, {@code <init>}, constructor handles) or nowhere. Each skip is
+     * recorded as a degraded coverage gap.
+     */
+    static Set<String> skippedSubstitutions(
+            ClassReader cr, TwoPassMethodAnalyzer.ClassAnalysis analysis, String codeSource) {
+        if (analysis != null && analysis.skippedSubstitutions != null) {
+            return analysis.skippedSubstitutions;
+        }
+        Map<String, Set<String>> uses;
+        if (analysis != null) {
+            uses = analysis.jdkConstructorUses;
+        } else {
+            org.objectweb.asm.tree.ClassNode node = new org.objectweb.asm.tree.ClassNode(Opcodes.ASM9);
+            cr.accept(node, ClassReader.SKIP_FRAMES | ClassReader.SKIP_DEBUG);
+            uses = TwoPassMethodAnalyzer.collectJdkConstructorUses(node);
+        }
+        Set<String> skipped = Collections.emptySet();
+        for (Map.Entry<String, Set<String>> e : uses.entrySet()) {
+            String replacement = substitutionFor(e.getKey());
+            if (replacement == null) {
+                continue;
+            }
+            Set<String> available = replacementConstructors(replacement);
+            for (String desc : e.getValue()) {
+                if (available == null || !available.contains(desc)) {
+                    if (skipped.isEmpty()) {
+                        skipped = new HashSet<String>();
+                    }
+                    skipped.add(e.getKey());
+                    dev.rewind.rt.RewindInstrumentationCoverage.record(
+                            cr.getClassName(), dev.rewind.rt.RewindInstrumentationCoverage.KIND_DEGRADED,
+                            "ctor_substitution_skipped: " + e.getKey() + ".<init>" + desc, codeSource);
+                }
+            }
+        }
+        if (analysis != null) {
+            analysis.skippedSubstitutions = skipped;
+        }
+        return skipped;
+    }
+
+    /**
+     * Frame computation met a type whose hierarchy the defining loader cannot describe without loading classes.
+     * The transform of the class is abandoned: it is defined exactly as supplied and recorded as uninstrumented.
+     */
+    static final class UnresolvableHierarchyException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        final String type1;
+        final String type2;
+
+        UnresolvableHierarchyException(String type1, String type2) {
+            super("unresolvable_hierarchy: " + type1 + "," + type2, null, false, false);
+            this.type1 = type1;
+            this.type2 = type2;
+        }
+    }
+
     static final class LoaderAwareClassWriter extends ClassWriter {
         private final ClassLoader loader;
 
@@ -1468,27 +1692,41 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             if (isAssignable(t2, t1)) {
                 return t2;
             }
+            // isAssignable only proves assignability; "false" may mean "unknown". Never guess from here on:
+            // a wrong common superclass in a stack map frame makes the class fail verification (A1:BC-04).
             TypeInfo info1 = readTypeInfo(t1);
             TypeInfo info2 = readTypeInfo(t2);
-            if (info1 == null || info2 == null || info1.isInterface || info2.isInterface) {
+            if ((info1 != null && info1.isInterface) || (info2 != null && info2.isInterface)) {
+                // The verifier treats interface types as Object.
                 return "java/lang/Object";
+            }
+            if (info1 == null || info2 == null) {
+                throw new UnresolvableHierarchyException(type1, type2);
             }
             java.util.HashSet<String> ancestors1 = new java.util.HashSet<>();
             String cur = t1;
-            while (cur != null) {
+            for (int depth = 0; ; depth++) {
                 ancestors1.add(cur);
+                if ("java/lang/Object".equals(cur)) {
+                    break;
+                }
                 TypeInfo info = readTypeInfo(cur);
-                cur = (info != null) ? info.superName : null;
+                if (info == null || info.superName == null || depth > 256) {
+                    throw new UnresolvableHierarchyException(type1, type2);
+                }
+                cur = mapInternal(info.superName);
             }
             cur = t2;
-            while (cur != null) {
+            for (int depth = 0; ; depth++) {
                 if (ancestors1.contains(cur)) {
                     return cur;
                 }
                 TypeInfo info = readTypeInfo(cur);
-                cur = (info != null) ? info.superName : null;
+                if (info == null || info.superName == null || depth > 256) {
+                    throw new UnresolvableHierarchyException(type1, type2);
+                }
+                cur = mapInternal(info.superName);
             }
-            return "java/lang/Object";
         }
 
         private boolean isAssignable(String target, String candidate) {
@@ -1548,6 +1786,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         private boolean isLockSubclass = false;
         private boolean isInterface = false;
         private int bridgeIndex;
+        /** While set, {@link #locationBridge} emits nothing (serializable-lambda probe, A1:BC-02). */
+        boolean probeOnlyBridges;
+        /** JDK owners not substituted anywhere in this class (see {@link #skippedSubstitutions}). */
+        Set<String> skippedSubstitutions = Collections.emptySet();
+
+        /** The one per-class substitution predicate: replacement for {@code owner}, or null to keep it. */
+        String substitution(String owner) {
+            String replacement = substitutionFor(owner);
+            return replacement != null && !skippedSubstitutions.contains(owner) ? replacement : null;
+        }
 
         RewindClassVisitor(
                 ClassVisitor cv,
@@ -1595,10 +1843,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             if (name != null) {
                 RewindTypeFilter.cacheTypeInfo(loader, name, superName, interfaces, this.isInterface);
             }
-            String rewrittenSuper = TYPE_REWRITES.get(superName);
-            if (rewrittenSuper == null && "java/util/Random".equals(superName)) {
-                rewrittenSuper = REWIND_RANDOM;
-            }
+            String rewrittenSuper = substitution(superName);
             String actualSuper = rewrittenSuper != null ? rewrittenSuper : superName;
             if (isThreadSubclass(loader, superName)) {
                 this.isThreadSubclass = true;
@@ -1616,6 +1861,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
         // LambdaMetafactory needs the original arity. Supply the two location arguments here.
         Handle locationBridge(String hook, String descriptor, int line) {
+            if (probeOnlyBridges) {
+                // "Would this handle be rewritten?" probe: answer without emitting an orphan bridge method.
+                return new Handle(Opcodes.H_INVOKESTATIC, className, "$rewind$" + hook + "$probe", descriptor,
+                        isInterface);
+            }
             String name = "$rewind$" + hook + "$" + bridgeIndex++;
             int access = Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC
                     | (isInterface ? Opcodes.ACC_PUBLIC : Opcodes.ACC_PRIVATE);
@@ -1909,6 +2159,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         private Label tryStart;
         private Label tryEnd;
         private Label catchHandler;
+        // synchronized-method wrapper: local holding the locked reference, and the in-range normal exit.
+        private int syncMethodLockLocal = -1;
+        private Label syncNormalExit;
+        // MONITORENTER site index -> local holding the reference locked there (paired methods).
+        private int[] monitorLockLocals;
 
         private final RewindClassVisitor enclosing;
         private int normalReturn = -1;
@@ -2002,10 +2257,18 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 emitDescriptorRunHook("onTaskRunEnter");
             }
             if (wrapSynchronized) {
+                // Same shape javac emits for a synchronized block, so HotSpot still sees balanced monitors:
+                // ref = monitorEnterRef(target); DUP; ASTORE L; MONITORENTER (the real monitor of the target
+                // unless the scheduler models it, then a private token).
                 pushSynchronizedTarget();
                 mv.visitLdcInsn(sourceFile);
                 emitInt(mv, currentLine);
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorEnter", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
+                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorEnterRef", MONITOR_REF_DESC, false);
+                mv.visitInsn(Opcodes.DUP);
+                syncMethodLockLocal = newLocal(Type.getObjectType("java/lang/Object"));
+                mv.visitVarInsn(Opcodes.ASTORE, syncMethodLockLocal);
+                mv.visitInsn(Opcodes.MONITORENTER);
+                syncNormalExit = new Label();
             }
             if (wrapSynchronized || isThreadRun || isClinit || descriptorRunCall != null) {
                 tryStart = new Label();
@@ -2015,17 +2278,22 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
         }
 
+        /** Virtual release first, then the physical MONITOREXIT of the reference locked on entry. */
+        private void emitSyncMethodMonitorExit() {
+            pushSynchronizedTarget();
+            mv.visitLdcInsn(sourceFile);
+            emitInt(mv, currentLine);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorExit", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
+            mv.visitVarInsn(Opcodes.ALOAD, syncMethodLockLocal);
+            mv.visitInsn(Opcodes.MONITOREXIT);
+        }
+
         @Override
         protected void onMethodExit(int opcode) {
             if (opcode == Opcodes.ATHROW) {
                 return;
             }
-            if (wrapSynchronized) {
-                pushSynchronizedTarget();
-                mv.visitLdcInsn(sourceFile);
-                emitInt(mv, currentLine);
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorExit", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
-            }
+            // wrapSynchronized: the monitor was already released inside the protected range (visitMaxs).
             if (descriptorRunCall != null) {
                 emitDescriptorRunHook("onTaskRunExit");
             }
@@ -2044,17 +2312,24 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         @Override
         public void visitMaxs(int maxStack, int maxLocals) {
             if ((wrapSynchronized || isThreadRun || isClinit || descriptorRunCall != null) && tryStart != null) {
+                if (wrapSynchronized && normalReturn != -1) {
+                    // Inside the catch-all range like javac's normal-path monitorexit: if the virtual release
+                    // throws (abort), the handler releases the physical monitor exactly once.
+                    mv.visitLabel(syncNormalExit);
+                    emitSyncMethodMonitorExit();
+                }
                 mv.visitLabel(tryEnd);
                 if (normalReturn != -1) {
                     onMethodExit(normalReturn);
                     mv.visitInsn(normalReturn);
                 }
                 mv.visitLabel(catchHandler);
+                Label syncHandlerEnd = null;
                 if (wrapSynchronized) {
-                    pushSynchronizedTarget();
-                    mv.visitLdcInsn(sourceFile);
-                    emitInt(mv, currentLine);
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorExit", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
+                    // Self-covering like javac's handler; the second virtual release is a no-op.
+                    emitSyncMethodMonitorExit();
+                    syncHandlerEnd = new Label();
+                    mv.visitLabel(syncHandlerEnd);
                 }
                 if (descriptorRunCall != null) {
                     emitDescriptorRunHook("onTaskRunExit");
@@ -2067,6 +2342,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 mv.visitInsn(Opcodes.ATHROW);
                 mv.visitTryCatchBlock(tryStart, tryEnd, catchHandler, null);
+                if (syncHandlerEnd != null) {
+                    mv.visitTryCatchBlock(catchHandler, syncHandlerEnd, catchHandler, null);
+                }
             }
             super.visitMaxs(maxStack, maxLocals);
         }
@@ -2392,17 +2670,15 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             // A throwing release must never run the exceptional release as well.
             if (wrapSynchronized && opcode >= Opcodes.IRETURN && opcode <= Opcodes.RETURN) {
                 normalReturn = opcode;
-                mv.visitJumpInsn(Opcodes.GOTO, tryEnd);
+                mv.visitJumpInsn(Opcodes.GOTO, syncNormalExit);
                 return;
             }
             if (!isClinit && opcode == Opcodes.MONITORENTER) {
-                pushFileLine();
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorEnter", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
+                emitMonitorEnter();
                 return;
             }
             if (!isClinit && opcode == Opcodes.MONITOREXIT) {
-                pushFileLine();
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorExit", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
+                emitMonitorExit();
                 return;
             }
             if (!isClinit && opcode == Opcodes.LCMP) {
@@ -2461,13 +2737,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         @Override
         public void visitTypeInsn(int opcode, String type) {
             if (opcode == Opcodes.NEW) {
-                String rewritten = TYPE_REWRITES.get(type);
+                String rewritten = enclosing.substitution(type);
                 if (rewritten != null) {
                     super.visitTypeInsn(opcode, rewritten);
-                    return;
-                }
-                if ("java/util/Random".equals(type)) {
-                    super.visitTypeInsn(opcode, REWIND_RANDOM);
                     return;
                 }
             }
@@ -2478,6 +2750,27 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         public void visitInvokeDynamicInsn(String name, String descriptor, Handle bsm, Object... bsmArgs) {
             String effectiveDesc = descriptor;
             Object[] effectiveArgs = bsmArgs;
+            if (isSerializableLambda(bsm, bsmArgs)) {
+                // A1:BC-02: the serialized form names the implementation handle and javac's $deserializeLambda$
+                // matches it against the original, so the handle stays as compiled (the lambda body, a synthetic
+                // method of this class, is still instrumented). Probe without emitting bridges, record the gap.
+                enclosing.probeOnlyBridges = true;
+                try {
+                    for (Object arg : bsmArgs) {
+                        if (arg instanceof Handle && rewriteLambdaHandle((Handle) arg) != arg) {
+                            Handle h = (Handle) arg;
+                            dev.rewind.rt.RewindInstrumentationCoverage.record(
+                                    className, dev.rewind.rt.RewindInstrumentationCoverage.KIND_DEGRADED,
+                                    "serializable_lambda_not_rewritten: " + h.getOwner() + "." + h.getName()
+                                            + h.getDesc(), null);
+                        }
+                    }
+                } finally {
+                    enclosing.probeOnlyBridges = false;
+                }
+                super.visitInvokeDynamicInsn(name, descriptor, bsm, bsmArgs);
+                return;
+            }
             if (bsm != null && "java/lang/invoke/LambdaMetafactory".equals(bsm.getOwner()) && bsmArgs != null) {
                 Object[] cloned = null;
                 for (int i = 0; i < bsmArgs.length; i++) {
@@ -2510,6 +2803,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
             }
             super.visitInvokeDynamicInsn(name, effectiveDesc, bsm, effectiveArgs);
+        }
+
+        /** {@code LambdaMetafactory.altMetafactory} call site with {@code FLAG_SERIALIZABLE} set. */
+        static boolean isSerializableLambda(Handle bsm, Object[] bsmArgs) {
+            return bsm != null
+                    && "java/lang/invoke/LambdaMetafactory".equals(bsm.getOwner())
+                    && "altMetafactory".equals(bsm.getName())
+                    && bsmArgs != null && bsmArgs.length > 3
+                    && bsmArgs[3] instanceof Integer
+                    && (((Integer) bsmArgs[3]).intValue() & java.lang.invoke.LambdaMetafactory.FLAG_SERIALIZABLE) != 0;
         }
 
         private static String javaTimeNowHook(String owner, String name, String desc) {
@@ -2581,7 +2884,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
             if (("defaultThreadFactory".equals(name) || "privilegedThreadFactory".equals(name))
                     && "()Ljava/util/concurrent/ThreadFactory;".equals(descriptor)) {
-                return "defaultThreadFactory";
+                return name;
             }
             return null;
         }
@@ -2772,7 +3075,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     }
                 }
             }
-            if (tag == Opcodes.H_NEWINVOKESPECIAL && "<init>".equals(name)) {
+            // A skipped owner (replacement lacks a constructor this class uses) keeps every handle as well.
+            if (tag == Opcodes.H_NEWINVOKESPECIAL && "<init>".equals(name)
+                    && !enclosing.skippedSubstitutions.contains(owner)) {
                 if ("java/lang/Thread".equals(owner)) {
                     return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_THREAD, "<init>", desc, false);
                 }
@@ -2982,11 +3287,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "threadGetState", "(Ljava/lang/Thread;)Ljava/lang/Thread$State;", false);
                     }
                     if (("getId".equals(name) || "threadId".equals(name)) && "()J".equals(desc)) {
-                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "threadGetId", "(Ljava/lang/Thread;)J", false);
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS,
+                                "threadId".equals(name) ? "threadThreadId" : "threadGetId", "(Ljava/lang/Thread;)J", false);
                     }
                 }
                 if ("hashCode".equals(name) && "()I".equals(desc)) {
-                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "objectHashCode", "(Ljava/lang/Object;)I", false);
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "receiverHashCode", "(Ljava/lang/Object;)I", false);
                 }
                 if (fieldMetaCache.isSecureRandomClass(loader, owner)) {
                     String srHook = secureRandomHook(name, desc);
@@ -3053,6 +3359,15 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     if ("getInputStream".equals(name) && "()Ljava/io/InputStream;".equals(desc)) {
                         return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "socketGetInputStream",
                                 "(Ljava/net/Socket;)Ljava/io/InputStream;", false);
+                    }
+                    if ("getOutputStream".equals(name) && "()Ljava/io/OutputStream;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "socketGetOutputStream",
+                                "(Ljava/net/Socket;)Ljava/io/OutputStream;", false);
+                    }
+                    String socketLifecycleHook = socketLifecycleHook(name, desc);
+                    if (socketLifecycleHook != null) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, socketLifecycleHook,
+                                "(Ljava/net/Socket;)V", false);
                     }
                 }
                 if (("java/net/ServerSocket".equals(owner) || REWIND_SERVER_SOCKET.equals(owner))
@@ -3125,7 +3440,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         "(Ljava/util/concurrent/Future;)Ljava/lang/Object;", false);
             }
             if (tag == Opcodes.H_INVOKEINTERFACE && "hashCode".equals(name) && "()I".equals(desc)) {
-                return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "objectHashCode", "(Ljava/lang/Object;)I", false);
+                return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "receiverHashCode", "(Ljava/lang/Object;)I", false);
             }
             return h;
         }
@@ -3145,6 +3460,20 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                 emitObservationPoint(detail);
                 return;
+            }
+
+            // --collection-shuffle sinks (F-PREEMPT-13): JDK copy/bulk/String/reflection calls that iterate
+            // an unordered container internally. PRE hooks rewrite the top-of-stack argument and fall through.
+            ShuffleSinkRewrites.Sink shuffleSink = ShuffleSinkRewrites.match(opcode, owner, name, descriptor);
+            if (shuffleSink != null) {
+                if (shuffleSink.kind == ShuffleSinkRewrites.POST) {
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                }
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, ShuffleSinkRewrites.SINKS,
+                        shuffleSink.hook, shuffleSink.descriptor, false);
+                if (shuffleSink.kind == ShuffleSinkRewrites.POST) {
+                    return;
+                }
             }
 
             // Constructor rewrites (also active in <clinit> and <init>)
@@ -3171,13 +3500,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             "<init>", "(Ljava/util/concurrent/Executor;I)V", false);
                     return;
                 }
-                String rewritten = TYPE_REWRITES.get(owner);
+                String rewritten = enclosing.substitution(owner);
                 if (rewritten != null) {
                     super.visitMethodInsn(opcode, rewritten, name, descriptor, false);
-                    return;
-                }
-                if ("java/util/Random".equals(owner) && ("()V".equals(descriptor) || "(J)V".equals(descriptor))) {
-                    super.visitMethodInsn(opcode, REWIND_RANDOM, name, descriptor, false);
                     return;
                 }
             }
@@ -3294,6 +3619,22 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "forkJoinCommonPool", descriptor, false);
                 return;
             }
+            // ForkJoinPool.managedBlock -> modelled compensation; ForkJoinTask.invokeAll -> modelled fork/join
+            // (JDK code would fork into the real common pool from a non-ForkJoinWorkerThread: A2:CON-01/02)
+            if (opcode == Opcodes.INVOKESTATIC && "java/util/concurrent/ForkJoinPool".equals(owner)
+                    && "managedBlock".equals(name)
+                    && "(Ljava/util/concurrent/ForkJoinPool$ManagedBlocker;)V".equals(descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, "dev/rewind/rt/RewindForkJoinHooks", "forkJoinManagedBlock", descriptor, false);
+                return;
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "invokeAll".equals(name)
+                    && ("(Ljava/util/concurrent/ForkJoinTask;Ljava/util/concurrent/ForkJoinTask;)V".equals(descriptor)
+                    || "([Ljava/util/concurrent/ForkJoinTask;)V".equals(descriptor)
+                    || "(Ljava/util/Collection;)Ljava/util/Collection;".equals(descriptor))
+                    && (FORK_JOIN_TASK_OWNERS.contains(owner) || fieldMetaCache.isForkJoinTaskClass(loader, owner))) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, "dev/rewind/rt/RewindForkJoinHooks", "forkJoinTaskInvokeAll", descriptor, false);
+                return;
+            }
 
             // CompletableFuture combinators & async factories -> cooperative
             if (opcode == Opcodes.INVOKESTATIC && "java/util/concurrent/CompletableFuture".equals(owner)) {
@@ -3337,7 +3678,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     && ("getId".equals(name) || "threadId".equals(name))
                     && "()J".equals(descriptor)
                     && fieldMetaCache.isThreadClass(loader, owner)) {
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadGetId", "(Ljava/lang/Thread;)J", false);
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS,
+                        "threadId".equals(name) ? "threadThreadId" : "threadGetId", "(Ljava/lang/Thread;)J", false);
                 return;
             }
             if ("hashCode".equals(name) && "()I".equals(descriptor)) {
@@ -3346,11 +3688,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     return;
                 }
                 if (opcode == Opcodes.INVOKEVIRTUAL || opcode == Opcodes.INVOKEINTERFACE) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "objectHashCode", "(Ljava/lang/Object;)I", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "receiverHashCode", "(Ljava/lang/Object;)I", false);
                     return;
                 }
                 if (opcode == Opcodes.INVOKESPECIAL && "java/lang/Object".equals(owner)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "identityHashCode", "(Ljava/lang/Object;)I", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "receiverIdentityHashCode", "(Ljava/lang/Object;)I", false);
                     return;
                 }
             }
@@ -3423,6 +3765,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             tryEmitReflectiveInvalidationHook(opcode, owner, name, descriptor);
 
             if (!isClinit && tryRewriteCollectionShadowLock(opcode, owner, name, descriptor)) {
+                return;
+            }
+            if (ShuffleSinkRewrites.isToStringSink(opcode, owner, name, descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, ShuffleSinkRewrites.SINKS, "objectToString",
+                        "(Ljava/lang/Object;)Ljava/lang/String;", false);
                 return;
             }
             if (tryRewriteParallelStreams(opcode, owner, name, descriptor)
@@ -3801,10 +4148,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 } else {
                     super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                 }
-                if (staleReadsEnabled) {
+                // A2:JMM-03: emitted unconditionally; the runtime takes the edge when detectRaces OR staleReads
+                // is on (both are per-session, so a transform-time flag cannot decide this).
+                {
                     Type result = Type.getReturnType(descriptor);
                     boolean exchange = name.startsWith("compareAndExchange") && argTypes.length >= 2
                             && result.equals(argTypes[argTypes.length - 2]);
+                    if (exchange && enclosing.computeMaxsMode) {
+                        // The success test below branches; COMPUTE_MAXS cannot emit its stack-map frames.
+                        throw new RequiresComputeFramesException();
+                    }
                     boolean cas = ("compareAndSet".equals(name) || isWeakCas) && result.equals(Type.BOOLEAN_TYPE);
                     int witness = -1;
                     if (cas || exchange) {
@@ -4100,14 +4453,21 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
             super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
 
+            // Pass this call's own submitted value (wrapped task or payload) so the runtime resolves
+            // exactly this submission's token: nesting-safe, and a throwing submit leaves no state.
             pushReceiverOrNull(recvLocal);
+            if (targetIdx >= 0 && targetIdx < argTypes.length && isReferenceType(argTypes[targetIdx])) {
+                loadLocal(argLocals[targetIdx]);
+            } else {
+                super.visitInsn(Opcodes.ACONST_NULL);
+            }
             super.visitLdcInsn(op);
             pushFileLine();
             super.visitMethodInsn(
                     Opcodes.INVOKESTATIC,
                     ASYNC_BOUNDARY,
                     "afterSubmit",
-                    "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;I)V",
+                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;I)V",
                     false
             );
             return true;
@@ -4396,6 +4756,19 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     pushFileLine();
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketGetInputStream",
                             "(Ljava/net/Socket;Ljava/lang/String;I)Ljava/io/InputStream;", false);
+                    return true;
+                }
+                // INVOKEVIRTUAL only: a subclass's super.close() (INVOKESPECIAL) must not re-dispatch to itself.
+                if (opcode == Opcodes.INVOKEVIRTUAL
+                        && "getOutputStream".equals(name) && "()Ljava/io/OutputStream;".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketGetOutputStream",
+                            "(Ljava/net/Socket;Ljava/lang/String;I)Ljava/io/OutputStream;", false);
+                    return true;
+                }
+                String socketLifecycleHook = opcode == Opcodes.INVOKEVIRTUAL ? socketLifecycleHook(name, descriptor) : null;
+                if (socketLifecycleHook != null) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, socketLifecycleHook, "(Ljava/net/Socket;)V", false);
                     return true;
                 }
             }
@@ -5599,6 +5972,80 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 return true;
             }
             return false;
+        }
+
+        private static final String MONITOR_REF_DESC = "(Ljava/lang/Object;Ljava/lang/String;I)Ljava/lang/Object;";
+
+        private MonitorPairingAnalyzer.Result monitorPairing() {
+            return methodAnalysis != null ? methodAnalysis.monitorPairing : null;
+        }
+
+        private int monitorLockLocal(int site, int siteCount) {
+            if (monitorLockLocals == null) {
+                monitorLockLocals = new int[siteCount];
+                java.util.Arrays.fill(monitorLockLocals, -1);
+            }
+            if (monitorLockLocals[site] < 0) {
+                monitorLockLocals[site] = newLocal(Type.getObjectType("java/lang/Object"));
+            }
+            return monitorLockLocals[site];
+        }
+
+        /*
+         * MONITORENTER/MONITOREXIT keep the physical JVM monitor (F-JVMSEM-03). Stack effects go through the
+         * AdviceAdapter (super.*) except the net-zero DUP/ASTORE and ALOAD/MONITOREXIT pairs on our own locals,
+         * which go straight to mv (indices from newLocal are already remapped).
+         *
+         * Paired site k (MonitorPairingAnalyzer):  enter: monitorEnterRef(obj); DUP; ASTORE Lk; MONITORENTER
+         *   exit covered by a handler:   monitorExit(obj); ALOAD Lk; MONITOREXIT   (virtual first: a throwing
+         *                                hook inside a self-covering handler range never repeats the real exit)
+         *   exit not covered (kotlinc):  ALOAD Lk; MONITOREXIT; monitorExit(obj)  (keeps the hook call outside
+         *                                the locked region, where HotSpot requires catch-all coverage)
+         * Unpaired: enter: monitorEnterRef(obj); MONITORENTER   exit: monitorExitRef(obj); MONITOREXIT.
+         */
+        private void emitMonitorEnter() {
+            MonitorPairingAnalyzer.Result p = monitorPairing();
+            int site = -1;
+            if (p != null && p.paired) {
+                site = p.enterSite(currentRealInsnOrdinal);
+                if (site < 0) {
+                    throw new IllegalStateException("monitor pairing ordinal mismatch at " + currentRealInsnOrdinal);
+                }
+            }
+            pushFileLine();
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorEnterRef", MONITOR_REF_DESC, false);
+            if (site >= 0) {
+                int lp = monitorLockLocal(site, p.siteCount);
+                mv.visitInsn(Opcodes.DUP);
+                mv.visitVarInsn(Opcodes.ASTORE, lp);
+            }
+            super.visitInsn(Opcodes.MONITORENTER);
+        }
+
+        private void emitMonitorExit() {
+            MonitorPairingAnalyzer.Result p = monitorPairing();
+            if (p == null || !p.paired) {
+                pushFileLine();
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorExitRef", MONITOR_REF_DESC, false);
+                super.visitInsn(Opcodes.MONITOREXIT);
+                return;
+            }
+            int site = p.exitSite(currentRealInsnOrdinal);
+            if (site < 0) {
+                throw new IllegalStateException("monitor pairing ordinal mismatch at " + currentRealInsnOrdinal);
+            }
+            int lp = monitorLockLocal(site, p.siteCount);
+            if (p.exitCovered(currentRealInsnOrdinal)) {
+                pushFileLine();
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorExit", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
+                mv.visitVarInsn(Opcodes.ALOAD, lp);
+                mv.visitInsn(Opcodes.MONITOREXIT);
+            } else {
+                mv.visitVarInsn(Opcodes.ALOAD, lp);
+                mv.visitInsn(Opcodes.MONITOREXIT);
+                pushFileLine();
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorExit", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
+            }
         }
 
         private void pushSynchronizedTarget() {

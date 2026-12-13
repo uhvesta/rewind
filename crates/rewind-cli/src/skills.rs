@@ -117,21 +117,34 @@ pub struct InstallGradleArgs {
     #[arg(long, value_name = "PATH")]
     pub dir: Option<PathBuf>,
 
-    /// Install the always-on Gradle profiler init script into `<GRADLE_USER_HOME>/init.d/`.
+    /// Also extract the artifacts and install the always-on Gradle profiler init script into
+    /// `<GRADLE_USER_HOME>/init.d/`. Mutually exclusive with `--uninstall` and `--status`.
     #[arg(long)]
     pub always_on: bool,
 
     /// Default profiling tier embedded into the always-on init script (`tier0`, `tier1`, or `tier2`).
-    #[arg(long, value_enum, default_value_t = ProfileTier::Tier0)]
+    /// Only meaningful with `--always-on`.
+    #[arg(long, value_enum, default_value_t = ProfileTier::Tier0, conflicts_with_all = ["uninstall", "status"])]
     pub profile_tier: ProfileTier,
 
-    /// Remove the always-on Gradle profiler init script from `<GRADLE_USER_HOME>/init.d/`.
-    #[arg(long)]
+    /// Remove only the always-on Gradle profiler init script from `<GRADLE_USER_HOME>/init.d/`
+    /// (the extracted artifacts under `--dir` are kept). Mutually exclusive with `--always-on` and `--status`.
+    #[arg(long, conflicts_with = "always_on")]
     pub uninstall: bool,
+
+    /// Read-only: report whether the always-on init script is installed (path, tier, plugin jar,
+    /// whether it is current) and whether the artifacts under `--dir` exist and match this binary.
+    /// Always exits 0. Mutually exclusive with `--always-on` and `--uninstall`.
+    #[arg(long, conflicts_with_all = ["always_on", "uninstall"])]
+    pub status: bool,
 
     /// Override Gradle user home directory (defaults to `$GRADLE_USER_HOME` or `~/.gradle`).
     #[arg(long, value_name = "PATH")]
     pub gradle_user_home: Option<PathBuf>,
+
+    /// Emit machine-readable JSON (install, `--always-on`, `--uninstall` and `--status`) including `"next"` pointers.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -548,6 +561,244 @@ pub fn install_gradle_to_dir(target_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(written)
 }
 
+/// File name of the always-on init script under `<GRADLE_USER_HOME>/init.d/`.
+pub const ALWAYS_ON_INIT_SCRIPT_NAME: &str = "rewind-profile-init.gradle.kts";
+
+/// Artifacts `install_gradle_to_dir` writes, relative to `--dir`, with the bytes this binary would
+/// write (`None` when the jar is not embedded, so it cannot be compared).
+pub fn expected_gradle_artifacts() -> Vec<(PathBuf, Option<&'static [u8]>)> {
+    let jar = |b: &'static [u8]| if b.is_empty() { None } else { Some(b) };
+    vec![
+        (PathBuf::from("gradle/rewind-init.gradle.kts"), Some(GRADLE_INIT_KTS.as_bytes())),
+        (
+            PathBuf::from("gradle/rewind-diagnose-init.gradle.kts"),
+            Some(GRADLE_DIAGNOSE_INIT_KTS.as_bytes()),
+        ),
+        (
+            PathBuf::from("gradle/rewind-profile-init.gradle.kts"),
+            Some(GRADLE_PROFILE_INIT_KTS.as_bytes()),
+        ),
+        (PathBuf::from("lib/rewind-agent-all.jar"), jar(EMBEDDED_AGENT_JAR)),
+        (PathBuf::from("lib/rewind-gradle-plugin.jar"), jar(EMBEDDED_GRADLE_PLUGIN_JAR)),
+        (PathBuf::from("lib/rewind-diagnose-plugin.jar"), jar(EMBEDDED_DIAGNOSE_PLUGIN_JAR)),
+    ]
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradleArtifactState {
+    pub path: PathBuf,
+    /// `current`, `stale` (differs from this binary), `missing`, or `unverified` (jar not embedded).
+    pub state: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradleInstallStatus {
+    /// The always-on init script exists in `<gradleUserHome>/init.d/`.
+    pub installed: bool,
+    pub init_script_path: PathBuf,
+    pub profile_tier: Option<String>,
+    /// Plugin jar the installed init script falls back to.
+    pub plugin_jar: Option<PathBuf>,
+    /// The installed init script equals what this binary renders for its plugin jar and tier.
+    pub init_script_current: Option<bool>,
+    pub gradle_user_home: PathBuf,
+    pub dir: PathBuf,
+    /// Every artifact exists under `dir`.
+    pub artifacts_installed: bool,
+    /// Every artifact exists and none is stale (unverifiable jars count as current).
+    pub artifacts_current: bool,
+    pub artifacts: Vec<GradleArtifactState>,
+}
+
+pub fn gradle_artifact_states(
+    dir: &Path,
+    expected: &[(PathBuf, Option<&[u8]>)],
+) -> Vec<GradleArtifactState> {
+    expected
+        .iter()
+        .map(|(rel, bytes)| {
+            let path = dir.join(rel);
+            let state = match (fs::metadata(&path), bytes) {
+                (Ok(m), _) if !m.is_file() => "missing",
+                (Err(_), _) => "missing",
+                (Ok(_), None) => "unverified",
+                (Ok(m), Some(b)) if m.len() != b.len() as u64 => "stale",
+                (Ok(_), Some(b)) => match fs::read(&path) {
+                    Ok(actual) if actual == *b => "current",
+                    _ => "stale",
+                },
+            };
+            GradleArtifactState { path, state }
+        })
+        .collect()
+}
+
+fn unescape_kotlin_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Plugin jar and tier baked into an always-on init script by `render_always_on_init_script`.
+fn parse_always_on_init_script(script: &str) -> (Option<PathBuf>, String) {
+    let plugin_jar = script.split_once("val defaultPluginJar = File(\"").and_then(|(_, rest)| {
+        // The escaped path never contains an unescaped `"`; stop at the first one.
+        let mut end = None;
+        let bytes = rest.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => {
+                    end = Some(i);
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        end.map(|e| PathBuf::from(unescape_kotlin_string(&rest[..e])))
+    });
+    let tier = script
+        .split_once("System.setProperty(\"rewind.profileTier\", \"")
+        .and_then(|(_, rest)| rest.split_once('"').map(|(t, _)| t.to_string()))
+        .unwrap_or_else(|| ProfileTier::Tier0.as_str().to_string());
+    (plugin_jar, tier)
+}
+
+/// Read-only state of `install-gradle` in `dir` and `gradle_user_home`.
+pub fn gradle_install_status(dir: &Path, gradle_user_home: &Path) -> Result<GradleInstallStatus> {
+    let init_script_path = gradle_user_home.join("init.d").join(ALWAYS_ON_INIT_SCRIPT_NAME);
+    let (installed, profile_tier, plugin_jar, init_script_current) = if init_script_path.is_file() {
+        let script = fs::read_to_string(&init_script_path)
+            .with_context(|| format!("failed to read {}", init_script_path.display()))?;
+        let (plugin_jar, tier) = parse_always_on_init_script(&script);
+        let current = match (&plugin_jar, <ProfileTier as ValueEnum>::from_str(&tier, true)) {
+            (Some(jar), Ok(t)) => jar
+                .parent()
+                .and_then(Path::parent)
+                .map(|plugin_dir| render_always_on_init_script(plugin_dir, t) == script),
+            _ => Some(false),
+        };
+        (true, Some(tier), plugin_jar, current)
+    } else {
+        (false, None, None, None)
+    };
+    let artifacts = gradle_artifact_states(dir, &expected_gradle_artifacts());
+    Ok(GradleInstallStatus {
+        installed,
+        init_script_path,
+        profile_tier,
+        plugin_jar,
+        init_script_current,
+        gradle_user_home: gradle_user_home.to_path_buf(),
+        dir: dir.to_path_buf(),
+        artifacts_installed: artifacts.iter().all(|a| a.state != "missing"),
+        artifacts_current: artifacts.iter().all(|a| a.state == "current" || a.state == "unverified"),
+        artifacts,
+    })
+}
+
+/// Cache root for `check-build`'s extracted init script: `<REWIND_HOME or ~/.rewind or
+/// $TMPDIR/rewind>/cache/gradle-init` (never `~/.gradle`).
+pub fn default_gradle_init_cache_root() -> PathBuf {
+    env::var_os("REWIND_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".rewind"))
+        })
+        .unwrap_or_else(|| env::temp_dir().join("rewind"))
+        .join("cache")
+        .join("gradle-init")
+}
+
+/// Extract this binary's embedded `rewind-init.gradle.kts`, `dev.rewind.jvm` plugin jar and agent jar
+/// into a content-addressed directory under `cache_root` and return the init script path.
+/// `Ok(None)` when the plugin jar is not embedded in this binary.
+pub fn materialize_check_build_init_script(cache_root: &Path) -> Result<Option<PathBuf>> {
+    materialize_gradle_init_assets(
+        cache_root,
+        GRADLE_INIT_KTS.as_bytes(),
+        EMBEDDED_GRADLE_PLUGIN_JAR,
+        EMBEDDED_AGENT_JAR,
+    )
+}
+
+/// Layout: `<cache_root>/<sha16>/gradle/rewind-init.gradle.kts`, `<sha16>/lib/rewind-gradle-plugin.jar`,
+/// `<sha16>/lib/rewind-agent-all.jar`; written to a temporary directory and renamed into place,
+/// reused when already present.
+fn materialize_gradle_init_assets(
+    cache_root: &Path,
+    init_kts: &[u8],
+    plugin_jar: &[u8],
+    agent_jar: &[u8],
+) -> Result<Option<PathBuf>> {
+    if plugin_jar.is_empty() || init_kts.is_empty() {
+        return Ok(None);
+    }
+    let mut keyed = Vec::with_capacity(init_kts.len() + plugin_jar.len() + agent_jar.len() + 48);
+    for part in [init_kts, plugin_jar, agent_jar] {
+        keyed.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        keyed.extend_from_slice(part);
+    }
+    let digest = rewind_core::hash::sha256_hex(&keyed);
+    let key = &digest[..digest.len().min(16)];
+    let target = cache_root.join(key);
+    let script_rel = Path::new("gradle").join("rewind-init.gradle.kts");
+    let plugin_rel = Path::new("lib").join("rewind-gradle-plugin.jar");
+    let complete = |dir: &Path| {
+        fs::metadata(dir.join(&script_rel)).is_ok_and(|m| m.len() == init_kts.len() as u64)
+            && fs::metadata(dir.join(&plugin_rel)).is_ok_and(|m| m.len() == plugin_jar.len() as u64)
+    };
+    if complete(&target) {
+        return Ok(Some(target.join(&script_rel)));
+    }
+    fs::create_dir_all(cache_root)
+        .with_context(|| format!("failed to create {}", cache_root.display()))?;
+    let tmp = cache_root.join(format!("{key}.{}.tmp", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let write_all = || -> Result<()> {
+        fs::create_dir_all(tmp.join("gradle"))?;
+        fs::create_dir_all(tmp.join("lib"))?;
+        fs::write(tmp.join(&script_rel), init_kts)?;
+        fs::write(tmp.join(&plugin_rel), plugin_jar)?;
+        if !agent_jar.is_empty() {
+            fs::write(tmp.join("lib").join("rewind-agent-all.jar"), agent_jar)?;
+        }
+        Ok(())
+    };
+    if let Err(err) = write_all() {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(err).with_context(|| format!("failed to write {}", tmp.display()));
+    }
+    if target.exists() && !complete(&target) {
+        let _ = fs::remove_dir_all(&target);
+    }
+    if let Err(err) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_dir_all(&tmp);
+        if !complete(&target) {
+            return Err(err).with_context(|| format!("failed to move assets to {}", target.display()));
+        }
+    }
+    Ok(Some(target.join(&script_rel)))
+}
+
 fn prompt_yes_no() -> Result<bool> {
     print!("Proceed? [y/N]: ");
     io::stdout().flush()?;
@@ -735,74 +986,191 @@ pub fn handle_uninstall_skills(args: &UninstallSkillsArgs) -> Result<i32> {
     Ok(0)
 }
 
-pub fn handle_install_gradle(args: &InstallGradleArgs) -> Result<i32> {
-    if args.uninstall {
-        let gradle_user_home = resolve_gradle_user_home(args.gradle_user_home.as_deref())?;
-        match uninstall_always_on_gradle_init(&gradle_user_home)? {
-            Some(removed) => {
-                println!(
-                    "Removed always-on Gradle profiler init script: {}",
-                    removed.display()
-                );
-            }
-            None => {
-                println!(
-                    "No always-on Gradle profiler init script found under {}",
-                    gradle_user_home.join("init.d").display()
-                );
-            }
-        }
-        if !args.always_on {
-            return Ok(0);
-        }
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GradleInstallOp {
+    Extract,
+    AlwaysOn,
+    Uninstall,
+    Status,
+}
 
+fn gradle_install_op(args: &InstallGradleArgs) -> Result<GradleInstallOp> {
+    let ops = [args.always_on, args.uninstall, args.status];
+    if ops.iter().filter(|set| **set).count() > 1 {
+        bail!("--always-on, --uninstall and --status are mutually exclusive; pass one operation per invocation");
+    }
+    Ok(if args.status {
+        GradleInstallOp::Status
+    } else if args.uninstall {
+        GradleInstallOp::Uninstall
+    } else if args.always_on {
+        GradleInstallOp::AlwaysOn
+    } else {
+        GradleInstallOp::Extract
+    })
+}
+
+/// What `install-gradle` prints: `json` (with `next` attached) or `lines` followed by `next:` lines.
+#[derive(Clone, Debug)]
+pub struct InstallGradleOutcome {
+    pub json: serde_json::Value,
+    pub lines: Vec<String>,
+    pub next: Vec<String>,
+}
+
+fn path_flag(name: &str, path: Option<&Path>) -> String {
+    path.map(|p| format!(" --{name} {}", crate::pointers::shell_quote_arg(&p.to_string_lossy())))
+        .unwrap_or_default()
+}
+
+fn format_gradle_status_detail_lines(st: &GradleInstallStatus) -> Vec<String> {
+    let mut lines = vec![format!(
+        "  init.d script: {}{}",
+        st.init_script_path.display(),
+        if st.installed { "" } else { " (absent)" }
+    )];
+    if let Some(jar) = &st.plugin_jar {
+        lines.push(format!("  plugin jar: {}", jar.display()));
+    }
+    lines.push(format!("  artifacts dir: {}", st.dir.display()));
+    for a in st.artifacts.iter().filter(|a| a.state != "current") {
+        lines.push(format!("  artifact {}: {}", a.state, a.path.display()));
+    }
+    lines
+}
+
+fn gradle_artifacts_label(st: &GradleInstallStatus) -> &'static str {
+    if !st.artifacts_installed {
+        "missing"
+    } else if !st.artifacts_current {
+        "stale"
+    } else {
+        "current"
+    }
+}
+
+/// Runs one `install-gradle` operation and returns its output without printing it.
+pub fn run_install_gradle(args: &InstallGradleArgs) -> Result<InstallGradleOutcome> {
+    let op = gradle_install_op(args)?;
     let target_dir = resolve_default_gradle_dir(args.dir.as_deref())?;
-    let written = install_gradle_to_dir(&target_dir)?;
+    let gradle_user_home = resolve_gradle_user_home(args.gradle_user_home.as_deref())?;
+    let dir_flag = path_flag("dir", args.dir.as_deref());
+    let guh_flag = path_flag("gradle-user-home", args.gradle_user_home.as_deref());
+    let status_cmd = format!("rewind install-gradle --status{dir_flag}{guh_flag}");
+    let always_on_cmd = format!("rewind install-gradle --always-on{dir_flag}{guh_flag}");
+    let uninstall_cmd = format!("rewind install-gradle --uninstall{guh_flag}");
+    let repro_cmd = "rewind repro --last --dir .".to_string();
 
-    println!("Installed Rewind Gradle artifacts to {}:", target_dir.display());
-    for p in &written {
-        println!("  {}", p.display());
+    if op == GradleInstallOp::Status {
+        let st = gradle_install_status(&target_dir, &gradle_user_home)?;
+        let mut next = Vec::new();
+        if st.installed {
+            if !st.artifacts_current || st.init_script_current == Some(false) {
+                next.push(format!(
+                    "rewind install-gradle --always-on --profile-tier {}{dir_flag}{guh_flag}",
+                    st.profile_tier.as_deref().unwrap_or("tier0")
+                ));
+            }
+            next.push(repro_cmd);
+            next.push(uninstall_cmd);
+        } else {
+            if !st.artifacts_current {
+                next.push(format!("rewind install-gradle{dir_flag}"));
+            }
+            next.push(always_on_cmd);
+        }
+        let mut lines = vec![format!(
+            "install-gradle: installed={} tier={} init_script_current={} artifacts={}",
+            st.installed,
+            st.profile_tier.as_deref().unwrap_or("none"),
+            st.init_script_current.map_or("n/a".to_string(), |c| c.to_string()),
+            gradle_artifacts_label(&st)
+        )];
+        lines.extend(format_gradle_status_detail_lines(&st));
+        return Ok(InstallGradleOutcome { json: serde_json::to_value(&st)?, lines, next });
     }
 
-    if args.always_on {
-        let gradle_user_home = resolve_gradle_user_home(args.gradle_user_home.as_deref())?;
-        let init_dest =
-            install_always_on_gradle_init(&target_dir, &gradle_user_home, args.profile_tier)?;
-        println!();
-        println!(
-            "Installed always-on Gradle profiler (tier={}) to:",
-            args.profile_tier.as_str()
-        );
-        println!("  {}", init_dest.display());
-        println!("Disable for any build with `-Prewind.profile=off` or `REWIND_PROFILE=off`.");
-        println!(
-            "Uninstall cleanly with: rewind install-gradle --uninstall{}",
-            args.gradle_user_home
-                .as_ref()
-                .map(|p| format!(" --gradle-user-home {}", p.display()))
-                .unwrap_or_default()
+    let was_installed = gradle_install_status(&target_dir, &gradle_user_home)?.installed;
+    let mut modified: Vec<PathBuf> = Vec::new();
+    let (action, next) = match op {
+        GradleInstallOp::Uninstall => {
+            let removed = uninstall_always_on_gradle_init(&gradle_user_home)?;
+            let action = if removed.is_some() { "uninstalled" } else { "noop" };
+            modified.extend(removed);
+            (action, vec![status_cmd])
+        }
+        GradleInstallOp::AlwaysOn => {
+            modified.extend(install_gradle_to_dir(&target_dir)?);
+            modified.push(install_always_on_gradle_init(
+                &target_dir,
+                &gradle_user_home,
+                args.profile_tier,
+            )?);
+            let action = if was_installed { "updated" } else { "installed" };
+            (action, vec![status_cmd, repro_cmd, uninstall_cmd])
+        }
+        GradleInstallOp::Extract | GradleInstallOp::Status => {
+            modified.extend(install_gradle_to_dir(&target_dir)?);
+            (
+                "extracted",
+                vec![status_cmd, always_on_cmd, "rewind diagnose --dir .".to_string()],
+            )
+        }
+    };
+
+    let st = gradle_install_status(&target_dir, &gradle_user_home)?;
+    let mut lines = vec![format!(
+        "install-gradle: action={action} installed={} tier={} modified_files={}",
+        st.installed,
+        st.profile_tier.as_deref().unwrap_or("none"),
+        modified.len()
+    )];
+    lines.extend(format_gradle_status_detail_lines(&st));
+    for p in &modified {
+        lines.push(format!("  modified: {}", p.display()));
+    }
+    if op != GradleInstallOp::Uninstall {
+        let init_kts = target_dir.join("gradle/rewind-init.gradle.kts");
+        let diag_kts = target_dir.join("gradle/rewind-diagnose-init.gradle.kts");
+        lines.push(format!(
+            "  use: ./gradlew -I {} build --rerun-tasks -Prewind.taskOrderSeed=42",
+            init_kts.display()
+        ));
+        lines.push(format!(
+            "  use: ./gradlew -I {} rewindCheck -Prewind.test=com.example.MyTest#myTest -Prewind.seeds=200",
+            init_kts.display()
+        ));
+        lines.push(format!(
+            "  use: ./gradlew -I {} test   # zero-overhead failure-report.json capture",
+            diag_kts.display()
+        ));
+    }
+    if op == GradleInstallOp::AlwaysOn {
+        lines.push(
+            "  disable per build: -Prewind.profile=off or REWIND_PROFILE=off".to_string(),
         );
     }
+    let json = serde_json::json!({
+        "action": action,
+        "status": serde_json::to_value(&st)?,
+        "modifiedFiles": modified,
+    });
+    Ok(InstallGradleOutcome { json, lines, next })
+}
 
-    let init_kts = target_dir.join("gradle/rewind-init.gradle.kts");
-    let diag_kts = target_dir.join("gradle/rewind-diagnose-init.gradle.kts");
-    println!();
-    println!("Use in any Gradle project without modifying build files:");
-    println!(
-        "  ./gradlew -I {} build --rerun-tasks -Prewind.taskOrderSeed=42",
-        init_kts.display()
-    );
-    println!(
-        "  ./gradlew -I {} rewindCheck -Prewind.test=com.example.MyTest#myTest -Prewind.seeds=200",
-        init_kts.display()
-    );
-    println!(
-        "  ./gradlew -I {} test   # zero-overhead failure-report.json capture",
-        diag_kts.display()
-    );
-    println!("next: rewind diagnose --dir .");
-    println!("next: rewind repro --last");
+pub fn handle_install_gradle(args: &InstallGradleArgs) -> Result<i32> {
+    let outcome = run_install_gradle(args)?;
+    if args.json {
+        let payload = crate::pointers::attach_next_json(outcome.json, outcome.next);
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        for line in &outcome.lines {
+            println!("{line}");
+        }
+        for cmd in &outcome.next {
+            println!("next: {cmd}");
+        }
+    }
     Ok(0)
 }
 
@@ -810,6 +1178,38 @@ pub fn handle_install_gradle(args: &InstallGradleArgs) -> Result<i32> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn check_build_materializes_init_assets_content_addressed_and_reuses_them() {
+        let root = tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let script =
+            materialize_gradle_init_assets(&cache, b"// init", b"PK-plugin", b"PK-agent")
+                .unwrap()
+                .unwrap();
+        assert!(script.ends_with("gradle/rewind-init.gradle.kts"));
+        let base = script.parent().unwrap().parent().unwrap();
+        assert_eq!(fs::read(base.join("lib/rewind-gradle-plugin.jar")).unwrap(), b"PK-plugin");
+        assert_eq!(fs::read(base.join("lib/rewind-agent-all.jar")).unwrap(), b"PK-agent");
+        // The init script finds its plugin jar at ../lib/rewind-gradle-plugin.jar.
+        assert!(script.parent().unwrap().join("../lib/rewind-gradle-plugin.jar").is_file());
+        let again =
+            materialize_gradle_init_assets(&cache, b"// init", b"PK-plugin", b"PK-agent")
+                .unwrap()
+                .unwrap();
+        assert_eq!(script, again);
+        let other = materialize_gradle_init_assets(&cache, b"// init", b"PK-plugin-2", b"")
+            .unwrap()
+            .unwrap();
+        assert_ne!(script, other);
+        assert!(materialize_gradle_init_assets(&cache, b"// init", b"", b"")
+            .unwrap()
+            .is_none());
+        // No leftover temporary directories.
+        assert!(fs::read_dir(&cache)
+            .unwrap()
+            .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+    }
 
     #[test]
     fn non_tty_and_agent_env_vars_are_refused() {
@@ -1139,11 +1539,194 @@ mod tests {
             always_on: false,
             profile_tier: ProfileTier::Tier0,
             uninstall: true,
+            status: false,
             gradle_user_home: Some(gradle_user_home.clone()),
+            json: false,
         })
         .unwrap();
         assert_eq!(code, 0);
         assert!(!non_reinstalled_dir.exists());
         assert_eq!(fs::read_to_string(&sibling_script).unwrap(), "// user custom init\n");
+    }
+
+    #[test]
+    fn install_gradle_cli_rejects_conflicting_operations_with_usage_error() {
+        use clap::Parser;
+        #[derive(Parser, Debug)]
+        struct Cli {
+            #[command(flatten)]
+            args: InstallGradleArgs,
+        }
+        for bad in [
+            &["x", "--uninstall", "--always-on"][..],
+            &["x", "--status", "--always-on"],
+            &["x", "--status", "--uninstall"],
+            &["x", "--status", "--profile-tier", "tier1"],
+            &["x", "--uninstall", "--profile-tier", "tier2"],
+        ] {
+            let err = Cli::try_parse_from(bad).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{bad:?}");
+            assert_eq!(err.exit_code(), 2);
+            assert!(err.to_string().contains("cannot be used with"), "{err}");
+        }
+        for ok in [
+            &["x"][..],
+            &["x", "--status", "--json", "--dir", "d", "--gradle-user-home", "g"],
+            &["x", "--always-on", "--profile-tier", "tier1", "--json"],
+            &["x", "--uninstall", "--json"],
+        ] {
+            Cli::try_parse_from(ok).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+        }
+    }
+
+    fn gradle_args(dir: &Path, guh: &Path) -> InstallGradleArgs {
+        InstallGradleArgs {
+            dir: Some(dir.to_path_buf()),
+            always_on: false,
+            profile_tier: ProfileTier::Tier0,
+            uninstall: false,
+            status: false,
+            gradle_user_home: Some(guh.to_path_buf()),
+            json: false,
+        }
+    }
+
+    #[test]
+    fn install_gradle_status_reports_not_installed_installed_and_stale() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("rewind");
+        let guh = tmp.path().join("gradle home");
+
+        // Not installed: nothing written by --status.
+        let st = gradle_install_status(&dir, &guh).unwrap();
+        assert!(!st.installed);
+        assert_eq!(st.profile_tier, None);
+        assert_eq!(st.init_script_current, None);
+        assert!(!st.artifacts_installed && !st.artifacts_current);
+        let out = run_install_gradle(&InstallGradleArgs { status: true, ..gradle_args(&dir, &guh) })
+            .unwrap();
+        assert!(!dir.exists() && !guh.exists(), "--status must not write");
+        assert!(out.lines[0].starts_with("install-gradle: installed=false tier=none"));
+        assert!(out.next.iter().any(|n| n.contains("install-gradle --always-on --dir ")
+            && n.contains("--gradle-user-home '")));
+
+        // Installed at tier1 (init script rendered against `dir`).
+        let init = install_always_on_gradle_init(&dir, &guh, ProfileTier::Tier1).unwrap();
+        let st = gradle_install_status(&dir, &guh).unwrap();
+        assert!(st.installed);
+        assert_eq!(st.init_script_path, init);
+        assert_eq!(st.profile_tier.as_deref(), Some("tier1"));
+        assert_eq!(st.plugin_jar, Some(dir.join("lib").join("rewind-gradle-plugin.jar")));
+        assert_eq!(st.init_script_current, Some(true));
+        let st0 = {
+            install_always_on_gradle_init(&dir, &guh, ProfileTier::Tier0).unwrap();
+            gradle_install_status(&dir, &guh).unwrap()
+        };
+        assert_eq!(st0.profile_tier.as_deref(), Some("tier0"));
+        assert_eq!(st0.init_script_current, Some(true));
+
+        // Stale init script (edited / older binary) is reported, not hidden.
+        fs::write(&init, "// old rewind init script\n").unwrap();
+        let st = gradle_install_status(&dir, &guh).unwrap();
+        assert!(st.installed);
+        assert_eq!(st.init_script_current, Some(false));
+
+        // Artifact states: current, stale, missing, unverified.
+        let adir = tmp.path().join("artifacts");
+        fs::create_dir_all(adir.join("gradle")).unwrap();
+        fs::write(adir.join("gradle/a.kts"), "A").unwrap();
+        fs::write(adir.join("gradle/b.kts"), "old").unwrap();
+        fs::write(adir.join("gradle/d.jar"), "x").unwrap();
+        let expected: Vec<(PathBuf, Option<&[u8]>)> = vec![
+            (PathBuf::from("gradle/a.kts"), Some(&b"A"[..])),
+            (PathBuf::from("gradle/b.kts"), Some(&b"new"[..])),
+            (PathBuf::from("gradle/c.kts"), Some(&b"C"[..])),
+            (PathBuf::from("gradle/d.jar"), None),
+        ];
+        let states: Vec<&str> =
+            gradle_artifact_states(&adir, &expected).iter().map(|s| s.state).collect();
+        assert_eq!(states, ["current", "stale", "missing", "unverified"]);
+
+        // Extracted scripts that drift from the embedded copies are stale.
+        fs::create_dir_all(dir.join("gradle")).unwrap();
+        fs::write(dir.join("gradle/rewind-init.gradle.kts"), "// drifted\n").unwrap();
+        let st = gradle_install_status(&dir, &guh).unwrap();
+        let init_state = st
+            .artifacts
+            .iter()
+            .find(|a| a.path.ends_with("gradle/rewind-init.gradle.kts"))
+            .unwrap();
+        assert_eq!(init_state.state, "stale");
+        assert!(!st.artifacts_current);
+    }
+
+    #[test]
+    fn install_gradle_json_shape_and_next_pointers_per_operation() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("rewind");
+        let guh = tmp.path().join("g");
+
+        let st = run_install_gradle(&InstallGradleArgs { status: true, json: true, ..gradle_args(&dir, &guh) })
+            .unwrap();
+        for key in [
+            "installed",
+            "initScriptPath",
+            "profileTier",
+            "pluginJar",
+            "initScriptCurrent",
+            "gradleUserHome",
+            "dir",
+            "artifactsInstalled",
+            "artifactsCurrent",
+            "artifacts",
+        ] {
+            assert!(st.json.get(key).is_some(), "status json missing {key}: {}", st.json);
+        }
+        let payload = crate::pointers::attach_next_json(st.json.clone(), st.next.clone());
+        assert!(payload["next"].as_array().is_some_and(|n| !n.is_empty()));
+
+        let un = run_install_gradle(&InstallGradleArgs { uninstall: true, json: true, ..gradle_args(&dir, &guh) })
+            .unwrap();
+        assert_eq!(un.json["action"], "noop");
+        assert!(un.json["modifiedFiles"].as_array().is_some_and(|m| m.is_empty()));
+        assert_eq!(un.json["status"]["installed"], false);
+        // After --uninstall the only pointer is --status, keeping the redirect flags.
+        assert_eq!(un.next.len(), 1);
+        assert!(un.next[0].starts_with("rewind install-gradle --status --dir "));
+        assert!(un.next[0].contains(" --gradle-user-home "));
+
+        // Mutually exclusive operations are rejected instead of silently picking one.
+        let err = run_install_gradle(&InstallGradleArgs {
+            uninstall: true,
+            always_on: true,
+            ..gradle_args(&dir, &guh)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("mutually exclusive"));
+        assert!(!guh.join("init.d").exists());
+
+        // Install/always-on only when the jars are available to this test binary.
+        if !EMBEDDED_GRADLE_PLUGIN_JAR.is_empty()
+            && !EMBEDDED_AGENT_JAR.is_empty()
+            && !EMBEDDED_DIAGNOSE_PLUGIN_JAR.is_empty()
+        {
+            let on = run_install_gradle(&InstallGradleArgs {
+                always_on: true,
+                profile_tier: ProfileTier::Tier2,
+                json: true,
+                ..gradle_args(&dir, &guh)
+            })
+            .unwrap();
+            assert_eq!(on.json["action"], "installed");
+            assert_eq!(on.json["status"]["installed"], true);
+            assert_eq!(on.json["status"]["profileTier"], "tier2");
+            assert_eq!(on.json["status"]["artifactsCurrent"], true);
+            assert_eq!(on.json["modifiedFiles"].as_array().unwrap().len(), 7);
+            assert!(on.next.iter().any(|n| n.starts_with("rewind install-gradle --uninstall --gradle-user-home ")));
+            let un = run_install_gradle(&InstallGradleArgs { uninstall: true, ..gradle_args(&dir, &guh) })
+                .unwrap();
+            assert!(un.lines[0].starts_with("install-gradle: action=uninstalled installed=false"));
+            assert!(dir.join("lib/rewind-gradle-plugin.jar").is_file(), "uninstall keeps artifacts");
+        }
     }
 }

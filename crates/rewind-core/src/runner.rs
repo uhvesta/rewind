@@ -1,10 +1,9 @@
 use crate::cache::{
-    compute_cache_key, is_no_cache_env, is_replayable_deterministic_pass, CacheKeyInput,
-    CachedPassResult, ResultCache, CACHE_FORMAT_VERSION,
+    admit_pass, compute_cache_key, is_no_cache_env, CacheKeyInput, PassEvidence, ResultCache,
 };
 use crate::events::{
-    compute_event_hash, find_replay_divergence, find_schedule_divergence,
-    read_and_validate_events,
+    compute_event_hash, find_replay_divergence, read_and_validate_events,
+    schedule_divergence_iter,
 };
 use crate::prng::{SplitMix64, SCRUB_ENV_SALT};
 use crate::schedule::Schedule;
@@ -649,6 +648,48 @@ pub trait WorkerAdapter: Send + Sync {
     fn supports_warm_pool(&self, req: &RunRequest) -> bool {
         self.build_server_command(req).ok().flatten().is_some()
     }
+
+    /// Stable digest of everything this adapter adds to the launch that `inputs_hash` does not
+    /// cover (program, args, env overrides, working directory, worker build). It is part of the
+    /// pass-result cache key, so a cached pass never satisfies a request launched differently.
+    /// Must not depend on the run directory, process id, or other per-run values.
+    fn launch_fingerprint(&self, _req: &RunRequest) -> String {
+        String::new()
+    }
+}
+
+/// Canonical digest of a [`WorkerCommand`] (program, args, env sorted by key, cwd) for
+/// [`WorkerAdapter::launch_fingerprint`] implementations.
+pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    let mut feed = |s: &str| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    feed("rewind-launch-v1");
+    feed(&cmd.program);
+    feed(&cmd.args.len().to_string());
+    for a in &cmd.args {
+        feed(a);
+    }
+    // Later duplicates win, as with `Command::env`.
+    let env: BTreeMap<&str, &str> = cmd
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    feed(&env.len().to_string());
+    for (k, v) in env {
+        feed(k);
+        feed(v);
+    }
+    feed(&cmd.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
+    feed(&extra.len().to_string());
+    for e in extra {
+        feed(e);
+    }
+    format!("sha256:{}", hex::encode(h.finalize()))
 }
 
 const DEFAULT_PARENT_EVENTS_CACHE_CAPACITY: usize = 32;
@@ -986,20 +1027,20 @@ fn normalize_run_env_defaults(req: &RunRequest) -> (u32, String, String) {
     } else {
         req.virtual_cpus
     };
-    let timezone = if req.perturbations.clock_epoch == Some(crate::schema::ClockEpoch::Dst)
-        && (req.timezone.is_empty() || req.timezone == DEFAULT_TIMEZONE)
-    {
-        "America/Los_Angeles".into()
-    } else if req.timezone.is_empty() {
-        DEFAULT_TIMEZONE.to_string()
-    } else {
-        req.timezone.clone()
-    };
-    let locale = if req.locale.is_empty() {
-        DEFAULT_LOCALE.to_string()
-    } else {
-        req.locale.clone()
-    };
+    // Seeded --tz-chaos/--locale-chaos are resolved here so run.json, the cache key and the
+    // worker config all carry the zone/locale the worker is actually launched with.
+    let timezone = crate::prng::perturbation_caps::effective_timezone(
+        req.runtime,
+        req.seed,
+        &req.timezone,
+        &req.perturbations,
+    );
+    let locale = crate::prng::perturbation_caps::effective_locale(
+        req.runtime,
+        req.seed,
+        &req.locale,
+        &req.perturbations,
+    );
     (virtual_cpus, timezone, locale)
 }
 
@@ -1031,6 +1072,47 @@ fn base_run_id_for_req(req: &RunRequest) -> String {
         req.depth,
         &fork_tag,
     )
+}
+
+/// F-RTSOUND-02: a non-pass verdict the worker wrote before the wall clock ran out (the agent's abort
+/// supervisor finalizes an abort whose threads could not unwind). It keeps the original failure instead of
+/// the synthetic `wall_timeout`. A pass followed by a hang stays a wall timeout.
+fn read_failed_worker_result(path: &Path) -> Option<WorkerResult> {
+    let text = fs::read_to_string(path).ok()?;
+    let parsed: WorkerResult = serde_json::from_str(&text).ok()?;
+    (parsed.status != RunStatus::Pass).then_some(parsed)
+}
+
+/// F-FRAME-01: time the CLI allows past `--wall-timeout` before it kills a worker. The worker's own watchdog
+/// fires at the limit and records where it was stuck within `limit/25` (200 ms..2 s), always inside this grace,
+/// so its diagnostic wins over the CLI's bare kill.
+pub fn watchdog_kill_grace_ms(wall_timeout_ms: u64) -> u64 {
+    (wall_timeout_ms / 20).clamp(250, 5_000)
+}
+
+/// F-FRAME-01: a worker that died by a signal or by the in-JVM watchdog's exit 137 without writing a result,
+/// at or after 95% of the wall-clock limit, ran out of wall-clock time; it is not an ordinary non-zero exit.
+pub fn is_watchdog_wall_timeout_exit(
+    exit_code: Option<i32>,
+    elapsed_ms: u64,
+    wall_timeout_ms: u64,
+) -> bool {
+    matches!(exit_code, None | Some(137))
+        && wall_timeout_ms > 0
+        && elapsed_ms.saturating_mul(100) >= wall_timeout_ms.saturating_mul(95)
+}
+
+fn watchdog_wall_timeout_worker_result(wall_timeout_ms: u64) -> WorkerResult {
+    let mut r = harness_error_worker_result(
+        137,
+        "wall_timeout",
+        format!(
+            "worker exceeded wall-clock timeout of {wall_timeout_ms}ms (killed by the in-process watchdog); \
+             raise --wall-timeout or see stderr.log"
+        ),
+    );
+    r.status = RunStatus::Timeout;
+    r
 }
 
 fn harness_error_worker_result(exit_code: i32, kind: &str, message: String) -> WorkerResult {
@@ -1065,6 +1147,7 @@ fn harness_error_worker_result(exit_code: i32, kind: &str, message: String) -> W
         valid_completion: None,
         first_blocker: None,
         fault_telemetry: None,
+        instrumentation_gaps: None,
     }
 }
 
@@ -1081,9 +1164,12 @@ pub(crate) struct PreparedRun {
 }
 
 /// Check `ResultCache` for a matching deterministic pass before launching a worker.
+///
+/// `launch_fingerprint` is `WorkerAdapter::launch_fingerprint(req)` of the adapter that would run it.
 pub(crate) fn check_result_cache(
     store: &RunStore,
     req: &RunRequest,
+    launch_fingerprint: &str,
 ) -> Result<(Option<(ResultCache, String)>, Option<SingleRunOutcome>)> {
     if req.mode != RunMode::Check
         || req.debug
@@ -1109,6 +1195,8 @@ pub(crate) fn check_result_cache(
         timeout_virtual_ns: req.timeout_virtual_ns,
         perturbations: &req.perturbations,
         runtime_version: &req.runtime_version,
+        // Version of the CLI that finalizes and classifies runs; the worker build itself is in
+        // `inputs_hash` (JVM agent-jar digest) or the adapter's launch fingerprint (Python).
         agent_version: option_env!("CARGO_PKG_VERSION").unwrap_or("0.1.0"),
         runtime: req.runtime,
         target_kind: &req.target_kind,
@@ -1124,6 +1212,15 @@ pub(crate) fn check_result_cache(
         conflict_sites: &req.conflict_sites,
         first_concurrent_step: req.first_concurrent_step,
         last_concurrent_step: req.last_concurrent_step,
+        pass_fast: req.pass_fast,
+        unmanaged_block_ms: req.unmanaged_block_ms,
+        wall_timeout_ms: effective_wall_timeout_ms(req.wall_timeout_ms),
+        port_isolation: req.port_isolation,
+        port_range_base: req.port_range_base,
+        port_range_size: req.port_range_size,
+        netns: req.netns,
+        snapshot: &req.snapshot,
+        launch_fingerprint,
     });
 
     let Some(cached) = cache.get(&cache_key) else {
@@ -1133,20 +1230,32 @@ pub(crate) fn check_result_cache(
         return Ok((Some((cache, cache_key)), None));
     }
 
+    // A hit carries the same replay artifacts as the run it stands for: the cache-owned,
+    // digest-verified schedule (and events, unless it was a pass-fast pass that never wrote
+    // them). Anything missing or corrupt is a miss, so the run is executed instead.
+    let Some(schedule_bytes) = cache.load_object(&cached.schedule_object) else {
+        return Ok((Some((cache, cache_key)), None));
+    };
+    let events_bytes = match cached.events_object.as_deref() {
+        Some(digest) => match cache.load_object(digest) {
+            Some(bytes) if compute_event_hash(&bytes) == cached.event_hash => Some(bytes),
+            _ => return Ok((Some((cache, cache_key)), None)),
+        },
+        None => None,
+    };
+
     let base_id = base_run_id_for_req(req);
     let (run_id, run_dir) = store.allocate_run_dir(&base_id)?;
     let abs_run_dir = fs::canonicalize(&run_dir).unwrap_or_else(|_| run_dir.clone());
-    // Link/copy events.jsonl and schedule.bin from the cached source run when still present
-    // so `rewind where`, `rewind events`, and `rewind replay` work on cached runs too.
-    if let Some(ref src_id) = cached.source_run_id {
-        let src_dir = store.root().join(src_id);
-        for fname in ["events.jsonl", "schedule.bin"] {
-            let src_file = src_dir.join(fname);
-            let dst_file = abs_run_dir.join(fname);
-            if src_file.is_file() && !dst_file.exists() {
-                let _ = fs::hard_link(&src_file, &dst_file).or_else(|_| fs::copy(&src_file, &dst_file).map(|_| ()));
-            }
+    let materialized = fs::write(abs_run_dir.join("schedule.bin"), &schedule_bytes).and_then(|()| {
+        match &events_bytes {
+            Some(bytes) => fs::write(abs_run_dir.join("events.jsonl"), bytes),
+            None => Ok(()),
         }
+    });
+    if materialized.is_err() {
+        let _ = store.delete_run(&run_id);
+        return Ok((Some((cache, cache_key)), None));
     }
     let record = RunRecord {
         format_version: 1,
@@ -1197,6 +1306,7 @@ pub(crate) fn check_result_cache(
         perturbations: PerturbationConfig {
             preempt_on: (!req.preempt_on.is_empty()).then(|| req.preempt_on.clone()),
             target_kind: (!req.target_kind.is_empty()).then(|| req.target_kind.clone()),
+            calibration: run_calibration_of(req),
             ..req.perturbations.clone()
         },
     };
@@ -1221,6 +1331,36 @@ pub(crate) fn prepare_run_with_port_range(
     req: &RunRequest,
     allocated_range: Option<PortRange>,
 ) -> Result<PreparedRun> {
+    // Refuse unimplemented snapshot modes (criu, vm) and invalid explicit turbo prefixes before a
+    // run directory is allocated or anything is launched.
+    crate::snapshot::ensure_mode_supported(req.snapshot.mode)?;
+    let checked_turbo_override = match (req.snapshot.mode, req.snapshot.turbo_prefix_until_step) {
+        (crate::snapshot::SnapshotMode::Turbo, Some(k)) if k > 0 => {
+            let (parent_dir, fork_from) = match &req.mode {
+                RunMode::Fork {
+                    parent_dir,
+                    from_step,
+                    ..
+                } => (Some(parent_dir), Some(*from_step)),
+                RunMode::Replay { parent_dir, .. } => (Some(parent_dir), None),
+                RunMode::Check => (None, None),
+            };
+            let parent_len = parent_dir
+                .map(|d| d.join("schedule.bin"))
+                .filter(|p| p.is_file())
+                .map(|p| {
+                    crate::schedule::Schedule::read_from_file(&p).map(|sch| sch.steps.len() as u64)
+                })
+                .transpose()?;
+            Some(crate::snapshot::check_turbo_prefix_override(
+                k,
+                parent_len,
+                fork_from,
+                req.forced_step,
+            )?)
+        }
+        _ => None,
+    };
     let effective_range = if req.port_isolation {
         Some(match allocated_range {
             Some(r) => r,
@@ -1366,7 +1506,7 @@ pub(crate) fn prepare_run_with_port_range(
     if req.snapshot.mode == crate::snapshot::SnapshotMode::Turbo
         && worker_config.turbo_prefix_until_step.is_none()
     {
-        worker_config.turbo_prefix_until_step = req.snapshot.turbo_prefix_until_step;
+        worker_config.turbo_prefix_until_step = checked_turbo_override;
     }
 
     Ok(PreparedRun {
@@ -1654,29 +1794,19 @@ pub(crate) fn finalize_worker_run(
         }
     }
 
-    if req.perturbations.step_cost_ns.unwrap_or(0) > 0 && !is_wall_timeout {
-        if status == RunStatus::Timeout {
-            if let Some(ref mut f) = failure {
-                f.kind = "timing_margin".to_string();
-            } else {
-                failure = Some(FailureInfo {
-                    kind: "timing_margin".to_string(),
-                    message: "run timed out under step-cost virtual-time dilation".to_string(),
-                    step: None,
-                    thread: None,
-                    location: None,
-                    deadlock: None,
-                    divergence: None,
-                });
-            }
-        } else if status == RunStatus::Fail {
-            if let Some(ref mut f) = failure {
-                if is_assertion_or_timeout_failure(f) {
-                    f.kind = "timing_margin".to_string();
-                }
-            }
-        }
-    }
+    // Under step-cost dilation a virtual-time timeout or assertion failure is only a *suspected*
+    // timing margin (no paired control run proves it): keep the original failure kind and tag the
+    // suspicion (`perturbation_kind = "step_cost"`) after tagging below. A `--max-steps` budget
+    // stop is never a timing margin.
+    let step_cost_suspect = req.perturbations.step_cost_ns.unwrap_or(0) > 0
+        && !is_wall_timeout
+        && match status {
+            RunStatus::Timeout => !failure
+                .as_ref()
+                .is_some_and(crate::schema::is_step_budget_exhausted_failure),
+            RunStatus::Fail => failure.as_ref().is_some_and(is_assertion_or_timeout_failure),
+            _ => false,
+        };
 
     let non_replayable = worker_result.replayable == Some(false)
         || worker_result.had_unmanaged
@@ -1748,56 +1878,41 @@ pub(crate) fn finalize_worker_run(
         perturbations: PerturbationConfig {
             preempt_on: (!req.preempt_on.is_empty()).then(|| req.preempt_on.clone()),
             target_kind: (!req.target_kind.is_empty()).then(|| req.target_kind.clone()),
+            calibration: run_calibration_of(req),
             ..req.perturbations.clone()
         },
     };
 
     crate::schema::tag_perturbation_and_signature(&mut record, None, None);
+    if step_cost_suspect && record.perturbation_induced != Some(true) {
+        record.perturbation_induced = Some(true);
+        record.perturbation_kind = Some("step_cost".to_string());
+    }
 
     store.write_run_record(&abs_run_dir, &record)?;
+    if let Some(gaps) = worker_result.instrumentation_gaps.as_ref() {
+        crate::coverage::note_run_gaps(&record.run_id, &abs_run_dir, gaps);
+    }
 
     if let Some((cache, cache_key)) = cache_info {
-        let events_opt = if events_parsed {
-            Some(events.as_slice())
-        } else {
-            None
-        };
-        if req.perturbations.fault_specs.is_empty()
-            && record.target_reached != Some(false)
-            && record.valid_completion != Some(false)
-            && record.first_blocker.is_none()
-            && is_replayable_deterministic_pass(
-                record.status,
-                record.failure.is_some(),
-                &record.event_hash,
-                events_opt,
-                worker_result.had_unmanaged,
-                worker_result.had_external_io,
-                record.replayable,
-            )
-        {
-            let entry = CachedPassResult {
-                format_version: CACHE_FORMAT_VERSION,
-                cache_key,
-                event_hash: record.event_hash.clone(),
-                event_count: record.event_count,
-                steps: record.steps,
-                virtual_time_ns: record.virtual_time_ns,
+        let _ = admit_pass(
+            &cache,
+            cache_key,
+            &PassEvidence {
+                record: &record,
+                run_dir: &abs_run_dir,
+                events: events_parsed.then_some(events.as_slice()),
+                worker_had_unmanaged: worker_result.had_unmanaged,
+                worker_had_external_io: worker_result.had_external_io,
+                // A cached pass would replay without its coverage gaps.
+                instrumentation_complete: worker_result.instrumentation_gaps.is_none(),
+                fault_specs_empty: req.perturbations.fault_specs.is_empty(),
+                pass_fast: effective_pass_fast,
                 first_concurrent_step,
                 last_concurrent_step,
-                conflict_sites: conflict_sites.clone(),
-                target_reached: record.target_reached,
-                target_name: record.target_name.clone(),
-                target_entry: record.target_entry,
-                assertion_entry: record.assertion_entry,
-                causal_boundary_reached: record.causal_boundary_reached,
-                valid_completion: record.valid_completion,
-                source_run_id: Some(record.run_id.clone()),
-                command: record.command.clone(),
-                cached_at_utc: Utc::now().to_rfc3339(),
-            };
-            let _ = cache.put(&entry);
-        }
+                conflict_sites: &conflict_sites,
+            },
+        );
     }
 
     Ok(SingleRunOutcome {
@@ -1815,7 +1930,8 @@ fn execute_single_run_once(
     req: &RunRequest,
     allocated_range: Option<PortRange>,
 ) -> Result<SingleRunOutcome> {
-    let (cache_info, cached_outcome) = check_result_cache(store, req)?;
+    let (cache_info, cached_outcome) =
+        check_result_cache(store, req, &adapter.launch_fingerprint(req))?;
     if let Some(outcome) = cached_outcome {
         return Ok(outcome);
     }
@@ -1894,14 +2010,24 @@ fn execute_single_run_once(
     let spawn_wait = match cmd.spawn() {
         Ok(child) => {
             let mut guard = ChildKillGuard::from_child(child);
-            Ok(guard.wait_with_timeout(std::time::Duration::from_millis(wall_timeout_ms))?)
+            // The worker's own watchdog fires at `wall_timeout_ms` and reports where it was stuck; the
+            // CLI's kill is the backstop after a grace that covers the worker's bounded flush.
+            let kill_after_ms =
+                wall_timeout_ms.saturating_add(watchdog_kill_grace_ms(wall_timeout_ms));
+            Ok(guard.wait_with_timeout(std::time::Duration::from_millis(kill_after_ms))?)
         }
         Err(e) => Err(e),
     };
     let duration_ms = timer.elapsed().as_millis() as u64;
 
     let result_path = prepared.abs_run_dir.join(".worker_result.json");
+    let verdict_before_timeout = matches!(spawn_wait, Ok(WaitOutcome::TimedOut))
+        .then(|| read_failed_worker_result(&result_path))
+        .flatten();
     let worker_result: WorkerResult = match spawn_wait {
+        Ok(WaitOutcome::TimedOut) if verdict_before_timeout.is_some() => {
+            verdict_before_timeout.expect("checked by guard")
+        }
         Ok(WaitOutcome::TimedOut) => WorkerResult {
             status: RunStatus::Timeout,
             exit_code: 124,
@@ -1933,6 +2059,7 @@ fn execute_single_run_once(
             valid_completion: None,
             first_blocker: None,
             fault_telemetry: None,
+            instrumentation_gaps: None,
         },
         Ok(WaitOutcome::Exited(status)) => match fs::read_to_string(&result_path) {
             Ok(result_text) => match serde_json::from_str(&result_text) {
@@ -1953,7 +2080,9 @@ fn execute_single_run_once(
                 } else {
                     format!("worker exited with status {raw_code}: {log_tail}")
                 };
-                if crate::schema::looks_like_instrumentation_linkage_corruption(&logs_full) {
+                if is_watchdog_wall_timeout_exit(status.code(), duration_ms, wall_timeout_ms) {
+                    watchdog_wall_timeout_worker_result(wall_timeout_ms)
+                } else if crate::schema::looks_like_instrumentation_linkage_corruption(&logs_full) {
                     WorkerResult {
                         status: RunStatus::UnmanagedError,
                         exit_code: code,
@@ -1991,6 +2120,7 @@ fn execute_single_run_once(
                             stack_top: None,
                         }),
                         fault_telemetry: None,
+                        instrumentation_gaps: None,
                     }
                 } else if crate::schema::looks_like_test_framework_assertion_failure(&logs_full) {
                     WorkerResult {
@@ -2024,6 +2154,7 @@ fn execute_single_run_once(
                         valid_completion: Some(true),
                         first_blocker: None,
                         fault_telemetry: None,
+                        instrumentation_gaps: None,
                     }
                 } else {
                     harness_error_worker_result(code, "harness_missing_result", msg)
@@ -2107,17 +2238,11 @@ fn verify_fork_prefix(
     actual_events: &[CanonicalEvent],
     from_step: u64,
 ) -> Option<DivergenceInfo> {
-    let parent_prefix: Vec<CanonicalEvent> = parent_events
-        .iter()
-        .filter(|e| e.step >= 1 && e.step <= from_step)
-        .cloned()
-        .collect();
-    let actual_prefix: Vec<CanonicalEvent> = actual_events
-        .iter()
-        .filter(|e| e.step >= 1 && e.step <= from_step)
-        .cloned()
-        .collect();
-    let (_shared, div) = find_schedule_divergence(&parent_prefix, &actual_prefix);
+    let in_prefix = |e: &&CanonicalEvent| e.step >= 1 && e.step <= from_step;
+    let (_shared, div) = schedule_divergence_iter(
+        parent_events.iter().filter(in_prefix),
+        actual_events.iter().filter(in_prefix),
+    );
     div
 }
 
@@ -2165,8 +2290,28 @@ fn read_log_tail(path: &Path) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let lines: Vec<&str> = trimmed.lines().rev().take(6).collect();
+    let lines: Vec<&str> = trimmed
+        .lines()
+        .filter(|l| !is_jvm_noise_line(l))
+        .rev()
+        .take(6)
+        .collect();
     lines.into_iter().rev().collect::<Vec<_>>().join(" | ")
+}
+
+/// Well-known JVM launcher chatter that is never why a worker failed (F-FRAME-01); kept out of
+/// failure messages so the real last line is shown.
+fn is_jvm_noise_line(line: &str) -> bool {
+    let l = line.trim();
+    l.is_empty()
+        || (l.contains("VM warning:") && l.contains("Sharing is only supported for boot loader classes"))
+        || l.starts_with("Picked up JAVA_TOOL_OPTIONS")
+        || l.starts_with("Picked up _JAVA_OPTIONS")
+        || l.starts_with("Picked up JDK_JAVA_OPTIONS")
+        || l.starts_with("WARNING: A Java agent has been loaded dynamically")
+        || l.starts_with("WARNING: If a serviceability tool is in use")
+        || l.starts_with("WARNING: If a serviceability tool is not in use")
+        || l.starts_with("WARNING: Dynamic loading of agents will be disallowed")
 }
 
 fn read_worker_log_tail(run_dir: &Path) -> String {
@@ -2229,7 +2374,7 @@ pub fn infer_concurrent_step_window(events: &[CanonicalEvent]) -> (Option<u64>, 
 /// Extract resource and source-location sites touched by at least two distinct threads
 /// across memory and synchronization events, returned in sorted order.
 pub fn extract_conflict_sites(events: &[CanonicalEvent]) -> Vec<String> {
-    let mut sites: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut sites: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for ev in events {
         if !matches!(
             ev.kind,
@@ -2244,21 +2389,15 @@ pub fn extract_conflict_sites(events: &[CanonicalEvent]) -> Vec<String> {
             continue;
         }
         if !ev.res.is_empty() {
-            sites
-                .entry(ev.res.clone())
-                .or_default()
-                .insert(ev.tid.clone());
+            sites.entry(ev.res.as_str()).or_default().insert(ev.tid.as_str());
         }
         if !ev.loc.is_empty() {
-            sites
-                .entry(ev.loc.clone())
-                .or_default()
-                .insert(ev.tid.clone());
+            sites.entry(ev.loc.as_str()).or_default().insert(ev.tid.as_str());
         }
     }
     sites
         .into_iter()
-        .filter_map(|(site, tids)| (tids.len() >= 2).then_some(site))
+        .filter_map(|(site, tids)| (tids.len() >= 2).then(|| site.to_string()))
         .collect()
 }
 
@@ -2284,6 +2423,16 @@ where
         }
         _ => items.into_par_iter().map(run_one).collect::<Result<Vec<_>>>(),
     }
+}
+
+/// Effective calibration `req` hands to its worker, as recorded in `run.json`.
+fn run_calibration_of(req: &RunRequest) -> crate::schema::RunCalibration {
+    crate::schema::RunCalibration::from_parts(
+        req.pct_horizon,
+        &req.conflict_sites,
+        req.first_concurrent_step,
+        req.last_concurrent_step,
+    )
 }
 
 fn calibrate_horizon_from_first(
@@ -2539,7 +2688,8 @@ fn finalize_batch_records_with_options(
             OutcomeClass::InstrumentationAbort
             | OutcomeClass::EnvironmentFailure
             | OutcomeClass::HarnessError
-            | OutcomeClass::TargetNotReached => {
+            | OutcomeClass::TargetNotReached
+            | OutcomeClass::StepBudgetExhausted => {
                 // Keep on disk for diagnostics, but exclude from retained_passing and failed_runs.
             }
         }
@@ -2578,6 +2728,211 @@ pub fn execute_check_batch(
     jobs: Option<usize>,
     keep_passing: usize,
 ) -> Result<CheckBatchResult> {
+    Ok(execute_check_batch_report(
+        store,
+        adapter,
+        template_req,
+        num_seeds,
+        jobs,
+        keep_passing,
+        None,
+        &[],
+    )?
+    .batch)
+}
+
+/// Seed of the canonical calibration run of every calibrated `check` batch.
+///
+/// The calibration (`pctHorizon`, conflict sites, concurrent step window) a `(seed, strategy)`
+/// pair receives must not depend on where that pair sits in a batch, on which other pairs
+/// (e.g. prior failures) share the batch, or on the batch's first seed. It is therefore always
+/// derived from the run `(CALIBRATION_SEED, Pct)` in portfolio mode and
+/// `(CALIBRATION_SEED, strategy)` otherwise.
+pub const CALIBRATION_SEED: u64 = 0;
+
+/// Strategies whose workers consume the batch calibration.
+fn strategy_uses_calibration(strategy: StrategyKind) -> bool {
+    matches!(
+        strategy,
+        StrategyKind::Pct
+            | StrategyKind::PctSync
+            | StrategyKind::Conflict
+            | StrategyKind::Guided
+            | StrategyKind::Surgical
+    )
+}
+
+/// A prior failing run that `check --replay-failures-first` re-runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PriorFailingRun {
+    pub seed: u64,
+    pub strategy: StrategyKind,
+    /// Run id of the newest prior failing run of this `(seed, strategy)` (empty if unknown).
+    pub run_id: String,
+    /// Event hash of that run (empty if unknown).
+    pub event_hash: String,
+}
+
+/// What happened when a prior failing `(seed, strategy)` pair was re-run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorRerunOutcome {
+    /// Target failure again, with the prior run's event hash (the same schedule).
+    FailedAgainSameSchedule,
+    /// Target failure again, but a different event hash (code or calibration changed).
+    FailedAgainDifferentSchedule,
+    /// The pair now passes.
+    Passed,
+    /// The re-run is not a valid product result (harness error, environment failure, ...).
+    Invalid,
+}
+
+/// Per-pair report of a prior failure re-run.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriorFailureRerun {
+    pub seed: u64,
+    pub strategy: StrategyKind,
+    pub prior_run_id: String,
+    pub prior_event_hash: String,
+    pub new_run_id: String,
+    pub new_event_hash: String,
+    pub new_outcome_class: OutcomeClass,
+    pub outcome: PriorRerunOutcome,
+}
+
+/// A calibration run of a `check` batch.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchCalibrationRun {
+    pub run_id: String,
+    pub seed: u64,
+    pub strategy: StrategyKind,
+    /// `true` when this `(seed, strategy)` was not part of the requested batch: the run is kept
+    /// in the store but not counted in the batch records, breakdown or failures.
+    pub auxiliary: bool,
+    pub outcome_class: OutcomeClass,
+    /// Calibration derived from this run and handed to the other calibrated runs.
+    pub calibration: crate::schema::RunCalibration,
+    /// Why the batch stopped after this run, when it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aborted_reason: Option<String>,
+}
+
+/// Provenance of a `check` batch: its calibration run(s) and prior-failure re-runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckBatchProvenance {
+    pub calibration_runs: Vec<BatchCalibrationRun>,
+    pub prior_failure_reruns: Vec<PriorFailureRerun>,
+}
+
+/// [`CheckBatchResult`] plus its [`CheckBatchProvenance`].
+#[derive(Clone, Debug)]
+pub struct CheckBatchReport {
+    pub batch: CheckBatchResult,
+    pub provenance: CheckBatchProvenance,
+}
+
+struct BatchCalibration {
+    /// Calibration strategy; in portfolio mode the single `Pct` calibration serves every item.
+    strategy: StrategyKind,
+    pct_horizon: Option<u64>,
+    conflict_sites: Vec<String>,
+    first_concurrent_step: Option<u64>,
+    last_concurrent_step: Option<u64>,
+    /// Plan index when the calibration run IS a requested pair.
+    plan_index: Option<usize>,
+    record: RunRecord,
+}
+
+/// Run the canonical, uncalibrated calibration run `(CALIBRATION_SEED, strategy)` and derive the
+/// calibration from it. Explicit template values (`pct_horizon`, `conflict_sites`, window) win.
+#[allow(clippy::too_many_arguments)]
+fn calibrate_batch(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    template_req: &RunRequest,
+    strategy: StrategyKind,
+    plan_index: Option<usize>,
+    plan_item_is_prior: bool,
+    want_sites: bool,
+    run_index: usize,
+    warm_pool: Option<&WarmWorkerPool>,
+    port_allocator: Option<&PortRangeAllocator>,
+) -> Result<BatchCalibration> {
+    let mut req = template_req.clone();
+    req.seed = CALIBRATION_SEED;
+    req.strategy = strategy;
+    req.pass_fast = false;
+    if plan_item_is_prior {
+        req.no_cache = true;
+    }
+    let outcome = run_batch_item(store, adapter, &req, run_index, warm_pool, port_allocator)?;
+    let pct_horizon = calibrate_horizon_from_first(template_req, &outcome.record);
+    let conflict_sites = if want_sites {
+        calibrate_conflict_sites_from_outcome(store, template_req, &outcome)
+    } else {
+        template_req.conflict_sites.clone()
+    };
+    Ok(BatchCalibration {
+        strategy,
+        pct_horizon,
+        conflict_sites,
+        first_concurrent_step: template_req
+            .first_concurrent_step
+            .or(outcome.first_concurrent_step),
+        last_concurrent_step: template_req
+            .last_concurrent_step
+            .or(outcome.last_concurrent_step),
+        plan_index,
+        record: outcome.record,
+    })
+}
+
+fn classify_prior_rerun(prior: &PriorFailingRun, rec: &RunRecord) -> PriorFailureRerun {
+    let class = classify_outcome(rec);
+    let outcome = match class {
+        OutcomeClass::TargetFailure
+            if !prior.event_hash.is_empty() && rec.event_hash == prior.event_hash =>
+        {
+            PriorRerunOutcome::FailedAgainSameSchedule
+        }
+        OutcomeClass::TargetFailure => PriorRerunOutcome::FailedAgainDifferentSchedule,
+        OutcomeClass::TargetPass => PriorRerunOutcome::Passed,
+        _ => PriorRerunOutcome::Invalid,
+    };
+    PriorFailureRerun {
+        seed: prior.seed,
+        strategy: prior.strategy,
+        prior_run_id: prior.run_id.clone(),
+        prior_event_hash: prior.event_hash.clone(),
+        new_run_id: rec.run_id.clone(),
+        new_event_hash: rec.event_hash.clone(),
+        new_outcome_class: class,
+        outcome,
+    }
+}
+
+/// Execute a `check` batch: up to `num_seeds` prior failing pairs first (re-run with
+/// `no_cache`, `pass_fast = false`), then fresh `(seed, strategy)` pairs from `template_req.seed`
+/// (cycling `portfolio` when given). Calibrated strategies receive the calibration of the
+/// canonical run `(CALIBRATION_SEED, Pct)` (portfolio) or `(CALIBRATION_SEED, strategy)`,
+/// independent of plan order; when that pair is requested it is the calibration run itself,
+/// otherwise the calibration run is auxiliary (stored, reported in the provenance, not counted).
+/// If a calibration run is a harness error or does not reach the target and no prior pair is
+/// requested, the batch stops and returns only the calibration run(s) with `aborted_reason`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_check_batch_report(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    template_req: &RunRequest,
+    num_seeds: u64,
+    jobs: Option<usize>,
+    keep_passing: usize,
+    portfolio: Option<&[StrategyKind]>,
+    prior_runs: &[PriorFailingRun],
+) -> Result<CheckBatchReport> {
     if template_req.netns {
         validate_netns_support()?;
     }
@@ -2589,125 +2944,214 @@ pub fn execute_check_batch(
     } else {
         None
     };
+    let finalize = |records: Vec<RunRecord>| {
+        finalize_batch_records_with_options(store, records, keep_passing, template_req.debug)
+    };
 
-    let seeds: Vec<u64> = (0..num_seeds)
-        .map(|i| template_req.seed.wrapping_add(i))
-        .collect();
-
-    if seeds.is_empty() {
-        return Ok(finalize_batch_records_with_options(
-            store,
-            Vec::new(),
-            keep_passing,
-            template_req.debug,
-        ));
+    if num_seeds == 0 {
+        return Ok(CheckBatchReport {
+            batch: finalize(Vec::new()),
+            provenance: CheckBatchProvenance::default(),
+        });
     }
 
-    let warm_pool = create_warm_pool_if_available(adapter, template_req, num_seeds, jobs)?;
+    let total_target = usize::try_from(num_seeds).unwrap_or(usize::MAX);
+    let active_portfolio = portfolio.filter(|s| !s.is_empty());
 
-    let records: Vec<RunRecord> = if num_seeds > 1
-        && matches!(
-            template_req.strategy,
-            StrategyKind::Pct | StrategyKind::PctSync | StrategyKind::Conflict | StrategyKind::Guided
-        ) {
-        let mut first_req = template_req.clone();
-        first_req.seed = seeds[0];
-        first_req.pass_fast = false;
-        let first_outcome = run_batch_item(
+    let mut seen: HashSet<(u64, StrategyKind)> = HashSet::new();
+    let mut plan: Vec<(u64, StrategyKind, Option<&PriorFailingRun>)> = Vec::new();
+    for prior in prior_runs {
+        if plan.len() >= total_target {
+            break;
+        }
+        if seen.insert((prior.seed, prior.strategy)) {
+            plan.push((prior.seed, prior.strategy, Some(prior)));
+        }
+    }
+    let mut offset: u64 = 0;
+    while plan.len() < total_target {
+        let seed = template_req.seed.wrapping_add(offset);
+        let strategy = match active_portfolio {
+            Some(strategies) => {
+                if num_seeds == 1 {
+                    strategies[0]
+                } else if offset == 0 {
+                    StrategyKind::Pct
+                } else {
+                    strategies[((offset - 1) as usize) % strategies.len()]
+                }
+            }
+            None => template_req.strategy,
+        };
+        offset = offset.wrapping_add(1);
+        if seen.insert((seed, strategy)) {
+            plan.push((seed, strategy, None));
+        }
+    }
+
+    // Calibration strategies: one Pct calibration serves a whole portfolio; otherwise one per
+    // distinct calibrated strategy in the plan (first-appearance order).
+    let mut cal_strategies: Vec<StrategyKind> = Vec::new();
+    if active_portfolio.is_some() {
+        cal_strategies.push(StrategyKind::Pct);
+    } else {
+        for &(_, strategy, _) in &plan {
+            if strategy_uses_calibration(strategy) && !cal_strategies.contains(&strategy) {
+                cal_strategies.push(strategy);
+            }
+        }
+    }
+    let n_aux = cal_strategies
+        .iter()
+        .filter(|&&cs| !plan.iter().any(|&(s, st, _)| s == CALIBRATION_SEED && st == cs))
+        .count();
+    let has_prior = plan.iter().any(|(_, _, p)| p.is_some());
+
+    let warm_pool = create_warm_pool_if_available(
+        adapter,
+        template_req,
+        (plan.len() + n_aux) as u64,
+        jobs,
+    )?;
+
+    let mut provenance = CheckBatchProvenance::default();
+    let mut calibrations: Vec<BatchCalibration> = Vec::with_capacity(cal_strategies.len());
+    let mut aux_index = plan.len();
+    for &cs in &cal_strategies {
+        let plan_index = plan
+            .iter()
+            .position(|&(s, st, _)| s == CALIBRATION_SEED && st == cs);
+        let run_index = match plan_index {
+            Some(i) => i,
+            None => {
+                aux_index += 1;
+                aux_index - 1
+            }
+        };
+        let want_sites =
+            active_portfolio.is_some() || matches!(cs, StrategyKind::Conflict | StrategyKind::Guided);
+        let cal = calibrate_batch(
             store,
             adapter,
-            &first_req,
-            0,
+            template_req,
+            cs,
+            plan_index,
+            plan_index.is_some_and(|i| plan[i].2.is_some()),
+            want_sites,
+            run_index,
             warm_pool.as_ref(),
             port_allocator.as_ref(),
         )?;
-        if matches!(
-            classify_outcome(&first_outcome.record),
-            OutcomeClass::HarnessError | OutcomeClass::TargetNotReached
-        ) {
-            return Ok(finalize_batch_records_with_options(
-                store,
-                vec![first_outcome.record],
-                keep_passing,
-                template_req.debug,
-            ));
+        let class = classify_outcome(&cal.record);
+        let abort = !has_prior
+            && matches!(class, OutcomeClass::HarnessError | OutcomeClass::TargetNotReached);
+        provenance.calibration_runs.push(BatchCalibrationRun {
+            run_id: cal.record.run_id.clone(),
+            seed: CALIBRATION_SEED,
+            strategy: cs,
+            auxiliary: plan_index.is_none(),
+            outcome_class: class,
+            calibration: crate::schema::RunCalibration::from_parts(
+                cal.pct_horizon,
+                &cal.conflict_sites,
+                cal.first_concurrent_step,
+                cal.last_concurrent_step,
+            ),
+            aborted_reason: abort.then(|| {
+                format!(
+                    "calibration run (seed {CALIBRATION_SEED}, {cs}) is {class:?}; nothing else in \
+                     this batch can be trusted, so no further runs were executed"
+                )
+            }),
+        });
+        calibrations.push(cal);
+        if abort {
+            let records = calibrations.into_iter().map(|c| c.record).collect();
+            return Ok(CheckBatchReport {
+                batch: finalize(records),
+                provenance,
+            });
         }
+    }
 
-        let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_outcome.record);
-        let calibrated_sites = if matches!(
-            template_req.strategy,
-            StrategyKind::Conflict | StrategyKind::Guided
-        ) {
-            calibrate_conflict_sites_from_outcome(store, template_req, &first_outcome)
+    let plan_len = plan.len();
+    let mut slots: Vec<Option<RunRecord>> = vec![None; plan_len];
+    for cal in &calibrations {
+        if let Some(i) = cal.plan_index {
+            slots[i] = Some(cal.record.clone());
+        }
+    }
+    let rest: Vec<(usize, (u64, StrategyKind, bool))> = plan
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| slots[*i].is_none())
+        .map(|(i, &(seed, strategy, prior))| (i, (seed, strategy, prior.is_some())))
+        .collect();
+    let rest_records = run_items_with_jobs(rest, jobs, |(idx, (seed, strategy, is_prior))| {
+        let mut req = template_req.clone();
+        req.seed = seed;
+        req.strategy = strategy;
+        let cal = if active_portfolio.is_some() {
+            calibrations.first()
         } else {
-            template_req.conflict_sites.clone()
+            calibrations.iter().find(|c| c.strategy == strategy)
         };
-        let calibrated_first_concurrent = template_req
-            .first_concurrent_step
-            .or(first_outcome.first_concurrent_step);
-        let calibrated_last_concurrent = template_req
-            .last_concurrent_step
-            .or(first_outcome.last_concurrent_step);
-
-        let indexed_rest: Vec<(usize, u64)> = seeds.iter().copied().enumerate().skip(1).collect();
-        let rest_records = run_items_with_jobs(indexed_rest, jobs, |(idx, seed)| {
-            let mut req = template_req.clone();
-            req.seed = seed;
-            req.pct_horizon = calibrated_horizon;
-            req.conflict_sites = calibrated_sites.clone();
-            req.first_concurrent_step = calibrated_first_concurrent;
-            req.last_concurrent_step = calibrated_last_concurrent;
-            req.pass_fast = template_req.pass_fast || !template_req.debug;
-            Ok(run_batch_item(
-                store,
-                adapter,
-                &req,
-                idx,
-                warm_pool.as_ref(),
-                port_allocator.as_ref(),
-            )?
-            .record)
-        })?;
-
-        let mut all = Vec::with_capacity(1 + rest_records.len());
-        all.push(first_outcome.record);
-        all.extend(rest_records);
-        all
-    } else {
-        let indexed_seeds: Vec<(usize, u64)> = seeds.iter().copied().enumerate().collect();
-        run_items_with_jobs(indexed_seeds, jobs, |(idx, seed)| {
-            let mut req = template_req.clone();
-            req.seed = seed;
-            if num_seeds > 1 && (seed != seeds[0] || keep_passing == 0) {
-                req.pass_fast = template_req.pass_fast || !template_req.debug;
+        if let Some(cal) = cal {
+            req.pct_horizon = cal.pct_horizon;
+            if active_portfolio.is_some()
+                || matches!(strategy, StrategyKind::Conflict | StrategyKind::Guided)
+            {
+                req.conflict_sites = cal.conflict_sites.clone();
             }
-            Ok(run_batch_item(
-                store,
-                adapter,
-                &req,
-                idx,
-                warm_pool.as_ref(),
-                port_allocator.as_ref(),
-            )?
-            .record)
-        })?
-    };
+            req.first_concurrent_step = cal.first_concurrent_step;
+            req.last_concurrent_step = cal.last_concurrent_step;
+        }
+        if is_prior {
+            req.no_cache = true;
+            req.pass_fast = false;
+        } else if plan_len > 1 && (cal.is_some() || idx > 0 || keep_passing == 0) {
+            req.pass_fast = template_req.pass_fast || !template_req.debug;
+        }
+        let rec = run_batch_item(
+            store,
+            adapter,
+            &req,
+            idx,
+            warm_pool.as_ref(),
+            port_allocator.as_ref(),
+        )?
+        .record;
+        Ok(rec)
+    })?;
+    // `run_items_with_jobs` preserves input order, so zip the records back into their slots.
+    let mut rest_iter = rest_records.into_iter();
+    for slot in slots.iter_mut() {
+        if slot.is_none() {
+            *slot = rest_iter.next();
+        }
+    }
+    let records: Vec<RunRecord> = slots.into_iter().flatten().collect();
 
-    Ok(finalize_batch_records_with_options(
-        store,
-        records,
-        keep_passing,
-        template_req.debug,
-    ))
+    for (&(_, _, prior), rec) in plan.iter().zip(&records) {
+        if let Some(prior) = prior {
+            provenance
+                .prior_failure_reruns
+                .push(classify_prior_rerun(prior, rec));
+        }
+    }
+
+    Ok(CheckBatchReport {
+        batch: finalize(records),
+        provenance,
+    })
 }
 
 /// Execute a batch of `check` runs, optionally cycling through a deterministic strategy portfolio.
 ///
-/// When `portfolio` is `None`, delegates directly to [`execute_check_batch`].
-/// When `portfolio` is `Some(strategies)` and `num_seeds > 1`, seed 0 runs with
-/// `StrategyKind::Pct` to auto-calibrate `pct_horizon`, `conflict_sites`, and the
-/// concurrent step window, and remaining seeds `1..num_seeds` cycle across `strategies`
-/// while receiving all calibrations.
+/// When `portfolio` is `None`, behaves like [`execute_check_batch`]. When `portfolio` is
+/// `Some(strategies)` and `num_seeds > 1`, the first seed runs with `StrategyKind::Pct` and the
+/// remaining seeds cycle across `strategies`; every run is calibrated from the canonical
+/// `(CALIBRATION_SEED, Pct)` run (see [`execute_check_batch_report`]).
 pub fn execute_check_batch_portfolio(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
@@ -2717,123 +3161,17 @@ pub fn execute_check_batch_portfolio(
     keep_passing: usize,
     portfolio: Option<&[StrategyKind]>,
 ) -> Result<CheckBatchResult> {
-    let Some(strategies) = portfolio.filter(|s| !s.is_empty()) else {
-        return execute_check_batch(store, adapter, template_req, num_seeds, jobs, keep_passing);
-    };
-
-    if template_req.netns {
-        validate_netns_support()?;
-    }
-    let port_allocator = if template_req.port_isolation {
-        Some(PortRangeAllocator::new(
-            template_req.port_range_base,
-            template_req.port_range_size,
-        )?)
-    } else {
-        None
-    };
-
-    if num_seeds == 0 {
-        return Ok(finalize_batch_records_with_options(
-            store,
-            Vec::new(),
-            keep_passing,
-            template_req.debug,
-        ));
-    }
-
-    if num_seeds == 1 {
-        let mut req = template_req.clone();
-        req.strategy = strategies
-            .first()
-            .copied()
-            .unwrap_or(StrategyKind::Wakeup);
-        let rec = run_batch_item(store, adapter, &req, 0, None, port_allocator.as_ref())?.record;
-        return Ok(finalize_batch_records_with_options(
-            store,
-            vec![rec],
-            keep_passing,
-            template_req.debug,
-        ));
-    }
-
-    let seeds: Vec<u64> = (0..num_seeds)
-        .map(|i| template_req.seed.wrapping_add(i))
-        .collect();
-
-    let warm_pool = create_warm_pool_if_available(adapter, template_req, num_seeds, jobs)?;
-
-    let mut first_req = template_req.clone();
-    first_req.seed = seeds[0];
-    first_req.strategy = StrategyKind::Pct;
-    first_req.pass_fast = false;
-    let first_outcome = run_batch_item(
+    Ok(execute_check_batch_report(
         store,
         adapter,
-        &first_req,
-        0,
-        warm_pool.as_ref(),
-        port_allocator.as_ref(),
-    )?;
-    if matches!(
-        classify_outcome(&first_outcome.record),
-        OutcomeClass::HarnessError | OutcomeClass::TargetNotReached
-    ) {
-        return Ok(finalize_batch_records_with_options(
-            store,
-            vec![first_outcome.record],
-            keep_passing,
-            template_req.debug,
-        ));
-    }
-
-    let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_outcome.record);
-    let calibrated_sites =
-        calibrate_conflict_sites_from_outcome(store, template_req, &first_outcome);
-    let calibrated_first_concurrent = template_req
-        .first_concurrent_step
-        .or(first_outcome.first_concurrent_step);
-    let calibrated_last_concurrent = template_req
-        .last_concurrent_step
-        .or(first_outcome.last_concurrent_step);
-
-    let indexed_rest: Vec<(usize, u64)> = seeds
-        .iter()
-        .copied()
-        .enumerate()
-        .skip(1)
-        .collect();
-
-    let rest_records = run_items_with_jobs(indexed_rest, jobs, |(idx, seed)| {
-        let mut req = template_req.clone();
-        req.seed = seed;
-        req.strategy = strategies[(idx - 1) % strategies.len()];
-        req.pct_horizon = calibrated_horizon;
-        req.conflict_sites = calibrated_sites.clone();
-        req.first_concurrent_step = calibrated_first_concurrent;
-        req.last_concurrent_step = calibrated_last_concurrent;
-        req.pass_fast = template_req.pass_fast || !template_req.debug;
-        Ok(run_batch_item(
-            store,
-            adapter,
-            &req,
-            idx,
-            warm_pool.as_ref(),
-            port_allocator.as_ref(),
-        )?
-        .record)
-    })?;
-
-    let mut all = Vec::with_capacity(1 + rest_records.len());
-    all.push(first_outcome.record);
-    all.extend(rest_records);
-
-    Ok(finalize_batch_records_with_options(
-        store,
-        all,
+        template_req,
+        num_seeds,
+        jobs,
         keep_passing,
-        template_req.debug,
-    ))
+        portfolio,
+        &[],
+    )?
+    .batch)
 }
 
 /// Return unique `(seed, strategy)` pairs from prior product test failures (`OutcomeClass::TargetFailure`)
@@ -2844,6 +3182,20 @@ pub fn find_prior_failing_seed_strategies(
     target: &str,
     max_pairs: usize,
 ) -> Result<Vec<(u64, StrategyKind)>> {
+    Ok(find_prior_failing_runs(store, runtime, target, max_pairs)?
+        .into_iter()
+        .map(|p| (p.seed, p.strategy))
+        .collect())
+}
+
+/// Like [`find_prior_failing_seed_strategies`], but also returns the run id and event hash of the
+/// newest failing run of each pair, so a re-run can be compared against it.
+pub fn find_prior_failing_runs(
+    store: &RunStore,
+    runtime: RuntimeKind,
+    target: &str,
+    max_pairs: usize,
+) -> Result<Vec<PriorFailingRun>> {
     if max_pairs == 0 {
         return Ok(Vec::new());
     }
@@ -2866,7 +3218,12 @@ pub fn find_prior_failing_seed_strategies(
             continue;
         }
         if seen.insert((rec.seed, rec.strategy)) {
-            pairs.push((rec.seed, rec.strategy));
+            pairs.push(PriorFailingRun {
+                seed: rec.seed,
+                strategy: rec.strategy,
+                run_id: rec.run_id.clone(),
+                event_hash: rec.event_hash.clone(),
+            });
             if pairs.len() >= max_pairs {
                 break;
             }
@@ -2878,6 +3235,8 @@ pub fn find_prior_failing_seed_strategies(
 
 /// Execute a batch of `check` runs, prepending up to `num_seeds` prior `(seed, strategy)` pairs
 /// (with `no_cache = true`) before filling remaining slots with fresh non-duplicate `(seed, strategy)` pairs.
+/// See [`execute_check_batch_report`]; this wrapper has no prior run ids, so its re-runs cannot be
+/// compared against the prior schedules.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_check_batch_with_prior(
     store: &RunStore,
@@ -2889,216 +3248,26 @@ pub fn execute_check_batch_with_prior(
     portfolio: Option<&[StrategyKind]>,
     prior_seeds: &[(u64, StrategyKind)],
 ) -> Result<CheckBatchResult> {
-    if prior_seeds.is_empty() {
-        return execute_check_batch_portfolio(
-            store,
-            adapter,
-            template_req,
-            num_seeds,
-            jobs,
-            keep_passing,
-            portfolio,
-        );
-    }
-
-    if template_req.netns {
-        validate_netns_support()?;
-    }
-    let port_allocator = if template_req.port_isolation {
-        Some(PortRangeAllocator::new(
-            template_req.port_range_base,
-            template_req.port_range_size,
-        )?)
-    } else {
-        None
-    };
-
-    if num_seeds == 0 {
-        return Ok(finalize_batch_records_with_options(
-            store,
-            Vec::new(),
-            keep_passing,
-            template_req.debug,
-        ));
-    }
-
-    let total_target = num_seeds as usize;
-    let active_portfolio = portfolio.filter(|s| !s.is_empty());
-
-    let mut seen: HashSet<(u64, StrategyKind)> = HashSet::new();
-    let mut plan: Vec<(u64, StrategyKind, bool)> = Vec::with_capacity(total_target);
-
-    for &(seed, strategy) in prior_seeds {
-        if plan.len() >= total_target {
-            break;
-        }
-        if seen.insert((seed, strategy)) {
-            plan.push((seed, strategy, true));
-        }
-    }
-
-    let mut offset: u64 = 0;
-    while plan.len() < total_target {
-        let seed = template_req.seed.wrapping_add(offset);
-        let strategy = match active_portfolio {
-            Some(strategies) => {
-                if num_seeds == 1 {
-                    strategies[0]
-                } else if offset == 0 {
-                    StrategyKind::Pct
-                } else {
-                    strategies[((offset - 1) as usize) % strategies.len()]
-                }
-            }
-            None => template_req.strategy,
-        };
-        offset = offset.wrapping_add(1);
-        if seen.insert((seed, strategy)) {
-            plan.push((seed, strategy, false));
-        }
-    }
-
-    if plan.len() == 1 {
-        let (seed, strategy, is_prior) = plan[0];
-        let mut req = template_req.clone();
-        req.seed = seed;
-        req.strategy = strategy;
-        if is_prior {
-            req.no_cache = true;
-            req.pass_fast = false;
-        }
-        let rec = run_batch_item(store, adapter, &req, 0, None, port_allocator.as_ref())?.record;
-        return Ok(finalize_batch_records_with_options(
-            store,
-            vec![rec],
-            keep_passing,
-            template_req.debug,
-        ));
-    }
-
-    let warm_pool = create_warm_pool_if_available(adapter, template_req, num_seeds, jobs)?;
-    let should_calibrate = active_portfolio.is_some()
-        || plan.iter().any(|(_, s, _)| {
-            matches!(
-                s,
-                StrategyKind::Pct
-                    | StrategyKind::PctSync
-                    | StrategyKind::Conflict
-                    | StrategyKind::Guided
-            )
-        });
-
-    let records: Vec<RunRecord> = if should_calibrate {
-        let (first_seed, first_strategy, first_is_prior) = plan[0];
-        let mut first_req = template_req.clone();
-        first_req.seed = first_seed;
-        first_req.strategy = first_strategy;
-        first_req.pass_fast = false;
-        if first_is_prior {
-            first_req.no_cache = true;
-        }
-        let first_outcome = run_batch_item(
-            store,
-            adapter,
-            &first_req,
-            0,
-            warm_pool.as_ref(),
-            port_allocator.as_ref(),
-        )?;
-        if !first_is_prior
-            && matches!(
-                classify_outcome(&first_outcome.record),
-                OutcomeClass::HarnessError | OutcomeClass::TargetNotReached
-            )
-        {
-            return Ok(finalize_batch_records_with_options(
-                store,
-                vec![first_outcome.record],
-                keep_passing,
-                template_req.debug,
-            ));
-        }
-
-        let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_outcome.record);
-        let calibrated_sites = if active_portfolio.is_some()
-            || plan
-                .iter()
-                .any(|(_, s, _)| matches!(s, StrategyKind::Conflict | StrategyKind::Guided))
-        {
-            calibrate_conflict_sites_from_outcome(store, template_req, &first_outcome)
-        } else {
-            template_req.conflict_sites.clone()
-        };
-        let calibrated_first_concurrent = template_req
-            .first_concurrent_step
-            .or(first_outcome.first_concurrent_step);
-        let calibrated_last_concurrent = template_req
-            .last_concurrent_step
-            .or(first_outcome.last_concurrent_step);
-
-        let indexed_rest: Vec<(usize, (u64, StrategyKind, bool))> =
-            plan.into_iter().enumerate().skip(1).collect();
-        let rest_records =
-            run_items_with_jobs(indexed_rest, jobs, |(idx, (seed, strategy, is_prior))| {
-                let mut req = template_req.clone();
-                req.seed = seed;
-                req.strategy = strategy;
-                req.pct_horizon = calibrated_horizon;
-                req.conflict_sites = calibrated_sites.clone();
-                req.first_concurrent_step = calibrated_first_concurrent;
-                req.last_concurrent_step = calibrated_last_concurrent;
-                if is_prior {
-                    req.no_cache = true;
-                    req.pass_fast = false;
-                } else {
-                    req.pass_fast = template_req.pass_fast || !template_req.debug;
-                }
-                Ok(run_batch_item(
-                    store,
-                    adapter,
-                    &req,
-                    idx,
-                    warm_pool.as_ref(),
-                    port_allocator.as_ref(),
-                )?
-                .record)
-            })?;
-
-        let mut all = Vec::with_capacity(1 + rest_records.len());
-        all.push(first_outcome.record);
-        all.extend(rest_records);
-        all
-    } else {
-        let indexed: Vec<(usize, (u64, StrategyKind, bool))> =
-            plan.into_iter().enumerate().collect();
-        run_items_with_jobs(indexed, jobs, |(idx, (seed, strategy, is_prior))| {
-            let mut req = template_req.clone();
-            req.seed = seed;
-            req.strategy = strategy;
-            if is_prior {
-                req.no_cache = true;
-                req.pass_fast = false;
-            } else if idx > 0 || keep_passing == 0 {
-                req.pass_fast = template_req.pass_fast || !template_req.debug;
-            }
-            Ok(run_batch_item(
-                store,
-                adapter,
-                &req,
-                idx,
-                warm_pool.as_ref(),
-                port_allocator.as_ref(),
-            )?
-            .record)
-        })?
-    };
-
-    Ok(finalize_batch_records_with_options(
+    let prior_runs: Vec<PriorFailingRun> = prior_seeds
+        .iter()
+        .map(|&(seed, strategy)| PriorFailingRun {
+            seed,
+            strategy,
+            run_id: String::new(),
+            event_hash: String::new(),
+        })
+        .collect();
+    Ok(execute_check_batch_report(
         store,
-        records,
+        adapter,
+        template_req,
+        num_seeds,
+        jobs,
         keep_passing,
-        template_req.debug,
-    ))
+        portfolio,
+        &prior_runs,
+    )?
+    .batch)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -3400,6 +3569,98 @@ fi
         assert_eq!(fork_div.exit_code, 2);
     }
 
+    #[test]
+    fn verify_fork_prefix_and_conflict_sites_match_cloning_reference() {
+        fn ev(step: u64, tid: &str, kind: EventKind, loc: &str, res: &str) -> CanonicalEvent {
+            CanonicalEvent {
+                step,
+                t: step * 10,
+                tid: tid.to_string(),
+                kind,
+                op: "op".to_string(),
+                loc: loc.to_string(),
+                res: res.to_string(),
+                detail: format!("d{step}"),
+            }
+        }
+        // Pre-optimization implementations (clone both prefixes / clone String keys).
+        fn ref_verify(p: &[CanonicalEvent], a: &[CanonicalEvent], from: u64) -> Option<DivergenceInfo> {
+            let pp: Vec<CanonicalEvent> =
+                p.iter().filter(|e| e.step >= 1 && e.step <= from).cloned().collect();
+            let ap: Vec<CanonicalEvent> =
+                a.iter().filter(|e| e.step >= 1 && e.step <= from).cloned().collect();
+            crate::events::find_schedule_divergence(&pp, &ap).1
+        }
+        fn ref_sites(events: &[CanonicalEvent]) -> Vec<String> {
+            let mut sites: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for ev in events {
+                if !matches!(
+                    ev.kind,
+                    EventKind::MemRead
+                        | EventKind::MemWrite
+                        | EventKind::SyncTry
+                        | EventKind::SyncAcquire
+                        | EventKind::SyncBlock
+                        | EventKind::SyncRelease
+                ) || ev.tid.is_empty()
+                {
+                    continue;
+                }
+                for key in [&ev.res, &ev.loc] {
+                    if !key.is_empty() {
+                        sites.entry(key.clone()).or_default().insert(ev.tid.clone());
+                    }
+                }
+            }
+            sites.into_iter().filter_map(|(s, t)| (t.len() >= 2).then_some(s)).collect()
+        }
+
+        let base = vec![
+            ev(0, "T0", EventKind::RunStart, "", ""),
+            ev(1, "T1", EventKind::MemWrite, "A.java:1", "f:x"),
+            ev(2, "T2", EventKind::MemRead, "A.java:2", "f:x"),
+            ev(3, "T1", EventKind::SyncAcquire, "A.java:1", "lock:1"),
+            ev(4, "T2", EventKind::SyncBlock, "B.java:9", "lock:1"),
+            ev(5, "", EventKind::MemWrite, "A.java:2", "f:y"),
+            ev(6, "T2", EventKind::Step, "A.java:1", "f:y"),
+            ev(7, "T3", EventKind::MemWrite, "Z.java:1", "f:a"),
+            ev(8, "T1", EventKind::RunEnd, "", ""),
+        ];
+        let mut tid_changed = base.clone();
+        tid_changed[3].tid = "T9".to_string();
+        let mut detail_only = base.clone();
+        detail_only[2].detail = "ignored".to_string();
+        detail_only[2].t = 999;
+        let mut no_start = base.clone();
+        no_start.remove(0);
+        let variants = vec![
+            base.clone(),
+            tid_changed,
+            detail_only,
+            no_start,
+            base[..4].to_vec(),
+            base[..1].to_vec(),
+            Vec::new(),
+            base.iter().rev().cloned().collect(),
+        ];
+        for parent in &variants {
+            for child in &variants {
+                for from in [0, 1, 2, 3, 4, 7, 8, 100] {
+                    assert_eq!(
+                        verify_fork_prefix(parent, child, from),
+                        ref_verify(parent, child, from),
+                        "from={from}"
+                    );
+                }
+            }
+            assert_eq!(extract_conflict_sites(parent), ref_sites(parent));
+        }
+        assert_eq!(
+            extract_conflict_sites(&base),
+            vec!["f:x", "lock:1"]
+        );
+    }
+
     struct CrashBeforeEventsAdapter {
         write_worker_result: bool,
         use_stdout: bool,
@@ -3485,6 +3746,173 @@ exit 1
         assert_eq!(rec3.event_hash, compute_event_hash(b""));
         let msg3 = rec3.failure.as_ref().expect("failure info").message.as_str();
         assert!(msg3.contains("ImportError"), "unexpected msg3: {msg3}");
+    }
+
+    /// Writes `.worker_result.json` with the given status, then hangs past the wall timeout.
+    struct ResultThenHangAdapter {
+        status: &'static str,
+    }
+
+    impl WorkerAdapter for ResultThenHangAdapter {
+        fn build_command(
+            &self,
+            _req: &RunRequest,
+            _run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let failure = if self.status == "pass" {
+                "null"
+            } else {
+                r#"{"kind":"timeout","message":"max_steps exceeded (5000)","step":5001,"thread":"T1","location":null,"deadlock":null,"divergence":null}"#
+            };
+            let script = format!(
+                r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"{status}","exitCode":1,"steps":5001,"virtualTimeNs":0,"failure":{failure}}}
+EOF
+exec sleep 30
+"#,
+                status = self.status,
+            );
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script],
+                env: Vec::new(),
+                cwd: None,
+            })
+        }
+    }
+
+    #[test]
+    fn wall_timeout_prefers_failure_result_written_before_timeout() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let mut req = test_req(RunMode::Check, 0);
+        req.wall_timeout_ms = 1500;
+
+        let rec = execute_single_run(&store, &ResultThenHangAdapter { status: "timeout" }, &req).unwrap();
+        assert_eq!(rec.status, RunStatus::Timeout);
+        let failure = rec.failure.as_ref().expect("failure info");
+        assert_eq!(failure.kind, "timeout", "original abort kind kept: {failure:?}");
+        assert_eq!(failure.message, "max_steps exceeded (5000)");
+
+        // A pass followed by a hang is still a wall timeout.
+        let rec2 = execute_single_run(&store, &ResultThenHangAdapter { status: "pass" }, &test_req_with_wall(1)).unwrap();
+        assert_eq!(rec2.status, RunStatus::Timeout);
+        assert_eq!(rec2.failure.as_ref().expect("failure info").kind, "wall_timeout");
+    }
+
+    fn test_req_with_wall(seed: u64) -> RunRequest {
+        let mut req = test_req(RunMode::Check, seed);
+        req.wall_timeout_ms = 1500;
+        req
+    }
+
+    /// Prints JVM CDS noise plus `last_line` on stderr, sleeps, then exits with `code`, writing no result.
+    struct ExitWithoutResultAdapter {
+        sleep: &'static str,
+        code: i32,
+        last_line: &'static str,
+    }
+
+    impl WorkerAdapter for ExitWithoutResultAdapter {
+        fn build_command(
+            &self,
+            _req: &RunRequest,
+            _run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let script = format!(
+                "echo 'Java HotSpot(TM) 64-Bit Server VM warning: Sharing is only supported for boot loader \
+                 classes because bootstrap classpath has been appended' >&2\n\
+                 echo '{last}' >&2\n\
+                 echo 'Picked up JAVA_TOOL_OPTIONS: -Xmx1g' >&2\n\
+                 sleep {sleep}\n\
+                 exit {code}\n",
+                last = self.last_line,
+                sleep = self.sleep,
+                code = self.code,
+            );
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script],
+                env: Vec::new(),
+                cwd: None,
+            })
+        }
+    }
+
+    #[test]
+    fn wall_timeout_watchdog_exit_137_without_result_is_wall_timeout() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let mut req = test_req(RunMode::Check, 0);
+        req.wall_timeout_ms = 2_000;
+        req.no_cache = true;
+        // Exits 137 at ~the limit (the in-JVM watchdog: >= 95% of it), inside the CLI's kill grace
+        // (2000 + 250 ms). Real time is unavoidable here: the classification is about elapsed wall time.
+        let adapter = ExitWithoutResultAdapter { sleep: "1.95", code: 137, last_line: "still discovering" };
+        let rec = execute_single_run(&store, &adapter, &req).unwrap();
+        assert_eq!(rec.status, RunStatus::Timeout, "{:?}", rec.failure);
+        let failure = rec.failure.as_ref().expect("failure info");
+        assert_eq!(failure.kind, "wall_timeout");
+        assert_eq!(
+            failure.message,
+            "worker exceeded wall-clock timeout of 2000ms (killed by the in-process watchdog); \
+             raise --wall-timeout or see stderr.log"
+        );
+        assert_eq!(classify_outcome(&rec), OutcomeClass::EnvironmentFailure);
+    }
+
+    #[test]
+    fn wall_timeout_not_claimed_for_early_exit_137_and_jvm_noise_is_skipped() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let mut req = test_req(RunMode::Check, 0);
+        req.wall_timeout_ms = 30_000;
+        req.no_cache = true;
+        let adapter = ExitWithoutResultAdapter { sleep: "0", code: 137, last_line: "boom: real error" };
+        let rec = execute_single_run(&store, &adapter, &req).unwrap();
+        let failure = rec.failure.as_ref().expect("failure info");
+        assert_ne!(failure.kind, "wall_timeout", "{failure:?}");
+        assert!(failure.message.contains("boom: real error"), "{}", failure.message);
+        assert!(!failure.message.contains("Sharing is only supported"), "{}", failure.message);
+        assert!(!failure.message.contains("Picked up JAVA_TOOL_OPTIONS"), "{}", failure.message);
+    }
+
+    #[test]
+    fn wall_timeout_watchdog_classification_and_grace() {
+        assert!(is_watchdog_wall_timeout_exit(Some(137), 120_000, 120_000));
+        assert!(is_watchdog_wall_timeout_exit(Some(137), 114_000, 120_000), "95% of the limit");
+        assert!(is_watchdog_wall_timeout_exit(None, 121_000, 120_000), "signal kill");
+        assert!(!is_watchdog_wall_timeout_exit(Some(137), 113_000, 120_000), "early 137 is not a timeout");
+        assert!(!is_watchdog_wall_timeout_exit(Some(1), 125_000, 120_000), "ordinary exit code");
+        assert!(!is_watchdog_wall_timeout_exit(Some(137), 125_000, 0));
+        assert_eq!(watchdog_kill_grace_ms(150), 250);
+        assert_eq!(watchdog_kill_grace_ms(45_000), 2_250);
+        assert_eq!(watchdog_kill_grace_ms(120_000), 5_000);
+        // The agent's flush budget (limit/25 in 200..=2000 ms) always fits inside the grace.
+        for limit in [100u64, 1_000, 5_000, 45_000, 120_000, 3_600_000] {
+            let agent_budget = (limit / 25).clamp(200, 2_000);
+            assert!(agent_budget < watchdog_kill_grace_ms(limit), "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn wall_timeout_log_tail_skips_jvm_noise_lines() {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("stderr.log");
+        fs::write(
+            &p,
+            "OpenJDK 64-Bit Server VM warning: Sharing is only supported for boot loader classes because \
+             bootstrap classpath has been appended\nWARNING: A Java agent has been loaded dynamically (x)\n",
+        )
+        .unwrap();
+        assert_eq!(read_log_tail(&p), "", "all-noise tail is empty");
+        fs::write(&p, "Picked up JAVA_TOOL_OPTIONS: -Xss1m\nreal: failure\n").unwrap();
+        assert_eq!(read_log_tail(&p), "real: failure");
     }
 
     #[test]
@@ -3701,8 +4129,9 @@ cat > "$run_dir/events.jsonl" <<EOF
 {{"step":6,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"step_only.py:40","res":"step_res","detail":""}}
 {{"step":7,"t":0,"tid":"T1","kind":"STEP","op":"line","loc":"step_only.py:40","res":"step_res","detail":""}}
 EOF
+printf 'RWSCHED-fake' > "$run_dir/schedule.bin"
 cat > "$run_dir/.worker_result.json" <<EOF
-{{"status":"pass","exitCode":0,"steps":{steps},"virtualTimeNs":0,"failure":null}}
+{{"status":"pass","exitCode":0,"steps":{steps},"virtualTimeNs":0,"failure":null,"targetReached":true}}
 EOF
 "#
             );
@@ -3951,8 +4380,9 @@ cat > "$run_dir/events.jsonl" <<EOF
 {"step":1,"t":0,"tid":"T0","kind":"MEM_READ","op":"read","loc":"app.py:5","res":"x","detail":""}
 {"step":2,"t":0,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"app.py:5","res":"x","detail":""}
 EOF
+printf 'RWSCHED-fake' > "$run_dir/schedule.bin"
 cat > "$run_dir/.worker_result.json" <<EOF
-{"status":"pass","exitCode":0,"steps":7,"virtualTimeNs":123,"failure":null}
+{"status":"pass","exitCode":0,"steps":7,"virtualTimeNs":123,"failure":null,"targetReached":true}
 EOF
 "#,
                     "unmanaged_event" => r#"
@@ -3962,8 +4392,9 @@ cat > "$run_dir/events.jsonl" <<EOF
 {"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
 {"step":1,"t":0,"tid":"T0","kind":"UNMANAGED","op":"thread","loc":"","res":"","detail":"raw"}
 EOF
+printf 'RWSCHED-fake' > "$run_dir/schedule.bin"
 cat > "$run_dir/.worker_result.json" <<EOF
-{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null,"targetReached":true}
 EOF
 "#,
                     "external_io_event" => r#"
@@ -3973,8 +4404,9 @@ cat > "$run_dir/events.jsonl" <<EOF
 {"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
 {"step":1,"t":0,"tid":"T0","kind":"EXTERNAL_IO","op":"socket","loc":"","res":"","detail":"io"}
 EOF
+printf 'RWSCHED-fake' > "$run_dir/schedule.bin"
 cat > "$run_dir/.worker_result.json" <<EOF
-{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null,"targetReached":true}
 EOF
 "#,
                     "fail_run" => r#"
@@ -4624,7 +5056,7 @@ EOF
     }
 
     #[test]
-    fn step_cost_ns_recognizes_timing_margin_failure_kind() {
+    fn step_cost_ns_keeps_failure_kind_and_tags_suspected_step_cost() {
         struct FixedFailureAdapter {
             status: &'static str,
             kind: &'static str,
@@ -4675,7 +5107,11 @@ EOF
         with_cost.no_cache = true;
         with_cost.perturbations.step_cost_ns = Some(1_000_000);
 
-        // assertion under step_cost_ns -> timing_margin
+        let step_cost_tag =
+            |r: &RunRecord| (r.perturbation_induced, r.perturbation_kind.clone());
+        let suspected = (Some(true), Some("step_cost".to_string()));
+
+        // assertion under step_cost_ns -> original kind kept, suspicion tagged
         let assertion_rec = execute_single_run(
             &store,
             &FixedFailureAdapter {
@@ -4689,10 +5125,36 @@ EOF
         .unwrap();
         assert_eq!(
             assertion_rec.failure.as_ref().map(|f| f.kind.as_str()),
-            Some("timing_margin")
+            Some("assertion")
         );
+        assert_eq!(step_cost_tag(&assertion_rec), suspected);
 
-        // virtual timeout under step_cost_ns -> timing_margin
+        // step-budget exhaustion under step_cost_ns is never a timing margin (typed and legacy)
+        for (kind, message) in [
+            ("step_budget_exhausted", "max_steps exceeded (100)"),
+            ("timeout", "max_steps exceeded (100)"),
+        ] {
+            let budget_rec = execute_single_run(
+                &store,
+                &FixedFailureAdapter {
+                    status: "timeout",
+                    kind,
+                    message,
+                    omit_failure: false,
+                },
+                &with_cost,
+            )
+            .unwrap();
+            assert_eq!(budget_rec.failure.as_ref().map(|f| f.kind.as_str()), Some(kind));
+            assert_eq!(budget_rec.perturbation_induced, None, "{kind}");
+            assert_eq!(
+                classify_outcome(&budget_rec),
+                OutcomeClass::StepBudgetExhausted,
+                "{kind}"
+            );
+        }
+
+        // virtual timeout under step_cost_ns -> original kind kept, suspicion tagged
         let timeout_rec = execute_single_run(
             &store,
             &FixedFailureAdapter {
@@ -4706,10 +5168,11 @@ EOF
         .unwrap();
         assert_eq!(
             timeout_rec.failure.as_ref().map(|f| f.kind.as_str()),
-            Some("timing_margin")
+            Some("timeout")
         );
+        assert_eq!(step_cost_tag(&timeout_rec), suspected);
 
-        // virtual timeout with failure: null under step_cost_ns -> synthesized timing_margin
+        // virtual timeout with failure: null under step_cost_ns -> no synthesized kind, tagged
         let timeout_null_rec = execute_single_run(
             &store,
             &FixedFailureAdapter {
@@ -4721,12 +5184,10 @@ EOF
             &with_cost,
         )
         .unwrap();
-        assert_eq!(
-            timeout_null_rec.failure.as_ref().map(|f| f.kind.as_str()),
-            Some("timing_margin")
-        );
+        assert_eq!(timeout_null_rec.failure.as_ref().map(|f| f.kind.as_str()), None);
+        assert_eq!(step_cost_tag(&timeout_null_rec), suspected);
 
-        // exception mentioning TimeoutException under step_cost_ns -> timing_margin
+        // exception mentioning TimeoutException under step_cost_ns -> kind kept, tagged
         let exc_rec = execute_single_run(
             &store,
             &FixedFailureAdapter {
@@ -4740,10 +5201,11 @@ EOF
         .unwrap();
         assert_eq!(
             exc_rec.failure.as_ref().map(|f| f.kind.as_str()),
-            Some("timing_margin")
+            Some("exception")
         );
+        assert_eq!(step_cost_tag(&exc_rec), suspected);
 
-        // deadlock under step_cost_ns -> NOT timing_margin
+        // deadlock under step_cost_ns -> not tagged
         let deadlock_rec = execute_single_run(
             &store,
             &FixedFailureAdapter {
@@ -4759,6 +5221,7 @@ EOF
             deadlock_rec.failure.as_ref().map(|f| f.kind.as_str()),
             Some("deadlock")
         );
+        assert_eq!(deadlock_rec.perturbation_induced, None);
 
         // assertion when step_cost_ns is None -> stays assertion
         let mut without_cost = test_req(RunMode::Check, 2);
@@ -4778,6 +5241,7 @@ EOF
             plain_rec.failure.as_ref().map(|f| f.kind.as_str()),
             Some("assertion")
         );
+        assert_eq!(plain_rec.perturbation_induced, None);
     }
 
     #[test]
@@ -4802,8 +5266,9 @@ cp "$cfg" "$run_dir/captured_cfg.json"
 cat > "$run_dir/events.jsonl" <<EOF
 {"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
 EOF
+printf 'RWSCHED-fake' > "$run_dir/schedule.bin"
 cat > "$run_dir/.worker_result.json" <<EOF
-{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null,"targetReached":true}
 EOF
 "#;
                 Ok(WorkerCommand {
@@ -4840,7 +5305,7 @@ EOF
             base_run_id_for_req(&base_req),
             base_run_id_for_req(&forced_req)
         );
-        let (cache_info, cached_outcome) = check_result_cache(&store, &forced_req).unwrap();
+        let (cache_info, cached_outcome) = check_result_cache(&store, &forced_req, "").unwrap();
         assert!(cache_info.is_none());
         assert!(cached_outcome.is_none());
 
@@ -4864,9 +5329,294 @@ EOF
             let mut r = base_req.clone();
             mutate(&mut r);
             assert_ne!(base_run_id_for_req(&base_req), base_run_id_for_req(&r));
-            let (ci, co) = check_result_cache(&store, &r).unwrap();
+            let (ci, co) = check_result_cache(&store, &r, "").unwrap();
             assert!(ci.is_none());
             assert!(co.is_none());
+        }
+    }
+
+    /// Fake worker for cache-policy tests: a clean, fully-evidenced pass with events and schedule.
+    struct CachePolicyAdapter {
+        calls: std::sync::atomic::AtomicUsize,
+        env: Vec<(String, String)>,
+        script: String,
+    }
+
+    const CACHE_TEST_EVENTS: &str = concat!(
+        r#"{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}"#,
+        "\n",
+        r#"{"step":1,"t":0,"tid":"T0","kind":"MEM_READ","op":"read","loc":"app.py:5","res":"x","detail":""}"#,
+        "\n",
+    );
+    const CACHE_TEST_RESULT: &str = r#"{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null,"targetReached":true,"targetEntry":true,"validCompletion":true}"#;
+
+    /// Shell worker writing `events` (if any), `schedule.bin` (if `schedule`) and `result`.
+    fn cache_test_script(events: Option<&str>, schedule: bool, result: &str) -> String {
+        let mut s = String::from(
+            r#"cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+"#,
+        );
+        if let Some(ev) = events {
+            s.push_str(&format!("cat > \"$run_dir/events.jsonl\" <<'EOF'\n{ev}EOF\n"));
+        }
+        if schedule {
+            s.push_str("printf 'RWSCHED-fake' > \"$run_dir/schedule.bin\"\n");
+        }
+        s.push_str(&format!(
+            "cat > \"$run_dir/.worker_result.json\" <<'EOF'\n{result}\nEOF\n"
+        ));
+        s
+    }
+
+    impl CachePolicyAdapter {
+        fn new(env: &[(&str, &str)]) -> Self {
+            Self::with_script(
+                env,
+                cache_test_script(Some(CACHE_TEST_EVENTS), true, CACHE_TEST_RESULT),
+            )
+        }
+        fn with_script(env: &[(&str, &str)], script: String) -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                env: env
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                script,
+            }
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl WorkerAdapter for CachePolicyAdapter {
+        fn build_command(
+            &self,
+            _req: &RunRequest,
+            _run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), self.script.clone()],
+                env: self.env.clone(),
+                cwd: None,
+            })
+        }
+
+        fn launch_fingerprint(&self, _req: &RunRequest) -> String {
+            worker_command_fingerprint(
+                &WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: Vec::new(),
+                    env: self.env.clone(),
+                    cwd: None,
+                },
+                &[],
+            )
+        }
+    }
+
+    #[test]
+    fn cache_host_pass_does_not_satisfy_different_execution_policy() {
+        let _no_cache_guard = lock_clear_no_cache();
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = CachePolicyAdapter::new(&[]);
+
+        let host = test_req(RunMode::Check, 0);
+        assert!(!execute_single_run_detailed(&store, &adapter, &host).unwrap().cache_hit);
+        assert!(execute_single_run_detailed(&store, &adapter, &host).unwrap().cache_hit);
+        assert_eq!(adapter.calls(), 1);
+
+        // --netns cannot run off Linux, so assert at the lookup that the host pass is not offered.
+        let mut netns = host.clone();
+        netns.netns = true;
+        assert!(check_result_cache(&store, &netns, "").unwrap().1.is_none(), "netns");
+
+        let variants: Vec<(&str, Box<dyn Fn(&mut RunRequest)>)> = vec![
+            ("port_isolation", Box::new(|r: &mut RunRequest| r.port_isolation = true)),
+            (
+                "port_range_base",
+                Box::new(|r: &mut RunRequest| r.port_range_base = Some(31_000)),
+            ),
+            (
+                "port_range_size",
+                Box::new(|r: &mut RunRequest| r.port_range_size = Some(64)),
+            ),
+            ("wall_timeout_ms", Box::new(|r: &mut RunRequest| r.wall_timeout_ms = 12_345)),
+            ("unmanaged_block_ms", Box::new(|r: &mut RunRequest| r.unmanaged_block_ms = 7)),
+            ("pass_fast", Box::new(|r: &mut RunRequest| r.pass_fast = true)),
+            (
+                "snapshot",
+                Box::new(|r: &mut RunRequest| {
+                    r.snapshot.mode = crate::snapshot::SnapshotMode::Turbo
+                }),
+            ),
+        ];
+        for (label, mutate) in variants {
+            let mut r = host.clone();
+            mutate(&mut r);
+            let before = adapter.calls();
+            let out = execute_single_run_detailed(&store, &adapter, &r).unwrap();
+            assert!(!out.cache_hit, "{label}: host pass must not satisfy a different policy");
+            assert_eq!(adapter.calls(), before + 1, "{label}: worker must be launched");
+        }
+
+        // A different launch environment (same inputs_hash) must launch the worker too.
+        let env_adapter = CachePolicyAdapter::new(&[("FOO", "1")]);
+        let out = execute_single_run_detailed(&store, &env_adapter, &host).unwrap();
+        assert!(!out.cache_hit, "env: host pass must not satisfy a different launch env");
+        assert_eq!(env_adapter.calls(), 1);
+        assert!(execute_single_run_detailed(&store, &env_adapter, &host).unwrap().cache_hit);
+        assert_eq!(
+            worker_command_fingerprint(
+                &WorkerCommand {
+                    program: "p".into(),
+                    args: vec![],
+                    env: vec![("A".into(), "1".into()), ("A".into(), "2".into())],
+                    cwd: None,
+                },
+                &[],
+            ),
+            worker_command_fingerprint(
+                &WorkerCommand {
+                    program: "p".into(),
+                    args: vec![],
+                    env: vec![("A".into(), "2".into())],
+                    cwd: None,
+                },
+                &[],
+            ),
+            "later env duplicates win"
+        );
+    }
+
+    #[test]
+    fn cache_hit_materializes_verified_owned_artifacts_or_misses() {
+        let _no_cache_guard = lock_clear_no_cache();
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let cache = ResultCache::for_store_dir(store.root());
+        let adapter = CachePolicyAdapter::new(&[]);
+        let req = test_req(RunMode::Check, 0);
+
+        let src = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!src.cache_hit);
+        // Retention deletes passing source runs: a hit must not depend on them.
+        store.delete_run(&src.record.run_id).unwrap();
+
+        let hit = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(hit.cache_hit);
+        assert_eq!(adapter.calls(), 1);
+        assert_eq!(hit.record.replayable, Some(true));
+        let (_, hit_dir) = store.resolve_run(&hit.record.run_id).unwrap();
+        let events = fs::read(hit_dir.join("events.jsonl")).unwrap();
+        assert_eq!(events, CACHE_TEST_EVENTS.as_bytes());
+        assert_eq!(compute_event_hash(&events), hit.record.event_hash);
+        assert_eq!(fs::read(hit_dir.join("schedule.bin")).unwrap(), b"RWSCHED-fake");
+
+        // A hit owns copies: editing its files does not touch the cache objects.
+        fs::write(hit_dir.join("schedule.bin"), b"edited").unwrap();
+        let again = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(again.cache_hit);
+        let (_, again_dir) = store.resolve_run(&again.record.run_id).unwrap();
+        assert_eq!(fs::read(again_dir.join("schedule.bin")).unwrap(), b"RWSCHED-fake");
+
+        // Corrupt or missing objects are a miss: the worker runs again and re-admits.
+        let key = check_result_cache(&store, &req, &adapter.launch_fingerprint(&req))
+            .unwrap()
+            .0
+            .unwrap()
+            .1;
+        let entry = cache.get(&key).unwrap();
+        let events_obj = cache.object_path(entry.events_object.as_deref().unwrap());
+        fs::write(&events_obj, b"tampered\n").unwrap();
+        let before = adapter.calls();
+        let miss = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!miss.cache_hit, "corrupt events object must not be served");
+        assert_eq!(adapter.calls(), before + 1);
+        fs::remove_file(cache.object_path(&entry.schedule_object)).unwrap();
+        let miss2 = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!miss2.cache_hit, "missing schedule object must not be served");
+        assert!(execute_single_run_detailed(&store, &adapter, &req).unwrap().cache_hit);
+    }
+
+    #[test]
+    fn cache_admission_requires_affirmative_evidence() {
+        let _no_cache_guard = lock_clear_no_cache();
+        let pass_fast_result = r#"{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"eventCount":2,"eventHash":"sha256:0000000000000000000000000000000000000000000000000000000000000000","failure":null,"targetReached":true,"targetEntry":true,"validCompletion":true}"#;
+        let cases: Vec<(&str, String, bool, bool)> = vec![
+            // (label, script, pass_fast, expect_cached)
+            (
+                "no target receipt",
+                cache_test_script(
+                    Some(CACHE_TEST_EVENTS),
+                    true,
+                    r#"{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}"#,
+                ),
+                false,
+                false,
+            ),
+            (
+                "no schedule.bin",
+                cache_test_script(Some(CACHE_TEST_EVENTS), false, CACHE_TEST_RESULT),
+                false,
+                false,
+            ),
+            (
+                "unmanaged threads observed",
+                cache_test_script(
+                    Some(CACHE_TEST_EVENTS),
+                    true,
+                    r#"{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null,"targetReached":true,"unmanagedThreadsObserved":1}"#,
+                ),
+                false,
+                false,
+            ),
+            (
+                "pass-fast without completion receipt",
+                cache_test_script(
+                    None,
+                    true,
+                    &pass_fast_result.replace(r#","validCompletion":true"#, ""),
+                ),
+                true,
+                false,
+            ),
+            (
+                "pass-fast with receipts",
+                cache_test_script(None, true, pass_fast_result),
+                true,
+                true,
+            ),
+            (
+                "full evidence",
+                cache_test_script(Some(CACHE_TEST_EVENTS), true, CACHE_TEST_RESULT),
+                false,
+                true,
+            ),
+        ];
+        for (label, script, pass_fast, expect_cached) in cases {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().join("runs"));
+            let adapter = CachePolicyAdapter::with_script(&[], script);
+            let mut req = test_req(RunMode::Check, 1);
+            req.pass_fast = pass_fast;
+            let first = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+            assert_eq!(first.record.status, RunStatus::Pass, "{label}");
+            let second = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+            assert_eq!(second.cache_hit, expect_cached, "{label}");
+            if expect_cached {
+                let (_, d) = store.resolve_run(&second.record.run_id).unwrap();
+                assert!(d.join("schedule.bin").is_file(), "{label}");
+                // A pass-fast hit carries exactly what a cold pass-fast pass leaves: no events.
+                assert_eq!(d.join("events.jsonl").is_file(), !pass_fast, "{label}");
+            }
         }
     }
 
@@ -5227,6 +5977,7 @@ cfg="$REWIND_CONFIG"
 run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
 seed=$(sed -n 's/.*"seed": *\([0-9]*\).*/\1/p' "$cfg")
 printf '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}\n' > "$run_dir/events.jsonl"
+printf 'RWSCHED-fake' > "$run_dir/schedule.bin"
 if [ "$seed" = "1" ]; then
   cat > "$run_dir/.worker_result.json" <<EOF
 {"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"targetReached":false,"targetName":"mod::missing","failure":null}
@@ -5637,6 +6388,24 @@ exit 1
             Some(15)
         );
 
+        // An explicit prefix is checked, not passed through: past the fork step, reaching the
+        // forced step, or past the parent schedule length is rejected.
+        below_req.snapshot.turbo_prefix_until_step = Some(21);
+        let err = prepare_run(&store, &below_req).err().unwrap().to_string();
+        assert!(err.contains("past the fork step 20"), "{err}");
+        below_req.snapshot.turbo_prefix_until_step = Some(15);
+        below_req.forced_step = Some(15);
+        let err = prepare_run(&store, &below_req).err().unwrap().to_string();
+        assert!(err.contains("reaches the forced step 15"), "{err}");
+        below_req.forced_step = None;
+        crate::schedule::Schedule::new(0, Vec::new())
+            .write_to_file(&parent_dir.join("schedule.bin"))
+            .unwrap();
+        let err = prepare_run(&store, &below_req).err().unwrap().to_string();
+        assert!(err.contains("exceeds the parent schedule length 0"), "{err}");
+        fs::remove_file(parent_dir.join("schedule.bin")).unwrap();
+        below_req.snapshot.turbo_prefix_until_step = Some(15);
+
         // End-to-end execute_single_run writes "turboPrefixUntilStep" into .worker_config.json.
         struct InspectConfigAdapter;
         impl WorkerAdapter for InspectConfigAdapter {
@@ -5718,87 +6487,30 @@ EOF
         let dir = tempdir().unwrap();
         let store = RunStore::new(dir.path().join("runs"));
 
-        // Verify runner integration rejects missing CRIU/JDK cleanly before spawning.
-        let mut criu_req = test_req(RunMode::Check, 0);
-        criu_req.snapshot = crate::snapshot::SnapshotRunConfig {
-            mode: crate::snapshot::SnapshotMode::Criu,
-            // Ensure even if a VM runtime is installed on the host, Linux JDK resolution fails cleanly
-            // without spawning any child process or requiring root/VM tools.
-            jdk_vendor: Some("nonexistent-criu-vendor".to_string()),
-            ..Default::default()
-        };
-        let criu_adapter = PanicIfSpawnedAdapter {
-            called: AtomicBool::new(false),
-        };
-        let criu_err = execute_single_run(&store, &criu_adapter, &criu_req).unwrap_err();
-        assert!(criu_adapter.called.load(Ordering::SeqCst));
-        let criu_msg = criu_err.to_string();
-        assert!(!criu_msg.is_empty(), "expected non-empty CRIU validation error");
-
-        // Verify VmSnapshotBackend::prepare_command_with and runner VM mode validate cleanly.
-        struct NoToolsProber;
-        impl crate::snapshot::CapabilityProber for NoToolsProber {
-            fn probe_tool(&self, binary: &str) -> crate::snapshot::ToolProbeStatus {
-                crate::snapshot::ToolProbeStatus {
-                    name: binary.to_string(),
-                    available: false,
-                    path: None,
-                    version: None,
-                    license: None,
-                    note: None,
-                }
-            }
-            fn list_lima_instances(&self) -> Vec<String> {
-                Vec::new()
-            }
-            fn probe_cow_fs(&self, _path: &Path) -> bool {
-                false
-            }
+        // criu and vm are not implemented: both refuse before a run dir is allocated or the
+        // adapter builds a command, whatever tools the host has (previously vm ran the worker on
+        // the host with REWIND_VM_HYPERVISOR set, and criu on Linux ran it unchanged).
+        for (mode, needle) in [
+            (crate::snapshot::SnapshotMode::Criu, "--snapshot-mode criu is not implemented"),
+            (crate::snapshot::SnapshotMode::Vm, "--snapshot-mode vm is not implemented"),
+        ] {
+            let mut req = test_req(RunMode::Check, 0);
+            req.snapshot = crate::snapshot::SnapshotRunConfig {
+                mode,
+                ..Default::default()
+            };
+            let adapter = PanicIfSpawnedAdapter {
+                called: AtomicBool::new(false),
+            };
+            let err = execute_single_run(&store, &adapter, &req).unwrap_err().to_string();
+            assert!(err.contains(needle), "{err}");
+            assert!(!adapter.called.load(Ordering::SeqCst), "{mode} must not build a command");
+            assert!(prepare_run(&store, &req).is_err());
         }
-        let vm_spec = crate::snapshot::SnapshotCommandSpec {
-            program: "java".to_string(),
-            args: vec!["-version".to_string()],
-            env: Vec::new(),
-            cwd: None,
-        };
-        let vm_err = crate::snapshot::VmSnapshotBackend
-            .prepare_command_with(
-                &vm_spec,
-                dir.path(),
-                &crate::snapshot::SnapshotRunConfig {
-                    mode: crate::snapshot::SnapshotMode::Vm,
-                    ..Default::default()
-                },
-                dir.path(),
-                &NoToolsProber,
-                std::env::consts::OS,
-                crate::jdk_toolchain::JdkArch::host_default(),
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(
-            vm_err.contains("snapshot-doctor"),
-            "expected snapshot-doctor guidance in VM error, got: {vm_err}"
-        );
-
-        let mut vm_req = test_req(RunMode::Check, 0);
-        vm_req.snapshot = crate::snapshot::SnapshotRunConfig {
-            mode: crate::snapshot::SnapshotMode::Vm,
-            ..Default::default()
-        };
-        let vm_adapter = PanicIfSpawnedAdapter {
-            called: AtomicBool::new(false),
-        };
-        let vm_run_res = execute_single_run(&store, &vm_adapter, &vm_req);
-        // When no hypervisor is installed on host, execute_single_run fails cleanly before spawn;
-        // if a hypervisor IS installed on host, it rewrites env and fails only with exit 99 (no panic).
-        match vm_run_res {
-            Err(e) => assert!(
-                e.to_string().contains("snapshot-doctor"),
-                "unexpected VM error: {e}"
-            ),
-            Ok(rec) => assert_ne!(rec.exit_code, 0),
-        }
+        let allocated = fs::read_dir(dir.path().join("runs"))
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(allocated, 0, "refused snapshot modes must not allocate run dirs");
     }
 
     #[test]
@@ -5921,6 +6633,319 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         .unwrap();
         assert_eq!(batch4.records.len(), 3);
         assert_eq!(adapter4.calls.load(Ordering::Relaxed), 3);
+    }
+
+    /// Fake worker whose schedule (event hash) and verdict are a pure function of
+    /// `(seed, strategy, pctHorizon, conflictSites, first/lastConcurrentStep)`. It reports
+    /// `10 + seed` steps, so a calibration taken from any run other than the canonical seed-0 run
+    /// yields a different `pctHorizon`, and it fails iff `seed % 3 == 1` and `pctHorizon == 10`.
+    #[derive(Default)]
+    struct Ux07Adapter {
+        force_pass: Mutex<HashSet<u64>>,
+        harness_error: Mutex<HashSet<u64>>,
+        salt: Mutex<HashSet<u64>>,
+        calls: Mutex<Vec<(u64, StrategyKind, Option<u64>, bool)>>,
+    }
+
+    impl WorkerAdapter for Ux07Adapter {
+        fn build_command(
+            &self,
+            req: &RunRequest,
+            _run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((req.seed, req.strategy, req.pct_horizon, req.pass_fast));
+            if self.harness_error.lock().unwrap().contains(&req.seed) {
+                return Ok(WorkerCommand {
+                    program: "/nonexistent/rewind-ux07-worker".to_string(),
+                    args: Vec::new(),
+                    env: Vec::new(),
+                    cwd: None,
+                });
+            }
+            let salt = if self.salt.lock().unwrap().contains(&req.seed) { "salted" } else { "" };
+            let key = format!(
+                "{}|{}|{:?}|{}|{:?}|{:?}|{}",
+                req.seed,
+                req.strategy,
+                req.pct_horizon,
+                req.conflict_sites.join(","),
+                req.first_concurrent_step,
+                req.last_concurrent_step,
+                salt
+            );
+            let fail = req.seed % 3 == 1
+                && req.pct_horizon == Some(10)
+                && !self.force_pass.lock().unwrap().contains(&req.seed);
+            let steps = 10 + req.seed;
+            let (result, code) = if fail {
+                (
+                    format!(
+                        r#"{{"status":"fail","exitCode":1,"steps":{steps},"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"lost update","step":2,"thread":"T1","location":null,"deadlock":null,"divergence":null}}}}"#
+                    ),
+                    1,
+                )
+            } else {
+                (
+                    format!(
+                        r#"{{"status":"pass","exitCode":0,"steps":{steps},"virtualTimeNs":0,"failure":null}}"#
+                    ),
+                    0,
+                )
+            };
+            let script = format!(
+                r#"run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$REWIND_CONFIG")
+cat > "$run_dir/events.jsonl" <<'EOF'
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":0,"tid":"T0","kind":"MEM_READ","op":"read","loc":"c.py:1","res":"counter","detail":""}}
+{{"step":2,"t":0,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"c.py:1","res":"counter","detail":"{key}"}}
+EOF
+cat > "$run_dir/.worker_result.json" <<'EOF'
+{result}
+EOF
+exit {code}
+"#
+            );
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script],
+                env: Vec::new(),
+                cwd: None,
+            })
+        }
+    }
+
+    fn ux07_hashes(batch: &CheckBatchResult) -> BTreeMap<(u64, String), String> {
+        batch
+            .records
+            .iter()
+            .map(|r| ((r.seed, r.strategy.to_string()), r.event_hash.clone()))
+            .collect()
+    }
+
+    fn ux07_failing_seeds(batch: &CheckBatchResult) -> Vec<u64> {
+        batch.failed_runs.iter().map(|r| r.seed).collect()
+    }
+
+    #[test]
+    fn ux07_fresh_batch_from_seed_zero_keeps_seed_zero_as_the_counted_calibration_run() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = Ux07Adapter::default();
+        let req = test_req(RunMode::Check, 0);
+
+        let report =
+            execute_check_batch_report(&store, &adapter, &req, 8, Some(2), 8, None, &[]).unwrap();
+        assert_eq!(report.batch.records.len(), 8);
+        assert_eq!(ux07_failing_seeds(&report.batch), vec![1, 4, 7]);
+        // Exactly the schedules of the pre-fix driver: seed 0 uncalibrated and not pass-fast,
+        // every other seed calibrated from it (pctHorizon = 10) and pass-fast; one run per seed.
+        let mut calls = adapter.calls.lock().unwrap().clone();
+        calls.sort_by_key(|c| c.0);
+        let expected: Vec<(u64, StrategyKind, Option<u64>, bool)> = (0..8)
+            .map(|s| {
+                if s == 0 {
+                    (0, StrategyKind::Pct, None, false)
+                } else {
+                    (s, StrategyKind::Pct, Some(10), true)
+                }
+            })
+            .collect();
+        assert_eq!(calls, expected);
+        assert_eq!(store.list_runs(None, None, 0).unwrap().len(), 8);
+
+        assert_eq!(report.provenance.calibration_runs.len(), 1);
+        let cal = &report.provenance.calibration_runs[0];
+        assert!(!cal.auxiliary);
+        assert_eq!((cal.seed, cal.strategy), (0, StrategyKind::Pct));
+        assert_eq!(cal.calibration.pct_horizon, Some(10));
+        assert!(cal.aborted_reason.is_none());
+        let seed0 = report.batch.records.iter().find(|r| r.seed == 0).unwrap();
+        assert_eq!(cal.run_id, seed0.run_id);
+        assert!(report.provenance.prior_failure_reruns.is_empty());
+
+        // The effective calibration is recorded in run.json (and absent for the calibration run).
+        assert!(seed0.perturbations.calibration.is_empty());
+        let seed3 = report.batch.records.iter().find(|r| r.seed == 3).unwrap();
+        let (_, seed3_dir) = store.resolve_run(&seed3.run_id).unwrap();
+        let run_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(seed3_dir.join("run.json")).unwrap())
+                .unwrap();
+        assert_eq!(run_json["calibration"]["pctHorizon"], 10);
+        assert_eq!(run_json["calibration"]["firstConcurrentStep"], 2);
+        assert_eq!(run_json["calibration"]["lastConcurrentStep"], 2);
+        assert_eq!(run_json["inputsHash"], req.inputs_hash);
+    }
+
+    #[test]
+    fn ux07_consecutive_identical_batches_give_identical_schedules_and_prior_failures_fail_again() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = Ux07Adapter::default();
+        let req = test_req(RunMode::Check, 0);
+
+        let first =
+            execute_check_batch_report(&store, &adapter, &req, 8, Some(2), 8, None, &[]).unwrap();
+        assert_eq!(ux07_failing_seeds(&first.batch), vec![1, 4, 7]);
+
+        let prior = find_prior_failing_runs(&store, RuntimeKind::Python, "x.py::test_fn", 8).unwrap();
+        assert_eq!(prior.len(), 3);
+        let second =
+            execute_check_batch_report(&store, &adapter, &req, 8, Some(2), 8, None, &prior)
+                .unwrap();
+        assert_eq!(second.batch.records.len(), 8);
+        assert_eq!(ux07_failing_seeds(&second.batch), vec![1, 4, 7]);
+        assert_eq!(ux07_hashes(&first.batch), ux07_hashes(&second.batch));
+
+        let reruns = &second.provenance.prior_failure_reruns;
+        assert_eq!(reruns.len(), 3);
+        for rerun in reruns {
+            assert_eq!(rerun.outcome, PriorRerunOutcome::FailedAgainSameSchedule, "{rerun:?}");
+            let original = first.batch.failed_runs.iter().find(|r| r.seed == rerun.seed).unwrap();
+            assert_eq!(rerun.prior_run_id, original.run_id);
+            assert_eq!(rerun.prior_event_hash, original.event_hash);
+            assert_eq!(rerun.new_event_hash, original.event_hash);
+            assert_ne!(rerun.new_run_id, original.run_id);
+        }
+    }
+
+    #[test]
+    fn ux07_seed_outcome_is_independent_of_batch_start_and_size() {
+        let dir0 = tempdir().unwrap();
+        let store0 = RunStore::new(dir0.path().join("runs"));
+        let reference = execute_check_batch_report(
+            &store0,
+            &Ux07Adapter::default(),
+            &test_req(RunMode::Check, 0),
+            8,
+            Some(2),
+            8,
+            None,
+            &[],
+        )
+        .unwrap();
+        let reference_hashes = ux07_hashes(&reference.batch);
+
+        // `--seed 4 --seeds 1`: calibrated from an auxiliary seed-0 run, reproduces seed 4's failure.
+        let dir1 = tempdir().unwrap();
+        let store1 = RunStore::new(dir1.path().join("runs"));
+        let single = execute_check_batch_report(
+            &store1,
+            &Ux07Adapter::default(),
+            &test_req(RunMode::Check, 4),
+            1,
+            Some(1),
+            1,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(single.batch.records.len(), 1);
+        assert_eq!(single.batch.records[0].seed, 4);
+        assert_eq!(ux07_failing_seeds(&single.batch), vec![4]);
+        assert_eq!(
+            single.batch.records[0].event_hash,
+            reference_hashes[&(4, "pct".to_string())]
+        );
+        assert_eq!(single.provenance.calibration_runs.len(), 1);
+        assert!(single.provenance.calibration_runs[0].auxiliary);
+
+        // A batch starting at seed 4: same schedule per seed, auxiliary calibration not counted.
+        let dir2 = tempdir().unwrap();
+        let store2 = RunStore::new(dir2.path().join("runs"));
+        let shifted = execute_check_batch_report(
+            &store2,
+            &Ux07Adapter::default(),
+            &test_req(RunMode::Check, 4),
+            4,
+            Some(2),
+            4,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(shifted.batch.records.len(), 4);
+        assert_eq!(shifted.batch.outcome_breakdown().valid_runs(), 4);
+        assert_eq!(ux07_failing_seeds(&shifted.batch), vec![4, 7]);
+        for (pair, hash) in ux07_hashes(&shifted.batch) {
+            assert_eq!(hash, reference_hashes[&pair], "seed {pair:?}");
+        }
+        let cal = &shifted.provenance.calibration_runs[0];
+        assert!(cal.auxiliary);
+        assert_eq!((cal.seed, cal.strategy), (0, StrategyKind::Pct));
+        assert!(shifted.batch.records.iter().all(|r| r.run_id != cal.run_id && r.seed != 0));
+        assert!(store2.resolve_run(&cal.run_id).is_ok(), "auxiliary run is kept in the store");
+    }
+
+    #[test]
+    fn ux07_prior_failure_reruns_report_passed_invalid_and_changed_schedules_honestly() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = Ux07Adapter::default();
+        let req = test_req(RunMode::Check, 0);
+
+        let first =
+            execute_check_batch_report(&store, &adapter, &req, 11, Some(2), 11, None, &[]).unwrap();
+        assert_eq!(ux07_failing_seeds(&first.batch), vec![1, 4, 7, 10]);
+
+        adapter.salt.lock().unwrap().insert(1);
+        adapter.force_pass.lock().unwrap().insert(4);
+        adapter.harness_error.lock().unwrap().insert(7);
+        let prior = find_prior_failing_runs(&store, RuntimeKind::Python, "x.py::test_fn", 11).unwrap();
+        let second =
+            execute_check_batch_report(&store, &adapter, &req, 11, Some(2), 11, None, &prior)
+                .unwrap();
+        let outcomes: BTreeMap<u64, PriorRerunOutcome> = second
+            .provenance
+            .prior_failure_reruns
+            .iter()
+            .map(|r| (r.seed, r.outcome))
+            .collect();
+        assert_eq!(
+            outcomes,
+            BTreeMap::from([
+                (1, PriorRerunOutcome::FailedAgainDifferentSchedule),
+                (4, PriorRerunOutcome::Passed),
+                (7, PriorRerunOutcome::Invalid),
+                (10, PriorRerunOutcome::FailedAgainSameSchedule),
+            ])
+        );
+        let invalid = second
+            .provenance
+            .prior_failure_reruns
+            .iter()
+            .find(|r| r.seed == 7)
+            .unwrap();
+        assert_eq!(invalid.new_outcome_class, OutcomeClass::HarnessError);
+
+        // A harness-error calibration run stops a batch without prior pairs, and says why,
+        // both when the calibration run is requested and when it is auxiliary.
+        for start in [0, 5] {
+            let dir_h = tempdir().unwrap();
+            let store_h = RunStore::new(dir_h.path().join("runs"));
+            let broken = Ux07Adapter::default();
+            broken.harness_error.lock().unwrap().insert(0);
+            let report = execute_check_batch_report(
+                &store_h,
+                &broken,
+                &test_req(RunMode::Check, start),
+                4,
+                Some(1),
+                4,
+                None,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(report.batch.records.len(), 1);
+            assert_eq!(broken.calls.lock().unwrap().len(), 1);
+            let cal = &report.provenance.calibration_runs[0];
+            assert_eq!(cal.auxiliary, start != 0);
+            assert_eq!(cal.outcome_class, OutcomeClass::HarnessError);
+            assert!(cal.aborted_reason.as_deref().is_some_and(|r| r.contains("HarnessError")));
+        }
     }
 
     #[test]
@@ -6193,6 +7218,7 @@ cfg="$REWIND_CONFIG"
 run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
 seed=$(sed -n 's/.*"seed": *\([0-9]*\).*/\1/p' "$cfg")
 printf '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}\n' > "$run_dir/events.jsonl"
+printf 'RWSCHED-fake' > "$run_dir/schedule.bin"
 if [ "$seed" = "0" ]; then
   cat > "$run_dir/.worker_result.json" <<EOF
 {"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null,"targetEntry":true,"assertionEntry":true,"causalBoundaryReached":true,"validCompletion":true,"faultTelemetry":{"configured":true,"targetCallReached":true,"faultMatched":true,"faultInjected":true,"matchedRules":["r1"],"observedCalls":["rpc.Call"]}}
@@ -6385,6 +7411,33 @@ fi
         assert_eq!(normalize_run_env_defaults(&req).1, "America/Los_Angeles");
         req.timezone = "Europe/Paris".into();
         assert_eq!(normalize_run_env_defaults(&req).1, "Europe/Paris");
+    }
+
+    #[test]
+    fn tz_locale_chaos_reach_worker_config_record_and_cache_key() {
+        use crate::prng::perturbation_caps::{chaos_locale_for_seed, chaos_timezone_for_seed};
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let mut req = test_req(RunMode::Check, 4);
+        req.runtime = RuntimeKind::Jvm;
+        req.perturbations.tz_chaos = true;
+        req.perturbations.locale_chaos = true;
+        let prepared = prepare_run(&store, &req).unwrap();
+        assert_eq!(prepared.timezone, chaos_timezone_for_seed(4));
+        assert_eq!(prepared.worker_config.timezone, chaos_timezone_for_seed(4));
+        assert_eq!(prepared.worker_config.locale, chaos_locale_for_seed(4));
+        assert_ne!(prepared.timezone, DEFAULT_TIMEZONE);
+
+        let key = |r: &RunRequest| check_result_cache(&store, r, "").unwrap().0.unwrap().1;
+        let mut pinned = req.clone();
+        pinned.timezone = "Europe/Paris".into();
+        assert_ne!(key(&req), key(&pinned), "effective zone must be part of the cache key");
+        let mut off = req.clone();
+        off.perturbations.tz_chaos = false;
+        off.perturbations.locale_chaos = false;
+        let prepared_off = prepare_run(&store, &off).unwrap();
+        assert_eq!(prepared_off.timezone, DEFAULT_TIMEZONE);
+        assert_eq!(prepared_off.locale, DEFAULT_LOCALE);
     }
 
     #[test]

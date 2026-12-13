@@ -8,6 +8,8 @@ public class RewindThread extends Thread {
     private volatile boolean virtualThread = false;
     private volatile boolean internalJvmBypass = false;
     private volatile boolean exiting = false;
+    /** Thread-body frames active on this thread (outermost run() plus nested overrides); owner thread only. */
+    private int bodyFrameDepth = 0;
     private String callLoc = "";
 
     public RewindThread() {
@@ -74,6 +76,16 @@ public class RewindThread extends Thread {
         return exiting;
     }
 
+    void enterBodyFrame() {
+        bodyFrameDepth++;
+    }
+
+    void exitBodyFrame() {
+        if (bodyFrameDepth > 0 && --bodyFrameDepth == 0) {
+            markExiting();
+        }
+    }
+
     @Override
     public void start() {
         if (internalJvmBypass) {
@@ -102,9 +114,17 @@ public class RewindThread extends Thread {
 
     @Override
     public void run() {
+        if (Thread.currentThread() != this || bodyFrameDepth > 0) {
+            // Not this thread's outermost body frame: a subclass override's super.run(), or a plain synchronous
+            // call on some other Thread object. Behave exactly like Thread.run(): no hooks, exceptions propagate.
+            super.run();
+            return;
+        }
         boolean active = RewindScheduler.isActive() && !internalJvmBypass;
         if (active) {
             RewindHooks.onThreadBodyEnter();
+        } else {
+            enterBodyFrame();
         }
         try {
             super.run();
@@ -129,6 +149,8 @@ public class RewindThread extends Thread {
             markExiting();
             if (!internalJvmBypass && (active || RewindScheduler.isActive())) {
                 RewindHooks.onThreadBodyExit();
+            } else {
+                exitBodyFrame();
             }
         }
     }

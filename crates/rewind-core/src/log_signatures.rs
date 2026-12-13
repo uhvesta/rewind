@@ -345,11 +345,14 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
     let socket_timeout = lower.contains("sockettimeoutexception");
     if (!socket_timeout || repository)
         && (contains_http_status_code(&lower)
+            // A bare "Could not resolve <coordinate>" is not a network error: Gradle prints it
+            // for a coordinate that does not exist too. Require a status, a failed GET/HEAD or a
+            // DNS failure.
             || contains_any_ascii_ci(
                 &lower,
                 &[
-                    "could not resolve",
                     "could not get 'http",
+                    "could not head 'http",
                     "unknownhostexception",
                 ],
             )
@@ -406,11 +409,20 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             matched_text: truncate_line(line),
             source: source.to_string(),
             remediation: "A socket bind failed because the port or address is already in use (EADDRINUSE / BindException). Use ephemeral port 0, isolate workers, or scan for leaked/hardcoded ports.".to_string(),
-            next_commands: vec![
-                format!("rewind scan --dir {proj}"),
-                "rewind check --detect-port-leaks".to_string(),
-                format!("rewind why-failed --dir {proj}"),
-            ],
+            next_commands: {
+                // `--detect-port-leaks` needs a target: only offered when the failing test is known.
+                let leak_check = source.strip_prefix("test:").map(|target| {
+                    if target.contains("::") {
+                        format!("rewind check --runtime python --detect-port-leaks --seeds 50 -- {target}")
+                    } else {
+                        format!("rewind check --runtime jvm --junit --detect-port-leaks --seeds 50 -- {target}")
+                    }
+                });
+                let mut cmds = vec![format!("rewind scan --dir {proj}")];
+                cmds.extend(leak_check);
+                cmds.push(format!("rewind why-failed --dir {proj}"));
+                cmds
+            },
         });
     }
 
@@ -639,7 +651,6 @@ mod tests {
             "Could not GET 'https://repo.example/a.pom'. Received status code 502 from server: Bad Gateway",
             "Received status code 503 from server: Service Unavailable",
             "HTTP 504 Gateway Timeout while fetching dependency",
-            "Could not resolve com.example:lib:1.2.3.",
             "Could not GET repo.maven.apache.org: java.net.SocketTimeoutException: Connection timed out",
             "java.net.UnknownHostException: repo.maven.apache.org",
         ];
@@ -651,6 +662,19 @@ mod tests {
             assert!(matches[0]
                 .next_commands
                 .contains(&"./gradlew --offline".to_string()));
+        }
+
+        // A coordinate that does not exist is not a network failure.
+        for text in [
+            "Could not resolve com.example:lib:1.2.3.",
+            "> Could not resolve all files for configuration ':compileClasspath'.",
+            "   > Could not find com.example:does-not-exist:1.2.3.",
+        ] {
+            let m = classify_failure_signatures(&[("build.log", text)], &proj());
+            assert!(
+                m.iter().all(|s| s.id != "dependency_resolve_http_error"),
+                "misclassified as HTTP error: {text}"
+            );
         }
 
         // Ensure unrelated numbers like 502 in assertions do not trigger HTTP 502.
@@ -899,16 +923,25 @@ mod tests {
                 .next_commands
                 .iter()
                 .any(|c| c.contains("rewind scan")));
-            assert!(matches[0]
+            // No known failing test: no target-less `rewind check --detect-port-leaks`.
+            assert!(!matches[0]
                 .next_commands
                 .iter()
-                .any(|c| c.contains("rewind check --detect-port-leaks")));
+                .any(|c| c.contains("--detect-port-leaks")));
             assert!(matches[0]
                 .next_commands
                 .iter()
                 .any(|c| c.contains("rewind why-failed")));
             assert!(is_environment_failure_signature(&matches[0].id));
         }
+
+        // A failing test source gives the port-leak check its target.
+        let with_test = classify_failure_signatures(
+            &[("test:injtest.PortATest#bindsFixedPort", "java.net.BindException: Address already in use")],
+            &proj(),
+        );
+        assert!(with_test[0].next_commands.iter().any(|c| c
+            == "rewind check --runtime jvm --junit --detect-port-leaks --seeds 50 -- injtest.PortATest#bindsFixedPort"));
 
         // Unrelated socket/bind text without collision indicators must not match.
         let non_bind = classify_failure_signatures(

@@ -478,6 +478,7 @@ class ChaosAndHermeticityTest {
         cfg.detectSubprocess = true;
 
         long orphanPid = -1L;
+        final boolean[] aliveAfterEnd = {false};
         RewindScheduler sched = RewindScheduler.startSession(cfg);
         Throwable err = null;
         RewindScheduler.SessionResult res;
@@ -501,7 +502,9 @@ class ChaosAndHermeticityTest {
                 res = sched.endSession(err);
             } finally {
                 if (orphanPid > 0) {
-                    ProcessHandle.of(orphanPid).ifPresent(ProcessHandle::destroyForcibly);
+                    final long pid = orphanPid;
+                    aliveAfterEnd[0] = ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+                    ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
                 }
             }
         }
@@ -510,12 +513,32 @@ class ChaosAndHermeticityTest {
         assertEquals(1, res.exitCode);
         assertNotNull(res.failure);
         assertEquals("external_io", res.failure.kind);
-        assertFalse(ProcessHandle.of(orphanPid).map(ProcessHandle::isAlive).orElse(false),
-                "Orphaned grandchild must be destroyed by endSession()");
-
+        // The orphan (re-parented, its shell exited) is no longer a descendant of this JVM, so A2:WARM-11 lets
+        // the group scan kill it only when this JVM leads a dedicated process group (the CLI's fresh and warm
+        // workers). Under a shared group (Gradle test worker) it must be reported but left running.
+        long selfPid = ProcessHandle.current().pid();
+        boolean dedicated = psPgid(selfPid) == selfPid;
+        final String orphanRes = "pid=" + orphanPid;
         List<EventLog.CanonicalEvent> events = EventLog.readAll(cfg.runDir.resolve("events.jsonl"));
         assertTrue(events.stream().anyMatch(e ->
-                e.kind == EventLog.EventKind.EXTERNAL_IO && "subprocess.orphan".equals(e.op)));
+                e.kind == EventLog.EventKind.EXTERNAL_IO && "subprocess.orphan".equals(e.op)
+                        && orphanRes.equals(e.res)));
+        if (dedicated) {
+            assertFalse(aliveAfterEnd[0], "Orphan in a dedicated process group must be destroyed by endSession()");
+        } else {
+            assertTrue(aliveAfterEnd[0], "Orphan of unproven ownership in a shared group must NOT be killed");
+            assertTrue(res.failure.message.contains("not killed"), res.failure.message);
+        }
+    }
+
+    static long psPgid(long pid) throws IOException, InterruptedException {
+        Process p = new ProcessBuilder("ps", "-o", "pgid=", "-p", Long.toString(pid)).start();
+        String out;
+        try (InputStream in = p.getInputStream()) {
+            out = new String(in.readAllBytes(), StandardCharsets.UTF_8).trim();
+        }
+        p.waitFor(5, TimeUnit.SECONDS);
+        return Long.parseLong(out);
     }
 
     @Test
