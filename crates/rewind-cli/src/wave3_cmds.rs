@@ -505,13 +505,15 @@ pub struct InstallPytestArgs {
     pub status: bool,
 
     /// Profiling tier (`tier0`, `tier1`, `tier2`); install only.
-    #[arg(long, default_value = "tier0", value_name = "TIER", conflicts_with_all = ["uninstall", "status"])]
+    #[arg(long, default_value = "tier0", value_name = "TIER", value_parser = PYTEST_PROFILE_TIERS, conflicts_with_all = ["uninstall", "status"])]
     pub profile_tier: String,
 
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
 }
+
+const PYTEST_PROFILE_TIERS: [&str; 3] = ["tier0", "tier1", "tier2"];
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -592,12 +594,24 @@ _rewind_record_failure = _rewind_install_always_on()
 try:
     import pytest as _rewind_pytest
 
-    @_rewind_pytest.hookimpl(hookwrapper=True)
-    def pytest_runtest_makereport(item, call):
+    def _rewind_always_on_makereport(item, call):
         outcome = yield
         rep = outcome.get_result()
         if _rewind_record_failure is not None and rep.failed:
             _rewind_record_failure(item, call, rep)
+
+    # A uniquely named hookimpl bound via `specname` never rebinds (and so never silently
+    # replaces) a `pytest_runtest_makereport` this conftest defines before or after this block.
+    try:
+        pytest_runtest_makereport_rewind_always_on = _rewind_pytest.hookimpl(
+            hookwrapper=True, specname="pytest_runtest_makereport"
+        )(_rewind_always_on_makereport)
+    except TypeError:
+        # pluggy < 1.1 has no `specname`: claim the plain hook name only if it is still free.
+        if "pytest_runtest_makereport" not in globals():
+            pytest_runtest_makereport = _rewind_pytest.hookimpl(hookwrapper=True)(
+                _rewind_always_on_makereport
+            )
 except Exception:
     pass
 {PYTEST_END_MARKER}
@@ -678,6 +692,9 @@ pub fn install_pytest_always_on(
     project_dir: &Path,
     profile_tier: &str,
 ) -> Result<PytestInstallResult> {
+    if !PYTEST_PROFILE_TIERS.contains(&profile_tier) {
+        bail!("invalid profile tier {profile_tier:?}; expected one of tier0, tier1, tier2");
+    }
     let previous = pytest_install_status(project_dir)?;
     let conftest_path = project_dir.join("conftest.py");
     let metadata_path = project_dir.join(".rewind").join("pytest_always_on.json");
@@ -1528,6 +1545,82 @@ mod tests {
     use super::*;
     use rewind_core::capsule_v2::CapsuleV2;
     use tempfile::tempdir;
+
+    const PYTEST_HOOK_CHECK_PY: &str = r#"
+import ast, sys, types
+src = open(sys.argv[1]).read()
+ast.parse(src)
+def run(accepts_specname):
+    fake = types.ModuleType("pytest")
+    def hookimpl(hookwrapper=False, tryfirst=False, trylast=False, optionalhook=False, **kw):
+        if kw and not accepts_specname:
+            raise TypeError("unexpected keyword argument")
+        def mark(fn):
+            fn.rewind_opts = dict(hookwrapper=hookwrapper, **kw)
+            return fn
+        return mark
+    fake.hookimpl = hookimpl
+    sys.modules["pytest"] = fake
+    ns = {"__name__": "conftest"}
+    exec(compile(src, "conftest.py", "exec"), ns)
+    return ns
+ns = run(True)
+assert ns["pytest_runtest_makereport"].__name__ == "pytest_runtest_makereport", "user hook shadowed"
+assert ns["pytest_runtest_makereport_rewind_always_on"].rewind_opts["specname"] == "pytest_runtest_makereport"
+ns = run(False)
+assert ns["pytest_runtest_makereport"].__name__ == "pytest_runtest_makereport", "user hook shadowed (old pluggy)"
+assert "pytest_runtest_makereport_rewind_always_on" not in ns
+print("ok")
+"#;
+
+    #[test]
+    fn install_pytest_always_on_keeps_existing_makereport_hook_and_validates_tier() {
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        let conftest = root.join("conftest.py");
+        let user = "import pytest\n\n\n@pytest.hookimpl(hookwrapper=True)\ndef pytest_runtest_makereport(item, call):\n    yield\n";
+        fs::write(&conftest, user).expect("write conftest");
+
+        let res = install_pytest_always_on(root, "tier1").expect("install");
+        assert_eq!(res.action, "installed");
+        let content = fs::read_to_string(&conftest).expect("read conftest");
+        assert!(content.starts_with(user), "user code must stay untouched");
+        assert_eq!(content.matches("def pytest_runtest_makereport(").count(), 1);
+        assert!(content.contains("pytest_runtest_makereport_rewind_always_on = "));
+        assert!(content.contains("specname=\"pytest_runtest_makereport\""));
+        assert_eq!(install_pytest_always_on(root, "tier1").expect("reinstall").action, "noop");
+
+        // The managed block parses and, with a stand-in `pytest` module (new and old pluggy
+        // hookimpl signatures), leaves the user's hook bound under its own name.
+        match Command::new("python3")
+            .args(["-I", "-c", PYTEST_HOOK_CHECK_PY])
+            .arg(&conftest)
+            .output()
+        {
+            Ok(out) => assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ok"),
+                "python check failed: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(err) => eprintln!("python3 not available, skipping execution check: {err}"),
+        }
+
+        // Unknown tiers are rejected before anything is written.
+        let err = install_pytest_always_on(root, "tier9").unwrap_err();
+        assert!(err.to_string().contains("invalid profile tier"));
+        assert_eq!(fs::read_to_string(&conftest).expect("read"), content);
+        {
+            use clap::Parser;
+            #[derive(Parser, Debug)]
+            struct PytestCli {
+                #[command(flatten)]
+                args: InstallPytestArgs,
+            }
+            assert!(PytestCli::try_parse_from(["x", "--always-on", "--profile-tier", "tier9"]).is_err());
+            assert!(PytestCli::try_parse_from(["x", "--always-on", "--profile-tier", "tier2"]).is_ok());
+        }
+    }
 
     #[test]
     fn install_pytest_install_status_reinstall_and_uninstall_preserve_user_conftest() {
