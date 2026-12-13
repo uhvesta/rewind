@@ -820,7 +820,7 @@ echo "[check 8] rewind-io-tracer.jar FileSystemProvider check..."
 INPUT_FILE="$WORK_IO_DIR/tracer-input.txt"
 printf 'rewind-multi-jdk-io-tracer-smoke\n' > "$INPUT_FILE"
 IO_MANIFEST="$SMOKE_WORK_DIR/io-manifest.json"
-rm -f "$IO_MANIFEST"
+rm -f "$IO_MANIFEST" "$SMOKE_WORK_DIR"/io-manifest-pid*.json "$SMOKE_WORK_DIR"/io-manifest.*.json
 
 "$JAVA_BIN" \
   -Xbootclasspath/a:"$TRACER_JAR" \
@@ -830,8 +830,17 @@ rm -f "$IO_MANIFEST"
   -cp "$CLASSES_DIR" \
   smoke.IoSmokeTarget "$INPUT_FILE"
 
-[[ -f "$IO_MANIFEST" ]] || fail "Missing IO manifest: $IO_MANIFEST"
-python3 - "$IO_MANIFEST" "$INPUT_FILE" <<'PY'
+RESOLVED_IO_MANIFEST="$IO_MANIFEST"
+if [[ ! -f "$RESOLVED_IO_MANIFEST" ]]; then
+  for cand in "$SMOKE_WORK_DIR"/io-manifest-pid*.json "$SMOKE_WORK_DIR"/io-manifest.*.json; do
+    if [[ -f "$cand" ]]; then
+      RESOLVED_IO_MANIFEST="$cand"
+      break
+    fi
+  done
+fi
+[[ -f "$RESOLVED_IO_MANIFEST" ]] || fail "Missing IO manifest: $IO_MANIFEST (or per-PID sibling)"
+python3 - "$RESOLVED_IO_MANIFEST" "$INPUT_FILE" <<'PY'
 import json, os, sys
 manifest_path, input_file = sys.argv[1], sys.argv[2]
 with open(manifest_path, "r", encoding="utf-8") as f:
