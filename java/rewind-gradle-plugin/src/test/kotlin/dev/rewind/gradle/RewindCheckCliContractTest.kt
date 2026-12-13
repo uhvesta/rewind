@@ -207,6 +207,7 @@ class RewindCheckCliContractTest {
         val fakeRewindBin = writeFakeRewindjvm(
             projectDir,
             """
+            if [ "${'$'}1" = "--version" ]; then echo "rewindjvm fake"; exit 0; fi
             for a in "$@"; do last="${'$'}a"; done
             printf '%s\n' "${'$'}last" >> "${targetsFile.absolutePath}"
             echo '{"status":"pass"}'

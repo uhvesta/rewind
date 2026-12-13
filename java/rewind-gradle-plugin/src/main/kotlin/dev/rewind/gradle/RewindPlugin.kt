@@ -667,6 +667,14 @@ abstract class RewindPlugin @Inject constructor(
             agentJar.set(project.layout.file(agentJarProvider))
             rewindBinary.set(propRewindBinary ?: ext.rewindBinary.get())
             seeds.set(localOrGradleProperty(project, "rewind.seeds")?.toIntOrNull() ?: ext.seeds.get())
+            // -Prewind.jobs > rewind { jobs } > Gradle --max-workers (the CLI default is every CPU).
+            val propJobs = localOrGradleProperty(project, "rewind.jobs")?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+            val maxWorkerCount = project.gradle.startParameter.maxWorkerCount
+            jobs.set(
+                project.providers.provider {
+                    propJobs ?: ext.jobs.orNull?.takeIf { it > 0 } ?: maxWorkerCount
+                }
+            )
             strategy.set(localOrGradleProperty(project, "rewind.strategy") ?: ext.strategy.get())
             depth.set(localOrGradleProperty(project, "rewind.depth")?.toIntOrNull() ?: ext.depth.get())
             maxSteps.set(localOrGradleProperty(project, "rewind.maxSteps")?.toLongOrNull() ?: ext.maxSteps.get())

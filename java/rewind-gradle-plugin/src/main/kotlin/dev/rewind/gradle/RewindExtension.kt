@@ -60,6 +60,8 @@ internal data class RewindEffectiveSettings(
  */
 abstract class RewindExtension @Inject constructor(objects: ObjectFactory) {
     val seeds: Property<Int> = objects.property(Int::class.java).convention(50)
+    /** Parallel `rewindjvm check` worker JVMs (`--jobs`); unset = Gradle's `--max-workers`. */
+    val jobs: Property<Int> = objects.property(Int::class.java)
     val strategy: Property<String> = objects.property(String::class.java).convention("pct")
     val depth: Property<Int> = objects.property(Int::class.java).convention(3)
     val maxSteps: Property<Long> = objects.property(Long::class.java).convention(100_000L)

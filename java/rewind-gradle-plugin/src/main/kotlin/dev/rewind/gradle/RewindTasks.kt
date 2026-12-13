@@ -39,6 +39,10 @@ abstract class RewindCheckTask : DefaultTask() {
     @get:Input
     abstract val seeds: Property<Int>
 
+    /** `rewindjvm check --jobs` (parallel worker JVMs); does not change results, so not an input. */
+    @get:Internal
+    abstract val jobs: Property<Int>
+
     @get:Input
     abstract val strategy: Property<String>
 
@@ -141,6 +145,7 @@ abstract class RewindCheckTask : DefaultTask() {
     @TaskAction
     fun runCheck() {
         val bin = RewindTaskSupport.resolveRewindBinary(rewindBinary.get(), projectRootDir.get().asFile)
+        RewindTaskSupport.logResolvedBinary(bin, logger)
         val cpEntries = (testClassesDirs.files + testClasspath.files)
             .filter { it.exists() }
             .joinToString(File.pathSeparator) { it.absolutePath }
@@ -179,6 +184,8 @@ abstract class RewindCheckTask : DefaultTask() {
         if (effectiveSeed != null) {
             baseCmd.addAll(listOf("--seed", effectiveSeed.toString()))
         }
+        // Without --jobs the CLI starts one worker JVM per CPU; follow Gradle's --max-workers instead.
+        jobs.orNull?.takeIf { it > 0 }?.let { baseCmd.addAll(listOf("--jobs", it.toString())) }
         if (debug.get()) baseCmd.add("--debug")
         if (keepPassing.get()) baseCmd.addAll(listOf("--keep-passing", "1"))
         if (collectionShuffle.getOrElse(false)) baseCmd.add("--collection-shuffle")
@@ -2289,6 +2296,43 @@ internal object RewindTaskSupport {
         }
         return if (isWindows) "gradle.bat" else "gradle"
     }
+    /** The plugin's own version (generated resource; null when built without it, e.g. by Bazel). */
+    val pluginVersion: String? by lazy {
+        RewindTaskSupport::class.java.getResource("/dev/rewind/gradle/rewind-plugin-version.txt")
+            ?.readText()?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private val SEMVER = Regex("""\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]*)?""")
+
+    /**
+     * Logs which binary rewindCheck drives and its `--version`; warns (does not fail) when that
+     * version differs from the plugin's, since a stale `rewindjvm` first on PATH is used silently.
+     */
+    fun logResolvedBinary(bin: String, logger: org.gradle.api.logging.Logger) {
+        val versionLine = runCatching {
+            val proc = ProcessBuilder(bin, "--version").redirectErrorStream(true).start()
+            proc.outputStream.close()
+            val out = java.util.concurrent.CompletableFuture.supplyAsync {
+                proc.inputStream.bufferedReader().readText()
+            }
+            if (!proc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
+                null
+            } else {
+                out.get(5, java.util.concurrent.TimeUnit.SECONDS).lines().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+            }
+        }.getOrNull()
+        logger.lifecycle("[rewind] rewindjvm binary: $bin (${versionLine ?: "version unknown"})")
+        val binaryVersion = versionLine?.let { SEMVER.find(it)?.value }
+        val ours = pluginVersion
+        if (binaryVersion != null && ours != null && binaryVersion != ours) {
+            logger.warn(
+                "[rewind] WARNING: $bin is version $binaryVersion, which differs from the rewind Gradle plugin " +
+                    "($ours); set -Prewind.rewindBinary=<path> to the matching rewindjvm."
+            )
+        }
+    }
+
     fun resolveRewindBinary(configured: String, rootDir: File): String {
         val explicit = File(configured)
         if (explicit.isFile && explicit.canExecute()) {

@@ -561,6 +561,7 @@ class RewindPluginTest {
             writeText(
                 """
                 #!/usr/bin/env sh
+                if [ "${'$'}1" = "--version" ]; then echo "rewindjvm fake"; exit 0; fi
                 printf '%s\n' "$*" >> "${invocationsFile.absolutePath}"
                 for arg in "$@"; do
                   if [ "${'$'}arg" = "sample.AlphaTest" ]; then

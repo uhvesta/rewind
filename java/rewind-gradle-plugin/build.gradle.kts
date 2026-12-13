@@ -57,6 +57,23 @@ val tracerJar by tasks.registering(Jar::class) {
     isReproducibleFileOrder = true
 }
 
+// The plugin's own version, compared at execution time with `rewindjvm --version`.
+val generatePluginVersion by tasks.registering {
+    val outDir = layout.buildDirectory.dir("generated/rewind-plugin-version")
+    val pluginVersion = project.version.toString()
+    inputs.property("version", pluginVersion)
+    outputs.dir(outDir)
+    doLast {
+        val file = outDir.get().file("dev/rewind/gradle/rewind-plugin-version.txt").asFile
+        file.parentFile.mkdirs()
+        file.writeText(pluginVersion)
+    }
+}
+
+sourceSets.main {
+    resources.srcDir(generatePluginVersion)
+}
+
 tasks.processResources {
     val shadowJarTask = project(":rewind-agent").tasks.named("shadowJar")
     val junitJarTask = project(":rewind-agent").tasks.named("junitJar")
