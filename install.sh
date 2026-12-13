@@ -191,6 +191,7 @@ echo "Installed Python runtime to $REWIND_HOME/python/src/rewindpy"
   if [[ "$HAVE_JAVA" == "true" ]]; then
     echo "export REWIND_AGENT_JAR=\"$REWIND_HOME/lib/rewind-agent-all.jar\""
     echo "export REWIND_PLUGIN_JAR=\"$REWIND_HOME/lib/rewind-gradle-plugin.jar\""
+    echo "export REWIND_GRADLE_INIT_SCRIPT=\"$REWIND_HOME/gradle/rewind-init.gradle.kts\""
     echo "export REWIND_INIT_SCRIPT=\"$REWIND_HOME/gradle/rewind-init.gradle.kts\""
   fi
   echo "case \":\$PATH:\" in"

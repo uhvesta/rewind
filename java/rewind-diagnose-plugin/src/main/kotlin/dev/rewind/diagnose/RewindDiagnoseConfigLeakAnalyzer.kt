@@ -211,6 +211,19 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         "org.opentest4j."
     )
 
+    private val REWIND_ORIGIN_TRACE_MARKERS = listOf(
+        "dev.rewind.gradle.",
+        "dev.rewind.diagnose",
+        "dev.rewind.agent.",
+        "dev.rewind.rt.",
+        "dev.rewind.jvm",
+        "rewind-init.gradle",
+        "rewind-diagnose-init.gradle",
+        "rewind-profile-init.gradle",
+        "rewind-gradle-plugin",
+        "rewind-diagnose-plugin"
+    )
+
     private val GENERIC_USERNAMES = setOf("root", "user", "test", "java", "main", "build", "admin", "runner")
 
     data class ConfigLeakFinding(
@@ -1927,13 +1940,14 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
      * `<rootDir>/build/reports/configuration-cache/` and extracts problems and
      * non-build-script host-state inputs.
      */
-    fun inspectConfigurationCacheReports(rootDir: File): List<ConfigIoFinding> {
+    fun inspectConfigurationCacheReports(rootDir: File, minLastModifiedMs: Long = 0L): List<ConfigIoFinding> {
         val ccDir = File(rootDir, "build/reports/configuration-cache")
         if (!ccDir.isDirectory) return emptyList()
 
         val findings = ArrayList<ConfigIoFinding>()
         val reportFiles = ccDir.walkTopDown()
             .filter { it.isFile && (it.extension.equals("html", true) || it.extension.equals("json", true)) }
+            .filter { minLastModifiedMs <= 0L || it.lastModified() >= minLastModifiedMs }
             .sortedBy { it.absolutePath }
             .toList()
 
@@ -1974,6 +1988,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
 
         for (item in diagnostics) {
             val obj = item as? Map<String, Any?> ?: continue
+            if (isRewindOriginTrace(obj)) continue
             val problemText = extractTextField(obj, "problem") ?: extractTextField(obj, "error")
             val messageText = extractTextField(obj, "message")
             val inputText = extractTextField(obj, "input")
@@ -2001,6 +2016,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
 
         for (item in problems) {
             val obj = item as? Map<String, Any?> ?: continue
+            if (isRewindOriginTrace(obj)) continue
             val problemText = extractTextField(obj, "problem")
                 ?: extractTextField(obj, "error")
                 ?: extractTextField(obj, "message")
@@ -2021,6 +2037,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
 
         for (item in inputs) {
             val obj = item as? Map<String, Any?> ?: continue
+            if (isRewindOriginTrace(obj)) continue
             val inputText = extractTextField(obj, "input")
                 ?: extractTextField(obj, "message")
                 ?: extractTextField(obj, "name")
@@ -2028,6 +2045,28 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
             val traceText = extractTraceLocation(obj)
             classifyHostCcInput(inputText, traceText, reportName)?.let { out.add(it) }
         }
+    }
+
+    private fun isRewindOriginTrace(obj: Map<String, Any?>): Boolean {
+        val traceEntries: List<*> = when (val raw = obj["trace"]) {
+            is List<*> -> raw
+            is Map<*, *> -> listOf(raw)
+            else -> return false
+        }
+        for (entry in traceEntries) {
+            when (entry) {
+                is String -> {
+                    if (REWIND_ORIGIN_TRACE_MARKERS.any { entry.contains(it) }) return true
+                }
+                is Map<*, *> -> {
+                    for (value in entry.values) {
+                        val str = value as? String ?: continue
+                        if (REWIND_ORIGIN_TRACE_MARKERS.any { str.contains(it) }) return true
+                    }
+                }
+            }
+        }
+        return false
     }
 
     private fun extractTextField(obj: Map<String, Any?>, key: String): String? {
@@ -2057,7 +2096,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
     }
 
     private fun classifyHostCcInput(inputText: String, traceText: String?, reportName: String): ConfigIoFinding? {
-        if (traceText != null && (traceText.contains("dev.rewind.diagnose") || traceText.contains("dev.rewind.jvm"))) {
+        if (traceText != null && REWIND_ORIGIN_TRACE_MARKERS.any { traceText.contains(it) }) {
             return null
         }
         val lower = inputText.lowercase()

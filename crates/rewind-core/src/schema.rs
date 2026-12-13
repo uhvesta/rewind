@@ -875,7 +875,7 @@ impl ExpectedSignature {
                 format!("{fail_msg}\n{fail_loc}\n{blocker_stack}\n{blocker_class}");
             for item in &self.stack_contains {
                 let needle = item.trim().to_ascii_lowercase();
-                if !needle.is_empty() && !stack_haystack.contains(&needle) {
+                if !needle.is_empty() && !stack_needle_matches_haystack(&needle, &stack_haystack) {
                     return false;
                 }
             }
@@ -920,6 +920,114 @@ impl ExpectedSignature {
 
         true
     }
+}
+
+fn find_py_ext_end(s: &str) -> Option<usize> {
+    let mut search_from = 0;
+    while let Some(rel) = s[search_from..].find(".py") {
+        let end = search_from + rel + 3;
+        let next_ch = s[end..].chars().next();
+        if next_ch.is_none_or(|c| matches!(c, ':' | ',' | '"' | '\'' | ')' | ' ' | '\t')) {
+            return Some(end);
+        }
+        search_from = end;
+    }
+    None
+}
+
+fn extract_python_frame_parts(s: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
+    let py_end = find_py_ext_end(s)?;
+    let before_ext = &s[..py_end];
+    let file_basename = before_ext
+        .rsplit(['/', '\\', '"', '\'', ' ', '\t'])
+        .next()
+        .filter(|b| b.ends_with(".py") && b.len() > 3)?;
+    let rest = s[py_end..].trim();
+    if rest.is_empty() {
+        return Some((file_basename, None, None));
+    }
+
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        let mut parts = after_colon.splitn(2, ':');
+        let first = parts.next().unwrap_or_default().trim();
+        let second = parts.next().map(str::trim).filter(|v| !v.is_empty());
+        if !first.is_empty() && first.chars().all(|c| c.is_ascii_digit()) {
+            return Some((file_basename, Some(first), second));
+        }
+        return Some((file_basename, None, (!first.is_empty()).then_some(first)));
+    }
+
+    if let Some(line_pos) = rest.find("line ") {
+        let after_line = rest[line_pos + 5..].trim_start();
+        let digits_len = after_line
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let line = (digits_len > 0).then_some(&after_line[..digits_len]);
+        let func = after_line[digits_len..]
+            .find(" in ")
+            .map(|in_pos| after_line[digits_len + in_pos + 4..].trim())
+            .filter(|f| !f.is_empty());
+        return Some((file_basename, line, func));
+    }
+
+    let mut tokens = rest.split_whitespace();
+    let first = tokens.next();
+    let second = tokens.next();
+    match first {
+        Some(tok) if tok.chars().all(|c| c.is_ascii_digit()) => {
+            Some((file_basename, Some(tok), second))
+        }
+        Some(tok) => Some((file_basename, None, Some(tok))),
+        None => Some((file_basename, None, None)),
+    }
+}
+
+fn contains_line_number(haystack: &str, line: &str) -> bool {
+    if line.is_empty() {
+        return true;
+    }
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(line) {
+        let start = offset + rel;
+        let end = start + line.len();
+        let prev_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| matches!(c, ':' | ' ' | '\t' | '\n'));
+        let next_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn stack_needle_matches_haystack(needle: &str, haystack: &str) -> bool {
+    if haystack.contains(needle) {
+        return true;
+    }
+    let needle_slash = needle.replace('\\', "/");
+    let haystack_slash = haystack.replace('\\', "/");
+    if haystack_slash.contains(&needle_slash) {
+        return true;
+    }
+    let needle_space = needle_slash.replace(':', " ");
+    let haystack_space = haystack_slash.replace(':', " ");
+    if haystack_space.contains(&needle_space) {
+        return true;
+    }
+    if let Some((file_base, line_opt, func_opt)) = extract_python_frame_parts(&needle_slash) {
+        let file_ok = haystack_slash.contains(file_base);
+        let func_ok = func_opt.is_none_or(|f| haystack_slash.contains(f));
+        let line_ok = line_opt.is_none_or(|l| contains_line_number(&haystack_slash, l));
+        return file_ok && func_ok && line_ok;
+    }
+    false
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3824,5 +3932,64 @@ mod tests {
         assert_eq!(camel_val["faultInjectCount"], 1);
         let roundtrip: FaultTelemetry = serde_json::from_value(camel_val).unwrap();
         assert_eq!(roundtrip, parsed);
+    }
+
+    #[test]
+    fn python_stack_signature_matches_ci_and_local_run_record_formats() {
+        let sig = ExpectedSignature {
+            exception_type: Some("AssertionError".to_string()),
+            stack_contains: vec!["/home/runner/work/app/tests/test_race.py:42:test_counter".to_string()],
+            ..Default::default()
+        };
+
+        // 1. RunRecord whose failure.location produces `"/Users/dev/app/tests/test_race.py 42 test_counter"`.
+        let mut rec_loc = base_test_record(RunStatus::Fail);
+        rec_loc.runtime = RuntimeKind::Python;
+        rec_loc.failure = Some(FailureInfo {
+            kind: "AssertionError".to_string(),
+            message: "counter mismatch".to_string(),
+            step: Some(7),
+            thread: Some("T0".to_string()),
+            location: Some(LocationInfo {
+                file: "/Users/dev/app/tests/test_race.py".to_string(),
+                line: Some(42),
+                function: Some("test_counter".to_string()),
+            }),
+            deadlock: None,
+            divergence: None,
+        });
+        assert!(sig.matches_run(&rec_loc));
+
+        // 2. RunRecord whose failure.message / first_blocker.stack_top has Python traceback format.
+        let mut rec_tb = base_test_record(RunStatus::Fail);
+        rec_tb.runtime = RuntimeKind::Python;
+        rec_tb.failure = Some(FailureInfo {
+            kind: "AssertionError".to_string(),
+            message: "File \"/Users/dev/app/tests/test_race.py\", line 42, in test_counter\nassert 1 == 2".to_string(),
+            step: Some(7),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        assert!(sig.matches_run(&rec_tb));
+
+        // 3. Windows backslash path in blocker stack_top.
+        let mut rec_win = base_test_record(RunStatus::Fail);
+        rec_win.runtime = RuntimeKind::Python;
+        rec_win.failure = Some(make_failure("AssertionError", "boom"));
+        rec_win.first_blocker = Some(BlockerInfo {
+            phase: "assertion".to_string(),
+            class_name: None,
+            exception_type: Some("AssertionError".to_string()),
+            message: "boom".to_string(),
+            stack_top: Some("C:\\repo\\tests\\test_race.py:42:test_counter".to_string()),
+        });
+        assert!(sig.matches_run(&rec_win));
+
+        // 4. Different line number must NOT falsely match (e.g. 420 vs 42).
+        let mut rec_wrong_line = rec_loc.clone();
+        rec_wrong_line.failure.as_mut().unwrap().location.as_mut().unwrap().line = Some(420);
+        assert!(!sig.matches_run(&rec_wrong_line));
     }
 }

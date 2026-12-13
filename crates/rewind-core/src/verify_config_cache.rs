@@ -1,12 +1,14 @@
 //! Automated 2-run Gradle Configuration Cache proof and diagnostic parser.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::verify_cache::{run_gradlew_command, GradleInvocation, GradleInvocationOutput};
@@ -577,14 +579,7 @@ where
         }
     }
 
-    let pre_existing_reports: std::collections::BTreeMap<PathBuf, Option<std::time::SystemTime>> =
-        discover_config_cache_reports(&cfg.project_dir)
-            .into_iter()
-            .map(|p| {
-                let mtime = fs::metadata(&p).and_then(|m| m.modified()).ok();
-                (p, mtime)
-            })
-            .collect();
+    let pre_existing_reports = snapshot_existing_reports(&cfg.project_dir);
 
     let args = build_gradle_args(cfg);
 
@@ -659,18 +654,8 @@ where
     let mut findings = cold_findings;
     findings.extend(warm_findings);
 
-    let all_report_paths = discover_config_cache_reports(&cfg.project_dir);
-    let fresh_report_paths: Vec<PathBuf> = all_report_paths
-        .iter()
-        .filter(|p| match pre_existing_reports.get(*p) {
-            None => true,
-            Some(old_mtime) => {
-                let new_mtime = fs::metadata(p).and_then(|m| m.modified()).ok();
-                new_mtime != *old_mtime
-            }
-        })
-        .cloned()
-        .collect();
+    let (all_report_paths, fresh_report_paths) =
+        fresh_report_paths(&cfg.project_dir, &pre_existing_reports);
     let reported_paths = if !fresh_report_paths.is_empty() {
         &fresh_report_paths
     } else {
@@ -681,7 +666,7 @@ where
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
-    // Only reports written by these two invocations (new path or changed mtime) are parsed:
+    // Only reports written by these two invocations (new path or changed mtime/len/content) are parsed:
     // a stale report from an earlier build must never be blamed for this run (A5:V03).
     let paths_to_parse: &[PathBuf] = &fresh_report_paths;
     let mut report_findings = Vec::new();
@@ -872,8 +857,72 @@ fn build_gradle_args(cfg: &VerifyConfigCacheConfig) -> Vec<String> {
     {
         args.push("--configuration-cache-problems=warn".to_string());
     }
+    if !cfg
+        .gradle_args
+        .iter()
+        .any(|arg| arg == "--daemon" || arg == "--no-daemon")
+    {
+        args.push("--no-daemon".to_string());
+    }
+    if !cfg
+        .gradle_args
+        .iter()
+        .any(|arg| arg == "--console" || arg.starts_with("--console="))
+    {
+        args.push("--console=plain".to_string());
+    }
     args.extend(cfg.gradle_args.iter().cloned());
     args
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ReportFileSnapshot {
+    mtime: Option<SystemTime>,
+    len: Option<u64>,
+    content_sha256: Option<[u8; 32]>,
+}
+
+fn snapshot_report_file(path: &Path) -> ReportFileSnapshot {
+    let meta = fs::metadata(path).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map(|m| m.len());
+    let content_sha256 = fs::read(path).ok().map(|bytes| {
+        let digest = Sha256::digest(&bytes);
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&digest);
+        hash
+    });
+    ReportFileSnapshot {
+        mtime,
+        len,
+        content_sha256,
+    }
+}
+
+fn snapshot_existing_reports(project_dir: &Path) -> BTreeMap<PathBuf, ReportFileSnapshot> {
+    discover_config_cache_reports(project_dir)
+        .into_iter()
+        .map(|p| {
+            let snap = snapshot_report_file(&p);
+            (p, snap)
+        })
+        .collect()
+}
+
+fn fresh_report_paths(
+    project_dir: &Path,
+    pre_existing: &BTreeMap<PathBuf, ReportFileSnapshot>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let all = discover_config_cache_reports(project_dir);
+    let fresh = all
+        .iter()
+        .filter(|p| match pre_existing.get(*p) {
+            None => true,
+            Some(old_snap) => snapshot_report_file(p) != *old_snap,
+        })
+        .cloned()
+        .collect();
+    (all, fresh)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1023,14 +1072,23 @@ fn classify_cache_miss_reason(reason: &str) -> (ConfigCacheFindingKind, Option<S
 fn looks_like_cc_problem_bullet(body: &str) -> bool {
     let known_prefixes = [
         "Task '",
+        "Task `",
         "Build file '",
+        "Build file `",
         "Settings file '",
+        "Settings file `",
         "Init script '",
+        "Init script `",
         "Script '",
+        "Script `",
         "Plugin class '",
+        "Plugin class `",
         "Plugin '",
+        "Plugin `",
         "Project '",
+        "Project `",
         "Class '",
+        "Class `",
         "Unknown location:",
         "Gradle runtime:",
     ];
@@ -1063,30 +1121,46 @@ fn parse_problem_line(body: &str, source: &str) -> ConfigCacheFinding {
 fn split_location_and_message(body: &str) -> (Option<String>, String) {
     let location = extract_location_from_bullet(body);
 
-    let after_quote_idx = if body.starts_with("Unknown location:") {
-        Some("Unknown location:".len())
-    } else if body.starts_with("Gradle runtime:") {
-        Some("Gradle runtime:".len())
-    } else if let Some(first_quote) = body.find('\'') {
-        body[first_quote + 1..]
-            .find('\'')
-            .map(|rel| first_quote + 1 + rel + 1)
-    } else {
-        None
-    };
-
-    let message_slice = if let Some(idx) = after_quote_idx {
-        if let Some(colon_rel) = body[idx..].find(": ") {
-            let mut rest = body[idx + colon_rel + 2..].trim();
-            if let Some(after_line) = strip_line_prefix(rest) {
-                rest = after_line;
-            }
-            rest
-        } else if body.starts_with("Unknown location:") || body.starts_with("Gradle runtime:") {
-            body[idx..].trim()
-        } else {
-            body.trim()
+    if let Some(rest) = body
+        .strip_prefix("Unknown location:")
+        .or_else(|| body.strip_prefix("Gradle runtime:"))
+    {
+        let mut msg = rest.trim();
+        if let Some(after_line) = strip_line_prefix(msg) {
+            msg = after_line;
         }
+        return (location, msg.to_string());
+    }
+
+    let mut in_quote: Option<char> = None;
+    let mut saw_quote = false;
+    let mut split_at: Option<usize> = None;
+
+    for (idx, ch) in body.char_indices() {
+        match in_quote {
+            Some(q) => {
+                if ch == q {
+                    in_quote = None;
+                    saw_quote = true;
+                }
+            }
+            None => {
+                if ch == '`' || ch == '\'' {
+                    in_quote = Some(ch);
+                } else if saw_quote && body[idx..].starts_with(": ") {
+                    split_at = Some(idx + 2);
+                    break;
+                }
+            }
+        }
+    }
+
+    let message_slice = if let Some(pos) = split_at {
+        let mut rest = body[pos..].trim();
+        if let Some(after_line) = strip_line_prefix(rest) {
+            rest = after_line;
+        }
+        rest
     } else {
         body.trim()
     };
@@ -1122,12 +1196,10 @@ fn extract_location_from_bullet(body: &str) -> Option<String> {
     ];
     for prefix in prefixes {
         if let Some(rest) = body.strip_prefix(prefix) {
-            // Gradle 8.x quotes the location with backticks: "Task `:jar` of type `...`: ...".
-            if let Some(after) = rest.strip_prefix('`') {
-                if let Some((quoted, _)) = after.split_once('`') {
-                    if !quoted.trim().is_empty() {
-                        return Some(quoted.trim().to_string());
-                    }
+            // Gradle 8.x/9.x quotes the location with backticks: "Task `:jar` of type `...`: ...".
+            if rest.starts_with('`') {
+                if let Some(quoted) = extract_first_quoted(rest, '`') {
+                    return Some(quoted);
                 }
             }
             if let Some(quoted) = extract_first_single_quoted(rest) {
@@ -1139,8 +1211,18 @@ fn extract_location_from_bullet(body: &str) -> Option<String> {
 }
 
 fn extract_task_location(text: &str) -> Option<String> {
-    let idx = text.find("Task '")?;
-    extract_first_single_quoted(&text[idx..])
+    match (text.find("Task `"), text.find("Task '")) {
+        (Some(bt_idx), Some(sq_idx)) => {
+            if bt_idx <= sq_idx {
+                extract_first_quoted(&text[bt_idx..], '`')
+            } else {
+                extract_first_quoted(&text[sq_idx..], '\'')
+            }
+        }
+        (Some(bt_idx), None) => extract_first_quoted(&text[bt_idx..], '`'),
+        (None, Some(sq_idx)) => extract_first_quoted(&text[sq_idx..], '\''),
+        (None, None) => None,
+    }
 }
 
 fn classify_problem_text(text: &str) -> (ConfigCacheFindingKind, Option<String>) {
@@ -1530,16 +1612,20 @@ fn trace_entry_location(item: &Value) -> Option<String> {
     None
 }
 
-fn extract_first_single_quoted(text: &str) -> Option<String> {
-    let start = text.find('\'')?;
-    let rest = &text[start + 1..];
-    let end = rest.find('\'')?;
+fn extract_first_quoted(text: &str, quote: char) -> Option<String> {
+    let start = text.find(quote)?;
+    let rest = &text[start + quote.len_utf8()..];
+    let end = rest.find(quote)?;
     let inner = rest[..end].trim();
     if inner.is_empty() {
         None
     } else {
         Some(inner.to_string())
     }
+}
+
+fn extract_first_single_quoted(text: &str) -> Option<String> {
+    extract_first_quoted(text, '\'')
 }
 
 fn extract_quoted_after_ci(text: &str, phrase: &str) -> Option<String> {
@@ -2238,5 +2324,122 @@ mod tests {
         assert!(!is_project_build_logic_frame(
             "aQute.bnd.gradle.BundleTaskExtension$BuildAction.lambda$execute$1(BundleTaskExtension.java:365)"
         ));
+    }
+
+    #[test]
+    fn split_location_and_message_handles_gradle_8_9_backtick_bullets() {
+        let (loc, msg) = split_location_and_message(
+            "Task `:jar` of type `org.gradle.api.tasks.bundling.Jar`: invocation of 'Task.project' at execution time is unsupported.",
+        );
+        assert_eq!(loc.as_deref(), Some(":jar"));
+        assert_eq!(
+            msg,
+            "invocation of 'Task.project' at execution time is unsupported."
+        );
+
+        let (loc2, msg2) = split_location_and_message(
+            "Build file `build.gradle.kts`: line 12: registration of listener on 'Gradle.buildFinished' is unsupported.",
+        );
+        assert_eq!(loc2.as_deref(), Some("build.gradle.kts"));
+        assert_eq!(
+            msg2,
+            "registration of listener on 'Gradle.buildFinished' is unsupported."
+        );
+
+        let (loc3, msg3) = split_location_and_message(
+            "Task ':app:badTask' of type 'BadTask': invocation of 'Task.project' at execution time is unsupported.",
+        );
+        assert_eq!(loc3.as_deref(), Some(":app:badTask"));
+        assert_eq!(
+            msg3,
+            "invocation of 'Task.project' at execution time is unsupported."
+        );
+
+        assert_eq!(
+            extract_task_location("Task `:app:jar` is not compatible with the configuration cache").as_deref(),
+            Some(":app:jar")
+        );
+    }
+
+    #[test]
+    fn fresh_report_paths_detects_same_mtime_content_change() {
+        let dir = make_project_dir();
+        let clean_same_len = "// begin-report-data\n{\"diagnostics\":[],\"tag\":\"aaaa\"}\n// end-report-data";
+        let changed_same_len = "// begin-report-data\n{\"diagnostics\":[],\"tag\":\"bbbb\"}\n// end-report-data";
+        assert_eq!(clean_same_len.len(), changed_same_len.len());
+
+        let report_path = write_report(dir.path(), "k1/r1", clean_same_len);
+        let original_mtime = fs::metadata(&report_path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+
+        let pre = snapshot_existing_reports(dir.path());
+        let (_, fresh_before) = fresh_report_paths(dir.path(), &pre);
+        assert!(fresh_before.is_empty());
+
+        fs::write(&report_path, changed_same_len).expect("overwrite report");
+        fs::File::options()
+            .write(true)
+            .open(&report_path)
+            .expect("open report for set_modified")
+            .set_modified(original_mtime)
+            .expect("restore mtime");
+
+        let (_, fresh_after) = fresh_report_paths(dir.path(), &pre);
+        assert_eq!(fresh_after, vec![report_path.clone()]);
+
+        // Also verify end-to-end through `verify_config_cache_with`: overwriting a pre-existing
+        // report while preserving its exact mtime must still parse the updated findings.
+        let pre_e2e = fs::metadata(&report_path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        let project = dir.path().to_path_buf();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: project.clone(),
+            ..Default::default()
+        };
+        let report = verify_config_cache_with(&cfg, |_| {
+            let p = write_report(&project, "k1/r1", BND_REPORT_HTML);
+            fs::File::options()
+                .write(true)
+                .open(&p)
+                .expect("open report for set_modified")
+                .set_modified(pre_e2e)
+                .expect("restore mtime");
+            Ok(GradleInvocationOutput {
+                exit_code: 1,
+                stdout: "1 problem was found storing the configuration cache.\nBUILD FAILED"
+                    .to_string(),
+                stderr: String::new(),
+            })
+        })
+        .expect("verify_config_cache_with should succeed");
+
+        assert!(
+            report.findings.iter().any(|f| f.source == "report-html"),
+            "same-mtime overwritten report should be parsed: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn build_gradle_args_appends_no_daemon_and_console_plain_unless_overridden() {
+        let default_cfg = VerifyConfigCacheConfig::default();
+        let args = build_gradle_args(&default_cfg);
+        assert!(args.contains(&"--configuration-cache".to_string()));
+        assert!(args.contains(&"--no-daemon".to_string()));
+        assert!(args.contains(&"--console=plain".to_string()));
+
+        let custom_cfg = VerifyConfigCacheConfig {
+            gradle_args: vec!["--daemon".to_string(), "--console=rich".to_string()],
+            ..Default::default()
+        };
+        let custom_args = build_gradle_args(&custom_cfg);
+        assert!(!custom_args.contains(&"--no-daemon".to_string()));
+        assert!(!custom_args.contains(&"--console=plain".to_string()));
+        assert!(custom_args.contains(&"--daemon".to_string()));
+        assert!(custom_args.contains(&"--console=rich".to_string()));
     }
 }

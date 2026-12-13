@@ -42,7 +42,32 @@ internal object RewindDiagnoseTaskIoObserver {
         val declaredInputPropertyKeys: Set<String>,
         val temporaryDirPath: String?,
         val isBuiltinTask: Boolean
-    )
+    ) {
+        fun toJson(): String {
+            val sb = StringBuilder(256)
+            sb.append("{\n")
+            sb.append("  \"taskPath\": ").append(RewindDiagnoseService.jsonStringOrNull(taskPath)).append(",\n")
+            sb.append("  \"declaredInputFiles\": ")
+            RewindDiagnoseService.appendStringArray(sb, declaredInputFiles, indent = "  ")
+            sb.append(",\n")
+            sb.append("  \"declaredInputLeafFiles\": ")
+            RewindDiagnoseService.appendStringArray(sb, declaredInputLeafFiles, indent = "  ")
+            sb.append(",\n")
+            sb.append("  \"declaredClasspathFiles\": ")
+            RewindDiagnoseService.appendStringArray(sb, declaredClasspathFiles, indent = "  ")
+            sb.append(",\n")
+            sb.append("  \"declaredOutputFiles\": ")
+            RewindDiagnoseService.appendStringArray(sb, declaredOutputFiles, indent = "  ")
+            sb.append(",\n")
+            sb.append("  \"declaredInputPropertyKeys\": ")
+            RewindDiagnoseService.appendStringArray(sb, declaredInputPropertyKeys.sorted(), indent = "  ")
+            sb.append(",\n")
+            sb.append("  \"temporaryDirPath\": ").append(RewindDiagnoseService.jsonStringOrNull(temporaryDirPath)).append(",\n")
+            sb.append("  \"isBuiltinTask\": ").append(isBuiltinTask).append("\n")
+            sb.append("}")
+            return sb.toString()
+        }
+    }
 
     private val activeTaskStack: ThreadLocal<ArrayDeque<String>> =
         ThreadLocal.withInitial { ArrayDeque() }
@@ -138,6 +163,23 @@ internal object RewindDiagnoseTaskIoObserver {
         undeclaredExecutables.clear()
         activeTaskStack.get().clear()
     }
+
+    fun parseDeclaredTaskIoSnapshot(rawJson: String): TaskDeclaredIoSnapshot? = runCatching {
+        val obj = RewindCacheExplainAnalyzer.parseJsonObject(rawJson)
+        val taskPath = obj["taskPath"] as? String ?: return@runCatching null
+        fun strList(key: String): List<String> =
+            (obj[key] as? List<*>).orEmpty().mapNotNull { it as? String }
+        TaskDeclaredIoSnapshot(
+            taskPath = taskPath,
+            declaredInputFiles = strList("declaredInputFiles"),
+            declaredInputLeafFiles = strList("declaredInputLeafFiles"),
+            declaredClasspathFiles = strList("declaredClasspathFiles"),
+            declaredOutputFiles = strList("declaredOutputFiles"),
+            declaredInputPropertyKeys = strList("declaredInputPropertyKeys").toSet(),
+            temporaryDirPath = obj["temporaryDirPath"] as? String,
+            isBuiltinTask = (obj["isBuiltinTask"] as? Boolean) ?: false
+        )
+    }.getOrNull()
 }
 
 /**
@@ -166,6 +208,10 @@ abstract class RewindDiagnoseService :
         val auditConfigIo: Property<Boolean>
         val traceTaskIo: Property<Boolean>
         val explainCache: Property<Boolean>
+        val configurationCacheRequested: Property<Boolean>
+        val isolatedProjectsRequested: Property<Boolean>
+        val explainCacheRequested: Property<Boolean>
+        val declaredTaskIoSnapshotsJson: ListProperty<String>
         val hermeticityOutputFile: RegularFileProperty
         val cacheFingerprintsFile: RegularFileProperty
         val cacheFingerprintsPrevFile: RegularFileProperty
@@ -641,12 +687,27 @@ abstract class RewindDiagnoseService :
             emptyList()
         }
 
+        val ccRequested = parameters.configurationCacheRequested.getOrElse(false)
+        val isolatedProjects = parameters.isolatedProjectsRequested.getOrElse(false)
+        val explainCacheRequested = parameters.explainCacheRequested.getOrElse(false)
+        val skippedAuditors = sortedSetOf<String>()
+        if (explainCacheRequested && ccRequested) {
+            skippedAuditors.add("explainCache")
+        }
+        if (auditTaskOverlap && isolatedProjects) {
+            skippedAuditors.add("auditTaskOverlap")
+        }
+        if (traceTaskIo && isolatedProjects) {
+            skippedAuditors.add("traceTaskIo")
+        }
+
         val auditList = taskAuditRecords.toList()
         val undeclaredInputJsonList = if (traceTaskIo) {
             computeUndeclaredInputs(
                 rootDir = rootDir,
                 observedByTask = observedByTask,
-                auditRecords = auditList
+                auditRecords = auditList,
+                skippedAuditors = skippedAuditors
             ).map { it.toJson() }
         } else {
             emptyList()
@@ -672,7 +733,8 @@ abstract class RewindDiagnoseService :
             cacheMissTasks = cacheMissTasks,
             configLeakJsonObjects = configLeakJsonList,
             configIoJsonObjects = configIoJsonList,
-            undeclaredInputJsonObjects = undeclaredInputJsonList
+            undeclaredInputJsonObjects = undeclaredInputJsonList,
+            skippedAuditors = skippedAuditors.toList()
         )
 
         out.parentFile?.mkdirs()
@@ -754,7 +816,9 @@ abstract class RewindDiagnoseService :
             val key = extractConfigIoDedupKey(rawJson) ?: rawJson
             byKey.putIfAbsent(key, rawJson)
         }
-        for (finding in RewindDiagnoseConfigLeakAnalyzer.inspectConfigurationCacheReports(rootDir)) {
+        val minLastModifiedMs = (parameters.buildStartTimeMillis.orNull ?: 0L)
+            .let { if (it > 0L) it - 1000L else 0L }
+        for (finding in RewindDiagnoseConfigLeakAnalyzer.inspectConfigurationCacheReports(rootDir, minLastModifiedMs)) {
             byKey.putIfAbsent(finding.dedupKey(), finding.toJson())
         }
         return byKey.values.toList()
@@ -788,200 +852,37 @@ abstract class RewindDiagnoseService :
             manifestDirs.add(File(File(projDirStr), "build/reports/rewind/task-io"))
         }
 
-        for (dir in manifestDirs) {
-            if (!dir.isDirectory) continue
-            val files = dir.listFiles { f -> f.isFile && f.extension.equals("json", true) }
-                ?.sortedBy { it.name }
-                ?: continue
-            for (file in files) {
-                val text = runCatching { file.readText() }.getOrNull() ?: continue
-                ingestTaskIoManifestJson(text, merged)
-            }
-        }
+        collectTaskIoManifestsFromDirs(
+            manifestDirs = manifestDirs,
+            buildStartTimeMillis = parameters.buildStartTimeMillis.orNull,
+            target = merged
+        )
         return merged
-    }
-
-    @Suppress("UNCHECKED_CAST")
-    internal fun ingestTaskIoManifestJson(
-        text: String,
-        target: MutableMap<String, RewindDiagnoseTaskIoObserver.TaskObservedIo>
-    ) {
-        val parsed = runCatching { RewindCacheExplainAnalyzer.parseJsonValue(text) }.getOrNull() ?: return
-        val entries: List<Map<String, Any?>> = when (parsed) {
-            is List<*> -> parsed.mapNotNull { it as? Map<String, Any?> }
-            is Map<*, *> -> {
-                val root = parsed as Map<String, Any?>
-                val nestedTasks = root["tasks"] as? List<*>
-                if (nestedTasks != null) {
-                    nestedTasks.mapNotNull { it as? Map<String, Any?> }
-                } else {
-                    listOf(root)
-                }
-            }
-            else -> emptyList()
-        }
-
-        for (obj in entries) {
-            val taskPath = obj["taskPath"] as? String ?: continue
-            val entry = target.getOrPut(taskPath) { RewindDiagnoseTaskIoObserver.TaskObservedIo() }
-            val hasReadFilesField = obj.containsKey("readFiles") || obj.containsKey("observedInputs")
-            if (hasReadFilesField) {
-                entry.hasFileTrace = true
-            }
-            (obj["readFiles"] as? List<*>).orEmpty().mapNotNull { it as? String }.forEach {
-                entry.readFiles.add(it)
-            }
-            (obj["observedInputs"] as? List<*>).orEmpty().mapNotNull { it as? String }.forEach {
-                entry.readFiles.add(it)
-            }
-            (obj["readEnv"] as? List<*>).orEmpty().mapNotNull { it as? String }.forEach {
-                entry.readEnv.add(it)
-            }
-            (obj["readSysProps"] as? List<*>).orEmpty().mapNotNull { it as? String }.forEach {
-                entry.readSysProps.add(it)
-            }
-        }
     }
 
     private fun computeUndeclaredInputs(
         rootDir: File,
         observedByTask: Map<String, RewindDiagnoseTaskIoObserver.TaskObservedIo>,
-        auditRecords: List<TaskAuditRecord>
+        auditRecords: List<TaskAuditRecord>,
+        skippedAuditors: MutableSet<String>
     ): List<UndeclaredInputFinding> {
-        val byKey = TreeMap<String, UndeclaredInputFinding>()
-        for (execFinding in RewindDiagnoseTaskIoObserver.snapshotUndeclaredExecutables()) {
-            byKey.putIfAbsent(execFinding.dedupKey(), execFinding)
-        }
-
-        val canonicalRoot = RewindDiagnoseOverlapAnalyzer.normalizePath(rootDir)
-        val canonicalUserHome = System.getProperty("user.home")?.takeIf { it.isNotBlank() }
-            ?.let { RewindDiagnoseOverlapAnalyzer.normalizePath(File(it)) }
-        val canonicalJavaHome = System.getProperty("java.home")?.takeIf { it.isNotBlank() }
-            ?.let { RewindDiagnoseOverlapAnalyzer.normalizePath(File(it)) }
-        val canonicalGradleUserHome = parameters.gradleUserHomeDir.asFile.orNull
-            ?.let { RewindDiagnoseOverlapAnalyzer.normalizePath(it) }
-        val declaredByTask = RewindDiagnoseTaskIoObserver.snapshotDeclared()
-
-        for ((taskPath, obs) in observedByTask) {
-            if (taskPath.substringAfterLast(':').startsWith("rewind")) continue
-            val declared = declaredByTask[taskPath]
-            val declaredInputs = declared?.declaredInputFiles.orEmpty()
-                .map { RewindDiagnoseOverlapAnalyzer.normalizePath(File(it)) }
-            val declaredClasspath = declared?.declaredClasspathFiles.orEmpty()
-                .map { RewindDiagnoseOverlapAnalyzer.normalizePath(File(it)) }
-            val declaredOutputs = declared?.declaredOutputFiles.orEmpty()
-                .map { RewindDiagnoseOverlapAnalyzer.normalizePath(File(it)) }
-            val tempDirNorm = declared?.temporaryDirPath?.let { RewindDiagnoseOverlapAnalyzer.normalizePath(File(it)) }
-            val declaredPropKeys = declared?.declaredInputPropertyKeys.orEmpty()
-
-            // 1. undeclared_file_input
-            for (rawFile in obs.readFiles) {
-                val f = File(rawFile)
-                val norm = RewindDiagnoseOverlapAnalyzer.normalizePath(if (f.isAbsolute) f else File(rootDir, rawFile))
-                val inWorkspaceOrHome = norm.startsWith(canonicalRoot) ||
-                    (canonicalUserHome != null && norm.startsWith(canonicalUserHome))
-                if (!inWorkspaceOrHome) continue
-
-                val normStr = norm.toString().replace('\\', '/')
-                if (canonicalJavaHome != null && norm.startsWith(canonicalJavaHome)) continue
-                if (canonicalGradleUserHome != null && norm.startsWith(canonicalGradleUserHome)) continue
-                if (normStr.contains("/.gradle/") || normStr.endsWith("/.gradle")) continue
-                if (normStr.contains("/build/tmp/") || normStr.contains("/build/reports/rewind/")) continue
-                if (tempDirNorm != null && norm.startsWith(tempDirNorm)) continue
-                if (declaredInputs.any { RewindDiagnoseOverlapAnalyzer.pathsOverlap(it, norm) }) continue
-                if (declaredClasspath.any { RewindDiagnoseOverlapAnalyzer.pathsOverlap(it, norm) }) continue
-                if (declaredOutputs.any { RewindDiagnoseOverlapAnalyzer.pathsOverlap(it, norm) }) continue
-
-                val displayPath = RewindDiagnoseOverlapAnalyzer.toDisplayPath(norm, canonicalRoot)
-                val finding = UndeclaredInputFinding(
-                    kind = "undeclared_file_input",
-                    severity = "error",
-                    taskPath = taskPath,
-                    path = displayPath,
-                    detail = "Task $taskPath read file '$displayPath' during execution without declaring it in inputs or classpath.",
-                    remediation = "Declare '$displayPath' as a task input via @InputFile/@InputDirectory (with PathSensitivity.RELATIVE) or inputs.file(...)."
-                )
-                byKey.putIfAbsent(finding.dedupKey(), finding)
-            }
-
-            // 2. undeclared_env_input
-            for (envName in obs.readEnv) {
-                if (isStandardEnvVar(envName)) continue
-                val isDeclared = envName in declaredPropKeys ||
-                    "env.$envName" in declaredPropKeys ||
-                    "environment.$envName" in declaredPropKeys
-                if (!isDeclared) {
-                    val finding = UndeclaredInputFinding(
-                        kind = "undeclared_env_input",
-                        severity = "error",
-                        taskPath = taskPath,
-                        key = envName,
-                        detail = "Task $taskPath read environment variable '$envName' without declaring it in task.inputs.properties.",
-                        remediation = "Pass '$envName' via providers.environmentVariable('$envName') into a task @Input property."
-                    )
-                    byKey.putIfAbsent(finding.dedupKey(), finding)
-                }
-            }
-
-            // 3. undeclared_sysprop_input
-            for (propKey in obs.readSysProps) {
-                if (RewindDiagnoseConfigLeakAnalyzer.isIgnoredSystemPropertyKey(propKey)) continue
-                val isDeclared = propKey in declaredPropKeys ||
-                    "sysProp.$propKey" in declaredPropKeys ||
-                    "systemProperty.$propKey" in declaredPropKeys ||
-                    "systemProperties.$propKey" in declaredPropKeys
-                if (!isDeclared) {
-                    val finding = UndeclaredInputFinding(
-                        kind = "undeclared_sysprop_input",
-                        severity = "error",
-                        taskPath = taskPath,
-                        key = propKey,
-                        detail = "Task $taskPath read system property '$propKey' without declaring it in task.inputs.properties.",
-                        remediation = "Pass '$propKey' via providers.systemProperty('$propKey') into a task @Input property."
-                    )
-                    byKey.putIfAbsent(finding.dedupKey(), finding)
-                }
+        val declaredByTask = HashMap<String, RewindDiagnoseTaskIoObserver.TaskDeclaredIoSnapshot>()
+        for (rawJson in parameters.declaredTaskIoSnapshotsJson.orNull.orEmpty()) {
+            RewindDiagnoseTaskIoObserver.parseDeclaredTaskIoSnapshot(rawJson)?.let { snapshot ->
+                declaredByTask[snapshot.taskPath] = snapshot
             }
         }
+        declaredByTask.putAll(RewindDiagnoseTaskIoObserver.snapshotDeclared())
 
-        // 4. unused_declared_input (on non-incremental EXECUTED custom tasks with active file trace)
-        val auditByPath = auditRecords.associateBy { it.taskPath }
-        for ((taskPath, obs) in observedByTask) {
-            if (!obs.hasFileTrace) continue
-            val audit = auditByPath[taskPath] ?: continue
-            if (audit.outcome != "EXECUTED" || audit.isIncremental) continue
-            val declared = declaredByTask[taskPath] ?: continue
-            if (declared.isBuiltinTask) continue
-            if (taskPath.substringAfterLast(':').startsWith("rewind")) continue
-
-            val observedNorms = obs.readFiles.map { raw ->
-                val f = File(raw)
-                RewindDiagnoseOverlapAnalyzer.normalizePath(if (f.isAbsolute) f else File(rootDir, raw))
-            }.toSet()
-
-            for (leafStr in declared.declaredInputLeafFiles) {
-                val leafNorm = RewindDiagnoseOverlapAnalyzer.normalizePath(File(leafStr))
-                if (leafNorm !in observedNorms) {
-                    val displayPath = RewindDiagnoseOverlapAnalyzer.toDisplayPath(leafNorm, canonicalRoot)
-                    val finding = UndeclaredInputFinding(
-                        kind = "unused_declared_input",
-                        severity = "warning",
-                        taskPath = taskPath,
-                        path = displayPath,
-                        detail = "Custom task $taskPath declared input '$displayPath' which was not read during execution.",
-                        remediation = "Narrow inputs on $taskPath so unused file '$displayPath' does not cause unnecessary cache misses."
-                    )
-                    byKey.putIfAbsent(finding.dedupKey(), finding)
-                }
-            }
-        }
-
-        return byKey.values.toList()
-    }
-
-    private fun isStandardEnvVar(name: String): Boolean {
-        if (name in STANDARD_ENV_VARS) return true
-        return STANDARD_ENV_PREFIXES.any { name.startsWith(it) }
+        return Companion.computeUndeclaredInputs(
+            rootDir = rootDir,
+            observedByTask = observedByTask,
+            auditRecords = auditRecords,
+            declaredByTask = declaredByTask,
+            gradleUserHomeDir = parameters.gradleUserHomeDir.asFile.orNull,
+            undeclaredExecutables = RewindDiagnoseTaskIoObserver.snapshotUndeclaredExecutables(),
+            skippedAuditors = skippedAuditors
+        )
     }
 
     private fun writeCacheExplainReports() {
@@ -1099,6 +1000,8 @@ abstract class RewindDiagnoseService :
             RegexOption.IGNORE_CASE
         )
 
+        private val PID_MANIFEST_REGEX = Regex(".*-pid\\d+\\.json$", RegexOption.IGNORE_CASE)
+
         private val STANDARD_ENV_VARS = setOf(
             "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE",
             "TMPDIR", "TEMP", "TMP", "PWD", "OLDPWD", "JAVA_HOME", "JRE_HOME", "JDK_HOME",
@@ -1110,6 +1013,223 @@ abstract class RewindDiagnoseService :
         )
 
         private val STANDARD_ENV_PREFIXES = listOf("REWIND_", "LC_", "XDG_", "SSH_", "DYLD_", "LD_")
+
+        internal fun parseDeclaredTaskIoSnapshot(rawJson: String): RewindDiagnoseTaskIoObserver.TaskDeclaredIoSnapshot? =
+            RewindDiagnoseTaskIoObserver.parseDeclaredTaskIoSnapshot(rawJson)
+
+        internal fun collectTaskIoManifestsFromDirs(
+            manifestDirs: Collection<File>,
+            buildStartTimeMillis: Long?,
+            target: MutableMap<String, RewindDiagnoseTaskIoObserver.TaskObservedIo>
+        ) {
+            val buildStartMs = buildStartTimeMillis ?: 0L
+            for (dir in manifestDirs) {
+                if (!dir.isDirectory) continue
+                val files = dir.listFiles { f -> f.isFile && f.extension.equals("json", true) }
+                    ?.sortedBy { it.name }
+                    ?: continue
+                for (file in files) {
+                    if (buildStartMs > 0L &&
+                        PID_MANIFEST_REGEX.matches(file.name) &&
+                        file.lastModified() < buildStartMs - 1000L
+                    ) {
+                        continue
+                    }
+                    val text = runCatching { file.readText() }.getOrNull() ?: continue
+                    ingestTaskIoManifestJson(text, target)
+                }
+            }
+        }
+
+        internal fun ingestTaskIoManifestJson(
+            text: String,
+            target: MutableMap<String, RewindDiagnoseTaskIoObserver.TaskObservedIo>
+        ) {
+            val parsed = runCatching { RewindCacheExplainAnalyzer.parseJsonValue(text) }.getOrNull() ?: return
+            @Suppress("UNCHECKED_CAST")
+            val entries: List<Map<String, Any?>> = when (parsed) {
+                is List<*> -> parsed.mapNotNull { it as? Map<String, Any?> }
+                is Map<*, *> -> {
+                    val root = parsed as Map<String, Any?>
+                    val nestedTasks = root["tasks"] as? List<*>
+                    if (nestedTasks != null) {
+                        nestedTasks.mapNotNull { it as? Map<String, Any?> }
+                    } else {
+                        listOf(root)
+                    }
+                }
+                else -> emptyList()
+            }
+
+            for (obj in entries) {
+                val taskPath = obj["taskPath"] as? String ?: continue
+                val entry = target.getOrPut(taskPath) { RewindDiagnoseTaskIoObserver.TaskObservedIo() }
+                val hasReadFilesField = obj.containsKey("readFiles") || obj.containsKey("observedInputs")
+                if (hasReadFilesField) {
+                    entry.hasFileTrace = true
+                }
+                (obj["readFiles"] as? List<*>).orEmpty().mapNotNull { it as? String }.forEach {
+                    entry.readFiles.add(it)
+                }
+                (obj["observedInputs"] as? List<*>).orEmpty().mapNotNull { it as? String }.forEach {
+                    entry.readFiles.add(it)
+                }
+                (obj["readEnv"] as? List<*>).orEmpty().mapNotNull { it as? String }.forEach {
+                    entry.readEnv.add(it)
+                }
+                (obj["readSysProps"] as? List<*>).orEmpty().mapNotNull { it as? String }.forEach {
+                    entry.readSysProps.add(it)
+                }
+            }
+        }
+
+        private fun isStandardEnvVar(name: String): Boolean {
+            if (name in STANDARD_ENV_VARS) return true
+            return STANDARD_ENV_PREFIXES.any { name.startsWith(it) }
+        }
+
+        internal fun computeUndeclaredInputs(
+            rootDir: File,
+            observedByTask: Map<String, RewindDiagnoseTaskIoObserver.TaskObservedIo>,
+            auditRecords: List<TaskAuditRecord>,
+            declaredByTask: Map<String, RewindDiagnoseTaskIoObserver.TaskDeclaredIoSnapshot>,
+            gradleUserHomeDir: File? = null,
+            undeclaredExecutables: List<UndeclaredInputFinding> = emptyList(),
+            skippedAuditors: MutableSet<String>? = null
+        ): List<UndeclaredInputFinding> {
+            val byKey = TreeMap<String, UndeclaredInputFinding>()
+            for (execFinding in undeclaredExecutables) {
+                byKey.putIfAbsent(execFinding.dedupKey(), execFinding)
+            }
+
+            val canonicalRoot = RewindDiagnoseOverlapAnalyzer.normalizePath(rootDir)
+            val canonicalUserHome = System.getProperty("user.home")?.takeIf { it.isNotBlank() }
+                ?.let { RewindDiagnoseOverlapAnalyzer.normalizePath(File(it)) }
+            val canonicalJavaHome = System.getProperty("java.home")?.takeIf { it.isNotBlank() }
+                ?.let { RewindDiagnoseOverlapAnalyzer.normalizePath(File(it)) }
+            val canonicalGradleUserHome = gradleUserHomeDir
+                ?.let { RewindDiagnoseOverlapAnalyzer.normalizePath(it) }
+
+            for ((taskPath, obs) in observedByTask) {
+                if (taskPath.substringAfterLast(':').startsWith("rewind")) continue
+                val declared = declaredByTask[taskPath]
+                if (declared == null) {
+                    skippedAuditors?.add("traceTaskIo")
+                    continue
+                }
+                val declaredInputs = declared.declaredInputFiles
+                    .map { RewindDiagnoseOverlapAnalyzer.normalizePath(File(it)) }
+                val declaredClasspath = declared.declaredClasspathFiles
+                    .map { RewindDiagnoseOverlapAnalyzer.normalizePath(File(it)) }
+                val declaredOutputs = declared.declaredOutputFiles
+                    .map { RewindDiagnoseOverlapAnalyzer.normalizePath(File(it)) }
+                val tempDirNorm = declared.temporaryDirPath?.let { RewindDiagnoseOverlapAnalyzer.normalizePath(File(it)) }
+                val declaredPropKeys = declared.declaredInputPropertyKeys
+
+                // 1. undeclared_file_input
+                for (rawFile in obs.readFiles) {
+                    val f = File(rawFile)
+                    val norm = RewindDiagnoseOverlapAnalyzer.normalizePath(if (f.isAbsolute) f else File(rootDir, rawFile))
+                    val inWorkspaceOrHome = norm.startsWith(canonicalRoot) ||
+                        (canonicalUserHome != null && norm.startsWith(canonicalUserHome))
+                    if (!inWorkspaceOrHome) continue
+
+                    val normStr = norm.toString().replace('\\', '/')
+                    if (canonicalJavaHome != null && norm.startsWith(canonicalJavaHome)) continue
+                    if (canonicalGradleUserHome != null && norm.startsWith(canonicalGradleUserHome)) continue
+                    if (normStr.contains("/.gradle/") || normStr.endsWith("/.gradle")) continue
+                    if (normStr.contains("/build/tmp/") || normStr.contains("/build/reports/rewind/")) continue
+                    if (tempDirNorm != null && norm.startsWith(tempDirNorm)) continue
+                    if (declaredInputs.any { RewindDiagnoseOverlapAnalyzer.pathsOverlap(it, norm) }) continue
+                    if (declaredClasspath.any { RewindDiagnoseOverlapAnalyzer.pathsOverlap(it, norm) }) continue
+                    if (declaredOutputs.any { RewindDiagnoseOverlapAnalyzer.pathsOverlap(it, norm) }) continue
+
+                    val displayPath = RewindDiagnoseOverlapAnalyzer.toDisplayPath(norm, canonicalRoot)
+                    val finding = UndeclaredInputFinding(
+                        kind = "undeclared_file_input",
+                        severity = "error",
+                        taskPath = taskPath,
+                        path = displayPath,
+                        detail = "Task $taskPath read file '$displayPath' during execution without declaring it in inputs or classpath.",
+                        remediation = "Declare '$displayPath' as a task input via @InputFile/@InputDirectory (with PathSensitivity.RELATIVE) or inputs.file(...)."
+                    )
+                    byKey.putIfAbsent(finding.dedupKey(), finding)
+                }
+
+                // 2. undeclared_env_input
+                for (envName in obs.readEnv) {
+                    if (isStandardEnvVar(envName)) continue
+                    val isDeclared = envName in declaredPropKeys ||
+                        "env.$envName" in declaredPropKeys ||
+                        "environment.$envName" in declaredPropKeys
+                    if (!isDeclared) {
+                        val finding = UndeclaredInputFinding(
+                            kind = "undeclared_env_input",
+                            severity = "error",
+                            taskPath = taskPath,
+                            key = envName,
+                            detail = "Task $taskPath read environment variable '$envName' without declaring it in task.inputs.properties.",
+                            remediation = "Pass '$envName' via providers.environmentVariable('$envName') into a task @Input property."
+                        )
+                        byKey.putIfAbsent(finding.dedupKey(), finding)
+                    }
+                }
+
+                // 3. undeclared_sysprop_input
+                for (propKey in obs.readSysProps) {
+                    if (RewindDiagnoseConfigLeakAnalyzer.isIgnoredSystemPropertyKey(propKey)) continue
+                    val isDeclared = propKey in declaredPropKeys ||
+                        "sysProp.$propKey" in declaredPropKeys ||
+                        "systemProperty.$propKey" in declaredPropKeys ||
+                        "systemProperties.$propKey" in declaredPropKeys
+                    if (!isDeclared) {
+                        val finding = UndeclaredInputFinding(
+                            kind = "undeclared_sysprop_input",
+                            severity = "error",
+                            taskPath = taskPath,
+                            key = propKey,
+                            detail = "Task $taskPath read system property '$propKey' without declaring it in task.inputs.properties.",
+                            remediation = "Pass '$propKey' via providers.systemProperty('$propKey') into a task @Input property."
+                        )
+                        byKey.putIfAbsent(finding.dedupKey(), finding)
+                    }
+                }
+            }
+
+            // 4. unused_declared_input (on non-incremental EXECUTED custom tasks with active file trace)
+            val auditByPath = auditRecords.associateBy { it.taskPath }
+            for ((taskPath, obs) in observedByTask) {
+                if (!obs.hasFileTrace) continue
+                val audit = auditByPath[taskPath] ?: continue
+                if (audit.outcome != "EXECUTED" || audit.isIncremental) continue
+                val declared = declaredByTask[taskPath] ?: continue
+                if (declared.isBuiltinTask) continue
+                if (taskPath.substringAfterLast(':').startsWith("rewind")) continue
+
+                val observedNorms = obs.readFiles.map { raw ->
+                    val f = File(raw)
+                    RewindDiagnoseOverlapAnalyzer.normalizePath(if (f.isAbsolute) f else File(rootDir, raw))
+                }.toSet()
+
+                for (leafStr in declared.declaredInputLeafFiles) {
+                    val leafNorm = RewindDiagnoseOverlapAnalyzer.normalizePath(File(leafStr))
+                    if (leafNorm !in observedNorms) {
+                        val displayPath = RewindDiagnoseOverlapAnalyzer.toDisplayPath(leafNorm, canonicalRoot)
+                        val finding = UndeclaredInputFinding(
+                            kind = "unused_declared_input",
+                            severity = "warning",
+                            taskPath = taskPath,
+                            path = displayPath,
+                            detail = "Custom task $taskPath declared input '$displayPath' which was not read during execution.",
+                            remediation = "Narrow inputs on $taskPath so unused file '$displayPath' does not cause unnecessary cache misses."
+                        )
+                        byKey.putIfAbsent(finding.dedupKey(), finding)
+                    }
+                }
+            }
+
+            return byKey.values.toList()
+        }
 
         private fun collectFailureLines(failures: List<FailureDetail>): List<String> {
             val out = ArrayList<String>()
@@ -1721,7 +1841,8 @@ abstract class RewindDiagnoseService :
             cacheMissTasks: List<TaskAuditRecord>,
             configLeakJsonObjects: List<String> = emptyList(),
             configIoJsonObjects: List<String> = emptyList(),
-            undeclaredInputJsonObjects: List<String> = emptyList()
+            undeclaredInputJsonObjects: List<String> = emptyList(),
+            skippedAuditors: List<String> = emptyList()
         ): String {
             val executedCount = auditRecords.count { it.outcome == "EXECUTED" }
             val upToDateCount = auditRecords.count { it.outcome == "UP-TO-DATE" }
@@ -1738,14 +1859,20 @@ abstract class RewindDiagnoseService :
                 configIoFindingsCount + undeclaredInputsCount
             val status = when {
                 failedCount > 0 -> "failed"
-                totalFindings == 0 -> "clean"
-                else -> "violations_found"
+                totalFindings > 0 -> "violations_found"
+                skippedAuditors.isNotEmpty() -> "inconclusive"
+                else -> "clean"
             }
 
             val sb = StringBuilder(1024)
             sb.append("{\n")
             sb.append("  \"schemaVersion\": \"rewind-hermeticity/v1\",\n")
             sb.append("  \"status\": ").append(jsonStringOrNull(status)).append(",\n")
+            if (skippedAuditors.isNotEmpty()) {
+                sb.append("  \"skippedAuditors\": ")
+                appendStringArray(sb, skippedAuditors, indent = "  ")
+                sb.append(",\n")
+            }
             sb.append("  \"mode\": \"passive\",\n")
             sb.append("  \"gradleVersion\": ").append(jsonStringOrNull(gradleVersion)).append(",\n")
             sb.append("  \"javaVersion\": ").append(jsonStringOrNull(javaVersion)).append(",\n")

@@ -82,6 +82,39 @@ internal object RewindNestedBuildSupport {
         return nested.forwardedBuildArgs.getOrElse(emptyList())
     }
 
+    private val STATE_AXIS_SYS_PROPS = setOf(
+        "org.gradle.daemon",
+        "org.gradle.caching",
+        "org.gradle.configuration-cache",
+        "org.gradle.unsafe.isolated-projects"
+    )
+
+    private val STATE_AXIS_CLI_FLAGS = setOf(
+        "--daemon",
+        "--no-daemon",
+        "--build-cache",
+        "--no-build-cache",
+        "--configuration-cache",
+        "--no-configuration-cache"
+    )
+
+    /**
+     * Strips outer state-axis flags (`-Dorg.gradle.{daemon,caching,configuration-cache,unsafe.isolated-projects}`
+     * and `--{no-,}{daemon,build-cache,configuration-cache}`) so explicit matrix cell axes never collide with
+     * forwarded outer properties.
+     */
+    fun stripStateAxisArgs(args: List<String>): List<String> =
+        args.filterNot { arg ->
+            if (arg in STATE_AXIS_CLI_FLAGS) {
+                true
+            } else if (arg.startsWith("-D")) {
+                val propKey = arg.removePrefix("-D").substringBefore('=')
+                propKey in STATE_AXIS_SYS_PROPS
+            } else {
+                false
+            }
+        }
+
     /**
      * The failure of a Gradle run: the "* What went wrong:" section bounded at the next `* ` header (so
      * "* Try:" hints are never returned), as its first line plus its `> ` detail lines joined with spaces,

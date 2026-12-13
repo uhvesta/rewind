@@ -39,6 +39,11 @@ public final class ClassSummaryIndex {
     public static final int FLAG_RETURNS_FRESH = 0x0020;
     public static final int FLAG_ARG_ESCAPE_MASK = 0x3FC0;
     public static final int FLAG_IS_EFFECTIVELY_FINAL_CLASS = 0x4000;
+    public static final int EFFECT_FLAGS_MASK = FLAG_READS_SHARED
+            | FLAG_WRITES_SHARED
+            | FLAG_HAS_SYNC
+            | FLAG_HAS_ENV_OR_CLOCK
+            | FLAG_HAS_YIELD_FREE_LOOP;
 
     public static final int EF_STATIC_CLINIT_ONLY = 0x01;
     public static final int EF_INSTANCE_INIT_ONLY_THIS_UNESCAPED = 0x02;
@@ -402,7 +407,8 @@ public final class ClassSummaryIndex {
     }
 
     public boolean isPureMethod(String internalClassName, String methodName, String desc) {
-        return getMethodFlags(internalClassName, methodName, desc) == 0;
+        int flags = getMethodFlags(internalClassName, methodName, desc);
+        return flags >= 0 && (flags & EFFECT_FLAGS_MASK) == 0;
     }
 
     public int getEffectivelyFinalFlags(String ownerInternalName, String fieldName) {

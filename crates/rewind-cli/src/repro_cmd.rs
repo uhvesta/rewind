@@ -177,7 +177,7 @@ pub fn resolve_capsule_path(args: &ReproArgs) -> Result<PathBuf> {
             return Ok(found);
         }
         bail!(
-            "no capsule-v1.json found under '{}' (run Gradle with rewind-profile-init.gradle.kts first)",
+            "no failure capsule found under '{}' (expected build/reports/rewind/capsule-v1.json from Gradle or .rewind/capsules/**/capsule-v2.bin / $REWIND_CAPSULE_DIR from pytest)",
             args.dir.display()
         );
     }
@@ -450,6 +450,7 @@ impl ReproExecutor for JvmReproExecutor {
                 "dev.rewind.agent.RewindRunner",
                 "--uninstrumented",
                 "--junit",
+                "--",
                 &target,
             ]);
         #[cfg(unix)]
@@ -792,6 +793,9 @@ pub fn handle_repro(args: &ReproArgs) -> Result<i32> {
         // F-TRUST-05: replayed through the local Bazel, never through the JVM pipeline.
         v2::PreparedCapsule::BazelReplay(cap) => {
             return bazel::run_bazel_replay(args, &capsule_path, &cap);
+        }
+        v2::PreparedCapsule::PythonReplay(plan) => {
+            return v2::run_python_v2_repro(args, &capsule_path, &plan, expected_sig);
         }
     };
     // F-TRUST-01: a capsule is data. Sanitize it before anything reads paths from it or runs
@@ -1136,7 +1140,7 @@ mod tests {
         let mut last_args = base_args(root.to_path_buf());
         last_args.last = true;
         let err_none = resolve_capsule_path(&last_args).unwrap_err();
-        assert!(err_none.to_string().contains("no capsule-v1.json found"));
+        assert!(err_none.to_string().contains("no failure capsule found"));
 
         // Explicit relative path under --dir resolves cleanly.
         let cap_file = root.join("build/reports/rewind/capsule-v1.json");
@@ -1303,7 +1307,7 @@ mod tests {
             };
             let out = executor.run_uninstrumented(&plan).unwrap();
             assert!(out.passed);
-            assert!(out.stdout.contains("dev.rewind.agent.RewindRunner\n--uninstrumented\n--junit\ncom.example.T#m"));
+            assert!(out.stdout.contains("dev.rewind.agent.RewindRunner\n--uninstrumented\n--junit\n--\ncom.example.T#m"));
             assert!(!out.stdout.contains("-javaagent:"));
         }
     }
@@ -1702,7 +1706,7 @@ mod tests {
         );
         assert!(out.stdout.contains("-cp \""));
         assert!(out.stdout.contains(
-            "dev.rewind.agent.RewindRunner\n--uninstrumented\n--junit\ncom.example.T#m"
+            "dev.rewind.agent.RewindRunner\n--uninstrumented\n--junit\n--\ncom.example.T#m"
         ));
         assert!(!out.stdout.contains("gradlew"));
     }

@@ -22,6 +22,7 @@ import java.io.FileOutputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.TreeMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
@@ -67,6 +68,8 @@ abstract class RewindIsolatedOrderGateService :
 
     private val plannedTasks = HashSet<String>()
     private val completedTasks = HashSet<String>()
+    private val runningTasks = HashSet<String>()
+    private val waitingByRank = TreeMap<Int, String>()
     private val executedOrder = ArrayList<String>()
     private val executedOutcomes = LinkedHashMap<String, String>()
     private val anyFailed = AtomicBoolean(false)
@@ -135,7 +138,7 @@ abstract class RewindIsolatedOrderGateService :
         val spec = activeSpec()
         val ordered = effectiveOrderedTasks(spec)
         val idx = ordered.indexOf(taskPath)
-        if (idx <= 0) {
+        if (idx < 0) {
             return true
         }
 
@@ -157,26 +160,48 @@ abstract class RewindIsolatedOrderGateService :
                 return missing
             }
 
-            while (!anyFailed.get() && !closed.get()) {
-                val pending = pendingPredecessors()
-                if (pending.isEmpty()) {
-                    return true
+            try {
+                while (!anyFailed.get() && !closed.get()) {
+                    val pending = pendingPredecessors()
+                    if (pending.isEmpty()) {
+                        return true
+                    }
+                    val remainingNs = deadlineNs - System.nanoTime()
+                    if (remainingNs <= 0L) {
+                        Logging.getLogger(RewindIsolatedOrderGateService::class.java).warn(
+                            "[rewind] Isolated order gate timed out after ${timeoutMs}ms waiting for $taskPath predecessors: $pending"
+                        )
+                        return false
+                    }
+                    waitingByRank[idx] = taskPath
+                    val hasPlan = plannedTasks.isNotEmpty()
+                    try {
+                        if (!hasPlan && runningTasks.isEmpty() && waitingByRank.isNotEmpty()) {
+                            val graceNs = minOf(remainingNs, IDLE_FRONTIER_GRACE_NS)
+                            condition.awaitNanos(graceNs)
+                            if (!anyFailed.get() &&
+                                !closed.get() &&
+                                plannedTasks.isEmpty() &&
+                                runningTasks.isEmpty() &&
+                                waitingByRank.isNotEmpty() &&
+                                waitingByRank.firstKey() == idx &&
+                                pendingPredecessors().isNotEmpty()
+                            ) {
+                                return false
+                            }
+                        } else {
+                            condition.awaitNanos(remainingNs)
+                        }
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return false
+                    }
                 }
-                val remainingNs = deadlineNs - System.nanoTime()
-                if (remainingNs <= 0L) {
-                    Logging.getLogger(RewindIsolatedOrderGateService::class.java).warn(
-                        "[rewind] Isolated order gate timed out after ${timeoutMs}ms waiting for $taskPath predecessors: $pending"
-                    )
-                    return false
-                }
-                try {
-                    condition.awaitNanos(remainingNs)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return false
-                }
+                return pendingPredecessors().isEmpty() && !anyFailed.get()
+            } finally {
+                waitingByRank.remove(idx, taskPath)
+                runningTasks.add(taskPath)
             }
-            return pendingPredecessors().isEmpty() && !anyFailed.get()
         }
     }
 
@@ -186,6 +211,7 @@ abstract class RewindIsolatedOrderGateService :
      */
     fun markCompleted(taskPath: String, outcome: String = "Executed", failed: Boolean = false) {
         lock.withLock {
+            runningTasks.remove(taskPath)
             if (!executedOutcomes.containsKey(taskPath)) {
                 executedOrder.add(taskPath)
                 executedOutcomes[taskPath] = outcome
@@ -262,6 +288,7 @@ abstract class RewindIsolatedOrderGateService :
     companion object {
         const val SERVICE_NAME = "rewindIsolatedOrderGate"
         const val DEFAULT_TIMEOUT_MS = 30_000L
+        private const val IDLE_FRONTIER_GRACE_NS = 150_000_000L
 
         private const val MAGIC_R = 0x52.toByte()
         private const val MAGIC_W = 0x57.toByte()

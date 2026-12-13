@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -719,6 +720,9 @@ public final class RewindRunner {
                 }
                 if (configMap.get("unmanagedPolicy") == null && configMap.get("unmanaged_policy") == null) {
                     String unmanagedEnv = strVal(envMap.get("REWIND_UNMANAGED"));
+                    if (isBlank(unmanagedEnv)) {
+                        unmanagedEnv = strVal(envMap.get("REWIND_UNMANAGED_POLICY"));
+                    }
                     if (!isBlank(unmanagedEnv)) {
                         config.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.parse(unmanagedEnv);
                         if (config.unmanagedPolicy == RewindScheduler.UnmanagedThreadPolicy.FAIL) {
@@ -742,6 +746,9 @@ public final class RewindRunner {
                 }
                 if (configMap.get("executorDescriptors") == null) {
                     String executorsEnv = strVal(envMap.get("REWIND_EXECUTORS"));
+                    if (isBlank(executorsEnv)) {
+                        executorsEnv = strVal(envMap.get("REWIND_EXECUTOR_DESCRIPTORS"));
+                    }
                     if (!isBlank(executorsEnv)) {
                         config.executorDescriptors = executorsEnv.trim();
                     }
@@ -1373,6 +1380,40 @@ public final class RewindRunner {
                 }
             }
             return super.getResource(name);
+        }
+
+        @Override
+        public Enumeration<URL> getResources(String name) throws IOException {
+            LinkedHashMap<String, URL> merged = new LinkedHashMap<>();
+            boolean parentFirst = name != null && isParentFirst(name.replace('/', '.'));
+            if (parentFirst) {
+                drainResources(parentResources(name), merged);
+                drainResources(findResources(name), merged);
+            } else {
+                drainResources(findResources(name), merged);
+                drainResources(parentResources(name), merged);
+            }
+            return Collections.enumeration(merged.values());
+        }
+
+        private Enumeration<URL> parentResources(String name) throws IOException {
+            ClassLoader parent = getParent();
+            return parent != null ? parent.getResources(name) : ClassLoader.getSystemResources(name);
+        }
+
+        private static void drainResources(Enumeration<URL> urls, Map<String, URL> merged) {
+            if (urls == null) {
+                return;
+            }
+            while (urls.hasMoreElements()) {
+                URL url = urls.nextElement();
+                if (url != null) {
+                    String key = url.toExternalForm();
+                    if (!merged.containsKey(key)) {
+                        merged.put(key, url);
+                    }
+                }
+            }
         }
     }
 
@@ -2799,6 +2840,9 @@ public final class RewindRunner {
             cfg.sleepJitterPct = Integer.parseInt(sleepJitterEnv.trim());
         }
         String unmanagedEnv = System.getenv("REWIND_UNMANAGED");
+        if (isBlank(unmanagedEnv)) {
+            unmanagedEnv = System.getenv("REWIND_UNMANAGED_POLICY");
+        }
         if (!isBlank(unmanagedEnv)) {
             cfg.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.parse(unmanagedEnv);
             if (cfg.unmanagedPolicy == RewindScheduler.UnmanagedThreadPolicy.FAIL) {
@@ -2810,6 +2854,9 @@ public final class RewindRunner {
             cfg.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.FAIL;
         }
         String executorsEnv = System.getenv("REWIND_EXECUTORS");
+        if (isBlank(executorsEnv)) {
+            executorsEnv = System.getenv("REWIND_EXECUTOR_DESCRIPTORS");
+        }
         if (!isBlank(executorsEnv)) {
             cfg.executorDescriptors = executorsEnv.trim();
         }

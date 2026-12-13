@@ -112,5 +112,7 @@ kt_jvm_library(
         ("rewind_requested_task_closure_and_stale_outputs_test", "dev.rewind.gradle.RewindRequestedTaskClosureAndStaleOutputsTest"),
         ("rewind_stale_output_cleaner_guard_test", "dev.rewind.gradle.RewindStaleOutputCleanerGuardTest"),
         ("rewind_config_io_self_filter_and_stale_report_test", "dev.rewind.gradle.RewindConfigIoSelfFilterAndStaleReportTest"),
+        ("rewind_cc_auditor_honesty_test", "dev.rewind.gradle.RewindCcAuditorHonestyTest"),
+        ("rewind_order_gate_and_snapshot_lifecycle_test", "dev.rewind.gradle.RewindOrderGateAndSnapshotLifecycleTest"),
     ]
 ]

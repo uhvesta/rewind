@@ -125,7 +125,47 @@ public final class TwoPassMethodAnalyzer {
             "stream",
             "parallelStream",
             "toArray",
-            "subList"
+            "subList",
+            "descendingSet",
+            "descendingMap",
+            "descendingIterator",
+            "navigableKeySet",
+            "subSet",
+            "headSet",
+            "tailSet",
+            "subMap",
+            "headMap",
+            "tailMap",
+            "reversed",
+            "sequencedKeySet",
+            "sequencedValues",
+            "sequencedEntrySet"
+    );
+
+    private static final Set<String> COLLECTION_VIEW_ESCAPE_METHODS = unmodifiableSet(
+            "subList",
+            "entrySet",
+            "keySet",
+            "values",
+            "iterator",
+            "listIterator",
+            "spliterator",
+            "stream",
+            "parallelStream",
+            "descendingSet",
+            "descendingMap",
+            "descendingIterator",
+            "navigableKeySet",
+            "subSet",
+            "headSet",
+            "tailSet",
+            "subMap",
+            "headMap",
+            "tailMap",
+            "reversed",
+            "sequencedKeySet",
+            "sequencedValues",
+            "sequencedEntrySet"
     );
 
     private static final Set<String> COLLECTION_SHADOW_OWNERS = unmodifiableSet(
@@ -137,6 +177,8 @@ public final class TwoPassMethodAnalyzer {
             "java/util/NavigableSet",
             "java/util/Queue",
             "java/util/Deque",
+            "java/util/ArrayDeque",
+            "java/util/PriorityQueue",
             "java/util/Vector",
             "java/util/Stack",
             "java/util/Map",
@@ -1624,7 +1666,7 @@ public final class TwoPassMethodAnalyzer {
         if (!summaryIndex.isEmpty()) {
             int idxFlags = summaryIndex.getMethodFlags(className, m.name, m.desc);
             if (idxFlags >= 0) {
-                flags |= idxFlags;
+                flags |= (idxFlags & ClassSummaryIndex.EFFECT_FLAGS_MASK);
             }
         }
 
@@ -1714,11 +1756,12 @@ public final class TwoPassMethodAnalyzer {
                 int calleeFlags = summaryIndex.isEmpty()
                         ? -1
                         : summaryIndex.getMethodFlags(min.owner, min.name, min.desc);
-                if (calleeFlags >= 0) {
-                    flags |= (calleeFlags & (ClassSummaryIndex.FLAG_READS_SHARED
-                            | ClassSummaryIndex.FLAG_WRITES_SHARED
-                            | ClassSummaryIndex.FLAG_HAS_SYNC
-                            | ClassSummaryIndex.FLAG_HAS_ENV_OR_CLOCK));
+                boolean summaryTrustedForDispatch = calleeFlags >= 0
+                        && (op == Opcodes.INVOKESTATIC
+                                || op == Opcodes.INVOKESPECIAL
+                                || (calleeFlags & ClassSummaryIndex.FLAG_IS_EFFECTIVELY_FINAL_CLASS) != 0);
+                if (summaryTrustedForDispatch) {
+                    flags |= (calleeFlags & ClassSummaryIndex.EFFECT_FLAGS_MASK);
                 } else if (!isPureJdkValueMethod(min.owner, min.name, min.desc)
                         && !("java/lang/StringBuilder".equals(min.owner)
                                 && ("<init>".equals(min.name)
@@ -2631,8 +2674,9 @@ public final class TwoPassMethodAnalyzer {
                             if ((op == Opcodes.INVOKEVIRTUAL || op == Opcodes.INVOKEINTERFACE)
                                     && isTrackableCollectionCall(min.name)) {
                                 out.collectionCalls.put(Integer.valueOf(idx), Integer.valueOf(allocId(recv)));
-                            } else if (op == Opcodes.INVOKEVIRTUAL
-                                    && ("wait".equals(min.name) || "notify".equals(min.name) || "notifyAll".equals(min.name))) {
+                            } else if (COLLECTION_VIEW_ESCAPE_METHODS.contains(min.name)
+                                    || (op == Opcodes.INVOKEVIRTUAL
+                                            && ("wait".equals(min.name) || "notify".equals(min.name) || "notifyAll".equals(min.name)))) {
                                 out.escapedAllocIds.add(Integer.valueOf(allocId(recv)));
                             }
                         } else if (isFreshArray(recv)) {
@@ -2654,10 +2698,17 @@ public final class TwoPassMethodAnalyzer {
                                 retVal = recvVal;
                             } else if (retType.getSort() == Type.ARRAY
                                     && summaryIndex != null
-                                    && !summaryIndex.isEmpty()
-                                    && (summaryIndex.getMethodFlags(min.owner, min.name, min.desc)
-                                            & ClassSummaryIndex.FLAG_RETURNS_FRESH) != 0) {
-                                retVal = makeFreshArray(idx);
+                                    && !summaryIndex.isEmpty()) {
+                                int retCalleeFlags = summaryIndex.getMethodFlags(min.owner, min.name, min.desc);
+                                boolean dispatchSafe = retCalleeFlags >= 0
+                                        && (op == Opcodes.INVOKESTATIC
+                                                || op == Opcodes.INVOKESPECIAL
+                                                || (retCalleeFlags & ClassSummaryIndex.FLAG_IS_EFFECTIVELY_FINAL_CLASS) != 0);
+                                if (dispatchSafe && (retCalleeFlags & ClassSummaryIndex.FLAG_RETURNS_FRESH) != 0) {
+                                    retVal = makeFreshArray(idx);
+                                } else {
+                                    retVal = VAL_SHARED;
+                                }
                             } else {
                                 retVal = VAL_SHARED;
                             }

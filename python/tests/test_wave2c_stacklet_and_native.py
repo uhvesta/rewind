@@ -40,10 +40,13 @@ from rewindpy.native_bridge import (
 from rewindpy.protocol import (
     PROBE_FLAG_HAD_EXTERNAL_IO,
     PROBE_FLAG_HAD_UNMANAGED,
+    PROBE_FLAG_HAS_DECIDING_STEP,
     PROBE_FLAG_HAS_JSON_FALLBACK,
+    PROBE_FLAG_PASS_FAST,
     PROBE_FLAG_REPLAYABLE,
     PROBE_FLAG_TARGET_REACHED_KNOWN,
     PROBE_FLAG_TARGET_REACHED_VALUE,
+    PROBE_FLAG_VALID_COMPLETION,
     PROBE_OUTCOME_MAGIC,
     PROBE_OUTCOME_SIZE,
     ProbeOutcome,
@@ -378,6 +381,8 @@ def test_probe_outcome_binary_layout_and_mmap_slots(tmp_path: Path) -> None:
         | PROBE_FLAG_HAD_UNMANAGED
         | PROBE_FLAG_TARGET_REACHED_KNOWN
         | PROBE_FLAG_TARGET_REACHED_VALUE
+        | PROBE_FLAG_VALID_COMPLETION
+        | PROBE_FLAG_PASS_FAST
         | PROBE_FLAG_HAS_JSON_FALLBACK
         | PROBE_FLAG_HAD_EXTERNAL_IO
     )
@@ -390,28 +395,51 @@ def test_probe_outcome_binary_layout_and_mmap_slots(tmp_path: Path) -> None:
         flags=flags,
         event_hash_bytes=digest,
         deciding_step=-1,
+        seed=0x123456789ABCDEF0,
     )
     packed = outcome.pack()
     assert len(packed) == 96
     assert packed[0:8] == b"RWPO0001"
-    assert packed[8] == 1
-    assert packed[9:12] == b"\x00\x00\x00"
+    assert struct.unpack("<I", packed[8:12])[0] == 1
     assert struct.unpack("<i", packed[12:16])[0] == -11
     assert struct.unpack("<Q", packed[16:24])[0] == 0x0102030405060708
     assert struct.unpack("<Q", packed[24:32])[0] == 987_654_321_012
     assert struct.unpack("<Q", packed[32:40])[0] == 42_000
-    assert struct.unpack("<I", packed[40:44])[0] == flags
-    assert packed[44:48] == b"\x00\x00\x00\x00"
+    assert struct.unpack("<Q", packed[40:48])[0] == flags
     assert packed[48:80] == digest
-    assert struct.unpack("<q", packed[80:88])[0] == -1
-    assert packed[88:96] == b"\x00" * 8
+    assert struct.unpack("<Q", packed[80:88])[0] == 0xFFFFFFFFFFFFFFFF
+    assert struct.unpack("<Q", packed[88:96])[0] == 0x123456789ABCDEF0
 
     unpacked = ProbeOutcome.unpack(packed)
     assert unpacked == outcome
 
+    deciding_outcome = ProbeOutcome(
+        status="deadlock",
+        exit_code=2,
+        steps=77,
+        virtual_time_ns=500,
+        event_count=12,
+        flags=PROBE_FLAG_REPLAYABLE,
+        event_hash_bytes=digest,
+        deciding_step=55,
+        seed=99,
+    )
+    deciding_packed = deciding_outcome.pack()
+    assert struct.unpack("<I", deciding_packed[8:12])[0] == 3
+    assert struct.unpack("<Q", deciding_packed[40:48])[0] == (
+        PROBE_FLAG_REPLAYABLE | PROBE_FLAG_HAS_DECIDING_STEP
+    )
+    assert struct.unpack("<Q", deciding_packed[80:88])[0] == 55
+    assert struct.unpack("<Q", deciding_packed[88:96])[0] == 99
+    deciding_unpacked = ProbeOutcome.unpack(deciding_packed)
+    assert deciding_unpacked.status == "deadlock"
+    assert deciding_unpacked.deciding_step == 55
+    assert deciding_unpacked.seed == 99
+    assert deciding_unpacked.flags & PROBE_FLAG_HAS_DECIDING_STEP
+
     # Multi-slot mmap write/read roundtrip
     slot_path = tmp_path / ".probe_outcome.bin"
-    statuses = ("pass", "fail", "deadlock", "timeout", "divergence", "unmanaged_error", "error", "harness_error")
+    statuses = ("pass", "fail", "timeout", "deadlock", "divergence", "unmanaged_error", "harness_error", "error")
     for idx, st in enumerate(statuses):
         wr = WorkerResult(
             status=st,
@@ -423,11 +451,15 @@ def test_probe_outcome_binary_layout_and_mmap_slots(tmp_path: Path) -> None:
             had_unmanaged=(idx % 2 == 1),
             replayable=(idx % 3 != 0),
             target_reached=(idx % 2 == 0),
+            valid_completion=(st == "pass"),
+            had_external_io=(idx % 2 == 0),
         )
         po = ProbeOutcome.from_worker_result(
             wr,
             deciding_step=(idx * 5 if idx else -1),
             has_json_fallback=(st != "pass"),
+            seed=1000 + idx,
+            pass_fast=(st == "pass"),
         )
         write_probe_outcome(slot_path, po, slot_index=idx)
 
@@ -436,12 +468,17 @@ def test_probe_outcome_binary_layout_and_mmap_slots(tmp_path: Path) -> None:
         assert got.status == st
         assert got.steps == 100 + idx
         assert got.deciding_step == (idx * 5 if idx else -1)
+        assert got.seed == 1000 + idx
+        assert bool(got.flags & PROBE_FLAG_PASS_FAST) == (st == "pass")
+        assert bool(got.flags & PROBE_FLAG_HAS_DECIDING_STEP) == (idx > 0)
         converted = got.to_worker_result()
         assert converted.status == st
         assert converted.event_hash == "sha256:" + f"{idx:02x}" * 32
         assert converted.had_unmanaged == (idx % 2 == 1)
         assert converted.replayable == (idx % 3 != 0)
         assert converted.target_reached == (idx % 2 == 0)
+        assert converted.valid_completion == (st == "pass")
+        assert converted.had_external_io == (idx % 2 == 0)
 
 
 def test_surgical_strategy_and_target_bci_set_wiring(tmp_path: Path) -> None:

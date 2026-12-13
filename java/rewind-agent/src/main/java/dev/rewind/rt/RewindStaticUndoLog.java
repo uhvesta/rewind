@@ -214,12 +214,21 @@ public final class RewindStaticUndoLog {
      */
     public static void classifyStaticField(String ownerInternalName, String fieldName, String descriptor) {
         String desc = (descriptor != null && !descriptor.isEmpty()) ? descriptor : "Ljava/lang/Object;";
+        if (isSyntheticEnumValuesArray(fieldName, desc)) {
+            return;
+        }
         if (isKnownImmutableDescriptor(desc)) {
             return;
         }
         String owner = normalizeOwner(ownerInternalName);
         markUnsafe(owner, owner.replace('/', '.') + "." + (fieldName != null ? fieldName : "") + " " + desc
                 + " is not known to be immutable");
+    }
+
+    private static boolean isSyntheticEnumValuesArray(String fieldName, String descriptor) {
+        return ("$VALUES".equals(fieldName) || "ENUM$VALUES".equals(fieldName))
+                && descriptor != null
+                && descriptor.startsWith("[L");
     }
 
     /** Primitives and allow-listed immutable reference types only; every array is mutable. */

@@ -212,7 +212,7 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-const CHECK_JSON_MAX_RUNS: usize = 20;
+pub const CHECK_JSON_MAX_RUNS: usize = 20;
 
 fn strip_command_field(mut val: serde_json::Value) -> serde_json::Value {
     if let Some(obj) = val.as_object_mut() {
@@ -229,14 +229,42 @@ fn strip_command_from_array(arr: &mut [serde_json::Value]) {
     }
 }
 
-fn compact_run_record_json(rec: &RunRecord) -> serde_json::Value {
+pub fn compact_run_record_json(rec: &RunRecord) -> serde_json::Value {
     match serde_json::to_value(rec) {
         Ok(val) => strip_command_field(val),
         Err(_) => serde_json::Value::Null,
     }
 }
 
-fn compact_exhaustive_json(ex: &ExhaustiveReport) -> serde_json::Value {
+pub fn compact_run_slice_json<R: std::borrow::Borrow<RunRecord>>(
+    runs: &[R],
+    max_runs: usize,
+) -> (Vec<serde_json::Value>, usize, bool) {
+    let total = runs.len();
+    let truncated = total > max_runs;
+    let compacted = runs
+        .iter()
+        .take(max_runs)
+        .map(|r| compact_run_record_json(r.borrow()))
+        .collect();
+    (compacted, total, truncated)
+}
+
+pub fn apply_events_limit(
+    events: &mut Vec<CanonicalEvent>,
+    limit: Option<usize>,
+) -> Option<usize> {
+    if let Some(limit) = limit {
+        if events.len() > limit {
+            let total = events.len();
+            events.truncate(limit);
+            return Some(total);
+        }
+    }
+    None
+}
+
+pub fn compact_exhaustive_json(ex: &ExhaustiveReport) -> serde_json::Value {
     let Ok(mut val) = serde_json::to_value(ex) else {
         return serde_json::Value::Null;
     };
@@ -300,6 +328,10 @@ struct CheckJsonOutput<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     why_no_repro: Option<WhyNoReproReport>,
     retained_passing: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retained_passing_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retained_passing_truncated: Option<bool>,
     failed_runs: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failed_runs_total: Option<usize>,
@@ -307,6 +339,10 @@ struct CheckJsonOutput<'a> {
     failed_runs_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     harness_error_runs: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harness_error_runs_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harness_error_runs_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     next: Vec<String>,
 }
@@ -1287,12 +1323,12 @@ pub fn write_check_output_with_store(
         } else if let Some(why) = &why_no_repro {
             next.extend(why.next_commands.iter().cloned());
         }
-        let failed_runs_total = if batch.failed_runs.len() > CHECK_JSON_MAX_RUNS {
-            Some(batch.failed_runs.len())
-        } else {
-            None
-        };
-        let failed_runs_truncated = failed_runs_total.map(|_| true);
+        let (retained_passing, retained_passing_total_raw, retained_passing_is_truncated) =
+            compact_run_slice_json(&batch.retained_passing, CHECK_JSON_MAX_RUNS);
+        let (failed_runs, failed_runs_total_raw, failed_runs_is_truncated) =
+            compact_run_slice_json(&batch.failed_runs, CHECK_JSON_MAX_RUNS);
+        let (harness_error_runs_json, harness_total_raw, harness_is_truncated) =
+            compact_run_slice_json(&harness_error_runs, CHECK_JSON_MAX_RUNS);
         let payload = CheckJsonOutput {
             total_schedules: total,
             distinct_schedules: distinct,
@@ -1313,25 +1349,16 @@ pub fn write_check_output_with_store(
             guided,
             clustering,
             why_no_repro,
-            retained_passing: batch
-                .retained_passing
-                .iter()
-                .take(CHECK_JSON_MAX_RUNS)
-                .map(compact_run_record_json)
-                .collect(),
-            failed_runs: batch
-                .failed_runs
-                .iter()
-                .take(CHECK_JSON_MAX_RUNS)
-                .map(compact_run_record_json)
-                .collect(),
-            failed_runs_total,
-            failed_runs_truncated,
-            harness_error_runs: harness_error_runs
-                .iter()
-                .take(CHECK_JSON_MAX_RUNS)
-                .map(|r| compact_run_record_json(r))
-                .collect(),
+            retained_passing,
+            retained_passing_total: retained_passing_is_truncated
+                .then_some(retained_passing_total_raw),
+            retained_passing_truncated: retained_passing_is_truncated.then_some(true),
+            failed_runs,
+            failed_runs_total: failed_runs_is_truncated.then_some(failed_runs_total_raw),
+            failed_runs_truncated: failed_runs_is_truncated.then_some(true),
+            harness_error_runs: harness_error_runs_json,
+            harness_error_runs_total: harness_is_truncated.then_some(harness_total_raw),
+            harness_error_runs_truncated: harness_is_truncated.then_some(true),
             next,
         };
         write_line_ignoring_broken_pipe(
@@ -1518,7 +1545,7 @@ pub fn write_check_output_with_store(
 struct ReplayJsonOutput<'a> {
     identical: bool,
     parent_run_id: &'a str,
-    run: &'a RunRecord,
+    run: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     inputs_drift: Option<&'a InputsDrift>,
 }
@@ -1713,7 +1740,7 @@ fn write_replay_output(
         let payload = ReplayJsonOutput {
             identical,
             parent_run_id,
-            run: rec,
+            run: compact_run_record_json(rec),
             inputs_drift,
         };
         write_line_ignoring_broken_pipe(
@@ -1931,15 +1958,13 @@ fn write_fork_output(
     out: &mut impl Write,
 ) -> Result<()> {
     if json {
-        let rendered = if let Some(drift) = inputs_drift {
-            let mut val = serde_json::to_value(rec)?;
+        let mut val = compact_run_record_json(rec);
+        if let Some(drift) = inputs_drift {
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("inputsDrift".to_string(), serde_json::to_value(drift)?);
             }
-            serde_json::to_string_pretty(&val)?
-        } else {
-            serde_json::to_string_pretty(rec)?
-        };
+        }
+        let rendered = serde_json::to_string_pretty(&val)?;
         write_line_ignoring_broken_pipe(out, format_args!("{rendered}"))?;
     } else {
         let mut keep = write_line_ignoring_broken_pipe(
@@ -2141,21 +2166,43 @@ pub fn flush_ignoring_broken_pipe(out: &mut impl Write) -> Result<()> {
 
 fn write_events_output(
     events: &[CanonicalEvent],
+    total_events: Option<usize>,
     json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     if json {
-        write_line_ignoring_broken_pipe(
-            out,
-            format_args!("{}", serde_json::to_string_pretty(events)?),
-        )?;
+        let rendered = if let Some(total) = total_events {
+            let payload = serde_json::json!({
+                "events": events,
+                "totalEvents": total,
+                "truncated": true,
+            });
+            serde_json::to_string_pretty(&payload)?
+        } else {
+            serde_json::to_string_pretty(events)?
+        };
+        write_line_ignoring_broken_pipe(out, format_args!("{rendered}"))?;
     } else {
+        let mut keep = true;
         for ev in events {
             if !write_line_ignoring_broken_pipe(
                 out,
                 format_args!("{:>6} t={:<10} {}", ev.step, ev.t, format_event_summary(ev)),
             )? {
+                keep = false;
                 break;
+            }
+        }
+        if keep {
+            if let Some(total) = total_events {
+                write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "... ({} of {} events shown; raise --limit or narrow --from/--to)",
+                        events.len(),
+                        total
+                    ),
+                )?;
             }
         }
     }
@@ -2210,6 +2257,12 @@ fn write_ls_output(
 }
 
 fn handle_events(args: &EventsArgs) -> Result<i32> {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    handle_events_to(args, &mut out)
+}
+
+fn handle_events_to(args: &EventsArgs, out: &mut impl Write) -> Result<i32> {
     if let (Some(from), Some(to)) = (args.from, args.to) {
         if from > to {
             anyhow::bail!("invalid step range: --from ({from}) must be <= --to ({to})");
@@ -2254,9 +2307,8 @@ fn handle_events(args: &EventsArgs) -> Result<i32> {
         }
     })?;
 
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    write_events_output(&filtered, args.json, &mut out)?;
+    let total_events = apply_events_limit(&mut filtered, args.limit);
+    write_events_output(&filtered, total_events, args.json, out)?;
 
     Ok(0)
 }
@@ -3068,8 +3120,8 @@ EOF
             remaining_bytes: 16,
             writes: 0,
         };
-        write_events_output(&events, false, &mut writer).unwrap();
-        write_events_output(&events, true, &mut writer).unwrap();
+        write_events_output(&events, None, false, &mut writer).unwrap();
+        write_events_output(&events, None, true, &mut writer).unwrap();
 
         let rec = RunRecord {
             format_version: 1,
@@ -6206,6 +6258,7 @@ EOF
         let replay_json: serde_json::Value = serde_json::from_slice(&replay_json_buf).unwrap();
         assert_eq!(replay_json["inputsDrift"]["parentInputsHash"], "sha256:parent");
         assert_eq!(replay_json["inputsDrift"]["currentInputsHash"], "sha256:changed");
+        assert!(replay_json["run"].get("command").is_none());
 
         let mut fork_json_buf = Vec::new();
         write_fork_output(
@@ -6220,6 +6273,7 @@ EOF
         let fork_json: serde_json::Value = serde_json::from_slice(&fork_json_buf).unwrap();
         assert_eq!(fork_json["inputsDrift"]["parentInputsHash"], "sha256:parent");
         assert_eq!(fork_json["inputsDrift"]["currentInputsHash"], "sha256:changed");
+        assert!(fork_json.get("command").is_none());
     }
 
     #[test]
@@ -6558,6 +6612,7 @@ EOF
             to: Some(5),
             thread: None,
             kind: None,
+            limit: None,
             json: false,
             store: Some(store.root().to_path_buf()),
         };
@@ -6573,6 +6628,7 @@ EOF
             to: None,
             thread: None,
             kind: None,
+            limit: None,
             json: false,
             store: Some(store.root().to_path_buf()),
         };
@@ -6717,5 +6773,99 @@ EOF
             report.next_commands[2],
             "rewind triage --runtime python --venv .venv-base --store /tmp/s -- tests/test_app.py::test_ok"
         );
+    }
+
+    #[test]
+    fn events_parses_limit_and_handle_events_truncates_cleanly() {
+        use crate::cli::{CliCommand, RewindCli};
+        use clap::Parser;
+        use std::io::Write as _;
+
+        #[derive(Clone, Debug, Args)]
+        struct EmptyExtra {}
+
+        let cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "events",
+            "run001",
+            "--limit",
+            "10",
+        ])
+        .unwrap();
+        let CliCommand::Events(parsed_args) = cli.command else {
+            panic!("expected Events subcommand");
+        };
+        assert_eq!(parsed_args.limit, Some(10));
+
+        let dir = TempDir::new();
+        let store = RunStore::new(dir.path().join("runs"));
+        let (run_id, run_dir) = store.allocate_run_dir("evlimit").unwrap();
+        let rec = make_test_run_record(&run_id, 0, RunStatus::Fail, 15, "sha256:ev");
+        store.write_run_record(&run_dir, &rec).unwrap();
+
+        let mut ev_file = std::fs::File::create(run_dir.join("events.jsonl")).unwrap();
+        for step in 0..15u64 {
+            let ev = CanonicalEvent {
+                step,
+                t: step * 10,
+                tid: "T0".to_string(),
+                kind: EventKind::MemRead,
+                op: "read".to_string(),
+                loc: format!("App.java:{}", step + 1),
+                res: "x".to_string(),
+                detail: String::new(),
+            };
+            writeln!(ev_file, "{}", serde_json::to_string(&ev).unwrap()).unwrap();
+        }
+
+        let mut json_args = parsed_args;
+        json_args.run_id = run_id.clone();
+        json_args.json = true;
+        json_args.store = Some(store.root().to_path_buf());
+        let mut json_buf = Vec::new();
+        assert_eq!(handle_events_to(&json_args, &mut json_buf).unwrap(), 0);
+        let val: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["events"].as_array().unwrap().len(), 10);
+        assert_eq!(val["totalEvents"], 15);
+        assert_eq!(val["truncated"], true);
+
+        let mut human_args = json_args.clone();
+        human_args.json = false;
+        let mut human_buf = Vec::new();
+        assert_eq!(handle_events_to(&human_args, &mut human_buf).unwrap(), 0);
+        let human = String::from_utf8(human_buf).unwrap();
+        assert!(
+            human.contains("... (10 of 15 events shown; raise --limit or narrow --from/--to)"),
+            "{human}"
+        );
+
+        let mut untrunc_args = json_args;
+        untrunc_args.limit = Some(20);
+        let mut untrunc_buf = Vec::new();
+        assert_eq!(handle_events_to(&untrunc_args, &mut untrunc_buf).unwrap(), 0);
+        let untrunc_val: serde_json::Value = serde_json::from_slice(&untrunc_buf).unwrap();
+        assert_eq!(untrunc_val.as_array().unwrap().len(), 15);
+    }
+
+    #[test]
+    fn replay_and_fork_json_strip_command() {
+        let mut rec = make_test_run_record("run_cmd1", 1, RunStatus::Pass, 5, "sha256:cmd");
+        rec.command = vec![
+            "java".to_string(),
+            "-Ddb.password=secret123".to_string(),
+            "-cp".to_string(),
+            "app.jar".to_string(),
+        ];
+
+        let mut replay_buf = Vec::new();
+        write_replay_output("parent01", Some(true), &rec, true, None, true, &mut replay_buf)
+            .unwrap();
+        let replay_val: serde_json::Value = serde_json::from_slice(&replay_buf).unwrap();
+        assert!(replay_val["run"].get("command").is_none());
+
+        let mut fork_buf = Vec::new();
+        write_fork_output("parent01", 2, &rec, None, true, &mut fork_buf).unwrap();
+        let fork_val: serde_json::Value = serde_json::from_slice(&fork_buf).unwrap();
+        assert!(fork_val.get("command").is_none());
     }
 }

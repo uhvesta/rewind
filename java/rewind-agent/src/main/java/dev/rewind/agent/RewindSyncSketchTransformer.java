@@ -161,6 +161,19 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
         }
         IN_TRANSFORM.set(Boolean.TRUE);
         try {
+            String unsupportedVersion =
+                    dev.rewind.rt.RewindInstrumentationCoverage.unsupportedClassVersionReason(classfileBuffer);
+            if (unsupportedVersion != null) {
+                dev.rewind.rt.RewindInstrumentationCoverage.record(
+                        className,
+                        dev.rewind.rt.RewindInstrumentationCoverage.KIND_UNINSTRUMENTED,
+                        unsupportedVersion,
+                        protectionDomain != null && protectionDomain.getCodeSource() != null
+                                && protectionDomain.getCodeSource().getLocation() != null
+                                ? protectionDomain.getCodeSource().getLocation().toString()
+                                : "");
+                return null;
+            }
             ClassReader cr = new ClassReader(classfileBuffer);
             Map<String, Integer> maxLocals = (hasCustomExecutorsConfigured()
                     || constantPoolMentions(cr, SPILL_TRIGGER_NAMES)) ? collectMaxLocals(cr) : null;

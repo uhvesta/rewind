@@ -31,8 +31,12 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
     abstract val projectBuildDirs: ListProperty<File>
 
     init {
-        project.rootProject.allprojects.forEach { subproject ->
-            projectBuildDirs.add(subproject.layout.buildDirectory.map { it.asFile })
+        if (RewindPlugin.isIsolatedProjectsEnabled(project)) {
+            projectBuildDirs.add(project.layout.buildDirectory.map { it.asFile })
+        } else {
+            project.rootProject.allprojects.forEach { subproject ->
+                projectBuildDirs.add(subproject.layout.buildDirectory.map { it.asFile })
+            }
         }
     }
 
@@ -138,6 +142,13 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
 
         val tempWorkDir = Files.createTempDirectory("rewind-state-matrix-").toFile()
         try {
+            val workRoot = File(tempWorkDir, "workspace")
+            RewindMatrixAndCleanupSupport.copyWorkspace(
+                srcDir = rootDir,
+                destDir = workRoot,
+                excludeBuildAndGradle = true,
+                excludedBuildDirs = projectBuildDirs.get()
+            )
             val localCacheDir = File(tempWorkDir, "local-build-cache").apply { mkdirs() }
             val cacheInitScript = File(tempWorkDir, "rewind-matrix-cache.init.gradle")
             val escapedCachePath = localCacheDir.absolutePath
@@ -212,10 +223,10 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
 
             for (spec in cellSpecs) {
                 if (spec.clearConfigurationCache) {
-                    File(rootDir, ".gradle/configuration-cache").deleteRecursively()
+                    File(workRoot, ".gradle/configuration-cache").deleteRecursively()
                 }
                 if (spec.clean && !hasCleanTask) {
-                    RewindMatrixAndCleanupSupport.deleteBuildDirectories(rootDir, projectBuildDirs.get())
+                    RewindMatrixAndCleanupSupport.deleteBuildDirectories(workRoot, emptyList())
                 }
 
                 val cellTasks = if (spec.clean && hasCleanTask) {
@@ -230,21 +241,26 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
                     initScripts = allInitScripts,
                     pluginJar = pluginJarProp.orNull,
                     noDaemon = !spec.daemon,
-                    maxWorkers = maxWorkers.orNull,
+                    maxWorkers = maxWorkers.orNull ?: 2,
                     workerSeed = ws,
-                    forwardedArgs = RewindNestedBuildSupport.forwardedArgs(this@RewindStateMatrixTask)
-                ) + listOf(
-                    if (spec.buildCache) "--build-cache" else "--no-build-cache",
-                    if (spec.daemon) "--daemon" else "--no-daemon",
-                    if (spec.configurationCache) "--configuration-cache" else "--no-configuration-cache",
-                    "-Prewind.preserveCache=true",
-                    "-Prewind.autoSeed=false",
-                    "--console=plain"
-                )
+                    forwardedArgs = RewindNestedBuildSupport.stripStateAxisArgs(
+                        RewindNestedBuildSupport.forwardedArgs(this@RewindStateMatrixTask)
+                    )
+                ) + buildList {
+                    add(if (spec.buildCache) "--build-cache" else "--no-build-cache")
+                    add(if (spec.daemon) "--daemon" else "--no-daemon")
+                    if (spec.daemon) {
+                        add("-Dorg.gradle.daemon.idletimeout=10000")
+                    }
+                    add(if (spec.configurationCache) "--configuration-cache" else "--no-configuration-cache")
+                    add("-Prewind.preserveCache=true")
+                    add("-Prewind.autoSeed=false")
+                    add("--console=plain")
+                }
 
                 val startNs = System.nanoTime()
                 val proc = ProcessBuilder(cmd)
-                    .directory(rootDir)
+                    .directory(workRoot)
                     .redirectErrorStream(true)
                     .start()
                 val output = proc.inputStream.bufferedReader().readText()
@@ -253,7 +269,7 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
                 val passed = exitCode == 0
                 val errorSummary = if (passed) null else RewindTaskSupport.extractFailureLine(output)
 
-                val filesMap = RewindMatrixAndCleanupSupport.hashBuildOutputs(rootDir, explicitPatterns)
+                val filesMap = RewindMatrixAndCleanupSupport.hashBuildOutputs(workRoot, explicitPatterns)
                 val sigSha = RewindMatrixAndCleanupSupport.signatureSha256(filesMap)
                 val ccOutcome = parseCcOutcome(spec.configurationCache, output)
                 val cacheHits = parseCacheHitTasks(output)
@@ -468,8 +484,12 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
     abstract val projectBuildDirs: ListProperty<File>
 
     init {
-        project.rootProject.allprojects.forEach { subproject ->
-            projectBuildDirs.add(subproject.layout.buildDirectory.map { it.asFile })
+        if (RewindPlugin.isIsolatedProjectsEnabled(project)) {
+            projectBuildDirs.add(project.layout.buildDirectory.map { it.asFile })
+        } else {
+            project.rootProject.allprojects.forEach { subproject ->
+                projectBuildDirs.add(subproject.layout.buildDirectory.map { it.asFile })
+            }
         }
     }
 
@@ -942,6 +962,9 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBu
 internal object RewindMatrixAndCleanupSupport {
     private val ALWAYS_SKIPPED_DIRS = setOf(".git", ".rewind", ".rewind-rt")
 
+    private fun isSkippedDirName(name: String): Boolean =
+        name in ALWAYS_SKIPPED_DIRS || name.startsWith("bazel-")
+
     private val scripts = listOf("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
 
     private fun isProjectBuild(root: Path, dir: Path): Boolean =
@@ -972,7 +995,7 @@ internal object RewindMatrixAndCleanupSupport {
                 override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                     if (dir == root) return FileVisitResult.CONTINUE
                     val name = dir.fileName.toString()
-                    if (name in ALWAYS_SKIPPED_DIRS || name == ".gradle" || name == "src") {
+                    if (isSkippedDirName(name) || name == ".gradle" || name == "src") {
                         return FileVisitResult.SKIP_SUBTREE
                     }
                     if (!isProjectBuild(root, dir)) return FileVisitResult.CONTINUE
@@ -1009,7 +1032,7 @@ internal object RewindMatrixAndCleanupSupport {
         Files.walkFileTree(rootPath, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                 val name = dir.fileName?.toString().orEmpty()
-                if (dir != rootPath && (name in ALWAYS_SKIPPED_DIRS || name == ".gradle")) {
+                if (dir != rootPath && (isSkippedDirName(name) || name == ".gradle")) {
                     return FileVisitResult.SKIP_SUBTREE
                 }
                 return FileVisitResult.CONTINUE
@@ -1047,7 +1070,7 @@ internal object RewindMatrixAndCleanupSupport {
         Files.walkFileTree(rootPath, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                 val name = dir.fileName?.toString().orEmpty()
-                if (dir != rootPath && (name in ALWAYS_SKIPPED_DIRS || name == ".gradle")) {
+                if (dir != rootPath && (isSkippedDirName(name) || name == ".gradle")) {
                     return FileVisitResult.SKIP_SUBTREE
                 }
                 return FileVisitResult.CONTINUE
@@ -1083,7 +1106,7 @@ internal object RewindMatrixAndCleanupSupport {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                 val name = dir.fileName?.toString().orEmpty()
                 if (dir != srcRoot) {
-                    if (name in ALWAYS_SKIPPED_DIRS) {
+                    if (isSkippedDirName(name)) {
                         return FileVisitResult.SKIP_SUBTREE
                     }
                     if (excludeBuildAndGradle && (name == ".gradle" || dir in excluded || isProjectBuild(srcRoot, dir))) {

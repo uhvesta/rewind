@@ -1004,6 +1004,12 @@ class WorkerResult:
     unmanaged_thread_names: list[str] | None = None
     target_reached: bool | None = None
     target_name: str | None = None
+    valid_completion: bool | None = None
+    had_external_io: bool | None = None
+    target_entry: bool | None = None
+    assertion_entry: bool | None = None
+    causal_boundary_reached: bool | None = None
+    first_blocker: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -1027,6 +1033,18 @@ class WorkerResult:
             out["targetReached"] = self.target_reached
         if self.target_name is not None:
             out["targetName"] = self.target_name
+        if self.valid_completion is not None:
+            out["validCompletion"] = self.valid_completion
+        if self.had_external_io is not None:
+            out["hadExternalIo"] = self.had_external_io
+        if self.target_entry is not None:
+            out["targetEntry"] = self.target_entry
+        if self.assertion_entry is not None:
+            out["assertionEntry"] = self.assertion_entry
+        if self.causal_boundary_reached is not None:
+            out["causalBoundaryReached"] = self.causal_boundary_reached
+        if self.first_blocker is not None:
+            out["firstBlocker"] = self.first_blocker
         return out
 
 
@@ -1045,31 +1063,35 @@ def write_worker_result(path: str | Path, result: WorkerResult) -> None:
 PROBE_OUTCOME_MAGIC = b"RWPO0001"
 PROBE_OUTCOME_SIZE = 96
 PROBE_OUTCOME_FILENAME = ".probe_outcome.bin"
-PROBE_OUTCOME_STRUCT = struct.Struct("<8sB3xiQQQI4x32sq8x")
+PROBE_OUTCOME_STRUCT = struct.Struct("<8sIiQQQQ32sQQ")
 
 _PROBE_CODE_TO_STATUS: dict[int, str] = {
     0: "pass",
     1: "fail",
-    2: "deadlock",
-    3: "timeout",
+    2: "timeout",
+    3: "deadlock",
     4: "divergence",
     5: "unmanaged_error",
-    6: "error",
-    7: "harness_error",
+    6: "harness_error",
+    7: "error",
 }
 _PROBE_STATUS_TO_CODE: dict[str, int] = {v: k for k, v in _PROBE_CODE_TO_STATUS.items()}
 
-PROBE_FLAG_REPLAYABLE = 1 << 0
-PROBE_FLAG_HAD_UNMANAGED = 1 << 1
-PROBE_FLAG_TARGET_REACHED_KNOWN = 1 << 2
-PROBE_FLAG_TARGET_REACHED_VALUE = 1 << 3
-PROBE_FLAG_HAS_JSON_FALLBACK = 1 << 4
-PROBE_FLAG_HAD_EXTERNAL_IO = 1 << 5
+PROBE_FLAG_TARGET_REACHED = 1 << 0
+PROBE_FLAG_REPLAYABLE = 1 << 1
+PROBE_FLAG_VALID_COMPLETION = 1 << 2
+PROBE_FLAG_HAS_DECIDING_STEP = 1 << 3
+PROBE_FLAG_PASS_FAST = 1 << 4
+PROBE_FLAG_HAD_UNMANAGED = 1 << 5
+PROBE_FLAG_TARGET_REACHED_KNOWN = 1 << 6
+PROBE_FLAG_TARGET_REACHED_VALUE = PROBE_FLAG_TARGET_REACHED
+PROBE_FLAG_HAS_JSON_FALLBACK = 1 << 7
+PROBE_FLAG_HAD_EXTERNAL_IO = 1 << 8
 
 
 @dataclass(slots=True)
 class ProbeOutcome:
-    """Fixed 96-byte binary outcome record matching crates/rewindpy-cli/src/worker.rs."""
+    """Fixed 96-byte binary outcome record matching crates/rewind-core/src/runner.rs (ProbeOutcomeSlot)."""
 
     status: str
     exit_code: int
@@ -1079,6 +1101,7 @@ class ProbeOutcome:
     flags: int
     event_hash_bytes: bytes
     deciding_step: int = -1
+    seed: int = 0
 
     def pack(self) -> bytes:
         code = _PROBE_STATUS_TO_CODE.get(self.status)
@@ -1087,6 +1110,13 @@ class ProbeOutcome:
         hash_bytes = bytes(self.event_hash_bytes)
         if len(hash_bytes) != 32:
             raise ValueError(f"event_hash_bytes must be 32 bytes, got {len(hash_bytes)}")
+        flags = int(self.flags)
+        if self.deciding_step >= 0:
+            flags |= PROBE_FLAG_HAS_DECIDING_STEP
+            raw_deciding = int(self.deciding_step) & 0xFFFFFFFFFFFFFFFF
+        else:
+            flags &= ~PROBE_FLAG_HAS_DECIDING_STEP
+            raw_deciding = 0xFFFFFFFFFFFFFFFF
         return PROBE_OUTCOME_STRUCT.pack(
             PROBE_OUTCOME_MAGIC,
             code,
@@ -1094,9 +1124,10 @@ class ProbeOutcome:
             int(self.steps),
             int(self.virtual_time_ns),
             int(self.event_count),
-            int(self.flags) & 0xFFFFFFFF,
+            flags & 0xFFFFFFFFFFFFFFFF,
             hash_bytes,
-            int(self.deciding_step),
+            raw_deciding,
+            int(self.seed) & 0xFFFFFFFFFFFFFFFF,
         )
 
     @classmethod
@@ -1112,13 +1143,18 @@ class ProbeOutcome:
             event_count,
             flags,
             event_hash_bytes,
-            deciding_step,
+            raw_deciding,
+            seed,
         ) = PROBE_OUTCOME_STRUCT.unpack_from(data, 0)
         if magic != PROBE_OUTCOME_MAGIC:
             raise ValueError(f"Invalid ProbeOutcome magic: {magic!r}")
         status = _PROBE_CODE_TO_STATUS.get(status_code)
         if status is None:
             raise ValueError(f"Invalid ProbeOutcome status code: {status_code}")
+        if (flags & PROBE_FLAG_HAS_DECIDING_STEP) and raw_deciding != 0xFFFFFFFFFFFFFFFF:
+            deciding_step = int(raw_deciding)
+        else:
+            deciding_step = -1
         return cls(
             status=status,
             exit_code=exit_code,
@@ -1128,6 +1164,7 @@ class ProbeOutcome:
             flags=flags,
             event_hash_bytes=event_hash_bytes,
             deciding_step=deciding_step,
+            seed=seed,
         )
 
     def event_hash_str(self) -> str:
@@ -1140,6 +1177,8 @@ class ProbeOutcome:
         *,
         deciding_step: int = -1,
         has_json_fallback: bool = True,
+        seed: int = 0,
+        pass_fast: bool = False,
     ) -> ProbeOutcome:
         hash_bytes = b"\x00" * 32
         raw_hash = res.event_hash or ""
@@ -1158,9 +1197,17 @@ class ProbeOutcome:
         if res.target_reached is not None:
             flags |= PROBE_FLAG_TARGET_REACHED_KNOWN
             if res.target_reached:
-                flags |= PROBE_FLAG_TARGET_REACHED_VALUE
+                flags |= PROBE_FLAG_TARGET_REACHED
+        if res.valid_completion:
+            flags |= PROBE_FLAG_VALID_COMPLETION
+        if pass_fast:
+            flags |= PROBE_FLAG_PASS_FAST
         if has_json_fallback:
             flags |= PROBE_FLAG_HAS_JSON_FALLBACK
+        if res.had_external_io:
+            flags |= PROBE_FLAG_HAD_EXTERNAL_IO
+        if deciding_step >= 0:
+            flags |= PROBE_FLAG_HAS_DECIDING_STEP
         status = res.status if res.status in _PROBE_STATUS_TO_CODE else "error"
         return cls(
             status=status,
@@ -1171,6 +1218,7 @@ class ProbeOutcome:
             flags=flags,
             event_hash_bytes=hash_bytes,
             deciding_step=deciding_step,
+            seed=seed,
         )
 
     def to_worker_result(self) -> WorkerResult:
@@ -1179,6 +1227,8 @@ class ProbeOutcome:
         target_reached: bool | None = None
         if self.flags & PROBE_FLAG_TARGET_REACHED_KNOWN:
             target_reached = bool(self.flags & PROBE_FLAG_TARGET_REACHED_VALUE)
+        valid_completion = bool(self.flags & PROBE_FLAG_VALID_COMPLETION)
+        had_external_io = bool(self.flags & PROBE_FLAG_HAD_EXTERNAL_IO)
         return WorkerResult(
             status=self.status,
             exit_code=self.exit_code,
@@ -1189,6 +1239,8 @@ class ProbeOutcome:
             had_unmanaged=had_unmanaged,
             replayable=replayable,
             target_reached=target_reached,
+            valid_completion=valid_completion,
+            had_external_io=had_external_io,
         )
 
 

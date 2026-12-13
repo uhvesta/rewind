@@ -1130,23 +1130,19 @@ private class RewindTestProfileAction(
     private val taskPath: String,
     private val tier1EventsPathProvider: Provider<String>?,
     private val tier2SketchPathProvider: Provider<String>?,
-    private val junit: org.gradle.api.file.FileCollection?,
+    private val junitJarPath: String?,
     private val args: List<String>
 ) : Action<Task> {
     override fun execute(task: Task) {
         try {
             val testTask = task as? Test ?: return
             val service = serviceProvider.get()
-            if (junit != null) {
+            if (junitJarPath != null) {
                 if (testTask.maxParallelForks > 1 || testTask.forkEvery > 0L) {
                     testTask.systemProperty("rewind.profile.forkUnique", "true")
                 }
-                val junitFile = junit.files.firstOrNull()
-                if (junitFile != null) {
-                    testTask.systemProperty("rewind.profile.junitJar", junitFile.absolutePath)
-                }
+                testTask.systemProperty("rewind.profile.junitJar", junitJarPath)
                 installWorkerSetup(testTask)
-                testTask.classpath = testTask.classpath + junit
                 testTask.jvmArgumentProviders.add(RewindProfileJvmArgsProvider(args))
             }
             val tier1Path = tier1EventsPathProvider?.orNull?.takeIf { it.isNotBlank() }
@@ -1356,9 +1352,21 @@ internal object RewindProfileRegistrar {
             runCatching { project.isolated.rootProject.projectDirectory }
                 .getOrElse { project.rootProject.layout.projectDirectory }
         }
+        val configuredRootBuildDir = project.providers.gradleProperty("rewind.rootBuildDir").orNull
+            ?.trim()?.takeIf { it.isNotEmpty() }
+            ?: project.providers.systemProperty("rewind.rootBuildDir").orNull
+                ?.trim()?.takeIf { it.isNotEmpty() }
         val buildDir = when {
             project.path == ":" -> project.layout.buildDirectory
             !RewindPlugin.isIsolatedProjectsEnabled(project) -> project.rootProject.layout.buildDirectory
+            configuredRootBuildDir != null -> {
+                val f = File(configuredRootBuildDir)
+                if (f.isAbsolute) {
+                    project.objects.directoryProperty().fileValue(f)
+                } else {
+                    project.objects.directoryProperty().value(rootDirProp.dir(configuredRootBuildDir))
+                }
+            }
             else -> project.objects.directoryProperty().value(rootDirProp.dir("build"))
         }
         val requestedTasks = project.gradle.startParameter.taskNames.toList()
@@ -1416,7 +1424,7 @@ internal object RewindProfileRegistrar {
                     serviceProvider, path,
                     if (isTier1Or2) events else null,
                     if (settings.tier == "tier2") sketch else null,
-                    if (launch) evaluated.files(RewindPlugin.resolveJunitJar(evaluated)) else null,
+                    if (launch) RewindPlugin.resolveJunitJar(evaluated).absolutePath else null,
                     args
                 ))
             }
@@ -1430,6 +1438,7 @@ internal object RewindProfileRegistrar {
 // Keep this class JDK-only: neither Gradle nor Kotlin is on the worker system classpath.
 internal object RewindWorkerSetup {
     private var lease: java.nio.channels.FileLock? = null
+    private var lockChannel: java.nio.channels.FileChannel? = null
 
     @JvmStatic
     fun premain(options: String?, inst: java.lang.instrument.Instrumentation?) {
@@ -1457,15 +1466,27 @@ internal object RewindWorkerSetup {
             // across composite builds and workers with different stride settings.
             val file = File(System.getProperty("java.io.tmpdir"), "rewind-port-ranges.lock")
             val channel = java.io.RandomAccessFile(file, "rw").channel
-            var start = base
-            while (start <= 65536 - stride) {
-                lease = channel.tryLock(start.toLong(), stride.toLong(), false)
-                if (lease != null) {
-                    System.setProperty("rewind.portRangeStart", start.toString())
-                    System.setProperty("rewind.portRangeEnd", (start + stride - 1).toString())
-                    return
+            var acquired = false
+            try {
+                var start = base
+                while (start <= 65536 - stride) {
+                    lease = channel.tryLock(start.toLong(), stride.toLong(), false)
+                    if (lease != null) {
+                        lockChannel = channel
+                        acquired = true
+                        System.setProperty("rewind.portRangeStart", start.toString())
+                        System.setProperty("rewind.portRangeEnd", (start + stride - 1).toString())
+                        return
+                    }
+                    start += stride
                 }
-                start += stride
+            } finally {
+                if (!acquired) {
+                    try {
+                        channel.close()
+                    } catch (_: Throwable) {
+                    }
+                }
             }
             throw IllegalStateException("No free Rewind worker port range")
         }

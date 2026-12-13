@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 import hashlib
 import locale as _locale
+import os
 from pathlib import Path
 import struct
 import sys
@@ -612,11 +613,25 @@ class CapsuleV2:
     def write_binary_file(self, path: str | Path) -> Path:
         dest = Path(path)
         parent = dest.parent
-        if str(parent) not in ("", "."):
-            _orig.orig_os_makedirs(str(parent), exist_ok=True)
         encoded = self.encode_binary()
-        with _orig.orig_builtins_open(dest, "wb") as fh:
-            fh.write(encoded)
+        tmp = dest.with_name(
+            f".{dest.name}.tmp.{os.getpid()}.{_orig.orig_get_ident()}"
+        )
+        with _orig.suspend_blockbuster():
+            if str(parent) not in ("", "."):
+                _orig.orig_os_makedirs(str(parent), exist_ok=True)
+            try:
+                with _orig.orig_builtins_open(tmp, "wb") as fh:
+                    fh.write(encoded)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                _orig.orig_os_replace(str(tmp), str(dest))
+            except BaseException:
+                try:
+                    _orig.orig_os_unlink(str(tmp))
+                except OSError:
+                    pass
+                raise
         return dest
 
     @classmethod
@@ -675,6 +690,99 @@ def _capture_python_hash_seed() -> int | None:
     if val < 0:
         return None
     return val & _MASK32
+
+
+def _is_hex_sha1(value: str) -> bool:
+    if len(value) != 40:
+        return False
+    return all(ch in "0123456789abcdefABCDEF" for ch in value)
+
+
+def _read_git_head_sha(rootpath: str | Path | None) -> str | None:
+    """Fast, zero-subprocess lookup of the current git HEAD 40-char hex SHA."""
+    try:
+        with _orig.suspend_blockbuster():
+            start_raw = (
+                _orig.safe_realpath(rootpath)
+                if rootpath is not None
+                else _orig.safe_realpath(_orig.orig_os_getcwd())
+            )
+            cur = Path(start_raw)
+            if cur.is_file():
+                cur = cur.parent
+            git_dir: Path | None = None
+            while True:
+                candidate = cur / ".git"
+                if candidate.is_dir():
+                    git_dir = candidate
+                    break
+                if candidate.is_file():
+                    with _orig.orig_builtins_open(candidate, "r", encoding="utf-8") as fh:
+                        line = fh.readline().strip()
+                    if line.startswith("gitdir:"):
+                        raw_gd = line[7:].strip()
+                        gd_path = Path(raw_gd)
+                        if not gd_path.is_absolute():
+                            gd_path = (cur / gd_path).resolve()
+                        if gd_path.is_dir():
+                            git_dir = gd_path
+                            break
+                parent = cur.parent
+                if parent == cur:
+                    break
+                cur = parent
+            if git_dir is None:
+                return None
+            head_path = git_dir / "HEAD"
+            if not head_path.is_file():
+                return None
+            with _orig.orig_builtins_open(head_path, "r", encoding="utf-8") as fh:
+                head_text = fh.read().strip()
+            if head_text.startswith("ref:"):
+                ref_name = head_text[4:].strip()
+                if not ref_name:
+                    return None
+                ref_path = git_dir / ref_name
+                if ref_path.is_file():
+                    with _orig.orig_builtins_open(ref_path, "r", encoding="utf-8") as fh:
+                        sha = fh.read().strip()
+                    return sha.lower() if _is_hex_sha1(sha) else None
+                packed_refs = git_dir / "packed-refs"
+                if packed_refs.is_file():
+                    with _orig.orig_builtins_open(packed_refs, "r", encoding="utf-8") as fh:
+                        for raw_line in fh:
+                            stripped = raw_line.strip()
+                            if not stripped or stripped.startswith("#") or stripped.startswith("^"):
+                                continue
+                            parts = stripped.split(" ", 1)
+                            if len(parts) == 2 and parts[1].strip() == ref_name:
+                                sha = parts[0].strip()
+                                return sha.lower() if _is_hex_sha1(sha) else None
+                return None
+            return head_text.lower() if _is_hex_sha1(head_text) else None
+    except Exception:
+        return None
+
+
+def _relativize_frame(frame: str, rootpath: str | None) -> str:
+    """Turn '/abs/root/tests/test_foo.py:12:fn' into 'tests/test_foo.py:12:fn' under rootpath."""
+    if not rootpath or not frame:
+        return frame
+    parts = frame.rsplit(":", 2)
+    if len(parts) != 3:
+        return frame
+    filepath, lineno, func = parts
+    if not filepath or filepath.startswith("<"):
+        return frame
+    try:
+        norm_root = _orig.safe_realpath(rootpath)
+        norm_file = _orig.safe_realpath(filepath)
+        rel = _orig.safe_relpath(norm_file, norm_root)
+        if rel != "." and rel != ".." and not rel.startswith(".." + os.sep):
+            return f"{rel.replace(os.sep, '/')}:{lineno}:{func}"
+    except Exception:
+        pass
+    return frame
 
 
 def _format_frame_stack(frame: object) -> list[str]:
@@ -765,6 +873,8 @@ class CapsuleV2Recorder:
         self._current_target_id: str = ""
         self._frozen: bool = False
         self._frozen_capsule: CapsuleV2 | None = None
+        self._session_failed_paths: set[str] = set()
+        self._rootpath: str | None = None
 
     @property
     def is_frozen(self) -> bool:
@@ -800,12 +910,21 @@ class CapsuleV2Recorder:
         self._frozen = False
         self._frozen_capsule = None
 
-    def begin_test(self, target_id: str, *, output_path: str | Path | None = None) -> None:
+    def begin_test(
+        self,
+        target_id: str,
+        *,
+        output_path: str | Path | None = None,
+        rootpath: str | Path | None = None,
+    ) -> None:
         with self._lock:
             if output_path is not None:
                 self._output_path = Path(output_path)
             self._clear_per_test_locked()
             self._current_target_id = str(target_id)
+            self._rootpath = (
+                _orig.safe_realpath(rootpath) if rootpath is not None else None
+            )
             tz = _orig.orig_os_getenv("TZ") or "UTC"
             self._entropy_header = EntropyHeader(
                 master_entropy_seed=self._master_entropy_seed,
@@ -819,6 +938,21 @@ class CapsuleV2Recorder:
                 f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
             )
             self._sys_props["sys.platform"] = sys.platform
+            self._sys_props["python.executable"] = sys.executable
+            self._sys_props["python.prefix"] = sys.prefix
+            with _orig.suspend_blockbuster():
+                try:
+                    self._sys_props["cwd"] = _orig.orig_os_getcwd()
+                except OSError:
+                    pass
+            if self._rootpath:
+                self._sys_props["project.rootpath"] = self._rootpath
+            sha = _read_git_head_sha(self._rootpath)
+            if sha:
+                self._sys_props["git.sha"] = sha
+            xdist = _orig.orig_os_getenv("PYTEST_XDIST_WORKER")
+            if xdist:
+                self._sys_props["pytest.xdist_worker"] = xdist
 
     def record_sync(
         self,
@@ -950,11 +1084,17 @@ class CapsuleV2Recorder:
                 locale=eh.locale,
             )
 
+            raw_frames = [str(frame) for frame in (stack_frames or [])]
+            norm_frames = (
+                [_relativize_frame(frame, self._rootpath) for frame in raw_frames]
+                if self._rootpath
+                else raw_frames
+            )
             failure_anchor = FailureAnchor(
                 target_id=str(target_id),
                 exception_class=str(exception_class),
                 message=str(message),
-                stack_frames=[str(frame) for frame in (stack_frames or [])],
+                stack_frames=norm_frames,
                 frozen_before_teardown=bool(frozen_before_teardown),
                 sampled_threads=sampled_threads,
             )
@@ -978,7 +1118,9 @@ class CapsuleV2Recorder:
             dest = Path(output_path) if output_path is not None else self._output_path
             if dest is None:
                 return None
-            return self._frozen_capsule.write_binary_file(dest)
+            written = self._frozen_capsule.write_binary_file(dest)
+            self._session_failed_paths.add(str(written))
+            return written
 
     def reset_on_pass(
         self,
@@ -998,6 +1140,8 @@ class CapsuleV2Recorder:
                 else self._output_path
             )
             if stale_path is None:
+                return False
+            if str(stale_path) in self._session_failed_paths:
                 return False
             try:
                 _orig.orig_os_unlink(str(stale_path))

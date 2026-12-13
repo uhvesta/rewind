@@ -72,13 +72,18 @@ extra_pp="$REWINDPY_SRC_DIR"
 if [[ -d "$MAIN_ROOT" ]]; then
   extra_pp="$extra_pp:$MAIN_ROOT"
 fi
-for imp in %%IMPORTS_PATHS%%; do
-  if [[ -d "$RUNFILES_ROOT/$imp" ]]; then
-    extra_pp="$extra_pp:$RUNFILES_ROOT/$imp"
-  elif [[ -d "$MAIN_ROOT/$imp" ]]; then
-    extra_pp="$extra_pp:$MAIN_ROOT/$imp"
-  fi
-done
+imports_paths=(%%IMPORTS_PATHS%%)
+if (( ${#imports_paths[@]} > 0 )); then
+  for imp in "${imports_paths[@]}"; do
+    if [[ -n "$imp" ]]; then
+      if [[ -d "$RUNFILES_ROOT/$imp" ]]; then
+        extra_pp="$extra_pp:$RUNFILES_ROOT/$imp"
+      elif [[ -d "$MAIN_ROOT/$imp" ]]; then
+        extra_pp="$extra_pp:$MAIN_ROOT/$imp"
+      fi
+    fi
+  done
+fi
 if [[ -n "${PYTHONPATH:-}" ]]; then
   export PYTHONPATH="$extra_pp:$PYTHONPATH"
 else
@@ -87,6 +92,10 @@ fi
 
 target="%%TARGET%%"
 pkg_prefix="%%PACKAGE_NAME%%"
+test_filter="${TESTBRIDGE_TEST_ONLY:-${TEST_BRIDGE_TEST_ONLY:-}}"
+if [[ -n "$test_filter" && "$test_filter" == *"::"* ]]; then
+  target="$test_filter"
+fi
 target_file="${target%%::*}"
 if [[ -n "$pkg_prefix" && ! -e "$target_file" && -e "$pkg_prefix/$target_file" ]]; then
   if [[ "$target" == *"::"* ]]; then
@@ -142,13 +151,7 @@ if (( effective_seeds <= 0 )); then
   exit 0
 fi
 
-if [[ -n "${TEST_UNDECLARED_OUTPUTS_DIR:-}" ]]; then
-  store_dir="$TEST_UNDECLARED_OUTPUTS_DIR/rewind/runs"
-elif [[ -n "${REWIND_STORE_DIR:-}" ]]; then
-  store_dir="$REWIND_STORE_DIR"
-else
-  store_dir="${TEST_TMPDIR:-${TMPDIR:-/tmp}}/rewind-runs"
-fi
+store_dir="${REWIND_STORE_DIR:-${TEST_TMPDIR:-${TMPDIR:-/tmp}}/rewind-runs}"
 mkdir -p "$store_dir"
 
 cmd=(
@@ -175,6 +178,30 @@ if [[ -n "${XML_OUTPUT_FILE:-}" ]]; then
   cmd+=(--junit-xml "$XML_OUTPUT_FILE")
 fi
 
-cmd+=("$target")
+if [[ -n "$test_filter" && "$test_filter" != *"::"* ]]; then
+  if [[ "$runner_mode" == "unittest" ]]; then
+    if [[ "$target" != *"::"* ]]; then
+      target="${target}::${test_filter}"
+    fi
+    cmd+=("$target")
+  elif [[ "$runner_mode" == "script" ]]; then
+    cmd+=("$target")
+  else
+    cmd+=(-- "$target" -k "$test_filter")
+  fi
+else
+  cmd+=("$target")
+fi
 
-exec "${cmd[@]}" "$@"
+rc=0
+"${cmd[@]}" "$@" || rc=$?
+
+if (( rc != 0 )) && [[ -n "${TEST_UNDECLARED_OUTPUTS_DIR:-}" && -d "$store_dir" ]]; then
+  dest_runs="$TEST_UNDECLARED_OUTPUTS_DIR/rewind/runs"
+  if [[ "$store_dir" != "$dest_runs" ]]; then
+    mkdir -p "$dest_runs"
+    cp -R "$store_dir/." "$dest_runs/"
+  fi
+fi
+
+exit "$rc"

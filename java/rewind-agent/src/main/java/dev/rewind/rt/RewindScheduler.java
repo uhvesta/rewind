@@ -432,6 +432,12 @@ public final class RewindScheduler {
         }
 
         String unmanaged = propOrEnv("rewind.unmanaged", "REWIND_UNMANAGED");
+        if (unmanaged == null) {
+            String unmanagedAlias = System.getenv("REWIND_UNMANAGED_POLICY");
+            if (!RewindCompat.isBlank(unmanagedAlias)) {
+                unmanaged = unmanagedAlias.trim();
+            }
+        }
         if (unmanaged != null) {
             cfg.unmanagedPolicy = UnmanagedThreadPolicy.parse(unmanaged);
             if (cfg.unmanagedPolicy == UnmanagedThreadPolicy.FAIL) {
@@ -440,6 +446,12 @@ public final class RewindScheduler {
         }
 
         String executors = propOrEnv("rewind.executors", "REWIND_EXECUTORS");
+        if (executors == null) {
+            String executorsAlias = System.getenv("REWIND_EXECUTOR_DESCRIPTORS");
+            if (!RewindCompat.isBlank(executorsAlias)) {
+                executors = executorsAlias.trim();
+            }
+        }
         if (executors != null) cfg.executorDescriptors = executors;
 
         String queueDelayMaxMs = propOrEnv("rewind.queueDelayMaxMs", "REWIND_QUEUE_DELAY_MAX_MS");
@@ -792,7 +804,7 @@ public final class RewindScheduler {
                 || name.startsWith("byte-buddy")
                 || name.contains("ByteBuddyAgent")
                 || name.startsWith("junit-jupiter-timeout-watcher")
-                || name.endsWith(" handler")
+                || isJvmSignalHandlerThread(name)
                 || name.startsWith("Cleaner-")
                 || "com.google.common.base.internal.Finalizer".equals(name)
                 || "Native reference cleanup thread".equals(name)
@@ -800,6 +812,39 @@ public final class RewindScheduler {
                 || name.startsWith("com.amazon.corretto.crypto.provider.Janitor$")
                 || "kotlinx.coroutines.debug.internal.DebugProbesImpl".equals(name)
                 || name.startsWith("kotlinx.coroutines.debug.internal.DebugProbesImpl$");
+    }
+
+    private static boolean isJvmSignalHandlerThread(String name) {
+        if (name == null || !name.startsWith("SIG") || !name.endsWith(" handler")) {
+            return false;
+        }
+        int end = name.length() - " handler".length();
+        if (end <= 3) {
+            return false;
+        }
+        for (int i = 3; i < end; i++) {
+            char c = name.charAt(i);
+            if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean isJvmInternalThreadObj(Thread t) {
+        if (t == null) {
+            return false;
+        }
+        if (isJvmInternalThread(t.getName())) {
+            return true;
+        }
+        if (t.isDaemon() && !(t instanceof RewindThread)) {
+            ThreadGroup tg = t.getThreadGroup();
+            if (tg != null && "system".equals(tg.getName())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static boolean isBridgedHttpThread(String name) {
@@ -1153,6 +1198,7 @@ public final class RewindScheduler {
     private int nextAsyncTaskId = 1;
     private volatile int pendingExternalAsyncTasks = 0;
     private boolean partiallyControlled = false;
+    private volatile boolean spontaneousThreadAdopted = false;
     private volatile int adoptedThreadsCount = 0;
     private int ignoredThreadsCount = 0;
     private boolean cleanSessionEnd = false;
@@ -2643,8 +2689,13 @@ public final class RewindScheduler {
         return activeJavaThread;
     }
 
-    private ThreadState adoptCurrentThreadLocked(Thread curr) {
+    private ThreadState adoptCurrentThreadLocked(Thread curr, boolean spontaneous) {
         FAST_SINGLE_THREAD = null;
+        if (spontaneous) {
+            spontaneousThreadAdopted = true;
+            partiallyControlled = true;
+            recordUnmanagedThreadLocked(curr.getName());
+        }
         int tid = nextThreadId++;
         ThreadState adopted = new ThreadState(tid, curr, schedLock.newCondition());
         adopted.adopted = true;
@@ -2681,7 +2732,7 @@ public final class RewindScheduler {
                 return null;
             }
             String name = curr.getName();
-            if (isJvmInternalThread(name)
+            if (isJvmInternalThreadObj(curr)
                     || (curr instanceof RewindThread && ((RewindThread) curr).isInternalJvmBypass())
                     || (httpBridgeUsed && isBridgedHttpThread(name))) {
                 return null;
@@ -2719,7 +2770,7 @@ public final class RewindScheduler {
                     return null;
                 }
             }
-            ThreadState adopted = adoptCurrentThreadLocked(curr);
+            ThreadState adopted = adoptCurrentThreadLocked(curr, true);
             if (activeTid != adopted.id && !aborted && !finished) {
                 waitForTurnLocked(adopted);
                 if (aborted || finished) {
@@ -2758,7 +2809,7 @@ public final class RewindScheduler {
                 return true;
             }
             String name = curr.getName();
-            if (isJvmInternalThread(name)
+            if (isJvmInternalThreadObj(curr)
                     || (curr instanceof RewindThread && ((RewindThread) curr).isInternalJvmBypass())
                     || (httpBridgeUsed && isBridgedHttpThread(name))
                     || ignoredThreads.containsKey(curr)) {
@@ -2852,13 +2903,14 @@ public final class RewindScheduler {
                 && !hasExternalIoWaitersFast() && !config.gcChaos && !config.staleReads
                 && !config.detectRaces && !config.detectCheckThenAct && config.stepCostNs <= 0L
                 && config.mode == Mode.RUN && config.forcedStep == null && config.maxSteps <= 0
-                && !isExternalBoundaryActive() ? activeJavaThread : null;
+                && !isExternalBoundaryActive() && !spontaneousThreadAdopted ? activeJavaThread : null;
     }
 
     public boolean canFastSkipSingleThreadStep() {
         if (!(active
                 && !aborted
                 && !finished
+                && !spontaneousThreadAdopted
                 && liveThreadCount <= 1
                 && pendingVirtualTimers.get() == 0
                 && !hasExternalIoWaitersFast()
@@ -2874,6 +2926,7 @@ public final class RewindScheduler {
         if (!(active
                 && !aborted
                 && !finished
+                && !spontaneousThreadAdopted
                 && liveThreadCount <= 1
                 && pendingVirtualTimers.get() == 0
                 && !hasExternalIoWaitersFast()
@@ -2894,6 +2947,7 @@ public final class RewindScheduler {
         if (!(active
                 && !aborted
                 && !finished
+                && !spontaneousThreadAdopted
                 && liveThreadCount <= 1
                 && pendingVirtualTimers.get() == 0
                 && !hasExternalIoWaitersFast()
@@ -3170,7 +3224,7 @@ public final class RewindScheduler {
                     requireManagedThreadLocked(true);
                     return;
                 }
-                if (isJvmInternalThread(curr.getName())
+                if (isJvmInternalThreadObj(curr)
                         || (curr instanceof RewindThread && ((RewindThread) curr).isInternalJvmBypass())
                         || (httpBridgeUsed && isBridgedHttpThread(curr.getName()))) {
                     if (token != null) {
@@ -3182,7 +3236,7 @@ public final class RewindScheduler {
                     }
                     return;
                 }
-                me = adoptCurrentThreadLocked(curr);
+                me = adoptCurrentThreadLocked(curr, false);
             } else if (me.idleInExternalPool) {
                 me.idleInExternalPool = false;
                 me.waitingForResource = null;
@@ -12502,7 +12556,7 @@ public final class RewindScheduler {
                 continue;
             }
             String name = t.getName();
-            if (isJvmInternalThread(name)) {
+            if (isJvmInternalThreadObj(t)) {
                 continue;
             }
             if (name != null && name.startsWith("rewind-")) {

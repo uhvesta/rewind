@@ -5,9 +5,11 @@ use rewind_cli_common::cli::{
     CheckArgs, EventsArgs, ForkArgs, ForkSweepArgs, LsArgs, ReplayArgs, SnapshotCliArgs,
 };
 use rewind_cli_common::commands::{
+    apply_events_limit, compact_exhaustive_json, compact_run_record_json, compact_run_slice_json,
     execute_check_with_backend_for_signature, execute_fork_sweep_with_backend,
     execute_fork_with_backend, execute_replay_with_backend, flush_ignoring_broken_pipe,
-    write_line_ignoring_broken_pipe, CheckOutcome, CliBackend, ForkOutcome, ForkSweepOutcome, ReplayOutcome,
+    write_line_ignoring_broken_pipe, CheckOutcome, CliBackend, ForkOutcome, ForkSweepOutcome,
+    ReplayOutcome, CHECK_JSON_MAX_RUNS,
 };
 use rewind_core::cluster::cluster_runs;
 use rewind_core::events::format_event_summary;
@@ -1427,6 +1429,10 @@ fn write_unified_check_output_with_signature(
     let coverage = rewind_core::coverage::summarize(outcome.batch.records.iter(), |_| None);
 
     if json_mode {
+        let (retained_passing, retained_passing_total, retained_passing_truncated) =
+            compact_run_slice_json(&outcome.batch.retained_passing, CHECK_JSON_MAX_RUNS);
+        let (failed_runs, failed_runs_total, failed_runs_truncated) =
+            compact_run_slice_json(&outcome.batch.failed_runs, CHECK_JSON_MAX_RUNS);
         let mut val = json!({
             "runtime": runtime.to_string(),
             "totalSchedules": total,
@@ -1437,16 +1443,27 @@ fn write_unified_check_output_with_signature(
             "failed": failed_count,
             "harnessErrors": harness_error_count,
             "outcomeBreakdown": &breakdown,
-            "firstFailure": first_failure,
+            "firstFailure": first_failure.map(compact_run_record_json),
             "analysis": outcome.analysis.as_ref(),
-            "exhaustive": outcome.exhaustive.as_ref(),
+            "exhaustive": outcome.exhaustive.as_ref().map(compact_exhaustive_json),
             "guided": outcome.guided.as_ref(),
             "clustering": outcome.clustering.as_ref(),
-            "retainedPassing": &outcome.batch.retained_passing,
-            "failedRuns": &outcome.batch.failed_runs,
+            "retainedPassing": retained_passing,
+            "failedRuns": failed_runs,
             "next": next,
         });
         if let Some(obj) = val.as_object_mut() {
+            if retained_passing_truncated {
+                obj.insert(
+                    "retainedPassingTotal".to_string(),
+                    json!(retained_passing_total),
+                );
+                obj.insert("retainedPassingTruncated".to_string(), json!(true));
+            }
+            if failed_runs_truncated {
+                obj.insert("failedRunsTotal".to_string(), json!(failed_runs_total));
+                obj.insert("failedRunsTruncated".to_string(), json!(true));
+            }
             if signature_matched_runs > 0 || expected_sig.is_some() {
                 obj.insert(
                     "signatureMatchedRuns".to_string(),
@@ -1457,7 +1474,10 @@ fn write_unified_check_output_with_signature(
                 obj.insert("unmatchedFailures".to_string(), json!(unmatched_failures));
             }
             if let Some(other) = sig_failures.other {
-                obj.insert("firstUnmatchedFailure".to_string(), json!(other));
+                obj.insert(
+                    "firstUnmatchedFailure".to_string(),
+                    compact_run_record_json(other),
+                );
                 if first_failure.is_none() {
                     obj.insert(
                         "signatureNote".to_string(),
@@ -1483,10 +1503,16 @@ fn write_unified_check_output_with_signature(
                 }
             }
             if !outcome.harness_error_runs.is_empty() {
+                let (harness_error_runs, harness_total, harness_truncated) =
+                    compact_run_slice_json(&outcome.harness_error_runs, CHECK_JSON_MAX_RUNS);
                 obj.insert(
                     "harnessErrorRuns".to_string(),
-                    serde_json::to_value(&outcome.harness_error_runs)?,
+                    Value::Array(harness_error_runs),
                 );
+                if harness_truncated {
+                    obj.insert("harnessErrorRunsTotal".to_string(), json!(harness_total));
+                    obj.insert("harnessErrorRunsTruncated".to_string(), json!(true));
+                }
             }
             if let Some(bound) = outcome.confidence_bound_95 {
                 obj.insert("confidenceBound95".to_string(), json!(bound));
@@ -2278,6 +2304,12 @@ pub fn handle_where(args: &WhereArgs) -> Result<i32> {
 }
 
 pub fn handle_events_unified(args: &EventsArgs) -> Result<i32> {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    handle_events_unified_to(args, &mut out)
+}
+
+fn handle_events_unified_to(args: &EventsArgs, out: &mut impl Write) -> Result<i32> {
     let (_store, rec, run_dir, store_dir) =
         resolve_store_for_run(&args.run_id, args.store.as_deref(), None)?;
 
@@ -2303,6 +2335,8 @@ pub fn handle_events_unified(args: &EventsArgs) -> Result<i32> {
         }
     })?;
 
+    let total_events = apply_events_limit(&mut filtered, args.limit);
+
     let focus_step = filtered
         .last()
         .map(|ev| ev.step)
@@ -2315,33 +2349,53 @@ pub fn handle_events_unified(args: &EventsArgs) -> Result<i32> {
         rec.run_id
     )];
 
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
     if args.json {
-        let val = json!({
+        let mut val = json!({
             "runId": rec.run_id,
             "storeDir": store_dir.to_string_lossy(),
             "count": filtered.len(),
             "events": filtered,
             "next": next,
         });
+        if let Some(total) = total_events {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("totalEvents".to_string(), json!(total));
+                obj.insert("truncated".to_string(), json!(true));
+            }
+        }
         write_line_ignoring_broken_pipe(
-            &mut out,
+            out,
             format_args!("{}", serde_json::to_string_pretty(&val)?),
         )?;
     } else {
+        let mut keep = true;
         for ev in &filtered {
             if !write_line_ignoring_broken_pipe(
-                &mut out,
+                out,
                 format_args!("{:>6} t={:<10} {}", ev.step, ev.t, format_event_summary(ev)),
             )? {
+                keep = false;
                 break;
             }
         }
-        print_next_pointers(&mut out, &next)?;
+        if keep {
+            if let Some(total) = total_events {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "... ({} of {} events shown; raise --limit or narrow --from/--to)",
+                        filtered.len(),
+                        total
+                    ),
+                )?;
+            }
+        }
+        if keep {
+            print_next_pointers(out, &next)?;
+        }
     }
 
-    flush_ignoring_broken_pipe(&mut out)?;
+    flush_ignoring_broken_pipe(out)?;
     Ok(0)
 }
 
@@ -2412,62 +2466,7 @@ fn finish_replay(outcome: &ReplayOutcome, store_arg: Option<&Path>, json_mode: b
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    let non_replayable_note =
-        if !rec.is_replayable() || outcome.parent_replayable == Some(false) {
-            " (non-replayable: unmanaged block)"
-        } else {
-            ""
-        };
-    if json_mode {
-        let val = json!({
-            "identical": identical,
-            "parentRunId": outcome.parent_run_id,
-            "storeDir": outcome.store_dir.to_string_lossy(),
-            "run": rec,
-            "next": next,
-        });
-        write_line_ignoring_broken_pipe(
-            &mut out,
-            format_args!("{}", serde_json::to_string_pretty(&val)?),
-        )?;
-    } else {
-        if identical {
-            write_line_ignoring_broken_pipe(
-                &mut out,
-                format_args!(
-                    "identical: {} events over {} steps (run {}, {}){non_replayable_note}",
-                    rec.event_count, rec.steps, rec.run_id, rec.event_hash
-                ),
-            )?;
-        } else if rec.status == RunStatus::Divergence {
-            if let Some(div) = rec.failure.as_ref().and_then(|f| f.divergence.as_ref()) {
-                write_line_ignoring_broken_pipe(
-                    &mut out,
-                    format_args!(
-                        "divergence at step {} (run {}): expected [{}], actual [{}]{non_replayable_note}",
-                        div.step, rec.run_id, div.expected, div.actual
-                    ),
-                )?;
-            } else {
-                write_line_ignoring_broken_pipe(
-                    &mut out,
-                    format_args!("divergence detected (run {}){non_replayable_note}", rec.run_id),
-                )?;
-            }
-        } else if let Some(failure) = &rec.failure {
-            eprintln!(
-                "replay error (run {}): {}{non_replayable_note}",
-                rec.run_id, failure.message
-            );
-        } else if !non_replayable_note.is_empty() {
-            write_line_ignoring_broken_pipe(
-                &mut out,
-                format_args!("replay status {} (run {}){non_replayable_note}", rec.status, rec.run_id),
-            )?;
-        }
-        print_next_pointers(&mut out, &next)?;
-    }
-    flush_ignoring_broken_pipe(&mut out)?;
+    write_unified_replay_output(outcome, &next, json_mode, &mut out)?;
 
     if identical {
         Ok(0)
@@ -2476,6 +2475,93 @@ fn finish_replay(outcome: &ReplayOutcome, store_arg: Option<&Path>, json_mode: b
     } else {
         Ok(1)
     }
+}
+
+fn write_unified_replay_output(
+    outcome: &ReplayOutcome,
+    next: &[String],
+    json_mode: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let rec = &outcome.run;
+    let identical = outcome.identical;
+    let non_replayable_note =
+        if !rec.is_replayable() || outcome.parent_replayable == Some(false) {
+            " (non-replayable: unmanaged block)"
+        } else {
+            ""
+        };
+    if json_mode {
+        let mut val = json!({
+            "identical": identical,
+            "parentRunId": outcome.parent_run_id,
+            "storeDir": outcome.store_dir.to_string_lossy(),
+            "run": compact_run_record_json(rec),
+            "next": next,
+        });
+        if let Some(drift) = &outcome.inputs_drift {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("inputsDrift".to_string(), serde_json::to_value(drift)?);
+            }
+        }
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("{}", serde_json::to_string_pretty(&val)?),
+        )?;
+    } else {
+        let mut keep = if identical {
+            write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "identical: {} events over {} steps (run {}, {}){non_replayable_note}",
+                    rec.event_count, rec.steps, rec.run_id, rec.event_hash
+                ),
+            )?
+        } else if rec.status == RunStatus::Divergence {
+            if let Some(div) = rec.failure.as_ref().and_then(|f| f.divergence.as_ref()) {
+                write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "divergence at step {} (run {}): expected [{}], actual [{}]{non_replayable_note}",
+                        div.step, rec.run_id, div.expected, div.actual
+                    ),
+                )?
+            } else {
+                write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!("divergence detected (run {}){non_replayable_note}", rec.run_id),
+                )?
+            }
+        } else if let Some(failure) = &rec.failure {
+            eprintln!(
+                "replay error (run {}): {}{non_replayable_note}",
+                rec.run_id, failure.message
+            );
+            true
+        } else if !non_replayable_note.is_empty() {
+            write_line_ignoring_broken_pipe(
+                out,
+                format_args!("replay status {} (run {}){non_replayable_note}", rec.status, rec.run_id),
+            )?
+        } else {
+            true
+        };
+        if keep {
+            if let Some(drift) = &outcome.inputs_drift {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "warning: inputsDrift: parent={} current={}",
+                        drift.parent_inputs_hash, drift.current_inputs_hash
+                    ),
+                )?;
+            }
+        }
+        if keep {
+            print_next_pointers(out, next)?;
+        }
+    }
+    flush_ignoring_broken_pipe(out)
 }
 
 pub fn handle_fork_unified(args: &UnifiedForkArgs) -> Result<i32> {
@@ -2530,12 +2616,15 @@ fn finish_fork(outcome: &ForkOutcome, store_arg: Option<&Path>, json_mode: bool)
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     if json_mode {
-        let mut val = serde_json::to_value(rec)?;
+        let mut val = compact_run_record_json(rec);
         if let Some(obj) = val.as_object_mut() {
             obj.insert(
                 "storeDir".to_string(),
                 Value::String(outcome.store_dir.to_string_lossy().into_owned()),
             );
+            if let Some(drift) = &outcome.inputs_drift {
+                obj.insert("inputsDrift".to_string(), serde_json::to_value(drift)?);
+            }
         }
         let val = attach_next_json(val, next);
         write_line_ignoring_broken_pipe(
@@ -2543,7 +2632,7 @@ fn finish_fork(outcome: &ForkOutcome, store_arg: Option<&Path>, json_mode: bool)
             format_args!("{}", serde_json::to_string_pretty(&val)?),
         )?;
     } else {
-        if write_line_ignoring_broken_pipe(
+        let mut keep = write_line_ignoring_broken_pipe(
             &mut out,
             format_args!(
                 "fork {} from {}@{}: status={} seed={} steps={} events={}",
@@ -2555,13 +2644,27 @@ fn finish_fork(outcome: &ForkOutcome, store_arg: Option<&Path>, json_mode: bool)
                 rec.steps,
                 rec.event_count
             ),
-        )? {
+        )?;
+        if keep {
             if let Some(failure) = &rec.failure {
-                let _ = write_line_ignoring_broken_pipe(
+                keep = write_line_ignoring_broken_pipe(
                     &mut out,
                     format_args!("failure [{}]: {}", failure.kind, failure.message),
                 )?;
             }
+        }
+        if keep {
+            if let Some(drift) = &outcome.inputs_drift {
+                keep = write_line_ignoring_broken_pipe(
+                    &mut out,
+                    format_args!(
+                        "warning: inputsDrift: parent={} current={}",
+                        drift.parent_inputs_hash, drift.current_inputs_hash
+                    ),
+                )?;
+            }
+        }
+        if keep {
             print_next_pointers(&mut out, &next)?;
         }
     }
@@ -2769,8 +2872,9 @@ fn check_build_retry_command(args: &CheckBuildArgs, seeds: u64, init_script: Opt
     for f in &args.output_files {
         parts.push(format!("--output-file {}", shell_quote_arg(f)));
     }
-    for g in &args.gradle_args {
-        parts.push(format!("--gradle-arg={}", shell_quote_arg(g)));
+    let scrubber = rewind_core::bazel_wrap::SecretScrubber::from_ambient_env();
+    for g in scrubber.scrub_argv(&args.gradle_args) {
+        parts.push(format!("--gradle-arg={}", shell_quote_arg(&g)));
     }
     for (on, flag) in [
         (args.stop_on_conflict, "--stop-on-conflict"),
@@ -3025,11 +3129,12 @@ pub fn handle_ls_unified(args: &LsArgs) -> Result<i32> {
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
+        let runs: Vec<Value> = res.runs.iter().map(compact_run_record_json).collect();
         let val = json!({
             "storeDir": res.primary_store_dir.to_string_lossy(),
             "searchedStores": searched,
             "count": res.runs.len(),
-            "runs": res.runs,
+            "runs": runs,
             "next": next,
         });
         write_line_ignoring_broken_pipe(
@@ -5000,5 +5105,264 @@ mod tests {
             ),
             RuntimeKind::Jvm
         );
+    }
+
+    #[test]
+    fn write_unified_check_output_caps_runs_and_strips_command() {
+        use rewind_core::exhaustive::ExhaustiveReport;
+        use rewind_core::runner::CheckBatchResult;
+        use rewind_core::schema::FailureInfo;
+
+        let make_rec_with_cmd = |id: &str, seed: u64, status: RunStatus| {
+            let mut rec = make_test_record(id, seed, status, 5);
+            rec.command = vec![
+                "java".to_string(),
+                "-Dapi.secret=supersecret".to_string(),
+                "-cp".to_string(),
+                "app.jar".to_string(),
+            ];
+            if !status.is_pass() && status != RunStatus::HarnessError {
+                rec.failure = Some(FailureInfo {
+                    kind: "assertion".to_string(),
+                    message: "boom".to_string(),
+                    step: Some(4),
+                    thread: Some("T0".to_string()),
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                });
+            }
+            rec
+        };
+
+        let retained_passing: Vec<RunRecord> = (0..25u64)
+            .map(|i| make_rec_with_cmd(&format!("pass_{i:02}"), i, RunStatus::Pass))
+            .collect();
+        let failed_runs: Vec<RunRecord> = (0..25u64)
+            .map(|i| make_rec_with_cmd(&format!("fail_{i:02}"), 100 + i, RunStatus::Fail))
+            .collect();
+        let harness_error_runs: Vec<RunRecord> = (0..25u64)
+            .map(|i| make_rec_with_cmd(&format!("herr_{i:02}"), 200 + i, RunStatus::HarnessError))
+            .collect();
+        let mut all_records = Vec::new();
+        all_records.extend(retained_passing.iter().cloned());
+        all_records.extend(failed_runs.iter().cloned());
+        all_records.extend(harness_error_runs.iter().cloned());
+
+        let ex_report = ExhaustiveReport {
+            max_preemptions: 1,
+            max_runs: 256,
+            explored: 75,
+            pruned_equivalent: 0,
+            pruned_equivalent_schedules: 0,
+            pruned_preemption_bound: 0,
+            exhaustive_proven: false,
+            budget_exhausted: false,
+            passed: 25,
+            failed: 25,
+            outcome_breakdown: OutcomeBreakdown::from_records(&all_records),
+            records: all_records.clone(),
+            retained_passing: retained_passing.clone(),
+            failed_runs: failed_runs.clone(),
+            coverage_gaps: vec![],
+        };
+
+        let outcome = CheckOutcome {
+            batch: CheckBatchResult {
+                records: all_records,
+                retained_passing,
+                failed_runs,
+            },
+            harness_error_runs,
+            outcome_breakdown: OutcomeBreakdown {
+                target_pass: 25,
+                target_failure: 25,
+                harness_error: 25,
+                ..OutcomeBreakdown::default()
+            },
+            distinct_schedules: 50,
+            zero_step_runs: 25,
+            confidence_bound_95: None,
+            recommended_verify_seeds: None,
+            replayed_prior_failures: 0,
+            replayed_prior_seeds: Vec::new(),
+            provenance: Default::default(),
+            unmanaged_threads_observed: 0,
+            unmanaged_thread_names: Vec::new(),
+            analysis: None,
+            exhaustive: Some(ex_report),
+            guided: None,
+            clustering: None,
+            why_no_repro: None,
+            target: "com.example.AppTest#testRace".to_string(),
+        };
+
+        let mut buf = Vec::new();
+        write_unified_check_output(&outcome, RuntimeKind::Jvm, &[], true, &mut buf).unwrap();
+        let val: Value = serde_json::from_slice(&buf).unwrap();
+
+        assert!(val["firstFailure"].get("command").is_none());
+        assert_eq!(
+            val["retainedPassing"].as_array().unwrap().len(),
+            CHECK_JSON_MAX_RUNS
+        );
+        assert_eq!(val["retainedPassingTotal"], 25);
+        assert_eq!(val["retainedPassingTruncated"], true);
+        for item in val["retainedPassing"].as_array().unwrap() {
+            assert!(item.get("command").is_none());
+        }
+        assert_eq!(
+            val["failedRuns"].as_array().unwrap().len(),
+            CHECK_JSON_MAX_RUNS
+        );
+        assert_eq!(val["failedRunsTotal"], 25);
+        assert_eq!(val["failedRunsTruncated"], true);
+        for item in val["failedRuns"].as_array().unwrap() {
+            assert!(item.get("command").is_none());
+        }
+        assert_eq!(
+            val["harnessErrorRuns"].as_array().unwrap().len(),
+            CHECK_JSON_MAX_RUNS
+        );
+        assert_eq!(val["harnessErrorRunsTotal"], 25);
+        assert_eq!(val["harnessErrorRunsTruncated"], true);
+        for item in val["harnessErrorRuns"].as_array().unwrap() {
+            assert!(item.get("command").is_none());
+        }
+        assert_eq!(
+            val["exhaustive"]["records"].as_array().unwrap().len(),
+            CHECK_JSON_MAX_RUNS
+        );
+        assert_eq!(val["exhaustive"]["recordsTotal"], 75);
+        assert_eq!(val["exhaustive"]["recordsTruncated"], true);
+        for item in val["exhaustive"]["records"].as_array().unwrap() {
+            assert!(item.get("command").is_none());
+        }
+    }
+
+    #[test]
+    fn check_build_retry_command_scrubs_gradle_arg_secrets() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: CheckBuildArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "check-build",
+            "--seeds",
+            "5",
+            "--gradle-arg=-PapiSecret=xyz",
+            "--gradle-arg=-Ddb.password=pw",
+            "--gradle-arg=--info",
+            "--",
+            "build",
+        ])
+        .unwrap();
+        let cmd = check_build_retry_command(&parsed.args, 20, None);
+        assert!(!cmd.contains("xyz"), "secret leaked in {cmd}");
+        assert!(!cmd.contains("=pw"), "password leaked in {cmd}");
+        assert!(cmd.contains("[REDACTED]"), "expected redaction in {cmd}");
+        assert!(cmd.contains("--gradle-arg=--info"), "non-secret arg dropped in {cmd}");
+    }
+
+    #[test]
+    fn finish_replay_emits_inputs_drift_and_strips_command() {
+        use rewind_cli_common::commands::InputsDrift;
+
+        let mut rec = make_test_record("rep_001", 3, RunStatus::Pass, 5);
+        rec.command = vec!["python".to_string(), "-c".to_string(), "secret".to_string()];
+        let outcome = ReplayOutcome {
+            parent_run_id: "par_001".to_string(),
+            parent_failure_step: None,
+            parent_replayable: Some(true),
+            run: rec,
+            identical: true,
+            store_dir: PathBuf::from("/tmp/runs"),
+            inputs_drift: Some(InputsDrift {
+                parent_inputs_hash: "sha256:parent".to_string(),
+                current_inputs_hash: "sha256:current".to_string(),
+            }),
+        };
+
+        let mut json_buf = Vec::new();
+        write_unified_replay_output(&outcome, &[], true, &mut json_buf).unwrap();
+        let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["inputsDrift"]["parentInputsHash"], "sha256:parent");
+        assert_eq!(val["inputsDrift"]["currentInputsHash"], "sha256:current");
+        assert!(val["run"].get("command").is_none());
+
+        let mut txt_buf = Vec::new();
+        write_unified_replay_output(&outcome, &[], false, &mut txt_buf).unwrap();
+        let txt = String::from_utf8(txt_buf).unwrap();
+        assert!(
+            txt.contains("warning: inputsDrift: parent=sha256:parent current=sha256:current"),
+            "{txt}"
+        );
+    }
+
+    #[test]
+    fn handle_events_unified_truncates_with_limit() {
+        use std::io::Write as _;
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let (run_id, run_dir) = store.allocate_run_dir("uevlimit").unwrap();
+        let rec = make_test_record(&run_id, 0, RunStatus::Fail, 12);
+        store.write_run_record(&run_dir, &rec).unwrap();
+
+        let mut ev_file = std::fs::File::create(run_dir.join("events.jsonl")).unwrap();
+        for step in 0..12u64 {
+            let ev = CanonicalEvent {
+                step,
+                t: step * 10,
+                tid: "T0".to_string(),
+                kind: EventKind::MemRead,
+                op: "read".to_string(),
+                loc: format!("App.java:{}", step + 1),
+                res: "x".to_string(),
+                detail: String::new(),
+            };
+            writeln!(ev_file, "{}", serde_json::to_string(&ev).unwrap()).unwrap();
+        }
+
+        let args = EventsArgs {
+            run_id: run_id.clone(),
+            from: None,
+            to: None,
+            thread: None,
+            kind: None,
+            limit: Some(5),
+            json: true,
+            store: Some(store.root().to_path_buf()),
+        };
+        let mut json_buf = Vec::new();
+        assert_eq!(handle_events_unified_to(&args, &mut json_buf).unwrap(), 0);
+        let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["count"], 5);
+        assert_eq!(val["events"].as_array().unwrap().len(), 5);
+        assert_eq!(val["totalEvents"], 12);
+        assert_eq!(val["truncated"], true);
+
+        let mut human_args = args.clone();
+        human_args.json = false;
+        let mut human_buf = Vec::new();
+        assert_eq!(handle_events_unified_to(&human_args, &mut human_buf).unwrap(), 0);
+        let human = String::from_utf8(human_buf).unwrap();
+        assert!(
+            human.contains("... (5 of 12 events shown; raise --limit or narrow --from/--to)"),
+            "{human}"
+        );
+
+        let mut untrunc_args = args;
+        untrunc_args.limit = Some(20);
+        let mut untrunc_buf = Vec::new();
+        assert_eq!(handle_events_unified_to(&untrunc_args, &mut untrunc_buf).unwrap(), 0);
+        let untrunc_val: Value = serde_json::from_slice(&untrunc_buf).unwrap();
+        assert_eq!(untrunc_val["count"], 12);
+        assert!(untrunc_val.get("totalEvents").is_none());
+        assert!(untrunc_val.get("truncated").is_none());
     }
 }

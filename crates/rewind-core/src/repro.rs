@@ -670,8 +670,68 @@ fn extract_assertion_fragment(raw: &str, exception_type: Option<&str>) -> Option
     (!out.is_empty()).then(|| out.to_string())
 }
 
+fn find_py_extension_end(s: &str) -> Option<usize> {
+    let mut search_from = 0;
+    while let Some(rel) = s[search_from..].find(".py") {
+        let end = search_from + rel + 3;
+        let next_ch = s[end..].chars().next();
+        if next_ch.is_none_or(|c| matches!(c, ':' | ',' | '"' | '\'' | ')' | ' ' | '\t')) {
+            return Some(end);
+        }
+        search_from = end;
+    }
+    None
+}
+
 fn normalize_stack_frame(frame: &str) -> String {
-    frame.trim().trim_start_matches("at ").trim().to_string()
+    let trimmed = frame.trim().trim_start_matches("at ").trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // Python traceback line: `File "/abs/path/to/test_race.py", line 42, in test_fn`
+    if let Some(after_prefix) = trimmed.strip_prefix("File \"") {
+        if let Some((path_raw, rest)) = after_prefix.split_once('"') {
+            if let Some(py_end) = find_py_extension_end(path_raw) {
+                let path_norm = path_raw[..py_end].replace('\\', "/");
+                let basename = path_norm.rsplit('/').next().unwrap_or(&path_norm);
+                if let Some(line_pos) = rest.find("line ") {
+                    let after_line = rest[line_pos + 5..].trim_start();
+                    let digits_len = after_line
+                        .bytes()
+                        .take_while(|b| b.is_ascii_digit())
+                        .count();
+                    if digits_len > 0 {
+                        let line_num = &after_line[..digits_len];
+                        let func = after_line[digits_len..]
+                            .find(" in ")
+                            .map(|i| after_line[digits_len + i + 4..].trim())
+                            .filter(|f| !f.is_empty());
+                        return match func {
+                            Some(fn_name) => format!("{basename}:{line_num}:{fn_name}"),
+                            None => format!("{basename}:{line_num}"),
+                        };
+                    }
+                }
+                return basename.to_string();
+            }
+        }
+    }
+
+    // Python frame `/abs/path/to/test_race.py:42:test_fn` or `C:\repo\tests\test_race.py:42:test_fn`
+    if let Some(py_end) = find_py_extension_end(trimmed) {
+        let path_part = &trimmed[..py_end];
+        let suffix = &trimmed[py_end..];
+        let path_norm = path_part.replace('\\', "/");
+        if path_norm.contains('/') {
+            let basename = path_norm.rsplit('/').next().unwrap_or(&path_norm);
+            if !basename.is_empty() {
+                return format!("{basename}{suffix}");
+            }
+        }
+    }
+
+    trimmed.to_string()
 }
 
 /// Extract an [`ExpectedSignature`] from the primary failure recorded in a [`CapsuleV1`].
@@ -749,6 +809,9 @@ pub fn extract_expected_signature_from_capsule(capsule: &CapsuleV1) -> Option<Ex
     // 2. Top non-framework stack frames from failure_stack (or summary lines).
     if let Some(run) = failing_run {
         for frame in &run.failure_stack {
+            if is_framework_stack_frame(frame) {
+                continue;
+            }
             let norm = normalize_stack_frame(frame);
             if norm.is_empty() || is_framework_stack_frame(&norm) {
                 continue;
@@ -774,6 +837,9 @@ pub fn extract_expected_signature_from_capsule(capsule: &CapsuleV1) -> Option<Ex
     if sig.stack_contains.is_empty() {
         if let Some(summary) = primary_failure.and_then(|f| f.summary.as_deref()) {
             for line in summary.lines().skip(1) {
+                if is_framework_stack_frame(line) {
+                    continue;
+                }
                 let norm = normalize_stack_frame(line);
                 if norm.is_empty() || is_framework_stack_frame(&norm) {
                     continue;
@@ -1610,13 +1676,25 @@ fn parse_file_and_line(loc: &str) -> Option<(String, u32)> {
             }
         }
     }
-    // Otherwise parse `path/to/File.ext:42`.
-    let (file, line_str) = trimmed.rsplit_once(':')?;
-    let line = line_str.trim().parse::<u32>().ok()?;
-    if file.trim().is_empty() || line == 0 {
-        return None;
+    // Otherwise parse `path/to/File.ext:42` or `path/to/file.py:42:func`.
+    let (file, tail) = trimmed.rsplit_once(':')?;
+    if let Ok(line) = tail.trim().parse::<u32>() {
+        if !file.trim().is_empty() && line > 0 {
+            return Some((file.trim().to_string(), line));
+        }
     }
-    Some((file.trim().to_string(), line))
+    if let Some((py_file, line_str)) = file.rsplit_once(':') {
+        if let Ok(line) = line_str.trim().parse::<u32>() {
+            let py_trimmed = py_file.trim();
+            if !py_trimmed.is_empty()
+                && line > 0
+                && (py_trimmed.ends_with(".py") || py_trimmed.contains('.'))
+            {
+                return Some((py_trimmed.to_string(), line));
+            }
+        }
+    }
+    None
 }
 
 fn parse_flipped_event_site(text: &str) -> Option<(Option<String>, String, u32)> {
@@ -1650,7 +1728,7 @@ fn parse_flipped_event_site(text: &str) -> Option<(Option<String>, String, u32)>
 
 fn is_framework_stack_frame(frame: &str) -> bool {
     let trimmed = frame.trim().trim_start_matches("at ").trim();
-    const PREFIXES: &[&str] = &[
+    const JVM_PREFIXES: &[&str] = &[
         "java.",
         "javax.",
         "sun.",
@@ -1660,7 +1738,27 @@ fn is_framework_stack_frame(frame: &str) -> bool {
         "worker.org.gradle.",
         "org.opentest4j.",
     ];
-    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+    if JVM_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+
+    let normalized = trimmed.replace('\\', "/").to_ascii_lowercase();
+    const PY_MARKERS: &[&str] = &[
+        "_pytest/",
+        "/pytest/",
+        "pluggy/",
+        "site-packages/",
+        "dist-packages/",
+        "rewindpy/",
+        "<frozen ",
+        "/lib/python",
+        "importlib",
+        "runpy.py",
+        "unittest/case.py",
+        "unittest/suite.py",
+        "unittest/runner.py",
+    ];
+    normalized.starts_with("pytest/") || PY_MARKERS.iter().any(|m| normalized.contains(m))
 }
 
 fn collect_conflicting_resource_events(events: &[CanonicalEvent]) -> BTreeMap<String, Vec<&CanonicalEvent>> {
@@ -1733,19 +1831,31 @@ fn compute_culprit_ranges(
     sketch: Option<&SyncSketchV1>,
     proof: Option<&CausalProof>,
     failing_events: &[CanonicalEvent],
+    has_expected_signature: bool,
 ) -> Vec<CulpritRange> {
+    let signature_allows_proven = |p: &CausalProof| -> bool {
+        match p.signature_matched {
+            Some(true) => true,
+            Some(false) => false,
+            None => !has_expected_signature,
+        }
+    };
     let mut proven_raw: Vec<CulpritRange> = Vec::new();
+    let mut demoted_proof_sites: Vec<(String, u32, Option<String>, usize, String, Option<String>, Option<u64>, String)> =
+        Vec::new();
     let conflicts_by_res = collect_conflicting_resource_events(failing_events);
     // Resources the proof points at. Conflicting accesses there are only ranked higher (role
     // `related_conflict`); the proof witnessed the pivot decision and the flipped pair, nothing more.
     let mut related_res: BTreeSet<String> = BTreeSet::new();
 
     // `proven` is reserved for what the proof witnessed: the pivot decision sites and the two events of its
-    // flipped order. A proven verdict without a pivot (e.g. PROVEN_DETERMINISTIC) witnessed no source site.
+    // flipped order, AND only when the proof's failure matches the capsule's expected signature.
+    // A proven verdict without a pivot (e.g. PROVEN_DETERMINISTIC) witnessed no source site.
     if let Some((p, pv)) = proof
         .filter(|p| p.verdict.is_proven())
         .and_then(|p| p.pivot.as_ref().map(|pv| (p, pv)))
     {
+        let allow_proven = signature_allows_proven(p);
         let flipped = p.flipped_order.as_ref();
         let proven_res = flipped
             .map(|f| f.shared_resource.as_str())
@@ -1755,19 +1865,35 @@ fn compute_culprit_ranges(
             ("pivot_fail", &pv.fail_tid, &pv.fail_loc, &pv.fail_op, "Failing"),
         ] {
             if let Some((file, line)) = parse_file_and_line(loc) {
-                proven_raw.push(CulpritRange {
-                    file,
-                    start_line: line,
-                    end_line: line,
-                    thread: (!tid.is_empty()).then(|| tid.clone()),
-                    role: role.to_string(),
-                    resource: proven_res.map(str::to_string),
-                    step: Some(pv.step),
-                    proven: true,
-                    label: "proven".to_string(),
-                    rank: None,
-                    detail: format!("{who} twin chose {tid} at step {} ({op})", pv.step),
-                });
+                let detail = format!("{who} twin chose {tid} at step {} ({op})", pv.step);
+                let thread = (!tid.is_empty()).then(|| tid.clone());
+                let resource = proven_res.map(str::to_string);
+                if allow_proven {
+                    proven_raw.push(CulpritRange {
+                        file,
+                        start_line: line,
+                        end_line: line,
+                        thread,
+                        role: role.to_string(),
+                        resource,
+                        step: Some(pv.step),
+                        proven: true,
+                        label: "proven".to_string(),
+                        rank: None,
+                        detail,
+                    });
+                } else {
+                    demoted_proof_sites.push((
+                        file,
+                        line,
+                        thread,
+                        95,
+                        role.to_string(),
+                        resource,
+                        Some(pv.step),
+                        format!("{detail} (demoted: proof failure did not confirm expected signature)"),
+                    ));
+                }
             }
         }
         if let Some(flipped) = flipped {
@@ -1776,19 +1902,34 @@ fn compute_culprit_ranges(
                 ("flipped_second", &flipped.second_event),
             ] {
                 if let Some((thread, file, line)) = parse_flipped_event_site(txt) {
-                    proven_raw.push(CulpritRange {
-                        file,
-                        start_line: line,
-                        end_line: line,
-                        thread,
-                        role: role.to_string(),
-                        resource: proven_res.map(str::to_string),
-                        step: Some(pv.step),
-                        proven: true,
-                        label: "proven".to_string(),
-                        rank: None,
-                        detail: format!("Inverted ordering on '{}' ({txt})", flipped.shared_resource),
-                    });
+                    let detail = format!("Inverted ordering on '{}' ({txt})", flipped.shared_resource);
+                    let resource = proven_res.map(str::to_string);
+                    if allow_proven {
+                        proven_raw.push(CulpritRange {
+                            file,
+                            start_line: line,
+                            end_line: line,
+                            thread,
+                            role: role.to_string(),
+                            resource,
+                            step: Some(pv.step),
+                            proven: true,
+                            label: "proven".to_string(),
+                            rank: None,
+                            detail,
+                        });
+                    } else {
+                        demoted_proof_sites.push((
+                            file,
+                            line,
+                            thread,
+                            92,
+                            role.to_string(),
+                            resource,
+                            Some(pv.step),
+                            format!("{detail} (demoted: proof failure did not confirm expected signature)"),
+                        ));
+                    }
                 }
             }
         }
@@ -1865,6 +2006,10 @@ fn compute_culprit_ranges(
             }
         }
     };
+
+    for (file, line, thread, score, role, resource, step, detail) in demoted_proof_sites {
+        insert_candidate(file, line, thread, score, role, resource, step, detail);
+    }
 
     // 1. Unproved conflicting accesses in failing_events; those on a resource the proof points at rank first.
     for (res, ev_list) in &conflicts_by_res {
@@ -2560,7 +2705,8 @@ pub fn execute_repro_with_local_env(
                 ),
             });
             report.verdict = ReproVerdict::DeterministicFailure;
-            report.culprit_ranges = compute_culprit_ranges(capsule, sketch.as_ref(), None, &[]);
+            report.culprit_ranges =
+                compute_culprit_ranges(capsule, sketch.as_ref(), None, &[], sig.is_some());
             report.uninstrumented_runs = uninstrumented_runs;
             return finish(report);
         }
@@ -2582,7 +2728,8 @@ pub fn execute_repro_with_local_env(
             detail: format!("{reason} ({counts})"),
         });
         report.verdict = ReproVerdict::Inconclusive { reason };
-        report.culprit_ranges = compute_culprit_ranges(capsule, sketch.as_ref(), None, &[]);
+        report.culprit_ranges =
+            compute_culprit_ranges(capsule, sketch.as_ref(), None, &[], sig.is_some());
         report.uninstrumented_runs = uninstrumented_runs;
         return finish(report);
     }
@@ -2639,7 +2786,8 @@ pub fn execute_repro_with_local_env(
         report.verdict = ReproVerdict::FlakeProven {
             kind: FlakeKind::Order,
         };
-        report.culprit_ranges = compute_culprit_ranges(capsule, sketch.as_ref(), None, &[]);
+        report.culprit_ranges =
+            compute_culprit_ranges(capsule, sketch.as_ref(), None, &[], sig.is_some());
         report.order_probe = Some(order_probe);
         return finish(report);
     }
@@ -2697,7 +2845,8 @@ pub fn execute_repro_with_local_env(
                 ),
             }
         };
-        report.culprit_ranges = compute_culprit_ranges(capsule, sketch.as_ref(), None, &[]);
+        report.culprit_ranges =
+            compute_culprit_ranges(capsule, sketch.as_ref(), None, &[], sig.is_some());
         report.guided_outcome = Some(guided_outcome);
         return finish(report);
     }
@@ -2722,7 +2871,8 @@ pub fn execute_repro_with_local_env(
             detail: reason.clone(),
         });
         report.verdict = ReproVerdict::Inconclusive { reason };
-        report.culprit_ranges = compute_culprit_ranges(capsule, sketch.as_ref(), None, &[]);
+        report.culprit_ranges =
+            compute_culprit_ranges(capsule, sketch.as_ref(), None, &[], sig.is_some());
         report.guided_outcome = Some(guided_outcome);
         return finish(report);
     };
@@ -2759,8 +2909,13 @@ pub fn execute_repro_with_local_env(
         .map(|ft| executor.load_run_events(&ft.run_id))
         .filter(|events| !events.is_empty())
         .unwrap_or_else(|| executor.load_run_events(&failing_run_id));
-    let culprit_ranges =
-        compute_culprit_ranges(capsule, sketch.as_ref(), Some(&proof), &failing_events);
+    let culprit_ranges = compute_culprit_ranges(
+        capsule,
+        sketch.as_ref(),
+        Some(&proof),
+        &failing_events,
+        sig.is_some(),
+    );
     report.stages.push(ReproStageRecord {
         stage: 5,
         name: "culprit_attribution".to_string(),
@@ -3651,7 +3806,7 @@ mod tests {
             second_event: crate::events::format_event_summary(&events[1]),
             shared_resource: "count".to_string(),
         }));
-        let ranges = compute_culprit_ranges(&cap, None, Some(&proof), &events);
+        let ranges = compute_culprit_ranges(&cap, None, Some(&proof), &events, false);
         assert_eq!(
             proven_roles(&ranges),
             vec!["flipped_first", "flipped_second", "pivot_fail", "pivot_pass"],
@@ -3716,7 +3871,7 @@ mod tests {
             culprit_ev(40, "T0", EventKind::MemWrite, "Cache.java:10", "cacheMap"),
             culprit_ev(41, "T2", EventKind::MemRead, "Cache.java:90", "cacheMap"),
         ];
-        let ranges = compute_culprit_ranges(&cap, None, Some(&proof), &events);
+        let ranges = compute_culprit_ranges(&cap, None, Some(&proof), &events, false);
         assert!(proven_roles(&ranges).is_empty(), "ranges: {ranges:#?}");
         assert!(ranges.iter().any(|c| c.file == "Cache.java" && !c.proven));
     }
@@ -3733,7 +3888,7 @@ mod tests {
             culprit_ev(30, "T0", EventKind::MemWrite, "Cache.java:10", "cacheMap"),
             culprit_ev(31, "T2", EventKind::MemRead, "Cache.java:90", "cacheMap"),
         ];
-        let ranges = compute_culprit_ranges(&cap, None, Some(&proof), &events);
+        let ranges = compute_culprit_ranges(&cap, None, Some(&proof), &events, false);
         assert_eq!(proven_roles(&ranges), vec!["pivot_fail", "pivot_pass"], "ranges: {ranges:#?}");
         assert!(ranges.iter().any(|c| c.file == "Counter.java" && c.start_line == 300 && !c.proven));
     }
@@ -4417,5 +4572,73 @@ mod tests {
                 kind: FlakeKind::Schedule
             }
         );
+    }
+
+    #[test]
+    fn python_framework_frames_are_filtered_and_user_frames_normalized_in_signature_extraction() {
+        let dir = tempdir().unwrap();
+        let (mut cap, _) = sample_capsule(dir.path());
+        cap.test_runs.clear();
+        cap.failures.clear();
+        cap.test_runs.push(CapsuleTestRun {
+            class_name: Some("tests/test_race.py".to_string()),
+            method_name: "test_counter".to_string(),
+            outcome: "FAILURE".to_string(),
+            order: 0,
+            duration_ms: 10,
+            failure_message: Some("AssertionError: counter lost update".to_string()),
+            failure_stack: vec![
+                "/home/runner/.venv/lib/python3.13/site-packages/_pytest/runner.py:341:pytest_runtest_call".to_string(),
+                "/home/runner/.venv/lib/python3.13/site-packages/pluggy/_callers.py:167:_multicall".to_string(),
+                "C:\\runner\\work\\app\\.venv\\site-packages\\rewindpy\\scheduler.py:88:step".to_string(),
+                "/home/runner/work/app/tests/test_race.py:42:test_counter".to_string(),
+                "C:\\runner\\work\\app\\src\\counter.py:19:increment".to_string(),
+            ],
+            exception_chain: vec![CapsuleExceptionEntry {
+                r#type: Some("AssertionError".to_string()),
+                message: Some("counter lost update".to_string()),
+            }],
+            ..Default::default()
+        });
+
+        let sig = extract_expected_signature_from_capsule(&cap).expect("expected Python signature");
+        assert_eq!(sig.exception_type.as_deref(), Some("AssertionError"));
+        assert_eq!(
+            sig.stack_contains,
+            vec![
+                "test_race.py:42:test_counter".to_string(),
+                "counter.py:19:increment".to_string(),
+            ]
+        );
+        assert_eq!(sig.assertion_contains, vec!["counter lost update".to_string()]);
+    }
+
+    #[test]
+    fn f11_proven_verdict_with_unmatched_or_missing_signature_match_demotes_culprits_to_candidate() {
+        let dir = tempdir().unwrap();
+        let (cap, _) = sample_capsule(dir.path());
+        let events = vec![
+            culprit_ev(4, "T1", EventKind::MemRead, "Counter.java:200", "count"),
+            culprit_ev(5, "T0", EventKind::MemWrite, "Counter.java:300", "count"),
+        ];
+        let flipped = Some(FlippedOrder {
+            first_event: crate::events::format_event_summary(&events[0]),
+            second_event: crate::events::format_event_summary(&events[1]),
+            shared_resource: "count".to_string(),
+        });
+
+        // 1. signature_matched == Some(false) must emit zero proven ranges and demote pivot/flipped to candidate.
+        let mut proof_false = culprit_pivot_proof(flipped.clone());
+        proof_false.signature_matched = Some(false);
+        let ranges_false = compute_culprit_ranges(&cap, None, Some(&proof_false), &events, true);
+        assert!(ranges_false.iter().all(|c| !c.proven && c.label == "candidate"), "ranges: {ranges_false:#?}");
+        assert!(ranges_false.iter().any(|c| c.role == "pivot_pass" && c.label == "candidate"));
+        assert!(ranges_false.iter().any(|c| c.role == "pivot_fail" && c.label == "candidate"));
+
+        // 2. signature_matched == None when an expected signature is present must also demote to candidate.
+        let mut proof_none = culprit_pivot_proof(flipped);
+        proof_none.signature_matched = None;
+        let ranges_none = compute_culprit_ranges(&cap, None, Some(&proof_none), &events, true);
+        assert!(ranges_none.iter().all(|c| !c.proven && c.label == "candidate"), "ranges: {ranges_none:#?}");
     }
 }

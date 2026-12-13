@@ -333,7 +333,7 @@ class RewindBuildOrchestratorsTest {
         val dslResult = GradleRunner.create()
             .withProjectDir(dslDir)
             .withPluginClasspath()
-            .withArguments("inspectTestJvmArgs")
+            .withArguments("inspectTestJvmArgs", "-Dorg.gradle.daemon=false", "--max-workers=2")
             .build()
 
         val dslArgs = dslResult.output.lines()
@@ -399,7 +399,9 @@ class RewindBuildOrchestratorsTest {
                 "-Prewind.traceTaskIo=true",
                 "-Prewind.auditConfigIo=true",
                 "-Prewind.workerSeed=321",
-                "-Prewind.overlapGateSeed=654"
+                "-Prewind.overlapGateSeed=654",
+                "-Dorg.gradle.daemon=false",
+                "--max-workers=2"
             )
             .build()
 
@@ -483,7 +485,13 @@ class RewindBuildOrchestratorsTest {
             val result = GradleRunner.create()
                 .withProjectDir(projectDir)
                 .withPluginClasspath()
-                .withArguments("test", flag, "-Prewind.failOnHermeticityViolation=false")
+                .withArguments(
+                    "test",
+                    flag,
+                    "-Prewind.failOnHermeticityViolation=false",
+                    "-Dorg.gradle.daemon=false",
+                    "--max-workers=2"
+                )
                 .build()
 
             val manifestFile = File(projectDir, "build/reports/rewind/test-inputs/test.txt")
@@ -602,7 +610,9 @@ class RewindBuildOrchestratorsTest {
                 "-Prewind.detectPortLeaks=true",
                 "-Prewind.detectCheckThenAct=true",
                 "-Prewind.detectFragileAsserts=true",
-                "-Prewind.shuffleClasspath=true"
+                "-Prewind.shuffleClasspath=true",
+                "-Dorg.gradle.daemon=false",
+                "--max-workers=2"
             )
             .build()
 
@@ -672,7 +682,9 @@ class RewindBuildOrchestratorsTest {
             .withPluginClasspath()
             .withArguments(
                 "rewindCheck",
-                "-Prewind.rewindBinary=${fakeRewindBin.absolutePath}"
+                "-Prewind.rewindBinary=${fakeRewindBin.absolutePath}",
+                "-Dorg.gradle.daemon=false",
+                "--max-workers=2"
             )
             .build()
 
@@ -840,7 +852,8 @@ class RewindBuildOrchestratorsTest {
                 ":subA:work", ":subB:work",
                 "--parallel",
                 "--max-workers=2",
-                "-Prewind.overlapGateSeed=42"
+                "-Prewind.overlapGateSeed=42",
+                "-Dorg.gradle.daemon=false"
             )
             .build()
 
@@ -873,7 +886,8 @@ class RewindBuildOrchestratorsTest {
                 ":subA:work", ":subB:work",
                 "--max-workers=1",
                 "-Prewind.overlapGateSeed=42",
-                "--rerun-tasks"
+                "--rerun-tasks",
+                "-Dorg.gradle.daemon=false"
             )
             .build()
         assertTrue(singleWorkerResult.output.contains("DONE_subA"))
@@ -1187,89 +1201,124 @@ class RewindBuildOrchestratorsTest {
             writeText("package demo; public class App {}\n")
         }
 
-        val build1 = GradleRunner.create()
-            .withProjectDir(leakyDir)
-            .withPluginClasspath()
-            .withArguments("assemble", "-Prewind.auditWarmLeaks=true", "-Prewind.failOnHermeticityViolation=false")
-            .build()
+        try {
+            val build1 = GradleRunner.create()
+                .withProjectDir(leakyDir)
+                .withPluginClasspath()
+                .withArguments(
+                    "assemble",
+                    "-Prewind.auditWarmLeaks=true",
+                    "-Prewind.failOnHermeticityViolation=false",
+                    "-Dorg.gradle.daemon=true",
+                    "-Dorg.gradle.daemon.idletimeout=10000",
+                    "--max-workers=2"
+                )
+                .build()
 
-        val reportFile = File(leakyDir, "build/reports/rewind/warm-leaks.json")
-        assertTrue(reportFile.isFile, "Expected warm-leaks.json after build 1:\n${build1.output}")
-        val report1 = RewindJson.asObject(RewindJson.parse(reportFile.readText()))
-        assertEquals("rewind-warm-leaks/v1", RewindJson.asString(report1["schemaVersion"]))
-        assertFalse(RewindJson.asBoolean(report1["sameDaemonPreviousFound"]), reportFile.readText())
-        assertEquals(0, RewindJson.asInt(report1["leakCount"]), reportFile.readText())
+            val reportFile = File(leakyDir, "build/reports/rewind/warm-leaks.json")
+            assertTrue(reportFile.isFile, "Expected warm-leaks.json after build 1:\n${build1.output}")
+            val report1 = RewindJson.asObject(RewindJson.parse(reportFile.readText()))
+            assertEquals("rewind-warm-leaks/v1", RewindJson.asString(report1["schemaVersion"]))
+            assertFalse(RewindJson.asBoolean(report1["sameDaemonPreviousFound"]), reportFile.readText())
+            assertEquals(0, RewindJson.asInt(report1["leakCount"]), reportFile.readText())
 
-        val build2 = GradleRunner.create()
-            .withProjectDir(leakyDir)
-            .withPluginClasspath()
-            .withArguments("assemble", "-Prewind.auditWarmLeaks=true", "-Prewind.failOnHermeticityViolation=true")
-            .buildAndFail()
+            val build2 = GradleRunner.create()
+                .withProjectDir(leakyDir)
+                .withPluginClasspath()
+                .withArguments(
+                    "assemble",
+                    "-Prewind.auditWarmLeaks=true",
+                    "-Prewind.failOnHermeticityViolation=true",
+                    "-Dorg.gradle.daemon=true",
+                    "-Dorg.gradle.daemon.idletimeout=10000",
+                    "--max-workers=2"
+                )
+                .buildAndFail()
 
-        assertTrue(reportFile.isFile, "Expected warm-leaks.json after build 2:\n${build2.output}")
-        val report2 = RewindJson.asObject(RewindJson.parse(reportFile.readText()))
-        assertTrue(RewindJson.asBoolean(report2["sameDaemonPreviousFound"]), reportFile.readText())
-        assertTrue(
-            RewindJson.asInt(report2["leakCount"]) >= 1,
-            "Expected leakCount >= 1 on warm daemon build 2: ${reportFile.readText()}"
-        )
-        val findings2 = RewindJson.asArray(report2["findings"]).map { RewindJson.asObject(it) }
-        assertTrue(
-            findings2.any {
-                RewindJson.asString(it["kind"]) == "warm_classloader_static_leak" &&
-                    RewindJson.asString(it["className"]) == "sample.buildsrc.BuildSrcLeakCache"
-            },
-            "Expected BuildSrcLeakCache finding in ${reportFile.readText()}"
-        )
+            assertTrue(reportFile.isFile, "Expected warm-leaks.json after build 2:\n${build2.output}")
+            val report2 = RewindJson.asObject(RewindJson.parse(reportFile.readText()))
+            assertTrue(RewindJson.asBoolean(report2["sameDaemonPreviousFound"]), reportFile.readText())
+            assertTrue(
+                RewindJson.asInt(report2["leakCount"]) >= 1,
+                "Expected leakCount >= 1 on warm daemon build 2: ${reportFile.readText()}"
+            )
+            val findings2 = RewindJson.asArray(report2["findings"]).map { RewindJson.asObject(it) }
+            assertTrue(
+                findings2.any {
+                    RewindJson.asString(it["kind"]) == "warm_classloader_static_leak" &&
+                        RewindJson.asString(it["className"]) == "sample.buildsrc.BuildSrcLeakCache"
+                },
+                "Expected BuildSrcLeakCache finding in ${reportFile.readText()}"
+            )
 
-        // Project 2: clean buildSrc produces leakCount=0 on build 2
-        val cleanDir = File(tempDir, "warm-clean").apply { mkdirs() }
-        val cleanBuildSrc = File(cleanDir, "buildSrc").apply { mkdirs() }
-        File(cleanBuildSrc, "build.gradle.kts").writeText("plugins { java }\n")
-        File(cleanBuildSrc, "src/main/java/sample/buildsrc/CleanHelper.java").apply {
-            parentFile.mkdirs()
-            writeText(
+            // Project 2: clean buildSrc produces leakCount=0 on build 2
+            val cleanDir = File(tempDir, "warm-clean").apply { mkdirs() }
+            val cleanBuildSrc = File(cleanDir, "buildSrc").apply { mkdirs() }
+            File(cleanBuildSrc, "build.gradle.kts").writeText("plugins { java }\n")
+            File(cleanBuildSrc, "src/main/java/sample/buildsrc/CleanHelper.java").apply {
+                parentFile.mkdirs()
+                writeText(
+                    """
+                    package sample.buildsrc;
+
+                    public class CleanHelper {
+                        public static final String CONSTANT = "immutable";
+                    }
+                    """.trimIndent()
+                )
+            }
+            File(cleanDir, "settings.gradle.kts").writeText("rootProject.name = \"warm-clean\"\n")
+            File(cleanDir, "build.gradle.kts").writeText(
                 """
-                package sample.buildsrc;
-
-                public class CleanHelper {
-                    public static final String CONSTANT = "immutable";
+                plugins {
+                    java
+                    id("dev.rewind.jvm")
                 }
+
+                val label = sample.buildsrc.CleanHelper.CONSTANT
                 """.trimIndent()
             )
-        }
-        File(cleanDir, "settings.gradle.kts").writeText("rootProject.name = \"warm-clean\"\n")
-        File(cleanDir, "build.gradle.kts").writeText(
-            """
-            plugins {
-                java
-                id("dev.rewind.jvm")
+            File(cleanDir, "src/main/java/demo/App.java").apply {
+                parentFile.mkdirs()
+                writeText("package demo; public class App {}\n")
             }
 
-            val label = sample.buildsrc.CleanHelper.CONSTANT
-            """.trimIndent()
-        )
-        File(cleanDir, "src/main/java/demo/App.java").apply {
-            parentFile.mkdirs()
-            writeText("package demo; public class App {}\n")
+            GradleRunner.create()
+                .withProjectDir(cleanDir)
+                .withPluginClasspath()
+                .withArguments(
+                    "assemble",
+                    "-Prewind.auditWarmLeaks=true",
+                    "-Dorg.gradle.daemon=true",
+                    "-Dorg.gradle.daemon.idletimeout=10000",
+                    "--max-workers=2"
+                )
+                .build()
+            GradleRunner.create()
+                .withProjectDir(cleanDir)
+                .withPluginClasspath()
+                .withArguments(
+                    "assemble",
+                    "-Prewind.auditWarmLeaks=true",
+                    "-Dorg.gradle.daemon=true",
+                    "-Dorg.gradle.daemon.idletimeout=10000",
+                    "--max-workers=2"
+                )
+                .build()
+
+            val cleanReportFile = File(cleanDir, "build/reports/rewind/warm-leaks.json")
+            assertTrue(cleanReportFile.isFile)
+            val cleanReport2 = RewindJson.asObject(RewindJson.parse(cleanReportFile.readText()))
+            assertTrue(RewindJson.asBoolean(cleanReport2["sameDaemonPreviousFound"]), cleanReportFile.readText())
+            assertEquals(0, RewindJson.asInt(cleanReport2["leakCount"]), cleanReportFile.readText())
+        } finally {
+            runCatching {
+                GradleRunner.create()
+                    .withProjectDir(leakyDir)
+                    .withArguments("--stop")
+                    .build()
+            }
         }
-
-        GradleRunner.create()
-            .withProjectDir(cleanDir)
-            .withPluginClasspath()
-            .withArguments("assemble", "-Prewind.auditWarmLeaks=true")
-            .build()
-        GradleRunner.create()
-            .withProjectDir(cleanDir)
-            .withPluginClasspath()
-            .withArguments("assemble", "-Prewind.auditWarmLeaks=true")
-            .build()
-
-        val cleanReportFile = File(cleanDir, "build/reports/rewind/warm-leaks.json")
-        assertTrue(cleanReportFile.isFile)
-        val cleanReport2 = RewindJson.asObject(RewindJson.parse(cleanReportFile.readText()))
-        assertTrue(RewindJson.asBoolean(cleanReport2["sameDaemonPreviousFound"]), cleanReportFile.readText())
-        assertEquals(0, RewindJson.asInt(cleanReport2["leakCount"]), cleanReportFile.readText())
     }
 
     // -------------------------------------------------------------------------
@@ -1383,7 +1432,12 @@ class RewindBuildOrchestratorsTest {
         val execFail = GradleRunner.create()
             .withProjectDir(projectDir)
             .withPluginClasspath()
-            .withArguments("probeExternalHttp", "-Prewind.offlineTrap=true")
+            .withArguments(
+                "probeExternalHttp",
+                "-Prewind.offlineTrap=true",
+                "-Dorg.gradle.daemon=false",
+                "--max-workers=2"
+            )
             .buildAndFail()
 
         assertTrue(
@@ -1399,7 +1453,12 @@ class RewindBuildOrchestratorsTest {
         GradleRunner.create()
             .withProjectDir(projectDir)
             .withPluginClasspath()
-            .withArguments("test", "-Prewind.offlineTrap=true")
+            .withArguments(
+                "test",
+                "-Prewind.offlineTrap=true",
+                "-Dorg.gradle.daemon=false",
+                "--max-workers=2"
+            )
             .build()
     }
 
@@ -1576,7 +1635,13 @@ class RewindBuildOrchestratorsTest {
         val result = GradleRunner.create()
             .withProjectDir(projectDir)
             .withPluginClasspath()
-            .withArguments("clean", "test", "-Prewind.traceTaskIo=true")
+            .withArguments(
+                "clean",
+                "test",
+                "-Prewind.traceTaskIo=true",
+                "-Dorg.gradle.daemon=false",
+                "--max-workers=2"
+            )
             .build()
 
         val tracerLine = result.output.lines().firstOrNull { it.startsWith("TRACER_JAR_PATH=") }
@@ -1604,7 +1669,13 @@ class RewindBuildOrchestratorsTest {
         val fallbackResult = GradleRunner.create()
             .withProjectDir(projectDir)
             .withPluginClasspath()
-            .withArguments("clean", "test", "-Prewind.traceTaskIo=true")
+            .withArguments(
+                "clean",
+                "test",
+                "-Prewind.traceTaskIo=true",
+                "-Dorg.gradle.daemon=false",
+                "--max-workers=2"
+            )
             .build()
         val fallbackLine = fallbackResult.output.lines().firstOrNull { it.startsWith("TRACER_JAR_PATH=") }
         assertNotNull(fallbackLine, "Expected fallback TRACER_JAR_PATH:\n${fallbackResult.output}")

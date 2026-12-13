@@ -1196,6 +1196,24 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         }
         IN_TRANSFORM.set(Boolean.TRUE);
         try {
+            String unsupportedVersion =
+                    dev.rewind.rt.RewindInstrumentationCoverage.unsupportedClassVersionReason(classfileBuffer);
+            if (unsupportedVersion != null) {
+                boolean recordUninstrumented = !isExcluded(className, protectionDomain)
+                        || (isExcludedTestFrameworkPrefix(className)
+                        && isTestEngineImplementation(loader, className, classfileBuffer));
+                if (recordUninstrumented) {
+                    // Newer than the shaded ASM can read: left as is, recorded, and named once per JVM.
+                    dev.rewind.rt.RewindInstrumentationCoverage.record(
+                            className, dev.rewind.rt.RewindInstrumentationCoverage.KIND_UNINSTRUMENTED,
+                            unsupportedVersion, codeSourceText(protectionDomain));
+                    if (UNSUPPORTED_CLASS_VERSION_WARNED.compareAndSet(false, true)) {
+                        System.err.println("[rewind-agent] Warning: " + className.replace('/', '.') + ": "
+                                + unsupportedVersion + "; such classes are not instrumented");
+                    }
+                }
+                return null;
+            }
             boolean isParentRunner = "org/junit/runners/ParentRunner".equals(className);
             if (isExcluded(className, protectionDomain)) {
                 boolean excludedTestEngine = !isParentRunner
@@ -1207,19 +1225,6 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 if (FrameworkLifecycleClassVisitor.isAutoSessionEntryClass(className)) {
                     return applyFrameworkLifecycleHooks(loader, classfileBuffer, false, false, true);
-                }
-                return null;
-            }
-            String unsupportedVersion =
-                    dev.rewind.rt.RewindInstrumentationCoverage.unsupportedClassVersionReason(classfileBuffer);
-            if (unsupportedVersion != null) {
-                // Newer than the shaded ASM can read: left as is, recorded, and named once per JVM.
-                dev.rewind.rt.RewindInstrumentationCoverage.record(
-                        className, dev.rewind.rt.RewindInstrumentationCoverage.KIND_UNINSTRUMENTED,
-                        unsupportedVersion, codeSourceText(protectionDomain));
-                if (UNSUPPORTED_CLASS_VERSION_WARNED.compareAndSet(false, true)) {
-                    System.err.println("[rewind-agent] Warning: " + className.replace('/', '.') + ": "
-                            + unsupportedVersion + "; such classes are not instrumented");
                 }
                 return null;
             }
@@ -1447,6 +1452,18 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             ClassLoader loader, String className, byte[] classfileBuffer) {
         if (classfileBuffer == null || className == null) {
             return false;
+        }
+        if (dev.rewind.rt.RewindInstrumentationCoverage.unsupportedClassVersionReason(classfileBuffer) != null) {
+            RewindTypeFilter.TypeInfo info = RewindTypeFilter.parseRawClassHeader(classfileBuffer);
+            if (info == null || info.isInterface) {
+                return false;
+            }
+            RewindTypeFilter.cacheTypeInfo(loader, className, info.superName, info.interfaces, false);
+            if ("java/lang/Object".equals(info.superName)
+                    && (info.interfaces == null || info.interfaces.length == 0)) {
+                return false;
+            }
+            return isAssignableType(loader, className, "org/junit/platform/engine/TestEngine");
         }
         return isTestEngineImplementation(loader, className, new ClassReader(classfileBuffer));
     }
@@ -3888,10 +3905,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "forkJoinTaskJoin",
                             "(Ljava/util/concurrent/ForkJoinTask;)Ljava/lang/Object;", false);
                 }
-                if (FUTURE_CONCRETE_OWNERS.contains(owner)
-                        && "get".equals(name) && "()Ljava/lang/Object;".equals(desc)) {
-                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "futureGet",
-                            "(Ljava/util/concurrent/Future;)Ljava/lang/Object;", false);
+                if ((FUTURE_CONCRETE_OWNERS.contains(owner) || isFutureSubtypeOwner(owner))
+                        && "get".equals(name)) {
+                    if ("()Ljava/lang/Object;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "futureGet",
+                                "(Ljava/util/concurrent/Future;)Ljava/lang/Object;", false);
+                    }
+                    if ("(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "futureGet",
+                                "(Ljava/util/concurrent/Future;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;", false);
+                    }
                 }
                 if ("java/util/TimerTask".equals(owner)) {
                     if ("cancel".equals(name) && "()Z".equals(desc)) {
@@ -3964,6 +3987,26 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "socketChannelRead",
                                 "(Ljava/nio/channels/SocketChannel;Ljava/nio/ByteBuffer;)I", false);
                     }
+                    if ("write".equals(name) && "(Ljava/nio/ByteBuffer;)I".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "socketChannelWrite",
+                                "(Ljava/nio/channels/SocketChannel;Ljava/nio/ByteBuffer;)I", false);
+                    }
+                    if ("finishConnect".equals(name) && "()Z".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "socketChannelFinishConnect",
+                                "(Ljava/nio/channels/SocketChannel;)Z", false);
+                    }
+                    if ("shutdownOutput".equals(name) && "()Ljava/nio/channels/SocketChannel;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "socketChannelShutdownOutput",
+                                "(Ljava/nio/channels/SocketChannel;)Ljava/nio/channels/SocketChannel;", false);
+                    }
+                    if ("shutdownInput".equals(name) && "()Ljava/nio/channels/SocketChannel;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "socketChannelShutdownInput",
+                                "(Ljava/nio/channels/SocketChannel;)Ljava/nio/channels/SocketChannel;", false);
+                    }
+                    if ("close".equals(name) && "()V".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "channelClose",
+                                "(Ljava/nio/channels/Channel;)V", false);
+                    }
                 }
                 if ("java/nio/channels/DatagramChannel".equals(owner) && "bind".equals(name)
                         && "(Ljava/net/SocketAddress;)Ljava/nio/channels/DatagramChannel;".equals(desc)) {
@@ -3998,10 +4041,17 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             "(Ljava/lang/Object;)Ljava/util/concurrent/ThreadFactory;", false);
                 }
             }
-            if (tag == Opcodes.H_INVOKEINTERFACE && FUTURE_INTERFACE_OWNERS.contains(owner)
-                    && "get".equals(name) && "()Ljava/lang/Object;".equals(desc)) {
-                return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "futureGet",
-                        "(Ljava/util/concurrent/Future;)Ljava/lang/Object;", false);
+            if (tag == Opcodes.H_INVOKEINTERFACE
+                    && (FUTURE_INTERFACE_OWNERS.contains(owner) || isFutureSubtypeOwner(owner))
+                    && "get".equals(name)) {
+                if ("()Ljava/lang/Object;".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "futureGet",
+                            "(Ljava/util/concurrent/Future;)Ljava/lang/Object;", false);
+                }
+                if ("(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "futureGet",
+                            "(Ljava/util/concurrent/Future;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;", false);
+                }
             }
             if (tag == Opcodes.H_INVOKEINTERFACE && "hashCode".equals(name) && "()I".equals(desc)) {
                 return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "receiverHashCode", "(Ljava/lang/Object;)I", false);
@@ -5207,6 +5257,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             "()Ljava/nio/channels/ServerSocketChannel;", false);
                     return true;
                 }
+                if ("java/nio/channels/SocketChannel".equals(owner) && "open".equals(name)
+                        && "(Ljava/net/SocketAddress;)Ljava/nio/channels/SocketChannel;".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelOpen",
+                            "(Ljava/net/SocketAddress;Ljava/lang/String;I)Ljava/nio/channels/SocketChannel;", false);
+                    return true;
+                }
                 if ("java/net/http/HttpClient".equals(owner)
                         && "newHttpClient".equals(name)
                         && "()Ljava/net/http/HttpClient;".equals(descriptor)) {
@@ -5258,6 +5315,55 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         false);
                 super.visitTypeInsn(Opcodes.CHECKCAST, "io/grpc/ClientCall");
                 return true;
+            }
+            if (opcode == Opcodes.INVOKEINTERFACE) {
+                if (("java/nio/channels/ReadableByteChannel".equals(owner)
+                        || "java/nio/channels/ByteChannel".equals(owner))
+                        && "read".equals(name)
+                        && "(Ljava/nio/ByteBuffer;)I".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "byteChannelRead",
+                            "(Ljava/nio/channels/ReadableByteChannel;Ljava/nio/ByteBuffer;Ljava/lang/String;I)I", false);
+                    return true;
+                }
+                if (("java/nio/channels/WritableByteChannel".equals(owner)
+                        || "java/nio/channels/ByteChannel".equals(owner))
+                        && "write".equals(name)
+                        && "(Ljava/nio/ByteBuffer;)I".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "byteChannelWrite",
+                            "(Ljava/nio/channels/WritableByteChannel;Ljava/nio/ByteBuffer;Ljava/lang/String;I)I", false);
+                    return true;
+                }
+                if ("java/nio/channels/ScatteringByteChannel".equals(owner) && "read".equals(name)) {
+                    if ("([Ljava/nio/ByteBuffer;)J".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "scatteringChannelRead",
+                                "(Ljava/nio/channels/ScatteringByteChannel;[Ljava/nio/ByteBuffer;Ljava/lang/String;I)J", false);
+                        return true;
+                    }
+                    if ("([Ljava/nio/ByteBuffer;II)J".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "scatteringChannelRead",
+                                "(Ljava/nio/channels/ScatteringByteChannel;[Ljava/nio/ByteBuffer;IILjava/lang/String;I)J", false);
+                        return true;
+                    }
+                }
+                if ("java/nio/channels/GatheringByteChannel".equals(owner) && "write".equals(name)) {
+                    if ("([Ljava/nio/ByteBuffer;)J".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "gatheringChannelWrite",
+                                "(Ljava/nio/channels/GatheringByteChannel;[Ljava/nio/ByteBuffer;Ljava/lang/String;I)J", false);
+                        return true;
+                    }
+                    if ("([Ljava/nio/ByteBuffer;II)J".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "gatheringChannelWrite",
+                                "(Ljava/nio/channels/GatheringByteChannel;[Ljava/nio/ByteBuffer;IILjava/lang/String;I)J", false);
+                        return true;
+                    }
+                }
+                return false;
             }
             if (opcode != Opcodes.INVOKEVIRTUAL) {
                 return false;
@@ -5393,11 +5499,68 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             "(Ljava/nio/channels/SocketChannel;Ljava/net/SocketAddress;Ljava/lang/String;I)Ljava/nio/channels/SocketChannel;", false);
                     return true;
                 }
-                if ("read".equals(name) && "(Ljava/nio/ByteBuffer;)I".equals(descriptor)) {
+                if ("read".equals(name)) {
+                    if ("(Ljava/nio/ByteBuffer;)I".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelRead",
+                                "(Ljava/nio/channels/SocketChannel;Ljava/nio/ByteBuffer;Ljava/lang/String;I)I", false);
+                        return true;
+                    }
+                    if ("([Ljava/nio/ByteBuffer;)J".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelRead",
+                                "(Ljava/nio/channels/SocketChannel;[Ljava/nio/ByteBuffer;Ljava/lang/String;I)J", false);
+                        return true;
+                    }
+                    if ("([Ljava/nio/ByteBuffer;II)J".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelRead",
+                                "(Ljava/nio/channels/SocketChannel;[Ljava/nio/ByteBuffer;IILjava/lang/String;I)J", false);
+                        return true;
+                    }
+                }
+                if ("write".equals(name)) {
+                    if ("(Ljava/nio/ByteBuffer;)I".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelWrite",
+                                "(Ljava/nio/channels/SocketChannel;Ljava/nio/ByteBuffer;Ljava/lang/String;I)I", false);
+                        return true;
+                    }
+                    if ("([Ljava/nio/ByteBuffer;)J".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelWrite",
+                                "(Ljava/nio/channels/SocketChannel;[Ljava/nio/ByteBuffer;Ljava/lang/String;I)J", false);
+                        return true;
+                    }
+                    if ("([Ljava/nio/ByteBuffer;II)J".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelWrite",
+                                "(Ljava/nio/channels/SocketChannel;[Ljava/nio/ByteBuffer;IILjava/lang/String;I)J", false);
+                        return true;
+                    }
+                }
+                if ("finishConnect".equals(name) && "()Z".equals(descriptor)) {
                     pushFileLine();
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelRead",
-                            "(Ljava/nio/channels/SocketChannel;Ljava/nio/ByteBuffer;Ljava/lang/String;I)I", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelFinishConnect",
+                            "(Ljava/nio/channels/SocketChannel;Ljava/lang/String;I)Z", false);
                     return true;
+                }
+                if (opcode != Opcodes.INVOKESPECIAL) {
+                    if ("shutdownOutput".equals(name) && "()Ljava/nio/channels/SocketChannel;".equals(descriptor)) {
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelShutdownOutput",
+                                "(Ljava/nio/channels/SocketChannel;)Ljava/nio/channels/SocketChannel;", false);
+                        return true;
+                    }
+                    if ("shutdownInput".equals(name) && "()Ljava/nio/channels/SocketChannel;".equals(descriptor)) {
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelShutdownInput",
+                                "(Ljava/nio/channels/SocketChannel;)Ljava/nio/channels/SocketChannel;", false);
+                        return true;
+                    }
+                    if ("close".equals(name) && "()V".equals(descriptor)) {
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "channelClose",
+                                "(Ljava/nio/channels/Channel;)V", false);
+                        return true;
+                    }
                 }
             }
             if ("java/nio/channels/ServerSocketChannel".equals(owner)) {

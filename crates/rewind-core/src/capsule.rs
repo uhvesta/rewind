@@ -385,38 +385,97 @@ fn is_skipped_discovery_dir(entry: &DirEntry) -> bool {
         .is_some_and(|name| SKIP_DISCOVERY_DIRS.contains(&name))
 }
 
-/// Find the newest `build/reports/rewind/capsule-v1.json` under `dir` or its subprojects.
+/// Find the newest capsule (`build/reports/rewind/capsule-v1.json`, `.rewind/capsules/**/capsule-v2.bin`,
+/// `.rewind/capsule-v2.bin`, or `$REWIND_CAPSULE_DIR`) under `dir` or its subprojects.
 ///
 /// Walks directories up to depth 5 while skipping `.git`, `.gradle`, `target`, `node_modules`,
-/// `.venv`, and `build` internals, then sorts matches by `modified()` descending (tie-breaking
-/// deterministically by path).
+/// `.venv`, and `build` internals for `capsule-v1.json`, also scans `.rewind/capsules` and
+/// `$REWIND_CAPSULE_DIR` for `capsule-v2.bin` / `capsule-v1.json`, then sorts matches by
+/// `modified()` descending (tie-breaking deterministically by path).
 pub fn find_latest_capsule(dir: &Path) -> Result<Option<PathBuf>> {
-    if !dir.exists() {
-        return Ok(None);
-    }
+    let env_dir = std::env::var_os("REWIND_CAPSULE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    find_latest_capsule_with_env(dir, env_dir.as_deref())
+}
 
+/// Internal helper for [`find_latest_capsule`] accepting an explicit `$REWIND_CAPSULE_DIR` override
+/// so unit tests can exercise env discovery without mutating process environment variables.
+pub fn find_latest_capsule_with_env(
+    dir: &Path,
+    env_capsule_dir: Option<&Path>,
+) -> Result<Option<PathBuf>> {
     let mut candidates: BTreeSet<PathBuf> = BTreeSet::new();
-    let root_candidate = dir.join(CAPSULE_REL_PATH);
-    if root_candidate.is_file() {
-        candidates.insert(root_candidate);
-    }
 
-    let walker = WalkDir::new(dir)
-        .max_depth(5)
-        .into_iter()
-        .filter_entry(|e| !is_skipped_discovery_dir(e));
+    if dir.exists() {
+        let root_candidate = dir.join(CAPSULE_REL_PATH);
+        if root_candidate.is_file() {
+            candidates.insert(root_candidate);
+        }
 
-    for entry in walker {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        if entry.file_type().is_dir() {
-            let candidate = entry.path().join(CAPSULE_REL_PATH);
-            if candidate.is_file() {
-                candidates.insert(candidate);
+        let walker = WalkDir::new(dir)
+            .max_depth(5)
+            .into_iter()
+            .filter_entry(|e| !is_skipped_discovery_dir(e));
+
+        for entry in walker {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            if entry.file_type().is_dir() {
+                let candidate = entry.path().join(CAPSULE_REL_PATH);
+                if candidate.is_file() {
+                    candidates.insert(candidate);
+                }
             }
         }
+
+        // Discover `.rewind/capsule-v2.bin` and `.rewind/capsules/**/capsule-v2.bin`.
+        let rewind_dir = dir.join(".rewind");
+        let rewind_v2 = rewind_dir.join("capsule-v2.bin");
+        if rewind_v2.is_file() {
+            candidates.insert(rewind_v2);
+        }
+        let capsules_dir = rewind_dir.join("capsules");
+        if capsules_dir.is_dir() {
+            for entry in WalkDir::new(&capsules_dir).max_depth(5) {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                };
+                if entry.file_type().is_file()
+                    && entry.file_name().to_str() == Some("capsule-v2.bin")
+                {
+                    candidates.insert(entry.into_path());
+                }
+            }
+        }
+    }
+
+    if let Some(env_path) = env_capsule_dir.filter(|p| !p.as_os_str().is_empty()) {
+        if env_path.is_file() {
+            candidates.insert(env_path.to_path_buf());
+        } else if env_path.is_dir() {
+            for entry in WalkDir::new(env_path).max_depth(5) {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                };
+                if entry.file_type().is_file()
+                    && matches!(
+                        entry.file_name().to_str(),
+                        Some("capsule-v2.bin") | Some("capsule-v1.json")
+                    )
+                {
+                    candidates.insert(entry.into_path());
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok(None);
     }
 
     let mut ranked: Vec<(SystemTime, PathBuf)> = candidates
@@ -1336,6 +1395,57 @@ mod tests {
 
         let latest = find_latest_capsule(root).unwrap();
         assert_eq!(latest, Some(sub_cap));
+    }
+
+    #[test]
+    fn find_latest_capsule_discovers_v2_capsules_and_env_dir_by_mtime() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        let v1_cap = root.join("build/reports/rewind/capsule-v1.json");
+        fs::create_dir_all(v1_cap.parent().unwrap()).unwrap();
+        fs::write(&v1_cap, "{}").unwrap();
+        assert_eq!(
+            find_latest_capsule_with_env(root, None).unwrap(),
+            Some(v1_cap.clone())
+        );
+
+        thread::sleep(Duration::from_millis(25));
+
+        let v2_cap = root.join(".rewind/capsules/cap-123/capsule-v2.bin");
+        fs::create_dir_all(v2_cap.parent().unwrap()).unwrap();
+        fs::write(&v2_cap, b"RWCAP002").unwrap();
+        assert_eq!(
+            find_latest_capsule_with_env(root, None).unwrap(),
+            Some(v2_cap.clone())
+        );
+
+        thread::sleep(Duration::from_millis(25));
+
+        // Newer v1 beats older v2 by mtime.
+        fs::write(&v1_cap, "{\"updated\":true}").unwrap();
+        assert_eq!(
+            find_latest_capsule_with_env(root, None).unwrap(),
+            Some(v1_cap)
+        );
+
+        thread::sleep(Duration::from_millis(25));
+
+        // Explicit env capsule dir overrides when newer.
+        let env_dir = tempdir().unwrap();
+        let env_v2 = env_dir.path().join("nested/capsule-v2.bin");
+        fs::create_dir_all(env_v2.parent().unwrap()).unwrap();
+        fs::write(&env_v2, b"RWCAP002").unwrap();
+        assert_eq!(
+            find_latest_capsule_with_env(root, Some(env_dir.path())).unwrap(),
+            Some(env_v2.clone())
+        );
+
+        // Also supports pointing directly to a capsule file.
+        assert_eq!(
+            find_latest_capsule_with_env(&root.join("missing"), Some(&env_v2)).unwrap(),
+            Some(env_v2)
+        );
     }
 
     #[test]

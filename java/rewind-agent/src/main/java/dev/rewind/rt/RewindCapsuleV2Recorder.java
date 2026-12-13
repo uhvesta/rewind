@@ -489,7 +489,7 @@ public final class RewindCapsuleV2Recorder {
             case VOLATILE_READ:
             case TASK_RUN:
             case AWAIT:
-                next = Math.max(ring.threadEpoch, LOCK_EPOCHS.get(bucket)) + 1L;
+                next = Math.max(ring.threadEpoch, readLockEpoch(bucket, gen)) + 1L;
                 ring.threadEpoch = next;
                 break;
             case UNLOCK:
@@ -498,12 +498,12 @@ public final class RewindCapsuleV2Recorder {
             case TASK_SUBMIT:
                 next = ring.threadEpoch + 1L;
                 ring.threadEpoch = next;
-                casMaxLockEpoch(bucket, next);
+                updateLockEpochMax(bucket, gen, next);
                 break;
             case ATOMIC_RMW:
-                next = Math.max(ring.threadEpoch, LOCK_EPOCHS.get(bucket)) + 1L;
+                next = Math.max(ring.threadEpoch, readLockEpoch(bucket, gen)) + 1L;
                 ring.threadEpoch = next;
-                casMaxLockEpoch(bucket, next);
+                updateLockEpochMax(bucket, gen, next);
                 break;
             default:
                 return 0L;
@@ -527,13 +527,21 @@ public final class RewindCapsuleV2Recorder {
         return (int) (mixed ^ (mixed >>> 32)) & LOCK_EPOCH_MASK;
     }
 
-    private static void casMaxLockEpoch(int bucket, long candidate) {
+    private static long readLockEpoch(int bucket, int gen) {
+        long raw = LOCK_EPOCHS.get(bucket);
+        return ((int) (raw >>> 32)) == gen ? (raw & 0xFFFFFFFFL) : 0L;
+    }
+
+    private static void updateLockEpochMax(int bucket, int gen, long candidate) {
+        long clamped = candidate & 0xFFFFFFFFL;
+        long desired = (((long) gen) << 32) | clamped;
         while (true) {
-            long cur = LOCK_EPOCHS.get(bucket);
-            if (cur >= candidate) {
+            long raw = LOCK_EPOCHS.get(bucket);
+            long curEpoch = ((int) (raw >>> 32)) == gen ? (raw & 0xFFFFFFFFL) : 0L;
+            if (((int) (raw >>> 32)) == gen && curEpoch >= clamped) {
                 return;
             }
-            if (LOCK_EPOCHS.compareAndSet(bucket, cur, candidate)) {
+            if (LOCK_EPOCHS.compareAndSet(bucket, raw, desired)) {
                 return;
             }
         }
@@ -644,13 +652,10 @@ public final class RewindCapsuleV2Recorder {
     }
 
     public static void resetOnPass() {
+        // A2:PROF-07: GENERATION increment resets generation-tagged LOCK_EPOCHS in O(1), so the next
+        // test does not inherit synchronization epochs (or false happens-before edges) from this one.
         GENERATION.incrementAndGet();
         pruneDeadRings();
-        // A2:PROF-07: like resetForTest(), so the next test does not inherit synchronization
-        // epochs (and therefore false happens-before edges) from this one.
-        for (int i = 0; i < LOCK_EPOCH_BUCKETS; i++) {
-            LOCK_EPOCHS.set(i, 0L);
-        }
         FROZEN.set(false);
         failureAnchor = FailureAnchor.empty();
         synchronized (CLOCK_RNG_LOCK) {
@@ -678,9 +683,6 @@ public final class RewindCapsuleV2Recorder {
         }
         GENERATION.incrementAndGet();
         pruneDeadRings();
-        for (int i = 0; i < LOCK_EPOCH_BUCKETS; i++) {
-            LOCK_EPOCHS.set(i, 0L);
-        }
         FROZEN.set(false);
         failureAnchor = FailureAnchor.empty();
         synchronized (CLOCK_RNG_LOCK) {

@@ -587,61 +587,36 @@ fn render_pytest_always_on_block(profile_tier: &str) -> String {
     let safe_tier = profile_tier.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
         r#"{PYTEST_BEGIN_MARKER}
-def _rewind_install_always_on():
-    import json
-    import os
-    import pathlib
+import importlib.util as _rewind_importlib_util
+import os as _rewind_os
+import sys as _rewind_sys
 
-    if os.environ.get("REWIND_PROFILE") == "off":
-        return None
+if _rewind_os.environ.get("REWIND_PROFILE") != "off":
+    _rewind_os.environ.setdefault("REWIND_ALWAYS_ON", "1")
+    _rewind_os.environ.setdefault("REWIND_PROFILE_TIER", "{safe_tier}")
+    _rewind_plugin_mod = "rewindpy.pytest_plugin"
+    # Avoid double-registering if pytest11 entry point `rewindpy` already loaded the plugin.
+    if _rewind_plugin_mod not in _rewind_sys.modules:
+        try:
+            _rewind_spec = _rewind_importlib_util.find_spec(_rewind_plugin_mod)
+        except (ImportError, ValueError):
+            _rewind_spec = None
+        if _rewind_spec is not None:
+            if "pytest_plugins" not in globals():
+                pytest_plugins = [_rewind_plugin_mod]
+            elif isinstance(pytest_plugins, str):
+                if pytest_plugins != _rewind_plugin_mod:
+                    pytest_plugins = [pytest_plugins, _rewind_plugin_mod]
+            else:
+                _rewind_plugins = list(pytest_plugins)
+                if _rewind_plugin_mod not in _rewind_plugins:
+                    _rewind_plugins.append(_rewind_plugin_mod)
+                pytest_plugins = _rewind_plugins
+                del _rewind_plugins
+        del _rewind_spec
+    del _rewind_plugin_mod
 
-    tier = "{safe_tier}"
-
-    def _record_failure(item, call, rep):
-        if not getattr(rep, "failed", False):
-            return
-        root = pathlib.Path(str(getattr(item.config, "rootpath", ".")))
-        out_dir = root / ".rewind"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        payload = {{
-            "nodeid": item.nodeid,
-            "when": rep.when,
-            "profileTier": tier,
-            "longrepr": str(rep.longrepr) if rep.longrepr is not None else None,
-        }}
-        (out_dir / "pytest-last-failure.json").write_text(
-            json.dumps(payload, indent=2) + "\n",
-            encoding="utf-8",
-        )
-
-    return _record_failure
-
-
-_rewind_record_failure = _rewind_install_always_on()
-
-try:
-    import pytest as _rewind_pytest
-
-    def _rewind_always_on_makereport(item, call):
-        outcome = yield
-        rep = outcome.get_result()
-        if _rewind_record_failure is not None and rep.failed:
-            _rewind_record_failure(item, call, rep)
-
-    # A uniquely named hookimpl bound via `specname` never rebinds (and so never silently
-    # replaces) a `pytest_runtest_makereport` this conftest defines before or after this block.
-    try:
-        pytest_runtest_makereport_rewind_always_on = _rewind_pytest.hookimpl(
-            hookwrapper=True, specname="pytest_runtest_makereport"
-        )(_rewind_always_on_makereport)
-    except TypeError:
-        # pluggy < 1.1 has no `specname`: claim the plain hook name only if it is still free.
-        if "pytest_runtest_makereport" not in globals():
-            pytest_runtest_makereport = _rewind_pytest.hookimpl(hookwrapper=True)(
-                _rewind_always_on_makereport
-            )
-except Exception:
-    pass
+del _rewind_importlib_util, _rewind_os, _rewind_sys
 {PYTEST_END_MARKER}
 "#
     )
@@ -1611,29 +1586,45 @@ mod tests {
     use tempfile::tempdir;
 
     const PYTEST_HOOK_CHECK_PY: &str = r#"
-import ast, sys, types
+import ast, importlib.util, os, sys, types
 src = open(sys.argv[1]).read()
 ast.parse(src)
-def run(accepts_specname):
-    fake = types.ModuleType("pytest")
-    def hookimpl(hookwrapper=False, tryfirst=False, trylast=False, optionalhook=False, **kw):
-        if kw and not accepts_specname:
-            raise TypeError("unexpected keyword argument")
-        def mark(fn):
-            fn.rewind_opts = dict(hookwrapper=hookwrapper, **kw)
-            return fn
-        return mark
-    fake.hookimpl = hookimpl
-    sys.modules["pytest"] = fake
-    ns = {"__name__": "conftest"}
-    exec(compile(src, "conftest.py", "exec"), ns)
-    return ns
-ns = run(True)
-assert ns["pytest_runtest_makereport"].__name__ == "pytest_runtest_makereport", "user hook shadowed"
-assert ns["pytest_runtest_makereport_rewind_always_on"].rewind_opts["specname"] == "pytest_runtest_makereport"
-ns = run(False)
-assert ns["pytest_runtest_makereport"].__name__ == "pytest_runtest_makereport", "user hook shadowed (old pluggy)"
-assert "pytest_runtest_makereport_rewind_always_on" not in ns
+
+fake_pytest = types.ModuleType("pytest")
+fake_pytest.hookimpl = lambda **kw: (lambda fn: fn)
+sys.modules["pytest"] = fake_pytest
+
+# Case 1: plugin already loaded via pytest11 entry point -> pytest_plugins must NOT be added.
+os.environ.pop("REWIND_ALWAYS_ON", None)
+os.environ.pop("REWIND_PROFILE_TIER", None)
+os.environ.pop("REWIND_PROFILE", None)
+sys.modules["rewindpy.pytest_plugin"] = types.ModuleType("rewindpy.pytest_plugin")
+ns1 = {"__name__": "conftest"}
+exec(compile(src, "conftest.py", "exec"), ns1)
+assert ns1["pytest_runtest_makereport"].__name__ == "pytest_runtest_makereport", "user hook shadowed"
+assert os.environ.get("REWIND_ALWAYS_ON") == "1"
+assert os.environ.get("REWIND_PROFILE_TIER") == "tier1"
+assert "pytest_plugins" not in ns1
+
+# Case 2: plugin importable via find_spec and not yet in sys.modules -> pytest_plugins gets it.
+sys.modules.pop("rewindpy.pytest_plugin", None)
+os.environ.pop("REWIND_ALWAYS_ON", None)
+orig_find_spec = importlib.util.find_spec
+importlib.util.find_spec = lambda name, *a, **kw: object() if name == "rewindpy.pytest_plugin" else orig_find_spec(name, *a, **kw)
+try:
+    ns2 = {"__name__": "conftest"}
+    exec(compile(src, "conftest.py", "exec"), ns2)
+    assert ns2["pytest_plugins"] == ["rewindpy.pytest_plugin"]
+finally:
+    importlib.util.find_spec = orig_find_spec
+
+# Case 3: REWIND_PROFILE=off -> leaves REWIND_ALWAYS_ON unset.
+os.environ.pop("REWIND_ALWAYS_ON", None)
+os.environ["REWIND_PROFILE"] = "off"
+ns3 = {"__name__": "conftest"}
+exec(compile(src, "conftest.py", "exec"), ns3)
+assert "REWIND_ALWAYS_ON" not in os.environ
+os.environ.pop("REWIND_PROFILE", None)
 print("ok")
 "#;
 
@@ -1650,12 +1641,13 @@ print("ok")
         let content = fs::read_to_string(&conftest).expect("read conftest");
         assert!(content.starts_with(user), "user code must stay untouched");
         assert_eq!(content.matches("def pytest_runtest_makereport(").count(), 1);
-        assert!(content.contains("pytest_runtest_makereport_rewind_always_on = "));
-        assert!(content.contains("specname=\"pytest_runtest_makereport\""));
+        assert!(content.contains("REWIND_ALWAYS_ON"));
+        assert!(content.contains("rewindpy.pytest_plugin"));
+        assert!(!content.contains("pytest-last-failure.json"));
         assert_eq!(install_pytest_always_on(root, "tier1").expect("reinstall").action, "noop");
 
-        // The managed block parses and, with a stand-in `pytest` module (new and old pluggy
-        // hookimpl signatures), leaves the user's hook bound under its own name.
+        // The managed block parses, sets REWIND_ALWAYS_ON=1, guards against double-registering
+        // when rewindpy.pytest_plugin is already loaded, and leaves the user's hook untouched.
         match Command::new("python3")
             .args(["-I", "-c", PYTEST_HOOK_CHECK_PY])
             .arg(&conftest)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import locale as _locale
 import os
 import sys
@@ -510,6 +511,7 @@ class RewindSession:
         self._state_snapshot: StateLeakSnapshot | None = None
         self._static_snapshot: StaticMutationSnapshot | None = None
         self._fn_name: str | None = None
+        self._gc_was_enabled: bool = False
 
     def __enter__(self) -> RewindSession:
         install_patches(
@@ -681,6 +683,9 @@ class RewindSession:
                 target_bci_set=self.target_bci_set,
             )
             self.scheduler.set_monitor(self.monitor)
+            self._gc_was_enabled = gc.isenabled()
+            if self._gc_was_enabled:
+                gc.disable()
             self.scheduler.start()
             self.monitor.start()
             if self.check_state_leak:
@@ -694,6 +699,9 @@ class RewindSession:
                     extra_roots=tuple(self.include_paths),
                 )
         except BaseException:
+            if self._gc_was_enabled:
+                self._gc_was_enabled = False
+                gc.enable()
             self._restore_sota_config()
             self._restore_chaos_controllers()
             if self._tz_state is not None:
@@ -831,6 +839,17 @@ class RewindSession:
                         pass
                 if self.scheduler is not None:
                     status, exit_code, failure, event_hash, event_count = self.scheduler.finish(exc_val)
+                    had_ext_io = bool(getattr(self.scheduler, "had_external_io", False))
+                    valid_comp = (status == "pass") and (self.target_reached is not False)
+                    target_ent = self.target_reached
+                    assertion_ent = (
+                        True if valid_comp else (failure is not None and failure.kind == "assertion")
+                    )
+                    causal_reached = bool(
+                        self.scheduler.first_concurrent_step is not None
+                        or self.scheduler.current_step > 0
+                    )
+                    first_blk = failure.message if failure is not None else None
                     self.result = WorkerResult(
                         status=status,
                         exit_code=exit_code,
@@ -851,8 +870,17 @@ class RewindSession:
                         ),
                         target_reached=self.target_reached,
                         target_name=self.target_name,
+                        valid_completion=valid_comp,
+                        had_external_io=had_ext_io,
+                        target_entry=target_ent,
+                        assertion_entry=assertion_ent,
+                        causal_boundary_reached=causal_reached,
+                        first_blocker=first_blk,
                     )
         finally:
+            if self._gc_was_enabled:
+                self._gc_was_enabled = False
+                gc.enable()
             with _ACTIVE_SESSION_LOCK:
                 if _ACTIVE_SESSION_STACK and _ACTIVE_SESSION_STACK[-1] is self:
                     _ACTIVE_SESSION_STACK.pop()
@@ -941,6 +969,8 @@ class RewindSession:
             outcome = ProbeOutcome.from_worker_result(
                 self.result,
                 has_json_fallback=bool(write_result),
+                seed=self.seed,
+                pass_fast=self.pass_fast,
             )
             write_probe_outcome(
                 self.probe_outcome_path,

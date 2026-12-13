@@ -53,8 +53,13 @@ from .worker import _build_target_callable, _load_module_from_path, _split_nodei
 
 
 def _has_background_threads() -> bool:
-    """Return True if any non-main OS thread is currently alive."""
-    return _orig.orig_active_count() > 1 or len(_orig.orig_enumerate()) > 1
+    """Return True if any non-main Python or native OS thread is currently alive."""
+    if _orig.orig_active_count() > 1 or len(_orig.orig_enumerate()) > 1:
+        return True
+    try:
+        return os_thread_count() > 1
+    except Exception:
+        return False
 
 
 def _can_fork(allow_fork: bool = True) -> bool:
@@ -431,6 +436,9 @@ def _build_run_response(mode: str, cfg: WorkerConfig, pid: int, result_dict: dic
     }
 
 
+_REDIRECTED_OLD_STREAMS: list[Any] = []
+
+
 def _redirect_child_fds(run_dir: Path) -> None:
     """Redirect fd 0/1/2 and sys.stdin/sys.stdout/sys.stderr in forked child."""
     _orig.orig_os_makedirs(run_dir, exist_ok=True)
@@ -448,6 +456,16 @@ def _redirect_child_fds(run_dir: Path) -> None:
         os.close(out_fd)
     if err_fd > 2:
         os.close(err_fd)
+    _REDIRECTED_OLD_STREAMS.extend(
+        (
+            sys.stdin,
+            sys.stdout,
+            sys.stderr,
+            sys.__stdin__,
+            sys.__stdout__,
+            sys.__stderr__,
+        )
+    )
     sys.stdin = os.fdopen(0, "r", encoding="utf-8", closefd=False)
     sys.stdout = os.fdopen(1, "w", encoding="utf-8", closefd=False)
     sys.stderr = os.fdopen(2, "w", encoding="utf-8", closefd=False)
@@ -1100,6 +1118,11 @@ def _execute_checkpoint_mid_exec(
                         session.forced_tid = p_cfg.forced_tid
                         session.probe_outcome_path = p_cfg.probe_outcome_path
                         session.probe_outcome_slot = p_cfg.probe_outcome_slot
+                        if p_cfg.strategy:
+                            session.strategy = p_cfg.strategy
+                            sched.strategy = p_cfg.strategy
+                        if sched.manifest is not None:
+                            sched.manifest._run_dir = _orig.safe_realpath(p_cfg.run_dir)
                         with _runtime._ACTIVE_SESSION_LOCK:
                             if session not in _runtime._ACTIVE_SESSION_STACK:
                                 _runtime._ACTIVE_SESSION_STACK.append(session)

@@ -267,7 +267,11 @@ abstract class RewindPlugin @Inject constructor(
             if (portOptions.isNotEmpty()) {
                 project.tasks.withType(Test::class.java).configureEach {
                     for ((key, value) in portOptions) appendSystemPropertyJvmArgIfAbsent(this, key, value)
-                    if (systemProperties["rewind.portIsolation"].toString().toBoolean()) {
+                    val portIsolationEnabled =
+                        systemProperties["rewind.portIsolation"]?.toString()?.equals("true", ignoreCase = true) == true ||
+                            jvmArgs.orEmpty().any { it.equals("-Drewind.portIsolation=true", ignoreCase = true) } ||
+                            portOptions.any { (k, v) -> k == "rewind.portIsolation" && v.equals("true", ignoreCase = true) }
+                    if (portIsolationEnabled) {
                         doFirst(PortIsolationAction())
                     }
                 }
@@ -796,6 +800,11 @@ abstract class RewindPlugin @Inject constructor(
             )
             if (isNewRegistration) {
                 listenerRegistry.onTaskCompletion(gateProvider)
+                if (!isIsolatedProjectsEnabled(project)) {
+                    project.gradle.taskGraph.whenReady {
+                        gateProvider.get().registerPlannedTasks(allTasks.map { it.path })
+                    }
+                }
             }
             RewindIsolatedOrderGateService.configureProjectIsolated(project, gateProvider) { task ->
                 !shouldSkipTaskForOrdering(task.name) && !isRewindOwnTaskName(task.name)
@@ -1067,6 +1076,9 @@ abstract class RewindPlugin @Inject constructor(
 
         if (isolatedProjects) {
             rootProject.afterEvaluate {
+                rewindTaskOrderTask.configure {
+                    rootProject.tasks.findByName("test")?.let { dependsOn(it) }
+                }
                 if (resolveBooleanFlag(rootProject, ext.offlineTrap, "rewind.offlineTrap")) {
                     registerOfflineTrapService(rootProject, listOf(rootProject))
                 }
@@ -1285,6 +1297,9 @@ abstract class RewindPlugin @Inject constructor(
                 listenerRegistry.onTaskCompletion(serviceProvider)
 
                 if (taskOrderControlEnabled) {
+                    rootProject.gradle.taskGraph.whenReady {
+                        serviceProvider.get().registerPlannedTasks(allTasks.map { it.path })
+                    }
                     val cliExcludedTasks = rootProject.gradle.startParameter.excludedTaskNames.toSet()
                     for (proj in selectProjectsToOrder(rootProject)) {
                         proj.tasks.configureEach(
@@ -2298,6 +2313,16 @@ abstract class RewindPlugin @Inject constructor(
                     }
                 }
 
+                val serializedTaskGraphRef = java.util.concurrent.atomic.AtomicReference<String>("")
+                if ((analyzeOverlaps || traceTaskIo) && !isolatedProjects) {
+                    rootProject.gradle.taskGraph.whenReady {
+                        serializedTaskGraphRef.set(
+                            RewindHermeticityAuditor.captureSerializedTaskGraph(this, rootDirFile)
+                        )
+                    }
+                }
+                val serializedTaskGraphProvider = rootProject.providers.provider { serializedTaskGraphRef.get() }
+
                 val serviceProvider = rootProject.gradle.sharedServices.registerIfAbsent(
                     "rewindAuditService",
                     RewindAuditService::class.java
@@ -2319,6 +2344,8 @@ abstract class RewindPlugin @Inject constructor(
                     parameters.failOnViolation.set(failOnViolation)
                     parameters.passiveMode.set(passiveMode)
                     parameters.configurationCacheRequested.set(ccRequested)
+                    parameters.isolatedProjectsRequested.set(isolatedProjects)
+                    parameters.serializedTaskGraphJson.set(serializedTaskGraphProvider)
                     parameters.maxWorkerCount.set(workerCount)
                     parameters.requestedTasks.set(requested)
                     parameters.configTimeLeaksJson.set(configTimeLeaksProvider)

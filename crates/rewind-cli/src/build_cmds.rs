@@ -100,10 +100,15 @@ fn format_categories(cats: &[DiffCategory]) -> String {
 }
 
 fn default_tasks(tasks: &[String]) -> Vec<String> {
-    if tasks.is_empty() {
+    let filtered: Vec<String> = tasks
+        .iter()
+        .filter(|t| t.as_str() != "--")
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
         vec!["build".to_string()]
     } else {
-        tasks.to_vec()
+        filtered
     }
 }
 

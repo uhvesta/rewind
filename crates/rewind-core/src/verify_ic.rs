@@ -38,6 +38,14 @@ pub struct CanonicalField {
     pub access_flags: u16,
     pub signature: Option<String>,
     pub constant_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_annotations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invisible_annotations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_type_annotations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invisible_type_annotations: Vec<String>,
 }
 
 /// Canonicalized representation of a JVM class method, independent of constant pool ordering.
@@ -50,6 +58,20 @@ pub struct CanonicalMethod {
     pub signature: Option<String>,
     pub exceptions: Vec<String>,
     pub canonical_code_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_annotations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invisible_annotations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_parameter_annotations: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invisible_parameter_annotations: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_type_annotations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invisible_type_annotations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation_default: Option<String>,
 }
 
 /// Index-independent ABI and bytecode fingerprint for a compiled `.class` file.
@@ -449,6 +471,20 @@ impl ConstantPool {
         }
     }
 
+    fn resolve_module_name(&self, index: u16) -> Result<String> {
+        match self.get(index)? {
+            CpEntry::Module(name_idx) => Ok(self.resolve_utf8(*name_idx)?.to_string()),
+            other => bail!("expected CONSTANT_Module at #{index}, found {other:?}"),
+        }
+    }
+
+    fn resolve_package_name(&self, index: u16) -> Result<String> {
+        match self.get(index)? {
+            CpEntry::Package(name_idx) => Ok(self.resolve_utf8(*name_idx)?.to_string()),
+            other => bail!("expected CONSTANT_Package at #{index}, found {other:?}"),
+        }
+    }
+
     fn resolve_canonical(&self, index: u16, bootstrap_methods: Option<&[String]>) -> Result<String> {
         self.resolve_canonical_depth(index, bootstrap_methods, 0)
     }
@@ -563,11 +599,29 @@ struct RawMethod {
     signature: Option<String>,
     exceptions: Vec<String>,
     raw_code: Option<RawCodeAttr>,
+    visible_annotations: Vec<String>,
+    invisible_annotations: Vec<String>,
+    visible_parameter_annotations: Vec<Vec<String>>,
+    invisible_parameter_annotations: Vec<Vec<String>>,
+    visible_type_annotations: Vec<String>,
+    invisible_type_annotations: Vec<String>,
+    annotation_default: Option<String>,
 }
 
 struct RawBootstrapMethod {
     method_handle_idx: u16,
     arg_indices: Vec<u16>,
+}
+
+struct CanonicalModuleAttr {
+    module_name: String,
+    module_flags: u16,
+    module_version: Option<String>,
+    requires: Vec<(String, u16, Option<String>)>,
+    exports: Vec<(String, u16, Vec<String>)>,
+    opens: Vec<(String, u16, Vec<String>)>,
+    uses: Vec<String>,
+    provides: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Default)]
@@ -580,8 +634,14 @@ struct ClassAttributes {
     inner_classes: Vec<(String, String, String, u16)>,
     visible_annotations: Vec<String>,
     invisible_annotations: Vec<String>,
+    visible_type_annotations: Vec<String>,
+    invisible_type_annotations: Vec<String>,
+    module_attr: Option<CanonicalModuleAttr>,
+    module_packages: Vec<String>,
+    module_main_class: Option<String>,
     kotlin_metadata_pairs: Option<Vec<(String, String)>>,
     has_scala_sig: bool,
+    scala_attr_digests: Vec<(String, String)>,
     raw_bootstrap_methods: Vec<RawBootstrapMethod>,
 }
 
@@ -609,6 +669,11 @@ fn feed_str_slice(hasher: &mut Sha256, items: &[String]) {
 
 fn format_sha256(hasher: Sha256) -> String {
     format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+fn format_canonical_annotation(type_desc: &str, pairs: &[(String, String)]) -> String {
+    let pair_strs: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!("@{type_desc}({})", pair_strs.join(","))
 }
 
 fn parse_element_value(
@@ -640,9 +705,7 @@ fn parse_element_value(
         }
         '@' => {
             let (ann_type, pairs) = parse_annotation(cursor, cp, depth + 1)?;
-            let pair_strs: Vec<String> =
-                pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
-            Ok(format!("@{ann_type}({})", pair_strs.join(",")))
+            Ok(format_canonical_annotation(&ann_type, &pairs))
         }
         '[' => {
             let num_values = cursor.read_u16()? as usize;
@@ -681,19 +744,179 @@ fn parse_annotation(
 fn parse_annotations_attr(
     payload: &[u8],
     cp: &ConstantPool,
-    out_types: &mut Vec<String>,
-    kotlin_metadata: &mut Option<Vec<(String, String)>>,
+    out: &mut Vec<String>,
+    mut kotlin_metadata: Option<&mut Option<Vec<(String, String)>>>,
 ) -> Result<()> {
     let mut cursor = ClassCursor::new(payload);
     let num_annotations = cursor.read_u16()? as usize;
     for _ in 0..num_annotations {
         let (type_desc, pairs) = parse_annotation(&mut cursor, cp, 0)?;
         if type_desc == "Lkotlin/Metadata;" {
-            *kotlin_metadata = Some(pairs);
+            if let Some(km) = kotlin_metadata.as_deref_mut() {
+                *km = Some(pairs.clone());
+            }
         }
-        out_types.push(type_desc);
+        out.push(format_canonical_annotation(&type_desc, &pairs));
     }
     Ok(())
+}
+
+fn parse_parameter_annotations_attr(
+    payload: &[u8],
+    cp: &ConstantPool,
+) -> Result<Vec<Vec<String>>> {
+    let mut cursor = ClassCursor::new(payload);
+    let num_parameters = cursor.read_u8()? as usize;
+    let mut params = Vec::with_capacity(num_parameters);
+    for _ in 0..num_parameters {
+        let num_annotations = cursor.read_u16()? as usize;
+        let mut anns = Vec::with_capacity(num_annotations);
+        for _ in 0..num_annotations {
+            let (type_desc, pairs) = parse_annotation(&mut cursor, cp, 0)?;
+            anns.push(format_canonical_annotation(&type_desc, &pairs));
+        }
+        anns.sort();
+        params.push(anns);
+    }
+    Ok(params)
+}
+
+fn parse_type_annotations_attr(
+    payload: &[u8],
+    cp: &ConstantPool,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let mut cursor = ClassCursor::new(payload);
+    let num_annotations = cursor.read_u16()? as usize;
+    for _ in 0..num_annotations {
+        let target_type = cursor.read_u8()?;
+        let target_info = match target_type {
+            0x00 | 0x01 => format!("tp({})", cursor.read_u8()?),
+            0x10 => format!("super({})", cursor.read_u16()?),
+            0x11 | 0x12 => format!("bound({},{})", cursor.read_u8()?, cursor.read_u8()?),
+            0x13..=0x15 => "empty".to_string(),
+            0x16 => format!("param({})", cursor.read_u8()?),
+            0x17 => format!("throws({})", cursor.read_u16()?),
+            0x40 | 0x41 => {
+                let table_len = cursor.read_u16()? as usize;
+                let mut entries = Vec::with_capacity(table_len);
+                for _ in 0..table_len {
+                    entries.push(format!(
+                        "{}:{}:{}",
+                        cursor.read_u16()?,
+                        cursor.read_u16()?,
+                        cursor.read_u16()?
+                    ));
+                }
+                format!("localvar([{}])", entries.join(","))
+            }
+            0x42 => format!("catch({})", cursor.read_u16()?),
+            0x43..=0x46 => format!("offset({})", cursor.read_u16()?),
+            0x47..=0x4b => format!("typearg({},{})", cursor.read_u16()?, cursor.read_u8()?),
+            other => bail!("invalid JVMS type_annotation target_type 0x{other:02x}"),
+        };
+        let path_length = cursor.read_u8()? as usize;
+        let mut path_parts = Vec::with_capacity(path_length);
+        for _ in 0..path_length {
+            path_parts.push(format!("{}:{}", cursor.read_u8()?, cursor.read_u8()?));
+        }
+        let (type_desc, pairs) = parse_annotation(&mut cursor, cp, 0)?;
+        let ann = format_canonical_annotation(&type_desc, &pairs);
+        out.push(format!(
+            "0x{target_type:02x}:{target_info}:[{}]:{ann}",
+            path_parts.join(",")
+        ));
+    }
+    Ok(())
+}
+
+fn parse_module_attr(payload: &[u8], cp: &ConstantPool) -> Result<CanonicalModuleAttr> {
+    let mut cursor = ClassCursor::new(payload);
+    let module_name = cp.resolve_module_name(cursor.read_u16()?)?;
+    let module_flags = cursor.read_u16()?;
+    let module_version_idx = cursor.read_u16()?;
+    let module_version = if module_version_idx == 0 {
+        None
+    } else {
+        Some(cp.resolve_utf8(module_version_idx)?.to_string())
+    };
+
+    let requires_count = cursor.read_u16()? as usize;
+    let mut requires = Vec::with_capacity(requires_count);
+    for _ in 0..requires_count {
+        let req_mod = cp.resolve_module_name(cursor.read_u16()?)?;
+        let req_flags = cursor.read_u16()?;
+        let req_ver_idx = cursor.read_u16()?;
+        let req_ver = if req_ver_idx == 0 {
+            None
+        } else {
+            Some(cp.resolve_utf8(req_ver_idx)?.to_string())
+        };
+        requires.push((req_mod, req_flags, req_ver));
+    }
+    requires.sort();
+
+    let exports_count = cursor.read_u16()? as usize;
+    let mut exports = Vec::with_capacity(exports_count);
+    for _ in 0..exports_count {
+        let pkg = cp.resolve_package_name(cursor.read_u16()?)?;
+        let flags = cursor.read_u16()?;
+        let to_count = cursor.read_u16()? as usize;
+        let mut to_mods = Vec::with_capacity(to_count);
+        for _ in 0..to_count {
+            to_mods.push(cp.resolve_module_name(cursor.read_u16()?)?);
+        }
+        to_mods.sort();
+        exports.push((pkg, flags, to_mods));
+    }
+    exports.sort();
+
+    let opens_count = cursor.read_u16()? as usize;
+    let mut opens = Vec::with_capacity(opens_count);
+    for _ in 0..opens_count {
+        let pkg = cp.resolve_package_name(cursor.read_u16()?)?;
+        let flags = cursor.read_u16()?;
+        let to_count = cursor.read_u16()? as usize;
+        let mut to_mods = Vec::with_capacity(to_count);
+        for _ in 0..to_count {
+            to_mods.push(cp.resolve_module_name(cursor.read_u16()?)?);
+        }
+        to_mods.sort();
+        opens.push((pkg, flags, to_mods));
+    }
+    opens.sort();
+
+    let uses_count = cursor.read_u16()? as usize;
+    let mut uses = Vec::with_capacity(uses_count);
+    for _ in 0..uses_count {
+        uses.push(cp.resolve_class_name(cursor.read_u16()?)?);
+    }
+    uses.sort();
+
+    let provides_count = cursor.read_u16()? as usize;
+    let mut provides = Vec::with_capacity(provides_count);
+    for _ in 0..provides_count {
+        let svc = cp.resolve_class_name(cursor.read_u16()?)?;
+        let with_count = cursor.read_u16()? as usize;
+        let mut with_classes = Vec::with_capacity(with_count);
+        for _ in 0..with_count {
+            with_classes.push(cp.resolve_class_name(cursor.read_u16()?)?);
+        }
+        with_classes.sort();
+        provides.push((svc, with_classes));
+    }
+    provides.sort();
+
+    Ok(CanonicalModuleAttr {
+        module_name,
+        module_flags,
+        module_version,
+        requires,
+        exports,
+        opens,
+        uses,
+        provides,
+    })
 }
 
 fn parse_raw_code_attr(payload: &[u8]) -> Result<RawCodeAttr> {
@@ -1059,7 +1282,7 @@ fn parse_class_attributes(
                     payload,
                     cp,
                     &mut attrs.visible_annotations,
-                    &mut attrs.kotlin_metadata_pairs,
+                    Some(&mut attrs.kotlin_metadata_pairs),
                 )?;
                 attrs.visible_annotations.sort();
             }
@@ -1068,9 +1291,36 @@ fn parse_class_attributes(
                     payload,
                     cp,
                     &mut attrs.invisible_annotations,
-                    &mut attrs.kotlin_metadata_pairs,
+                    Some(&mut attrs.kotlin_metadata_pairs),
                 )?;
                 attrs.invisible_annotations.sort();
+            }
+            "RuntimeVisibleTypeAnnotations" => {
+                parse_type_annotations_attr(payload, cp, &mut attrs.visible_type_annotations)?;
+                attrs.visible_type_annotations.sort();
+            }
+            "RuntimeInvisibleTypeAnnotations" => {
+                parse_type_annotations_attr(payload, cp, &mut attrs.invisible_type_annotations)?;
+                attrs.invisible_type_annotations.sort();
+            }
+            "Module" => {
+                attrs.module_attr = Some(parse_module_attr(payload, cp)?);
+            }
+            "ModulePackages" => {
+                let mut ac = ClassCursor::new(payload);
+                let n = ac.read_u16()? as usize;
+                for _ in 0..n {
+                    let pkg_idx = ac.read_u16()?;
+                    attrs.module_packages.push(cp.resolve_package_name(pkg_idx)?);
+                }
+                attrs.module_packages.sort();
+            }
+            "ModuleMainClass" => {
+                if payload.len() != 2 {
+                    bail!("invalid ModuleMainClass attribute length {}", payload.len());
+                }
+                let cls_idx = u16::from_be_bytes([payload[0], payload[1]]);
+                attrs.module_main_class = Some(cp.resolve_class_name(cls_idx)?);
             }
             "BootstrapMethods" => {
                 let mut ac = ClassCursor::new(payload);
@@ -1090,6 +1340,11 @@ fn parse_class_attributes(
             }
             "ScalaSig" | "Scala" | "ScalaInlineInfo" => {
                 attrs.has_scala_sig = true;
+                let digest = format!("sha256:{}", hex::encode(Sha256::digest(payload)));
+                attrs
+                    .scala_attr_digests
+                    .push((attr_name.to_string(), digest));
+                attrs.scala_attr_digests.sort();
             }
             // Deliberately ignore SourceFile, SourceDebugExtension, etc.
             _ => {}
@@ -1155,6 +1410,10 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
         let attr_count = cursor.read_u16()? as usize;
         let mut signature: Option<String> = None;
         let mut constant_value: Option<String> = None;
+        let mut visible_annotations = Vec::new();
+        let mut invisible_annotations = Vec::new();
+        let mut visible_type_annotations = Vec::new();
+        let mut invisible_type_annotations = Vec::new();
         for _ in 0..attr_count {
             let attr_name_idx = cursor.read_u16()?;
             let attr_len = cursor.read_u32()? as usize;
@@ -1174,6 +1433,22 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
                     let idx = u16::from_be_bytes([payload[0], payload[1]]);
                     constant_value = Some(cp.resolve_canonical(idx, None)?);
                 }
+                "RuntimeVisibleAnnotations" => {
+                    parse_annotations_attr(payload, &cp, &mut visible_annotations, None)?;
+                    visible_annotations.sort();
+                }
+                "RuntimeInvisibleAnnotations" => {
+                    parse_annotations_attr(payload, &cp, &mut invisible_annotations, None)?;
+                    invisible_annotations.sort();
+                }
+                "RuntimeVisibleTypeAnnotations" => {
+                    parse_type_annotations_attr(payload, &cp, &mut visible_type_annotations)?;
+                    visible_type_annotations.sort();
+                }
+                "RuntimeInvisibleTypeAnnotations" => {
+                    parse_type_annotations_attr(payload, &cp, &mut invisible_type_annotations)?;
+                    invisible_type_annotations.sort();
+                }
                 _ => {}
             }
         }
@@ -1183,6 +1458,10 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
             access_flags: field_flags,
             signature,
             constant_value,
+            visible_annotations,
+            invisible_annotations,
+            visible_type_annotations,
+            invisible_type_annotations,
         });
     }
     fields.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.descriptor.cmp(&b.descriptor)));
@@ -1198,6 +1477,13 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
         let mut signature: Option<String> = None;
         let mut exceptions = Vec::new();
         let mut raw_code: Option<RawCodeAttr> = None;
+        let mut visible_annotations = Vec::new();
+        let mut invisible_annotations = Vec::new();
+        let mut visible_parameter_annotations = Vec::new();
+        let mut invisible_parameter_annotations = Vec::new();
+        let mut visible_type_annotations = Vec::new();
+        let mut invisible_type_annotations = Vec::new();
+        let mut annotation_default: Option<String> = None;
         for _ in 0..attr_count {
             let attr_name_idx = cursor.read_u16()?;
             let attr_len = cursor.read_u32()? as usize;
@@ -1222,6 +1508,33 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
                 "Code" => {
                     raw_code = Some(parse_raw_code_attr(payload)?);
                 }
+                "RuntimeVisibleAnnotations" => {
+                    parse_annotations_attr(payload, &cp, &mut visible_annotations, None)?;
+                    visible_annotations.sort();
+                }
+                "RuntimeInvisibleAnnotations" => {
+                    parse_annotations_attr(payload, &cp, &mut invisible_annotations, None)?;
+                    invisible_annotations.sort();
+                }
+                "RuntimeVisibleParameterAnnotations" => {
+                    visible_parameter_annotations = parse_parameter_annotations_attr(payload, &cp)?;
+                }
+                "RuntimeInvisibleParameterAnnotations" => {
+                    invisible_parameter_annotations =
+                        parse_parameter_annotations_attr(payload, &cp)?;
+                }
+                "RuntimeVisibleTypeAnnotations" => {
+                    parse_type_annotations_attr(payload, &cp, &mut visible_type_annotations)?;
+                    visible_type_annotations.sort();
+                }
+                "RuntimeInvisibleTypeAnnotations" => {
+                    parse_type_annotations_attr(payload, &cp, &mut invisible_type_annotations)?;
+                    invisible_type_annotations.sort();
+                }
+                "AnnotationDefault" => {
+                    let mut ac = ClassCursor::new(payload);
+                    annotation_default = Some(parse_element_value(&mut ac, &cp, 0)?);
+                }
                 _ => {}
             }
         }
@@ -1232,6 +1545,13 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
             signature,
             exceptions,
             raw_code,
+            visible_annotations,
+            invisible_annotations,
+            visible_parameter_annotations,
+            invisible_parameter_annotations,
+            visible_type_annotations,
+            invisible_type_annotations,
+            annotation_default,
         });
     }
 
@@ -1251,6 +1571,13 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
             signature: rm.signature,
             exceptions: rm.exceptions,
             canonical_code_sha256,
+            visible_annotations: rm.visible_annotations,
+            invisible_annotations: rm.invisible_annotations,
+            visible_parameter_annotations: rm.visible_parameter_annotations,
+            invisible_parameter_annotations: rm.invisible_parameter_annotations,
+            visible_type_annotations: rm.visible_type_annotations,
+            invisible_type_annotations: rm.invisible_type_annotations,
+            annotation_default: rm.annotation_default,
         });
     }
     methods.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.descriptor.cmp(&b.descriptor)));
@@ -1291,9 +1618,51 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
     }
     feed_str_slice(&mut abi_hasher, &class_attrs.visible_annotations);
     feed_str_slice(&mut abi_hasher, &class_attrs.invisible_annotations);
+    feed_str_slice(&mut abi_hasher, &class_attrs.visible_type_annotations);
+    feed_str_slice(&mut abi_hasher, &class_attrs.invisible_type_annotations);
+    match &class_attrs.module_attr {
+        None => abi_hasher.update([0]),
+        Some(m) => {
+            abi_hasher.update([1]);
+            feed_str(&mut abi_hasher, &m.module_name);
+            abi_hasher.update(m.module_flags.to_be_bytes());
+            feed_opt_str(&mut abi_hasher, m.module_version.as_deref());
+            abi_hasher.update((m.requires.len() as u32).to_be_bytes());
+            for (req_mod, req_flags, req_ver) in &m.requires {
+                feed_str(&mut abi_hasher, req_mod);
+                abi_hasher.update(req_flags.to_be_bytes());
+                feed_opt_str(&mut abi_hasher, req_ver.as_deref());
+            }
+            abi_hasher.update((m.exports.len() as u32).to_be_bytes());
+            for (pkg, flags, to_mods) in &m.exports {
+                feed_str(&mut abi_hasher, pkg);
+                abi_hasher.update(flags.to_be_bytes());
+                feed_str_slice(&mut abi_hasher, to_mods);
+            }
+            abi_hasher.update((m.opens.len() as u32).to_be_bytes());
+            for (pkg, flags, to_mods) in &m.opens {
+                feed_str(&mut abi_hasher, pkg);
+                abi_hasher.update(flags.to_be_bytes());
+                feed_str_slice(&mut abi_hasher, to_mods);
+            }
+            feed_str_slice(&mut abi_hasher, &m.uses);
+            abi_hasher.update((m.provides.len() as u32).to_be_bytes());
+            for (svc, with_classes) in &m.provides {
+                feed_str(&mut abi_hasher, svc);
+                feed_str_slice(&mut abi_hasher, with_classes);
+            }
+        }
+    }
+    feed_str_slice(&mut abi_hasher, &class_attrs.module_packages);
+    feed_opt_str(&mut abi_hasher, class_attrs.module_main_class.as_deref());
     abi_hasher.update([u8::from(has_kotlin_metadata)]);
     feed_opt_str(&mut abi_hasher, kotlin_metadata_sha256.as_deref());
     abi_hasher.update([u8::from(class_attrs.has_scala_sig)]);
+    abi_hasher.update((class_attrs.scala_attr_digests.len() as u32).to_be_bytes());
+    for (attr_name, digest) in &class_attrs.scala_attr_digests {
+        feed_str(&mut abi_hasher, attr_name);
+        feed_str(&mut abi_hasher, digest);
+    }
 
     abi_hasher.update((fields.len() as u32).to_be_bytes());
     for f in &fields {
@@ -1302,6 +1671,10 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
         abi_hasher.update(f.access_flags.to_be_bytes());
         feed_opt_str(&mut abi_hasher, f.signature.as_deref());
         feed_opt_str(&mut abi_hasher, f.constant_value.as_deref());
+        feed_str_slice(&mut abi_hasher, &f.visible_annotations);
+        feed_str_slice(&mut abi_hasher, &f.invisible_annotations);
+        feed_str_slice(&mut abi_hasher, &f.visible_type_annotations);
+        feed_str_slice(&mut abi_hasher, &f.invisible_type_annotations);
     }
 
     abi_hasher.update((methods.len() as u32).to_be_bytes());
@@ -1311,6 +1684,19 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
         abi_hasher.update(m.access_flags.to_be_bytes());
         feed_opt_str(&mut abi_hasher, m.signature.as_deref());
         feed_str_slice(&mut abi_hasher, &m.exceptions);
+        feed_str_slice(&mut abi_hasher, &m.visible_annotations);
+        feed_str_slice(&mut abi_hasher, &m.invisible_annotations);
+        abi_hasher.update((m.visible_parameter_annotations.len() as u32).to_be_bytes());
+        for param_anns in &m.visible_parameter_annotations {
+            feed_str_slice(&mut abi_hasher, param_anns);
+        }
+        abi_hasher.update((m.invisible_parameter_annotations.len() as u32).to_be_bytes());
+        for param_anns in &m.invisible_parameter_annotations {
+            feed_str_slice(&mut abi_hasher, param_anns);
+        }
+        feed_str_slice(&mut abi_hasher, &m.visible_type_annotations);
+        feed_str_slice(&mut abi_hasher, &m.invisible_type_annotations);
+        feed_opt_str(&mut abi_hasher, m.annotation_default.as_deref());
     }
     let abi_sha256 = format_sha256(abi_hasher);
 
@@ -1479,6 +1865,17 @@ pub fn compare_class_fingerprints(
                         cf.name, cf.descriptor, inf.access_flags, cf.access_flags
                     ));
                 }
+                if inf.visible_annotations != cf.visible_annotations
+                    || inf.invisible_annotations != cf.invisible_annotations
+                    || inf.visible_type_annotations != cf.visible_type_annotations
+                    || inf.invisible_type_annotations != cf.invisible_type_annotations
+                {
+                    has_jvm_abi_diff = true;
+                    details.push(format!(
+                        "field '{}:{}' annotations differ",
+                        cf.name, cf.descriptor
+                    ));
+                }
                 if inf.constant_value != cf.constant_value {
                     has_constant_value_diff = true;
                     details.push(format!(
@@ -1531,6 +1928,20 @@ pub fn compare_class_fingerprints(
                         cm.name, cm.descriptor
                     ));
                 }
+                if inm.visible_annotations != cm.visible_annotations
+                    || inm.invisible_annotations != cm.invisible_annotations
+                    || inm.visible_parameter_annotations != cm.visible_parameter_annotations
+                    || inm.invisible_parameter_annotations != cm.invisible_parameter_annotations
+                    || inm.visible_type_annotations != cm.visible_type_annotations
+                    || inm.invisible_type_annotations != cm.invisible_type_annotations
+                    || inm.annotation_default != cm.annotation_default
+                {
+                    has_jvm_abi_diff = true;
+                    details.push(format!(
+                        "method '{}{}' annotations/AnnotationDefault differ",
+                        cm.name, cm.descriptor
+                    ));
+                }
                 if inm.canonical_code_sha256 != cm.canonical_code_sha256 {
                     has_bytecode_diff = true;
                     details.push(format!(
@@ -1568,7 +1979,8 @@ pub fn compare_class_fingerprints(
     {
         has_jvm_abi_diff = true;
         details.push(
-            "class attributes (NestHost/NestMembers/InnerClasses/Annotations) differ".to_string(),
+            "class attributes (NestHost/NestMembers/InnerClasses/Annotations/Module/ScalaSig) differ"
+                .to_string(),
         );
     }
 
@@ -2159,6 +2571,31 @@ pub fn verify_incremental_compilation(cfg: &VerifyIcConfig) -> Result<VerifyIcRe
     verify_incremental_compilation_with(cfg, run_gradlew_command)
 }
 
+fn build_ic_gradle_args(
+    tasks: &[String],
+    gradle_args: &[String],
+    extra_flags: &[&str],
+) -> Vec<String> {
+    let mut args = tasks.to_vec();
+    for flag in extra_flags {
+        args.push((*flag).to_string());
+    }
+    if !gradle_args
+        .iter()
+        .any(|a| a == "--daemon" || a == "--no-daemon")
+    {
+        args.push("--no-daemon".to_string());
+    }
+    if !gradle_args
+        .iter()
+        .any(|a| a == "--console" || a.starts_with("--console="))
+    {
+        args.push("--console=plain".to_string());
+    }
+    args.extend(gradle_args.iter().cloned());
+    args
+}
+
 /// Verify incremental compilation outputs against a clean `--rerun-tasks --no-build-cache` build
 /// using a custom/mock Gradle runner.
 pub fn verify_incremental_compilation_with<F>(
@@ -2186,11 +2623,12 @@ where
         .map(|d| relativize_class_dir(&cfg.project_dir, d))
         .collect::<Result<_>>()?;
 
-    // Run 1 (Incremental): execute directly in cfg.project_dir.
-    let mut inc_args = cfg.tasks.clone();
-    inc_args.extend(cfg.gradle_args.iter().cloned());
+    // Run 1 (Incremental): copy project into an isolated TempDirGuard so cfg.project_dir is never mutated.
+    let inc_guard = TempDirGuard::new("verify-ic-inc")?;
+    copy_project_for_build(&cfg.project_dir, inc_guard.path())?;
+    let inc_args = build_ic_gradle_args(&cfg.tasks, &cfg.gradle_args, &[]);
     let inc_out = runner(&GradleInvocation {
-        work_dir: cfg.project_dir.clone(),
+        work_dir: inc_guard.path().to_path_buf(),
         args: inc_args,
     })
     .context("incremental Gradle build invocation failed")?;
@@ -2198,10 +2636,11 @@ where
     // Run 2 (Clean): copy project into an isolated TempDirGuard and run with --rerun-tasks --no-build-cache.
     let clean_guard = TempDirGuard::new("verify-ic-clean")?;
     copy_project_for_build(&cfg.project_dir, clean_guard.path())?;
-    let mut clean_args = cfg.tasks.clone();
-    clean_args.push("--rerun-tasks".to_string());
-    clean_args.push("--no-build-cache".to_string());
-    clean_args.extend(cfg.gradle_args.iter().cloned());
+    let clean_args = build_ic_gradle_args(
+        &cfg.tasks,
+        &cfg.gradle_args,
+        &["--rerun-tasks", "--no-build-cache"],
+    );
     let clean_out = runner(&GradleInvocation {
         work_dir: clean_guard.path().to_path_buf(),
         args: clean_args,
@@ -2210,7 +2649,7 @@ where
 
     let effective_dirs: Vec<PathBuf> = if explicit_class_dirs.is_empty() {
         let mut union = BTreeSet::new();
-        for d in discover_compiled_class_dirs(&cfg.project_dir) {
+        for d in discover_compiled_class_dirs(inc_guard.path()) {
             union.insert(d);
         }
         for d in discover_compiled_class_dirs(clean_guard.path()) {
@@ -2271,7 +2710,7 @@ where
     }
 
     let cmp = compare_compiled_trees(
-        &cfg.project_dir,
+        inc_guard.path(),
         clean_guard.path(),
         &effective_dirs,
         cfg.max_findings,
@@ -2466,6 +2905,18 @@ mod tests {
             let mut buf = vec![10u8];
             buf.extend_from_slice(&class_idx.to_be_bytes());
             buf.extend_from_slice(&nat_idx.to_be_bytes());
+            self.push_cp(buf)
+        }
+
+        fn add_module(&mut self, name_idx: u16) -> u16 {
+            let mut buf = vec![19u8];
+            buf.extend_from_slice(&name_idx.to_be_bytes());
+            self.push_cp(buf)
+        }
+
+        fn add_package(&mut self, name_idx: u16) -> u16 {
+            let mut buf = vec![20u8];
+            buf.extend_from_slice(&name_idx.to_be_bytes());
             self.push_cp(buf)
         }
 
@@ -3157,5 +3608,272 @@ mod tests {
         }
         let err = compare_compiled_trees(project.path(), project.path(), &[], 8).unwrap_err();
         assert!(err.to_string().contains("same directory"), "{err}");
+    }
+
+    fn encode_single_string_annotation_attr(
+        type_idx: u16,
+        key_idx: u16,
+        val_idx: u16,
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&1u16.to_be_bytes()); // num_annotations
+        p.extend_from_slice(&type_idx.to_be_bytes());
+        p.extend_from_slice(&1u16.to_be_bytes()); // num_element_value_pairs
+        p.extend_from_slice(&key_idx.to_be_bytes());
+        p.push(b's');
+        p.extend_from_slice(&val_idx.to_be_bytes());
+        p
+    }
+
+    fn encode_single_param_annotation_attr(
+        type_idx: u16,
+        key_idx: u16,
+        val_idx: u16,
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.push(1u8); // num_parameters = 1
+        p.extend_from_slice(&encode_single_string_annotation_attr(
+            type_idx, key_idx, val_idx,
+        ));
+        p
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_annotated_class(
+        reordered_cp: bool,
+        field_val: &str,
+        method_val: &str,
+        param_val: &str,
+        default_val: &str,
+    ) -> Vec<u8> {
+        let mut b = TestClassBuilder::new();
+        if reordered_cp {
+            let _pad1 = b.add_utf8("com/acme/ExtraPaddingOne");
+            let _pad2 = b.add_utf8("com/acme/ExtraPaddingTwo");
+        }
+        let u_this = b.add_utf8("com/acme/Annotated");
+        let u_super = b.add_utf8("java/lang/Object");
+        let u_rva = b.add_utf8("RuntimeVisibleAnnotations");
+        let u_ria = b.add_utf8("RuntimeInvisibleAnnotations");
+        let u_rvpa = b.add_utf8("RuntimeVisibleParameterAnnotations");
+        let u_ad = b.add_utf8("AnnotationDefault");
+        let u_field = b.add_utf8("value");
+        let u_fdesc = b.add_utf8("Ljava/lang/String;");
+        let u_method = b.add_utf8("call");
+        let u_mdesc = b.add_utf8("(Ljava/lang/String;)Ljava/lang/String;");
+        let u_anno_type = b.add_utf8("Lcom/acme/Tag;");
+        let u_key = b.add_utf8("value");
+        let u_fval = b.add_utf8(field_val);
+        let u_mval = b.add_utf8(method_val);
+        let u_pval = b.add_utf8(param_val);
+        let u_dval = b.add_utf8(default_val);
+
+        b.this_class_idx = b.add_class(u_this);
+        b.super_class_idx = b.add_class(u_super);
+
+        b.fields.push(TestField {
+            access_flags: 0x0001,
+            name_idx: u_field,
+            desc_idx: u_fdesc,
+            attrs: vec![(
+                u_rva,
+                encode_single_string_annotation_attr(u_anno_type, u_key, u_fval),
+            )],
+        });
+
+        let mut ad_payload = vec![b's'];
+        ad_payload.extend_from_slice(&u_dval.to_be_bytes());
+        b.methods.push(TestMethod {
+            access_flags: 0x0401,
+            name_idx: u_method,
+            desc_idx: u_mdesc,
+            attrs: vec![
+                (
+                    u_ria,
+                    encode_single_string_annotation_attr(u_anno_type, u_key, u_mval),
+                ),
+                (
+                    u_rvpa,
+                    encode_single_param_annotation_attr(u_anno_type, u_key, u_pval),
+                ),
+                (u_ad, ad_payload),
+            ],
+        });
+
+        b.build()
+    }
+
+    #[test]
+    fn fingerprint_detects_method_field_param_annotation_and_default_changes() {
+        let base = fingerprint_class_bytes(&build_annotated_class(
+            false, "f1", "m1", "p1", "d1",
+        ))
+        .unwrap();
+
+        // (a) Field RuntimeVisibleAnnotations change
+        let field_changed = fingerprint_class_bytes(&build_annotated_class(
+            false, "f2", "m1", "p1", "d1",
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, field_changed.abi_sha256);
+
+        // (b) Method RuntimeInvisibleAnnotations change
+        let method_changed = fingerprint_class_bytes(&build_annotated_class(
+            false, "f1", "m2", "p1", "d1",
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, method_changed.abi_sha256);
+
+        // (c) Method RuntimeVisibleParameterAnnotations change
+        let param_changed = fingerprint_class_bytes(&build_annotated_class(
+            false, "f1", "m1", "p2", "d1",
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, param_changed.abi_sha256);
+
+        // (d) AnnotationDefault change
+        let default_changed = fingerprint_class_bytes(&build_annotated_class(
+            false, "f1", "m1", "p1", "d2",
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, default_changed.abi_sha256);
+
+        // (e) CP-index-reordered identical annotations stay semantically identical
+        let reordered = fingerprint_class_bytes(&build_annotated_class(
+            true, "f1", "m1", "p1", "d1",
+        ))
+        .unwrap();
+        assert_ne!(base.raw_sha256, reordered.raw_sha256);
+        assert_eq!(base.abi_sha256, reordered.abi_sha256);
+    }
+
+    fn build_module_and_scala_class(
+        exported_pkg: &str,
+        required_mod: &str,
+        scala_sig_bytes: &[u8],
+    ) -> Vec<u8> {
+        let mut b = TestClassBuilder::new();
+        b.access_flags = 0x8000; // ACC_MODULE
+        let u_this = b.add_utf8("module-info");
+        let u_mod_attr = b.add_utf8("Module");
+        let u_scala_attr = b.add_utf8("ScalaSig");
+        let u_self_mod = b.add_utf8("com.acme.mod");
+        let u_req_mod = b.add_utf8(required_mod);
+        let u_exp_pkg = b.add_utf8(exported_pkg);
+
+        let c_this = b.add_class(u_this);
+        let m_self = b.add_module(u_self_mod);
+        let m_req = b.add_module(u_req_mod);
+        let p_exp = b.add_package(u_exp_pkg);
+
+        b.this_class_idx = c_this;
+        b.super_class_idx = 0;
+
+        let mut mod_payload = Vec::new();
+        mod_payload.extend_from_slice(&m_self.to_be_bytes());
+        mod_payload.extend_from_slice(&0u16.to_be_bytes()); // module_flags
+        mod_payload.extend_from_slice(&0u16.to_be_bytes()); // module_version_index
+        // requires_count = 1
+        mod_payload.extend_from_slice(&1u16.to_be_bytes());
+        mod_payload.extend_from_slice(&m_req.to_be_bytes());
+        mod_payload.extend_from_slice(&0u16.to_be_bytes()); // requires_flags
+        mod_payload.extend_from_slice(&0u16.to_be_bytes()); // requires_version_index
+        // exports_count = 1
+        mod_payload.extend_from_slice(&1u16.to_be_bytes());
+        mod_payload.extend_from_slice(&p_exp.to_be_bytes());
+        mod_payload.extend_from_slice(&0u16.to_be_bytes()); // exports_flags
+        mod_payload.extend_from_slice(&0u16.to_be_bytes()); // exports_to_count
+        // opens_count, uses_count, provides_count = 0
+        mod_payload.extend_from_slice(&0u16.to_be_bytes());
+        mod_payload.extend_from_slice(&0u16.to_be_bytes());
+        mod_payload.extend_from_slice(&0u16.to_be_bytes());
+
+        b.class_attrs.push((u_mod_attr, mod_payload));
+        b.class_attrs
+            .push((u_scala_attr, scala_sig_bytes.to_vec()));
+        b.build()
+    }
+
+    #[test]
+    fn fingerprint_detects_module_and_scalasig_payload_changes() {
+        let base = fingerprint_class_bytes(&build_module_and_scala_class(
+            "com/acme/api",
+            "java.sql",
+            b"scala-sig-v1",
+        ))
+        .unwrap();
+
+        let export_changed = fingerprint_class_bytes(&build_module_and_scala_class(
+            "com/acme/internal",
+            "java.sql",
+            b"scala-sig-v1",
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, export_changed.abi_sha256);
+
+        let requires_changed = fingerprint_class_bytes(&build_module_and_scala_class(
+            "com/acme/api",
+            "java.logging",
+            b"scala-sig-v1",
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, requires_changed.abi_sha256);
+
+        let scala_changed = fingerprint_class_bytes(&build_module_and_scala_class(
+            "com/acme/api",
+            "java.sql",
+            b"scala-sig-v2",
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, scala_changed.abi_sha256);
+    }
+
+    #[test]
+    fn verify_ic_does_not_mutate_live_project_dir_and_passes_no_daemon() {
+        let project = tempdir().unwrap();
+        let tracked_file = project.path().join("src/main/java/App.java");
+        fs::create_dir_all(tracked_file.parent().unwrap()).unwrap();
+        fs::write(&tracked_file, "class App { int x = 1; }").unwrap();
+
+        let cfg = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        let mut invocations = Vec::new();
+        let report = verify_incremental_compilation_with(&cfg, |inv| {
+            invocations.push((inv.work_dir.clone(), inv.args.clone()));
+            assert_ne!(
+                inv.work_dir,
+                project.path(),
+                "build must run in an isolated clone, never cfg.project_dir"
+            );
+            assert!(
+                inv.args.iter().any(|a| a == "--no-daemon"),
+                "expected --no-daemon in {:?}",
+                inv.args
+            );
+            assert!(
+                inv.args.iter().any(|a| a == "--console=plain"),
+                "expected --console=plain in {:?}",
+                inv.args
+            );
+            // Simulate mutating the workspace during the build.
+            fs::write(inv.work_dir.join("src/main/java/App.java"), "mutated")?;
+            let class_dir = inv.work_dir.join("build/classes/java/main/com/acme");
+            fs::create_dir_all(&class_dir)?;
+            let bytes = build_sample_class(false, 10, 42, "ok", "()V", &[], None);
+            fs::write(class_dir.join("App.class"), bytes)?;
+            Ok(ok_output(0))
+        })
+        .unwrap();
+
+        assert_eq!(invocations.len(), 2);
+        assert_eq!(report.verdict, IcVerdict::Match);
+        assert_eq!(
+            fs::read_to_string(&tracked_file).unwrap(),
+            "class App { int x = 1; }"
+        );
+        assert!(!project.path().join("build").exists());
     }
 }

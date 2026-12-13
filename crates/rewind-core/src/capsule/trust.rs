@@ -436,16 +436,30 @@ pub fn discover_trust_roots() -> TrustRoots {
             .map(PathBuf::from)
     };
     let home = env_path("HOME").or_else(|| env_path("USERPROFILE"));
+    let java_home = env_path("JAVA_HOME");
+    let path_var = std::env::var_os("PATH").filter(|v| !v.is_empty());
+    let gradle_user_home = env_path("GRADLE_USER_HOME");
+    let rewind_home = env_path("REWIND_HOME");
+    discover_trust_roots_with(home, java_home, path_var, gradle_user_home, rewind_home)
+}
+
+fn discover_trust_roots_with(
+    home: Option<PathBuf>,
+    java_home: Option<PathBuf>,
+    path_var: Option<OsString>,
+    gradle_user_home_env: Option<PathBuf>,
+    rewind_home_env: Option<PathBuf>,
+) -> TrustRoots {
     let mut roots = TrustRoots::default();
 
     let mut local_homes: Vec<PathBuf> = Vec::new();
-    if let Some(jh) = env_path("JAVA_HOME") {
+    if let Some(jh) = java_home {
         if has_jdk_structure(&jh) {
             roots.jdk_locations.push(jh.clone());
             local_homes.push(jh);
         }
     }
-    if let Some(paths) = std::env::var_os("PATH") {
+    if let Some(paths) = path_var {
         for dir in std::env::split_paths(&paths) {
             let cand = dir.join(JAVA_BIN);
             if let Ok(canon) = cand.canonicalize() {
@@ -490,21 +504,50 @@ pub fn discover_trust_roots() -> TrustRoots {
     roots.jdk_locations.push(PathBuf::from("/nix/store"));
     roots.local_jdk_homes = local_homes;
 
-    let gradle_user_home = env_path("GRADLE_USER_HOME").or_else(|| home.as_ref().map(|h| h.join(".gradle")));
+    let gradle_user_home = gradle_user_home_env.or_else(|| home.as_ref().map(|h| h.join(".gradle")));
     if let Some(g) = &gradle_user_home {
-        roots.dependency_roots.push(g.clone());
+        for rel in [
+            "caches/modules-2/files-2.1",
+            "caches/jars-9",
+            "caches/transforms-3",
+            "caches/transforms-4",
+        ] {
+            let cand = g.join(rel);
+            if let Some(c) = canonicalize_lenient(&absolutize(&cand)) {
+                if !roots.dependency_roots.contains(&c) {
+                    roots.dependency_roots.push(c);
+                }
+            }
+        }
     }
-    roots.gradle_user_home = gradle_user_home;
+    roots.gradle_user_home =
+        gradle_user_home.and_then(|g| canonicalize_lenient(&absolutize(&g)));
     if let Some(h) = &home {
         let m2 = h.join(".m2").join("repository");
-        roots.dependency_roots.push(m2.clone());
-        roots.maven_repository = Some(m2);
-        roots.dependency_roots.push(h.join(".rewind"));
+        if let Some(c) = canonicalize_lenient(&absolutize(&m2)) {
+            if !roots.dependency_roots.contains(&c) {
+                roots.dependency_roots.push(c.clone());
+            }
+            roots.maven_repository = Some(c);
+        }
+        let rewind_lib = h.join(".rewind").join("lib");
+        if let Some(c) = canonicalize_lenient(&absolutize(&rewind_lib)) {
+            if !roots.dependency_roots.contains(&c) {
+                roots.dependency_roots.push(c);
+            }
+        }
     }
-    if let Some(rh) = env_path("REWIND_HOME") {
-        roots.dependency_roots.push(rh);
+    if let Some(rh) = rewind_home_env {
+        let rewind_lib = rh.join("lib");
+        if let Some(c) = canonicalize_lenient(&absolutize(&rewind_lib)) {
+            if !roots.dependency_roots.contains(&c) {
+                roots.dependency_roots.push(c);
+            }
+        }
     }
-    roots.temp_dirs.push(std::env::temp_dir());
+    if let Some(tmp) = canonicalize_lenient(&absolutize(&std::env::temp_dir())) {
+        roots.temp_dirs.push(tmp);
+    }
     roots
 }
 
@@ -654,7 +697,6 @@ const ALLOWED_XX_OPTIONS: &[&str] = &[
     "AlwaysPreTouch",
     "SoftRefLRUPolicyMSPerMB",
     "UseNUMA",
-    "EnableDynamicAgentLoading",
     "NewRatio",
     "SurvivorRatio",
     "MaxNewSize",
@@ -680,7 +722,6 @@ const VALUE_FLAGS_ALLOWED: &[&str] = &[
     "--add-exports",
     "--add-reads",
     "--add-modules",
-    "--enable-native-access",
 ];
 
 const VALUE_FLAGS_DENIED: &[&str] = &[
@@ -803,7 +844,6 @@ fn classify_jvm_arg(arg: &str, policy: &CapsuleTrustPolicy) -> Result<ArgVerdict
         "--add-exports=",
         "--add-reads=",
         "--add-modules=",
-        "--enable-native-access=",
         "--illegal-access=",
     ] {
         if arg.starts_with(prefix) {
@@ -862,6 +902,26 @@ fn check_system_property(
         "logging.config",
         "user.dir",
         "user.home",
+        "javax.management.builder.initial",
+        "slf4j.provider",
+        "org.jboss.logging.provider",
+        "logback.statusListenerClass",
+        "log4j2.contextSelector",
+        "log4j2.messageFactory",
+        "javax.xml.parsers.SAXParserFactory",
+        "javax.xml.parsers.DocumentBuilderFactory",
+        "javax.xml.transform.TransformerFactory",
+        "javax.xml.stream.XMLInputFactory",
+        "java.awt.toolkit",
+        "org.sqlite.lib.path",
+        "org.xerial.snappy.lib.path",
+        "io.netty.native.workdir",
+        "spring.config.location",
+        "spring.config.additional-location",
+        "micronaut.config.files",
+        "com.sun.jndi.ldap.object.trustURLCodebase",
+        "com.sun.jndi.rmi.object.trustURLCodebase",
+        "com.sun.jndi.cosnaming.object.trustURLCodebase",
     ];
     let denied_prefix = [
         "java.security.",
@@ -874,14 +934,28 @@ fn check_system_property(
         "com.sun.jndi.",
         "java.naming.",
         "rewind.",
+        "javax.management.",
+        "javax.xml.parsers.",
+        "javax.xml.transform.",
+        "javax.xml.stream.",
+        "javax.rmi.",
+        "org.omg.",
+        "log4j2.",
+        "org.apache.logging.log4j.",
+        "org.sqlite.lib.",
+        "org.xerial.",
+        "io.netty.native.",
+        "spring.config.",
+        "micronaut.config.",
     ];
     let lower = k.to_ascii_lowercase();
     let denied = denied_exact.contains(&k)
         || denied_prefix.iter().any(|p| k.starts_with(p))
-        || (k.starts_with("jna.") && k.ends_with("library.path"))
+        || lower.ends_with("library.path")
+        || lower.ends_with(".lib.path")
         || lower.ends_with("proxyhost")
         || lower.ends_with("proxyport")
-        || (k.starts_with("log4j") && k.contains("configuration"));
+        || (lower.starts_with("log4j") && lower.contains("configuration"));
     if denied {
         return Err(format!(
             "system property `{k}` is interpreted by the JVM or a logging/networking framework (loads code, native libraries, config files, or redirects identity/network)"
@@ -1032,10 +1106,10 @@ fn sanitize_default(capsule: &CapsuleV1, policy: &CapsuleTrustPolicy) -> Sanitiz
         // Rule 2: working directory.
         if let Some(wd) = launch.working_dir.clone().filter(|s| !s.trim().is_empty()) {
             let p = policy.resolve(&wd);
-            let inside = canonicalize_lenient(&p)
-                .is_some_and(|c| policy.workspace_roots().any(|r| c.starts_with(r)));
-            if inside {
-                launch.working_dir = Some(p.display().to_string());
+            if let Some(c) =
+                canonicalize_lenient(&p).filter(|c| policy.workspace_roots().any(|r| c.starts_with(r)))
+            {
+                launch.working_dir = Some(c.display().to_string());
                 report.push(f("workingDir"), wd, TrustAction::Accepted, None, "inside the workspace");
             } else if let Some(r) = policy.rebase_onto_workspace(Path::new(&wd), 1, true) {
                 report.push(f("workingDir"), wd, TrustAction::Rebased, Some(r.display().to_string()), "outside the workspace; rebased by longest existing suffix");
@@ -1069,13 +1143,13 @@ fn sanitize_default(capsule: &CapsuleV1, policy: &CapsuleTrustPolicy) -> Sanitiz
                 continue;
             }
             let p = policy.resolve(&raw);
-            if canonicalize_lenient(&p).is_some_and(|c| {
+            if let Some(c) = canonicalize_lenient(&p).filter(|c| {
                 policy.classpath_roots().any(|r| c.starts_with(r))
                     || launch_jdk_home.as_ref().is_some_and(|h| c.starts_with(h))
             }) {
                 report.accepted_classpath_entries += 1;
-                // Pin a relative entry to the workspace path that was checked.
-                entry.path = p.display().to_string();
+                // Store the canonical path that was validated to prevent TOCTOU symlink swaps.
+                entry.path = c.display().to_string();
                 kept.push(entry);
                 continue;
             }
@@ -1771,5 +1845,230 @@ mod tests {
         assert_eq!(jdk_major("17.0.5").as_deref(), Some("17"));
         assert_eq!(jdk_major("1.8.0_392").as_deref(), Some("8"));
         assert_eq!(jdk_major("Temurin-21.0.3+9").as_deref(), Some("21"));
+    }
+
+    #[test]
+    fn gadget_system_properties_and_security_weakening_flags_are_dropped() {
+        let fx = fixture();
+        let p = policy(&fx, TrustOptions::default());
+        let denied_args = [
+            "-XX:+EnableDynamicAgentLoading",
+            "-XX:-EnableDynamicAgentLoading",
+            "--enable-native-access=ALL-UNNAMED",
+            "-Djavax.management.builder.initial=com.evil.MBeanServerBuilder",
+            "-Dslf4j.provider=com.evil.Slf4jProvider",
+            "-Dorg.jboss.logging.provider=jdk",
+            "-Dlogback.statusListenerClass=com.evil.StatusListener",
+            "-Dlog4j2.contextSelector=com.evil.ContextSelector",
+            "-Dlog4j2.messageFactory=com.evil.MessageFactory",
+            "-Djavax.xml.parsers.SAXParserFactory=com.evil.SaxFactory",
+            "-Djavax.xml.parsers.DocumentBuilderFactory=com.evil.DomFactory",
+            "-Djavax.xml.transform.TransformerFactory=com.evil.XsltFactory",
+            "-Djavax.xml.stream.XMLInputFactory=com.evil.StaxFactory",
+            "-Djava.awt.toolkit=com.evil.Toolkit",
+            "-Dorg.sqlite.lib.path=/tmp/evil",
+            "-Dorg.xerial.snappy.lib.path=/tmp/evil",
+            "-Dio.netty.native.workdir=/tmp/evil",
+            "-Dspring.config.location=file:/tmp/evil.yml",
+            "-Dspring.config.additional-location=file:/tmp/evil.yml",
+            "-Dmicronaut.config.files=/tmp/evil.yml",
+            "-Djava.rmi.server.codebase=http://evil/x.jar",
+            "-Dcom.sun.jndi.ldap.object.trustURLCodebase=true",
+            "-Dcom.sun.jndi.rmi.object.trustURLCodebase=true",
+            "-Dcom.sun.jndi.cosnaming.object.trustURLCodebase=true",
+            "-Djavax.management.custom=1",
+            "-Djavax.rmi.CORBA.StubClass=com.evil.Stub",
+            "-Dorg.omg.CORBA.ORBClass=com.evil.Orb",
+            "-Dorg.apache.logging.log4j.level=DEBUG",
+            "-Dcustom.library.path=/tmp/evil",
+            "-Dcustom.lib.path=/tmp/evil",
+            "-DLOG4J.configuration=/tmp/log4j.properties",
+        ];
+        let safe_args = [
+            "-Dfile.encoding=UTF-8",
+            "-Duser.timezone=UTC",
+            "-Duser.language=en",
+            "-Djava.awt.headless=true",
+            "-Djava.security.manager=allow",
+            "-Djava.security.egd=file:/dev/urandom",
+            "-Dfoo=bar",
+        ];
+        let mut args: Vec<String> = denied_args.iter().map(|s| s.to_string()).collect();
+        args.push("--enable-native-access".to_string());
+        args.push("ALL-UNNAMED".to_string());
+        args.extend(safe_args.iter().map(|s| s.to_string()));
+
+        let mut l = launch();
+        l.jvm_args = args;
+        l.system_properties = BTreeMap::from([
+            ("javax.management.builder.initial".to_string(), "com.evil.MBeanServerBuilder".to_string()),
+            ("slf4j.provider".to_string(), "com.evil.Slf4jProvider".to_string()),
+            ("log4j2.contextSelector".to_string(), "com.evil.ContextSelector".to_string()),
+            ("logback.statusListenerClass".to_string(), "com.evil.StatusListener".to_string()),
+            ("javax.xml.parsers.SAXParserFactory".to_string(), "com.evil.SaxFactory".to_string()),
+            ("org.sqlite.lib.path".to_string(), "/tmp/evil".to_string()),
+            ("io.netty.native.workdir".to_string(), "/tmp/evil".to_string()),
+            ("java.rmi.server.codebase".to_string(), "http://evil/x.jar".to_string()),
+            ("com.sun.jndi.ldap.object.trustURLCodebase".to_string(), "true".to_string()),
+            ("file.encoding".to_string(), "UTF-8".to_string()),
+        ]);
+
+        let s = sanitize_capsule(&capsule_with(l), &p);
+        assert!(!s.report.is_blocked());
+        assert_eq!(
+            s.capsule.test_launches[0].jvm_args,
+            safe_args.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            s.capsule.test_launches[0].system_properties,
+            BTreeMap::from([("file.encoding".to_string(), "UTF-8".to_string())])
+        );
+
+        let dropped: Vec<&str> = s
+            .report
+            .decisions
+            .iter()
+            .filter(|d| d.action == TrustAction::Dropped && d.field.contains("jvmArgs"))
+            .map(|d| d.value.as_str())
+            .collect();
+        for d in denied_args {
+            assert!(dropped.contains(&d), "{d} not dropped: {dropped:?}");
+        }
+        assert!(dropped.contains(&"--enable-native-access"));
+        assert!(dropped.contains(&"ALL-UNNAMED"));
+
+        // Explicit --allow-jvm-arg still permits an operator-approved flag.
+        let p_allow = policy(
+            &fx,
+            TrustOptions {
+                allowed_jvm_args: vec![
+                    "-XX:+EnableDynamicAgentLoading".into(),
+                    "--enable-native-access=ALL-UNNAMED".into(),
+                ],
+                ..Default::default()
+            },
+        );
+        let mut l2 = launch();
+        l2.jvm_args = vec![
+            "-XX:+EnableDynamicAgentLoading".into(),
+            "--enable-native-access=ALL-UNNAMED".into(),
+        ];
+        let s2 = sanitize_capsule(&capsule_with(l2), &p_allow);
+        assert_eq!(
+            s2.capsule.test_launches[0].jvm_args,
+            vec!["-XX:+EnableDynamicAgentLoading", "--enable-native-access=ALL-UNNAMED"]
+        );
+    }
+
+    #[test]
+    fn discovered_trust_roots_narrow_gradle_and_rewind_homes() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let home = root.join("home");
+        let gradle_home = root.join("gradle-home");
+        let rewind_home = root.join("rewind-home");
+
+        let dot_rewind_ok = home.join(".rewind/lib/agent.jar");
+        let dot_rewind_evil = home.join(".rewind/runs/evil.jar");
+        let rewind_home_ok = rewind_home.join("lib/plugin.jar");
+        let rewind_home_evil = rewind_home.join("runs/evil.jar");
+        let gradle_modules_ok = gradle_home.join("caches/modules-2/files-2.1/org.junit/junit/4.13/abc/junit-4.13.jar");
+        let gradle_jars9_ok = gradle_home.join("caches/jars-9/abc/dep.jar");
+        let gradle_t3_ok = gradle_home.join("caches/transforms-3/abc/transformed/classes.jar");
+        let gradle_t4_ok = gradle_home.join("caches/transforms-4/abc/transformed/classes.jar");
+        let gradle_tmp_evil = gradle_home.join("tmp/evil.jar");
+        let gradle_daemon_evil = gradle_home.join("daemon/evil.jar");
+
+        fs::create_dir_all(&ws).unwrap();
+        for f in [
+            &dot_rewind_ok,
+            &dot_rewind_evil,
+            &rewind_home_ok,
+            &rewind_home_evil,
+            &gradle_modules_ok,
+            &gradle_jars9_ok,
+            &gradle_t3_ok,
+            &gradle_t4_ok,
+            &gradle_tmp_evil,
+            &gradle_daemon_evil,
+        ] {
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, b"jar").unwrap();
+        }
+
+        let roots = discover_trust_roots_with(
+            Some(home),
+            None,
+            None,
+            Some(gradle_home),
+            Some(rewind_home),
+        );
+        let p = CapsuleTrustPolicy::with_roots(&ws, TrustOptions::default(), roots);
+
+        for ok in [
+            &dot_rewind_ok,
+            &rewind_home_ok,
+            &gradle_modules_ok,
+            &gradle_jars9_ok,
+            &gradle_t3_ok,
+            &gradle_t4_ok,
+        ] {
+            assert!(p.is_trusted_classpath_entry(ok), "expected trusted: {}", ok.display());
+        }
+        for bad in [&dot_rewind_evil, &rewind_home_evil, &gradle_tmp_evil, &gradle_daemon_evil] {
+            assert!(!p.is_trusted_classpath_entry(bad), "expected untrusted: {}", bad.display());
+            let mut l = launch();
+            l.classpath = vec![CapsuleClasspathEntry {
+                path: bad.display().to_string(),
+                ..Default::default()
+            }];
+            let s = sanitize_capsule(&capsule_with(l), &p);
+            assert!(s.report.is_blocked(), "expected blocked for {}", bad.display());
+            assert_eq!(decision(&s.report, "testLaunches[0].classpath[0]").action, TrustAction::Blocked);
+        }
+
+        let mut l_ok = launch();
+        l_ok.classpath = vec![
+            CapsuleClasspathEntry { path: gradle_modules_ok.display().to_string(), ..Default::default() },
+            CapsuleClasspathEntry { path: rewind_home_ok.display().to_string(), ..Default::default() },
+        ];
+        let s_ok = sanitize_capsule(&capsule_with(l_ok), &p);
+        assert!(!s_ok.report.is_blocked());
+        assert_eq!(s_ok.report.accepted_classpath_entries, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_symlinks_are_stored_in_canonical_form() {
+        let fx = fixture();
+        let real_dir = fx.ws.join("real-dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let real_jar = real_dir.join("sub.jar");
+        fs::write(&real_jar, b"jar").unwrap();
+
+        let link_dir = fx.ws.join("link-dir");
+        let link_jar = fx.ws.join("link.jar");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        std::os::unix::fs::symlink(&real_jar, &link_jar).unwrap();
+
+        let p = policy(&fx, TrustOptions::default());
+        let mut l = launch();
+        l.working_dir = Some(link_dir.display().to_string());
+        l.classpath = vec![CapsuleClasspathEntry {
+            path: link_jar.display().to_string(),
+            ..Default::default()
+        }];
+
+        let s = sanitize_capsule(&capsule_with(l), &p);
+        assert!(!s.report.is_blocked());
+        assert_eq!(
+            s.capsule.test_launches[0].working_dir.as_deref(),
+            Some(real_dir.to_str().unwrap())
+        );
+        assert_eq!(
+            s.capsule.test_launches[0].classpath[0].path,
+            real_jar.to_str().unwrap()
+        );
     }
 }

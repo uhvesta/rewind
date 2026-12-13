@@ -36,14 +36,19 @@ if [[ -n "$JAVA_BIN_RLOC" ]]; then
 fi
 
 CLASSPATH=""
-for jar_rpath in %%CLASSPATH_RLOCATIONS%%; do
-  jar_abs="$(resolve_runfile "$jar_rpath")"
-  if [[ -z "$CLASSPATH" ]]; then
-    CLASSPATH="$jar_abs"
-  else
-    CLASSPATH="$CLASSPATH:$jar_abs"
-  fi
-done
+classpath_rlocs=(%%CLASSPATH_RLOCATIONS%%)
+if (( ${#classpath_rlocs[@]} > 0 )); then
+  for jar_rpath in "${classpath_rlocs[@]}"; do
+    if [[ -n "$jar_rpath" ]]; then
+      jar_abs="$(resolve_runfile "$jar_rpath")"
+      if [[ -z "$CLASSPATH" ]]; then
+        CLASSPATH="$jar_abs"
+      else
+        CLASSPATH="$CLASSPATH:$jar_abs"
+      fi
+    fi
+  done
+fi
 
 base_seed="${REWIND_SEED:-%%SEED%%}"
 total_seeds="%%SEEDS%%"
@@ -53,6 +58,14 @@ max_steps="%%MAX_STEPS%%"
 timeout_virtual="%%TIMEOUT_VIRTUAL%%"
 keep_passing="%%KEEP_PASSING%%"
 target="%%TARGET%%"
+test_filter="${TESTBRIDGE_TEST_ONLY:-${TEST_BRIDGE_TEST_ONLY:-}}"
+if [[ -n "$test_filter" && "%%JUNIT%%" == "true" ]]; then
+  if [[ "$test_filter" == *"#"* || "$test_filter" == *"."* ]]; then
+    target="$test_filter"
+  elif [[ "$target" != *"#"* ]]; then
+    target="${target}#${test_filter}"
+  fi
+fi
 
 run_number="${TEST_RUN_NUMBER:-1}"
 if [[ -z "$run_number" || "$run_number" -lt 1 ]]; then
@@ -90,13 +103,7 @@ if (( effective_seeds <= 0 )); then
   exit 0
 fi
 
-if [[ -n "${TEST_UNDECLARED_OUTPUTS_DIR:-}" ]]; then
-  store_dir="$TEST_UNDECLARED_OUTPUTS_DIR/rewind/runs"
-elif [[ -n "${REWIND_STORE_DIR:-}" ]]; then
-  store_dir="$REWIND_STORE_DIR"
-else
-  store_dir="${TEST_TMPDIR:-${TMPDIR:-/tmp}}/rewind-runs"
-fi
+store_dir="${REWIND_STORE_DIR:-${TEST_TMPDIR:-${TMPDIR:-/tmp}}/rewind-runs}"
 mkdir -p "$store_dir"
 
 cmd=(
@@ -121,9 +128,14 @@ if [[ "%%JUNIT%%" == "true" ]]; then
   cmd+=(--junit)
 fi
 
-for jarg in %%JVM_ARGS%%; do
-  cmd+=(--jvm-arg "$jarg")
-done
+jvm_args=(%%JVM_ARGS%%)
+if (( ${#jvm_args[@]} > 0 )); then
+  for jarg in "${jvm_args[@]}"; do
+    if [[ -n "$jarg" ]]; then
+      cmd+=("--jvm-arg=$jarg")
+    fi
+  done
+fi
 
 if [[ -n "${XML_OUTPUT_FILE:-}" ]]; then
   mkdir -p "$(dirname "$XML_OUTPUT_FILE")"
@@ -132,4 +144,15 @@ fi
 
 cmd+=("$target")
 
-exec "${cmd[@]}" "$@"
+rc=0
+"${cmd[@]}" "$@" || rc=$?
+
+if (( rc != 0 )) && [[ -n "${TEST_UNDECLARED_OUTPUTS_DIR:-}" && -d "$store_dir" ]]; then
+  dest_runs="$TEST_UNDECLARED_OUTPUTS_DIR/rewind/runs"
+  if [[ "$store_dir" != "$dest_runs" ]]; then
+    mkdir -p "$dest_runs"
+    cp -R "$store_dir/." "$dest_runs/"
+  fi
+fi
+
+exit "$rc"

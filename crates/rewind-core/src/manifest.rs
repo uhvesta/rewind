@@ -238,6 +238,13 @@ pub struct InputManifest {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub capabilities: BTreeMap<String, String>,
+    #[serde(
+        default,
+        rename = "classesLoaded",
+        alias = "classes_loaded",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub classes_loaded: Vec<String>,
 }
 
 impl Default for InputManifest {
@@ -253,6 +260,7 @@ impl Default for InputManifest {
             subprocesses: BTreeSet::new(),
             modules_loaded: BTreeMap::new(),
             capabilities: BTreeMap::new(),
+            classes_loaded: Vec::new(),
         }
     }
 }
@@ -819,5 +827,34 @@ mod tests {
             diff.capabilities.only_in_b.get("fs:outside_project"),
             Some(&"true".to_string())
         );
+    }
+
+    #[test]
+    fn classes_loaded_camel_and_snake_case_roundtrip() {
+        let java_json = r#"{
+            "schemaVersion": "rewind-manifest/v1",
+            "classesLoaded": ["com.example.App", "com.example.Service"]
+        }"#;
+        let parsed: InputManifest = serde_json::from_str(java_json).unwrap();
+        assert_eq!(
+            parsed.classes_loaded,
+            vec!["com.example.App".to_string(), "com.example.Service".to_string()]
+        );
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            serialized["classesLoaded"],
+            serde_json::json!(["com.example.App", "com.example.Service"])
+        );
+        assert!(serialized.get("classes_loaded").is_none());
+
+        let snake_json = r#"{"classes_loaded":["org.example.Helper"]}"#;
+        let parsed_snake: InputManifest = serde_json::from_str(snake_json).unwrap();
+        assert_eq!(
+            parsed_snake.classes_loaded,
+            vec!["org.example.Helper".to_string()]
+        );
+
+        let empty_serialized = serde_json::to_value(&InputManifest::new()).unwrap();
+        assert!(empty_serialized.get("classesLoaded").is_none());
     }
 }

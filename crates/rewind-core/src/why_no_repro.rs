@@ -19,6 +19,8 @@ use std::path::Path;
 #[serde(rename_all = "camelCase", from = "SnapshotFields")]
 pub struct CapsuleSnapshot {
     pub jdk_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_version: Option<String>,
     pub classpath_hash: Option<String>,
     pub os: Option<String>,
     pub cpu_count: Option<u32>,
@@ -36,6 +38,13 @@ struct SnapshotFields {
         alias = "runtime_version"
     )]
     jdk_version: Option<String>,
+    #[serde(
+        default,
+        alias = "python_version",
+        alias = "pyVersion",
+        alias = "py_version"
+    )]
+    python_version: Option<String>,
     #[serde(
         default,
         alias = "classpath_hash",
@@ -65,6 +74,7 @@ impl From<SnapshotFields> for CapsuleSnapshot {
         let launch = fields.test_launches.first().unwrap_or(&serde_json::Value::Null);
         let mut snapshot = Self {
             jdk_version: env.jdk_version.or(fields.jdk_version),
+            python_version: env.python_version.or(fields.python_version),
             os: env.os.or(fields.os),
             cpu_count: env.available_processors.or(env.cpu_count)
                 .or(fields.available_processors).or(fields.cpu_count),
@@ -73,6 +83,9 @@ impl From<SnapshotFields> for CapsuleSnapshot {
         snapshot.jdk_version = snapshot
             .jdk_version
             .or_else(|| launch["jdkVersion"].as_str().map(str::to_owned));
+        snapshot.python_version = snapshot
+            .python_version
+            .or_else(|| launch["pythonVersion"].as_str().map(str::to_owned));
         snapshot.classpath_hash = launch["inputsHash"]
             .as_str()
             .or_else(|| launch["classpathHash"].as_str())
@@ -121,8 +134,9 @@ impl CapsuleSnapshot {
         }
     }
 
-    /// Environment recorded in an imported `capsule-v2` anchor (`java.version`, `os.name`, and a
-    /// processor count from its sys-prop/env table when present). No classpath is recorded.
+    /// Environment recorded in an imported `capsule-v2` anchor (`java.version` / `python.version`,
+    /// `os.name` / `sys.platform`, and a processor count from its sys-prop/env table when present).
+    /// No classpath is recorded.
     pub fn from_capsule_v2(cap: &crate::capsule_v2::CapsuleV2) -> Self {
         let table = &cap.env_file_table;
         let prop = |keys: &[&str]| {
@@ -137,8 +151,9 @@ impl CapsuleSnapshot {
         };
         Self {
             jdk_version: prop(&["java.version", "java.runtime.version"]),
+            python_version: prop(&["python.version"]),
             classpath_hash: None,
-            os: prop(&["os.name"]),
+            os: prop(&["os.name", "sys.platform"]),
             cpu_count: prop(&["rewind.availableProcessors", "availableProcessors", "NUMBER_OF_PROCESSORS"])
                 .and_then(|v| v.parse().ok()),
         }
@@ -228,6 +243,10 @@ pub struct EnvironmentMatchDiagnostic {
     pub capsule_provided: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<crate::schema::RuntimeKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_version: Option<String>,
     pub jdk_version: String,
     pub classpath_hash: String,
     pub os: String,
@@ -237,6 +256,23 @@ pub struct EnvironmentMatchDiagnostic {
     /// Capsule fields that could not be compared because the capsule does not record them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_recorded_in_capsule: Vec<String>,
+}
+
+impl EnvironmentMatchDiagnostic {
+    fn is_python(&self) -> bool {
+        self.runtime == Some(crate::schema::RuntimeKind::Python) || self.python_version.is_some()
+    }
+
+    fn runtime_version_label(&self) -> String {
+        if self.is_python() {
+            format!(
+                "python={}",
+                self.python_version.as_deref().unwrap_or("unknown")
+            )
+        } else {
+            format!("jdk={}", self.jdk_version)
+        }
+    }
 }
 
 /// Diagnostic 7: schedule diversity, valid runs, and 95% confidence bound.
@@ -357,11 +393,18 @@ impl WhyNoReproReport {
         }
 
         if let Some(ref ft) = self.fault_telemetry {
-            if ft.configured && !ft.target_call_reached {
-                lines.push(format!(
-                    "warning: fault injection configured but targeted client call was never reached (faultMatched={} faultInjected={}); check fault rule authority/path or verify client invocation",
-                    ft.fault_matched, ft.fault_injected
-                ));
+            if ft.configured && (!ft.target_call_reached || !ft.fault_matched || !ft.fault_injected) {
+                if !ft.target_call_reached {
+                    lines.push(format!(
+                        "warning: fault injection configured but targeted client call was never reached (faultMatched={} faultInjected={}); check fault rule authority/path or verify client invocation",
+                        ft.fault_matched, ft.fault_injected
+                    ));
+                } else {
+                    lines.push(format!(
+                        "warning: fault injection configured and targeted client call reached, but fault was not matched/injected (faultMatched={} faultInjected={}); check fault rule matcher/method/probability",
+                        ft.fault_matched, ft.fault_injected
+                    ));
+                }
             }
         }
 
@@ -372,11 +415,14 @@ impl WhyNoReproReport {
                     self.environment.mismatches.join("; ")
                 ));
             } else if self.environment.matched.is_none() {
-                lines.push("capsule: not compared (jdk, classpath, os, cpus not recorded in capsule)".to_string());
+                let rt_key = if self.environment.is_python() { "python" } else { "jdk" };
+                lines.push(format!(
+                    "capsule: not compared ({rt_key}, classpath, os, cpus not recorded in capsule)"
+                ));
             } else {
                 lines.push(format!(
-                    "capsule: matched (jdk={} os={} cpus={})",
-                    self.environment.jdk_version,
+                    "capsule: matched ({} os={} cpus={})",
+                    self.environment.runtime_version_label(),
                     self.environment.os,
                     self.environment.cpu_count
                 ));
@@ -1009,7 +1055,12 @@ pub fn build_why_no_repro_from_batch(
         virtual_time_ns: max_virtual_time_ns,
     };
 
-    let jdk_version = records
+    let is_python = records
+        .iter()
+        .any(|r| r.runtime == crate::schema::RuntimeKind::Python)
+        || (records.is_empty()
+            && capsule.is_some_and(|c| c.python_version.is_some() && c.jdk_version.is_none()));
+    let runtime_version = records
         .iter()
         .map(|r| r.runtime_version.trim())
         .find(|s| !s.is_empty())
@@ -1031,12 +1082,26 @@ pub fn build_why_no_repro_from_batch(
     let mut mismatches = Vec::new();
     let mut not_recorded_in_capsule: Vec<String> = Vec::new();
     let (capsule_provided, matched) = if let Some(cap) = capsule {
-        if let Some(ref cap_jdk) = cap.jdk_version {
-            if !cap_jdk.trim().is_empty() && cap_jdk.trim() != jdk_version {
+        if is_python {
+            if cap.jdk_version.is_some() && cap.python_version.is_none() {
+                mismatches.push("runtime: capsule=jvm current=python".to_string());
+            } else if let Some(ref cap_py) = cap.python_version {
+                if !cap_py.trim().is_empty() && cap_py.trim() != runtime_version {
+                    mismatches.push(format!(
+                        "pythonVersion: capsule={} current={}",
+                        cap_py.trim(),
+                        runtime_version
+                    ));
+                }
+            }
+        } else if cap.python_version.is_some() && cap.jdk_version.is_none() {
+            mismatches.push("runtime: capsule=python current=jvm".to_string());
+        } else if let Some(ref cap_jdk) = cap.jdk_version {
+            if !cap_jdk.trim().is_empty() && cap_jdk.trim() != runtime_version {
                 mismatches.push(format!(
                     "jdkVersion: capsule={} current={}",
                     cap_jdk.trim(),
-                    jdk_version
+                    runtime_version
                 ));
             }
         }
@@ -1064,8 +1129,13 @@ pub fn build_why_no_repro_from_batch(
             }
         }
         let recorded = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let rt_pair = if is_python {
+            ("pythonVersion", recorded(&cap.python_version))
+        } else {
+            ("jdkVersion", recorded(&cap.jdk_version))
+        };
         for (name, present) in [
-            ("jdkVersion", recorded(&cap.jdk_version)),
+            rt_pair,
             ("classpathHash", recorded(&cap.classpath_hash)),
             ("os", recorded(&cap.os)),
             ("cpuCount", cap.cpu_count.is_some_and(|c| c > 0)),
@@ -1075,15 +1145,29 @@ pub fn build_why_no_repro_from_batch(
             }
         }
         // Nothing comparable recorded: "matched" would be a claim nothing supports.
-        (true, (not_recorded_in_capsule.len() < 4).then_some(mismatches.is_empty()))
+        (
+            true,
+            (!mismatches.is_empty() || not_recorded_in_capsule.len() < 4)
+                .then_some(mismatches.is_empty()),
+        )
     } else {
         (false, None)
     };
 
+    let runtime = records
+        .first()
+        .map(|r| r.runtime)
+        .or_else(|| is_python.then_some(crate::schema::RuntimeKind::Python));
     let environment = EnvironmentMatchDiagnostic {
         capsule_provided,
         matched,
-        jdk_version,
+        runtime,
+        python_version: is_python.then(|| runtime_version.clone()),
+        jdk_version: if is_python {
+            "n/a".to_string()
+        } else {
+            runtime_version
+        },
         classpath_hash,
         os,
         cpu_count,
@@ -1240,9 +1324,9 @@ pub fn build_why_no_repro_from_batch(
             label: "Environment match".to_string(),
             summary: if environment.capsule_provided {
                 let mut s = format!(
-                    "capsuleMatched={}, jdk={}, os={}, cpus={}, mismatches={}",
+                    "capsuleMatched={}, {}, os={}, cpus={}, mismatches={}",
                     environment.matched.map_or("not_compared".to_string(), |m| m.to_string()),
-                    environment.jdk_version,
+                    environment.runtime_version_label(),
                     environment.os,
                     environment.cpu_count,
                     environment.mismatches.len()
@@ -1256,8 +1340,8 @@ pub fn build_why_no_repro_from_batch(
                 s
             } else {
                 format!(
-                    "no capsule provided; jdk={}, os={}, cpus={}",
-                    environment.jdk_version, environment.os, environment.cpu_count
+                    "no capsule provided; {}, os={}, cpus={}",
+                    environment.runtime_version_label(), environment.os, environment.cpu_count
                 )
             },
             next: line6_next,
@@ -1281,9 +1365,14 @@ pub fn build_why_no_repro_from_batch(
 
     if let Some(ref ft) = fault_telemetry {
         if ft.configured {
-            let summary = if ft.target_call_reached {
+            let summary = if !ft.target_call_reached {
                 format!(
-                    "targetCallReached={}, faultMatched={}, faultInjected={}, matchedRules={}, observedCalls={}",
+                    "WARNING: targeted client call was never reached (targetCallReached={}, faultMatched={}, faultInjected={}); check fault rule authority/path or verify client invocation",
+                    ft.target_call_reached, ft.fault_matched, ft.fault_injected
+                )
+            } else if !ft.fault_matched || !ft.fault_injected {
+                format!(
+                    "WARNING: targeted client call reached, but fault was not matched/injected (targetCallReached={}, faultMatched={}, faultInjected={}, matchedRules={}, observedCalls={}); check fault rule matcher/method/probability",
                     ft.target_call_reached,
                     ft.fault_matched,
                     ft.fault_injected,
@@ -1292,11 +1381,15 @@ pub fn build_why_no_repro_from_batch(
                 )
             } else {
                 format!(
-                    "WARNING: targeted client call was never reached (targetCallReached={}, faultMatched={}, faultInjected={}); check fault rule authority/path or verify client invocation",
-                    ft.target_call_reached, ft.fault_matched, ft.fault_injected
+                    "targetCallReached={}, faultMatched={}, faultInjected={}, matchedRules={}, observedCalls={}",
+                    ft.target_call_reached,
+                    ft.fault_matched,
+                    ft.fault_injected,
+                    ft.matched_rules.len(),
+                    ft.observed_calls.len()
                 )
             };
-            let next = if !ft.target_call_reached {
+            let next = if !ft.target_call_reached || !ft.fault_matched || !ft.fault_injected {
                 format!("rewind triage -- {target}")
             } else {
                 format!("rewind check --all-deterministic --seeds 200 -- {target}")
@@ -1378,7 +1471,7 @@ pub fn build_why_no_repro_from_batch(
     }
     if fault_telemetry
         .as_ref()
-        .is_some_and(|ft| ft.configured && !ft.target_call_reached)
+        .is_some_and(|ft| ft.configured && (!ft.target_call_reached || !ft.fault_matched || !ft.fault_injected))
     {
         if let Some(ft_diag) = diagnostics.iter().find(|d| d.key == "fault_telemetry") {
             push_unique(&mut next_commands, ft_diag.next.clone());
@@ -1422,14 +1515,18 @@ pub fn build_why_no_repro_from_batch(
     } else if target_executed.status == "partial" {
         issues.push("only target start was observed without verified execution steps".to_string());
     }
-    if fault_telemetry
-        .as_ref()
-        .is_some_and(|ft| ft.configured && !ft.target_call_reached)
-    {
-        issues.push(
-            "fault injection configured but targeted client call was never reached; check fault rule authority/path or verify client invocation"
-                .to_string(),
-        );
+    if let Some(ref ft) = fault_telemetry {
+        if ft.configured && !ft.target_call_reached {
+            issues.push(
+                "fault injection configured but targeted client call was never reached; check fault rule authority/path or verify client invocation"
+                    .to_string(),
+            );
+        } else if ft.configured && (!ft.fault_matched || !ft.fault_injected) {
+            issues.push(
+                "fault injection configured and targeted client call reached, but fault was not matched/injected; check fault rule matcher/method/probability"
+                    .to_string(),
+            );
+        }
     }
     if threads.unmanaged_or_ignored > 0 {
         issues.push(format!(
@@ -1836,6 +1933,7 @@ mod tests {
 
         let matching_capsule = CapsuleSnapshot {
             jdk_version: Some("21.0.5".to_string()),
+            python_version: None,
             classpath_hash: Some("sha256:inputs01".to_string()),
             os: Some(std::env::consts::OS.to_string()),
             cpu_count: Some(DEFAULT_VIRTUAL_CPUS),
@@ -2425,5 +2523,112 @@ mod tests {
         rec.runtime = crate::schema::RuntimeKind::Python;
         let py = build_why_no_repro_for_run(&store, &rec, None);
         assert!(py.diagnostics[1].next.contains("--fail-on-unmanaged --preempt-on line"));
+    }
+
+    #[test]
+    fn why_no_repro_python_capsule_v2_reads_python_version_sys_platform_and_formats_python_label() {
+        use crate::capsule_v2::CapsuleV2;
+
+        let dir = tempdir().unwrap();
+        let mut v2 = CapsuleV2::default();
+        v2.failure_anchor.target_id = "tests/test_race.py::test_counter".into();
+        v2.env_file_table
+            .sys_props
+            .insert("python.version".into(), "3.12.4".into());
+        v2.env_file_table
+            .sys_props
+            .insert("sys.platform".into(), "linux".into());
+        let v2_path = dir.path().join("py-cap.bin");
+        fs::write(&v2_path, v2.encode_binary()).unwrap();
+
+        let snap = CapsuleSnapshot::read_from_file(&v2_path).unwrap();
+        assert_eq!(snap.python_version.as_deref(), Some("3.12.4"));
+        assert_eq!(snap.jdk_version, None);
+        assert_eq!(snap.os.as_deref(), Some("linux"));
+
+        let store = RunStore::new(dir.path().join("runs"));
+        let mut rec = make_record("py_run_01", 1, RunStatus::Pass, 5, "sha256:py");
+        rec.runtime = crate::schema::RuntimeKind::Python;
+        rec.runtime_version = "3.13.18".to_string();
+        rec.target = "tests/test_race.py::test_counter".to_string();
+        write_run_with_artifacts(&store, &rec, &[], None);
+
+        // Version skew reports pythonVersion (never jdkVersion) and formats python=...
+        let report = build_why_no_repro_for_run(&store, &rec, Some(&snap));
+        assert_eq!(report.environment.matched, Some(false));
+        assert!(
+            report
+                .environment
+                .mismatches
+                .iter()
+                .any(|m| m == "pythonVersion: capsule=3.12.4 current=3.13.18"),
+            "mismatches={:?}",
+            report.environment.mismatches
+        );
+        assert!(!report.environment.mismatches.iter().any(|m| m.contains("jdkVersion")));
+        let env_diag = report
+            .diagnostics
+            .iter()
+            .find(|d| d.key == "environment")
+            .unwrap();
+        assert!(env_diag.summary.contains("python=3.13.18"), "{}", env_diag.summary);
+        assert!(!env_diag.summary.contains("jdk="), "{}", env_diag.summary);
+
+        // Matching Python capsule formats `capsule: matched (python=3.13.18 ...)`
+        let matching_py = CapsuleSnapshot {
+            python_version: Some("3.13.18".to_string()),
+            os: Some(std::env::consts::OS.to_string()),
+            ..Default::default()
+        };
+        let matched_report = build_why_no_repro_for_run(&store, &rec, Some(&matching_py));
+        assert_eq!(matched_report.environment.matched, Some(true));
+        let footer = matched_report.render_control_footer().join("\n");
+        assert!(footer.contains("python=3.13.18"), "{footer}");
+        assert!(!footer.contains("jdk="), "{footer}");
+
+        // Cross-runtime comparison (JVM capsule vs Python runs) reports runtime mismatch, never jdkVersion skew.
+        let jvm_cap = CapsuleSnapshot {
+            jdk_version: Some("17.0.9".to_string()),
+            ..Default::default()
+        };
+        let cross = build_why_no_repro_for_run(&store, &rec, Some(&jvm_cap));
+        assert_eq!(cross.environment.matched, Some(false));
+        assert!(cross
+            .environment
+            .mismatches
+            .iter()
+            .any(|m| m == "runtime: capsule=jvm current=python"));
+        assert!(!cross.environment.mismatches.iter().any(|m| m.contains("jdkVersion")));
+    }
+
+    #[test]
+    fn why_no_repro_diagnoses_unmatched_or_uninjected_fault_telemetry() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let mut rec = make_record("ft_unmatched_01", 1, RunStatus::Pass, 4, "sha256:ft2");
+        rec.target_reached = Some(true);
+        rec.target_entry = Some(true);
+        rec.valid_completion = Some(true);
+        rec.fault_telemetry = Some(FaultTelemetry {
+            configured: true,
+            target_call_reached: true,
+            fault_matched: false,
+            fault_injected: false,
+            matched_rules: Vec::new(),
+            observed_calls: vec!["http://api.local/orders".to_string()],
+            ..Default::default()
+        });
+        write_run_with_artifacts(&store, &rec, &[], None);
+
+        let report = build_why_no_repro_for_run(&store, &rec, None);
+        let ft_diag = report
+            .diagnostics
+            .iter()
+            .find(|d| d.key == "fault_telemetry")
+            .unwrap();
+        assert!(ft_diag.summary.contains("not matched/injected"), "{}", ft_diag.summary);
+        let footer = report.render_control_footer().join("\n");
+        assert!(footer.contains("not matched/injected"), "{footer}");
+        assert!(report.summary.contains("not matched/injected"), "{}", report.summary);
     }
 }

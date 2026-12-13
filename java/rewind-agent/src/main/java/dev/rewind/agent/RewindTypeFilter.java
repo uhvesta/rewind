@@ -3,9 +3,12 @@ package dev.rewind.agent;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.CodeSource;
@@ -370,14 +373,26 @@ final class RewindTypeFilter {
         }
         if (in != null) {
             try (InputStream stream = in) {
-                ClassReader reader = new ClassReader(stream);
-                TypeInfo info = new TypeInfo(
-                        reader.getSuperName(),
-                        reader.getInterfaces(),
-                        (reader.getAccess() & Opcodes.ACC_INTERFACE) != 0
-                );
-                cache.put(internalName, info);
-                return info;
+                byte[] bytes = readAllBytesJava8(stream);
+                TypeInfo info;
+                if (dev.rewind.rt.RewindInstrumentationCoverage.unsupportedClassVersionReason(bytes) != null) {
+                    info = parseRawClassHeader(bytes);
+                } else {
+                    try {
+                        ClassReader reader = new ClassReader(bytes);
+                        info = new TypeInfo(
+                                reader.getSuperName(),
+                                reader.getInterfaces(),
+                                (reader.getAccess() & Opcodes.ACC_INTERFACE) != 0
+                        );
+                    } catch (IllegalArgumentException e) {
+                        info = parseRawClassHeader(bytes);
+                    }
+                }
+                if (info != null) {
+                    cache.put(internalName, info);
+                    return info;
+                }
             } catch (Throwable ignored) {
                 // Fall through to bootstrap fallback if eligible
             }
@@ -393,6 +408,136 @@ final class RewindTypeFilter {
             }
         }
         return null;
+    }
+
+    private static byte[] readAllBytesJava8(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) >= 0) {
+            if (n > 0) {
+                out.write(buf, 0, n);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private static int u2(byte[] bytes, int off) {
+        return ((bytes[off] & 0xFF) << 8) | (bytes[off + 1] & 0xFF);
+    }
+
+    private static String resolveClassName(int cpIndex, int[] classNameIdx, String[] utf8) {
+        if (cpIndex <= 0 || cpIndex >= classNameIdx.length) {
+            return null;
+        }
+        int nameIdx = classNameIdx[cpIndex];
+        if (nameIdx <= 0 || nameIdx >= utf8.length) {
+            return null;
+        }
+        return utf8[nameIdx];
+    }
+
+    static TypeInfo parseRawClassHeader(byte[] bytes) {
+        if (bytes == null || bytes.length < 16
+                || (bytes[0] & 0xFF) != 0xCA || (bytes[1] & 0xFF) != 0xFE
+                || (bytes[2] & 0xFF) != 0xBA || (bytes[3] & 0xFF) != 0xBE) {
+            return null;
+        }
+        int cpCount = u2(bytes, 8);
+        if (cpCount < 1) {
+            return null;
+        }
+        String[] utf8 = new String[cpCount];
+        int[] classNameIdx = new int[cpCount];
+        int off = 10;
+        for (int i = 1; i < cpCount; i++) {
+            if (off >= bytes.length) {
+                return null;
+            }
+            int tag = bytes[off++] & 0xFF;
+            switch (tag) {
+                case 1: {
+                    if (off + 2 > bytes.length) {
+                        return null;
+                    }
+                    int len = u2(bytes, off);
+                    off += 2;
+                    if (off + len > bytes.length) {
+                        return null;
+                    }
+                    utf8[i] = new String(bytes, off, len, StandardCharsets.UTF_8);
+                    off += len;
+                    break;
+                }
+                case 3:
+                case 4:
+                case 9:
+                case 10:
+                case 11:
+                case 12:
+                case 17:
+                case 18:
+                    if (off + 4 > bytes.length) {
+                        return null;
+                    }
+                    off += 4;
+                    break;
+                case 5:
+                case 6:
+                    if (off + 8 > bytes.length) {
+                        return null;
+                    }
+                    off += 8;
+                    i++;
+                    break;
+                case 7:
+                    if (off + 2 > bytes.length) {
+                        return null;
+                    }
+                    classNameIdx[i] = u2(bytes, off);
+                    off += 2;
+                    break;
+                case 8:
+                case 16:
+                case 19:
+                case 20:
+                    if (off + 2 > bytes.length) {
+                        return null;
+                    }
+                    off += 2;
+                    break;
+                case 15:
+                    if (off + 3 > bytes.length) {
+                        return null;
+                    }
+                    off += 3;
+                    break;
+                default:
+                    return null;
+            }
+        }
+        if (off + 8 > bytes.length) {
+            return null;
+        }
+        int accessFlags = u2(bytes, off);
+        int thisClass = u2(bytes, off + 2);
+        int superClass = u2(bytes, off + 4);
+        int ifaceCount = u2(bytes, off + 6);
+        off += 8;
+        if (thisClass < 0 || off + ifaceCount * 2 > bytes.length) {
+            return null;
+        }
+        String superName = superClass == 0 ? null : resolveClassName(superClass, classNameIdx, utf8);
+        List<String> ifaces = new ArrayList<String>(ifaceCount);
+        for (int i = 0; i < ifaceCount; i++) {
+            String iface = resolveClassName(u2(bytes, off), classNameIdx, utf8);
+            off += 2;
+            if (iface != null) {
+                ifaces.add(iface);
+            }
+        }
+        String[] interfaces = ifaces.toArray(new String[ifaces.size()]);
+        return new TypeInfo(superName, interfaces, (accessFlags & Opcodes.ACC_INTERFACE) != 0);
     }
 
     static TypeInfo readBootstrapTypeInfo(String internalName) {

@@ -1527,7 +1527,7 @@ class RewindMonitor:
                 ):
                     return _MONITORING_DISABLE
 
-        if not self._has_peers() and not gc_chaos:
+        if not self._has_thread_peers() and not gc_chaos:
             sched._progress_counter += 1
             return None
 
@@ -1585,6 +1585,23 @@ class RewindMonitor:
         if sched_lock is not None and sched_lock.owner_tid == ident:
             return None
 
+        os_to_managed = self._os_to_managed
+        if os_to_managed is not None:
+            if ident not in os_to_managed:
+                self._report_unmanaged_and_abort(
+                    ident,
+                    code.co_filename,
+                    self._offset_to_line(code, instruction_offset),
+                    code.co_name,
+                )
+        elif not sched.is_managed_os_thread(ident):
+            self._report_unmanaged_and_abort(
+                ident,
+                code.co_filename,
+                self._offset_to_line(code, instruction_offset),
+                code.co_name,
+            )
+
         race_active = sched.detect_races or getattr(sched, "detect_check_then_act", False)
         preempt_on = self.preempt_on
         if preempt_on == "line" or self.granularity == "sync":
@@ -1603,23 +1620,6 @@ class RewindMonitor:
                 return None
             has_mem_op = self._record_race_instruction(ident, code, instruction_offset, frame)
             return None if has_mem_op else _MONITORING_DISABLE
-
-        os_to_managed = self._os_to_managed
-        if os_to_managed is not None:
-            if ident not in os_to_managed:
-                self._report_unmanaged_and_abort(
-                    ident,
-                    code.co_filename,
-                    self._offset_to_line(code, instruction_offset),
-                    code.co_name,
-                )
-        elif not sched.is_managed_os_thread(ident):
-            self._report_unmanaged_and_abort(
-                ident,
-                code.co_filename,
-                self._offset_to_line(code, instruction_offset),
-                code.co_name,
-            )
 
         gc_chaos = sched.gc_chaos
         conflict_sites = self._conflict_sites()
@@ -1649,7 +1649,7 @@ class RewindMonitor:
                         self._record_race_instruction(ident, code, instruction_offset, frame)
             if not is_shared and not is_conflict and not is_surgical and not gc_chaos:
                 return None if has_race_op else _MONITORING_DISABLE
-            if not self._has_peers() and not gc_chaos:
+            if not self._has_thread_peers() and not gc_chaos:
                 sched._progress_counter += 1
                 return None
             is_rmw = (instruction_offset in self._code_rmw_commits_for(code)) or (
@@ -1689,7 +1689,7 @@ class RewindMonitor:
             if frame is not None:
                 self._record_race_instruction(ident, code, instruction_offset, frame)
 
-        if not self._has_peers() and not gc_chaos:
+        if not self._has_thread_peers() and not gc_chaos:
             sched._progress_counter += 1
             return None
 
@@ -1760,26 +1760,24 @@ class RewindMonitor:
                     is_surgical and getattr(self.scheduler, "strategy", "") == "surgical"
                 )
                 if self.preempt_on == "shared-op":
-                    if (
+                    should_step = (
                         offset in self._code_shared_ops_for(code)
                         or is_conflict
                         or is_surgical
                         or (self.scheduler.gc_chaos and self.scheduler.live_thread_count <= 1)
-                    ):
-                        self._maybe_yield_step(
-                            ident=ident,
-                            op="shared_op",
-                            code=code,
-                            line_number=frame.f_lineno,
-                            offset=offset,
-                            is_rmw_commit=is_rmw,
-                        )
+                    )
+                    op = "shared_op"
                 else:
                     pure_offsets, _ = self._code_pure_local_for(code)
-                    if offset not in pure_offsets or is_conflict or is_surgical:
+                    should_step = offset not in pure_offsets or is_conflict or is_surgical
+                    op = "instr"
+                if should_step:
+                    if self.scheduler.live_thread_count <= 1 and not self.scheduler.gc_chaos:
+                        self.scheduler._progress_counter += 1
+                    else:
                         self._maybe_yield_step(
                             ident=ident,
-                            op="instr",
+                            op=op,
                             code=code,
                             line_number=frame.f_lineno,
                             offset=offset,
@@ -1798,8 +1796,11 @@ class RewindMonitor:
         self._maybe_yield_step(ident=ident, op="line", code=code, line_number=line_number)
         return self._trace_local
 
+    def _has_thread_peers(self) -> bool:
+        return self.scheduler.live_thread_count > 1
+
     def _has_peers(self) -> bool:
-        return self.scheduler.live_thread_count > 1 or getattr(self.scheduler, "_active_asyncio_tasks", 0) > 1
+        return self.scheduler.live_thread_count > 1
 
     def _is_concurrent_now(self) -> bool:
         return bool(
@@ -1845,25 +1846,32 @@ class RewindMonitor:
             self._report_unmanaged_and_abort(
                 ident, code.co_filename, self._offset_to_line(code, instruction_offset), code.co_name
             )
-        if code.co_cellvars and code not in self._closure_mutated_cells:
-            self._index_closure_cells(code)
-        if self._eligible(code):
-            self._tracked_user_codes.add(code)
-            if self._concurrent_epoch:
-                self._arm(code)
-        return _MONITORING_DISABLE
+        if code not in self._tracked_user_codes:
+            if code.co_cellvars and code not in self._closure_mutated_cells:
+                self._index_closure_cells(code)
+            if self._eligible(code):
+                self._tracked_user_codes.add(code)
+                if self._concurrent_epoch:
+                    self._arm(code)
+        elif self._concurrent_epoch and code not in self._armed_codes:
+            self._arm(code)
+        return None
 
     _on_py_resume = _on_py_start
 
     def on_concurrency_epoch_changed(self, concurrent: bool) -> None:
         previous = self._concurrent_epoch
+        multi_threads = self.scheduler.live_thread_count > 1
         self._concurrent_epoch = bool(
-            concurrent
+            multi_threads
             or self.scheduler.gc_chaos
             or self.preempt_on == "instruction"
             or (
                 self._race_monitoring_active()
-                and getattr(self.scheduler, "_saw_multiple_asyncio_tasks", False)
+                and (
+                    concurrent
+                    or getattr(self.scheduler, "_saw_multiple_asyncio_tasks", False)
+                )
             )
         )
         if self._tool_id is None or self._use_settrace or previous == self._concurrent_epoch:

@@ -5,25 +5,38 @@ PYTEST_DONT_REWRITE
 
 from __future__ import annotations
 
+import builtins
 import contextvars
 import hashlib
 import os
+import random
 import re
+import struct
 import tempfile
+import threading
+import time
 import traceback
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, cast
 
 import pytest
 
-from .capsule_v2 import CapsuleV2Recorder, set_active_capsule_recorder
+from . import _orig
+from .capsule_v2 import (
+    CapsuleV2Recorder,
+    ClockRngKind,
+    SyncOpKind,
+    _relativize_frame,
+    get_active_capsule_recorder,
+    set_active_capsule_recorder,
+)
 from .detectors_sota import SotaRuntimeConfig, reset_sota_detectors, set_sota_config
 from .manifest import (
     TempPathTracker,
     capture_static_mutation_snapshot,
     diff_static_mutation_snapshots,
 )
-from .patch import install_patches, install_sota_async_hooks, uninstall_sota_async_hooks
+from .patch import install_patches, install_sota_async_hooks, is_patched, uninstall_sota_async_hooks
 from .prng import TEST_ORDER_SEED_MASK, SplitMix64
 from .protocol import VALID_PREEMPT_ON, VALID_STRATEGIES, normalize_preempt_on
 from .runtime import (
@@ -444,7 +457,20 @@ def _capsule_path_for_item(item: pytest.Item) -> Path:
     return base_dir / _sanitize_run_dir_component(item.nodeid) / "capsule-v2.bin"
 
 
-def _extract_exc_info(call: pytest.CallInfo[Any]) -> tuple[str, str, list[str]]:
+def _is_pytest_framework_frame(filename: str) -> bool:
+    norm = filename.replace("\\", "/")
+    return (
+        "/_pytest/" in norm
+        or "/pluggy/" in norm
+        or norm.startswith("_pytest/")
+        or norm.startswith("pluggy/")
+    )
+
+
+def _extract_exc_info(
+    call: pytest.CallInfo[Any],
+    rootpath: str | Path | None = None,
+) -> tuple[str, str, list[str]]:
     excinfo = getattr(call, "excinfo", None)
     if excinfo is None:
         return "AssertionError", "", []
@@ -457,13 +483,171 @@ def _extract_exc_info(call: pytest.CallInfo[Any]) -> tuple[str, str, list[str]]:
     tb = getattr(excinfo, "tb", None)
     if tb is not None:
         try:
+            raw_summary = traceback.extract_tb(tb)
+            first_user_idx = 0
+            while first_user_idx < len(raw_summary) and _is_pytest_framework_frame(
+                raw_summary[first_user_idx].filename
+            ):
+                first_user_idx += 1
+            if first_user_idx < len(raw_summary):
+                raw_summary = raw_summary[first_user_idx:]
+            root_str = _orig.safe_realpath(rootpath) if rootpath is not None else None
             stack_frames = [
-                f"{fs.filename}:{fs.lineno}:{fs.name}"
-                for fs in traceback.extract_tb(tb)
+                _relativize_frame(f"{fs.filename}:{fs.lineno}:{fs.name}", root_str)
+                for fs in raw_summary
             ]
         except Exception:
             stack_frames = []
     return exc_class, exc_msg, stack_frames
+
+
+_ALWAYS_ON_HOOKS_LOCK = _orig.orig_Lock()
+_ALWAYS_ON_HOOKS_REFCOUNT: int = 0
+_ALWAYS_ON_HOOKS_INSTALLED: bool = False
+_ALWAYS_ON_SAVED: dict[str, Any] = {}
+_ORIG_RANDOM_FN = cast(Callable[[], float], _orig.orig_random_funcs["random"])
+
+
+def record_always_on_sync(op_kind: SyncOpKind, resource_id: int, site_id: int = 0) -> None:
+    """Record a sync operation on the active always-on CapsuleV2Recorder, if any."""
+    rec = get_active_capsule_recorder()
+    if rec is not None:
+        rec.record_sync(op_kind, resource_id, site_id=site_id)
+
+
+def _always_on_time() -> float:
+    val = _orig.orig_time()
+    rec = get_active_capsule_recorder()
+    if rec is not None:
+        rec.record_clock_rng(
+            ClockRngKind.SYSTEM_CLOCK,
+            value_u64=int(val * 1_000_000_000),
+        )
+    return val
+
+
+def _always_on_monotonic() -> float:
+    val = _orig.orig_monotonic()
+    rec = get_active_capsule_recorder()
+    if rec is not None:
+        rec.record_clock_rng(
+            ClockRngKind.NANO_TIME,
+            value_u64=int(val * 1_000_000_000),
+        )
+    return val
+
+
+def _always_on_random() -> float:
+    val = _ORIG_RANDOM_FN()
+    rec = get_active_capsule_recorder()
+    if rec is not None:
+        bits = struct.unpack("<Q", struct.pack("<d", float(val)))[0]
+        rec.record_clock_rng(ClockRngKind.UNSEEDED_RNG, value_u64=bits)
+    return val
+
+
+def _always_on_getenv(key: str, default: Any = None) -> Any:
+    val = _orig.orig_os_getenv(key, default)
+    rec = get_active_capsule_recorder()
+    if rec is not None and val is not None:
+        rec.record_env_var(str(key), str(val))
+    return val
+
+
+def _always_on_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+    fh = _orig.orig_builtins_open(file, mode, *args, **kwargs)
+    rec = get_active_capsule_recorder()
+    if (
+        rec is not None
+        and isinstance(file, (str, os.PathLike))
+        and isinstance(mode, str)
+        and "w" not in mode
+        and "a" not in mode
+        and "x" not in mode
+    ):
+        try:
+            rec.record_file_read(os.fspath(file))
+        except Exception:
+            pass
+    return fh
+
+
+class _AlwaysOnLock:
+    """Lightweight Lock wrapper recording acquire/release on active CapsuleV2Recorder."""
+
+    __slots__ = ("_lock",)
+
+    def __init__(self) -> None:
+        self._lock = _orig.orig_Lock()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        acquired = (
+            self._lock.acquire(blocking)
+            if timeout == -1
+            else self._lock.acquire(blocking, timeout)
+        )
+        if acquired:
+            record_always_on_sync(SyncOpKind.LOCK, id(self))
+        return acquired
+
+    def release(self) -> None:
+        record_always_on_sync(SyncOpKind.UNLOCK, id(self))
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.release()
+
+
+def _install_always_on_hooks() -> None:
+    """Idempotently/refcountedly install lightweight always-on recording hooks."""
+    global _ALWAYS_ON_HOOKS_REFCOUNT, _ALWAYS_ON_HOOKS_INSTALLED
+    with _ALWAYS_ON_HOOKS_LOCK:
+        if is_patched():
+            return
+        _ALWAYS_ON_HOOKS_REFCOUNT += 1
+        if _ALWAYS_ON_HOOKS_INSTALLED:
+            return
+        _ALWAYS_ON_SAVED["time.time"] = time.time
+        _ALWAYS_ON_SAVED["time.monotonic"] = time.monotonic
+        _ALWAYS_ON_SAVED["random.random"] = random.random
+        _ALWAYS_ON_SAVED["os.getenv"] = os.getenv
+        _ALWAYS_ON_SAVED["builtins.open"] = builtins.open
+        _ALWAYS_ON_SAVED["threading.Lock"] = threading.Lock
+
+        time.time = _always_on_time
+        time.monotonic = _always_on_monotonic
+        random.random = _always_on_random
+        os.getenv = _always_on_getenv
+        builtins.open = _always_on_open
+        threading.Lock = _AlwaysOnLock  # type: ignore[misc, assignment]
+        _ALWAYS_ON_HOOKS_INSTALLED = True
+
+
+def _uninstall_always_on_hooks() -> None:
+    """Decrement refcount and restore exact pre-hook functions when not patched."""
+    global _ALWAYS_ON_HOOKS_REFCOUNT, _ALWAYS_ON_HOOKS_INSTALLED
+    with _ALWAYS_ON_HOOKS_LOCK:
+        if _ALWAYS_ON_HOOKS_REFCOUNT > 0:
+            _ALWAYS_ON_HOOKS_REFCOUNT -= 1
+        if _ALWAYS_ON_HOOKS_REFCOUNT > 0:
+            return
+        if not _ALWAYS_ON_HOOKS_INSTALLED:
+            return
+        if not is_patched():
+            time.time = _ALWAYS_ON_SAVED.get("time.time", _orig.orig_time)
+            time.monotonic = _ALWAYS_ON_SAVED.get("time.monotonic", _orig.orig_monotonic)
+            random.random = _ALWAYS_ON_SAVED.get("random.random", _ORIG_RANDOM_FN)
+            os.getenv = _ALWAYS_ON_SAVED.get("os.getenv", _orig.orig_os_getenv)
+            builtins.open = _ALWAYS_ON_SAVED.get("builtins.open", _orig.orig_builtins_open)
+            threading.Lock = _ALWAYS_ON_SAVED.get("threading.Lock", _orig.orig_Lock)  # type: ignore[misc, assignment]
+        _ALWAYS_ON_SAVED.clear()
+        _ALWAYS_ON_HOOKS_INSTALLED = False
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -504,7 +688,8 @@ def pytest_configure(config: pytest.Config) -> None:
     if config.getoption("--rewind") or any(config.getoption(opt) for opt in _PATCH_TRIGGER_PREFIXES):
         install_patches()
 
-    if _is_always_on_enabled(config):
+    always_on_enabled = _is_always_on_enabled(config)
+    if always_on_enabled:
         setattr(config, "_rewind_always_on_recorder", CapsuleV2Recorder())
 
     if any(bool(config.getoption(opt)) for opt in _SOTA_CLI_OPTIONS):
@@ -531,11 +716,15 @@ def pytest_configure(config: pytest.Config) -> None:
             install_sota_async_hooks()
             setattr(config, "_rewind_sota_async_hooks", True)
 
+    if always_on_enabled:
+        _install_always_on_hooks()
+
 
 def pytest_unconfigure(config: pytest.Config) -> None:
     if is_multiprocessing_child():
         return
     if getattr(config, "_rewind_always_on_recorder", None) is not None:
+        _uninstall_always_on_hooks()
         set_active_capsule_recorder(None)
         try:
             delattr(config, "_rewind_always_on_recorder")
@@ -615,6 +804,15 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
     cli_step_cost_ns = config.getoption("--rewind-step-cost-ns")
     cli_sleep_jitter_pct = config.getoption("--rewind-sleep-jitter-pct")
     cli_fail_on_unmanaged = bool(config.getoption("--rewind-fail-on-unmanaged"))
+    cli_sql_row_shuffle = bool(config.getoption("--rewind-sql-row-shuffle"))
+    cli_detect_fs_case_mismatch = bool(config.getoption("--rewind-detect-fs-case-mismatch"))
+    cli_tz_chaos = bool(config.getoption("--rewind-tz-chaos"))
+    cli_locale_chaos = bool(config.getoption("--rewind-locale-chaos"))
+    cli_fs_chaos = bool(config.getoption("--rewind-fs-chaos"))
+    cli_dns_chaos = bool(config.getoption("--rewind-dns-chaos"))
+    cli_net_record = bool(config.getoption("--rewind-net-record"))
+    cli_net_replay = bool(config.getoption("--rewind-net-replay"))
+    cli_detect_async_leaks = bool(config.getoption("--rewind-detect-async-leaks"))
     cli_enabled = bool(
         config.getoption("--rewind")
         or cli_detect
@@ -639,6 +837,15 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         or cli_detect_check_then_act
         or cli_detect_fragile_asserts
         or cli_check_temp_collisions
+        or cli_sql_row_shuffle
+        or cli_detect_fs_case_mismatch
+        or cli_tz_chaos
+        or cli_locale_chaos
+        or cli_fs_chaos
+        or cli_dns_chaos
+        or cli_net_record
+        or cli_net_replay
+        or cli_detect_async_leaks
     )
     marker = item.get_closest_marker("rewind")
     dec_cfg = getattr(item.obj, "_rewind_config", None) if hasattr(item, "obj") else None
@@ -689,6 +896,15 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         "step_cost_ns": None,
         "sleep_jitter_pct": None,
         "fail_on_unmanaged": False,
+        "sql_row_shuffle": False,
+        "detect_fs_case_mismatch": False,
+        "tz_chaos": False,
+        "locale_chaos": False,
+        "fs_chaos": False,
+        "dns_chaos": False,
+        "net_record": False,
+        "net_replay": False,
+        "detect_async_leaks": False,
     }
 
     opt_keys = (
@@ -734,6 +950,15 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         "step_cost_ns",
         "sleep_jitter_pct",
         "fail_on_unmanaged",
+        "sql_row_shuffle",
+        "detect_fs_case_mismatch",
+        "tz_chaos",
+        "locale_chaos",
+        "fs_chaos",
+        "dns_chaos",
+        "net_record",
+        "net_replay",
+        "detect_async_leaks",
     )
 
     if isinstance(dec_cfg, dict):
@@ -823,6 +1048,24 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
     if cli_fail_on_unmanaged:
         opts["fail_on_unmanaged"] = True
     opts["fail_on_unmanaged"] = bool(opts["fail_on_unmanaged"])
+    if cli_sql_row_shuffle:
+        opts["sql_row_shuffle"] = True
+    if cli_detect_fs_case_mismatch:
+        opts["detect_fs_case_mismatch"] = True
+    if cli_tz_chaos:
+        opts["tz_chaos"] = True
+    if cli_locale_chaos:
+        opts["locale_chaos"] = True
+    if cli_fs_chaos:
+        opts["fs_chaos"] = True
+    if cli_dns_chaos:
+        opts["dns_chaos"] = True
+    if cli_net_record:
+        opts["net_record"] = True
+    if cli_net_replay:
+        opts["net_replay"] = True
+    if cli_detect_async_leaks:
+        opts["detect_async_leaks"] = True
     for nonneg_key, cli_flag in (
         ("step_cost_ns", "--rewind-step-cost-ns"),
         ("sleep_jitter_pct", "--rewind-sleep-jitter-pct"),
@@ -953,7 +1196,11 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     recorder = getattr(item.config, "_rewind_always_on_recorder", None)
     if recorder is not None:
         cap_path = _capsule_path_for_item(item)
-        recorder.begin_test(item.nodeid, output_path=cap_path)
+        recorder.begin_test(
+            item.nodeid,
+            output_path=cap_path,
+            rootpath=getattr(item.config, "rootpath", None),
+        )
         set_active_capsule_recorder(recorder)
         setattr(item, "_rewind_always_on_failed", False)
 
@@ -967,8 +1214,9 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]) -> 
     recorder = getattr(item.config, "_rewind_always_on_recorder", None)
     if recorder is None:
         return
+    rootpath = getattr(item.config, "rootpath", None)
     if rep.when in ("setup", "call") and rep.failed:
-        exc_class, exc_msg, stack_frames = _extract_exc_info(call)
+        exc_class, exc_msg, stack_frames = _extract_exc_info(call, rootpath=rootpath)
         recorder.freeze_on_failure(
             target_id=item.nodeid,
             exception_class=exc_class,
@@ -981,7 +1229,7 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]) -> 
         setattr(item, "_rewind_always_on_failed", True)
     elif rep.when == "teardown":
         if rep.failed and not getattr(item, "_rewind_always_on_failed", False):
-            exc_class, exc_msg, stack_frames = _extract_exc_info(call)
+            exc_class, exc_msg, stack_frames = _extract_exc_info(call, rootpath=rootpath)
             recorder.freeze_on_failure(
                 target_id=item.nodeid,
                 exception_class=exc_class,
@@ -1215,6 +1463,14 @@ def _run_single_seed(
         step_cost_ns=opts["step_cost_ns"],
         sleep_jitter_pct=opts["sleep_jitter_pct"],
         fail_on_unmanaged=bool(opts["fail_on_unmanaged"]),
+        sql_row_shuffle=bool(opts["sql_row_shuffle"]),
+        detect_fs_case_mismatch=bool(opts["detect_fs_case_mismatch"]),
+        tz_chaos=bool(opts["tz_chaos"]),
+        locale_chaos=bool(opts["locale_chaos"]),
+        fs_chaos=bool(opts["fs_chaos"]),
+        dns_chaos=bool(opts["dns_chaos"]),
+        net_record=bool(opts["net_record"]),
+        net_replay=bool(opts["net_replay"]),
         _state_leak_threads_only=True,
         _skip_static_mutation_hook=(getattr(item, "_rewind_static_snapshot", None) is not None),
     )

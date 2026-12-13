@@ -222,7 +222,9 @@ class RewindConfigIoSelfFilterAndStaleReportTest {
                 .withArguments(
                     "writeCcReport",
                     "-Prewind.auditConfigIo=true",
-                    "-Prewind.failOnHermeticityViolation=true"
+                    "-Prewind.failOnHermeticityViolation=true",
+                    "-Dorg.gradle.daemon=false",
+                    "--max-workers=2"
                 )
                 .build()
         } catch (e: Throwable) {
@@ -285,7 +287,9 @@ class RewindConfigIoSelfFilterAndStaleReportTest {
             .withArguments(
                 "writeCcReport",
                 "-Prewind.auditConfigIo=true",
-                "-Prewind.failOnHermeticityViolation=true"
+                "-Prewind.failOnHermeticityViolation=true",
+                "-Dorg.gradle.daemon=false",
+                "--max-workers=2"
             )
             .buildAndFail()
 

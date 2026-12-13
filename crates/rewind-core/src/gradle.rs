@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -301,12 +301,52 @@ fn hash_output_dir_tree(root: &Path) -> Result<String> {
     Ok(format!("sha256-tree:{}", hex::encode(hasher.finalize())))
 }
 
+/// Resolve a user-supplied output path relative to `root`, rejecting empty strings,
+/// absolute paths, parent traversal (`..`), and symlinks escaping `root`.
+fn validate_relative_output_path(root: &Path, rel: &str) -> Result<PathBuf> {
+    if rel.trim().is_empty() {
+        bail!("output_files entry must not be empty");
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        bail!("output_files entry '{rel}' must be a relative path within the project directory");
+    }
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "output_files entry '{rel}' must stay within the project directory (path traversal is not allowed)"
+                );
+            }
+        }
+    }
+    let joined = root.join(rel_path);
+    if joined.exists() || fs::symlink_metadata(&joined).is_ok() {
+        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let canon_joined = fs::canonicalize(&joined).with_context(|| {
+            format!(
+                "output_files entry '{}' could not be resolved within '{}'",
+                rel,
+                root.display()
+            )
+        })?;
+        if !canon_joined.starts_with(&canon_root) {
+            bail!(
+                "output_files entry '{rel}' resolves outside project directory '{}'",
+                canon_root.display()
+            );
+        }
+    }
+    Ok(joined)
+}
+
 /// Hash each requested output: `sha256:<hex>` for a file, `sha256-tree:<hex>` for a directory
 /// (an empty directory is a value), `missing` when the path does not exist.
 pub(crate) fn hash_output_files(project_dir: &Path, output_files: &[String]) -> Result<BTreeMap<String, String>> {
     let mut hashes = BTreeMap::new();
     for rel in output_files {
-        let p = project_dir.join(rel);
+        let p = validate_relative_output_path(project_dir, rel)?;
         let val = if p.is_file() {
             let bytes =
                 fs::read(&p).with_context(|| format!("failed to read output file {}", p.display()))?;
@@ -415,7 +455,7 @@ fn init_script_plugin_jar(script: &Path, roots: &InitScriptLookupRoots) -> Optio
 
 /// Locate a `rewind-init.gradle.kts` whose plugin jar is present, in this order:
 /// `REWIND_GRADLE_INIT_SCRIPT`; `$REWIND_HOME/gradle/`; `~/.rewind/gradle/`; `<exe_dir>/../gradle/`;
-/// `<exe_dir>/gradle/`; a rewind source tree above the executable
+/// `<exe_dir>/../libexec/gradle/`; `<exe_dir>/gradle/`; a rewind source tree above the executable
 /// (`java/rewind-gradle-plugin/src/main/resources/`, jar in `java/rewind-gradle-plugin/build/libs/`).
 pub fn resolve_rewind_gradle_init_script() -> Option<PathBuf> {
     resolve_rewind_gradle_init_script_with(&InitScriptLookupRoots::from_env()).0
@@ -438,6 +478,7 @@ pub fn resolve_rewind_gradle_init_script_with(
     }
     if let Some(exe_dir) = roots.current_exe.as_deref().and_then(Path::parent) {
         candidates.push(exe_dir.join("../gradle").join(REWIND_INIT_SCRIPT_NAME));
+        candidates.push(exe_dir.join("../libexec/gradle").join(REWIND_INIT_SCRIPT_NAME));
         candidates.push(exe_dir.join("gradle").join(REWIND_INIT_SCRIPT_NAME));
         for anc in exe_dir.ancestors().take(8) {
             let src = anc
@@ -1612,9 +1653,12 @@ impl CheckBuildRunState {
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("bin");
+            let Ok(src_path) = validate_relative_output_path(work_dir, rel) else {
+                continue;
+            };
             let dir = self.project_dir.join(CHECK_BUILD_VARIANTS_DIR).join(sanitized);
             let dest = dir.join(format!("{}.{ext}", &hex[..hex.len().min(12)]));
-            if fs::create_dir_all(&dir).is_ok() && fs::copy(work_dir.join(rel), &dest).is_ok() {
+            if fs::create_dir_all(&dir).is_ok() && fs::copy(&src_path, &dest).is_ok() {
                 known.push(SavedVariant {
                     hash: hash.clone(),
                     saved: dest,
@@ -1967,6 +2011,9 @@ fn run_gradle_check_build_with_roots(
     }
     let project_dir = fs::canonicalize(&raw_project_dir)
         .with_context(|| format!("failed to canonicalize project_dir '{}'", raw_project_dir.display()))?;
+    for rel in &params.output_files {
+        validate_relative_output_path(&project_dir, rel)?;
+    }
     let gradlew = resolve_gradlew(&project_dir)?;
     let provision = decide_plugin_provision(&project_dir, params, options, lookup_roots)?;
     let original_params = params;
@@ -10633,5 +10680,73 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
         assert!(!report.report_found);
         assert!(report.failed_tasks.is_empty());
         assert!(report.evidence.iter().any(|e| e.contains("capsule-v1.json is stale")));
+    }
+
+    #[test]
+    fn hash_output_files_rejects_escape_and_allows_relative_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(proj.join("build/libs")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(proj.join("build/libs/app.jar"), b"jar-bytes").unwrap();
+        fs::write(outside.join("secret.txt"), b"top-secret").unwrap();
+
+        let ok = hash_output_files(&proj, &["build/libs/app.jar".to_string()]).unwrap();
+        assert!(ok["build/libs/app.jar"].starts_with("sha256:"));
+
+        let abs_err = hash_output_files(&proj, &["/etc/passwd".to_string()]).unwrap_err();
+        assert!(abs_err.to_string().contains("relative path"), "{abs_err:#}");
+
+        let trav_err = hash_output_files(&proj, &["../secret.txt".to_string()]).unwrap_err();
+        assert!(trav_err.to_string().contains("path traversal"), "{trav_err:#}");
+
+        let empty_err = hash_output_files(&proj, &["   ".to_string()]).unwrap_err();
+        assert!(empty_err.to_string().contains("must not be empty"), "{empty_err:#}");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.txt"), proj.join("leak.txt")).unwrap();
+            let sym_err = hash_output_files(&proj, &["leak.txt".to_string()]).unwrap_err();
+            assert!(
+                sym_err.to_string().contains("resolves outside project directory"),
+                "{sym_err:#}"
+            );
+        }
+
+        let params = GradleCheckBuildParams {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: vec!["build".to_string()],
+            seeds: 1,
+            output_files: vec!["../secret.txt".to_string()],
+            ..Default::default()
+        };
+        let fast_fail = run_gradle_check_build_with_roots(
+            &params,
+            &CheckBuildOptions::default(),
+            &InitScriptLookupRoots::default(),
+        )
+        .unwrap_err();
+        assert!(fast_fail.to_string().contains("path traversal"), "{fast_fail:#}");
+    }
+
+    #[test]
+    fn resolve_rewind_gradle_init_script_finds_libexec_gradle() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("cellar/rewind/0.1.0");
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        let script = check_build_fake_install(&prefix.join("libexec"));
+        let roots = InitScriptLookupRoots {
+            current_exe: Some(prefix.join("bin/rewind")),
+            ..Default::default()
+        };
+        let (found, searched) = resolve_rewind_gradle_init_script_with(&roots);
+        assert_eq!(found, Some(fs::canonicalize(&script).unwrap()));
+        assert!(
+            searched
+                .iter()
+                .any(|p| p.ends_with("libexec/gradle/rewind-init.gradle.kts")),
+            "{searched:?}"
+        );
     }
 }

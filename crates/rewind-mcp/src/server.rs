@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 enum Event {
@@ -95,14 +96,19 @@ fn read_line_bounded<R: BufRead>(
     }
 }
 
-fn start(p: Pending, tx: &Sender<Event>) -> Running {
+fn start_with<F>(p: Pending, tx: &Sender<Event>, exec: &Arc<F>) -> Running
+where
+    F: Fn(Value, String, Value, CancelToken) -> String + Send + Sync + 'static,
+{
     let token = CancelToken::default();
     let worker_token = token.clone();
+    let exec_token = token.clone();
+    let exec = Arc::clone(exec);
     let tx = tx.clone();
     let id = p.id.clone();
     std::thread::spawn(move || {
         let resp = supervise::with_token(worker_token, || {
-            protocol::execute_call(p.id.clone(), &p.name, p.args)
+            exec(p.id.clone(), p.name, p.args, exec_token)
         });
         let _ = tx.send(Event::Done(p.id, resp));
     });
@@ -123,7 +129,17 @@ fn stop(r: &mut Running, why: Stop) {
 }
 
 /// Serve JSON-RPC over `input`/`out` until input ends and all calls finished.
-pub fn serve(input: impl Read + Send + 'static, mut out: impl Write) {
+pub fn serve(input: impl Read + Send + 'static, out: impl Write) {
+    serve_with(input, out, |id, name, args, _token| {
+        protocol::execute_call(id, &name, args)
+    });
+}
+
+fn serve_with<F>(input: impl Read + Send + 'static, mut out: impl Write, exec: F)
+where
+    F: Fn(Value, String, Value, CancelToken) -> String + Send + Sync + 'static,
+{
+    let exec = Arc::new(exec);
     let (tx, rx) = mpsc::channel::<Event>();
     let cap = max_request_bytes();
     let reader_tx = tx.clone();
@@ -158,7 +174,7 @@ pub fn serve(input: impl Read + Send + 'static, mut out: impl Write) {
     loop {
         if running.is_none() {
             if let Some(next) = queue.pop_front() {
-                running = Some(start(next, &tx));
+                running = Some(start_with(next, &tx, &exec));
             } else if eof {
                 break;
             }
@@ -215,6 +231,10 @@ pub fn serve(input: impl Read + Send + 'static, mut out: impl Write) {
             Some(Event::TooLong(len)) => write(protocol::too_large_response(len, cap)),
             Some(Event::Eof) => {
                 eof = true;
+                queue.clear();
+                if let Some(r) = running.as_mut() {
+                    stop(r, Stop::Cancelled);
+                }
                 true
             }
             Some(Event::Done(id, resp)) => {
@@ -237,6 +257,64 @@ pub fn serve(input: impl Read + Send + 'static, mut out: impl Write) {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::sync::Mutex;
+
+    struct ChannelReader {
+        rx: mpsc::Receiver<Vec<u8>>,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    impl ChannelReader {
+        fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+            Self { rx, buf: Vec::new(), pos: 0 }
+        }
+    }
+
+    impl Read for ChannelReader {
+        fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+            while self.pos >= self.buf.len() {
+                match self.rx.recv() {
+                    Ok(chunk) => {
+                        self.buf = chunk;
+                        self.pos = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = (self.buf.len() - self.pos).min(dst.len());
+            dst[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    struct LineWriter {
+        tx: Sender<String>,
+        buf: Vec<u8>,
+    }
+
+    impl LineWriter {
+        fn new(tx: Sender<String>) -> Self {
+            Self { tx, buf: Vec::new() }
+        }
+    }
+
+    impl Write for LineWriter {
+        fn write(&mut self, src: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(src);
+            while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(&self.buf[..pos]).into_owned();
+                self.buf.drain(..=pos);
+                let _ = self.tx.send(line);
+            }
+            Ok(src.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn bounded_reader_discards_over_long_lines_and_keeps_the_next() {
@@ -266,5 +344,75 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["id"], 1);
         assert_eq!(lines[1]["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn serve_eof_cancels_running_call_and_drops_queued_calls() {
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let started_ids: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let call1_stopped: Arc<Mutex<Option<Stop>>> = Arc::new(Mutex::new(None));
+
+        let started_ids_w = Arc::clone(&started_ids);
+        let call1_stopped_w = Arc::clone(&call1_stopped);
+        let srv = std::thread::spawn(move || {
+            serve_with(
+                ChannelReader::new(in_rx),
+                LineWriter::new(out_tx),
+                move |id, _name, _args, token| {
+                    started_ids_w.lock().unwrap().push(id.clone());
+                    if id == 1 {
+                        let _ = started_tx.send(());
+                        let until = Instant::now() + Duration::from_secs(5);
+                        while token.stopped().is_none() && Instant::now() < until {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        *call1_stopped_w.lock().unwrap() = token.stopped();
+                        protocol::stopped_response(id, "cancelled", 10)
+                    } else {
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"content": [], "isError": false}
+                        })
+                        .to_string()
+                    }
+                },
+            );
+        });
+
+        in_tx
+            .send(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"rewind_where\",\"arguments\":{\"run_id\":\"aaaa0001\"}}}\n"
+                    .to_vec(),
+            )
+            .unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("call 1 did not start");
+
+        in_tx
+            .send(
+                concat!(
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"rewind_where\",\"arguments\":{\"run_id\":\"aaaa0002\"}}}\n",
+                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            )
+            .unwrap();
+        let ping_line = out_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ping response missing");
+        let ping_resp: Value = serde_json::from_str(&ping_line).unwrap();
+        assert_eq!(ping_resp["id"], 3);
+
+        // Closing stdin sends EOF while call 1 is running and call 2 is queued.
+        drop(in_tx);
+        srv.join().unwrap();
+
+        assert_eq!(*call1_stopped.lock().unwrap(), Some(Stop::Cancelled));
+        assert_eq!(*started_ids.lock().unwrap(), vec![serde_json::json!(1)]);
     }
 }

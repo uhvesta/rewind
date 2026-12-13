@@ -229,6 +229,7 @@ struct ParsedTaskFingerprint {
     outcome: String,
     input_properties: BTreeMap<String, String>,
     input_files: BTreeMap<String, ParsedInputFile>,
+    output_files: BTreeMap<String, ParsedInputFile>,
     dependency_hashes: BTreeMap<String, String>,
     absolute_path_leaks: Vec<AbsolutePathLeakInfo>,
 }
@@ -259,6 +260,7 @@ fn resolve_manifest_path(project_dir: &Path, explicit: Option<&Path>) -> Result<
 
     let candidates = [
         project_dir.join("build/reports/rewind/cache-fingerprints.json"),
+        project_dir.join("build/reports/rewind/task-fingerprints.json"),
         project_dir.join("build/reports/rewind/task-io-manifest.json"),
         project_dir.join(".rewind/task-io-manifest.json"),
     ];
@@ -407,8 +409,33 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
         let Some(obj) = item.as_object() else {
             continue;
         };
-        let Some(task_path) = obj.get("taskPath").and_then(|v| v.as_str()) else {
+        let Some(task_path) = obj
+            .get("taskPath")
+            .or_else(|| obj.get("task_path"))
+            .and_then(|v| v.as_str())
+        else {
             continue;
+        };
+        let input_files = {
+            let mut m = parse_input_files_value(obj.get("inputFiles"));
+            if m.is_empty() {
+                m = parse_input_files_value(obj.get("input_files"));
+            }
+            m
+        };
+        let output_files = {
+            let mut m = BTreeMap::new();
+            for key in [
+                "outputFiles",
+                "output_files",
+                "outputDirs",
+                "output_dirs",
+                "outputs",
+                "declaredOutputs",
+            ] {
+                m.extend(parse_input_files_value(obj.get(key)));
+            }
+            m
         };
         let parsed = ParsedTaskFingerprint {
             has_actions: obj
@@ -421,7 +448,8 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
                 .unwrap_or("UNKNOWN")
                 .to_string(),
             input_properties: parse_string_map(obj.get("inputProperties")),
-            input_files: parse_input_files_value(obj.get("inputFiles")),
+            input_files,
+            output_files,
             dependency_hashes: {
                 let mut hashes = shared_hashes.clone();
                 hashes.extend(parse_string_map(obj.get("dependencyHashes")));
@@ -434,18 +462,48 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
     Ok(by_task)
 }
 
+struct TaskManifestContext {
+    manifest_path: PathBuf,
+    declared_inputs: Vec<String>,
+    upstream_tasks: Vec<String>,
+    upstream_output_files: Vec<String>,
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let a = a.trim_end_matches('/');
+    let b = b.trim_end_matches('/');
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let a_slash = format!("{a}/");
+    let b_slash = format!("{b}/");
+    b.starts_with(&a_slash) || a.starts_with(&b_slash)
+}
+
+fn normalize_manifest_path_for_overlap(
+    project_dir: &Path,
+    canonical_project: &Path,
+    raw: &str,
+) -> String {
+    if let Some(rel) = to_project_relative(project_dir, canonical_project, raw) {
+        normalize_slash_path(&rel.to_string_lossy())
+    } else {
+        normalize_slash_path(raw)
+    }
+}
+
 fn load_declared_inputs_for_task(
     project_dir: &Path,
     task: &str,
     explicit_manifest: Option<&Path>,
-) -> Result<(PathBuf, Vec<String>)> {
+) -> Result<TaskManifestContext> {
     let manifest_path = resolve_manifest_path(project_dir, explicit_manifest)?;
     let tasks = parse_fingerprints_or_manifest(&manifest_path)?;
-    let matched = tasks
-        .iter()
-        .find(|(k, _)| task_matches(k, task))
-        .map(|(_, v)| v);
-    let Some(task_fp) = matched else {
+    let matched = tasks.iter().find(|(k, _)| task_matches(k, task));
+    let Some((matched_task_name, task_fp)) = matched else {
         bail!(
             "task '{}' not found in manifest '{}'",
             task,
@@ -453,8 +511,41 @@ fn load_declared_inputs_for_task(
         );
     };
 
-    let inputs: Vec<String> = task_fp.input_files.keys().cloned().collect();
-    Ok((manifest_path, inputs))
+    let canonical_project =
+        fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let declared_inputs: Vec<String> = task_fp.input_files.keys().cloned().collect();
+    let target_inputs_norm: Vec<String> = declared_inputs
+        .iter()
+        .map(|p| normalize_manifest_path_for_overlap(project_dir, &canonical_project, p))
+        .collect();
+
+    let mut upstream_tasks = Vec::new();
+    let mut upstream_output_set = BTreeSet::new();
+    for (other_task_name, other_fp) in &tasks {
+        if task_matches(other_task_name, matched_task_name) || other_fp.output_files.is_empty() {
+            continue;
+        }
+        let overlaps = other_fp.output_files.keys().any(|out_raw| {
+            let out_norm =
+                normalize_manifest_path_for_overlap(project_dir, &canonical_project, out_raw);
+            target_inputs_norm
+                .iter()
+                .any(|in_norm| paths_overlap(&out_norm, in_norm))
+        });
+        if overlaps {
+            upstream_tasks.push(other_task_name.clone());
+            for out_raw in other_fp.output_files.keys() {
+                upstream_output_set.insert(out_raw.clone());
+            }
+        }
+    }
+
+    Ok(TaskManifestContext {
+        manifest_path,
+        declared_inputs,
+        upstream_tasks,
+        upstream_output_files: upstream_output_set.into_iter().collect(),
+    })
 }
 
 fn create_symlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
@@ -489,14 +580,9 @@ fn create_symlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
 fn is_scaffolding_filename(name: &str) -> bool {
     matches!(
         name,
-        "settings.gradle"
-            | "settings.gradle.kts"
-            | "build.gradle"
-            | "build.gradle.kts"
-            | "gradle.properties"
-            | "gradlew"
-            | "gradlew.bat"
-    )
+        "gradle.properties" | "gradlew" | "gradlew.bat" | "libs.versions.toml"
+    ) || name.ends_with(".gradle")
+        || name.ends_with(".gradle.kts")
 }
 
 fn populate_scaffolding_symlinks(
@@ -512,11 +598,27 @@ fn populate_scaffolding_symlinks(
             if e.depth() == 0 {
                 return true;
             }
-            !crate::verify_cache::should_skip_copy_entry(
+            if crate::verify_cache::should_skip_copy_entry(
                 project_dir,
                 e.path(),
                 e.file_type().is_dir(),
-            )
+            ) {
+                return false;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                if matches!(name.as_ref(), "build" | "target") {
+                    if let Ok(rel) = e.path().strip_prefix(project_dir) {
+                        let rel_norm = normalize_slash_path(&rel.to_string_lossy());
+                        let in_src =
+                            rel_norm.starts_with("src/") || rel_norm.contains("/src/");
+                        if !in_src {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
         });
 
     for entry in walker {
@@ -532,7 +634,15 @@ fn populate_scaffolding_symlinks(
 
         let in_gradle_dir = rel_norm.starts_with("gradle/");
         let in_build_src = rel_norm.starts_with("buildSrc/");
-        if is_scaffolding_filename(&file_name) || in_gradle_dir || in_build_src {
+        let in_build_logic = rel_norm.starts_with("build-logic/");
+        let in_mvn_dir = rel_norm.starts_with(".mvn/");
+        let in_src_dir = rel_norm.starts_with("src/") || rel_norm.contains("/src/");
+        if in_gradle_dir
+            || in_build_src
+            || in_build_logic
+            || in_mvn_dir
+            || (!in_src_dir && is_scaffolding_filename(&file_name))
+        {
             let canonical_src = fs::canonicalize(entry.path())
                 .unwrap_or_else(|_| entry.path().to_path_buf());
             create_symlink_or_copy(&canonical_src, &sandbox_dir.join(rel))?;
@@ -562,47 +672,74 @@ fn to_project_relative(project_dir: &Path, canonical_project: &Path, raw: &str) 
     None
 }
 
+fn stage_allowed_input_path(
+    project_dir: &Path,
+    canonical_project: &Path,
+    sandbox_dir: &Path,
+    raw: &str,
+    recorded: &mut BTreeSet<String>,
+    allowlisted_real_paths: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    if let Some(rel) = to_project_relative(project_dir, canonical_project, raw) {
+        let src = canonical_project.join(&rel);
+        if src.exists() {
+            let real_src = fs::canonicalize(&src).unwrap_or(src);
+            create_symlink_or_copy(&real_src, &sandbox_dir.join(&rel))?;
+            recorded.insert(normalize_slash_path(&rel.to_string_lossy()));
+            allowlisted_real_paths.insert(real_src);
+        }
+    } else {
+        let p = PathBuf::from(raw);
+        if p.exists() {
+            let real_src = fs::canonicalize(&p).unwrap_or(p);
+            allowlisted_real_paths.insert(real_src);
+        }
+    }
+    Ok(())
+}
+
 fn populate_declared_input_symlinks(
     project_dir: &Path,
     canonical_project: &Path,
     sandbox_dir: &Path,
     declared_inputs: &[String],
+    upstream_outputs: &[String],
     extra_allowed: &[PathBuf],
     recorded: &mut BTreeSet<String>,
     allowlisted_real_paths: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
     for raw in declared_inputs {
-        if let Some(rel) = to_project_relative(project_dir, canonical_project, raw) {
-            let src = canonical_project.join(&rel);
-            if src.exists() {
-                let real_src = fs::canonicalize(&src).unwrap_or(src);
-                create_symlink_or_copy(&real_src, &sandbox_dir.join(&rel))?;
-                recorded.insert(normalize_slash_path(&rel.to_string_lossy()));
-                allowlisted_real_paths.insert(real_src);
-            }
-        } else {
-            let p = PathBuf::from(raw);
-            if p.exists() {
-                let real_src = fs::canonicalize(&p).unwrap_or(p);
-                allowlisted_real_paths.insert(real_src);
-            }
-        }
+        stage_allowed_input_path(
+            project_dir,
+            canonical_project,
+            sandbox_dir,
+            raw,
+            recorded,
+            allowlisted_real_paths,
+        )?;
+    }
+
+    for raw in upstream_outputs {
+        stage_allowed_input_path(
+            project_dir,
+            canonical_project,
+            sandbox_dir,
+            raw,
+            recorded,
+            allowlisted_real_paths,
+        )?;
     }
 
     for extra in extra_allowed {
         let extra_str = extra.to_string_lossy();
-        if let Some(rel) = to_project_relative(project_dir, canonical_project, &extra_str) {
-            let src = canonical_project.join(&rel);
-            if src.exists() {
-                let real_src = fs::canonicalize(&src).unwrap_or(src);
-                create_symlink_or_copy(&real_src, &sandbox_dir.join(&rel))?;
-                recorded.insert(normalize_slash_path(&rel.to_string_lossy()));
-                allowlisted_real_paths.insert(real_src);
-            }
-        } else if extra.exists() {
-            let real_src = fs::canonicalize(extra).unwrap_or_else(|_| extra.clone());
-            allowlisted_real_paths.insert(real_src);
-        }
+        stage_allowed_input_path(
+            project_dir,
+            canonical_project,
+            sandbox_dir,
+            &extra_str,
+            recorded,
+            allowlisted_real_paths,
+        )?;
     }
 
     Ok(())
@@ -838,18 +975,78 @@ fn bwrap_command(
     inputs: &BTreeSet<PathBuf>,
 ) -> Command {
     let mut cmd = Command::new("bwrap");
-    cmd.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
+    let overlaps_project = |candidate: &Path| -> bool {
+        project.starts_with(candidate) || candidate.starts_with(project)
+    };
+
+    let mut mounted_ro_roots: Vec<PathBuf> = Vec::new();
+    for sys_dir in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/opt"] {
+        let p = Path::new(sys_dir);
+        if p.exists() && !overlaps_project(p) {
+            cmd.arg("--ro-bind").arg(p).arg(p);
+            mounted_ro_roots.push(p.to_path_buf());
+            if let Ok(canon) = fs::canonicalize(p) {
+                if canon.as_path() != p
+                    && canon.exists()
+                    && !overlaps_project(&canon)
+                    && !mounted_ro_roots.iter().any(|m| canon.starts_with(m))
+                {
+                    cmd.arg("--ro-bind").arg(&canon).arg(&canon);
+                    mounted_ro_roots.push(canon);
+                }
+            }
+        }
+    }
+
+    if let Some(java_home) = std::env::var_os("JAVA_HOME").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(java_home);
+        if p.exists() && !overlaps_project(&p) {
+            if !mounted_ro_roots.iter().any(|m| p.starts_with(m)) {
+                cmd.arg("--ro-bind").arg(&p).arg(&p);
+                mounted_ro_roots.push(p.clone());
+            }
+            if let Ok(canon) = fs::canonicalize(&p) {
+                if canon != p
+                    && canon.exists()
+                    && !overlaps_project(&canon)
+                    && !mounted_ro_roots.iter().any(|m| canon.starts_with(m))
+                {
+                    cmd.arg("--ro-bind").arg(&canon).arg(&canon);
+                    mounted_ro_roots.push(canon);
+                }
+            }
+        }
+    }
+
+    let toolchains_root = default_toolchains_root();
+    if toolchains_root.exists()
+        && !overlaps_project(&toolchains_root)
+        && !mounted_ro_roots.iter().any(|m| toolchains_root.starts_with(m))
+    {
+        cmd.arg("--ro-bind")
+            .arg(&toolchains_root)
+            .arg(&toolchains_root);
+        mounted_ro_roots.push(toolchains_root);
+    }
+
+    cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
     // Mask the checkout after mounting /tmp, including checkouts under /tmp.
-    cmd.args(["--bind", "/tmp", "/tmp"]);
     cmd.arg("--tmpfs").arg(project);
     // The writable sandbox contains all root and subproject build directories.
     for dir in [work, gradle_home] {
         cmd.arg("--bind").arg(dir).arg(dir);
     }
     for path in inputs {
-        if path.starts_with(project) && (path.is_file() || path.is_dir()) {
-            cmd.arg("--ro-bind").arg(path).arg(path);
+        if !(path.is_file() || path.is_dir()) {
+            continue;
         }
+        if path.starts_with(work) || path.starts_with(gradle_home) {
+            continue;
+        }
+        if mounted_ro_roots.iter().any(|m| path.starts_with(m)) {
+            continue;
+        }
+        cmd.arg("--ro-bind").arg(path).arg(path);
     }
     cmd
 }
@@ -1252,6 +1449,47 @@ pub fn verify_task_inputs(cfg: &VerifyInputsConfig) -> Result<VerifyInputsReport
     )
 }
 
+fn gradle_args_excludes_task(gradle_args: &[String], task: &str) -> bool {
+    let mut iter = gradle_args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-x" || arg == "--exclude-task" {
+            if let Some(next) = iter.next() {
+                if task_matches(next, task) {
+                    return true;
+                }
+            }
+        } else if let Some(val) = arg
+            .strip_prefix("--exclude-task=")
+            .or_else(|| arg.strip_prefix("-x="))
+        {
+            if task_matches(val, task) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn append_common_verify_gradle_args(
+    args: &mut Vec<String>,
+    upstream_tasks: &[String],
+    extra_gradle_args: &[String],
+) {
+    if !extra_gradle_args
+        .iter()
+        .any(|a| a == "--console" || a.starts_with("--console="))
+    {
+        args.push("--console=plain".to_string());
+    }
+    for upstream in upstream_tasks {
+        if !gradle_args_excludes_task(extra_gradle_args, upstream) {
+            args.push("-x".to_string());
+            args.push(upstream.clone());
+        }
+    }
+    args.extend(extra_gradle_args.iter().cloned());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_task_inputs_vm_with<F>(
     cfg: &VerifyInputsConfig,
@@ -1276,19 +1514,29 @@ where
 
     let canonical_project =
         fs::canonicalize(&cfg.project_dir).unwrap_or_else(|_| cfg.project_dir.clone());
-    let (manifest_path, declared_inputs) = load_declared_inputs_for_task(
+    let manifest_ctx = load_declared_inputs_for_task(
         &cfg.project_dir,
         &cfg.task,
         cfg.fingerprints_path.as_deref(),
     )?;
+    let mut staged_inputs = manifest_ctx.declared_inputs.clone();
+    for out in &manifest_ctx.upstream_output_files {
+        if !staged_inputs.contains(out) {
+            staged_inputs.push(out.clone());
+        }
+    }
 
     if cfg.use_vm && !cfg.vm_offline {
         let mut gradle_args = vec!["--no-build-cache".to_string()];
-        gradle_args.extend(cfg.gradle_args.iter().cloned());
+        append_common_verify_gradle_args(
+            &mut gradle_args,
+            &manifest_ctx.upstream_tasks,
+            &cfg.gradle_args,
+        );
         let plan = build_vm_verify_inputs_plan_for_host(
             &canonical_project,
             &cfg.task,
-            &declared_inputs,
+            &staged_inputs,
             &gradle_args,
             cfg.criu_vm.as_deref(),
             prober,
@@ -1309,9 +1557,9 @@ where
             vm_sandbox,
             &canonical_project,
             mode_used,
-            &manifest_path,
-            declared_inputs.clone(),
-            declared_inputs,
+            &manifest_ctx.manifest_path,
+            manifest_ctx.declared_inputs,
+            staged_inputs,
             Vec::new(),
             out,
             Some("Executed inside VM allowlist isolation (scaffold + declared inputs read-only, build/ read-write).".to_string()),
@@ -1320,7 +1568,11 @@ where
 
     if cfg.use_vm && cfg.vm_offline {
         let mut offline_args = vec![cfg.task.clone(), "--no-build-cache".to_string()];
-        offline_args.extend(cfg.gradle_args.iter().cloned());
+        append_common_verify_gradle_args(
+            &mut offline_args,
+            &manifest_ctx.upstream_tasks,
+            &cfg.gradle_args,
+        );
         let (warmup, offline) = build_vm_offline_plan_for_host(
             &canonical_project,
             "gradlew",
@@ -1342,9 +1594,9 @@ where
             vm_sandbox,
             &canonical_project,
             SandboxMode::Bwrap,
-            &manifest_path,
-            declared_inputs.clone(),
-            declared_inputs,
+            &manifest_ctx.manifest_path,
+            manifest_ctx.declared_inputs,
+            staged_inputs,
             Vec::new(),
             out,
             Some("Executed inside VM allowlist/network-isolated offline namespace (warmup + unshare -rn --offline).".to_string()),
@@ -1440,7 +1692,7 @@ where
 
     let canonical_project =
         fs::canonicalize(&cfg.project_dir).unwrap_or_else(|_| cfg.project_dir.clone());
-    let (manifest_path, declared_inputs) = load_declared_inputs_for_task(
+    let manifest_ctx = load_declared_inputs_for_task(
         &cfg.project_dir,
         &cfg.task,
         cfg.fingerprints_path.as_deref(),
@@ -1465,7 +1717,8 @@ where
         &cfg.project_dir,
         &canonical_project,
         &sandbox_dir,
-        &declared_inputs,
+        &manifest_ctx.declared_inputs,
+        &manifest_ctx.upstream_output_files,
         &cfg.extra_allowed_paths,
         &mut symlinked_inputs,
         &mut allowlisted_real_paths,
@@ -1477,7 +1730,7 @@ where
         "--max-workers=2".to_string(),
         "--no-build-cache".to_string(),
     ];
-    args.extend(cfg.gradle_args.iter().cloned());
+    append_common_verify_gradle_args(&mut args, &manifest_ctx.upstream_tasks, &cfg.gradle_args);
 
     let out = exec(
         &GradleInvocation {
@@ -1493,8 +1746,8 @@ where
         &sandbox_dir,
         &canonical_sandbox,
         mode_used,
-        &manifest_path,
-        declared_inputs,
+        &manifest_ctx.manifest_path,
+        manifest_ctx.declared_inputs,
         symlinked_inputs.into_iter().collect(),
         symlinked_scaffolding.into_iter().collect(),
         out,
@@ -3756,14 +4009,206 @@ mod tests {
         }
         let cmd = bwrap_command(root, work, Path::new("/cache"), &inputs);
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
-        assert_eq!(&args[..3], ["--ro-bind", "/", "/"]);
-        for path in ["/tmp", "/sandbox", "/cache"] {
+        assert!(!args.windows(3).any(|a| a == ["--ro-bind", "/", "/"]));
+        assert!(args.windows(2).any(|a| a == ["--tmpfs", "/tmp"]));
+        let root_str = root.to_str().unwrap();
+        assert!(args.windows(2).any(|a| a == ["--tmpfs", root_str]));
+        for path in ["/sandbox", "/cache"] {
             assert!(args.windows(3).any(|a| a == ["--bind", path, path]));
         }
         for path in &inputs {
             let p = path.to_str().unwrap();
             assert!(args.windows(3).any(|a| a == ["--ro-bind", p, p]));
         }
+    }
+
+    #[test]
+    fn verify_inputs_stages_upstream_outputs_and_excludes_upstream_task() {
+        let proj = tempfile::tempdir().unwrap();
+        let root = proj.path();
+        fs::create_dir_all(root.join("src/main/java")).unwrap();
+        fs::create_dir_all(root.join("build/classes/java/main")).unwrap();
+        fs::create_dir_all(root.join("build/reports/rewind")).unwrap();
+        fs::write(root.join("settings.gradle"), "rootProject.name = 'app'\n").unwrap();
+        fs::write(root.join("build.gradle"), "plugins { id 'java' }\n").unwrap();
+        fs::write(root.join("src/main/java/App.java"), "class App {}\n").unwrap();
+        fs::write(
+            root.join("build/classes/java/main/App.class"),
+            b"classbytes",
+        )
+        .unwrap();
+        fs::write(
+            root.join("build/classes/java/main/Helper.class"),
+            b"helperbytes",
+        )
+        .unwrap();
+
+        let manifest = serde_json::json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [
+                {
+                    "taskPath": ":compileJava",
+                    "inputFiles": ["src/main/java/App.java"],
+                    "outputFiles": [
+                        "build/classes/java/main/App.class",
+                        "build/classes/java/main/Helper.class"
+                    ]
+                },
+                {
+                    "taskPath": ":jar",
+                    "inputFiles": ["build/classes/java/main/App.class"]
+                }
+            ]
+        });
+        fs::write(
+            root.join("build/reports/rewind/cache-fingerprints.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":jar".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            ..Default::default()
+        };
+
+        let report = verify_task_inputs_with_runner(&cfg, |inv| {
+            assert!(inv
+                .work_dir
+                .join("build/classes/java/main/App.class")
+                .exists());
+            assert!(inv
+                .work_dir
+                .join("build/classes/java/main/Helper.class")
+                .exists());
+            assert!(!inv.work_dir.join("src/main/java/App.java").exists());
+            assert!(inv.args.contains(&"--console=plain".to_string()));
+            assert!(inv
+                .args
+                .windows(2)
+                .any(|w| w[0] == "-x" && w[1] == ":compileJava"));
+
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "BUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert!(report.passed);
+        assert!(report
+            .symlinked_inputs
+            .contains(&"build/classes/java/main/App.class".to_string()));
+        assert!(report
+            .symlinked_inputs
+            .contains(&"build/classes/java/main/Helper.class".to_string()));
+
+        // Respect explicit user exclusion and --console=... without duplicating flags.
+        let cfg_explicit = VerifyInputsConfig {
+            project_dir: root.to_path_buf(),
+            task: ":jar".to_string(),
+            sandbox_mode: SandboxMode::Symlink,
+            gradle_args: vec![
+                "-x".to_string(),
+                ":compileJava".to_string(),
+                "--console=rich".to_string(),
+            ],
+            ..Default::default()
+        };
+        let report_explicit = verify_task_inputs_with_runner(&cfg_explicit, |inv| {
+            let x_count = inv.args.iter().filter(|a| *a == "-x").count();
+            assert_eq!(x_count, 1);
+            assert!(!inv.args.contains(&"--console=plain".to_string()));
+            assert!(inv.args.contains(&"--console=rich".to_string()));
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "BUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(report_explicit.passed);
+    }
+
+    #[test]
+    fn bwrap_command_does_not_mount_root_ro_bind_and_isolates_project() {
+        let proj = tempfile::tempdir().unwrap();
+        let root = proj.path();
+        write_test_project(root);
+        let work = Path::new("/tmp/rewind-work");
+        let gradle_home = Path::new("/tmp/rewind-gradle-home");
+        let allowed = root.join("src/main/resources/declared.txt");
+        let inputs = BTreeSet::from([allowed.clone()]);
+
+        let cmd = bwrap_command(root, work, gradle_home, &inputs);
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+
+        assert!(!args.windows(3).any(|a| a == ["--ro-bind", "/", "/"]));
+        for sys_dir in ["/usr", "/etc", "/bin"] {
+            if Path::new(sys_dir).exists() {
+                assert!(
+                    args.windows(3)
+                        .any(|a| a == ["--ro-bind", sys_dir, sys_dir]),
+                    "expected --ro-bind for {sys_dir} in {args:?}"
+                );
+            }
+        }
+        assert!(args.windows(2).any(|a| a == ["--dev", "/dev"]));
+        assert!(args.windows(2).any(|a| a == ["--proc", "/proc"]));
+        assert!(args.windows(2).any(|a| a == ["--tmpfs", "/tmp"]));
+        let root_str = root.to_str().unwrap();
+        assert!(args.windows(2).any(|a| a == ["--tmpfs", root_str]));
+        assert!(args
+            .windows(3)
+            .any(|a| a == ["--bind", "/tmp/rewind-work", "/tmp/rewind-work"]));
+        assert!(args.windows(3).any(|a| {
+            a == [
+                "--bind",
+                "/tmp/rewind-gradle-home",
+                "/tmp/rewind-gradle-home",
+            ]
+        }));
+        let allowed_str = allowed.to_str().unwrap();
+        assert!(args
+            .windows(3)
+            .any(|a| a == ["--ro-bind", allowed_str, allowed_str]));
+    }
+
+    #[test]
+    fn populate_scaffolding_includes_build_logic_and_version_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        for file in [
+            "build-logic/build.gradle.kts",
+            "build-logic/src/main/kotlin/Conventions.kt",
+            "build-logic/build/stale.class",
+            "gradle/libs.versions.toml",
+            ".mvn/wrapper/maven-wrapper.properties",
+            "subproject/custom.gradle.kts",
+            "src/test/resources/fixture.gradle",
+            "build/generated.gradle",
+            ".gradle/cache.bin",
+            ".rewind/state.json",
+        ] {
+            let path = tmp.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let mut paths = BTreeSet::new();
+        populate_scaffolding_symlinks(tmp.path(), out.path(), &mut paths, &mut BTreeSet::new())
+            .unwrap();
+        assert!(paths.contains("build-logic/build.gradle.kts"));
+        assert!(paths.contains("build-logic/src/main/kotlin/Conventions.kt"));
+        assert!(paths.contains("gradle/libs.versions.toml"));
+        assert!(paths.contains(".mvn/wrapper/maven-wrapper.properties"));
+        assert!(paths.contains("subproject/custom.gradle.kts"));
+        assert!(!paths.contains("build-logic/build/stale.class"));
+        assert!(!paths.contains("src/test/resources/fixture.gradle"));
+        assert!(!paths.contains("build/generated.gradle"));
+        assert!(!paths.contains(".gradle/cache.bin"));
+        assert!(!paths.contains(".rewind/state.json"));
     }
 
     #[test]

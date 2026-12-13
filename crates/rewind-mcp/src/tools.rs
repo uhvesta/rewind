@@ -1,4 +1,5 @@
 use anyhow::{bail, Result};
+use rewind_core::bazel_wrap::SecretScrubber;
 use rewind_core::gradle::{
     run_gradle_check_build_with_options, CheckBuildOptions, GradleCheckBuildParams,
     GradleDiagnoseParams,
@@ -1135,44 +1136,264 @@ fn finish_definitions(mut defs: Value) -> Value {
     defs
 }
 
+fn has_parent_dir(raw: &str) -> bool {
+    Path::new(raw)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn canonicalize_or_lex(path: &Path) -> std::result::Result<PathBuf, String> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    let comps: Vec<_> = path.components().collect();
+    let mut existing_prefix: Option<(PathBuf, usize)> = None;
+    for len in (1..=comps.len()).rev() {
+        let prefix: PathBuf = comps[..len].iter().collect();
+        if let Ok(c) = std::fs::canonicalize(&prefix) {
+            existing_prefix = Some((c, len));
+            break;
+        }
+    }
+    let (mut cur, rest) = match existing_prefix {
+        Some((canon, len)) => (canon, &comps[len..]),
+        None => (PathBuf::new(), comps.as_slice()),
+    };
+    for comp in rest {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(std::path::MAIN_SEPARATOR_STR),
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(s) => cur.push(s),
+            std::path::Component::ParentDir => {
+                if !cur.pop() {
+                    return Err(format!(
+                        "path '{}' traverses above filesystem root",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(cur)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confine_mcp_dir_inner(
+    field: &str,
+    raw: &str,
+    base: &Path,
+    canonical_base: &Path,
+    canonical_cwd: &Path,
+    must_exist: bool,
+    explicit_wd: bool,
+    workspace_root_env: Option<&str>,
+) -> std::result::Result<PathBuf, String> {
+    if raw.chars().any(char::is_control) {
+        return Err(format!("{field} must not contain control characters"));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{field} must not start with '-' (got '{trimmed}')"));
+    }
+
+    let raw_path = Path::new(trimmed);
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        base.join(raw_path)
+    };
+    if must_exist && !candidate.is_dir() {
+        return Err(format!(
+            "{field} '{trimmed}' (resolved to '{}') does not exist or is not a directory",
+            candidate.display()
+        ));
+    }
+
+    let canon = canonicalize_or_lex(&candidate)?;
+    if canon.parent().is_none() {
+        return Err(format!(
+            "{field} '{trimmed}' resolves to filesystem root '{}', which is not allowed",
+            canon.display()
+        ));
+    }
+    if raw_path.is_relative() && has_parent_dir(trimmed) && !canon.starts_with(canonical_base) {
+        return Err(format!(
+            "{field} '{trimmed}' escapes base directory '{}'",
+            canonical_base.display()
+        ));
+    }
+    if explicit_wd && matches!(field, "project_dir" | "store") && !canon.starts_with(canonical_base) {
+        return Err(format!(
+            "{field} '{trimmed}' (resolved to '{}') is outside working_dir '{}'",
+            canon.display(),
+            canonical_base.display()
+        ));
+    }
+
+    let explicit_root = workspace_root_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(root) = explicit_root {
+        let canonical_root = canonicalize_or_lex(Path::new(root))?;
+        if !canon.starts_with(&canonical_root) {
+            return Err(format!(
+                "{field} '{trimmed}' (resolved to '{}') is outside REWIND_MCP_WORKSPACE_ROOT '{}'",
+                canon.display(),
+                canonical_root.display()
+            ));
+        }
+    } else {
+        let canonical_tmp = canonicalize_or_lex(&std::env::temp_dir())?;
+        let in_cwd = canon.starts_with(canonical_cwd);
+        let in_tmp = canon.starts_with(&canonical_tmp) && canon != canonical_tmp;
+        if !in_cwd && !in_tmp {
+            return Err(format!(
+                "{field} '{trimmed}' (resolved to '{}') is outside allowed workspace root '{}' and temp directory",
+                canon.display(),
+                canonical_cwd.display()
+            ));
+        }
+    }
+
+    Ok(canon)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn confine_mcp_dir(
+    field: &str,
+    raw: &str,
+    base: &Path,
+    must_exist: bool,
+) -> std::result::Result<PathBuf, String> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("{field}: failed to resolve current directory: {e}"))?;
+    let canonical_cwd = canonicalize_or_lex(&cwd)?;
+    let canonical_base = canonicalize_or_lex(base)?;
+    let explicit_wd = canonical_base != canonical_cwd;
+    let env_root = std::env::var("REWIND_MCP_WORKSPACE_ROOT").ok();
+    confine_mcp_dir_inner(
+        field,
+        raw,
+        base,
+        &canonical_base,
+        &canonical_cwd,
+        must_exist,
+        explicit_wd,
+        env_root.as_deref(),
+    )
+}
+
 /// Resolve a relative `working_dir` once against the server's cwd (it must be
-/// an existing directory) and a relative `store` once against the working
-/// directory, so every child gets absolute paths and never re-applies a
-/// relative prefix inside a cwd that already has it.
+/// an existing directory), confine `working_dir`, `project_dir`, and `store` to
+/// the workspace/temp boundaries, and resolve relative `project_dir`/`store`
+/// once against `working_dir`, so every child gets confined absolute paths.
 fn absolutize_dirs(mut args: Value) -> std::result::Result<Value, ToolDispatchError> {
     let Some(obj) = args.as_object_mut() else {
         return Ok(args);
     };
     let cwd = std::env::current_dir().map_err(err_exec)?;
+    let canonical_cwd = canonicalize_or_lex(&cwd).map_err(ToolDispatchError::InvalidParams)?;
+    let env_root = std::env::var("REWIND_MCP_WORKSPACE_ROOT").ok();
+
     let raw_wd = obj
         .get("working_dir")
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_string());
-    let base = match raw_wd {
-        Some(raw) if !raw.is_empty() => {
-            let abs = cwd.join(&raw);
-            if !abs.is_dir() {
-                return Err(ToolDispatchError::InvalidParams(format!(
-                    "working_dir '{raw}' (resolved to '{}') does not exist or is not a directory",
-                    abs.display()
-                )));
+        .map(str::to_string);
+    let (base, canonical_base, explicit_wd) = match raw_wd {
+        Some(raw) if raw.chars().any(char::is_control) => {
+            return Err(ToolDispatchError::InvalidParams(
+                "working_dir must not contain control characters".to_string(),
+            ));
+        }
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                obj.remove("working_dir");
+                (cwd.clone(), canonical_cwd.clone(), false)
+            } else {
+                let canon = confine_mcp_dir_inner(
+                    "working_dir",
+                    trimmed,
+                    &cwd,
+                    &canonical_cwd,
+                    &canonical_cwd,
+                    true,
+                    false,
+                    env_root.as_deref(),
+                )
+                .map_err(ToolDispatchError::InvalidParams)?;
+                let abs = if Path::new(trimmed).is_absolute() && !has_parent_dir(trimmed) {
+                    PathBuf::from(trimmed)
+                } else {
+                    canon.clone()
+                };
+                obj.insert("working_dir".into(), json!(abs.to_string_lossy()));
+                (abs, canon, true)
             }
-            obj.insert("working_dir".into(), json!(abs.to_string_lossy()));
-            abs
         }
-        Some(_) => {
-            obj.remove("working_dir");
-            cwd
-        }
-        None => cwd,
+        None => (cwd.clone(), canonical_cwd.clone(), false),
     };
-    if let Some(store) = obj.get("store").and_then(Value::as_str) {
-        let store = store.trim();
+
+    if let Some(raw_pd) = obj
+        .get("project_dir")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        let canon = confine_mcp_dir_inner(
+            "project_dir",
+            &raw_pd,
+            &base,
+            &canonical_base,
+            &canonical_cwd,
+            false,
+            explicit_wd,
+            env_root.as_deref(),
+        )
+        .map_err(ToolDispatchError::InvalidParams)?;
+        let trimmed = raw_pd.trim();
+        if Path::new(trimmed).is_relative() {
+            let abs = if !has_parent_dir(trimmed) {
+                base.join(trimmed)
+            } else {
+                canon
+            };
+            obj.insert("project_dir".into(), json!(abs.to_string_lossy()));
+        }
+    }
+
+    if let Some(raw_store) = obj.get("store").and_then(Value::as_str).map(str::to_string) {
+        if raw_store.chars().any(char::is_control) {
+            return Err(ToolDispatchError::InvalidParams(
+                "store must not contain control characters".to_string(),
+            ));
+        }
+        let store = raw_store.trim();
         // A flag-shaped value is left as given so the tool's own checks reject it
         // (joining it to a directory would hide it from them).
-        if !store.is_empty() && !store.starts_with('-') && Path::new(store).is_relative() {
-            let abs = base.join(store);
-            obj.insert("store".into(), json!(abs.to_string_lossy()));
+        if !store.is_empty() && !store.starts_with('-') {
+            let canon = confine_mcp_dir_inner(
+                "store",
+                store,
+                &base,
+                &canonical_base,
+                &canonical_cwd,
+                false,
+                explicit_wd,
+                env_root.as_deref(),
+            )
+            .map_err(ToolDispatchError::InvalidParams)?;
+            if Path::new(store).is_relative() {
+                let abs = if !has_parent_dir(store) {
+                    base.join(store)
+                } else {
+                    canon
+                };
+                obj.insert("store".into(), json!(abs.to_string_lossy()));
+            }
         }
     }
     Ok(args)
@@ -1755,17 +1976,75 @@ fn validate_repro_trust(p: &ReproParams) -> std::result::Result<(), String> {
             return Err(format!("rewind_repro: `{name}` must not start with '-' (got '{v}')"));
         }
     }
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("rewind_repro: failed to resolve current directory: {e}"))?;
+    let canonical_cwd = canonicalize_or_lex(&cwd)?;
+    let env_root = std::env::var("REWIND_MCP_WORKSPACE_ROOT").ok();
+    if let Some(raw_wd) = p.working_dir.as_deref() {
+        if raw_wd.chars().any(char::is_control) {
+            return Err("rewind_repro: working_dir must not contain control characters".to_string());
+        }
+    }
+    let explicit_wd = non_empty(p.working_dir.as_deref()).is_some();
+    let wd = if let Some(raw_wd) = non_empty(p.working_dir.as_deref()) {
+        confine_mcp_dir_inner(
+            "working_dir",
+            raw_wd,
+            &cwd,
+            &canonical_cwd,
+            &canonical_cwd,
+            true,
+            false,
+            env_root.as_deref(),
+        )?
+    } else {
+        canonical_cwd.clone()
+    };
+    if let Some(raw_pd) = p.project_dir.as_deref() {
+        if raw_pd.chars().any(char::is_control) {
+            return Err("rewind_repro: project_dir must not contain control characters".to_string());
+        }
+    }
+    let workspace = if let Some(raw_pd) = non_empty(p.project_dir.as_deref()) {
+        confine_mcp_dir_inner(
+            "project_dir",
+            raw_pd,
+            &wd,
+            &wd,
+            &canonical_cwd,
+            false,
+            explicit_wd,
+            env_root.as_deref(),
+        )?
+    } else {
+        wd.clone()
+    };
+    if let Some(raw_store) = p.store.as_deref() {
+        if raw_store.chars().any(char::is_control) {
+            return Err("rewind_repro: store must not contain control characters".to_string());
+        }
+    }
+    if let Some(raw_store) = non_empty(p.store.as_deref()) {
+        confine_mcp_dir_inner(
+            "store",
+            raw_store,
+            &wd,
+            &wd,
+            &canonical_cwd,
+            false,
+            explicit_wd,
+            env_root.as_deref(),
+        )?;
+    }
+
     if p.cp.is_none() && p.agent_jar.is_none() {
         return Ok(());
     }
-    let base = std::env::current_dir().unwrap_or_default();
-    let wd = non_empty(p.working_dir.as_deref()).map(|w| base.join(w)).unwrap_or(base);
-    let workspace = non_empty(p.project_dir.as_deref()).map(|d| wd.join(d)).unwrap_or(wd.clone());
     let policy = rewind_core::capsule::trust::CapsuleTrustPolicy::discover(
         &workspace,
         rewind_core::capsule::trust::TrustOptions::default(),
     );
-    let resolve = |e: &Path| if e.is_absolute() { e.to_path_buf() } else { wd.join(e) };
+    let resolve = |e: &Path| if e.is_absolute() { e.to_path_buf() } else { workspace.join(e) };
     if let Some(jar) = non_empty(p.agent_jar.as_deref()) {
         if !policy.is_trusted_classpath_entry(&resolve(Path::new(jar))) {
             return Err(format!(
@@ -1974,8 +2253,13 @@ fn cli_failure(
     stderr: &[u8],
     command: &[String],
 ) -> anyhow::Error {
+    let scrubber = SecretScrubber::from_ambient_env();
     let (stdout_tail, stdout_truncated) = tail(stdout);
     let (stderr_tail, stderr_truncated) = tail(stderr);
+    let stdout_tail = scrubber.scrub_excerpt(&stdout_tail);
+    let stderr_tail = scrubber.scrub_excerpt(&stderr_tail);
+    let message = scrubber.scrub(&message);
+    let command = scrubber.scrub_argv(command);
     let next: Vec<&str> = match kind {
         "timeout" => vec!["Raise `timeout_s` (or REWIND_MCP_TOOL_TIMEOUT_S), or narrow the call (fewer seeds, tasks or tests)."],
         "spawn" => vec!["Install the rewind binaries or point REWIND_BIN / REWIND_JVM_BIN / REWIND_PY_BIN at them."],
@@ -2225,6 +2509,33 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
     Ok(args)
 }
 
+fn scrub_value_strings(val: &mut Value, scrubber: &SecretScrubber) {
+    match val {
+        Value::String(s) => {
+            if let std::borrow::Cow::Owned(scrubbed) = scrubber.scrub_cow(s) {
+                *s = scrubbed;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_value_strings(item, scrubber);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if matches!(k.as_str(), "stderrTail" | "stdoutTail") {
+                    if let Value::String(s) = v {
+                        *s = scrubber.scrub_excerpt(s);
+                        continue;
+                    }
+                }
+                scrub_value_strings(v, scrubber);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 fn compact_check_json(val: &mut Value) {
     // Surface key analysis fields at top-level for direct consumption while keeping token output compact.
     if let Some(obj) = val.as_object_mut() {
@@ -2254,8 +2565,24 @@ fn compact_check_json(val: &mut Value) {
                 .collect();
             obj.insert("retainedPassingRunIds".into(), Value::Array(ids));
         }
-        if let Some(ff) = obj.get_mut("firstFailure").and_then(|v| v.as_object_mut()) {
-            ff.remove("command");
+        for key in ["firstFailure", "firstUnmatchedFailure"] {
+            if let Some(ff) = obj.get_mut(key).and_then(|v| v.as_object_mut()) {
+                ff.remove("command");
+            }
+        }
+        if let Some(ex) = obj.get_mut("exhaustive").and_then(|v| v.as_object_mut()) {
+            if let Some(ff) = ex.get_mut("firstFailure").and_then(|v| v.as_object_mut()) {
+                ff.remove("command");
+            }
+            for list_key in ["records", "retainedPassing", "failedRuns"] {
+                if let Some(items) = ex.get_mut(list_key).and_then(|v| v.as_array_mut()) {
+                    for item in items.iter_mut() {
+                        if let Some(rec) = item.as_object_mut() {
+                            rec.remove("command");
+                        }
+                    }
+                }
+            }
         }
         for array_key in ["failedRuns", "harnessErrorRuns"] {
             let mut counts = None;
@@ -2298,6 +2625,8 @@ fn compact_check_json(val: &mut Value) {
             }
         }
     }
+    let scrubber = SecretScrubber::from_ambient_env();
+    scrub_value_strings(val, &scrubber);
 }
 
 /// How many `failedRuns` / `harnessErrorRuns` entries `rewind_check` returns.
@@ -2523,14 +2852,21 @@ fn run_rewind_where(p: WhereParams) -> Result<Value> {
 const LS_FAILURE_CHARS: usize = 200;
 
 fn format_ls_runs(runs: &[RunRecord], verbose: bool) -> Result<Vec<Value>> {
+    let scrubber = SecretScrubber::from_ambient_env();
     let mut out = Vec::with_capacity(runs.len());
     for rec in runs {
         if verbose {
-            out.push(serde_json::to_value(rec)?);
+            let mut val = serde_json::to_value(rec)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("command".into(), json!(scrubber.scrub_argv(&rec.command)));
+            }
+            scrub_value_strings(&mut val, &scrubber);
+            out.push(val);
             continue;
         }
         let failure = rec.failure.as_ref().map(|f| {
-            let line = format!("{}: {}", f.kind, f.message.replace('\n', " "));
+            let scrubbed_msg = scrubber.scrub(&f.message);
+            let line = format!("{}: {}", f.kind, scrubbed_msg.replace('\n', " "));
             if line.chars().count() > LS_FAILURE_CHARS {
                 let cut: String = line.chars().take(LS_FAILURE_CHARS).collect();
                 format!("{cut}…")
@@ -3613,6 +3949,8 @@ fi
         assert_eq!(resolve_rewind_bin().unwrap(), mock_rewind);
 
         let wd = tmp.path().to_string_lossy().into_owned();
+        let custom_store = tmp.path().join("custom-store");
+        let custom_store_str = custom_store.to_string_lossy().into_owned();
         let prove_out = call_tool(
             "rewind_prove",
             json!({
@@ -3621,7 +3959,7 @@ fi
                 "max_probes": 12,
                 "runtime": "jvm",
                 "working_dir": wd,
-                "store": "/tmp/custom-store",
+                "store": custom_store_str,
                 "out": "proof.json",
                 "cp": "build/classes",
                 "junit": true
@@ -3648,7 +3986,7 @@ fi
                 "--runtime",
                 "jvm",
                 "--store",
-                "/tmp/custom-store",
+                custom_store_str.as_str(),
                 "--out",
                 "proof.json",
                 "--cp",
@@ -4156,6 +4494,8 @@ echo '{{"schemaVersion":"rewind-repro/v1","verdict":{{"verdict":"flake_proven","
         std::env::set_var("REWIND_BIN", &mock_rewind);
 
         let wd = tmp.path().to_string_lossy().into_owned();
+        let repro_store = tmp.path().join("repro-store");
+        let repro_store_str = repro_store.to_string_lossy().into_owned();
         let out_last = call_tool(
             "rewind_repro",
             json!({
@@ -4163,7 +4503,7 @@ echo '{{"schemaVersion":"rewind-repro/v1","verdict":{{"verdict":"flake_proven","
                 "working_dir": wd,
                 "seeds": 100,
                 "jobs": 2,
-                "store": "/tmp/repro-store"
+                "store": repro_store_str
             }),
         )
         .unwrap_or_else(|e| panic!("rewind_repro --last failed: {e:?}"));
@@ -4187,7 +4527,7 @@ echo '{{"schemaVersion":"rewind-repro/v1","verdict":{{"verdict":"flake_proven","
                 "--jobs",
                 "2",
                 "--store",
-                "/tmp/repro-store",
+                repro_store_str.as_str(),
                 "--json",
             ]
         );
@@ -5478,5 +5818,197 @@ BUILD FAILED in 2s
             msg.contains("invalid step range: from (20) must be <= to (10)"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[test]
+    fn absolutize_dirs_and_confine_mcp_dir_reject_escaping_and_root_paths() {
+        for bad_wd in ["/", "../../.."] {
+            match absolutize_dirs(json!({"working_dir": bad_wd})) {
+                Err(ToolDispatchError::InvalidParams(msg)) => {
+                    assert!(msg.contains("working_dir"), "{bad_wd}: {msg}");
+                }
+                other => panic!("expected InvalidParams for working_dir={bad_wd}, got {other:?}"),
+            }
+        }
+        match absolutize_dirs(json!({"store": "../../../outside"})) {
+            Err(ToolDispatchError::InvalidParams(msg)) => {
+                assert!(msg.contains("store"), "{msg}");
+            }
+            other => panic!("expected InvalidParams for escaping store, got {other:?}"),
+        }
+
+        let dir = tempdir().unwrap();
+        let other_dir = tempdir().unwrap();
+        let wd = dir.path().to_string_lossy().into_owned();
+        let other = other_dir.path().to_string_lossy().into_owned();
+        match absolutize_dirs(json!({"working_dir": wd, "project_dir": other})) {
+            Err(ToolDispatchError::InvalidParams(msg)) => {
+                assert!(msg.contains("project_dir"), "{msg}");
+            }
+            other => panic!("expected InvalidParams for project_dir outside working_dir, got {other:?}"),
+        }
+
+        // Direct confine_mcp_dir checks.
+        assert!(confine_mcp_dir("working_dir", &wd, dir.path(), true).is_ok());
+        assert!(confine_mcp_dir("project_dir", "/", dir.path(), false).is_err());
+        assert!(confine_mcp_dir("store", "../../outside", dir.path(), false).is_err());
+
+        // Explicit workspace root confines even tempdir paths outside that root.
+        let root_str = dir.path().to_string_lossy().into_owned();
+        let canon_cwd = canonicalize_or_lex(&std::env::current_dir().unwrap()).unwrap();
+        let canon_dir = canonicalize_or_lex(dir.path()).unwrap();
+        assert!(confine_mcp_dir_inner(
+            "working_dir",
+            &wd,
+            dir.path(),
+            &canon_dir,
+            &canon_cwd,
+            true,
+            false,
+            Some(&root_str),
+        )
+        .is_ok());
+        assert!(confine_mcp_dir_inner(
+            "working_dir",
+            &other,
+            other_dir.path(),
+            &canonicalize_or_lex(other_dir.path()).unwrap(),
+            &canon_cwd,
+            true,
+            false,
+            Some(&root_str),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rewind_repro_rejects_escaping_paths_even_without_cp_or_agent_jar() {
+        let dir = tempdir().unwrap();
+        let other = tempdir().unwrap();
+        let wd = dir.path().to_string_lossy().into_owned();
+        let other_str = other.path().to_string_lossy().into_owned();
+
+        let bad_cases = [
+            json!({"last": true, "project_dir": "/"}),
+            json!({"last": true, "working_dir": "/"}),
+            json!({"last": true, "project_dir": "../../../.."}),
+            json!({"last": true, "working_dir": wd, "project_dir": other_str}),
+            json!({"last": true, "store": "/etc/rewind"}),
+            json!({"last": true, "store": "../../../outside"}),
+            json!({"last": true, "working_dir": wd, "store": "../../outside"}),
+        ];
+
+        for args in bad_cases {
+            match call_tool("rewind_repro", args.clone()) {
+                Err(ToolDispatchError::InvalidParams(_)) => {}
+                other => panic!("rewind_repro must reject {args}: got {other:?}"),
+            }
+            let p: ReproParams = parse_params(args.clone()).unwrap();
+            assert!(
+                validate_repro_trust(&p).is_err(),
+                "validate_repro_trust must reject {args} directly"
+            );
+        }
+
+        // Relative cp resolves against project_dir (workspace), not working_dir.
+        let subproj = dir.path().join("subproj");
+        std::fs::create_dir_all(subproj.join("libs")).unwrap();
+        std::fs::write(subproj.join("libs/app.jar"), b"jar").unwrap();
+        let p: ReproParams = parse_params(json!({
+            "last": true,
+            "working_dir": wd,
+            "project_dir": "subproj",
+            "cp": "libs/app.jar",
+        }))
+        .unwrap();
+        assert!(
+            validate_repro_trust(&p).is_ok(),
+            "relative cp under project_dir must validate against project_dir"
+        );
+    }
+
+    #[test]
+    fn compact_check_json_and_cli_failure_and_ls_strip_commands_and_scrub_secrets() {
+        let mut raw = json!({
+            "totalSchedules": 4,
+            "failed": 1,
+            "firstFailure": {
+                "runId": "f1",
+                "command": ["java", "-Ddb.password=supersecret"],
+                "failure": {"kind": "assertion", "message": "Authorization: Bearer tok_abc123 failed"}
+            },
+            "firstUnmatchedFailure": {
+                "runId": "f2",
+                "command": ["java", "-Dapi.secret=topsecret"],
+                "failure": {"kind": "runtime", "message": "call with -Ddb.password=hunter2"}
+            },
+            "exhaustive": {
+                "firstFailure": {
+                    "runId": "ex_f",
+                    "command": ["java", "-cp", "secret.jar"]
+                },
+                "records": [{
+                    "runId": "r1",
+                    "command": ["java", "r1"],
+                    "failure": {"kind": "assertion", "message": "Bearer ex_tok_999"}
+                }],
+                "retainedPassing": [{
+                    "runId": "p1",
+                    "command": ["java", "p1"]
+                }],
+                "failedRuns": [{
+                    "runId": "fr1",
+                    "command": ["java", "fr1"]
+                }]
+            },
+            "stderrTail": "Header Bearer tail_secret_xyz",
+            "stdoutTail": "flag -Dservice.password=tail_pw_123"
+        });
+
+        compact_check_json(&mut raw);
+
+        assert!(raw["firstFailure"].get("command").is_none());
+        assert!(raw["firstUnmatchedFailure"].get("command").is_none());
+        assert!(raw["exhaustive"]["firstFailure"].get("command").is_none());
+        assert!(raw["exhaustive"]["records"][0].get("command").is_none());
+        assert!(raw["exhaustive"]["retainedPassing"][0].get("command").is_none());
+        assert!(raw["exhaustive"]["failedRuns"][0].get("command").is_none());
+
+        let serialized = raw.to_string();
+        for secret in ["tok_abc123", "hunter2", "ex_tok_999", "tail_secret_xyz", "tail_pw_123"] {
+            assert!(!serialized.contains(secret), "leaked {secret}: {serialized}");
+        }
+
+        let err = cli_failure(
+            "cli_exit",
+            "failed with Bearer msg_tok_111".to_string(),
+            Some(1),
+            b"stdout -Ddb.password=out_pw_222",
+            b"stderr Bearer err_tok_333",
+            &[
+                "java".to_string(),
+                "-Ddb.password=arg_pw_444".to_string(),
+                "--token".to_string(),
+                "arg_tok_555".to_string(),
+            ],
+        );
+        let err_str = err.to_string();
+        for secret in ["msg_tok_111", "out_pw_222", "err_tok_333", "arg_pw_444", "arg_tok_555"] {
+            assert!(!err_str.contains(secret), "cli_failure leaked {secret}: {err_str}");
+        }
+
+        let mut rec = sample_record("lssec001", RuntimeKind::Jvm, "pkg.SecretTest#run");
+        rec.command = vec![
+            "java".to_string(),
+            "-Ddb.password=ls_pw_666".to_string(),
+            "--token".to_string(),
+            "ls_tok_777".to_string(),
+        ];
+        rec.failure.as_mut().unwrap().message = "Bearer ls_msg_888".to_string();
+        let rows = format_ls_runs(&[rec], true).unwrap();
+        let row_str = rows[0].to_string();
+        for secret in ["ls_pw_666", "ls_tok_777", "ls_msg_888"] {
+            assert!(!row_str.contains(secret), "rewind_ls leaked {secret}: {row_str}");
+        }
     }
 }

@@ -17,11 +17,14 @@ use walkdir::WalkDir;
 use super::{RiskVector, TestRiskProfile};
 use crate::classfile::parser::{
     parse_class, ClassView, Operand, ACC_ABSTRACT, ACC_ANNOTATION, ACC_FINAL, ACC_INTERFACE,
-    ACC_PUBLIC, ACC_STATIC, ACC_SYNCHRONIZED,
+    ACC_PUBLIC, ACC_STATIC, ACC_SYNCHRONIZED, ACC_SYNTHETIC,
 };
 
 /// Constant-pool reachability depth used for risk profiling.
-pub const REACHABILITY_DEPTH: usize = 3;
+pub const REACHABILITY_DEPTH: usize = 5;
+
+/// Maximum number of CHA subtype edges traversed per interface/base class.
+const MAX_CHA_SUBTYPES: usize = 32;
 
 /// Method annotation descriptors that mark a test method.
 pub const TEST_METHOD_ANNOTATIONS: &[(&str, &str)] = &[
@@ -250,7 +253,14 @@ fn is_collection_descriptor(desc: &str) -> bool {
 fn classify_member(risk: &mut RiskVector, opcode: u8, owner: &str, name: &str, desc: &str) {
     let is_new = opcode == 0xbb;
     // Threads
-    if owner == "java/lang/Thread" && (is_new || name == "start") {
+    if (owner == "java/lang/Thread"
+        && (is_new
+            || matches!(
+                name,
+                "start" | "startVirtualThread" | "ofVirtual" | "ofPlatform"
+            )))
+        || owner.starts_with("java/lang/Thread$Builder")
+    {
         risk.threads += 1;
     }
     if owner == "java/lang/Thread" && name == "sleep" {
@@ -262,12 +272,15 @@ fn classify_member(risk: &mut RiskVector, opcode: u8, owner: &str, name: &str, d
             || owner.ends_with("ForkJoinPool")
             || owner.ends_with("CompletableFuture")))
         || owner == "java/util/Timer"
+        || owner == "java/util/concurrent/StructuredTaskScope"
+        || owner.starts_with("java/util/concurrent/StructuredTaskScope$")
     {
         risk.async_tasks += 1;
     }
     // Locks & atomics & sync helpers
     if owner.starts_with("java/util/concurrent/locks/")
         || owner.starts_with("java/util/concurrent/atomic/")
+        || owner == "java/lang/invoke/VarHandle"
         || matches!(
             owner,
             "java/util/concurrent/CountDownLatch"
@@ -315,6 +328,11 @@ fn classify_member(risk: &mut RiskVector, opcode: u8, owner: &str, name: &str, d
                     | "getConstructors"
             ))
         || owner == "java/util/Random"
+        || owner == "java/util/concurrent/ThreadLocalRandom"
+        || owner == "java/security/SecureRandom"
+        || owner == "java/util/SplittableRandom"
+        || owner == "kotlin/random/Random"
+        || owner.starts_with("kotlin/random/Random$")
         || (owner == "java/lang/Math" && name == "random")
         || (owner == "java/util/UUID" && name == "randomUUID")
         || owner == "java/util/ServiceLoader";
@@ -459,6 +477,25 @@ fn compute_facts(
                         }
                     }
                 }
+                0xba => {
+                    if let Operand::InvokeDynamic { cp_index } = ins.operand {
+                        if let Some(target) = cv.resolve_invokedynamic_target(cp_index) {
+                            let opcode = if target.impl_ref_kind == 8 { 0xbb } else { 0xb8 };
+                            classify_member(
+                                &mut facts.risk,
+                                opcode,
+                                &target.impl_owner,
+                                &target.impl_name,
+                                &target.impl_descriptor,
+                            );
+                            if target.impl_owner.as_str() != cv.this_class.as_ref()
+                                && is_project(&target.impl_owner)
+                            {
+                                facts.refs.insert(target.impl_owner);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -483,7 +520,16 @@ fn add_risk(into: &mut RiskVector, from: &RiskVector) {
 pub struct ClassFactsTable {
     parsed: BTreeMap<String, ParsedClass>,
     facts: BTreeMap<String, ClassFacts>,
+    subtypes: BTreeMap<String, Vec<String>>,
     unparseable: BTreeMap<String, String>,
+}
+
+fn is_skippable_inner_name(simple: &str) -> bool {
+    simple.contains("$$")
+        || simple
+            .split('$')
+            .skip(1)
+            .any(|seg| seg.as_bytes().first().is_some_and(u8::is_ascii_digit))
 }
 
 impl ClassFactsTable {
@@ -515,13 +561,25 @@ impl ClassFactsTable {
         let is_project = |n: &str| index.contains(n);
         let mut parsed = BTreeMap::new();
         let mut facts = BTreeMap::new();
+        let mut subtypes: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (name, cv) in &views {
             parsed.insert(name.clone(), parse_summary(cv));
             facts.insert(name.clone(), compute_facts(cv, &fields, &is_project));
+            if let Some(sup) = cv.super_class.as_ref() {
+                if sup.as_ref() != name.as_str() && is_project(sup.as_ref()) {
+                    subtypes.entry(sup.to_string()).or_default().push(name.clone());
+                }
+            }
+            for iface in &cv.interfaces {
+                if iface.as_ref() != name.as_str() && is_project(iface.as_ref()) {
+                    subtypes.entry(iface.to_string()).or_default().push(name.clone());
+                }
+            }
         }
         Self {
             parsed,
             facts,
+            subtypes,
             unparseable,
         }
     }
@@ -543,11 +601,11 @@ impl ClassFactsTable {
     /// Returns `(framework, test methods)` when `internal` is a runnable test class.
     fn test_methods_of(&self, internal: &str) -> Option<(String, Vec<String>)> {
         let pc = self.parsed.get(internal)?;
-        if (pc.access_flags & (ACC_ABSTRACT | ACC_INTERFACE | ACC_ANNOTATION)) != 0 {
+        if (pc.access_flags & (ACC_ABSTRACT | ACC_INTERFACE | ACC_ANNOTATION | ACC_SYNTHETIC)) != 0 {
             return None;
         }
         let simple = internal.rsplit('/').next().unwrap_or(internal);
-        if simple.contains('$') {
+        if is_skippable_inner_name(simple) {
             return None;
         }
         let mut frameworks = BTreeSet::new();
@@ -589,7 +647,7 @@ impl ClassFactsTable {
     }
 
     /// Merges facts over the class, its superclass chain, and project classes reachable
-    /// within [`REACHABILITY_DEPTH`] constant-pool hops.
+    /// within [`REACHABILITY_DEPTH`] constant-pool and CHA subtype hops.
     fn reachable_profile(&self, internal: &str) -> (TestRiskProfile, bool, Option<String>) {
         let mut profile = TestRiskProfile {
             test_id: dotted(internal),
@@ -599,14 +657,15 @@ impl ClassFactsTable {
         let mut note = None;
         let mut seen = BTreeSet::new();
         let mut queue = VecDeque::new();
-        queue.push_back((internal.to_string(), 0usize));
+        if seen.insert(internal.to_string()) {
+            queue.push_back((internal.to_string(), 0usize));
+        }
         for s in self.super_chain(internal) {
-            queue.push_back((s, 0));
+            if seen.insert(s.clone()) {
+                queue.push_back((s, 0));
+            }
         }
         while let Some((name, depth)) = queue.pop_front() {
-            if !seen.insert(name.clone()) {
-                continue;
-            }
             if let Some(err) = self.unparseable.get(&name) {
                 unknown = true;
                 note.get_or_insert_with(|| {
@@ -624,12 +683,26 @@ impl ClassFactsTable {
             profile
                 .static_read_keys
                 .extend(f.static_read_keys.iter().cloned());
+            let subtype_slice = if depth > 0 {
+                self.subtypes.get(&name).map(|v| v.as_slice()).unwrap_or(&[])
+            } else {
+                &[]
+            };
+            let mut edges = f.refs.iter().chain(subtype_slice.iter().take(MAX_CHA_SUBTYPES));
             if depth < REACHABILITY_DEPTH {
-                for r in &f.refs {
-                    if !seen.contains(r) {
+                for r in edges {
+                    if seen.insert(r.clone()) {
                         queue.push_back((r.clone(), depth + 1));
                     }
                 }
+            } else if let Some(unexplored) = edges.find(|r| !seen.contains(*r)) {
+                unknown = true;
+                note.get_or_insert_with(|| {
+                    format!(
+                        "reachability depth limit ({REACHABILITY_DEPTH}) reached before {}",
+                        dotted(unexplored)
+                    )
+                });
             }
         }
         (profile, unknown, note)
@@ -742,6 +815,38 @@ mod tests {
     use super::super::fixtures::*;
     use super::super::prune_pure_tests;
     use super::*;
+    use crate::classfile::parser::test_builder::ClassBuilder;
+    use crate::classfile::parser::AnnotationInfo;
+
+    fn add_annotated_test_method(
+        b: &mut ClassBuilder,
+        name: &str,
+        anno_desc: &str,
+        code: Vec<u8>,
+    ) {
+        b.add_method_full(
+            ACC_PUBLIC,
+            name,
+            "()V",
+            4,
+            1,
+            Some(code),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![AnnotationInfo {
+                descriptor: anno_desc.to_string(),
+                visible: true,
+                elements: Vec::new(),
+            }],
+            Vec::new(),
+        );
+    }
+
+    fn op_u16(op: u8, idx: u16) -> [u8; 3] {
+        let [hi, lo] = idx.to_be_bytes();
+        [op, hi, lo]
+    }
 
     fn fixture_index() -> ClassIndex {
         let mut idx = ClassIndex::default();
@@ -865,5 +970,250 @@ mod tests {
         let names = class_names_under(&roots).unwrap();
         assert!(names.contains("fx/FixtureJUnit4Test"));
         assert!(names.contains("fx/FixtureJUnit5Test"));
+    }
+
+    #[test]
+    fn discovers_nested_and_enclosed_inner_test_classes_while_skipping_anonymous() {
+        let mut idx = ClassIndex::default();
+
+        let mut outer = ClassBuilder::new("fx/OuterTest");
+        outer.add_method(ACC_PUBLIC, "<init>", "()V", Some(vec![0xb1]));
+        idx.insert_bytes("", outer.build());
+
+        let mut nested = ClassBuilder::new("fx/OuterTest$NestedCases");
+        add_annotated_test_method(
+            &mut nested,
+            "nestedCase",
+            "Lorg/junit/jupiter/api/Test;",
+            vec![0xb1],
+        );
+        idx.insert_bytes("", nested.build());
+
+        let mut enclosed = ClassBuilder::new("fx/OuterTest$StaticEnclosed");
+        enclosed.access_flags(ACC_PUBLIC | ACC_STATIC);
+        add_annotated_test_method(&mut enclosed, "enclosedCase", "Lorg/junit/Test;", vec![0xb1]);
+        idx.insert_bytes("", enclosed.build());
+
+        let mut helper = ClassBuilder::new("fx/OuterTest$HelperDto");
+        helper.access_flags(ACC_PUBLIC | ACC_STATIC);
+        helper.add_method(ACC_PUBLIC, "helper", "()V", Some(vec![0xb1]));
+        idx.insert_bytes("", helper.build());
+
+        let mut anon = ClassBuilder::new("fx/OuterTest$1");
+        add_annotated_test_method(&mut anon, "anonCase", "Lorg/junit/Test;", vec![0xb1]);
+        idx.insert_bytes("", anon.build());
+
+        let mut nested_anon = ClassBuilder::new("fx/OuterTest$NestedCases$2");
+        add_annotated_test_method(&mut nested_anon, "deepAnon", "Lorg/junit/Test;", vec![0xb1]);
+        idx.insert_bytes("", nested_anon.build());
+
+        let mut lambda_cls = ClassBuilder::new("fx/OuterTest$$Lambda$1");
+        add_annotated_test_method(&mut lambda_cls, "lamCase", "Lorg/junit/Test;", vec![0xb1]);
+        idx.insert_bytes("", lambda_cls.build());
+
+        let mut synth = ClassBuilder::new("fx/OuterTest$SyntheticBridge");
+        synth.access_flags(ACC_PUBLIC | ACC_SYNTHETIC);
+        add_annotated_test_method(&mut synth, "synthCase", "Lorg/junit/Test;", vec![0xb1]);
+        idx.insert_bytes("", synth.build());
+
+        let table = ClassFactsTable::build(&idx);
+        let names: BTreeSet<String> = idx.class_names().cloned().collect();
+        let classes = enumerate_test_classes(&table, &names, "m");
+        let got: Vec<(&str, &str, Vec<&str>)> = classes
+            .iter()
+            .map(|c| {
+                (
+                    c.class_name.as_str(),
+                    c.framework.as_str(),
+                    c.test_methods.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("fx.OuterTest$NestedCases", "junit5", vec!["nestedCase"]),
+                ("fx.OuterTest$StaticEnclosed", "junit4", vec!["enclosedCase"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn invokedynamic_method_ref_prevents_pure_pruning() {
+        let mut b = ClassBuilder::new("fx/IndyTimerTest");
+        let mf_ref = b.add_methodref(
+            "java/lang/invoke/LambdaMetafactory",
+            "metafactory",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        );
+        let mf_mh = b.add_method_handle(6, mf_ref);
+        let sam_mt = b.add_method_type("()J");
+        let nano_ref = b.add_methodref("java/lang/System", "nanoTime", "()J");
+        let nano_mh = b.add_method_handle(6, nano_ref);
+        let inst_mt = b.add_method_type("()J");
+        let bsm_idx = b.add_bootstrap_method(mf_mh, vec![sam_mt, nano_mh, inst_mt]);
+        let indy_idx = b.add_invoke_dynamic(bsm_idx, "getAsLong", "()Ljava/util/function/LongSupplier;");
+
+        let mut code = Vec::new();
+        code.extend_from_slice(&op_u16(0xba, indy_idx));
+        code.extend_from_slice(&[0, 0]);
+        code.push(0x57); // pop
+        code.push(0xb1); // return
+        add_annotated_test_method(
+            &mut b,
+            "usesMethodRef",
+            "Lorg/junit/jupiter/api/Test;",
+            code,
+        );
+
+        let mut idx = ClassIndex::default();
+        idx.insert_bytes("", b.build());
+        let table = ClassFactsTable::build(&idx);
+        let names: BTreeSet<String> = idx.class_names().cloned().collect();
+        let classes = enumerate_test_classes(&table, &names, "m");
+        assert_eq!(classes.len(), 1);
+        assert!(
+            classes[0].profile.risk.timers_clocks >= 1,
+            "expected timers_clocks from System::nanoTime method ref, got {:?}",
+            classes[0].profile.risk
+        );
+        let prune = prune_pure_tests(&[classes[0].profile.clone()]);
+        assert!(
+            prune.pruned_pure_tests.is_empty(),
+            "invokedynamic method ref must prevent pure pruning: {:?}",
+            prune
+        );
+    }
+
+    #[test]
+    fn classifies_virtual_threads_varhandle_and_modern_rngs() {
+        let mut b = ClassBuilder::new("fx/ModernJavaTest");
+        let start_vt = b.add_methodref(
+            "java/lang/Thread",
+            "startVirtualThread",
+            "(Ljava/lang/Runnable;)Ljava/lang/Thread;",
+        );
+        let builder_start = b.add_interface_methodref(
+            "java/lang/Thread$Builder$OfVirtual",
+            "start",
+            "(Ljava/lang/Runnable;)Ljava/lang/Thread;",
+        );
+        let scope_init = b.add_methodref(
+            "java/util/concurrent/StructuredTaskScope$ShutdownOnFailure",
+            "<init>",
+            "()V",
+        );
+        let var_handle_op =
+            b.add_methodref("java/lang/invoke/VarHandle", "getAndAdd", "([Ljava/lang/Object;)I");
+        let tlr_current = b.add_methodref(
+            "java/util/concurrent/ThreadLocalRandom",
+            "current",
+            "()Ljava/util/concurrent/ThreadLocalRandom;",
+        );
+        let sec_rand = b.add_methodref("java/security/SecureRandom", "nextInt", "()I");
+        let split_rand = b.add_methodref("java/util/SplittableRandom", "nextLong", "()J");
+        let kt_rand = b.add_methodref("kotlin/random/Random$Default", "nextInt", "()I");
+
+        let mut code = Vec::new();
+        code.extend_from_slice(&op_u16(0xb8, start_vt));
+        code.extend_from_slice(&op_u16(0xb9, builder_start));
+        code.extend_from_slice(&[1, 0]);
+        code.extend_from_slice(&op_u16(0xb7, scope_init));
+        code.extend_from_slice(&op_u16(0xb6, var_handle_op));
+        code.extend_from_slice(&op_u16(0xb8, tlr_current));
+        code.extend_from_slice(&op_u16(0xb6, sec_rand));
+        code.extend_from_slice(&op_u16(0xb6, split_rand));
+        code.extend_from_slice(&op_u16(0xb6, kt_rand));
+        code.push(0xb1);
+
+        add_annotated_test_method(
+            &mut b,
+            "exercisesModernApis",
+            "Lorg/junit/jupiter/api/Test;",
+            code,
+        );
+
+        let mut idx = ClassIndex::default();
+        idx.insert_bytes("", b.build());
+        let table = ClassFactsTable::build(&idx);
+        let names: BTreeSet<String> = idx.class_names().cloned().collect();
+        let classes = enumerate_test_classes(&table, &names, "m");
+        assert_eq!(classes.len(), 1);
+        let risk = &classes[0].profile.risk;
+        assert!(risk.threads >= 2, "expected virtual thread refs: {risk:?}");
+        assert!(risk.async_tasks >= 1, "expected StructuredTaskScope: {risk:?}");
+        assert!(risk.locks_atomics >= 1, "expected VarHandle: {risk:?}");
+        assert!(risk.rng_hash >= 4, "expected modern RNGs: {risk:?}");
+    }
+
+    #[test]
+    fn reachable_profile_follows_interface_subtype_implementations() {
+        let mut iface = ClassBuilder::new("fx/PaymentGateway");
+        iface.access_flags(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+        iface.add_method(ACC_PUBLIC | ACC_ABSTRACT, "charge", "()V", None);
+
+        let mut impl_cls = ClassBuilder::new("fx/AsyncStripeGateway");
+        impl_cls.add_interface("fx/PaymentGateway");
+        let run_async = b_run_async(&mut impl_cls);
+        let mut impl_code = Vec::new();
+        impl_code.extend_from_slice(&op_u16(0xb8, run_async));
+        impl_code.push(0x57); // pop
+        impl_code.push(0xb1);
+        impl_cls.add_method(ACC_PUBLIC, "charge", "()V", Some(impl_code));
+
+        let mut test_cls = ClassBuilder::new("fx/CheckoutTest");
+        let charge_ref = test_cls.add_interface_methodref("fx/PaymentGateway", "charge", "()V");
+        let mut test_code = Vec::new();
+        test_code.extend_from_slice(&op_u16(0xb9, charge_ref));
+        test_code.extend_from_slice(&[1, 0]);
+        test_code.push(0xb1);
+        add_annotated_test_method(
+            &mut test_cls,
+            "processesPayment",
+            "Lorg/junit/jupiter/api/Test;",
+            test_code,
+        );
+
+        let mut pure_cls = ClassBuilder::new("fx/PureSiblingTest");
+        add_annotated_test_method(
+            &mut pure_cls,
+            "pure",
+            "Lorg/junit/jupiter/api/Test;",
+            vec![0xb1],
+        );
+
+        let mut idx = ClassIndex::default();
+        idx.insert_bytes("", iface.build());
+        idx.insert_bytes("", impl_cls.build());
+        idx.insert_bytes("", test_cls.build());
+        idx.insert_bytes("", pure_cls.build());
+
+        let table = ClassFactsTable::build(&idx);
+        let names: BTreeSet<String> = idx.class_names().cloned().collect();
+        let classes = enumerate_test_classes(&table, &names, "m");
+        let by_name: BTreeMap<&str, &TestClassInfo> =
+            classes.iter().map(|c| (c.class_name.as_str(), c)).collect();
+
+        let checkout = by_name["fx.CheckoutTest"];
+        assert!(!checkout.risk_unknown);
+        assert!(
+            checkout.profile.risk.async_tasks >= 1,
+            "expected async_tasks from AsyncStripeGateway via PaymentGateway subtype edge: {:?}",
+            checkout.profile.risk
+        );
+        let profiles: Vec<TestRiskProfile> = classes.iter().map(|c| c.profile.clone()).collect();
+        let prune = prune_pure_tests(&profiles);
+        assert_eq!(
+            prune.pruned_pure_tests,
+            vec!["fx.PureSiblingTest".to_string()]
+        );
+    }
+
+    fn b_run_async(b: &mut ClassBuilder) -> u16 {
+        b.add_methodref(
+            "java/util/concurrent/CompletableFuture",
+            "runAsync",
+            "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+        )
     }
 }

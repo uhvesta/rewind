@@ -133,6 +133,7 @@ def _build_conftest_block(capsule_dir: str | None) -> str:
     lines = [
         MARKER_START,
         "import os",
+        "import sys as _rewind_sys",
         "",
         'os.environ.setdefault("REWIND_ALWAYS_ON", "1")',
     ]
@@ -140,17 +141,19 @@ def _build_conftest_block(capsule_dir: str | None) -> str:
         lines.append(f'os.environ.setdefault("REWIND_CAPSULE_DIR", {capsule_dir!r})')
     lines.extend(
         [
-            'if "pytest_plugins" not in globals():',
-            f"    pytest_plugins = [{_PLUGIN_MODULE!r}]",
-            "elif isinstance(pytest_plugins, str):",
-            f"    if pytest_plugins != {_PLUGIN_MODULE!r}:",
-            f"        pytest_plugins = [pytest_plugins, {_PLUGIN_MODULE!r}]",
-            "else:",
-            "    _rewind_plugins = list(pytest_plugins)",
-            f"    if {_PLUGIN_MODULE!r} not in _rewind_plugins:",
-            f"        _rewind_plugins.append({_PLUGIN_MODULE!r})",
-            "    pytest_plugins = _rewind_plugins",
-            "    del _rewind_plugins",
+            f"if {_PLUGIN_MODULE!r} not in _rewind_sys.modules:",
+            '    if "pytest_plugins" not in globals():',
+            f"        pytest_plugins = [{_PLUGIN_MODULE!r}]",
+            "    elif isinstance(pytest_plugins, str):",
+            f"        if pytest_plugins != {_PLUGIN_MODULE!r}:",
+            f"            pytest_plugins = [pytest_plugins, {_PLUGIN_MODULE!r}]",
+            "    else:",
+            "        _rewind_plugins = list(pytest_plugins)",
+            f"        if {_PLUGIN_MODULE!r} not in _rewind_plugins:",
+            f"            _rewind_plugins.append({_PLUGIN_MODULE!r})",
+            "        pytest_plugins = _rewind_plugins",
+            "        del _rewind_plugins",
+            "del _rewind_sys",
             MARKER_END,
         ]
     )

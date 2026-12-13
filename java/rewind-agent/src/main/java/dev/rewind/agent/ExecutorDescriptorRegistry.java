@@ -39,6 +39,7 @@ public final class ExecutorDescriptorRegistry {
     public static final String BUILTIN_RESOURCE = "META-INF/rewind-executor-descriptors.json";
     public static final String PROP_EXECUTORS = "rewind.executors";
     public static final String ENV_EXECUTORS = "REWIND_EXECUTORS";
+    public static final String ENV_EXECUTOR_DESCRIPTORS = "REWIND_EXECUTOR_DESCRIPTORS";
 
     private static final Set<String> OBJECT_METHODS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "equals",
@@ -504,6 +505,9 @@ public final class ExecutorDescriptorRegistry {
             return prop.trim();
         }
         String env = System.getenv(ENV_EXECUTORS);
+        if (isBlank(env)) {
+            env = System.getenv(ENV_EXECUTOR_DESCRIPTORS);
+        }
         return env != null ? env.trim() : "";
     }
 

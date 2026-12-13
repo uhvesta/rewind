@@ -257,7 +257,9 @@ class Wave2BPruningAndSurgicalTest {
         for (ClassSummaryIndex.MethodSummaryEntry m : methods) {
             assertTrue(index.containsClass(m.className));
             assertEquals(m.flags, index.getMethodFlags(m.className, m.methodName, m.desc));
-            assertEquals(m.flags == 0, index.isPureMethod(m.className, m.methodName, m.desc));
+            assertEquals(
+                    (m.flags & ClassSummaryIndex.EFFECT_FLAGS_MASK) == 0,
+                    index.isPureMethod(m.className, m.methodName, m.desc));
         }
         assertEquals(-1, index.getMethodFlags("pkg/Absent", "missing", "()V"));
         assertEquals(-1, index.getMethodFlags("pkg/MathUtil", "missing", "()V"));

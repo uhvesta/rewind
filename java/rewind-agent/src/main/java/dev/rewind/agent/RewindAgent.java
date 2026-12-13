@@ -319,9 +319,22 @@ public final class RewindAgent {
             );
             dev.rewind.rt.RewindProfileRecorder.configure(eventsOut, jfrMode, sampleIntervalMs);
             dev.rewind.rt.RewindProfileRecorder.start();
+            String capsuleOutRaw = resolveCapsuleV2OutRaw();
+            if (!isBlank(capsuleOutRaw)) {
+                dev.rewind.rt.RewindCapsuleV2Recorder.configure(Paths.get(capsuleOutRaw));
+            }
         } catch (Throwable ignored) {
             // Tier 1 profiler must never fail user code or JVM startup.
         }
+    }
+
+    private static String resolveCapsuleV2OutRaw() {
+        return firstNonBlank(
+                System.getProperty("rewind.capsuleV2Out"),
+                System.getProperty("rewind.capsuleOut"),
+                System.getenv("REWIND_CAPSULE_V2_OUT"),
+                System.getenv("REWIND_CAPSULE_OUT")
+        );
     }
 
     private static void startTier2Profile(File agentFile, Instrumentation inst) {
@@ -332,6 +345,8 @@ public final class RewindAgent {
                 System.getenv("REWIND_EVENTS_OUT")
         );
         boolean hasEventsOut = !isBlank(eventsOutRaw);
+        String capsuleOutRaw = resolveCapsuleV2OutRaw();
+        boolean hasCapsuleOut = !isBlank(capsuleOutRaw);
 
         File bootJar = null;
         if (agentFile != null) {
@@ -354,11 +369,25 @@ public final class RewindAgent {
             if (hasEventsOut) {
                 Class.forName("dev.rewind.rt.RewindProfileRecorder", true, targetLoader);
             }
+            if (hasCapsuleOut) {
+                Class.forName("dev.rewind.rt.RewindCapsuleV2Recorder", true, targetLoader);
+            }
         } catch (Throwable t) {
             recordBootstrapConflict(
                     "bootstrap_classload_error",
                     "Failed to preload profile runtime classes: " + t
             );
+        }
+
+        if (bootstrapConflictCause != null || (agentFile != null && bootJar == null)) {
+            if (bootstrapConflictCause == null) {
+                recordBootstrapConflict(
+                        "bootstrap_classload_error",
+                        "Profile runtime bootstrap jar was not installed"
+                );
+            }
+            disableActivation();
+            return;
         }
 
         try {
@@ -411,10 +440,14 @@ public final class RewindAgent {
                 dev.rewind.rt.RewindProfileRecorder.start();
             }
 
+            if (hasCapsuleOut) {
+                dev.rewind.rt.RewindCapsuleV2Recorder.configure(Paths.get(capsuleOutRaw));
+            }
+
             RewindSyncSketchTransformer transformer = new RewindSyncSketchTransformer(
                     foreignAgentLocations, agentExcludeArg, agentIncludeArg);
             transformer.warmUp();
-            inst.addTransformer(transformer, false);
+            inst.addTransformer(RewindJava9ModuleSupport.wrapTransformer(transformer, inst), false);
         } catch (Throwable t) {
             recordBootstrapConflict(
                     "agent_conflict",
@@ -700,13 +733,29 @@ public final class RewindAgent {
             "dev/rewind/rt/RewindSyncSketchRecorder$HeldLock.class",
             "dev/rewind/rt/RewindSyncSketchRecorder$MaterializedEvent.class",
             "dev/rewind/rt/RewindSyncSketchRecorder$OrderingEdge.class",
-            "dev/rewind/rt/RewindSyncSketchRecorder$ThreadRing.class"
+            "dev/rewind/rt/RewindSyncSketchRecorder$ThreadRing.class",
+            "dev/rewind/rt/RewindCapsuleV2Recorder.class"
     };
 
     private static final String[] PROFILE_RT_ANON_PREFIXES = {
             "dev/rewind/rt/RewindProfileRecorder$",
-            "dev/rewind/rt/RewindSyncSketchRecorder$"
+            "dev/rewind/rt/RewindSyncSketchRecorder$",
+            "dev/rewind/rt/RewindCapsuleV2Recorder$"
     };
+
+    private static boolean isProfileRtEntry(String normalizedName) {
+        for (String fixed : PROFILE_RT_FIXED_ENTRIES) {
+            if (fixed.equals(normalizedName)) {
+                return true;
+            }
+        }
+        for (String nestedPrefix : PROFILE_RT_ANON_PREFIXES) {
+            if (normalizedName.startsWith(nestedPrefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     static File extractProfileRtBootstrapJar(File agentFile) throws Exception {
         String rewindHome = System.getenv("REWIND_HOME");
@@ -728,34 +777,55 @@ public final class RewindAgent {
             return cachedJar.toFile();
         }
 
+        int runtimeVersion = getRuntimeJavaFeatureVersion();
         Path tempFile = createTempBootJar(cacheDir, prefix);
         byte[] buf = new byte[8192];
         try {
             try (ZipFile src = new ZipFile(agentFile);
                  JarOutputStream out = new JarOutputStream(Files.newOutputStream(tempFile))) {
-                Set<String> copied = new HashSet<String>();
-                for (String entryName : PROFILE_RT_FIXED_ENTRIES) {
-                    ZipEntry entry = src.getEntry(entryName);
-                    if (entry != null && !entry.isDirectory() && copied.add(entryName)) {
-                        copyBootEntry(src, entry, entryName, out, buf);
-                    }
-                }
-                // A1:SK-06: every nested class of the profile recorders (anonymous or named, any numbering),
-                // not a probe of $1..$16 that stopped at the first gap.
+                // A1:SK-06: include fixed profile entries plus every nested class (anonymous or named,
+                // any numbering), selecting the highest MRJAR version <= runtimeVersion per entry.
+                Map<String, ZipEntry> selectedEntries = new LinkedHashMap<String, ZipEntry>();
+                Map<String, Integer> selectedVersions = new HashMap<String, Integer>();
                 Enumeration<? extends ZipEntry> all = src.entries();
                 while (all.hasMoreElements()) {
                     ZipEntry entry = all.nextElement();
-                    String entryName = entry.getName();
-                    if (entry.isDirectory() || !entryName.endsWith(".class") || copied.contains(entryName)) {
+                    if (entry.isDirectory()) {
                         continue;
                     }
-                    for (String nestedPrefix : PROFILE_RT_ANON_PREFIXES) {
-                        if (entryName.startsWith(nestedPrefix)) {
-                            copied.add(entryName);
-                            copyBootEntry(src, entry, entryName, out, buf);
-                            break;
+                    String name = entry.getName();
+                    if (!name.endsWith(".class")) {
+                        continue;
+                    }
+                    String normalized = null;
+                    int ver = -1;
+                    if (name.startsWith("dev/rewind/rt/")) {
+                        normalized = name;
+                        ver = 8;
+                    } else if (name.startsWith("META-INF/versions/")) {
+                        int verStart = "META-INF/versions/".length();
+                        int slash = name.indexOf('/', verStart);
+                        if (slash > verStart) {
+                            try {
+                                int parsed = Integer.parseInt(name.substring(verStart, slash));
+                                if (parsed >= 9 && parsed <= runtimeVersion) {
+                                    normalized = name.substring(slash + 1);
+                                    ver = parsed;
+                                }
+                            } catch (NumberFormatException ignored) {
+                            }
                         }
                     }
+                    if (normalized != null && isProfileRtEntry(normalized)) {
+                        Integer curVer = selectedVersions.get(normalized);
+                        if (curVer == null || ver > curVer.intValue()) {
+                            selectedEntries.put(normalized, entry);
+                            selectedVersions.put(normalized, Integer.valueOf(ver));
+                        }
+                    }
+                }
+                for (Map.Entry<String, ZipEntry> sel : selectedEntries.entrySet()) {
+                    copyBootEntry(src, sel.getValue(), sel.getKey(), out, buf);
                 }
             }
             finalizeTempBootJar(tempFile, cachedJar);

@@ -808,6 +808,214 @@ internal object RewindHermeticityAuditor {
         val remediation: String
     )
 
+    internal data class SerializedTaskMetadata(
+        val taskPath: String,
+        val hasActions: Boolean,
+        val isTest: Boolean,
+        val isExcludedBuiltin: Boolean,
+        val predecessors: List<String>,
+        val declaredInputs: List<String>,
+        val declaredOutputs: List<String>,
+        val classpathRoots: List<String>,
+        val tempDirPath: String?,
+        val inputPropKeys: List<String>
+    )
+
+    private fun resolveNormalizedPath(raw: String, rootDir: File): Path {
+        val f = File(raw).let { if (it.isAbsolute) it else File(rootDir, raw) }
+        return runCatching { f.canonicalFile.toPath().normalize() }
+            .getOrElse { f.toPath().toAbsolutePath().normalize() }
+    }
+
+    private fun canonicalizePath(path: Path): Path =
+        runCatching { path.toFile().canonicalFile.toPath().normalize() }
+            .getOrElse { path.normalize() }
+
+    private fun isBuiltinExcludedTask(task: Task): Boolean =
+        task is AbstractCompile ||
+            task is AbstractArchiveTask ||
+            task is AbstractCopyTask ||
+            task is Test ||
+            task is Javadoc ||
+            task is Delete ||
+            task is Wrapper ||
+            task is AbstractExecTask<*> ||
+            task is JavaExec ||
+            task is AbstractReportTask
+
+    internal fun captureSerializedTaskGraph(taskGraph: TaskExecutionGraph, rootDir: File): String {
+        val tasks = taskGraph.allTasks
+        if (tasks.isEmpty()) return "[]"
+
+        val allPaths = tasks.mapTo(HashSet()) { it.path }
+        val fullPreds = LinkedHashMap<String, MutableSet<String>>(tasks.size)
+        for (t in tasks) {
+            fullPreds[t.path] = linkedSetOf()
+        }
+        for (t in tasks) {
+            val preds = fullPreds.getValue(t.path)
+            val graphDeps = runCatching { taskGraph.getDependencies(t) }.getOrDefault(emptySet())
+            val softDeps = runCatching { t.shouldRunAfter.getDependencies(t) }.getOrDefault(emptySet())
+            val softPaths = softDeps.mapTo(HashSet()) { it.path }
+            for (d in graphDeps) {
+                if (d.path != t.path && d.path in allPaths && d.path !in softPaths) {
+                    preds.add(d.path)
+                }
+            }
+            val directDeps = runCatching { t.taskDependencies.getDependencies(t) }.getOrDefault(emptySet())
+            val inputDeps = runCatching { t.inputs.files.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+            val cpDeps = when (t) {
+                is AbstractCompile -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                is Test -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                is JavaExec -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                else -> emptySet()
+            }
+            val mra = runCatching { t.mustRunAfter.getDependencies(t) }.getOrDefault(emptySet())
+            for (d in directDeps + inputDeps + cpDeps + mra) {
+                if (d.path != t.path && d.path in allPaths) {
+                    preds.add(d.path)
+                }
+            }
+        }
+        for (t in tasks) {
+            val finals = runCatching { t.finalizedBy.getDependencies(t) }.getOrDefault(emptySet())
+            for (f in finals) {
+                if (f.path != t.path && f.path in allPaths && !reachesNode(fullPreds, t.path, f.path)) {
+                    fullPreds.getValue(f.path).add(t.path)
+                }
+            }
+        }
+
+        val nodes = tasks.sortedBy { it.path }.map { t ->
+            val declaredInputs = runCatching { t.inputs.files.files }.getOrDefault(emptySet())
+                .map { it.canonicalFile.toPath().normalize().toString() }
+                .distinct()
+                .sorted()
+            val declaredOutputs = runCatching { t.outputs.files.files }.getOrDefault(emptySet())
+                .map { it.canonicalFile.toPath().normalize().toString() }
+                .distinct()
+                .sorted()
+            val classpathRoots = when (t) {
+                is AbstractCompile -> runCatching { t.classpath.files }.getOrDefault(emptySet())
+                is Test -> runCatching { t.classpath.files }.getOrDefault(emptySet())
+                is JavaExec -> runCatching { t.classpath.files }.getOrDefault(emptySet())
+                else -> emptySet()
+            }.map { it.canonicalFile.toPath().normalize().toString() }
+                .distinct()
+                .sorted()
+            val tempDirPath = runCatching { t.temporaryDir.canonicalFile.toPath().normalize().toString() }.getOrNull()
+            val inputPropKeys = runCatching { t.inputs.properties.keys.toList().sorted() }.getOrDefault(emptyList())
+
+            SerializedTaskMetadata(
+                taskPath = t.path,
+                hasActions = t.actions.isNotEmpty(),
+                isTest = t is Test,
+                isExcludedBuiltin = isBuiltinExcludedTask(t),
+                predecessors = fullPreds.getValue(t.path).toList().sorted(),
+                declaredInputs = declaredInputs,
+                declaredOutputs = declaredOutputs,
+                classpathRoots = classpathRoots,
+                tempDirPath = tempDirPath,
+                inputPropKeys = inputPropKeys
+            )
+        }
+        return serializeSerializedTaskGraph(nodes)
+    }
+
+    internal fun serializeSerializedTaskGraph(nodes: List<SerializedTaskMetadata>): String {
+        val list = nodes.map { n ->
+            linkedMapOf<String, Any?>(
+                "taskPath" to n.taskPath,
+                "hasActions" to n.hasActions,
+                "isTest" to n.isTest,
+                "isExcludedBuiltin" to n.isExcludedBuiltin,
+                "predecessors" to n.predecessors,
+                "declaredInputs" to n.declaredInputs,
+                "declaredOutputs" to n.declaredOutputs,
+                "classpathRoots" to n.classpathRoots,
+                "tempDirPath" to n.tempDirPath,
+                "inputPropKeys" to n.inputPropKeys
+            )
+        }
+        return RewindJson.write(list)
+    }
+
+    internal fun parseSerializedTaskGraph(rawJson: String): List<SerializedTaskMetadata> {
+        if (rawJson.isBlank()) return emptyList()
+        val parsed = RewindJson.parse(rawJson)
+        val arr = when (parsed) {
+            is List<*> -> parsed
+            is Map<*, *> -> RewindJson.asArray(parsed["tasks"])
+            else -> emptyList()
+        }
+        return arr.mapNotNull { item ->
+            val obj = item as? Map<*, *> ?: return@mapNotNull null
+            val taskPath = RewindJson.asString(obj["taskPath"])?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            SerializedTaskMetadata(
+                taskPath = taskPath,
+                hasActions = RewindJson.asBoolean(obj["hasActions"], default = true),
+                isTest = RewindJson.asBoolean(obj["isTest"], default = false),
+                isExcludedBuiltin = RewindJson.asBoolean(obj["isExcludedBuiltin"], default = false),
+                predecessors = RewindJson.asStringList(obj["predecessors"]),
+                declaredInputs = RewindJson.asStringList(obj["declaredInputs"]),
+                declaredOutputs = RewindJson.asStringList(obj["declaredOutputs"]),
+                classpathRoots = RewindJson.asStringList(obj["classpathRoots"]),
+                tempDirPath = RewindJson.asString(obj["tempDirPath"]),
+                inputPropKeys = RewindJson.asStringList(obj["inputPropKeys"])
+            )
+        }
+    }
+
+    internal fun analyzeSerializedTaskGraphOverlaps(
+        nodes: List<SerializedTaskMetadata>,
+        rootDir: File,
+        observedInputs: Map<String, Set<Path>> = emptyMap(),
+        observedOutputs: Map<String, Set<Path>> = emptyMap()
+    ): List<TaskOverlapFinding> {
+        val activeNodes = nodes.filter { it.hasActions }.sortedBy { it.taskPath }
+        if (activeNodes.isEmpty()) return emptyList()
+
+        val rootPath = rootDir.canonicalFile.toPath().normalize()
+        val allPaths = nodes.mapTo(HashSet()) { it.taskPath }
+        val fullPreds = LinkedHashMap<String, MutableSet<String>>(nodes.size)
+        for (n in nodes) {
+            fullPreds[n.taskPath] = linkedSetOf()
+        }
+        for (n in nodes) {
+            val preds = fullPreds.getValue(n.taskPath)
+            for (p in n.predecessors) {
+                if (p != n.taskPath && p in allPaths) {
+                    preds.add(p)
+                }
+            }
+        }
+
+        val ancestors = HashMap<String, Set<String>>(activeNodes.size)
+        val taskInputs = LinkedHashMap<String, List<Path>>(activeNodes.size)
+        val taskOutputs = LinkedHashMap<String, List<Path>>(activeNodes.size)
+        for (n in activeNodes) {
+            ancestors[n.taskPath] = collectAncestors(fullPreds, n.taskPath)
+            val inSet = LinkedHashSet<Path>()
+            n.declaredInputs.forEach { inSet.add(resolveNormalizedPath(it, rootDir)) }
+            observedInputs[n.taskPath].orEmpty().forEach { inSet.add(canonicalizePath(it)) }
+            taskInputs[n.taskPath] = inSet.toList()
+
+            val outSet = LinkedHashSet<Path>()
+            n.declaredOutputs.forEach { outSet.add(resolveNormalizedPath(it, rootDir)) }
+            observedOutputs[n.taskPath].orEmpty().forEach { outSet.add(canonicalizePath(it)) }
+            taskOutputs[n.taskPath] = outSet.toList()
+        }
+
+        return computeTaskOverlapFindings(
+            activeTaskPaths = activeNodes.map { it.taskPath },
+            ancestors = ancestors,
+            taskInputs = taskInputs,
+            taskOutputs = taskOutputs,
+            rootPath = rootPath
+        )
+    }
+
     internal fun pathsOverlap(p1: Path, p2: Path): Boolean {
         val n1 = p1.normalize()
         val n2 = p2.normalize()
@@ -936,6 +1144,26 @@ internal object RewindHermeticityAuditor {
             taskOutputs[t.path] = outSet.toList()
         }
 
+        return computeTaskOverlapFindings(
+            activeTaskPaths = activeTasks.map { it.path },
+            ancestors = ancestors,
+            taskInputs = taskInputs,
+            taskOutputs = taskOutputs,
+            rootPath = rootPath
+        )
+    }
+
+    private fun computeTaskOverlapFindings(
+        activeTaskPaths: List<String>,
+        ancestors: Map<String, Set<String>>,
+        taskInputs: Map<String, List<Path>>,
+        taskOutputs: Map<String, List<Path>>,
+        rootPath: Path
+    ): List<TaskOverlapFinding> {
+        fun mustRunBefore(earlier: String, later: String): Boolean {
+            return earlier in ancestors[later].orEmpty()
+        }
+
         val findings = mutableListOf<TaskOverlapFinding>()
         val seenKeys = HashSet<String>()
 
@@ -947,9 +1175,9 @@ internal object RewindHermeticityAuditor {
         }
 
         // 1. Self read/write overlap
-        for (t in activeTasks) {
-            val ins = taskInputs.getValue(t.path)
-            val outs = taskOutputs.getValue(t.path)
+        for (tPath in activeTaskPaths) {
+            val ins = taskInputs.getValue(tPath)
+            val outs = taskOutputs.getValue(tPath)
             for (inP in ins) {
                 for (outP in outs) {
                     if (pathsOverlap(inP, outP)) {
@@ -959,14 +1187,14 @@ internal object RewindHermeticityAuditor {
                         addFinding(
                             TaskOverlapFinding(
                                 kind = "self_read_write_overlap",
-                                taskA = t.path,
-                                taskB = t.path,
+                                taskA = tPath,
+                                taskB = tPath,
                                 pathA = dIn,
                                 pathB = dOut,
                                 overlappingPath = ov,
                                 severity = "error",
-                                detail = "Task '${t.path}' declares overlapping input ('$dIn') and output ('$dOut') at '$ov'.",
-                                remediation = "Separate input and output directories/files for '${t.path}' so the task does not mutate its own declared inputs."
+                                detail = "Task '$tPath' declares overlapping input ('$dIn') and output ('$dOut') at '$ov'.",
+                                remediation = "Separate input and output directories/files for '$tPath' so the task does not mutate its own declared inputs."
                             )
                         )
                     }
@@ -975,13 +1203,13 @@ internal object RewindHermeticityAuditor {
         }
 
         // 2. Write-write overlap between distinct tasks
-        for (i in activeTasks.indices) {
-            val tA = activeTasks[i]
-            val outsA = taskOutputs.getValue(tA.path)
+        for (i in activeTaskPaths.indices) {
+            val tAPath = activeTaskPaths[i]
+            val outsA = taskOutputs.getValue(tAPath)
             if (outsA.isEmpty()) continue
-            for (j in (i + 1) until activeTasks.size) {
-                val tB = activeTasks[j]
-                val outsB = taskOutputs.getValue(tB.path)
+            for (j in (i + 1) until activeTaskPaths.size) {
+                val tBPath = activeTaskPaths[j]
+                val outsB = taskOutputs.getValue(tBPath)
                 if (outsB.isEmpty()) continue
                 for (oA in outsA) {
                     for (oB in outsB) {
@@ -992,14 +1220,14 @@ internal object RewindHermeticityAuditor {
                             addFinding(
                                 TaskOverlapFinding(
                                     kind = "write_write_overlap",
-                                    taskA = tA.path,
-                                    taskB = tB.path,
+                                    taskA = tAPath,
+                                    taskB = tBPath,
                                     pathA = dA,
                                     pathB = dB,
                                     overlappingPath = ov,
                                     severity = "error",
-                                    detail = "Tasks '${tA.path}' ('$dA') and '${tB.path}' ('$dB') declare overlapping outputs at '$ov'.",
-                                    remediation = "Assign distinct output directories/files to '${tA.path}' and '${tB.path}' (e.g. separate subdirectories under build/)."
+                                    detail = "Tasks '$tAPath' ('$dA') and '$tBPath' ('$dB') declare overlapping outputs at '$ov'.",
+                                    remediation = "Assign distinct output directories/files to '$tAPath' and '$tBPath' (e.g. separate subdirectories under build/)."
                                 )
                             )
                         }
@@ -1009,15 +1237,15 @@ internal object RewindHermeticityAuditor {
         }
 
         // 3. Read-write unordered & read-before-write overlaps between distinct tasks
-        for (reader in activeTasks) {
-            val ins = taskInputs.getValue(reader.path)
+        for (readerPath in activeTaskPaths) {
+            val ins = taskInputs.getValue(readerPath)
             if (ins.isEmpty()) continue
-            for (writer in activeTasks) {
-                if (reader.path == writer.path) continue
-                val outs = taskOutputs.getValue(writer.path)
+            for (writerPath in activeTaskPaths) {
+                if (readerPath == writerPath) continue
+                val outs = taskOutputs.getValue(writerPath)
                 if (outs.isEmpty()) continue
 
-                if (mustRunBefore(writer.path, reader.path)) {
+                if (mustRunBefore(writerPath, readerPath)) {
                     // Valid producer -> consumer hard dependency
                     continue
                 }
@@ -1028,33 +1256,33 @@ internal object RewindHermeticityAuditor {
                             val ov = displayPath(overlappingPath(inP, outP), rootPath)
                             val dIn = displayPath(inP, rootPath)
                             val dOut = displayPath(outP, rootPath)
-                            if (mustRunBefore(reader.path, writer.path)) {
+                            if (mustRunBefore(readerPath, writerPath)) {
                                 addFinding(
                                     TaskOverlapFinding(
                                         kind = "read_before_write_overlap",
-                                        taskA = reader.path,
-                                        taskB = writer.path,
+                                        taskA = readerPath,
+                                        taskB = writerPath,
                                         pathA = dIn,
                                         pathB = dOut,
                                         overlappingPath = ov,
                                         severity = "error",
-                                        detail = "Task '${reader.path}' reads '$dIn' which is produced by '${writer.path}' ('$dOut'), " +
-                                            "but task ordering requires '${reader.path}' to run BEFORE '${writer.path}'.",
-                                        remediation = "Fix inverted task dependency: '${reader.path}' should depend on or run after '${writer.path}' (or stop reading '$ov')."
+                                        detail = "Task '$readerPath' reads '$dIn' which is produced by '$writerPath' ('$dOut'), " +
+                                            "but task ordering requires '$readerPath' to run BEFORE '$writerPath'.",
+                                        remediation = "Fix inverted task dependency: '$readerPath' should depend on or run after '$writerPath' (or stop reading '$ov')."
                                     )
                                 )
                             } else {
                                 addFinding(
                                     TaskOverlapFinding(
                                         kind = "read_write_unordered_overlap",
-                                        taskA = reader.path,
-                                        taskB = writer.path,
+                                        taskA = readerPath,
+                                        taskB = writerPath,
                                         pathA = dIn,
                                         pathB = dOut,
                                         overlappingPath = ov,
                                         severity = "error",
-                                        detail = "Task '${reader.path}' reads '$dIn' overlapping output '$dOut' of '${writer.path}' without a hard ordering edge (dependsOn/mustRunAfter).",
-                                        remediation = "Declare a task dependency or `mustRunAfter` edge so '${reader.path}' runs after '${writer.path}', or wire via a TaskProvider output."
+                                        detail = "Task '$readerPath' reads '$dIn' overlapping output '$dOut' of '$writerPath' without a hard ordering edge (dependsOn/mustRunAfter).",
+                                        remediation = "Declare a task dependency or `mustRunAfter` edge so '$readerPath' runs after '$writerPath', or wire via a TaskProvider output."
                                     )
                                 )
                             }
@@ -1636,7 +1864,8 @@ internal object RewindHermeticityAuditor {
         undeclaredInputs: List<UndeclaredInputFinding> = emptyList(),
         configIoFindings: List<ConfigIoFinding> = emptyList(),
         ioTraceSkippedReason: String? = null,
-        harnessError: String? = null
+        harnessError: String? = null,
+        skippedAuditors: List<String> = emptyList()
     ): String {
         // harnessError: every nested seed failed identically, so the failures are not order findings (F-BUILD-22).
         val failureCount = if (orderDependentFailures.failedSeeds.isNotEmpty() && harnessError == null) {
@@ -1656,8 +1885,9 @@ internal object RewindHermeticityAuditor {
 
         val status = when {
             harnessError != null -> "harness_error"
-            totalFindings == 0 -> "clean"
-            else -> "violations_found"
+            totalFindings > 0 -> "violations_found"
+            skippedAuditors.isNotEmpty() -> "inconclusive"
+            else -> "clean"
         }
 
         val rootObj = linkedMapOf<String, Any?>(
@@ -1728,6 +1958,7 @@ internal object RewindHermeticityAuditor {
         )
         if (ioTraceSkippedReason != null) rootObj["ioTraceSkippedReason"] = ioTraceSkippedReason
         if (harnessError != null) rootObj["harnessError"] = harnessError
+        if (skippedAuditors.isNotEmpty()) rootObj["skippedAuditors"] = skippedAuditors
         return RewindJson.write(rootObj)
     }
 
@@ -3427,6 +3658,169 @@ internal object RewindHermeticityAuditor {
         return TaskIoIngestResult(filesByTask, envByTask, sysPropsByTask)
     }
 
+    internal fun analyzeSerializedUndeclaredInputs(
+        nodes: List<SerializedTaskMetadata>,
+        rootDir: File,
+        tracedFiles: Map<String, Set<Path>>,
+        tracedEnv: Map<String, Set<String>>,
+        tracedSysProps: Map<String, Set<String>>,
+        taskOutcomes: Map<String, CacheTaskOutcome>
+    ): List<UndeclaredInputFinding> {
+        val rootPath = rootDir.canonicalFile.toPath().normalize()
+        val userHomePath = System.getProperty("user.home")?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { File(it).canonicalFile.toPath().normalize() }.getOrNull() }
+        val javaHomePath = System.getProperty("java.home")?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { File(it).canonicalFile.toPath().normalize() }.getOrNull() }
+        val gradleUserHomePath = resolveGradleUserHomePath()
+        val userJavaPrefsPath = userHomePath?.resolve(".java")
+
+        val findings = mutableListOf<UndeclaredInputFinding>()
+        val seen = HashSet<String>()
+
+        fun emit(finding: UndeclaredInputFinding) {
+            val key = "${finding.kind}|${finding.taskPath}|${finding.inputPath}|${finding.propertyKey}|${finding.executable}"
+            if (seen.add(key)) {
+                findings.add(finding)
+            }
+        }
+
+        for (node in nodes.sortedBy { it.taskPath }) {
+            val taskName = node.taskPath.substringAfterLast(':')
+            if (!node.hasActions || taskName.startsWith("rewind")) continue
+
+            val declaredInputFileSet = node.declaredInputs.map { raw ->
+                File(raw).let { if (it.isAbsolute) it else File(rootDir, raw) }
+            }.toSet()
+            val declaredInputs = node.declaredInputs.map { resolveNormalizedPath(it, rootDir) }
+            val declaredOutputs = node.declaredOutputs.map { resolveNormalizedPath(it, rootDir) }
+            val classpathRoots = node.classpathRoots.map { resolveNormalizedPath(it, rootDir) }
+            val tempDirPath = node.tempDirPath?.takeIf { it.isNotBlank() }?.let { resolveNormalizedPath(it, rootDir) }
+            val inputPropKeys = node.inputPropKeys.toSet()
+
+            collectCommonUndeclaredInputFindings(
+                taskPath = node.taskPath,
+                isExcludedBuiltin = node.isExcludedBuiltin,
+                declaredInputs = declaredInputs,
+                declaredInputFileSet = declaredInputFileSet,
+                declaredOutputs = declaredOutputs,
+                classpathRoots = classpathRoots,
+                tempDirPath = tempDirPath,
+                inputPropKeys = inputPropKeys,
+                observedForTask = tracedFiles[node.taskPath].orEmpty().mapTo(LinkedHashSet()) { canonicalizePath(it) },
+                envKeys = tracedEnv[node.taskPath].orEmpty(),
+                sysPropKeys = tracedSysProps[node.taskPath].orEmpty(),
+                outcome = taskOutcomes[node.taskPath],
+                rootPath = rootPath,
+                userHomePath = userHomePath,
+                javaHomePath = javaHomePath,
+                gradleUserHomePath = gradleUserHomePath,
+                userJavaPrefsPath = userJavaPrefsPath,
+                emit = ::emit
+            )
+        }
+
+        return findings
+    }
+
+    private fun collectCommonUndeclaredInputFindings(
+        taskPath: String,
+        isExcludedBuiltin: Boolean,
+        declaredInputs: List<Path>,
+        declaredInputFileSet: Set<File>,
+        declaredOutputs: List<Path>,
+        classpathRoots: List<Path>,
+        tempDirPath: Path?,
+        inputPropKeys: Set<String>,
+        observedForTask: Set<Path>,
+        envKeys: Set<String>,
+        sysPropKeys: Set<String>,
+        outcome: CacheTaskOutcome?,
+        rootPath: Path,
+        userHomePath: Path?,
+        javaHomePath: Path?,
+        gradleUserHomePath: Path?,
+        userJavaPrefsPath: Path?,
+        emit: (UndeclaredInputFinding) -> Unit
+    ) {
+        // 1. undeclared_file_input
+        for (readPath in observedForTask) {
+            if (Files.isDirectory(readPath)) continue
+            val inWorkspace = readPath.startsWith(rootPath)
+            val inHome = userHomePath != null && readPath.startsWith(userHomePath)
+            if (!inWorkspace && !inHome) continue
+            if (javaHomePath != null && readPath.startsWith(javaHomePath)) continue
+            if (gradleUserHomePath != null && readPath.startsWith(gradleUserHomePath)) continue
+            if (userJavaPrefsPath != null && readPath.startsWith(userJavaPrefsPath)) continue
+            if (tempDirPath != null && (readPath == tempDirPath || readPath.startsWith(tempDirPath))) continue
+            if (isExcludedReadTracePath(readPath)) continue
+            if (isUnderAnyDir(readPath, declaredInputs)) continue
+            if (isUnderAnyDir(readPath, classpathRoots)) continue
+            if (isUnderAnyDir(readPath, declaredOutputs)) continue
+
+            val disp = displayPath(readPath, rootPath)
+            emit(
+                UndeclaredInputFinding(
+                    kind = "undeclared_file_input",
+                    taskPath = taskPath,
+                    inputPath = disp,
+                    detail = "Task '$taskPath' read '$disp' at execution time outside its declared inputs.files/classpath/outputs.",
+                    remediation = "Declare '$disp' as an `@InputFile`/`@InputDirectory` or `inputs.file(...)` on '$taskPath'."
+                )
+            )
+        }
+
+        // 2. unused_declared_input
+        val hasFileTrace = observedForTask.isNotEmpty()
+        if (hasFileTrace && !isExcludedBuiltin && outcome != null && outcome.outcome == "EXECUTED" && !outcome.isIncremental) {
+            val expandedDeclared = expandRegularFiles(declaredInputFileSet)
+            for (declFile in expandedDeclared) {
+                val declPath = declFile.canonicalFile.toPath().normalize()
+                if (!Files.isRegularFile(declPath)) continue
+                if (declPath !in observedForTask) {
+                    val disp = displayPath(declPath, rootPath)
+                    emit(
+                        UndeclaredInputFinding(
+                            kind = "unused_declared_input",
+                            taskPath = taskPath,
+                            inputPath = disp,
+                            severity = "warning",
+                            detail = "Custom task '$taskPath' declared input '$disp' but did not read it during non-incremental execution.",
+                            remediation = "Remove unused input '$disp' from '$taskPath' (or verify tracing coverage) to avoid spurious cache invalidations."
+                        )
+                    )
+                }
+            }
+        }
+
+        // 3. undeclared_env_input
+        for (envKey in envKeys) {
+            if (isStandardEnvKey(envKey) || envKey in inputPropKeys) continue
+            emit(
+                UndeclaredInputFinding(
+                    kind = "undeclared_env_input",
+                    taskPath = taskPath,
+                    propertyKey = envKey,
+                    detail = "Task '$taskPath' read environment variable '$envKey' without declaring it in `inputs.properties`.",
+                    remediation = "Bind `providers.environmentVariable(\"$envKey\")` into `inputs.property(...)` on '$taskPath'."
+                )
+            )
+        }
+
+        // 4. undeclared_sysprop_input
+        for (sysKey in sysPropKeys) {
+            if (isStandardSysPropKey(sysKey) || sysKey in inputPropKeys) continue
+            emit(
+                UndeclaredInputFinding(
+                    kind = "undeclared_sysprop_input",
+                    taskPath = taskPath,
+                    propertyKey = sysKey,
+                    detail = "Task '$taskPath' read system property '$sysKey' without declaring it in `inputs.properties`.",
+                    remediation = "Bind `providers.systemProperty(\"$sysKey\")` into `inputs.property(...)` on '$taskPath'."
+                )
+            )
+        }
+    }
+
     internal fun analyzeUndeclaredInputs(
         tasks: List<Task>,
         rootDir: File,
@@ -3456,8 +3850,8 @@ internal object RewindHermeticityAuditor {
         for (task in tasks.sortedBy { it.path }) {
             if (task.actions.isEmpty() || task.name.startsWith("rewind")) continue
 
-            val declaredInputs = runCatching { task.inputs.files.files }.getOrDefault(emptySet())
-                .map { it.canonicalFile.toPath().normalize() }
+            val declaredInputFileSet = runCatching { task.inputs.files.files }.getOrDefault(emptySet())
+            val declaredInputs = declaredInputFileSet.map { it.canonicalFile.toPath().normalize() }
             val declaredOutputs = runCatching { task.outputs.files.files }.getOrDefault(emptySet())
                 .map { it.canonicalFile.toPath().normalize() }
             val classpathRoots = when (task) {
@@ -3469,95 +3863,26 @@ internal object RewindHermeticityAuditor {
             val tempDirPath = runCatching { task.temporaryDir.canonicalFile.toPath().normalize() }.getOrNull()
             val inputPropKeys = runCatching { task.inputs.properties.keys }.getOrDefault(emptySet())
 
-            // 1. undeclared_file_input
-            val observedForTask = tracedFiles[task.path].orEmpty()
-            for (readPath in observedForTask) {
-                if (Files.isDirectory(readPath)) continue
-                val inWorkspace = readPath.startsWith(rootPath)
-                val inHome = userHomePath != null && readPath.startsWith(userHomePath)
-                if (!inWorkspace && !inHome) continue
-                if (javaHomePath != null && readPath.startsWith(javaHomePath)) continue
-                if (gradleUserHomePath != null && readPath.startsWith(gradleUserHomePath)) continue
-                if (userJavaPrefsPath != null && readPath.startsWith(userJavaPrefsPath)) continue
-                if (tempDirPath != null && (readPath == tempDirPath || readPath.startsWith(tempDirPath))) continue
-                if (isExcludedReadTracePath(readPath)) continue
-                if (isUnderAnyDir(readPath, declaredInputs)) continue
-                if (isUnderAnyDir(readPath, classpathRoots)) continue
-                if (isUnderAnyDir(readPath, declaredOutputs)) continue
-
-                val disp = displayPath(readPath, rootPath)
-                emit(
-                    UndeclaredInputFinding(
-                        kind = "undeclared_file_input",
-                        taskPath = task.path,
-                        inputPath = disp,
-                        detail = "Task '${task.path}' read '$disp' at execution time outside its declared inputs.files/classpath/outputs.",
-                        remediation = "Declare '$disp' as an `@InputFile`/`@InputDirectory` or `inputs.file(...)` on '${task.path}'."
-                    )
-                )
-            }
-
-            // 2. unused_declared_input
-            val outcome = taskOutcomes[task.path]
-            val isExcludedBuiltin = task is AbstractCompile ||
-                task is AbstractArchiveTask ||
-                task is AbstractCopyTask ||
-                task is Test ||
-                task is Javadoc ||
-                task is Delete ||
-                task is Wrapper ||
-                task is AbstractExecTask<*> ||
-                task is JavaExec ||
-                task is AbstractReportTask
-            val hasFileTrace = observedForTask.isNotEmpty()
-            if (hasFileTrace && !isExcludedBuiltin && outcome != null && outcome.outcome == "EXECUTED" && !outcome.isIncremental) {
-                val expandedDeclared = expandRegularFiles(runCatching { task.inputs.files.files }.getOrDefault(emptySet()))
-                for (declFile in expandedDeclared) {
-                    val declPath = declFile.canonicalFile.toPath().normalize()
-                    if (!Files.isRegularFile(declPath)) continue
-                    if (declPath !in observedForTask) {
-                        val disp = displayPath(declPath, rootPath)
-                        emit(
-                            UndeclaredInputFinding(
-                                kind = "unused_declared_input",
-                                taskPath = task.path,
-                                inputPath = disp,
-                                severity = "warning",
-                                detail = "Custom task '${task.path}' declared input '$disp' but did not read it during non-incremental execution.",
-                                remediation = "Remove unused input '$disp' from '${task.path}' (or verify tracing coverage) to avoid spurious cache invalidations."
-                            )
-                        )
-                    }
-                }
-            }
-
-            // 3. undeclared_env_input
-            for (envKey in tracedEnv[task.path].orEmpty()) {
-                if (isStandardEnvKey(envKey) || envKey in inputPropKeys) continue
-                emit(
-                    UndeclaredInputFinding(
-                        kind = "undeclared_env_input",
-                        taskPath = task.path,
-                        propertyKey = envKey,
-                        detail = "Task '${task.path}' read environment variable '$envKey' without declaring it in `inputs.properties`.",
-                        remediation = "Bind `providers.environmentVariable(\"$envKey\")` into `inputs.property(...)` on '${task.path}'."
-                    )
-                )
-            }
-
-            // 4. undeclared_sysprop_input
-            for (sysKey in tracedSysProps[task.path].orEmpty()) {
-                if (isStandardSysPropKey(sysKey) || sysKey in inputPropKeys) continue
-                emit(
-                    UndeclaredInputFinding(
-                        kind = "undeclared_sysprop_input",
-                        taskPath = task.path,
-                        propertyKey = sysKey,
-                        detail = "Task '${task.path}' read system property '$sysKey' without declaring it in `inputs.properties`.",
-                        remediation = "Bind `providers.systemProperty(\"$sysKey\")` into `inputs.property(...)` on '${task.path}'."
-                    )
-                )
-            }
+            collectCommonUndeclaredInputFindings(
+                taskPath = task.path,
+                isExcludedBuiltin = isBuiltinExcludedTask(task),
+                declaredInputs = declaredInputs,
+                declaredInputFileSet = declaredInputFileSet,
+                declaredOutputs = declaredOutputs,
+                classpathRoots = classpathRoots,
+                tempDirPath = tempDirPath,
+                inputPropKeys = inputPropKeys,
+                observedForTask = tracedFiles[task.path].orEmpty(),
+                envKeys = tracedEnv[task.path].orEmpty(),
+                sysPropKeys = tracedSysProps[task.path].orEmpty(),
+                outcome = taskOutcomes[task.path],
+                rootPath = rootPath,
+                userHomePath = userHomePath,
+                javaHomePath = javaHomePath,
+                gradleUserHomePath = gradleUserHomePath,
+                userJavaPrefsPath = userJavaPrefsPath,
+                emit = ::emit
+            )
 
             // 5. undeclared_executable_input
             if (task is AbstractExecTask<*> && task !is JavaExec) {
@@ -3766,11 +4091,14 @@ internal object RewindHermeticityAuditor {
         }
         return value.contains("dev.rewind.gradle.") ||
             value.contains("dev/rewind/gradle/") ||
+            value.contains("dev.rewind.diagnose.") ||
+            value.contains("dev/rewind/diagnose/") ||
             value.contains("dev.rewind.agent.") ||
             value.contains("dev/rewind/agent/") ||
             value.contains("dev.rewind.rt.") ||
             value.contains("dev/rewind/rt/") ||
-            lower.contains("rewind-gradle-plugin")
+            lower.contains("rewind-gradle-plugin") ||
+            lower.contains("rewind-diagnose-plugin")
     }
 
     private fun isHostStateCcInput(inputText: String): Boolean {
@@ -3904,6 +4232,8 @@ abstract class RewindAuditService :
         val failOnViolation: Property<Boolean>
         val passiveMode: Property<Boolean>
         val configurationCacheRequested: Property<Boolean>
+        val isolatedProjectsRequested: Property<Boolean>
+        val serializedTaskGraphJson: Property<String>
         val maxWorkerCount: Property<Int>
         val requestedTasks: ListProperty<String>
         val configTimeLeaksJson: ListProperty<String>
@@ -4164,7 +4494,9 @@ abstract class RewindAuditService :
         val explainCache = parameters.explainCache.getOrElse(false)
         val auditConfigLeaks = parameters.auditConfigLeaks.getOrElse(false)
         val traceTaskIo = parameters.traceTaskIo.getOrElse(false)
-        if (cacheCapturePath == null && !passiveCache && !explainCache && !auditConfigLeaks && !traceTaskIo) return
+        val overlapsWithCc = parameters.analyzeOverlaps.getOrElse(false) &&
+            parameters.configurationCacheRequested.getOrElse(false)
+        if (cacheCapturePath == null && !passiveCache && !explainCache && !auditConfigLeaks && !traceTaskIo && !overlapsWithCc) return
 
         val result = event.result
         val outcome = when (result) {
@@ -4181,7 +4513,7 @@ abstract class RewindAuditService :
         val reasons = (result as? TaskExecutionResult)?.executionReasons?.toList().orEmpty()
         val taskPath = event.descriptor.taskPath
 
-        if (cacheCapturePath != null || passiveCache || explainCache || traceTaskIo) {
+        if (cacheCapturePath != null || passiveCache || explainCache || traceTaskIo || overlapsWithCc) {
             cacheOutcomes.add(
                 RewindHermeticityAuditor.CacheTaskOutcome(
                     taskPath = taskPath,
@@ -4305,32 +4637,64 @@ abstract class RewindAuditService :
         }
 
         val tasksSnapshot = synchronized(graphTasks) { graphTasks.toList() }
-        val overlaps = if (parameters.analyzeOverlaps.getOrElse(false) &&
-            !parameters.configurationCacheRequested.getOrElse(false)
-        ) {
+        val serializedNodes = parameters.serializedTaskGraphJson.orNull
+            ?.takeIf { it.isNotBlank() }
+            ?.let { RewindHermeticityAuditor.parseSerializedTaskGraph(it) }
+            .orEmpty()
+        val skippedAuditors = linkedSetOf<String>()
+        val ccRequested = parameters.configurationCacheRequested.getOrElse(false)
+        val ipRequested = parameters.isolatedProjectsRequested.getOrElse(false)
+
+        val overlaps = if (parameters.analyzeOverlaps.getOrElse(false)) {
             val inMap = observedInputs.mapValues { (_, v) -> synchronized(v) { v.toSet() } }
             val outMap = observedOutputs.mapValues { (_, v) -> synchronized(v) { v.toSet() } }
-            RewindHermeticityAuditor.analyzeTaskGraphOverlaps(
-                tasks = tasksSnapshot,
-                rootDir = rootDir,
-                observedInputs = inMap,
-                observedOutputs = outMap,
-                precomputedPredecessors = precomputedPredecessors.toMap()
-            )
+            if (tasksSnapshot.isNotEmpty()) {
+                RewindHermeticityAuditor.analyzeTaskGraphOverlaps(
+                    tasks = tasksSnapshot,
+                    rootDir = rootDir,
+                    observedInputs = inMap,
+                    observedOutputs = outMap,
+                    precomputedPredecessors = precomputedPredecessors.toMap()
+                )
+            } else if (serializedNodes.isNotEmpty()) {
+                RewindHermeticityAuditor.analyzeSerializedTaskGraphOverlaps(
+                    nodes = serializedNodes,
+                    rootDir = rootDir,
+                    observedInputs = inMap,
+                    observedOutputs = outMap
+                )
+            } else {
+                skippedAuditors.add("auditTaskOverlap")
+                emptyList()
+            }
         } else {
             emptyList()
         }
 
-        val undeclaredInputs = if (traceTaskIo && !parameters.configurationCacheRequested.getOrElse(false)) {
+        val undeclaredInputs = if (traceTaskIo) {
             val outcomeByPath = synchronized(cacheOutcomes) { cacheOutcomes.associateBy { it.taskPath } }
-            RewindHermeticityAuditor.analyzeUndeclaredInputs(
-                tasks = tasksSnapshot,
-                rootDir = rootDir,
-                tracedFiles = mergedTracedFiles,
-                tracedEnv = mergedTracedEnv,
-                tracedSysProps = mergedTracedSysProps,
-                taskOutcomes = outcomeByPath
-            )
+            if (tasksSnapshot.isNotEmpty()) {
+                RewindHermeticityAuditor.analyzeUndeclaredInputs(
+                    tasks = tasksSnapshot,
+                    rootDir = rootDir,
+                    tracedFiles = mergedTracedFiles,
+                    tracedEnv = mergedTracedEnv,
+                    tracedSysProps = mergedTracedSysProps,
+                    taskOutcomes = outcomeByPath
+                )
+            } else if (serializedNodes.isNotEmpty()) {
+                RewindHermeticityAuditor.analyzeSerializedUndeclaredInputs(
+                    nodes = serializedNodes,
+                    rootDir = rootDir,
+                    tracedFiles = mergedTracedFiles,
+                    tracedEnv = mergedTracedEnv,
+                    tracedSysProps = mergedTracedSysProps,
+                    taskOutcomes = outcomeByPath
+                )
+            } else {
+                skippedAuditors.add("traceTaskIo")
+                emptyList()
+            }
         } else {
             emptyList()
         }
@@ -4344,6 +4708,17 @@ abstract class RewindAuditService :
         }
 
         val tracer = ioTracer
+        if (parameters.traceIo.getOrElse(false) && tracer == null) {
+            if (ioTraceSkippedReason != "parallel_workers" && (ccRequested || ipRequested)) {
+                if (ioTraceSkippedReason == null) {
+                    ioTraceSkippedReason = if (ipRequested) "isolated_projects" else "configuration_cache"
+                }
+                skippedAuditors.add("traceIo")
+            }
+        }
+        if (parameters.explainCache.getOrElse(false) && taskFingerprints.isEmpty() && (ccRequested || ipRequested)) {
+            skippedAuditors.add("explainCache")
+        }
         val undeclaredOutputs = tracer?.undeclaredFindings?.toList().orEmpty()
         val tracerPoisonRisks = tracer?.cachePoisoningRisks?.toList().orEmpty()
 
@@ -4352,13 +4727,15 @@ abstract class RewindAuditService :
             captureDir.mkdirs()
 
             val manifestSnapshot = synchronized(manifestEntries) { manifestEntries.toList() }
-            File(captureDir, "task-io-manifest.json").writeText(
-                RewindJson.write(
-                    linkedMapOf(
-                        "tasks" to RewindHermeticityAuditor.serializeTaskManifest(manifestSnapshot)
-                    )
+            val manifestJson = RewindJson.write(
+                linkedMapOf(
+                    "tasks" to RewindHermeticityAuditor.serializeTaskManifest(manifestSnapshot)
                 )
             )
+            File(captureDir, "task-io-manifest.json").writeText(manifestJson)
+            val rootManifestFile = File(rootDir, "build/reports/rewind/task-io-manifest.json")
+            rootManifestFile.parentFile.mkdirs()
+            rootManifestFile.writeText(manifestJson)
 
             if (parameters.analyzeOverlaps.getOrElse(false)) {
                 File(captureDir, "task-overlaps.json").writeText(
@@ -4404,7 +4781,8 @@ abstract class RewindAuditService :
                 overlaps = overlaps,
                 undeclaredOutputs = undeclaredOutputs,
                 undeclaredInputs = undeclaredInputs,
-                tracerPoisonRisks = tracerPoisonRisks
+                tracerPoisonRisks = tracerPoisonRisks,
+                skippedAuditors = skippedAuditors.toList()
             )
         }
     }
@@ -4462,7 +4840,8 @@ abstract class RewindAuditService :
         overlaps: List<RewindHermeticityAuditor.TaskOverlapFinding>,
         undeclaredOutputs: List<RewindHermeticityAuditor.UndeclaredOutputFinding>,
         undeclaredInputs: List<RewindHermeticityAuditor.UndeclaredInputFinding>,
-        tracerPoisonRisks: List<RewindHermeticityAuditor.CachePoisoningRisk>
+        tracerPoisonRisks: List<RewindHermeticityAuditor.CachePoisoningRisk>,
+        skippedAuditors: List<String> = emptyList()
     ) {
         val poisonRisks = mutableListOf<RewindHermeticityAuditor.CachePoisoningRisk>()
         poisonRisks.addAll(tracerPoisonRisks)
@@ -4481,9 +4860,8 @@ abstract class RewindAuditService :
             }
         }
 
-        val manifestMap = synchronized(manifestEntries) {
-            manifestEntries.associateBy { it.taskPath }
-        }
+        val manifestSnapshot = synchronized(manifestEntries) { manifestEntries.toList() }
+        val manifestMap = manifestSnapshot.associateBy { it.taskPath }
         val cacheAudit = if (parameters.auditCache.getOrElse(false)) {
             val outcomesSnapshot = synchronized(cacheOutcomes) { cacheOutcomes.toList() }
             val notUpToDate = outcomesSnapshot.filter { o ->
@@ -4578,6 +4956,17 @@ abstract class RewindAuditService :
 
         val reportFile = parameters.reportFile.asFile.get()
         reportFile.parentFile.mkdirs()
+        if (manifestSnapshot.isNotEmpty()) {
+            val manifestFile = File(reportFile.parentFile, "task-io-manifest.json")
+            manifestFile.parentFile.mkdirs()
+            manifestFile.writeText(
+                RewindJson.write(
+                    linkedMapOf(
+                        "tasks" to RewindHermeticityAuditor.serializeTaskManifest(manifestSnapshot)
+                    )
+                )
+            )
+        }
         reportFile.writeText(
             RewindHermeticityAuditor.buildHermeticityReportJson(
                 mode = "passive",
@@ -4593,7 +4982,8 @@ abstract class RewindAuditService :
                 configLeaks = configLeaks,
                 undeclaredInputs = undeclaredInputs,
                 configIoFindings = configIoFindings,
-                ioTraceSkippedReason = ioTraceSkippedReason
+                ioTraceSkippedReason = ioTraceSkippedReason,
+                skippedAuditors = skippedAuditors
             )
         )
 

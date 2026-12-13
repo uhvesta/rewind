@@ -4,6 +4,9 @@ load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load("@rules_java//java:defs.bzl", "JavaInfo", "java_common")
 load("@rules_python//python:defs.bzl", "PyInfo")
 
+def _sh_quote(s):
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
 def _rlocation_path(f, workspace_name):
     if f.short_path.startswith("../"):
         return f.short_path[3:]
@@ -53,7 +56,7 @@ def _rewind_java_runner_impl(ctx):
             "%%REWINDJVM_RLOCATION%%": _rlocation_path(ctx.file._rewindjvm, ctx.workspace_name),
             "%%AGENT_JAR_RLOCATION%%": _rlocation_path(ctx.file._agent_jar, ctx.workspace_name),
             "%%JAVA_BIN_RLOCATION%%": java_bin_rloc,
-            "%%CLASSPATH_RLOCATIONS%%": " ".join(["\"{}\"".format(p) for p in cp_rlocations]),
+            "%%CLASSPATH_RLOCATIONS%%": " ".join([_sh_quote(p) for p in cp_rlocations]),
             "%%TARGET%%": ctx.attr.target,
             "%%SEEDS%%": str(cfg.seeds),
             "%%SEED%%": str(ctx.attr.seed),
@@ -64,7 +67,7 @@ def _rewind_java_runner_impl(ctx):
             "%%KEEP_PASSING%%": str(ctx.attr.keep_passing),
             "%%DEBUG%%": "true" if ctx.attr.debug else "false",
             "%%JUNIT%%": "true" if ctx.attr.junit else "false",
-            "%%JVM_ARGS%%": " ".join(["\"{}\"".format(a) for a in ctx.attr.jvm_args]),
+            "%%JVM_ARGS%%": " ".join([_sh_quote(a) for a in ctx.attr.jvm_args]),
         },
     )
 
@@ -162,7 +165,7 @@ def _rewind_py_runner_impl(ctx):
             "%%PYTHON_BIN_ABS%%": py_bin_abs,
             "%%WORKSPACE_NAME%%": ctx.workspace_name,
             "%%PACKAGE_NAME%%": ctx.attr.pkg_name,
-            "%%IMPORTS_PATHS%%": " ".join(["\"{}\"".format(p) for p in imports_list]),
+            "%%IMPORTS_PATHS%%": " ".join([_sh_quote(p) for p in imports_list]),
             "%%TARGET%%": ctx.attr.target,
             "%%SEEDS%%": str(cfg.seeds),
             "%%SEED%%": str(ctx.attr.seed),

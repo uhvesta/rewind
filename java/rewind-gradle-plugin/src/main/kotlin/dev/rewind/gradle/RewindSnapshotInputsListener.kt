@@ -98,6 +98,19 @@ abstract class RewindSnapshotInputsBuildService :
     private val anyCacheMiss = AtomicBoolean(false)
     private val baselineOverride = AtomicReference<Map<String, TaskInputSnapshotRecord>?>(null)
     private val attachedListenerHandle = AtomicReference<Pair<Any, Any>?>(null)
+    private val bufferEnsured = AtomicBoolean(false)
+
+    init {
+        ensureBufferAttachedIfNeeded()
+    }
+
+    private fun ensureBufferAttachedIfNeeded() {
+        if (bufferEnsured.get()) return
+        val token = runCatching { parameters.bufferToken.orNull }.getOrNull() ?: return
+        if (bufferEnsured.compareAndSet(false, true)) {
+            RewindSnapshotInputsListener.ensureBufferAttached(token, this)
+        }
+    }
 
     fun attachListenerHandle(manager: Any, proxy: Any) {
         if (attachedListenerHandle.compareAndSet(null, manager to proxy)) {
@@ -111,6 +124,9 @@ abstract class RewindSnapshotInputsBuildService :
 
     fun detachBuildOperationListener() {
         val handle = attachedListenerHandle.getAndSet(null) ?: return
+        parameters.bufferToken.orNull?.let { token ->
+            RewindSnapshotInputsListener.peekBuffer(token)?.listenerHandle?.compareAndSet(handle, null)
+        }
         removeListenerReflective(handle.first, handle.second)
     }
 
@@ -131,6 +147,7 @@ abstract class RewindSnapshotInputsBuildService :
     }
 
     private fun drainBufferedSnapshots() {
+        ensureBufferAttachedIfNeeded()
         val token = parameters.bufferToken.orNull ?: return
         val buffer = RewindSnapshotInputsListener.peekBuffer(token) ?: return
         for ((path, record) in buffer.snapshots) {
@@ -182,6 +199,7 @@ abstract class RewindSnapshotInputsBuildService :
     }
 
     override fun onFinish(event: FinishEvent) {
+        ensureBufferAttachedIfNeeded()
         if (event !is TaskFinishEvent) return
         val taskPath = event.descriptor.taskPath
         val result = event.result
@@ -277,12 +295,7 @@ abstract class RewindSnapshotInputsBuildService :
     }
 
     private fun removeListenerReflective(manager: Any, proxy: Any) {
-        runCatching {
-            val method = manager.javaClass.methods.firstOrNull {
-                it.name == "removeListener" && it.parameterCount == 1
-            }
-            method?.invoke(manager, proxy)
-        }
+        RewindSnapshotInputsListener.removeListenerReflective(manager, proxy)
     }
 
     private fun writeAtomic(target: File, content: String) {
@@ -344,18 +357,12 @@ object RewindSnapshotInputsListener {
 
         fun detachListener() {
             val handle = listenerHandle.getAndSet(null) ?: return
-            runCatching {
-                val manager = handle.first
-                val proxy = handle.second
-                val method = manager.javaClass.methods.firstOrNull {
-                    it.name == "removeListener" && it.parameterCount == 1
-                }
-                method?.invoke(manager, proxy)
-            }
+            removeListenerReflective(handle.first, handle.second)
         }
     }
 
     private val activeBuffers = ConcurrentHashMap<String, InMemoryBuildBuffer>()
+    internal val lastListenerManagerRef = AtomicReference<Any?>(null)
 
     internal fun peekBuffer(token: String): InMemoryBuildBuffer? = activeBuffers[token]
 
@@ -363,6 +370,31 @@ object RewindSnapshotInputsListener {
         val buf = activeBuffers.remove(token) ?: return
         buf.detachListener()
         buf.snapshots.clear()
+    }
+
+    internal fun ensureBufferAttached(token: String, service: RewindSnapshotInputsBuildService) {
+        val existing = activeBuffers[token]
+        if (existing != null) {
+            existing.listenerHandle.get()?.let { (manager, proxy) ->
+                service.attachListenerHandle(manager, proxy)
+            }
+            return
+        }
+        if (activeBuffers.size >= MAX_ACTIVE_BUFFERS) {
+            activeBuffers.keys.firstOrNull()?.let { releaseBuffer(it) }
+        }
+        val candidate = InMemoryBuildBuffer()
+        val prev = activeBuffers.putIfAbsent(token, candidate)
+        val buffer = prev ?: candidate
+        if (prev == null) {
+            val manager = lastListenerManagerRef.get()
+            if (manager != null) {
+                attachListenerToManager(manager, buffer)
+            }
+        }
+        buffer.listenerHandle.get()?.let { (manager, proxy) ->
+            service.attachListenerHandle(manager, proxy)
+        }
     }
 
     fun register(
@@ -390,9 +422,21 @@ object RewindSnapshotInputsListener {
             runCatching { project.isolated.rootProject.projectDirectory }
                 .getOrElse { project.rootProject.layout.projectDirectory }
         }
+        val configuredRootBuildDir = project.providers.gradleProperty("rewind.rootBuildDir").orNull
+            ?.trim()?.takeIf { it.isNotEmpty() }
+            ?: project.providers.systemProperty("rewind.rootBuildDir").orNull
+                ?.trim()?.takeIf { it.isNotEmpty() }
         val buildDir = when {
             project.path == ":" -> project.layout.buildDirectory
             !RewindPlugin.isIsolatedProjectsEnabled(project) -> project.rootProject.layout.buildDirectory
+            configuredRootBuildDir != null -> {
+                val f = File(configuredRootBuildDir)
+                if (f.isAbsolute) {
+                    project.objects.directoryProperty().fileValue(f)
+                } else {
+                    project.objects.directoryProperty().value(rootDirProp.dir(configuredRootBuildDir))
+                }
+            }
             else -> project.objects.directoryProperty().value(rootDirProp.dir("build"))
         }
 
@@ -438,9 +482,29 @@ object RewindSnapshotInputsListener {
         runCatching {
             val gradleServices = project.gradle.javaClass.getMethod("getServices").invoke(project.gradle)
             val listenerManagerClass = Class.forName("org.gradle.internal.operations.BuildOperationListenerManager")
-            val listenerInterface = Class.forName("org.gradle.internal.operations.BuildOperationListener")
             val manager = gradleServices.javaClass.getMethod("get", Class::class.java)
                 .invoke(gradleServices, listenerManagerClass) ?: return
+            lastListenerManagerRef.set(manager)
+            attachListenerToManager(manager, buildBuffer)
+        }
+    }
+
+    internal fun attachListenerToManager(
+        manager: Any,
+        buildBuffer: InMemoryBuildBuffer
+    ) {
+        runCatching {
+            val listenerManagerClass = runCatching {
+                Class.forName("org.gradle.internal.operations.BuildOperationListenerManager")
+            }.getOrNull()
+            val addMethod = if (listenerManagerClass != null && listenerManagerClass.isInstance(manager)) {
+                val listenerInterface = Class.forName("org.gradle.internal.operations.BuildOperationListener")
+                listenerManagerClass.getMethod("addListener", listenerInterface)
+            } else {
+                findMethod(manager.javaClass, "addListener", 1)
+            } ?: return
+            val listenerInterface = addMethod.parameterTypes[0].takeIf { it.isInterface }
+                ?: Class.forName("org.gradle.internal.operations.BuildOperationListener")
 
             val activeTaskByOpId = ConcurrentHashMap<Any, String>()
             val parentByOpId = ConcurrentHashMap<Any, Any>()
@@ -508,7 +572,24 @@ object RewindSnapshotInputsListener {
                 handler
             )
             buildBuffer.listenerHandle.set(manager to proxy)
-            listenerManagerClass.getMethod("addListener", listenerInterface).invoke(manager, proxy)
+            makeAccessible(addMethod, manager)
+            addMethod.invoke(manager, proxy)
+        }
+    }
+
+    internal fun removeListenerReflective(manager: Any, proxy: Any) {
+        runCatching {
+            val listenerManagerClass = runCatching {
+                Class.forName("org.gradle.internal.operations.BuildOperationListenerManager")
+            }.getOrNull()
+            val method = if (listenerManagerClass != null && listenerManagerClass.isInstance(manager)) {
+                val listenerInterface = Class.forName("org.gradle.internal.operations.BuildOperationListener")
+                listenerManagerClass.getMethod("removeListener", listenerInterface)
+            } else {
+                findMethod(manager.javaClass, "removeListener", 1)
+            } ?: return
+            makeAccessible(method, manager)
+            method.invoke(manager, proxy)
         }
     }
 

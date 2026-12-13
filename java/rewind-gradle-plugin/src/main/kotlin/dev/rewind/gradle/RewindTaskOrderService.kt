@@ -53,10 +53,19 @@ abstract class RewindTaskOrderService :
     private var activeControl: ActiveTaskOrderControl? = null
     private var activeOrder: List<String> = emptyList()
     private val activeRankByPath = HashMap<String, Int>()
+    private val plannedTasks = HashSet<String>()
     private val completedTasks = HashSet<String>()
     private val runningTasks = HashSet<String>()
     private val waitingByRank = TreeMap<Int, String>()
     private val forceReleasedRanks = HashSet<Int>()
+
+    fun registerPlannedTasks(taskPaths: Collection<String>) {
+        gateLock.withLock {
+            plannedTasks.clear()
+            plannedTasks.addAll(taskPaths)
+            gateCond.signalAll()
+        }
+    }
 
     private fun ensureControlLoadedLocked() {
         if (controlLoaded) return
@@ -89,11 +98,14 @@ abstract class RewindTaskOrderService :
                     if (remainingNs <= 0L) {
                         break
                     }
-                    if (runningTasks.isEmpty() && waitingByRank.size >= workers) {
-                        val graceNs = minOf(remainingNs, 30_000_000L)
+                    if (runningTasks.isEmpty() && waitingByRank.isNotEmpty()) {
+                        val graceNs = minOf(
+                            remainingNs,
+                            if (waitingByRank.size >= workers) 30_000_000L else 100_000_000L
+                        )
                         gateCond.awaitNanos(graceNs)
                         if (runningTasks.isEmpty() &&
-                            waitingByRank.size >= workers &&
+                            waitingByRank.isNotEmpty() &&
                             waitingByRank.firstKey() == myRank
                         ) {
                             forceReleasedRanks.add(myRank)
@@ -113,8 +125,13 @@ abstract class RewindTaskOrderService :
     }
 
     private fun hasAllEarlierCompletedLocked(myRank: Int): Boolean {
+        val hasPlan = plannedTasks.isNotEmpty()
         for (idx in 0 until myRank) {
-            if (activeOrder[idx] !in completedTasks) {
+            val earlier = activeOrder[idx]
+            if (hasPlan && earlier !in plannedTasks) {
+                continue
+            }
+            if (earlier !in completedTasks) {
                 return false
             }
         }

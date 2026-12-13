@@ -323,7 +323,39 @@ fn verdict_as_str(verdict: FaultProofVerdict) -> &'static str {
     }
 }
 
-fn infer_outcome_failed_from_manifest(run_dir: &Path) -> Result<bool> {
+fn value_indicates_failure(val: &Value) -> bool {
+    let status_is_fail = val
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            rewind_core::schema::RunStatus::from_str_name(s)
+                .map_or_else(
+                    || s.eq_ignore_ascii_case("fail") || s.eq_ignore_ascii_case("failed"),
+                    |st| !st.is_pass(),
+                )
+        });
+    let outcome_is_fail = val
+        .get("outcome")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("fail") || s.eq_ignore_ascii_case("failed"));
+    let exit_nonzero = val
+        .get("exitCode")
+        .or_else(|| val.get("exit_code"))
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0);
+    let has_failure = val.get("failure").is_some_and(|f| !f.is_null());
+    status_is_fail || outcome_is_fail || exit_nonzero || has_failure
+}
+
+fn infer_outcome_failed_from_run_dir(run_dir: &Path) -> Result<bool> {
+    let run_json_path = run_dir.join("run.json");
+    if run_json_path.is_file() {
+        let raw = fs::read_to_string(&run_json_path)
+            .with_context(|| format!("failed to read run record {}", run_json_path.display()))?;
+        let val: Value = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid JSON in run record {}", run_json_path.display()))?;
+        return Ok(value_indicates_failure(&val));
+    }
     let manifest_path = run_dir.join("manifest.json");
     if !manifest_path.is_file() {
         return Ok(false);
@@ -340,15 +372,7 @@ fn infer_outcome_failed_from_manifest(run_dir: &Path) -> Result<bool> {
             manifest_path.display()
         )
     })?;
-    let outcome_is_fail = val
-        .get("outcome")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.eq_ignore_ascii_case("fail") || s.eq_ignore_ascii_case("failed"));
-    let exit_nonzero = val
-        .get("exitCode")
-        .and_then(Value::as_i64)
-        .is_some_and(|code| code != 0);
-    Ok(outcome_is_fail || exit_nonzero)
+    Ok(value_indicates_failure(&val))
 }
 
 fn collect_run_logs(run_dir: &Path) -> Result<String> {
@@ -419,7 +443,7 @@ fn execute_fault_spec_verify(
     let outcome_failed = if verify_args.outcome_failed {
         true
     } else {
-        infer_outcome_failed_from_manifest(&verify_args.run_dir)?
+        infer_outcome_failed_from_run_dir(&verify_args.run_dir)?
     };
     let telemetry_opt = FaultTelemetry::read_from_run_dir(&verify_args.run_dir)?;
     let telemetry_found = telemetry_opt.is_some();
@@ -1338,6 +1362,73 @@ org.apache.kafka.common.errors.TimeoutException: Failed to update metadata after
         assert!(String::from_utf8(buf_nc)
             .unwrap()
             .contains("verdict: not_configured"));
+    }
+
+    #[test]
+    fn fault_spec_verify_reads_outcome_failed_from_run_json_over_manifest() {
+        let dir = tempdir().unwrap();
+
+        // Real run.json with status="fail", exitCode=1, failure={...} and an InputManifest manifest.json
+        // (which has no outcome/exitCode keys) should infer outcomeFailed=true.
+        let run_fail = dir.path().join("run-json-fail");
+        fs::create_dir_all(&run_fail).unwrap();
+        fs::write(
+            run_fail.join("manifest.json"),
+            r#"{"schemaVersion":"rewind-manifest/v1","clockReads":0,"entropyReads":0}"#,
+        )
+        .unwrap();
+        fs::write(
+            run_fail.join("run.json"),
+            r#"{"status":"fail","exitCode":1,"failure":{"kind":"assertion","message":"503"}}"#,
+        )
+        .unwrap();
+        let telemetry = FaultTelemetry {
+            configured: true,
+            rule_count: 1,
+            target_call_reached: true,
+            target_call_count: 1,
+            fault_matched: true,
+            fault_match_count: 1,
+            fault_injected: true,
+            fault_inject_count: 1,
+            matched_rules: vec!["http:api.example.com:/v1/orders:1=status_code:503".to_string()],
+            observed_calls: vec!["http api.example.com /v1/orders".to_string()],
+        };
+        fs::write(
+            run_fail.join(rewind_core::fault_spec::FAULT_TELEMETRY_FILENAME),
+            serde_json::to_string(&telemetry).unwrap(),
+        )
+        .unwrap();
+
+        let parsed = WrapCli::try_parse_from([
+            "fault-spec",
+            "--json",
+            "verify",
+            run_fail.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut buf = Vec::new();
+        let code = execute_fault_spec_with_io(&parsed.args, None, &mut buf).unwrap();
+        assert_eq!(code, 0);
+        let val: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(val["outcomeFailed"], true);
+        assert_eq!(val["verdict"], "fault_injected");
+        assert_eq!(val["isValidFaultRepro"], true);
+
+        // Passing run.json takes precedence even if a legacy manifest.json had outcome=FAILED.
+        let run_pass = dir.path().join("run-json-pass");
+        fs::create_dir_all(&run_pass).unwrap();
+        fs::write(
+            run_pass.join("manifest.json"),
+            r#"{"outcome":"FAILED","exitCode":1}"#,
+        )
+        .unwrap();
+        fs::write(
+            run_pass.join("run.json"),
+            r#"{"status":"pass","exitCode":0,"failure":null}"#,
+        )
+        .unwrap();
+        assert!(!infer_outcome_failed_from_run_dir(&run_pass).unwrap());
     }
 
     #[test]

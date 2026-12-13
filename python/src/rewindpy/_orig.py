@@ -213,6 +213,8 @@ orig_ExecutorManagerThread = _cf_process._ExecutorManagerThread
 orig_process_threading = _cf_process.threading
 orig_Future_result = concurrent.futures.Future.result
 orig_Future_exception = concurrent.futures.Future.exception
+orig_Future_set_result = concurrent.futures.Future.set_result
+orig_Future_set_exception = concurrent.futures.Future.set_exception
 orig_ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor
 orig_cf_ThreadPoolExecutor = concurrent.futures.thread.ThreadPoolExecutor
 orig_cf_thread_threading = concurrent.futures.thread.threading
@@ -275,6 +277,7 @@ orig_BaseEventLoop_run_once = _asyncio.BaseEventLoop._run_once
 orig_BaseEventLoop_run_until_complete = _asyncio.BaseEventLoop.run_until_complete
 orig_BaseEventLoop_close = _asyncio.BaseEventLoop.close
 orig_BaseEventLoop_create_task = _asyncio.BaseEventLoop.create_task
+orig_BaseEventLoop_create_future = _asyncio.BaseEventLoop.create_future
 orig_BaseEventLoop_call_at = _asyncio.BaseEventLoop.call_at
 orig_BaseEventLoop_time = _asyncio.BaseEventLoop.time
 orig_BaseEventLoop_run_in_executor = _asyncio.BaseEventLoop.run_in_executor
@@ -289,6 +292,8 @@ orig_asyncio_tasks_sleep = _asyncio_tasks.sleep
 orig_asyncio_cancel_all_tasks = getattr(_asyncio_runners, "_cancel_all_tasks", None)
 orig_asyncio_wait_for = _asyncio.wait_for
 orig_asyncio_tasks_wait_for = _asyncio_tasks.wait_for
+orig_asyncio_wait = _asyncio.wait
+orig_asyncio_tasks_wait = _asyncio_tasks.wait
 orig_asyncio_all_tasks = _asyncio.all_tasks
 orig_asyncio_tasks_all_tasks = _asyncio_tasks.all_tasks
 orig_asyncio_Lock_acquire = _asyncio_locks.Lock.acquire
@@ -314,6 +319,8 @@ orig_asyncio_Barrier_release = (
     else None
 )
 orig_asyncio_Queue_wakeup_next = _asyncio_queues.Queue._wakeup_next
+orig_asyncio_Queue_put_nowait = _asyncio_queues.Queue.put_nowait
+orig_asyncio_Queue_get_nowait = _asyncio_queues.Queue.get_nowait
 orig_asyncio_TaskGroup_cls = getattr(_asyncio, "TaskGroup", None)
 orig_asyncio_TaskGroup_create_task = (
     getattr(orig_asyncio_TaskGroup_cls, "create_task", None)

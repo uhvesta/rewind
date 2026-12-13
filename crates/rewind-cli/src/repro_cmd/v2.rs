@@ -12,18 +12,34 @@
 
 use super::ReproArgs;
 use crate::pointers::shell_quote_arg;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use rewind_core::capsule::{
-    hash_classpath_entry, load_capsule_file, CapsuleClasspathEntry, CapsuleExceptionEntry,
-    CapsuleFailure, CapsuleHostInfo, CapsuleTestLaunch, CapsuleTestRun, CapsuleV1,
-    LoadedCapsule, CAPSULE_SCHEMA_VERSION,
+    hash_classpath_entry, load_capsule_file, normalize_os_name, CapsuleClasspathEntry,
+    CapsuleExceptionEntry, CapsuleFailure, CapsuleHostInfo, CapsuleTestLaunch, CapsuleTestRun,
+    CapsuleV1, LoadedCapsule, CAPSULE_SCHEMA_VERSION,
 };
 use rewind_core::capsule_v2::CapsuleV2;
+use rewind_core::prove::{prove_auto, CausalProof, FactorIntervention, ProofVerdict, ProveConfig};
 use rewind_core::repro::{
-    extract_expected_signature_from_capsule, ReproReport, ReproStageRecord, ReproVerdict,
-    REPRO_SCHEMA_VERSION,
+    extract_expected_signature_from_capsule, CulpritRange, FlakeKind, GuidedCheckOutcome,
+    OrderProbeResult, OrderProbeRun, ReproReport, ReproStageRecord, ReproVerdict,
+    UninstrumentedRunResult, UninstrumentedTestFailure, VictimOutcome, REPRO_SCHEMA_VERSION,
 };
+use rewind_core::runner::{
+    execute_check_batch, wall_timeout_ms_from_env, ChildKillGuard, RunMode, RunRequest,
+    WaitOutcome,
+};
+use rewind_core::schema::{
+    ExpectedSignature, PerturbationConfig, RuntimeKind, StrategyKind, DEFAULT_LOCALE,
+    DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+};
+use rewind_core::store::{resolve_store_with_workdir, RunStore};
+use std::collections::BTreeSet;
+use std::env;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Anchor target id `import-failure` writes when the log names no test.
 const SYNTHETIC_TARGET: &str = "unknown_target";
@@ -40,6 +56,23 @@ pub enum PreparedCapsule {
     DiagnosisOnly(Box<ReproReport>),
     /// `rewind-bazel-capsule/v1`: replay through the local Bazel (`super::bazel`).
     BazelReplay(Box<rewind_core::bazel_wrap::BazelCapsuleV1>),
+    /// Imported Python/pytest `capsule-v2.bin` resolved against the local Python project.
+    PythonReplay(Box<PythonReproPlan>),
+}
+
+/// Launch inputs resolved on this machine for an imported Python/pytest `capsule-v2.bin`.
+#[derive(Debug)]
+pub struct PythonReproPlan {
+    pub capsule: CapsuleV2,
+    pub target: String,
+    pub work_dir: PathBuf,
+    pub python_exe: PathBuf,
+    pub venv_dir: Option<PathBuf>,
+    pub python_version: String,
+    pub has_rewindpy: bool,
+    pub pythonpath_entries: Vec<PathBuf>,
+    pub worker_prefix_tests: Vec<String>,
+    pub capsule_signature: Option<ExpectedSignature>,
 }
 
 /// Launch inputs resolved on this machine for an imported JVM target.
@@ -121,8 +154,8 @@ pub fn validate_target(target: &str) -> Result<()> {
     if target.chars().any(char::is_control) {
         bail!("test target {target:?} contains control characters");
     }
-    if target.len() > 1024 {
-        bail!("test target is longer than 1024 bytes");
+    if target.len() > 8192 {
+        bail!("test target is longer than 8192 bytes");
     }
     Ok(())
 }
@@ -270,7 +303,7 @@ pub fn synthesize_capsule_v1(
         requested_tasks: Vec::new(),
         build_outcome: Some("FAILED".to_string()),
         host: CapsuleHostInfo {
-            os: recorded_prop(cap, &["os.name"]).unwrap_or_default(),
+            os: recorded_prop(cap, &["os.name", "sys.platform"]).unwrap_or_default(),
             os_version: recorded_prop(cap, &["os.version"]),
             arch: recorded_prop(cap, &["os.arch"]),
             available_processors: recorded_prop(
@@ -278,7 +311,10 @@ pub fn synthesize_capsule_v1(
                 &["rewind.availableProcessors", "availableProcessors", "NUMBER_OF_PROCESSORS"],
             )
             .and_then(|v| v.parse().ok()),
-            jvm_version: recorded_prop(cap, &["java.version", "java.runtime.version"]),
+            jvm_version: recorded_prop(
+                cap,
+                &["java.version", "java.runtime.version", "python.version"],
+            ),
             host_load_average: None,
         },
         git: None,
@@ -358,7 +394,65 @@ fn prepare_v2(
     let missing = match target.as_deref() {
         None => Missing::Target,
         Some(t) => match classify_target(t) {
-            TargetKind::Python => Missing::PythonRuntime,
+            TargetKind::Python => {
+                let file_part = rewindpy_cli::project::split_nodeid_outside_brackets(t)
+                    .into_iter()
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let file_rel = Path::new(file_part);
+                let safe_rel = !file_part.is_empty()
+                    && !file_rel.is_absolute()
+                    && !file_rel
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir));
+                if !safe_rel {
+                    Missing::PythonLaunch(format!(
+                        "target path '{file_part}' must be a relative path inside '{}'",
+                        args.dir.display()
+                    ))
+                } else {
+                    match rewindpy_cli::project::discover_project_in(&args.dir, None, None, Some(t)) {
+                        Err(e) => Missing::PythonLaunch(format!("{e:#}")),
+                        Ok(proj) => {
+                            let work_dir = if proj.project_root.join(file_rel).exists() {
+                                Some(proj.project_root.clone())
+                            } else if args.dir.join(file_rel).exists() {
+                                Some(args.dir.clone())
+                            } else {
+                                None
+                            };
+                            if let Some(work_dir) = work_dir {
+                                let capsule_signature = extract_expected_signature_from_capsule(
+                                    &synthesize_capsule_v1(cap, t, None, String::new()),
+                                );
+                                return Ok(PreparedCapsule::PythonReplay(Box::new(
+                                    PythonReproPlan {
+                                        capsule: cap.clone(),
+                                        target: t.to_string(),
+                                        work_dir,
+                                        python_exe: proj.python_exe,
+                                        venv_dir: proj.venv_dir,
+                                        python_version: proj.python_version,
+                                        has_rewindpy: proj.has_rewindpy,
+                                        pythonpath_entries: proj.pythonpath_entries,
+                                        worker_prefix_tests: cap
+                                            .env_file_table
+                                            .worker_prefix_tests
+                                            .clone(),
+                                        capsule_signature,
+                                    },
+                                )));
+                            }
+                            Missing::PythonLaunch(format!(
+                                "test file '{file_part}' not found under '{}' or '{}'",
+                                proj.project_root.display(),
+                                args.dir.display()
+                            ))
+                        }
+                    }
+                }
+            }
             TargetKind::Other => Missing::NotJvmTest,
             TargetKind::Jvm => match resolver(args, t) {
                 Err(e) => Missing::Launch(format!("{e:#}")),
@@ -394,7 +488,13 @@ fn prepare_v2(
     ));
     let sig_path = signature.as_ref().and_then(|sig| {
         let stem = capsule_path.file_stem()?.to_string_lossy().into_owned();
-        let path = capsule_path.with_file_name(format!("{stem}.expected-signature.json"));
+        if stem.is_empty() || stem == "." || stem == ".." || stem.contains(['/', '\\']) {
+            return None;
+        }
+        let imported_dir =
+            resolve_store_with_workdir(args.store.as_deref(), Some(&args.dir)).join("imported");
+        std::fs::create_dir_all(&imported_dir).ok()?;
+        let path = imported_dir.join(format!("{stem}.expected-signature.json"));
         let json = serde_json::to_string_pretty(sig).ok()?;
         std::fs::write(&path, format!("{json}\n")).ok()?;
         Some(path)
@@ -447,7 +547,7 @@ fn prepare_v2(
 
 enum Missing {
     Target,
-    PythonRuntime,
+    PythonLaunch(String),
     NotJvmTest,
     Launch(String),
 }
@@ -456,17 +556,37 @@ impl Missing {
     fn reason(&self, target: Option<&str>) -> String {
         let t = target.unwrap_or("");
         match self {
-            Missing::Target => "diagnosis_only: missing target: the imported log names no test (anchor target not recorded); pass --target <pkg.Class#method> to reproduce a JVM test".to_string(),
-            Missing::PythonRuntime => format!(
-                "diagnosis_only: unsupported runtime for capsule repro: '{t}' is a pytest node id and capsule repro drives JVM (JUnit) launches only; run `rewind check` on it from the Python project root"
+            Missing::Target => "diagnosis_only: missing target: the imported log names no test (anchor target not recorded); pass --target <pkg.Class#method> (JVM) or --target <tests/test_x.py::test_y> (pytest)".to_string(),
+            Missing::PythonLaunch(why) => format!(
+                "diagnosis_only: missing python launch: no local Python/pytest launch could be resolved for '{t}': {why}"
             ),
             Missing::NotJvmTest => format!(
-                "diagnosis_only: missing target: '{t}' is not a JVM test id (pkg.Class or pkg.Class#method); pass --target <pkg.Class#method>"
+                "diagnosis_only: missing target: '{t}' is not a JVM test id (pkg.Class or pkg.Class#method) or pytest node id (tests/test_x.py::test_y); pass --target <pkg.Class#method> or --target <tests/test_x.py::test_y>"
             ),
             Missing::Launch(why) => format!(
                 "diagnosis_only: missing classpath: no local JVM launch could be resolved for '{t}': {why}"
             ),
         }
+    }
+}
+
+fn cd_prefix_for_dir(dir: &Path) -> String {
+    if dir == Path::new(".") {
+        String::new()
+    } else {
+        format!("cd {} && ", shell_quote_arg(&dir.to_string_lossy()))
+    }
+}
+
+fn path_for_cd(dir: &Path, path: &Path) -> String {
+    if dir == Path::new(".") || path.is_absolute() {
+        shell_quote_arg(&path.to_string_lossy())
+    } else if let Ok(rel) = path.strip_prefix(dir) {
+        shell_quote_arg(&rel.to_string_lossy())
+    } else if let Ok(cwd) = std::env::current_dir() {
+        shell_quote_arg(&cwd.join(path).to_string_lossy())
+    } else {
+        shell_quote_arg(&path.to_string_lossy())
     }
 }
 
@@ -483,8 +603,10 @@ fn diagnosis_next(
     } else {
         format!(" --dir {}", shell_quote_arg(&dir.to_string_lossy()))
     };
-    let sig_flag = sig_path
-        .map(|p| format!(" --signature-file {}", shell_quote_arg(&p.to_string_lossy())))
+    let cd_prefix = cd_prefix_for_dir(dir);
+    let cap_cd = path_for_cd(dir, capsule_path);
+    let sig_flag_cd = sig_path
+        .map(|p| format!(" --signature-file {}", path_for_cd(dir, p)))
         .unwrap_or_default();
     let placeholder = shell_quote_arg("<pkg.Class#method>");
     let mut next = Vec::new();
@@ -492,10 +614,14 @@ fn diagnosis_next(
         (Missing::Target | Missing::NotJvmTest, _) | (_, None) => {
             next.push(format!("rewind repro {cap}{dir_flag} --target {placeholder}"));
         }
-        (Missing::PythonRuntime, Some(t)) => {
+        (Missing::PythonLaunch(_), Some(t)) => {
             let t = shell_quote_arg(t);
-            next.push(format!("rewind check --seeds 200{sig_flag} -- {t}"));
-            next.push(format!("rewind why-no-repro --target {t} --capsule {cap}"));
+            next.push(format!(
+                "{cd_prefix}rewind check --seeds 200{sig_flag_cd} -- {t}"
+            ));
+            next.push(format!(
+                "{cd_prefix}rewind why-no-repro --target {t} --capsule {cap_cd}"
+            ));
         }
         (Missing::Launch(_), Some(t)) => {
             let t = shell_quote_arg(t);
@@ -503,10 +629,1102 @@ fn diagnosis_next(
                 "rewind repro {cap}{dir_flag} --target {t} --cp {}",
                 shell_quote_arg("<CLASSPATH>")
             ));
-            next.push(format!("rewind check --seeds 200{sig_flag} -- {t}"));
+            next.push(format!(
+                "{cd_prefix}rewind check --seeds 200{sig_flag_cd} -- {t}"
+            ));
         }
     }
     next
+}
+
+static NEXT_PY_UNINST_DIR_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirCleanup(PathBuf);
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn matches_expected_signature_text(sig: &ExpectedSignature, text: &str) -> bool {
+    if sig.is_empty() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(exc) = sig
+        .exception_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !lower.contains(&exc.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    for item in &sig.stack_contains {
+        let needle = item.trim().to_ascii_lowercase();
+        if !needle.is_empty() && !lower.contains(&needle) {
+            return false;
+        }
+    }
+    for item in &sig.assertion_contains {
+        let needle = item.trim().to_ascii_lowercase();
+        if !needle.is_empty() && !lower.contains(&needle) {
+            return false;
+        }
+    }
+    if let Some(st) = sig
+        .rpc_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !lower.contains(&st.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    if let Some(m) = sig
+        .rpc_method
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !lower.contains(&m.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_pytest_failure(target: &str, stdout: &str, stderr: &str) -> UninstrumentedTestFailure {
+    let mut failure_class = None;
+    let mut message = None;
+    for line in stdout.lines().chain(stderr.lines()) {
+        let trimmed = line.trim();
+        let after_e = trimmed.strip_prefix("E   ").map(str::trim);
+        let candidate = after_e.or_else(|| {
+            trimmed
+                .strip_prefix("FAILED ")
+                .and_then(|rest| rest.split_once(" - "))
+                .map(|(_, rhs)| rhs.trim())
+        });
+        if let Some(body) = candidate {
+            if let Some((exc, msg)) = body.split_once(':') {
+                let exc = exc.trim();
+                if !exc.is_empty() && !exc.contains(char::is_whitespace) {
+                    failure_class = Some(exc.to_string());
+                    let m = msg.trim();
+                    if !m.is_empty() {
+                        message = Some(m.to_string());
+                    }
+                    break;
+                }
+            } else if !body.is_empty() {
+                message = Some(body.to_string());
+                break;
+            }
+        }
+    }
+    let stack_excerpt = stdout
+        .lines()
+        .chain(stderr.lines())
+        .rev()
+        .take(16)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    UninstrumentedTestFailure {
+        test_id: target.to_string(),
+        failure_class,
+        message,
+        stack_excerpt,
+    }
+}
+
+fn run_python_pytest_uninstrumented(
+    plan: &PythonReproPlan,
+    targets: &[&str],
+) -> Result<UninstrumentedRunResult> {
+    let tmp_dir = env::temp_dir().join(format!(
+        "rewind-py-uninst-{}-{}",
+        std::process::id(),
+        NEXT_PY_UNINST_DIR_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&tmp_dir).context("create uninstrumented python run dir")?;
+    let _cleanup = TempDirCleanup(tmp_dir.clone());
+    let stdout_path = tmp_dir.join("stdout.log");
+    let stderr_path = tmp_dir.join("stderr.log");
+
+    let mut pp: Vec<PathBuf> = plan.pythonpath_entries.clone();
+    if let Some(existing) = env::var_os("PYTHONPATH") {
+        for p in env::split_paths(&existing) {
+            if !pp.contains(&p) {
+                pp.push(p);
+            }
+        }
+    }
+    let pythonpath = env::join_paths(&pp)
+        .map(|os| os.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let mut cmd = Command::new(&plan.python_exe);
+    cmd.current_dir(&plan.work_dir)
+        .env_remove("REWIND_CONFIG")
+        .env_remove("REWIND_RUN_DIR")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&stdout_path)?)
+        .stderr(std::fs::File::create(&stderr_path)?);
+    if !pythonpath.is_empty() {
+        cmd.env("PYTHONPATH", pythonpath);
+    }
+    if let Some(ref venv) = plan.venv_dir {
+        cmd.env("VIRTUAL_ENV", venv);
+        let bin_dir = if venv.join("bin").is_dir() {
+            venv.join("bin")
+        } else {
+            venv.join("Scripts")
+        };
+        if bin_dir.is_dir() {
+            let mut paths = vec![bin_dir];
+            if let Some(existing) = env::var_os("PATH") {
+                paths.extend(env::split_paths(&existing));
+            }
+            if let Ok(joined) = env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+    }
+    cmd.args(["-m", "pytest", "-q", "--"]).args(targets);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+
+    let deadline = Duration::from_millis(wall_timeout_ms_from_env());
+    let start = Instant::now();
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("failed to execute {}", plan.python_exe.display()))?;
+    let mut guard = ChildKillGuard::from_group_leader(child);
+    let wait = guard.wait_with_timeout(deadline)?;
+    drop(guard);
+    let duration_ms = start.elapsed().as_millis() as u64;
+    let (passed, exit_code, timed_out) = match wait {
+        WaitOutcome::Exited(status) => (status.success(), status.code(), false),
+        WaitOutcome::TimedOut => (false, None, true),
+    };
+    let read = |p: &Path| {
+        std::fs::read(p)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    };
+    let stdout = read(&stdout_path);
+    let stderr = read(&stderr_path);
+    let order: Vec<String> = targets.iter().map(|s| (*s).to_string()).collect();
+
+    if passed {
+        return Ok(UninstrumentedRunResult {
+            passed: true,
+            exit_code,
+            stdout,
+            stderr,
+            duration_ms,
+            order,
+            runner_started: Some(true),
+            tests_executed: Some(targets.len()),
+            passed_tests: vec![plan.target.clone()],
+            ..Default::default()
+        });
+    }
+    if timed_out {
+        return Ok(UninstrumentedRunResult {
+            passed: false,
+            exit_code,
+            stdout,
+            stderr,
+            duration_ms,
+            order,
+            runner_started: Some(true),
+            timed_out: true,
+            ..Default::default()
+        });
+    }
+    // pytest exit code 1 = test failure(s); codes 2..=5 or missing pytest module are launch/collection errors.
+    let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    let is_test_fail = exit_code == Some(1)
+        && !combined_lower.contains("no module named pytest")
+        && !combined_lower.contains("no module named 'pytest'");
+    if !is_test_fail {
+        let launch_err = stderr
+            .lines()
+            .chain(stdout.lines())
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.trim().to_string())
+            .unwrap_or_else(|| format!("pytest exited with code {:?}", exit_code));
+        return Ok(UninstrumentedRunResult {
+            passed: false,
+            exit_code,
+            stdout,
+            stderr,
+            duration_ms,
+            order,
+            runner_started: Some(false),
+            launch_error: Some(launch_err),
+            ..Default::default()
+        });
+    }
+
+    let failure = extract_pytest_failure(&plan.target, &stdout, &stderr);
+    Ok(UninstrumentedRunResult {
+        passed: false,
+        exit_code,
+        stdout,
+        stderr,
+        duration_ms,
+        order,
+        runner_started: Some(true),
+        tests_executed: Some(targets.len()),
+        failed_tests: vec![failure],
+        ..Default::default()
+    })
+}
+
+fn parse_file_and_line(loc: &str) -> Option<(String, u32)> {
+    let trimmed = loc.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after_quote) = trimmed.strip_prefix("File \"") {
+        if let Some((file, rest)) = after_quote.split_once('"') {
+            if let Some(line_str) = rest.trim().strip_prefix(", line ") {
+                let digits = line_str.split([',', ' ']).next().unwrap_or("").trim();
+                if let Ok(line) = digits.parse::<u32>() {
+                    if !file.trim().is_empty() && line > 0 {
+                        return Some((file.trim().to_string(), line));
+                    }
+                }
+            }
+        }
+    }
+    if let (Some(open), Some(close)) = (trimmed.rfind('('), trimmed.rfind(')')) {
+        if open < close {
+            let inner = &trimmed[open + 1..close];
+            if let Some((file, line_str)) = inner.rsplit_once(':') {
+                if let Ok(line) = line_str.trim().parse::<u32>() {
+                    if !file.trim().is_empty() && line > 0 {
+                        return Some((file.trim().to_string(), line));
+                    }
+                }
+            }
+        }
+    }
+    let (file, line_str) = trimmed.rsplit_once(':')?;
+    let line = line_str.trim().parse::<u32>().ok()?;
+    if file.trim().is_empty() || line == 0 {
+        return None;
+    }
+    Some((file.trim().to_string(), line))
+}
+
+fn parse_flipped_event_site(text: &str) -> Option<(Option<String>, String, u32)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((head, after)) = trimmed.split_once(" at ") {
+        let loc = after
+            .split_once(" res=")
+            .or_else(|| after.split_once(" ("))
+            .map_or(after, |(loc, _)| loc);
+        if let (Some(tid), Some((file, line))) = (
+            head.split_whitespace().next().filter(|_| head.contains(' ')),
+            parse_file_and_line(loc),
+        ) {
+            return Some((Some(tid.to_string()), file, line));
+        }
+    }
+    let (thread, rest) = if let Some((tid, after)) = trimmed.split_once('@') {
+        (Some(tid.trim().to_string()), after)
+    } else {
+        (None, trimmed)
+    };
+    let loc_part = rest.split('(').next().unwrap_or(rest).trim();
+    let (file, line) = parse_file_and_line(loc_part)?;
+    Some((thread, file, line))
+}
+
+fn classify_perturbation_flake_kind(factor: Option<&FactorIntervention>) -> FlakeKind {
+    let Some(f) = factor else {
+        return FlakeKind::Schedule;
+    };
+    let name = f.name.to_ascii_lowercase();
+    if f.kind == "env" || name == "scrub_env" || name == "hermetic_fs" {
+        FlakeKind::Environment
+    } else if name.contains("order")
+        || name == "listdir_shuffle"
+        || name == "collection_shuffle"
+        || name == "shuffle_classpath"
+    {
+        FlakeKind::Order
+    } else if name.contains("clock")
+        || name.contains("time")
+        || name.contains("sleep")
+        || name == "step_cost_ns"
+    {
+        FlakeKind::Time
+    } else {
+        FlakeKind::Schedule
+    }
+}
+
+fn map_proof_to_repro_verdict(proof: &CausalProof) -> ReproVerdict {
+    if proof.verdict.is_proven() && proof.signature_matched == Some(false) {
+        return ReproVerdict::FlakeSuspected {
+            reason: format!(
+                "The proof ({}) explains a failure that does not match the capsule's expected signature, so it is not a proof of the capsule failure: {}",
+                proof.verdict.as_str(),
+                proof.explanation
+            ),
+        };
+    }
+    match proof.verdict {
+        ProofVerdict::ProvenCausal => ReproVerdict::FlakeProven {
+            kind: FlakeKind::Schedule,
+        },
+        ProofVerdict::ProvenPerturbationCausal => ReproVerdict::FlakeProven {
+            kind: classify_perturbation_flake_kind(proof.factor.as_ref()),
+        },
+        ProofVerdict::ProvenInputCausal => ReproVerdict::FlakeProven {
+            kind: FlakeKind::Environment,
+        },
+        ProofVerdict::ProvenBuildCausal => ReproVerdict::FlakeProven {
+            kind: FlakeKind::Order,
+        },
+        ProofVerdict::ProvenDeterministic => ReproVerdict::DeterministicFailure,
+        ProofVerdict::Inconclusive | ProofVerdict::Fixed => {
+            if proof.cause_kind == "environment_failure" {
+                ReproVerdict::Infrastructure {
+                    signature_ids: vec!["environment_failure".to_string()],
+                    summary: proof.explanation.clone(),
+                }
+            } else {
+                ReproVerdict::FlakeSuspected {
+                    reason: proof.explanation.clone(),
+                }
+            }
+        }
+    }
+}
+
+fn build_python_culprit_ranges(
+    plan: &PythonReproPlan,
+    proof: Option<&CausalProof>,
+    allow_proven: bool,
+) -> Vec<CulpritRange> {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<(String, u32, Option<String>)> = BTreeSet::new();
+
+    if allow_proven {
+        if let Some((p, pv)) = proof
+            .filter(|p| p.verdict.is_proven())
+            .and_then(|p| p.pivot.as_ref().map(|pv| (p, pv)))
+        {
+            let res = p
+                .flipped_order
+                .as_ref()
+                .map(|f| f.shared_resource.clone())
+                .filter(|s| !s.is_empty());
+            for (role, tid, loc, op, who) in [
+                ("pivot_pass", &pv.pass_tid, &pv.pass_loc, &pv.pass_op, "Passing"),
+                ("pivot_fail", &pv.fail_tid, &pv.fail_loc, &pv.fail_op, "Failing"),
+            ] {
+                if let Some((file, line)) = parse_file_and_line(loc) {
+                    let thread = (!tid.is_empty()).then(|| tid.clone());
+                    seen.insert((file.clone(), line, thread.clone()));
+                    out.push(CulpritRange {
+                        file,
+                        start_line: line,
+                        end_line: line,
+                        thread,
+                        role: role.to_string(),
+                        resource: res.clone(),
+                        step: Some(pv.step),
+                        proven: true,
+                        label: "proven".to_string(),
+                        rank: None,
+                        detail: format!("{who} twin chose {tid} at step {} ({op})", pv.step),
+                    });
+                }
+            }
+            if let Some(ref flipped) = p.flipped_order {
+                for (role, txt) in [
+                    ("flipped_first", &flipped.first_event),
+                    ("flipped_second", &flipped.second_event),
+                ] {
+                    if let Some((thread, file, line)) = parse_flipped_event_site(txt) {
+                        if seen.insert((file.clone(), line, thread.clone())) {
+                            out.push(CulpritRange {
+                                file,
+                                start_line: line,
+                                end_line: line,
+                                thread,
+                                role: role.to_string(),
+                                resource: res.clone(),
+                                step: Some(pv.step),
+                                proven: true,
+                                label: "proven".to_string(),
+                                rank: None,
+                                detail: format!(
+                                    "Inverted ordering on '{}' ({txt})",
+                                    flipped.shared_resource
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rank = 1usize;
+    for frame in &plan.capsule.failure_anchor.stack_frames {
+        if let Some((file, line)) = parse_file_and_line(frame) {
+            if seen.insert((file.clone(), line, None)) {
+                out.push(CulpritRange {
+                    file,
+                    start_line: line,
+                    end_line: line,
+                    thread: None,
+                    role: "stack_frame".to_string(),
+                    resource: None,
+                    step: None,
+                    proven: false,
+                    label: "candidate".to_string(),
+                    rank: Some(rank),
+                    detail: format!("Capsule failure anchor frame: {}", frame.trim()),
+                });
+                rank += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Reproduce an imported Python/pytest `capsule-v2.bin` anchor end-to-end.
+pub fn run_python_v2_repro(
+    args: &ReproArgs,
+    capsule_path: &Path,
+    plan: &PythonReproPlan,
+    cli_expected_sig: Option<ExpectedSignature>,
+) -> Result<i32> {
+    let effective_sig = cli_expected_sig
+        .filter(|s| !s.is_empty())
+        .or_else(|| plan.capsule_signature.clone().filter(|s| !s.is_empty()));
+    let store_dir = resolve_store_with_workdir(args.store.as_deref(), Some(&args.dir));
+    let store = RunStore::new(store_dir.clone());
+    let cd_prefix = cd_prefix_for_dir(&args.dir);
+    let store_flag_str = if args.store.is_some() || args.dir != Path::new(".") {
+        format!(" --store {}", shell_quote_arg(&store_dir.to_string_lossy()))
+    } else {
+        String::new()
+    };
+    let quoted_target = shell_quote_arg(&plan.target);
+
+    let anchor = &plan.capsule.failure_anchor;
+    let mut stages = vec![ReproStageRecord {
+        stage: 0,
+        name: "capsule_decode".to_string(),
+        status: "ok".to_string(),
+        detail: format!(
+            "rewind-capsule-v2 (RWCAP002) Python failure anchor: target={}, exception={}, stackFrames={}, workerPrefixTests={}",
+            plan.target,
+            if anchor.exception_class.is_empty() {
+                "not recorded"
+            } else {
+                anchor.exception_class.as_str()
+            },
+            anchor.stack_frames.len(),
+            plan.worker_prefix_tests.len()
+        ),
+    }];
+
+    // Stage 1: Environment comparison (Python version & OS).
+    let mut env_mismatches = Vec::new();
+    if let Some(rec_py) = recorded_prop(&plan.capsule, &["python.version"]) {
+        let rec_mm: Vec<&str> = rec_py.split('.').take(2).collect();
+        let loc_mm: Vec<&str> = plan.python_version.split('.').take(2).collect();
+        let version_match = if rec_mm.len() >= 2 && loc_mm.len() >= 2 {
+            rec_mm == loc_mm
+        } else {
+            rec_py.trim() == plan.python_version.trim()
+        };
+        if !version_match {
+            env_mismatches.push(format!(
+                "pythonVersionMismatch: capsule={rec_py}, actual={}",
+                plan.python_version
+            ));
+        }
+    }
+    let local_os = normalize_os_name(std::env::consts::OS);
+    if let Some(rec_os_raw) = recorded_prop(&plan.capsule, &["sys.platform", "os.name"]) {
+        let rec_os = normalize_os_name(&rec_os_raw);
+        if !rec_os.is_empty() && rec_os != local_os {
+            env_mismatches.push(format!(
+                "osMismatch: capsule={rec_os_raw} ({rec_os}), actual={} ({local_os})",
+                std::env::consts::OS
+            ));
+        }
+    }
+    stages.push(ReproStageRecord {
+        stage: 1,
+        name: "env_compare".to_string(),
+        status: if env_mismatches.is_empty() {
+            "ok"
+        } else {
+            "mismatch"
+        }
+        .to_string(),
+        detail: if env_mismatches.is_empty() {
+            format!("Matched OS={local_os}, Python={}", plan.python_version)
+        } else {
+            env_mismatches.join("; ")
+        },
+    });
+
+    let mut report = ReproReport {
+        schema_version: REPRO_SCHEMA_VERSION.to_string(),
+        verdict: ReproVerdict::Inconclusive {
+            reason: String::new(),
+        },
+        target: plan.target.clone(),
+        capsule_path: capsule_path.to_path_buf(),
+        env_mismatches,
+        signatures: Vec::new(),
+        launch_plan: None,
+        stages,
+        uninstrumented_runs: Vec::new(),
+        order_probe: None,
+        guided_outcome: None,
+        proof: None,
+        failing_run_id: None,
+        culprit_ranges: Vec::new(),
+        next_commands: Vec::new(),
+        expected_signature: effective_sig.clone(),
+        signature_matched_runs: 0,
+        unmatched_failures: 0,
+    };
+
+    let finish = |report: &ReproReport| -> Result<i32> {
+        super::emit_repro_output(report, args.json, &mut std::io::stdout().lock())?;
+        Ok(super::repro_verdict_exit_code(&report.verdict))
+    };
+
+    // Stage 2: Uninstrumented isolated baseline (up to 2 runs).
+    const BASELINE_RUNS: usize = 2;
+    let mut iso_pass = 0usize;
+    let mut iso_fail = 0usize;
+    let mut iso_matched_fail = 0usize;
+    let mut iso_unmatched_fail = 0usize;
+    let mut iso_launch_errors = 0usize;
+
+    for _ in 0..BASELINE_RUNS {
+        let res = run_python_pytest_uninstrumented(plan, &[plan.target.as_str()])?;
+        if res.passed {
+            iso_pass += 1;
+        } else if res.timed_out || res.launch_error.is_some() {
+            iso_launch_errors += 1;
+        } else {
+            iso_fail += 1;
+            let combined = format!("{}\n{}", res.stdout, res.stderr);
+            let matched = effective_sig
+                .as_ref()
+                .is_none_or(|sig| matches_expected_signature_text(sig, &combined));
+            if matched {
+                iso_matched_fail += 1;
+            } else {
+                iso_unmatched_fail += 1;
+            }
+        }
+        report.uninstrumented_runs.push(res);
+    }
+
+    if effective_sig.is_some() {
+        report.signature_matched_runs += iso_matched_fail;
+        report.unmatched_failures += iso_unmatched_fail;
+    }
+
+    if iso_pass == 0 && iso_fail == 0 && iso_launch_errors > 0 {
+        let first_err = report
+            .uninstrumented_runs
+            .iter()
+            .find_map(|r| {
+                if r.timed_out {
+                    Some(format!("pytest timed out after {}ms", r.duration_ms))
+                } else {
+                    r.launch_error.clone()
+                }
+            })
+            .unwrap_or_else(|| "pytest launch failed".to_string());
+        report.stages.push(ReproStageRecord {
+            stage: 2,
+            name: "baseline_isolated".to_string(),
+            status: "launch_error".to_string(),
+            detail: format!("{iso_launch_errors}/{BASELINE_RUNS} baseline runs failed to launch: {first_err}"),
+        });
+        report.verdict = ReproVerdict::Infrastructure {
+            signature_ids: vec!["rerun_launch_error".to_string()],
+            summary: first_err,
+        };
+        report.next_commands = vec![format!(
+            "{cd_prefix}rewind why-failed --dir {}",
+            shell_quote_arg(&args.dir.to_string_lossy())
+        )];
+        return finish(&report);
+    }
+
+    if iso_fail == BASELINE_RUNS && iso_pass == 0 {
+        if iso_matched_fail == BASELINE_RUNS {
+            report.stages.push(ReproStageRecord {
+                stage: 2,
+                name: "baseline_isolated".to_string(),
+                status: "deterministic_failure".to_string(),
+                detail: format!(
+                    "failed {iso_matched_fail}/{BASELINE_RUNS} uninstrumented pytest runs for {}",
+                    plan.target
+                ),
+            });
+            report.verdict = ReproVerdict::DeterministicFailure;
+            report.culprit_ranges = build_python_culprit_ranges(plan, None, false);
+            report.next_commands = vec![
+                format!(
+                    "rewind why-failed --dir {}",
+                    shell_quote_arg(&args.dir.to_string_lossy())
+                ),
+                format!("{cd_prefix}rewind check --seeds 200 -- {quoted_target}"),
+            ];
+            return finish(&report);
+        }
+
+        let reason = format!(
+            "Capsule failure not reproduced: {iso_unmatched_fail}/{BASELINE_RUNS} uninstrumented rerun(s) failed {} with a different failure than the expected signature ({})",
+            plan.target,
+            effective_sig
+                .as_ref()
+                .map(|s| s.describe())
+                .unwrap_or_default()
+        );
+        report.stages.push(ReproStageRecord {
+            stage: 2,
+            name: "baseline_isolated".to_string(),
+            status: "different_failure".to_string(),
+            detail: reason.clone(),
+        });
+        report.verdict = ReproVerdict::Inconclusive { reason };
+        report.culprit_ranges = build_python_culprit_ranges(plan, None, false);
+        report.next_commands = vec![
+            format!("{cd_prefix}rewind why-no-repro --target {quoted_target}"),
+            format!("{cd_prefix}rewind check --seeds 200 -- {quoted_target}"),
+        ];
+        return finish(&report);
+    }
+
+    report.stages.push(ReproStageRecord {
+        stage: 2,
+        name: "baseline_isolated".to_string(),
+        status: if iso_pass == BASELINE_RUNS {
+            "all_passed"
+        } else {
+            "intermittent"
+        }
+        .to_string(),
+        detail: format!(
+            "{iso_matched_fail}/{BASELINE_RUNS} matching failure(s), {iso_pass} pass(es)"
+        ),
+    });
+
+    // Stage 3: Order probe using recorded workerPrefixTests (when isolated passed at least once).
+    let safe_prefix: Vec<String> = plan
+        .worker_prefix_tests
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| *s != plan.target && validate_target(s).is_ok())
+        .map(str::to_string)
+        .collect();
+    let safe_prefix = if safe_prefix.len() > 64 {
+        safe_prefix[safe_prefix.len() - 64..].to_vec()
+    } else {
+        safe_prefix
+    };
+
+    let mut order_suspected = false;
+    if !safe_prefix.is_empty() && iso_pass > 0 {
+        const ORDER_RUNS: usize = 2;
+        let mut order_vec = safe_prefix.clone();
+        order_vec.push(plan.target.clone());
+        let order_refs: Vec<&str> = order_vec.iter().map(String::as_str).collect();
+        let mut order_matched_fail = 0usize;
+        let mut order_unmatched_fail = 0usize;
+        let mut order_pass = 0usize;
+        let mut probe_runs = Vec::with_capacity(ORDER_RUNS);
+
+        for idx in 0..ORDER_RUNS {
+            let res = run_python_pytest_uninstrumented(plan, &order_refs)?;
+            let outcome = if res.passed {
+                order_pass += 1;
+                VictimOutcome::Passed
+            } else if res.timed_out {
+                VictimOutcome::TimedOut
+            } else if res.launch_error.is_some() {
+                VictimOutcome::LaunchError
+            } else {
+                let combined = format!("{}\n{}", res.stdout, res.stderr);
+                let matched = effective_sig
+                    .as_ref()
+                    .is_none_or(|sig| matches_expected_signature_text(sig, &combined));
+                if matched {
+                    order_matched_fail += 1;
+                    VictimOutcome::FailedMatching
+                } else {
+                    order_unmatched_fail += 1;
+                    VictimOutcome::FailedUnmatched
+                }
+            };
+            probe_runs.push(OrderProbeRun {
+                order: order_vec.clone(),
+                run_id: format!("order-{}", idx + 1),
+                purpose: "prefix".to_string(),
+                victim_outcome: outcome,
+                victim_entered: !matches!(
+                    outcome,
+                    VictimOutcome::TimedOut | VictimOutcome::LaunchError | VictimOutcome::Unknown
+                ),
+            });
+        }
+
+        if effective_sig.is_some() {
+            report.signature_matched_runs += order_matched_fail;
+            report.unmatched_failures += order_unmatched_fail;
+        }
+
+        let order_dependent =
+            order_matched_fail == ORDER_RUNS && iso_pass == BASELINE_RUNS && order_matched_fail > 0;
+        order_suspected = !order_dependent && order_matched_fail > 0 && iso_pass > 0;
+        let detail = format!(
+            "prefix of {} test(s) before {}: {order_matched_fail}/{ORDER_RUNS} matching failure(s), {order_pass} pass(es); isolated passed {iso_pass}/{BASELINE_RUNS}",
+            safe_prefix.len(),
+            plan.target
+        );
+        let probe = OrderProbeResult {
+            order_dependent,
+            isolated_passed: Some(iso_pass > 0 && iso_fail == 0),
+            shuffled_failures: order_matched_fail,
+            shuffled_passes: order_pass,
+            polluter: None,
+            detail: detail.clone(),
+            isolated_passes: iso_pass,
+            isolated_failures: iso_fail,
+            failing_order: if order_matched_fail > 0 {
+                order_vec.clone()
+            } else {
+                Vec::new()
+            },
+            runs: probe_runs,
+        };
+        report.order_probe = Some(probe);
+
+        if order_dependent {
+            report.stages.push(ReproStageRecord {
+                stage: 3,
+                name: "order_probe".to_string(),
+                status: "order_dependent".to_string(),
+                detail,
+            });
+            report.verdict = ReproVerdict::FlakeProven {
+                kind: FlakeKind::Order,
+            };
+            report.culprit_ranges = build_python_culprit_ranges(plan, None, false);
+            let order_args = order_vec
+                .iter()
+                .map(|s| shell_quote_arg(s))
+                .collect::<Vec<_>>()
+                .join(" ");
+            report.next_commands = vec![
+                format!("{cd_prefix}rewind bisect-order --victim {quoted_target} -- {order_args}"),
+                format!("{cd_prefix}rewind check --seeds 200 -- {quoted_target}"),
+            ];
+            return finish(&report);
+        }
+
+        report.stages.push(ReproStageRecord {
+            stage: 3,
+            name: "order_probe".to_string(),
+            status: if order_suspected {
+                "order_suspected"
+            } else {
+                "not_order_dependent"
+            }
+            .to_string(),
+            detail,
+        });
+    } else {
+        report.stages.push(ReproStageRecord {
+            stage: 3,
+            name: "order_probe".to_string(),
+            status: "skipped".to_string(),
+            detail: if safe_prefix.is_empty() {
+                "no workerPrefixTests recorded in capsule".to_string()
+            } else {
+                "skipped because isolated baseline did not pass".to_string()
+            },
+        });
+    }
+
+    // Stage 4: Seeded Rewind Python schedule sweep.
+    let runtime_opts = rewindpy_cli::PythonRuntimeOptions::from_env();
+    let worker = rewindpy_cli::worker::PythonWorker {
+        has_rewindpy: plan.has_rewindpy,
+        python_exe: plan.python_exe.clone(),
+        venv_dir: plan.venv_dir.clone(),
+        project_root: plan.work_dir.clone(),
+        pythonpath_entries: plan.pythonpath_entries.clone(),
+        use_stacklets: runtime_opts.use_stacklets,
+        target_bci_set: runtime_opts.target_bci_set,
+        surgical: runtime_opts.surgical,
+    };
+    let target_kind = rewindpy_cli::project::classify_target_kind(
+        rewindpy_cli::project::RunnerMode::Pytest,
+        &rewindpy_cli::project::RewindPyToolConfig::default(),
+        &plan.work_dir,
+        &plan.target,
+    );
+    let preempt_on = rewindpy_cli::project::PreemptOn::SharedOp.as_str().to_string();
+    let perturbations = PerturbationConfig::default();
+    let inputs_hash = rewind_core::hash::hash_python_inputs_with_config(
+        &plan.work_dir,
+        &plan.python_version,
+        &plan.target,
+        super::DEFAULT_MAX_STEPS,
+        super::DEFAULT_TIMEOUT_VIRTUAL_NS,
+        &[target_kind.clone(), preempt_on.clone()],
+        DEFAULT_VIRTUAL_CPUS,
+        DEFAULT_TIMEZONE,
+        DEFAULT_LOCALE,
+        &perturbations,
+    )
+    .unwrap_or_else(|_| {
+        let fallback = format!("{}\0{}\0pytest", plan.python_version, plan.target);
+        format!(
+            "sha256:{}",
+            rewind_core::hash::sha256_hex(fallback.as_bytes())
+        )
+    });
+
+    let template_req = RunRequest {
+        runtime: RuntimeKind::Python,
+        target: plan.target.clone(),
+        mode: RunMode::Check,
+        strategy: StrategyKind::Pct,
+        seed: 0,
+        depth: 3,
+        max_steps: super::DEFAULT_MAX_STEPS,
+        timeout_virtual_ns: super::DEFAULT_TIMEOUT_VIRTUAL_NS,
+        debug: false,
+        inputs_hash,
+        runtime_version: plan.python_version.clone(),
+        unmanaged_block_ms: 2000,
+        target_kind,
+        preempt_on,
+        detect_external_io: false,
+        fail_on_external_io: false,
+        fault_inject: Vec::new(),
+        granularity: "full".to_string(),
+        virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+        timezone: DEFAULT_TIMEZONE.to_string(),
+        locale: DEFAULT_LOCALE.to_string(),
+        perturbations,
+        pct_horizon: None,
+        conflict_sites: Vec::new(),
+        first_concurrent_step: None,
+        last_concurrent_step: None,
+        pass_fast: false,
+        no_cache: true,
+        wall_timeout_ms: wall_timeout_ms_from_env(),
+        forced_step: None,
+        forced_tid: None,
+        record_branch_points: false,
+        port_isolation: false,
+        port_range_base: None,
+        port_range_size: None,
+        netns: false,
+        snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+        no_warm_pool: false,
+    };
+
+    let seeds = args.seeds.max(1);
+    let batch = execute_check_batch(&store, &worker, &template_req, seeds, args.jobs, 1)?;
+    let breakdown = batch.outcome_breakdown();
+    let total_schedules = batch.records.len();
+    let passed = breakdown.target_pass;
+    let failed = batch.failed_runs.len();
+
+    let mut matching_run_ids = Vec::new();
+    let mut incidental_run_ids = Vec::new();
+    for rec in &batch.failed_runs {
+        let matched = effective_sig
+            .as_ref()
+            .is_none_or(|sig| sig.matches_run(rec));
+        if matched {
+            matching_run_ids.push(rec.run_id.clone());
+        } else {
+            incidental_run_ids.push(rec.run_id.clone());
+        }
+    }
+    if effective_sig.is_some() {
+        report.signature_matched_runs += matching_run_ids.len();
+        report.unmatched_failures += incidental_run_ids.len();
+    }
+
+    let guided_outcome = GuidedCheckOutcome {
+        total_schedules,
+        passed,
+        failed,
+        failing_run_ids: batch
+            .failed_runs
+            .iter()
+            .map(|r| r.run_id.clone())
+            .collect(),
+        outcome_breakdown: breakdown,
+        incidental_failing_run_ids: incidental_run_ids.clone(),
+    };
+
+    if batch.failed_runs.is_empty() {
+        report.stages.push(ReproStageRecord {
+            stage: 4,
+            name: "guided_search".to_string(),
+            status: "not_reproduced".to_string(),
+            detail: format!(
+                "Executed {total_schedules} schedule(s) (valid={}) without target failure",
+                guided_outcome.outcome_breakdown.valid_runs()
+            ),
+        });
+        report.verdict = if iso_fail > 0 || order_suspected {
+            ReproVerdict::FlakeSuspected {
+                reason: format!(
+                    "Uninstrumented/prefix runs observed failure(s), but {seeds} instrumented Python schedule(s) did not reproduce the failure."
+                ),
+            }
+        } else {
+            ReproVerdict::Inconclusive {
+                reason: format!(
+                    "Failure did not reproduce across {BASELINE_RUNS} isolated baseline run(s) or {total_schedules} instrumented Python schedule(s)."
+                ),
+            }
+        };
+        report.guided_outcome = Some(guided_outcome);
+        report.culprit_ranges = build_python_culprit_ranges(plan, None, false);
+        report.next_commands = vec![
+            format!("{cd_prefix}rewind why-no-repro --target {quoted_target}{store_flag_str}"),
+            format!(
+                "{cd_prefix}rewind check --seeds {}{store_flag_str} -- {quoted_target}",
+                seeds.max(200)
+            ),
+        ];
+        return finish(&report);
+    }
+
+    let Some(failing_run_id) = matching_run_ids.first().cloned() else {
+        let reason = format!(
+            "Capsule failure not reproduced: {} guided failure(s) did not match the expected signature ({}). Incidental failing run(s): {}",
+            incidental_run_ids.len(),
+            effective_sig
+                .as_ref()
+                .map(|s| s.describe())
+                .unwrap_or_default(),
+            incidental_run_ids.join(", ")
+        );
+        report.stages.push(ReproStageRecord {
+            stage: 4,
+            name: "guided_search".to_string(),
+            status: "incidental_only".to_string(),
+            detail: reason.clone(),
+        });
+        report.verdict = ReproVerdict::FlakeSuspected { reason };
+        report.guided_outcome = Some(guided_outcome);
+        report.culprit_ranges = build_python_culprit_ranges(plan, None, false);
+        report.next_commands = incidental_run_ids
+            .iter()
+            .flat_map(|id| {
+                [
+                    format!("rewind prove {id}{store_flag_str}"),
+                    format!("rewind where {id}{store_flag_str}"),
+                ]
+            })
+            .chain(std::iter::once(format!(
+                "{cd_prefix}rewind check --seeds {}{store_flag_str} -- {quoted_target}",
+                seeds.max(200)
+            )))
+            .collect();
+        return finish(&report);
+    };
+
+    report.stages.push(ReproStageRecord {
+        stage: 4,
+        name: "guided_search".to_string(),
+        status: "reproduced".to_string(),
+        detail: format!(
+            "Reproduced {failed} failure(s) out of {total_schedules} Python schedule(s) ({} matching, {} incidental); primary failing_run_id={failing_run_id}",
+            matching_run_ids.len(),
+            incidental_run_ids.len()
+        ),
+    });
+
+    // Stage 5: Causal proof.
+    let failure_step = store
+        .read_run_record(&failing_run_id)
+        .ok()
+        .and_then(|(rec, _)| rec.failure.and_then(|f| f.step));
+    let events = store
+        .resolve_run(&failing_run_id)
+        .ok()
+        .and_then(|(_, run_dir)| store.read_run_events(&run_dir).ok())
+        .map(|(ev, _)| ev)
+        .unwrap_or_default();
+    let deciding_step = super::infer_deciding_step_from_events(&events, failure_step);
+    let prove_cfg = ProveConfig {
+        jobs: args.jobs,
+        expected_signature: effective_sig.clone(),
+        deciding_step,
+        template_req: Some(template_req),
+        ..Default::default()
+    };
+    let proof = prove_auto(&store, &worker, &failing_run_id, &prove_cfg)?;
+    let verdict = map_proof_to_repro_verdict(&proof);
+    let allow_proven = proof.verdict.is_proven()
+        && proof.signature_matched != Some(false)
+        && (effective_sig.is_none() || proof.signature_matched == Some(true));
+    report.stages.push(ReproStageRecord {
+        stage: 5,
+        name: "causal_proof".to_string(),
+        status: proof.verdict.as_str().to_string(),
+        detail: proof.explanation.clone(),
+    });
+    report.verdict = verdict;
+    report.culprit_ranges = build_python_culprit_ranges(plan, Some(&proof), allow_proven);
+    report.guided_outcome = Some(guided_outcome);
+    report.failing_run_id = Some(failing_run_id.clone());
+    report.next_commands = vec![
+        format!("rewind where {failing_run_id}{store_flag_str}"),
+        format!("rewind prove {failing_run_id}{store_flag_str}"),
+        format!(
+            "{cd_prefix}rewind check --seeds {}{store_flag_str} -- {quoted_target}",
+            seeds.max(200)
+        ),
+    ];
+    report.proof = Some(proof);
+    finish(&report)
 }
 
 /// Minimal POSIX-ish word splitter for `next:` strings (single/double quotes, backslash).
@@ -565,11 +1783,23 @@ pub(crate) fn assert_next_commands_parse(next: &[String]) {
     use clap::Parser;
     for cmd in next {
         let words = shell_split(cmd);
-        assert_eq!(words.first().map(String::as_str), Some("rewind"), "{cmd}");
-        if let Err(e) = crate::RewindUnifiedCli::try_parse_from(&words) {
+        let rewind_words = if words.len() >= 4 && words[0] == "cd" && words[2] == "&&" {
+            &words[3..]
+        } else {
+            &words[..]
+        };
+        assert_eq!(
+            rewind_words.first().map(String::as_str),
+            Some("rewind"),
+            "{cmd}"
+        );
+        if let Err(e) = crate::RewindUnifiedCli::try_parse_from(rewind_words) {
             panic!("next command does not parse: {cmd}\n{e}");
         }
-        assert!(!cmd.contains(SYNTHETIC_TARGET), "next must not name {SYNTHETIC_TARGET}: {cmd}");
+        assert!(
+            !cmd.contains(SYNTHETIC_TARGET),
+            "next must not name {SYNTHETIC_TARGET}: {cmd}"
+        );
     }
 }
 
@@ -658,10 +1888,21 @@ mod tests {
         let cap = write_v2(tmp.path(), "tests/test_counter.py::test_counter_buggy");
         let report =
             diagnosis(prepare_with_resolver(&args(tmp.path(), None), &cap, &never_resolve).unwrap());
-        assert!(reason(&report).starts_with("diagnosis_only: unsupported runtime"));
-        let sig_path = tmp.path().join("v2.expected-signature.json");
+        assert!(
+            reason(&report).starts_with("diagnosis_only: missing python launch"),
+            "{}",
+            reason(&report)
+        );
+        let sig_path = tmp
+            .path()
+            .join(".rewind-rt/runs/imported/v2.expected-signature.json");
         assert!(sig_path.is_file());
-        assert!(report.next_commands[0].starts_with("rewind check --seeds 200 --signature-file "));
+        assert!(
+            report.next_commands[0].starts_with("cd ")
+                && report.next_commands[0].contains("&& rewind check --seeds 200 --signature-file "),
+            "{:?}",
+            report.next_commands
+        );
         assert!(report.next_commands[0].ends_with("-- tests/test_counter.py::test_counter_buggy"));
         assert_next_commands_parse(&report.next_commands);
     }
@@ -779,5 +2020,129 @@ mod tests {
         };
         let report = diagnosis(prepare_with_resolver(&args(tmp.path(), None), &cap, &resolver).unwrap());
         assert!(reason(&report).contains("class com.acme.CounterTest is not in the 1 classpath"));
+    }
+
+    #[test]
+    fn validate_target_accepts_long_parametrized_pytest_nodeid_up_to_8192_bytes() {
+        let prefix = "tests/test_big.py::test_param[";
+        let suffix = "]";
+        let param_len = 8192 - prefix.len() - suffix.len();
+        let exact_8192 = format!("{prefix}{}{suffix}", "a".repeat(param_len));
+        assert_eq!(exact_8192.len(), 8192);
+        validate_target(&exact_8192).unwrap();
+
+        let realistic_2048 = format!("{prefix}{}{suffix}", "x".repeat(2048));
+        validate_target(&realistic_2048).unwrap();
+
+        let over_cap = format!("{prefix}{}{suffix}", "b".repeat(param_len + 1));
+        assert_eq!(over_cap.len(), 8193);
+        let err = validate_target(&over_cap).unwrap_err();
+        assert!(err.to_string().contains("8192"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_v2_returns_python_replay_when_local_test_file_and_python_exist() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        let venv_bin = tmp.path().join(".venv/bin");
+        fs::create_dir_all(&venv_bin).unwrap();
+        let py = venv_bin.join("python");
+        fs::write(&py, "#!/bin/sh\necho '3.12.1'\necho '0'\n").unwrap();
+        fs::set_permissions(&py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tests_dir = tmp.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(tests_dir.join("test_flake.py"), "def test_race():\n    assert True\n").unwrap();
+
+        let mut cap = CapsuleV2 {
+            failure_anchor: FailureAnchor {
+                target_id: "tests/test_flake.py::test_race".into(),
+                exception_class: "AssertionError".into(),
+                message: "boom".into(),
+                stack_frames: vec!["tests/test_flake.py:12".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cap.env_file_table
+            .sys_props
+            .insert("python.version".into(), "3.12.1".into());
+        cap.env_file_table
+            .sys_props
+            .insert("sys.platform".into(), "linux".into());
+        cap.env_file_table
+            .worker_prefix_tests
+            .push("tests/test_flake.py::test_setup".into());
+        let cap_path = tmp.path().join("capsule-v2.bin");
+        fs::write(&cap_path, cap.encode_binary()).unwrap();
+
+        let prepared =
+            prepare_with_resolver(&args(tmp.path(), None), &cap_path, &never_resolve).unwrap();
+        let PreparedCapsule::PythonReplay(plan) = prepared else {
+            panic!("expected PreparedCapsule::PythonReplay, got {prepared:?}");
+        };
+        assert_eq!(plan.target, "tests/test_flake.py::test_race");
+        assert_eq!(plan.python_version, "3.12.1");
+        assert_eq!(
+            plan.worker_prefix_tests,
+            vec!["tests/test_flake.py::test_setup".to_string()]
+        );
+        assert!(plan.work_dir.join("tests/test_flake.py").is_file());
+        assert_eq!(
+            plan.capsule_signature
+                .as_ref()
+                .and_then(|s| s.exception_type.as_deref()),
+            Some("AssertionError")
+        );
+    }
+
+    #[test]
+    fn diagnosis_next_includes_dir_for_python_targets() {
+        let dir = Path::new("sub/py-proj");
+        let cap = Path::new("sub/py-proj/capsule-v2.bin");
+        let sig = Path::new("sub/py-proj/.rewind-rt/runs/imported/v2.expected-signature.json");
+        let next = diagnosis_next(
+            cap,
+            dir,
+            Some("tests/test_x.py::test_y"),
+            &Missing::PythonLaunch("missing pytest".into()),
+            Some(sig),
+        );
+        assert_eq!(next.len(), 2);
+        assert!(next[0].starts_with("cd sub/py-proj && rewind check --seeds 200 --signature-file .rewind-rt/runs/imported/v2.expected-signature.json -- tests/test_x.py::test_y"), "{next:?}");
+        assert!(next[1].starts_with("cd sub/py-proj && rewind why-no-repro --target tests/test_x.py::test_y --capsule capsule-v2.bin"), "{next:?}");
+        assert_next_commands_parse(&next);
+
+        let local_next = diagnosis_next(
+            Path::new("capsule-v2.bin"),
+            Path::new("."),
+            Some("tests/test_x.py::test_y"),
+            &Missing::PythonLaunch("missing pytest".into()),
+            None,
+        );
+        assert!(local_next[0].starts_with("rewind check --seeds 200"), "{local_next:?}");
+        assert_next_commands_parse(&local_next);
+    }
+
+    #[test]
+    fn synthesize_capsule_v1_maps_python_version_and_sys_platform() {
+        let mut cap = CapsuleV2::default();
+        cap.env_file_table
+            .sys_props
+            .insert("python.version".into(), "3.12.4".into());
+        cap.env_file_table
+            .sys_props
+            .insert("sys.platform".into(), "darwin".into());
+        let v1 = synthesize_capsule_v1(
+            &cap,
+            "tests/test_a.py::test_b",
+            None,
+            "2026-12-13T00:00:00Z".into(),
+        );
+        assert_eq!(v1.host.os, "darwin");
+        assert_eq!(v1.host.jvm_version.as_deref(), Some("3.12.4"));
     }
 }

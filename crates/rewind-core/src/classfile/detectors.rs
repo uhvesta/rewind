@@ -222,12 +222,22 @@ fn parse_param_slot_types(desc: &str, is_static: bool) -> HashMap<u16, String> {
         while i < bytes.len() && bytes[i] == b'[' {
             i += 1;
         }
+        let is_array = i > start;
         let is_cat2 = if i < bytes.len() && bytes[i] == b'L' {
             while i < bytes.len() && bytes[i] != b';' {
                 i += 1;
             }
-            i += 1;
-            let ty = &inner[start + 1..i.saturating_sub(1)];
+            if i < bytes.len() {
+                i += 1;
+            }
+            let ty = if is_array {
+                &inner[start..i]
+            } else {
+                inner[start..i]
+                    .strip_prefix('L')
+                    .and_then(|d| d.strip_suffix(';'))
+                    .unwrap_or(&inner[start..i])
+            };
             map.insert(slot, ty.to_string());
             false
         } else if i < bytes.len() {
@@ -235,7 +245,7 @@ fn parse_param_slot_types(desc: &str, is_static: bool) -> HashMap<u16, String> {
             i += 1;
             let ty = &inner[start..i];
             map.insert(slot, ty.to_string());
-            ch == b'J' || ch == b'D'
+            !is_array && (ch == b'J' || ch == b'D')
         } else {
             false
         };
@@ -275,6 +285,18 @@ fn invoke_target(cv: &ClassView<'_>, insn: &Instruction) -> Option<(String, Stri
         | (OP_INVOKEDYNAMIC, Operand::InvokeDynamic { cp_index: idx }) => cv
             .resolve_invokedynamic_target(*idx)
             .map(|lt| (lt.impl_owner, lt.impl_name, lt.impl_descriptor)),
+        _ => None,
+    }
+}
+
+fn invoke_dynamic_descriptor(cv: &ClassView<'_>, insn: &Instruction) -> Option<String> {
+    match (insn.opcode, &insn.operand) {
+        (OP_INVOKEDYNAMIC, Operand::CpIndex(idx))
+        | (OP_INVOKEDYNAMIC, Operand::InvokeDynamic { cp_index: idx }) => cv
+            .cp
+            .invoke_dynamic(*idx)
+            .ok()
+            .map(|indy| indy.descriptor.into_owned()),
         _ => None,
     }
 }
@@ -499,7 +521,15 @@ impl<'a> ProgramIndex<'a> {
                     if owner != cls || idx == 0 || !is_invoke(insns[idx - 1].opcode) {
                         continue;
                     }
-                    if let Some((c_owner, c_name, c_desc)) = invoke_target(cv, &insns[idx - 1]) {
+                    if insns[idx - 1].opcode == OP_INVOKEDYNAMIC {
+                        if let Some(c_desc) = invoke_dynamic_descriptor(cv, &insns[idx - 1]) {
+                            let ret = c_desc.rsplit(')').next().unwrap_or("V");
+                            let ty = ret.trim_start_matches('L').trim_end_matches(';').to_string();
+                            field_init_types.entry((owner, name)).or_default().push(ty);
+                        }
+                    } else if let Some((c_owner, c_name, c_desc)) =
+                        invoke_target(cv, &insns[idx - 1])
+                    {
                         let ty = if c_name == "<init>" {
                             c_owner
                         } else {
@@ -539,12 +569,18 @@ impl<'a> ProgramIndex<'a> {
     }
 
     /// `lock`/`lockInterruptibly`/`tryLock` on a `Lock` (including program subclasses that
-    /// inherit them, invoked through the subclass as owner).
+    /// inherit them, invoked through the subclass as owner), plus `StampedLock` acquire methods.
     fn is_lock_acquire(&self, owner: &str, name: &str) -> bool {
+        if owner == "java/util/concurrent/locks/StampedLock" {
+            return matches!(name, "readLock" | "writeLock" | "tryReadLock" | "tryWriteLock");
+        }
         matches!(name, "lock" | "lockInterruptibly" | "tryLock") && self.is_lock_type(owner)
     }
 
     fn is_lock_release(&self, owner: &str, name: &str) -> bool {
+        if owner == "java/util/concurrent/locks/StampedLock" {
+            return matches!(name, "unlock" | "unlockRead" | "unlockWrite");
+        }
         name == "unlock" && self.is_lock_type(owner)
     }
 
@@ -677,31 +713,47 @@ struct BlockState {
     stack: Vec<AbsVal>,
     locals: BTreeMap<u16, AbsVal>,
     held_locks: Vec<LockId>,
+    may_held_locks: Vec<LockId>,
+}
+
+const MAX_MAY_HELD_LOCKS: usize = 16;
+
+fn push_may_lock(may_held: &mut Vec<LockId>, lock: &LockId) {
+    if !may_held.contains(lock) && may_held.len() < MAX_MAY_HELD_LOCKS {
+        may_held.push(lock.clone());
+    }
+}
+
+fn is_non_blocking_try_lock(owner: &str, name: &str, desc: &str) -> bool {
+    (name == "tryLock" && desc == "()Z")
+        || (owner == "java/util/concurrent/locks/StampedLock"
+            && matches!(name, "tryReadLock" | "tryWriteLock")
+            && desc == "()J")
 }
 
 impl BlockState {
     fn merge_from(&mut self, other: &Self) -> bool {
         let mut changed = false;
 
-        if self.stack.is_empty() && !other.stack.is_empty() {
-            self.stack = other.stack.clone();
+        let min_len = self.stack.len().min(other.stack.len());
+        if self.stack.len() > min_len {
+            let drop_prefix = self.stack.len() - min_len;
+            self.stack.drain(..drop_prefix);
             changed = true;
-        } else {
-            let min_len = self.stack.len().min(other.stack.len());
-            for i in 0..min_len {
-                let s_idx = self.stack.len() - 1 - i;
-                let o_idx = other.stack.len() - 1 - i;
-                for &p in &other.stack[o_idx].producers {
-                    if self.stack[s_idx].producers.insert(p) {
-                        changed = true;
-                    }
-                }
-                if self.stack[s_idx].origin != other.stack[o_idx].origin
-                    && self.stack[s_idx].origin != ValOrigin::Other
-                {
-                    self.stack[s_idx].origin = ValOrigin::Other;
+        }
+        for i in 0..min_len {
+            let s_idx = self.stack.len() - 1 - i;
+            let o_idx = other.stack.len() - 1 - i;
+            for &p in &other.stack[o_idx].producers {
+                if self.stack[s_idx].producers.insert(p) {
                     changed = true;
                 }
+            }
+            if self.stack[s_idx].origin != other.stack[o_idx].origin
+                && self.stack[s_idx].origin != ValOrigin::Other
+            {
+                self.stack[s_idx].origin = ValOrigin::Other;
+                changed = true;
             }
         }
 
@@ -725,7 +777,7 @@ impl BlockState {
             }
         }
 
-        // Conservative lock-depth merge: keep common prefix so any unlocked path keeps depth 0.
+        // Conservative must-lock merge: keep common prefix so any unlocked path keeps depth 0.
         let common_len = self
             .held_locks
             .iter()
@@ -737,6 +789,15 @@ impl BlockState {
             changed = true;
         }
 
+        // May-lock merge: union across incoming paths (capped) so LAOG sees locks held on any path.
+        for lock in &other.may_held_locks {
+            if !self.may_held_locks.contains(lock) && self.may_held_locks.len() < MAX_MAY_HELD_LOCKS
+            {
+                self.may_held_locks.push(lock.clone());
+                changed = true;
+            }
+        }
+
         changed
     }
 }
@@ -746,15 +807,25 @@ struct BasicBlock {
     start_idx: usize,
     end_idx: usize,
     succs: Vec<usize>,
+    exc_succs: Vec<usize>,
 }
 
-fn build_cfg(insns: &[Instruction], bci_to_idx: &HashMap<u32, usize>) -> (Vec<BasicBlock>, Vec<usize>) {
+fn build_cfg(
+    insns: &[Instruction],
+    bci_to_idx: &HashMap<u32, usize>,
+    exception_table: &[super::parser::ExceptionHandler],
+) -> (Vec<BasicBlock>, Vec<usize>) {
     let n = insns.len();
     if n == 0 {
         return (Vec::new(), Vec::new());
     }
     let mut is_leader = vec![false; n];
     is_leader[0] = true;
+    for ex in exception_table {
+        if let Some(&h_idx) = bci_to_idx.get(&u32::from(ex.handler_pc)) {
+            is_leader[h_idx] = true;
+        }
+    }
     for (idx, insn) in insns.iter().enumerate() {
         let op = insn.opcode;
         if is_cond_branch(op) || is_uncond_branch(op) || op == OP_JSR || op == OP_JSR_W {
@@ -796,16 +867,18 @@ fn build_cfg(insns: &[Instruction], bci_to_idx: &HashMap<u32, usize>) -> (Vec<Ba
             start_idx: start,
             end_idx: end,
             succs: Vec::new(),
+            exc_succs: Vec::new(),
         });
         start = end + 1;
     }
 
     for b_id in 0..blocks.len() {
+        let start_idx = blocks[b_id].start_idx;
         let end_idx = blocks[b_id].end_idx;
         let last = &insns[end_idx];
         let op = last.opcode;
         let mut succs = BTreeSet::new();
-        if is_cond_branch(op) {
+        if is_cond_branch(op) || op == OP_JSR || op == OP_JSR_W {
             if let Some(target) = branch_target_bci(last) {
                 if let Some(&t_idx) = bci_to_idx.get(&target) {
                     succs.insert(insn_to_block[t_idx]);
@@ -830,6 +903,22 @@ fn build_cfg(insns: &[Instruction], bci_to_idx: &HashMap<u32, usize>) -> (Vec<Ba
             succs.insert(insn_to_block[end_idx + 1]);
         }
         blocks[b_id].succs = succs.into_iter().collect();
+
+        if !exception_table.is_empty() {
+            let blk_start_bci = insns[start_idx].bci;
+            let blk_end_bci = insns[end_idx].bci;
+            let mut exc_succs = BTreeSet::new();
+            for ex in exception_table {
+                let ex_start = u32::from(ex.start_pc);
+                let ex_end = u32::from(ex.end_pc);
+                if ex_start < ex_end && blk_start_bci < ex_end && blk_end_bci >= ex_start {
+                    if let Some(&h_idx) = bci_to_idx.get(&u32::from(ex.handler_pc)) {
+                        exc_succs.insert(insn_to_block[h_idx]);
+                    }
+                }
+            }
+            blocks[b_id].exc_succs = exc_succs.into_iter().collect();
+        }
     }
 
     (blocks, insn_to_block)
@@ -935,7 +1024,7 @@ fn analyze_method_for_detectors<'a>(
         bci_to_idx.insert(insn.bci, idx);
     }
 
-    let (blocks, insn_to_block) = build_cfg(&insns, &bci_to_idx);
+    let (blocks, insn_to_block) = build_cfg(&insns, &bci_to_idx, &code.exception_table);
     let is_static = (method.access_flags & ACC_STATIC) != 0;
     let is_sync = (method.access_flags & ACC_SYNCHRONIZED) != 0;
     let this_cls = s(&cv.this_class).to_string();
@@ -970,7 +1059,8 @@ fn analyze_method_for_detectors<'a>(
         block_in[0] = Some(BlockState {
             stack: Vec::new(),
             locals: init_locals,
-            held_locks: init_locks,
+            held_locks: init_locks.clone(),
+            may_held_locks: init_locks,
         });
 
         let mut visits = vec![0usize; blocks.len()];
@@ -978,15 +1068,15 @@ fn analyze_method_for_detectors<'a>(
         worklist.push_back(0usize);
 
         while let Some(b_id) = worklist.pop_front() {
-            if visits[b_id] >= 8 {
-                continue;
-            }
-            visits[b_id] += 1;
-
             let Some(mut st) = block_in[b_id].clone() else {
                 continue;
             };
             let blk = &blocks[b_id];
+            let lock_depth_decreased = st.held_locks.len() < min_lock_depth[blk.start_idx];
+            if (visits[b_id] >= 32 && !lock_depth_decreased) || visits[b_id] >= 64 {
+                continue;
+            }
+            visits[b_id] += 1;
 
             for idx in blk.start_idx..=blk.end_idx {
                 let insn = &insns[idx];
@@ -1127,20 +1217,56 @@ fn analyze_method_for_detectors<'a>(
                         }
                     }
                     OP_DUP2_X2 => {
-                        if let (Some(v1), Some(v2)) = (st.stack.pop(), st.stack.pop()) {
-                            if v1.is_cat2 && v2.is_cat2 {
-                                st.stack.push(v1.clone());
-                                st.stack.push(v2);
-                                st.stack.push(v1);
-                            } else if !v1.is_cat2 && !v2.is_cat2 {
-                                if let (Some(v3), Some(v4)) = (st.stack.pop(), st.stack.pop()) {
-                                    st.stack.push(v2.clone());
+                        if let Some(v1) = st.stack.pop() {
+                            if let Some(v2) = st.stack.pop() {
+                                if v1.is_cat2 && v2.is_cat2 {
+                                    // Form 4: ..., v2, v1 -> ..., v1, v2, v1
                                     st.stack.push(v1.clone());
-                                    st.stack.push(v4);
-                                    st.stack.push(v3);
+                                    st.stack.push(v2);
+                                    st.stack.push(v1);
+                                } else if v1.is_cat2 && !v2.is_cat2 {
+                                    // Form 2: ..., v3, v2, v1 -> ..., v1, v3, v2, v1
+                                    if let Some(v3) = st.stack.pop() {
+                                        st.stack.push(v1.clone());
+                                        st.stack.push(v3);
+                                        st.stack.push(v2);
+                                        st.stack.push(v1);
+                                    } else {
+                                        st.stack.push(v2);
+                                        st.stack.push(v1);
+                                    }
+                                } else if !v1.is_cat2 && !v2.is_cat2 {
+                                    if let Some(v3) = st.stack.pop() {
+                                        if v3.is_cat2 {
+                                            // Form 3: ..., v3, v2, v1 -> ..., v2, v1, v3, v2, v1
+                                            st.stack.push(v2.clone());
+                                            st.stack.push(v1.clone());
+                                            st.stack.push(v3);
+                                            st.stack.push(v2);
+                                            st.stack.push(v1);
+                                        } else if let Some(v4) = st.stack.pop() {
+                                            // Form 1: ..., v4, v3, v2, v1 -> ..., v2, v1, v4, v3, v2, v1
+                                            st.stack.push(v2.clone());
+                                            st.stack.push(v1.clone());
+                                            st.stack.push(v4);
+                                            st.stack.push(v3);
+                                            st.stack.push(v2);
+                                            st.stack.push(v1);
+                                        } else {
+                                            st.stack.push(v3);
+                                            st.stack.push(v2);
+                                            st.stack.push(v1);
+                                        }
+                                    } else {
+                                        st.stack.push(v2);
+                                        st.stack.push(v1);
+                                    }
+                                } else {
                                     st.stack.push(v2);
                                     st.stack.push(v1);
                                 }
+                            } else {
+                                st.stack.push(v1);
                             }
                         }
                     }
@@ -1305,10 +1431,15 @@ fn analyze_method_for_detectors<'a>(
                     }
                     op if is_invoke(op) => {
                         let target = invoke_target(cv, insn);
+                        let callsite_desc = if op == OP_INVOKEDYNAMIC {
+                            invoke_dynamic_descriptor(cv, insn)
+                        } else {
+                            target.as_ref().map(|(_, _, d)| d.clone())
+                        };
                         let has_receiver = op != OP_INVOKESTATIC && op != OP_INVOKEDYNAMIC;
-                        let param_cnt = target
-                            .as_ref()
-                            .map(|(_, _, d)| desc_param_count(d))
+                        let param_cnt = callsite_desc
+                            .as_deref()
+                            .map(desc_param_count)
                             .unwrap_or(0);
                         let mut popped = Vec::new();
                         for _ in 0..(param_cnt + usize::from(has_receiver)) {
@@ -1327,7 +1458,7 @@ fn analyze_method_for_detectors<'a>(
                             operand_origins[idx].push(ro.clone());
                         }
 
-                        if let Some((owner, name, desc)) = target {
+                        if let Some((owner, name, desc)) = &target {
                             calls.push(CallEvent {
                                 bci,
                                 line: code.line_for_bci(bci),
@@ -1336,28 +1467,31 @@ fn analyze_method_for_detectors<'a>(
                                 descriptor: desc.clone(),
                                 opcode: op,
                                 receiver_origin: recv_origin.clone(),
-                                held_locks: st.held_locks.clone(),
+                                held_locks: st.may_held_locks.clone(),
                             });
 
-                            if prog.is_lock_acquire(&owner, &name) {
+                            if prog.is_lock_acquire(owner, name) {
                                 let lock = recv_origin
                                     .as_ref()
                                     .map(|o| origin_to_lock(o, bci))
                                     .unwrap_or(LockId::Opaque(bci));
-                                if recorded_acquires.insert((
-                                    bci,
-                                    lock.clone(),
-                                    st.held_locks.clone(),
-                                )) {
+                                if !is_non_blocking_try_lock(owner, name, desc)
+                                    && recorded_acquires.insert((
+                                        bci,
+                                        lock.clone(),
+                                        st.may_held_locks.clone(),
+                                    ))
+                                {
                                     lock_acquires.push(LockAcquireEvent {
                                         bci,
                                         line: code.line_for_bci(bci),
                                         lock: lock.clone(),
-                                        held_before: st.held_locks.clone(),
+                                        held_before: st.may_held_locks.clone(),
                                     });
                                 }
-                                st.held_locks.push(lock);
-                            } else if prog.is_lock_release(&owner, &name) {
+                                st.held_locks.push(lock.clone());
+                                push_may_lock(&mut st.may_held_locks, &lock);
+                            } else if prog.is_lock_release(owner, name) {
                                 let lock = recv_origin
                                     .as_ref()
                                     .map(|o| origin_to_lock(o, bci))
@@ -1367,13 +1501,24 @@ fn analyze_method_for_detectors<'a>(
                                 } else {
                                     let _ = st.held_locks.pop();
                                 }
+                                if let Some(pos) =
+                                    st.may_held_locks.iter().rposition(|l| l == &lock)
+                                {
+                                    st.may_held_locks.remove(pos);
+                                }
                             }
+                        }
 
-                            let ret_ty = desc.rsplit(')').next().unwrap_or("V");
+                        if let Some(desc_str) = callsite_desc.as_deref() {
+                            let ret_ty = desc_str.rsplit(')').next().unwrap_or("V");
                             if ret_ty != "V" {
-                                let ret_origin = if is_collection_cta_read(&owner, &name) {
-                                    if let Some(ValOrigin::Field(fo, fnm)) = recv_origin {
-                                        ValOrigin::CollectionCheck(fo, fnm, name)
+                                let ret_origin = if let (
+                                    Some((owner, name, _)),
+                                    Some(ValOrigin::Field(fo, fnm)),
+                                ) = (&target, recv_origin)
+                                {
+                                    if is_collection_cta_read(owner, name) {
+                                        ValOrigin::CollectionCheck(fo, fnm, name.clone())
                                     } else {
                                         ValOrigin::Other
                                     }
@@ -1388,7 +1533,16 @@ fn analyze_method_for_detectors<'a>(
                     OP_NEW => {
                         st.stack.push(AbsVal::new(bci, ValOrigin::Other, false));
                     }
-                    OP_NEWARRAY | OP_ANEWARRAY | OP_ARRAYLENGTH | OP_CHECKCAST | OP_INSTANCEOF => {
+                    OP_CHECKCAST => {
+                        if let Some(mut v) = st.stack.pop() {
+                            consumed_producers[idx].extend(&v.producers);
+                            v.producers.insert(bci);
+                            st.stack.push(v);
+                        } else {
+                            st.stack.push(AbsVal::new(bci, ValOrigin::Other, false));
+                        }
+                    }
+                    OP_NEWARRAY | OP_ANEWARRAY | OP_ARRAYLENGTH | OP_INSTANCEOF => {
                         if let Some(v) = st.stack.pop() {
                             consumed_producers[idx].extend(v.producers);
                         }
@@ -1403,15 +1557,20 @@ fn analyze_method_for_detectors<'a>(
                                 origin_to_lock(&v.origin, bci)
                             })
                             .unwrap_or(LockId::Opaque(bci));
-                        if recorded_acquires.insert((bci, lock.clone(), st.held_locks.clone())) {
+                        if recorded_acquires.insert((
+                            bci,
+                            lock.clone(),
+                            st.may_held_locks.clone(),
+                        )) {
                             lock_acquires.push(LockAcquireEvent {
                                 bci,
                                 line: code.line_for_bci(bci),
                                 lock: lock.clone(),
-                                held_before: st.held_locks.clone(),
+                                held_before: st.may_held_locks.clone(),
                             });
                         }
-                        st.held_locks.push(lock);
+                        st.held_locks.push(lock.clone());
+                        push_may_lock(&mut st.may_held_locks, &lock);
                     }
                     OP_MONITOREXIT => {
                         let lock = st
@@ -1426,6 +1585,9 @@ fn analyze_method_for_detectors<'a>(
                             st.held_locks.remove(pos);
                         } else {
                             let _ = st.held_locks.pop();
+                        }
+                        if let Some(pos) = st.may_held_locks.iter().rposition(|l| l == &lock) {
+                            st.may_held_locks.remove(pos);
                         }
                     }
                     OP_MULTIANEWARRAY => {
@@ -1454,6 +1616,25 @@ fn analyze_method_for_detectors<'a>(
                 };
                 if changed {
                     worklist.push_back(succ);
+                }
+            }
+            for &h_blk in &blk.exc_succs {
+                let handler_bci = insns[blocks[h_blk].start_idx].bci;
+                let exc_st = BlockState {
+                    stack: vec![AbsVal::new(handler_bci, ValOrigin::Other, false)],
+                    locals: st.locals.clone(),
+                    held_locks: st.held_locks.clone(),
+                    may_held_locks: st.may_held_locks.clone(),
+                };
+                let changed = match block_in[h_blk].as_mut() {
+                    None => {
+                        block_in[h_blk] = Some(exc_st);
+                        true
+                    }
+                    Some(existing) => existing.merge_from(&exc_st),
+                };
+                if changed {
+                    worklist.push_back(h_blk);
                 }
             }
         }
@@ -1671,9 +1852,43 @@ fn make_finding(
 // Detector 1: Missing-volatile spin loop
 // ---------------------------------------------------------------------------
 
+struct SummaryLookup {
+    effectively_final_fields: BTreeSet<(String, String, String)>,
+    method_flags: BTreeMap<(String, String, String), u16>,
+}
+
+impl SummaryLookup {
+    fn from_summary(summary: &super::cha_summary::ClasspathSummary) -> Self {
+        let effectively_final_fields = summary
+            .effectively_final_fields
+            .iter()
+            .map(|f| (f.owner.clone(), f.name.clone(), f.descriptor.clone()))
+            .collect();
+        let method_flags = summary
+            .methods
+            .iter()
+            .map(|m| {
+                (
+                    (
+                        m.class_name.clone(),
+                        m.method_name.clone(),
+                        m.descriptor.clone(),
+                    ),
+                    m.flags,
+                )
+            })
+            .collect();
+        Self {
+            effectively_final_fields,
+            method_flags,
+        }
+    }
+}
+
 fn detect_missing_volatile_spin_loops(
     am: &AnalyzedMethod<'_>,
     prog: &ProgramIndex<'_>,
+    summary_lookup: Option<&SummaryLookup>,
     out: &mut Vec<ConcurrencyFinding>,
 ) {
     let mname = s(&am.method.name);
@@ -1736,7 +1951,7 @@ fn detect_missing_volatile_spin_loops(
                 }
             }
             if is_invoke(l_insn.opcode) {
-                if let Some((owner, cname, _)) = invoke_target(am.cv, l_insn) {
+                if let Some((owner, cname, cdesc)) = invoke_target(am.cv, l_insn) {
                     if prog.is_lock_acquire(&owner, &cname)
                         || prog.is_lock_release(&owner, &cname)
                         || is_fence_or_atomic_call(&owner, &cname)
@@ -1748,7 +1963,16 @@ fn detect_missing_volatile_spin_loops(
                         && matches!(cname.as_str(), "yield" | "onSpinWait" | "sleep"))
                         || (owner == "java/util/concurrent/locks/LockSupport"
                             && matches!(cname.as_str(), "parkNanos" | "parkUntil"));
-                    if !is_spin_hint {
+                    let is_pure_summary_helper = summary_lookup
+                        .and_then(|sl| sl.method_flags.get(&(owner, cname, cdesc)))
+                        .is_some_and(|&flags| {
+                            (flags
+                                & (super::cha_summary::FLAG_HAS_SYNC
+                                    | super::cha_summary::FLAG_WRITES_SHARED
+                                    | super::cha_summary::FLAG_HAS_ENV_OR_CLOCK))
+                                == 0
+                        });
+                    if !is_spin_hint && !is_pure_summary_helper {
                         has_loop_progression = true;
                     }
                 }
@@ -1800,6 +2024,23 @@ fn detect_missing_volatile_spin_loops(
                     continue;
                 }
                 let resolved = prog.resolve_field_flags(&owner, &fname);
+                let decl_owner = resolved
+                    .as_ref()
+                    .map(|(decl, _)| decl.clone())
+                    .unwrap_or_else(|| owner.clone());
+                if summary_lookup.is_some_and(|sl| {
+                    sl.effectively_final_fields.contains(&(
+                        owner.clone(),
+                        fname.clone(),
+                        fdesc.clone(),
+                    )) || sl.effectively_final_fields.contains(&(
+                        decl_owner,
+                        fname.clone(),
+                        fdesc.clone(),
+                    ))
+                }) {
+                    continue;
+                }
                 if let Some((_, flags)) = resolved {
                     if (flags & ACC_VOLATILE) != 0 || (flags & ACC_FINAL) != 0 {
                         continue;
@@ -3212,9 +3453,28 @@ fn inherit_caller_entry_locks(methods: &mut [AnalyzedMethod<'_>]) {
     }
     // sites[callee] = (caller, call site already holds a lock)
     let mut sites: Vec<Vec<(usize, bool)>> = vec![Vec::new(); n];
+    let mut escaped_or_unlocked = vec![false; n];
     for (caller, am) in methods.iter().enumerate() {
+        for insn in &am.insns {
+            if insn.opcode == OP_INVOKEDYNAMIC {
+                let cp_idx = match insn.operand {
+                    Operand::CpIndex(idx) | Operand::InvokeDynamic { cp_index: idx } => Some(idx),
+                    _ => None,
+                };
+                if let Some(lt) = cp_idx.and_then(|idx| am.cv.resolve_invokedynamic_target(idx)) {
+                    let key = (lt.impl_owner, lt.impl_name, lt.impl_descriptor);
+                    if let Some(&callee) = index.get(&key) {
+                        escaped_or_unlocked[callee] = true;
+                    }
+                }
+            }
+        }
         for call in &am.calls {
             if call.opcode == OP_INVOKEDYNAMIC {
+                let key = (call.owner.clone(), call.name.clone(), call.descriptor.clone());
+                if let Some(&callee) = index.get(&key) {
+                    escaped_or_unlocked[callee] = true;
+                }
                 continue;
             }
             let key = (call.owner.clone(), call.name.clone(), call.descriptor.clone());
@@ -3227,7 +3487,9 @@ fn inherit_caller_entry_locks(methods: &mut [AnalyzedMethod<'_>]) {
             }
         }
     }
-    let mut entry_locked: Vec<bool> = (0..n).map(|i| !sites[i].is_empty()).collect();
+    let mut entry_locked: Vec<bool> = (0..n)
+        .map(|i| !escaped_or_unlocked[i] && !sites[i].is_empty())
+        .collect();
     loop {
         let mut changed = false;
         for m in 0..n {
@@ -3271,15 +3533,33 @@ pub fn run_concurrency_detectors(classes: &[ClassView<'_>]) -> Result<Vec<Concur
 pub fn run_concurrency_detectors_with_notes(
     classes: &[ClassView<'_>],
 ) -> Result<(Vec<ConcurrencyFinding>, Vec<String>)> {
-    run_detectors_with_budgets(classes, LAOG_DEFAULT_BUDGETS)
+    run_concurrency_detectors_with_summary(classes, None)
+}
+
+/// Like [`run_concurrency_detectors_with_notes`], additionally accepting a precomputed
+/// [`ClasspathSummary`] to filter effectively-final fields and pure helper calls in spin loops.
+pub fn run_concurrency_detectors_with_summary(
+    classes: &[ClassView<'_>],
+    summary: Option<&super::cha_summary::ClasspathSummary>,
+) -> Result<(Vec<ConcurrencyFinding>, Vec<String>)> {
+    run_detectors_with_budgets_and_summary(classes, LAOG_DEFAULT_BUDGETS, summary)
 }
 
 fn run_detectors_with_budgets(
     classes: &[ClassView<'_>],
     laog_budgets: LaogBudgets,
 ) -> Result<(Vec<ConcurrencyFinding>, Vec<String>)> {
+    run_detectors_with_budgets_and_summary(classes, laog_budgets, None)
+}
+
+fn run_detectors_with_budgets_and_summary(
+    classes: &[ClassView<'_>],
+    laog_budgets: LaogBudgets,
+    summary: Option<&super::cha_summary::ClasspathSummary>,
+) -> Result<(Vec<ConcurrencyFinding>, Vec<String>)> {
     let mut notes = Vec::new();
     let prog = ProgramIndex::build(classes);
+    let summary_lookup = summary.map(SummaryLookup::from_summary);
     let mut analyzed = Vec::new();
     for cv in classes {
         for method in &cv.methods {
@@ -3297,7 +3577,7 @@ fn run_detectors_with_budgets(
     let mut rmw_reported = HashSet::new();
 
     for am in &analyzed {
-        detect_missing_volatile_spin_loops(am, &prog, &mut findings);
+        detect_missing_volatile_spin_loops(am, &prog, summary_lookup.as_ref(), &mut findings);
         detect_broken_dcl(am, &prog, &mut dcl_reported, &mut findings);
         detect_non_atomic_volatile_rmw(am, &prog, &mut rmw_reported, &mut findings);
     }
@@ -3357,6 +3637,7 @@ mod tests {
         cp: Vec<CpItem>,
         fields: Vec<(u16, String, String)>,
         methods: Vec<MiniMethod>,
+        bootstrap_methods: Vec<(u16, Vec<u16>)>,
     }
 
     #[derive(Clone, Eq, PartialEq)]
@@ -3367,6 +3648,9 @@ mod tests {
         Fieldref(u16, u16),
         Methodref(u16, u16),
         InterfaceMethodref(u16, u16),
+        MethodHandle(u8, u16),
+        MethodType(u16),
+        InvokeDynamic(u16, u16),
     }
 
     struct MiniMethod {
@@ -3376,6 +3660,7 @@ mod tests {
         max_stack: u16,
         max_locals: u16,
         code: Vec<u8>,
+        exception_table: Vec<(u16, u16, u16, Option<u16>)>,
         line_numbers: Vec<(u16, u16)>,
     }
 
@@ -3387,6 +3672,7 @@ mod tests {
                 cp: Vec::new(),
                 fields: Vec::new(),
                 methods: Vec::new(),
+                bootstrap_methods: Vec::new(),
             }
         }
 
@@ -3431,6 +3717,29 @@ mod tests {
             self.add_cp(CpItem::InterfaceMethodref(c, nt))
         }
 
+        fn method_handle(&mut self, ref_kind: u8, owner: &str, name: &str, desc: &str) -> u16 {
+            let mr = self.methodref(owner, name, desc);
+            self.add_cp(CpItem::MethodHandle(ref_kind, mr))
+        }
+
+        fn method_type(&mut self, desc: &str) -> u16 {
+            let d = self.utf8(desc);
+            self.add_cp(CpItem::MethodType(d))
+        }
+
+        fn bootstrap_method(&mut self, method_ref: u16, arguments: Vec<u16>) -> u16 {
+            let idx = self.bootstrap_methods.len() as u16;
+            self.bootstrap_methods.push((method_ref, arguments));
+            idx
+        }
+
+        fn invoke_dynamic(&mut self, bsm_idx: u16, name: &str, desc: &str) -> u16 {
+            let n = self.utf8(name);
+            let d = self.utf8(desc);
+            let nt = self.add_cp(CpItem::NameAndType(n, d));
+            self.add_cp(CpItem::InvokeDynamic(bsm_idx, nt))
+        }
+
         fn add_field(&mut self, flags: u16, name: &str, desc: &str) {
             self.fields
                 .push((flags, name.to_string(), desc.to_string()));
@@ -3446,6 +3755,30 @@ mod tests {
             code: Vec<u8>,
             line_numbers: Vec<(u16, u16)>,
         ) {
+            self.add_method_with_exc(
+                access_flags,
+                name,
+                descriptor,
+                max_stack,
+                max_locals,
+                code,
+                Vec::new(),
+                line_numbers,
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn add_method_with_exc(
+            &mut self,
+            access_flags: u16,
+            name: &str,
+            descriptor: String,
+            max_stack: u16,
+            max_locals: u16,
+            code: Vec<u8>,
+            exception_table: Vec<(u16, u16, u16, Option<u16>)>,
+            line_numbers: Vec<(u16, u16)>,
+        ) {
             self.methods.push(MiniMethod {
                 access_flags,
                 name: name.to_string(),
@@ -3453,6 +3786,7 @@ mod tests {
                 max_stack,
                 max_locals,
                 code,
+                exception_table,
                 line_numbers,
             });
         }
@@ -3462,6 +3796,11 @@ mod tests {
             let super_idx = self.class(&self.super_class.clone());
             let code_attr_name = self.utf8("Code");
             let lnt_attr_name = self.utf8("LineNumberTable");
+            let bsm_attr_name = if !self.bootstrap_methods.is_empty() {
+                Some(self.utf8("BootstrapMethods"))
+            } else {
+                None
+            };
 
             let mut field_cp_indices = Vec::new();
             for (_, name, desc) in self.fields.clone() {
@@ -3516,6 +3855,20 @@ mod tests {
                         out.extend_from_slice(&n.to_be_bytes());
                         out.extend_from_slice(&d.to_be_bytes());
                     }
+                    CpItem::MethodHandle(ref_kind, ref_idx) => {
+                        out.push(15);
+                        out.push(*ref_kind);
+                        out.extend_from_slice(&ref_idx.to_be_bytes());
+                    }
+                    CpItem::MethodType(desc_idx) => {
+                        out.push(16);
+                        out.extend_from_slice(&desc_idx.to_be_bytes());
+                    }
+                    CpItem::InvokeDynamic(bsm_idx, nat_idx) => {
+                        out.push(18);
+                        out.extend_from_slice(&bsm_idx.to_be_bytes());
+                        out.extend_from_slice(&nat_idx.to_be_bytes());
+                    }
                 }
             }
 
@@ -3543,11 +3896,13 @@ mod tests {
 
                 let has_lnt = !m.line_numbers.is_empty();
                 let lnt_attr_len = 2 + m.line_numbers.len() * 4;
+                let exc_bytes = m.exception_table.len() * 8;
                 let code_attr_len = 2
                     + 2
                     + 4
                     + m.code.len()
                     + 2
+                    + exc_bytes
                     + 2
                     + if has_lnt { 6 + lnt_attr_len } else { 0 };
 
@@ -3557,7 +3912,13 @@ mod tests {
                 out.extend_from_slice(&m.max_locals.to_be_bytes());
                 out.extend_from_slice(&(m.code.len() as u32).to_be_bytes());
                 out.extend_from_slice(&m.code);
-                out.extend_from_slice(&0u16.to_be_bytes());
+                out.extend_from_slice(&(m.exception_table.len() as u16).to_be_bytes());
+                for &(start_pc, end_pc, handler_pc, catch_type) in &m.exception_table {
+                    out.extend_from_slice(&start_pc.to_be_bytes());
+                    out.extend_from_slice(&end_pc.to_be_bytes());
+                    out.extend_from_slice(&handler_pc.to_be_bytes());
+                    out.extend_from_slice(&catch_type.unwrap_or(0).to_be_bytes());
+                }
                 out.extend_from_slice(&(u16::from(has_lnt)).to_be_bytes());
                 if has_lnt {
                     out.extend_from_slice(&lnt_attr_name.to_be_bytes());
@@ -3570,7 +3931,27 @@ mod tests {
                 }
             }
 
-            out.extend_from_slice(&0u16.to_be_bytes());
+            if let Some(bsm_attr_name) = bsm_attr_name {
+                out.extend_from_slice(&1u16.to_be_bytes());
+                let bsm_len: usize = 2
+                    + self
+                        .bootstrap_methods
+                        .iter()
+                        .map(|(_, args)| 4 + args.len() * 2)
+                        .sum::<usize>();
+                out.extend_from_slice(&bsm_attr_name.to_be_bytes());
+                out.extend_from_slice(&(bsm_len as u32).to_be_bytes());
+                out.extend_from_slice(&(self.bootstrap_methods.len() as u16).to_be_bytes());
+                for (mref, args) in &self.bootstrap_methods {
+                    out.extend_from_slice(&mref.to_be_bytes());
+                    out.extend_from_slice(&(args.len() as u16).to_be_bytes());
+                    for arg in args {
+                        out.extend_from_slice(&arg.to_be_bytes());
+                    }
+                }
+            } else {
+                out.extend_from_slice(&0u16.to_be_bytes());
+            }
             out
         }
     }
@@ -4133,5 +4514,372 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("cycle enumeration stopped")), "{notes:?}");
         let (_, notes) = run_concurrency_detectors_with_notes(&few_cvs).unwrap();
         assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn invokedynamic_uses_callsite_descriptor_without_stack_underflow() {
+        let mut b = MiniClassBuilder::new("com/example/IndyTest", "java/lang/Object");
+        b.add_field(0x0002 | ACC_FINAL, "lockA", "Ljava/lang/Object;");
+        b.add_field(0x0002 | ACC_FINAL, "lockB", "Ljava/lang/Object;");
+        b.add_field(0x0002 | ACC_VOLATILE, "count", "I");
+        let f_a = b.fieldref("com/example/IndyTest", "lockA", "Ljava/lang/Object;");
+        let f_b = b.fieldref("com/example/IndyTest", "lockB", "Ljava/lang/Object;");
+        let f_cnt = b.fieldref("com/example/IndyTest", "count", "I");
+
+        let meta_mh = b.method_handle(
+            6,
+            "java/lang/invoke/LambdaMetafactory",
+            "metafactory",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        );
+        let mt_void = b.method_type("()V");
+        let work_mh = b.method_handle(5, "com/example/IndyTest", "work", "()V");
+        let bsm_this = b.bootstrap_method(meta_mh, vec![mt_void, work_mh, mt_void]);
+        let indy_this = b.invoke_dynamic(
+            bsm_this,
+            "run",
+            "(Lcom/example/IndyTest;)Ljava/lang/Runnable;",
+        );
+
+        let mt_int_void = b.method_type("(I)V");
+        let helper_mh = b.method_handle(6, "com/example/IndyTest", "staticHelper", "(I)V");
+        let bsm_noncap = b.bootstrap_method(meta_mh, vec![mt_int_void, helper_mh, mt_int_void]);
+        let indy_noncap = b.invoke_dynamic(
+            bsm_noncap,
+            "accept",
+            "()Ljava/util/function/IntConsumer;",
+        );
+
+        let concat_mh = b.method_handle(
+            6,
+            "java/lang/invoke/StringConcatFactory",
+            "makeConcatWithConstants",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+        );
+        let bsm_concat = b.bootstrap_method(concat_mh, vec![]);
+        let indy_concat = b.invoke_dynamic(
+            bsm_concat,
+            "makeConcatWithConstants",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+        );
+
+        let mut work_code = vec![OP_ALOAD_0, OP_DUP, OP_GETFIELD];
+        work_code.extend_from_slice(&u16_be(f_cnt));
+        work_code.extend_from_slice(&[0x04, OP_IADD, OP_PUTFIELD]);
+        work_code.extend_from_slice(&u16_be(f_cnt));
+        work_code.push(OP_RETURN);
+        b.add_method(ACC_PRIVATE, "work", "()V".into(), 3, 1, work_code, vec![]);
+        b.add_method(
+            0x0001 | ACC_STATIC,
+            "staticHelper",
+            "(I)V".into(),
+            1,
+            1,
+            vec![OP_RETURN],
+            vec![],
+        );
+
+        let mut test_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        test_code.extend_from_slice(&u16_be(f_a));
+        test_code.push(OP_INVOKEDYNAMIC);
+        test_code.extend_from_slice(&u16_be(indy_noncap));
+        test_code.extend_from_slice(&[0, 0, OP_POP, OP_ALOAD_0, OP_INVOKEDYNAMIC]);
+        test_code.extend_from_slice(&u16_be(indy_this));
+        test_code.extend_from_slice(&[0, 0, OP_POP, OP_ALOAD_1, OP_INVOKEDYNAMIC]);
+        test_code.extend_from_slice(&u16_be(indy_concat));
+        test_code.extend_from_slice(&[0, 0, OP_POP, OP_MONITORENTER, OP_ALOAD_0, OP_GETFIELD]);
+        test_code.extend_from_slice(&u16_be(f_b));
+        test_code.extend_from_slice(&[OP_MONITORENTER, OP_ALOAD_0, OP_GETFIELD]);
+        test_code.extend_from_slice(&u16_be(f_b));
+        test_code.extend_from_slice(&[OP_MONITOREXIT, OP_ALOAD_0, OP_GETFIELD]);
+        test_code.extend_from_slice(&u16_be(f_a));
+        test_code.extend_from_slice(&[OP_MONITOREXIT, OP_RETURN]);
+        b.add_method(
+            0x0001,
+            "test",
+            "(Ljava/lang/String;)V".into(),
+            4,
+            2,
+            test_code,
+            vec![],
+        );
+
+        let mut caller_code = vec![OP_ALOAD_0, OP_INVOKEDYNAMIC];
+        caller_code.extend_from_slice(&u16_be(indy_this));
+        caller_code.extend_from_slice(&[0, 0, OP_POP, OP_RETURN]);
+        b.add_method(
+            0x0001 | ACC_SYNCHRONIZED,
+            "syncedCaller",
+            "()V".into(),
+            2,
+            1,
+            caller_code,
+            vec![],
+        );
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let classes = [cv];
+        let prog = ProgramIndex::build(&classes);
+        let test_method = classes[0]
+            .methods
+            .iter()
+            .find(|m| m.name == "test")
+            .unwrap();
+        let am = analyze_method_for_detectors(
+            &prog,
+            &classes[0],
+            test_method,
+            test_method.code.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(am.lock_acquires.len(), 2);
+        assert_eq!(
+            am.lock_acquires[0].lock,
+            LockId::Field("com/example/IndyTest".into(), "lockA".into())
+        );
+        assert_eq!(
+            am.lock_acquires[1].lock,
+            LockId::Field("com/example/IndyTest".into(), "lockB".into())
+        );
+        assert_eq!(
+            am.lock_acquires[1].held_before,
+            vec![LockId::Field("com/example/IndyTest".into(), "lockA".into())]
+        );
+
+        let findings = run_concurrency_detectors(&classes).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == ConcurrencyBugKind::NonAtomicVolatileRmw && f.method_name == "work"),
+            "this::work targeted by invokedynamic must not inherit caller lock: {findings:#?}"
+        );
+    }
+
+    #[test]
+    fn dup2_x2_handles_form2_and_form3_without_dropping_stack_items() {
+        let mut b = MiniClassBuilder::new("com/example/Dup2Test", "java/lang/Object");
+        b.add_field(0x0002 | ACC_FINAL, "lockA", "Ljava/lang/Object;");
+        let f_a = b.fieldref("com/example/Dup2Test", "lockA", "Ljava/lang/Object;");
+
+        // Form 2: v1=cat2 (lconst_0), v2=cat1 (iconst_1), v3=cat1 (lockA)
+        let mut form2_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        form2_code.extend_from_slice(&u16_be(f_a));
+        form2_code.extend_from_slice(&[
+            0x04,
+            0x09,
+            OP_DUP2_X2,
+            0x40,
+            OP_POP,
+            OP_MONITORENTER,
+            0x40,
+            OP_ALOAD_0,
+            OP_GETFIELD,
+        ]);
+        form2_code.extend_from_slice(&u16_be(f_a));
+        form2_code.extend_from_slice(&[OP_MONITOREXIT, OP_RETURN]);
+        b.add_method(0x0001, "form2", "()V".into(), 5, 3, form2_code, vec![]);
+
+        // Form 3: v1=cat1 (iconst_1), v2=cat1 (lockA), v3=cat2 (lconst_0)
+        let mut form3_code = vec![0x09, OP_ALOAD_0, OP_GETFIELD];
+        form3_code.extend_from_slice(&u16_be(f_a));
+        form3_code.extend_from_slice(&[
+            0x04,
+            OP_DUP2_X2,
+            OP_POP,
+            OP_MONITORENTER,
+            OP_POP2,
+            OP_POP,
+            OP_MONITORENTER,
+            OP_ALOAD_0,
+            OP_GETFIELD,
+        ]);
+        form3_code.extend_from_slice(&u16_be(f_a));
+        form3_code.extend_from_slice(&[OP_MONITOREXIT, OP_ALOAD_0, OP_GETFIELD]);
+        form3_code.extend_from_slice(&u16_be(f_a));
+        form3_code.extend_from_slice(&[OP_MONITOREXIT, OP_RETURN]);
+        b.add_method(0x0001, "form3", "()V".into(), 6, 1, form3_code, vec![]);
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let classes = [cv];
+        let prog = ProgramIndex::build(&classes);
+        let expected = LockId::Field("com/example/Dup2Test".into(), "lockA".into());
+
+        let m2 = classes[0].methods.iter().find(|m| m.name == "form2").unwrap();
+        let am2 =
+            analyze_method_for_detectors(&prog, &classes[0], m2, m2.code.as_ref().unwrap()).unwrap();
+        assert_eq!(am2.lock_acquires.len(), 1);
+        assert_eq!(am2.lock_acquires[0].lock, expected);
+
+        let m3 = classes[0].methods.iter().find(|m| m.name == "form3").unwrap();
+        let am3 =
+            analyze_method_for_detectors(&prog, &classes[0], m3, m3.code.as_ref().unwrap()).unwrap();
+        assert_eq!(am3.lock_acquires.len(), 2);
+        assert_eq!(am3.lock_acquires[0].lock, expected);
+        assert_eq!(am3.lock_acquires[1].lock, expected);
+    }
+
+    #[test]
+    fn checkcast_preserves_val_origin_for_lock_identity() {
+        let mut b = MiniClassBuilder::new("com/example/CastLock", "java/lang/Object");
+        b.add_field(0x0002 | ACC_FINAL, "lockA", "Ljava/lang/Object;");
+        b.add_field(0x0002 | ACC_FINAL, "lockB", "Ljava/lang/Object;");
+        let f_a = b.fieldref("com/example/CastLock", "lockA", "Ljava/lang/Object;");
+        let f_b = b.fieldref("com/example/CastLock", "lockB", "Ljava/lang/Object;");
+        let obj_cls = b.class("java/lang/Object");
+
+        let mut ab = vec![OP_ALOAD_0, OP_GETFIELD];
+        ab.extend_from_slice(&u16_be(f_a));
+        ab.push(OP_CHECKCAST);
+        ab.extend_from_slice(&u16_be(obj_cls));
+        ab.extend_from_slice(&[OP_MONITORENTER, OP_ALOAD_0, OP_GETFIELD]);
+        ab.extend_from_slice(&u16_be(f_b));
+        ab.extend_from_slice(&[OP_MONITORENTER, OP_ALOAD_0, OP_GETFIELD]);
+        ab.extend_from_slice(&u16_be(f_b));
+        ab.extend_from_slice(&[OP_MONITOREXIT, OP_ALOAD_0, OP_GETFIELD]);
+        ab.extend_from_slice(&u16_be(f_a));
+        ab.extend_from_slice(&[OP_MONITOREXIT, OP_RETURN]);
+        b.add_method(0x0001, "ab", "()V".into(), 2, 1, ab, vec![]);
+
+        let mut ba = vec![OP_ALOAD_0, OP_GETFIELD];
+        ba.extend_from_slice(&u16_be(f_b));
+        ba.extend_from_slice(&[OP_MONITORENTER, OP_ALOAD_0, OP_GETFIELD]);
+        ba.extend_from_slice(&u16_be(f_a));
+        ba.extend_from_slice(&[OP_MONITORENTER, OP_ALOAD_0, OP_GETFIELD]);
+        ba.extend_from_slice(&u16_be(f_a));
+        ba.extend_from_slice(&[OP_MONITOREXIT, OP_ALOAD_0, OP_GETFIELD]);
+        ba.extend_from_slice(&u16_be(f_b));
+        ba.extend_from_slice(&[OP_MONITOREXIT, OP_RETURN]);
+        b.add_method(0x0001, "ba", "()V".into(), 2, 1, ba, vec![]);
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let findings = run_concurrency_detectors(&[cv]).unwrap();
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert_eq!(findings[0].kind, ConcurrencyBugKind::LockAcquisitionOrderCycle);
+    }
+
+    #[test]
+    fn exception_handler_catch_block_is_analyzed_for_concurrency_bugs() {
+        let mut b = MiniClassBuilder::new("com/example/CatchBug", "java/lang/Object");
+        b.add_field(0x0002 | ACC_FINAL, "lockA", "Ljava/lang/Object;");
+        b.add_field(0x0002 | ACC_FINAL, "lockB", "Ljava/lang/Object;");
+        let f_a = b.fieldref("com/example/CatchBug", "lockA", "Ljava/lang/Object;");
+        let f_b = b.fieldref("com/example/CatchBug", "lockB", "Ljava/lang/Object;");
+
+        // 0: aload_0; 1: getfield lockA; 4: monitorenter
+        // 5: aload_0; 6: pop; 7: goto +14 (-> 21) [try 5..10]
+        // 10: astore_1 (0x4C) [handler 10]; 11: aload_0; 12: getfield lockB; 15: monitorenter
+        // 16: aload_0; 17: getfield lockB; 20: monitorexit
+        // 21: aload_0; 22: getfield lockA; 25: monitorexit; 26: return
+        let mut ab = vec![OP_ALOAD_0, OP_GETFIELD];
+        ab.extend_from_slice(&u16_be(f_a));
+        ab.extend_from_slice(&[OP_MONITORENTER, OP_ALOAD_0, OP_POP, OP_GOTO]);
+        ab.extend_from_slice(&14i16.to_be_bytes());
+        ab.extend_from_slice(&[0x4C, OP_ALOAD_0, OP_GETFIELD]);
+        ab.extend_from_slice(&u16_be(f_b));
+        ab.extend_from_slice(&[OP_MONITORENTER, OP_ALOAD_0, OP_GETFIELD]);
+        ab.extend_from_slice(&u16_be(f_b));
+        ab.extend_from_slice(&[OP_MONITOREXIT, OP_ALOAD_0, OP_GETFIELD]);
+        ab.extend_from_slice(&u16_be(f_a));
+        ab.extend_from_slice(&[OP_MONITOREXIT, OP_RETURN]);
+        b.add_method_with_exc(
+            0x0001,
+            "inCatch",
+            "()V".into(),
+            2,
+            2,
+            ab,
+            vec![(5, 10, 10, None)],
+            vec![],
+        );
+
+        let mut ba = vec![OP_ALOAD_0, OP_GETFIELD];
+        ba.extend_from_slice(&u16_be(f_b));
+        ba.extend_from_slice(&[OP_MONITORENTER, OP_ALOAD_0, OP_GETFIELD]);
+        ba.extend_from_slice(&u16_be(f_a));
+        ba.extend_from_slice(&[OP_MONITORENTER, OP_ALOAD_0, OP_GETFIELD]);
+        ba.extend_from_slice(&u16_be(f_a));
+        ba.extend_from_slice(&[OP_MONITOREXIT, OP_ALOAD_0, OP_GETFIELD]);
+        ba.extend_from_slice(&u16_be(f_b));
+        ba.extend_from_slice(&[OP_MONITOREXIT, OP_RETURN]);
+        b.add_method(0x0001, "ba", "()V".into(), 2, 1, ba, vec![]);
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let findings = run_concurrency_detectors(&[cv]).unwrap();
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert_eq!(findings[0].kind, ConcurrencyBugKind::LockAcquisitionOrderCycle);
+    }
+
+    #[test]
+    fn run_concurrency_detectors_with_summary_skips_effectively_final_spin_field() {
+        let mut b = MiniClassBuilder::new("com/example/SummarySpin", "java/lang/Object");
+        b.add_field(0x0002, "ready", "Z");
+        b.add_field(0x0002, "liveFlag", "Z");
+        let f_ready = b.fieldref("com/example/SummarySpin", "ready", "Z");
+        let f_live = b.fieldref("com/example/SummarySpin", "liveFlag", "Z");
+        let m_is_ready = b.methodref("com/example/SummarySpin", "isReady", "()Z");
+
+        let mut getter = vec![OP_ALOAD_0, OP_GETFIELD];
+        getter.extend_from_slice(&u16_be(f_live));
+        getter.push(OP_IRETURN);
+        b.add_method(0x0001, "isReady", "()Z".into(), 1, 1, getter, vec![]);
+
+        let mut spin_ef = vec![OP_ALOAD_0, OP_GETFIELD];
+        spin_ef.extend_from_slice(&u16_be(f_ready));
+        spin_ef.push(OP_IFEQ);
+        spin_ef.extend_from_slice(&(-4i16).to_be_bytes());
+        spin_ef.push(OP_RETURN);
+        b.add_method(0x0001, "awaitEf", "()V".into(), 2, 1, spin_ef, vec![]);
+
+        let mut spin_helper = vec![OP_ALOAD_0, OP_INVOKEVIRTUAL];
+        spin_helper.extend_from_slice(&u16_be(m_is_ready));
+        spin_helper.extend_from_slice(&[OP_POP, OP_ALOAD_0, OP_GETFIELD]);
+        spin_helper.extend_from_slice(&u16_be(f_live));
+        spin_helper.push(OP_IFEQ);
+        spin_helper.extend_from_slice(&(-9i16).to_be_bytes());
+        spin_helper.push(OP_RETURN);
+        b.add_method(
+            0x0001,
+            "awaitWithHelper",
+            "()V".into(),
+            2,
+            1,
+            spin_helper,
+            vec![],
+        );
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let classes = [cv];
+
+        let (without_summary, _) = run_concurrency_detectors_with_summary(&classes, None).unwrap();
+        assert_eq!(without_summary.len(), 1, "{without_summary:#?}");
+        assert_eq!(without_summary[0].method_name, "awaitEf");
+
+        let summary = super::super::cha_summary::ClasspathSummary {
+            version: super::super::cha_summary::SUMMARY_VERSION,
+            classpath_fingerprint: [0u8; 32],
+            methods: vec![super::super::cha_summary::MethodSummaryEntry {
+                class_name: "com/example/SummarySpin".into(),
+                method_name: "isReady".into(),
+                descriptor: "()Z".into(),
+                flags: super::super::cha_summary::FLAG_READS_SHARED,
+            }],
+            effectively_final_fields: vec![super::super::cha_summary::EffectivelyFinalField {
+                owner: "com/example/SummarySpin".into(),
+                name: "ready".into(),
+                descriptor: "Z".into(),
+                ef_flags: super::super::cha_summary::EF_INSTANCE_INIT_ONLY_THIS_UNESCAPED,
+            }],
+        };
+
+        let (with_summary, _) =
+            run_concurrency_detectors_with_summary(&classes, Some(&summary)).unwrap();
+        assert_eq!(with_summary.len(), 1, "{with_summary:#?}");
+        assert_eq!(with_summary[0].kind, ConcurrencyBugKind::MissingVolatileSpinLoop);
+        assert_eq!(with_summary[0].method_name, "awaitWithHelper");
     }
 }

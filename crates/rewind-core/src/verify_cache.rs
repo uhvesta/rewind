@@ -257,6 +257,8 @@ pub(crate) fn should_skip_copy_entry(root: &Path, path: &Path, is_dir: bool) -> 
     (is_dir
         && matches!(name.as_ref(), "build" | "target")
         && path.parent().is_some_and(|dir| is_project_dir(root, dir)))
+        || (is_dir && matches!(name.as_ref(), "node_modules" | ".venv"))
+        || (name.starts_with("bazel-") && path.parent() == Some(root))
         || name.as_ref() == ".gradle"
         || name.starts_with(".rewind")
 }
@@ -264,8 +266,9 @@ pub(crate) fn should_skip_copy_entry(root: &Path, path: &Path, is_dir: bool) -> 
 /// Recursively copy a project directory for isolated build execution.
 ///
 /// Preserves `.git` for git-aware build plugins while skipping project outputs
-/// (`build`, `target`), `.gradle`, and `.rewind*` entries, and preserves file
-/// permissions (including the executable bit on `gradlew`).
+/// (`build`, `target`), `node_modules`, `.venv`, root `bazel-*` convenience symlinks,
+/// `.gradle`, and `.rewind*` entries, and preserves file permissions (including the
+/// executable bit on `gradlew`).
 pub fn copy_project_for_build(src: &Path, dst: &Path) -> Result<()> {
     if !src.is_dir() {
         bail!("project_dir '{}' is not a directory", src.display());
@@ -749,6 +752,30 @@ pub fn verify_build_cache(cfg: &VerifyCacheConfig) -> Result<VerifyCacheReport> 
     verify_build_cache_with_runner(cfg, run_gradlew_command)
 }
 
+fn append_hermetic_gradle_flags(args: &mut Vec<String>, user_args: &[String]) {
+    if !user_args
+        .iter()
+        .chain(args.iter())
+        .any(|a| a == "--console" || a.starts_with("--console="))
+    {
+        args.push("--console=plain".to_string());
+    }
+    if !user_args
+        .iter()
+        .chain(args.iter())
+        .any(|a| a == "--daemon" || a == "--no-daemon")
+    {
+        args.push("--no-daemon".to_string());
+    }
+    if !user_args
+        .iter()
+        .chain(args.iter())
+        .any(|a| a == "--configuration-cache" || a == "--no-configuration-cache")
+    {
+        args.push("--no-configuration-cache".to_string());
+    }
+}
+
 /// Run the 3-step build-cache relocatability proof using a custom/mock Gradle runner.
 ///
 /// Steps:
@@ -796,11 +823,11 @@ where
     args_a.extend([
         "--build-cache".to_string(),
         "--rerun-tasks".to_string(),
-        "--no-daemon".to_string(),
         "--max-workers=2".to_string(),
         "--init-script".to_string(),
         init_script_str.clone(),
     ]);
+    append_hermetic_gradle_flags(&mut args_a, &cfg.gradle_args);
     args_a.extend(cfg.gradle_args.iter().cloned());
 
     let out_a = runner(&GradleInvocation {
@@ -828,11 +855,11 @@ where
     let mut args_b = cfg.tasks.clone();
     args_b.extend([
         "--build-cache".to_string(),
-        "--no-daemon".to_string(),
         "--max-workers=2".to_string(),
         "--init-script".to_string(),
         init_script_str,
     ]);
+    append_hermetic_gradle_flags(&mut args_b, &cfg.gradle_args);
     args_b.extend(cfg.gradle_args.iter().cloned());
 
     let out_b = runner(&GradleInvocation {
@@ -854,9 +881,9 @@ where
     args_clean.extend([
         "--no-build-cache".to_string(),
         "--rerun-tasks".to_string(),
-        "--no-daemon".to_string(),
         "--max-workers=2".to_string(),
     ]);
+    append_hermetic_gradle_flags(&mut args_clean, &cfg.gradle_args);
     args_clean.extend(cfg.gradle_args.iter().cloned());
 
     let out_clean = runner(&GradleInvocation {
@@ -1237,9 +1264,9 @@ where
     args.extend([
         "--no-build-cache".to_string(),
         "--rerun-tasks".to_string(),
-        "--no-daemon".to_string(),
         "--max-workers=2".to_string(),
     ]);
+    append_hermetic_gradle_flags(&mut args, &cfg.gradle_args);
     args.extend(cfg.gradle_args.iter().cloned());
 
     let out_a = runner(&GradleInvocation {
@@ -2327,5 +2354,125 @@ mod tests {
                 PathBuf::from(&audit_report.dir_b),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_project_for_build_skips_bazel_convenience_symlinks_and_node_modules() {
+        use std::os::unix::fs::symlink;
+
+        let src = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        create_sample_project(src.path());
+
+        fs::create_dir_all(outside.path().join("bazel-external-bin")).unwrap();
+        symlink(
+            outside.path().join("bazel-external-bin"),
+            src.path().join("bazel-bin"),
+        )
+        .unwrap();
+        symlink(
+            outside.path().join("nonexistent-bazel-out"),
+            src.path().join("bazel-out"),
+        )
+        .unwrap();
+
+        fs::create_dir_all(src.path().join("node_modules/pkg")).unwrap();
+        fs::write(src.path().join("node_modules/pkg/index.js"), "module.exports = {};\n").unwrap();
+        fs::create_dir_all(src.path().join(".venv/bin")).unwrap();
+        fs::write(src.path().join(".venv/bin/python"), "").unwrap();
+
+        copy_project_for_build(src.path(), dst.path()).unwrap();
+        assert!(!dst.path().join("bazel-bin").exists());
+        assert!(!dst.path().join("bazel-out").exists());
+        assert!(!dst.path().join("node_modules").exists());
+        assert!(!dst.path().join(".venv").exists());
+        assert!(dst.path().join("src/main/java/App.java").is_file());
+
+        // Arbitrary escaping symlink must still fail with "escapes workspace".
+        let dst_bad = tempfile::tempdir().unwrap();
+        let bad_target = outside.path().join("secret");
+        fs::write(&bad_target, "secret").unwrap();
+        symlink(&bad_target, src.path().join("bad_link")).unwrap();
+        let err = copy_project_for_build(src.path(), dst_bad.path()).unwrap_err();
+        assert!(err.to_string().contains("escapes workspace"), "{err}");
+    }
+
+    #[test]
+    fn verify_cache_passes_console_plain_no_daemon_and_no_config_cache() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["jar".to_string()],
+            output_paths: vec!["build/libs/app.jar".to_string()],
+            gradle_args: Vec::new(),
+            max_diff_entries: 32,
+        };
+
+        let valid_empty_zip: &[u8] =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let mut seen_verify_args = Vec::new();
+        let report = verify_build_cache_with_runner(&cfg, |inv| {
+            seen_verify_args.push(inv.args.clone());
+            write_out(&inv.work_dir, "build/libs/app.jar", valid_empty_zip)?;
+            if inv.args.contains(&"--build-cache".to_string()) {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                let cached = cache_dir.join("jar-entry.bin");
+                if inv.args.contains(&"--rerun-tasks".to_string()) {
+                    fs::write(&cached, valid_empty_zip)?;
+                } else {
+                    let _ = fs::read(&cached)?;
+                }
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :jar FROM-CACHE\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert!(report.relocatable);
+        assert_eq!(seen_verify_args.len(), 3);
+        for args in &seen_verify_args {
+            assert!(args.contains(&"--console=plain".to_string()), "{args:?}");
+            assert!(args.contains(&"--no-daemon".to_string()), "{args:?}");
+            assert!(
+                args.contains(&"--no-configuration-cache".to_string()),
+                "{args:?}"
+            );
+        }
+
+        let mut seen_audit_args = Vec::new();
+        let audit_report = audit_relocatability_with_runner(&audit_cfg(proj.path()), |inv| {
+            seen_audit_args.push(inv.args.clone());
+            write_out(&inv.work_dir, "build/libs/app.jar", valid_empty_zip)?;
+            Ok(GradleInvocationOutput::default())
+        })
+        .unwrap();
+        assert!(audit_report.relocatable);
+        assert_eq!(seen_audit_args.len(), 2);
+        for args in &seen_audit_args {
+            assert!(args.contains(&"--console=plain".to_string()), "{args:?}");
+            assert!(args.contains(&"--no-daemon".to_string()), "{args:?}");
+            assert!(
+                args.contains(&"--no-configuration-cache".to_string()),
+                "{args:?}"
+            );
+        }
+
+        // User-supplied flags must not be duplicated or overridden.
+        let mut custom_args = vec!["build".to_string()];
+        let user_args = vec![
+            "--console=rich".to_string(),
+            "--daemon".to_string(),
+            "--configuration-cache".to_string(),
+        ];
+        append_hermetic_gradle_flags(&mut custom_args, &user_args);
+        assert!(!custom_args.contains(&"--console=plain".to_string()));
+        assert!(!custom_args.contains(&"--no-daemon".to_string()));
+        assert!(!custom_args.contains(&"--no-configuration-cache".to_string()));
     }
 }

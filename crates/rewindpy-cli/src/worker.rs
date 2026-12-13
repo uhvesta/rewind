@@ -12,12 +12,16 @@ use std::path::{Path, PathBuf};
 pub const PROBE_OUTCOME_MAGIC: [u8; 8] = *b"RWPO0001";
 pub const PROBE_OUTCOME_SIZE: usize = 96;
 pub const PROBE_OUTCOME_FILENAME: &str = ".probe_outcome.bin";
-pub const PROBE_FLAG_REPLAYABLE: u32 = 1 << 0;
-pub const PROBE_FLAG_HAD_UNMANAGED: u32 = 1 << 1;
-pub const PROBE_FLAG_TARGET_REACHED_KNOWN: u32 = 1 << 2;
-pub const PROBE_FLAG_TARGET_REACHED_VALUE: u32 = 1 << 3;
-pub const PROBE_FLAG_HAS_JSON_FALLBACK: u32 = 1 << 4;
-pub const PROBE_FLAG_HAD_EXTERNAL_IO: u32 = 1 << 5;
+pub const PROBE_FLAG_TARGET_REACHED: u32 = 1 << 0;
+pub const PROBE_FLAG_REPLAYABLE: u32 = 1 << 1;
+pub const PROBE_FLAG_VALID_COMPLETION: u32 = 1 << 2;
+pub const PROBE_FLAG_HAS_DECIDING_STEP: u32 = 1 << 3;
+pub const PROBE_FLAG_PASS_FAST: u32 = 1 << 4;
+pub const PROBE_FLAG_HAD_UNMANAGED: u32 = 1 << 5;
+pub const PROBE_FLAG_TARGET_REACHED_KNOWN: u32 = 1 << 6;
+pub const PROBE_FLAG_TARGET_REACHED_VALUE: u32 = PROBE_FLAG_TARGET_REACHED;
+pub const PROBE_FLAG_HAS_JSON_FALLBACK: u32 = 1 << 7;
+pub const PROBE_FLAG_HAD_EXTERNAL_IO: u32 = 1 << 8;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProbeOutcome {
@@ -31,30 +35,30 @@ pub struct ProbeOutcome {
     pub deciding_step: i64,
 }
 
-fn status_to_u8(status: RunStatus) -> u8 {
+fn status_to_u32(status: RunStatus) -> u32 {
     match status {
         RunStatus::Pass => 0,
         RunStatus::Fail => 1,
-        RunStatus::Deadlock => 2,
-        RunStatus::Timeout => 3,
+        RunStatus::Timeout => 2,
+        RunStatus::Deadlock => 3,
         RunStatus::Divergence => 4,
         RunStatus::UnmanagedError => 5,
-        RunStatus::Error => 6,
-        RunStatus::HarnessError => 7,
+        RunStatus::HarnessError => 6,
+        RunStatus::Error => 7,
     }
 }
 
-fn u8_to_status(code: u8) -> Result<RunStatus> {
+fn u32_to_status(code: u32) -> Result<RunStatus> {
     match code {
         0 => Ok(RunStatus::Pass),
         1 => Ok(RunStatus::Fail),
-        2 => Ok(RunStatus::Deadlock),
-        3 => Ok(RunStatus::Timeout),
+        2 => Ok(RunStatus::Timeout),
+        3 => Ok(RunStatus::Deadlock),
         4 => Ok(RunStatus::Divergence),
         5 => Ok(RunStatus::UnmanagedError),
-        6 => Ok(RunStatus::Error),
-        7 => Ok(RunStatus::HarnessError),
-        _ => anyhow::bail!("invalid probe outcome status byte: {code}"),
+        6 => Ok(RunStatus::HarnessError),
+        7 => Ok(RunStatus::Error),
+        _ => anyhow::bail!("invalid probe outcome status code: {code}"),
     }
 }
 
@@ -82,8 +86,7 @@ impl ProbeOutcome {
     pub fn to_bytes(&self) -> [u8; PROBE_OUTCOME_SIZE] {
         let mut buf = [0u8; PROBE_OUTCOME_SIZE];
         buf[0..8].copy_from_slice(&PROBE_OUTCOME_MAGIC);
-        buf[8] = status_to_u8(self.status);
-        // 9..12: 3 zero pad bytes
+        buf[8..12].copy_from_slice(&status_to_u32(self.status).to_le_bytes());
         buf[12..16].copy_from_slice(&self.exit_code.to_le_bytes());
         buf[16..24].copy_from_slice(&self.steps.to_le_bytes());
         buf[24..32].copy_from_slice(&self.virtual_time_ns.to_le_bytes());
@@ -106,7 +109,7 @@ impl ProbeOutcome {
         if buf[0..8] != PROBE_OUTCOME_MAGIC {
             anyhow::bail!("invalid probe outcome magic");
         }
-        let status = u8_to_status(buf[8])?;
+        let status = u32_to_status(u32::from_le_bytes(buf[8..12].try_into().unwrap()))?;
         let exit_code = i32::from_le_bytes(buf[12..16].try_into().unwrap());
         let steps = u64::from_le_bytes(buf[16..24].try_into().unwrap());
         let virtual_time_ns = u64::from_le_bytes(buf[24..32].try_into().unwrap());
@@ -145,13 +148,19 @@ impl ProbeOutcome {
         if res.is_replayable() {
             flags |= PROBE_FLAG_REPLAYABLE;
         }
+        if res.valid_completion == Some(true) {
+            flags |= PROBE_FLAG_VALID_COMPLETION;
+        }
+        if deciding_step >= 0 {
+            flags |= PROBE_FLAG_HAS_DECIDING_STEP;
+        }
         if res.had_unmanaged {
             flags |= PROBE_FLAG_HAD_UNMANAGED;
         }
         if let Some(tr) = res.target_reached {
             flags |= PROBE_FLAG_TARGET_REACHED_KNOWN;
             if tr {
-                flags |= PROBE_FLAG_TARGET_REACHED_VALUE;
+                flags |= PROBE_FLAG_TARGET_REACHED;
             }
         }
         if has_json_fallback {
@@ -174,7 +183,14 @@ impl ProbeOutcome {
 
     pub fn to_worker_result(&self) -> WorkerResult {
         let target_reached = if (self.flags & PROBE_FLAG_TARGET_REACHED_KNOWN) != 0 {
-            Some((self.flags & PROBE_FLAG_TARGET_REACHED_VALUE) != 0)
+            Some((self.flags & PROBE_FLAG_TARGET_REACHED) != 0)
+        } else if (self.flags & PROBE_FLAG_TARGET_REACHED) != 0 {
+            Some(true)
+        } else {
+            None
+        };
+        let valid_completion = if (self.flags & PROBE_FLAG_VALID_COMPLETION) != 0 {
+            Some(true)
         } else {
             None
         };
@@ -198,7 +214,7 @@ impl ProbeOutcome {
             target_entry: None,
             assertion_entry: None,
             causal_boundary_reached: None,
-            valid_completion: None,
+            valid_completion,
             first_blocker: None,
             fault_telemetry: None,
             instrumentation_gaps: None,
@@ -1038,9 +1054,17 @@ mod tests {
         assert_eq!(wr.replayable, Some(true));
         assert_eq!(wr.target_reached, Some(true));
 
+        let rebuilt_no_deciding = ProbeOutcome::from_worker_result(&wr, -1, true);
+        assert_eq!(rebuilt_no_deciding.deciding_step, -1);
+        assert_eq!(rebuilt_no_deciding.flags, outcome.flags);
+        assert_eq!(rebuilt_no_deciding.event_hash, event_hash);
+
         let rebuilt = ProbeOutcome::from_worker_result(&wr, 77, true);
         assert_eq!(rebuilt.deciding_step, 77);
-        assert_eq!(rebuilt.flags, outcome.flags);
+        assert_eq!(
+            rebuilt.flags,
+            outcome.flags | PROBE_FLAG_HAS_DECIDING_STEP
+        );
         assert_eq!(rebuilt.event_hash, event_hash);
 
         let mut bad_magic = bytes;
@@ -1051,6 +1075,55 @@ mod tests {
         bad_status[8] = 99;
         assert!(ProbeOutcome::from_bytes(&bad_status).is_err());
         assert!(ProbeOutcome::from_bytes(&bytes[..PROBE_OUTCOME_SIZE - 1]).is_err());
+    }
+
+    #[test]
+    fn probe_outcome_matches_runner_slot_status_and_flags() {
+        use rewind_core::runner::{
+            ProbeOutcomeSlot, PROBE_FLAG_HAS_DECIDING_STEP as RUNNER_HAS_DECIDING_STEP,
+            PROBE_FLAG_PASS_FAST as RUNNER_PASS_FAST,
+            PROBE_FLAG_REPLAYABLE as RUNNER_REPLAYABLE,
+            PROBE_FLAG_TARGET_REACHED as RUNNER_TARGET_REACHED,
+            PROBE_FLAG_VALID_COMPLETION as RUNNER_VALID_COMPLETION,
+        };
+
+        assert_eq!(PROBE_FLAG_TARGET_REACHED as u64, RUNNER_TARGET_REACHED);
+        assert_eq!(PROBE_FLAG_REPLAYABLE as u64, RUNNER_REPLAYABLE);
+        assert_eq!(PROBE_FLAG_VALID_COMPLETION as u64, RUNNER_VALID_COMPLETION);
+        assert_eq!(PROBE_FLAG_HAS_DECIDING_STEP as u64, RUNNER_HAS_DECIDING_STEP);
+        assert_eq!(PROBE_FLAG_PASS_FAST as u64, RUNNER_PASS_FAST);
+
+        let statuses = [
+            RunStatus::Pass,
+            RunStatus::Fail,
+            RunStatus::Timeout,
+            RunStatus::Deadlock,
+            RunStatus::Divergence,
+            RunStatus::UnmanagedError,
+            RunStatus::HarnessError,
+            RunStatus::Error,
+        ];
+        for status in statuses {
+            let slot = ProbeOutcomeSlot {
+                status,
+                exit_code: 0,
+                steps: 10,
+                virtual_time_ns: 20,
+                event_count: 30,
+                flags: (PROBE_FLAG_TARGET_REACHED | PROBE_FLAG_REPLAYABLE | PROBE_FLAG_VALID_COMPLETION)
+                    as u64,
+                event_hash: [0x22; 32],
+                deciding_step: Some(5),
+                seed: 0,
+            };
+            let decoded = ProbeOutcome::from_bytes(&slot.to_bytes()).unwrap();
+            assert_eq!(decoded.status, status);
+            assert_eq!(decoded.deciding_step, 5);
+            let wr = decoded.to_worker_result();
+            assert_eq!(wr.target_reached, Some(true));
+            assert_eq!(wr.replayable, Some(true));
+            assert_eq!(wr.valid_completion, Some(true));
+        }
     }
 
     #[test]

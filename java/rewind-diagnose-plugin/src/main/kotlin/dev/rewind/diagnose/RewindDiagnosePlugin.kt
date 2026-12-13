@@ -68,6 +68,7 @@ abstract class RewindDiagnosePlugin @Inject constructor(
 
         val overlapFindingsJson = CopyOnWriteArrayList<String>()
         val taskGraphNodesJson = CopyOnWriteArrayList<String>()
+        val declaredTaskIoSnapshotsJson = CopyOnWriteArrayList<String>()
         val configLeakFindings = ConcurrentHashMap<String, RewindDiagnoseConfigLeakAnalyzer.ConfigLeakFinding>()
         val configIoFindings = ConcurrentHashMap<String, RewindDiagnoseConfigLeakAnalyzer.ConfigIoFinding>()
         val runtimeClasspathIgnorePatterns: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -182,6 +183,9 @@ abstract class RewindDiagnosePlugin @Inject constructor(
             parameters.auditConfigIo.set(auditConfigIo)
             parameters.traceTaskIo.set(traceTaskIo)
             parameters.explainCache.set(explainCache && !ccRequested)
+            parameters.configurationCacheRequested.set(ccRequested)
+            parameters.isolatedProjectsRequested.set(isolatedProjects)
+            parameters.explainCacheRequested.set(explainCache)
             parameters.hermeticityOutputFile.set(hermeticityOutputFile)
             parameters.cacheFingerprintsFile.set(cacheFingerprintsFile)
             parameters.cacheFingerprintsPrevFile.set(cacheFingerprintsPrevFile)
@@ -200,6 +204,7 @@ abstract class RewindDiagnosePlugin @Inject constructor(
                 val hasRewindJvmRef = buildState.hasRewindJvm
                 val overlapListRef = buildState.overlapFindingsJson
                 val graphNodesListRef = buildState.taskGraphNodesJson
+                val declaredTaskIoRef = buildState.declaredTaskIoSnapshotsJson
                 val configLeakMapRef = buildState.configLeakFindings
                 val configIoMapRef = buildState.configIoFindings
                 val ignorePatternsRef = buildState.runtimeClasspathIgnorePatterns
@@ -217,6 +222,9 @@ abstract class RewindDiagnosePlugin @Inject constructor(
                 )
                 parameters.taskGraphNodesJson.set(
                     project.providers.provider { graphNodesListRef.toList() }
+                )
+                parameters.declaredTaskIoSnapshotsJson.set(
+                    project.providers.provider { declaredTaskIoRef.toList() }
                 )
                 parameters.staticConfigLeakFindingsJson.set(
                     project.providers.provider {
@@ -248,6 +256,7 @@ abstract class RewindDiagnosePlugin @Inject constructor(
                 parameters.skipHermeticityReport.set(true)
                 parameters.staticOverlapFindingsJson.set(emptyList())
                 parameters.taskGraphNodesJson.set(emptyList())
+                parameters.declaredTaskIoSnapshotsJson.set(emptyList())
                 parameters.staticConfigLeakFindingsJson.set(emptyList())
                 parameters.staticConfigIoFindingsJson.set(emptyList())
                 parameters.runtimeClasspathIgnorePatterns.set(emptyList())
@@ -277,6 +286,7 @@ abstract class RewindDiagnosePlugin @Inject constructor(
             ) {
                 val tracer = locateIoTracer(project, rootDirForAnalysis)
                 val graphNodesRef = buildState.taskGraphNodesJson
+                val declaredTaskIoRef = buildState.declaredTaskIoSnapshotsJson
                 val stateRef = buildState
                 project.gradle.taskGraph.whenReady(
                     Action<TaskExecutionGraph> {
@@ -296,6 +306,14 @@ abstract class RewindDiagnosePlugin @Inject constructor(
                         val snapshots = RewindDiagnoseOverlapAnalyzer.captureGraphSnapshots(this)
                         graphNodesRef.clear()
                         snapshots.forEach { graphNodesRef.add(it.toJson()) }
+                        declaredTaskIoRef.clear()
+                        for (task in allTasks) {
+                            val declaredSnapshot = buildTaskDeclaredIoSnapshot(task)
+                            declaredTaskIoRef.add(declaredSnapshot.toJson())
+                            if (!ccRequested) {
+                                RewindDiagnoseTaskIoObserver.recordTaskDeclaredSnapshot(declaredSnapshot)
+                            }
+                        }
                         if (!ccRequested) {
                             RewindDiagnoseTaskIoObserver.installExecutionSysPropWrapper()
                         }
@@ -491,6 +509,30 @@ abstract class RewindDiagnosePlugin @Inject constructor(
         fork.systemProperty(provider, "dev.rewind.gradle.tracer.RewindTaskIoFileSystemProvider")
         fork.systemProperty("rewind.taskIoManifest", manifest.absolutePath)
         fork.systemProperty("rewind.taskIoTaskPath", path)
+        (fork as? Task)?.doFirst(RewindDiagnoseClearTaskIoManifestsAction(manifest))
+    }
+
+    internal class RewindDiagnoseClearTaskIoManifestsAction(
+        private val manifestFile: File
+    ) : Action<Task> {
+        override fun execute(task: Task) {
+            runCatching {
+                if (manifestFile.isFile) {
+                    manifestFile.delete()
+                }
+                val parent = manifestFile.parentFile ?: return@runCatching
+                if (!parent.isDirectory) return@runCatching
+                val baseSlug = manifestFile.name.removeSuffix(".json")
+                val pidPrefix = "$baseSlug-pid"
+                parent.listFiles { file ->
+                    file.isFile &&
+                        file.name.startsWith(pidPrefix) &&
+                        file.name.endsWith(".json")
+                }?.forEach { stale ->
+                    stale.delete()
+                }
+            }
+        }
     }
 
     private fun inspectAllTaskConfigLeaks(
@@ -504,7 +546,7 @@ abstract class RewindDiagnosePlugin @Inject constructor(
         return out
     }
 
-    private fun recordTaskDeclaredIo(task: Task) {
+    private fun buildTaskDeclaredIoSnapshot(task: Task): RewindDiagnoseTaskIoObserver.TaskDeclaredIoSnapshot {
         val inputFiles = runCatching { task.inputs.files.files.map { it.absolutePath } }.getOrDefault(emptyList())
         val inputLeafFiles = LinkedHashSet<String>()
         for (raw in inputFiles) {
@@ -527,18 +569,20 @@ abstract class RewindDiagnosePlugin @Inject constructor(
         val propKeys = runCatching { task.inputs.properties.keys.toSet() }.getOrDefault(emptySet())
         val tempDirPath = runCatching { task.temporaryDir.absolutePath }.getOrNull()
 
-        RewindDiagnoseTaskIoObserver.recordTaskDeclaredSnapshot(
-            RewindDiagnoseTaskIoObserver.TaskDeclaredIoSnapshot(
-                taskPath = task.path,
-                declaredInputFiles = inputFiles,
-                declaredInputLeafFiles = inputLeafFiles.toList(),
-                declaredClasspathFiles = classpathFiles,
-                declaredOutputFiles = outputFiles,
-                declaredInputPropertyKeys = propKeys,
-                temporaryDirPath = tempDirPath,
-                isBuiltinTask = isBuiltinTaskForUnusedInputAudit(task)
-            )
+        return RewindDiagnoseTaskIoObserver.TaskDeclaredIoSnapshot(
+            taskPath = task.path,
+            declaredInputFiles = inputFiles,
+            declaredInputLeafFiles = inputLeafFiles.toList(),
+            declaredClasspathFiles = classpathFiles,
+            declaredOutputFiles = outputFiles,
+            declaredInputPropertyKeys = propKeys,
+            temporaryDirPath = tempDirPath,
+            isBuiltinTask = isBuiltinTaskForUnusedInputAudit(task)
         )
+    }
+
+    private fun recordTaskDeclaredIo(task: Task) {
+        RewindDiagnoseTaskIoObserver.recordTaskDeclaredSnapshot(buildTaskDeclaredIoSnapshot(task))
     }
 
     private fun isBuiltinTaskForUnusedInputAudit(task: Task): Boolean {

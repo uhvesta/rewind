@@ -34,11 +34,15 @@ import java.nio.ByteBuffer;
 import java.nio.channels.Channel;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.FileChannel;
+import java.nio.channels.GatheringByteChannel;
+import java.nio.channels.ReadableByteChannel;
+import java.nio.channels.ScatteringByteChannel;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
+import java.nio.channels.WritableByteChannel;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.CopyOption;
@@ -1703,17 +1707,13 @@ public final class RewindHooks {
         }
         boolean builderIsVirtual = builder.getClass().getName().contains("VirtualThread");
         return r -> {
-            Thread template = realFactory.newThread(r);
             if (!RewindScheduler.isActive()) {
-                return template;
+                return realFactory.newThread(r);
             }
-            if (template instanceof RewindThread) {
-                if (builderIsVirtual) {
-                    ((RewindThread) template).setVirtualFlag(true);
-                    template.setDaemon(true);
-                }
-                return template;
+            if (r == null) {
+                throw new NullPointerException();
             }
+            Thread template = realFactory.newThread(NOOP_RUNNABLE);
             boolean isVirtual = builderIsVirtual || (template != null && threadIsVirtual(template));
             return rewindThreadFromTemplate(template, r, isVirtual);
         };
@@ -3933,12 +3933,66 @@ public final class RewindHooks {
         return RewindIoReactor.writeChannel(channel, srcs, offset, length, fileLoc(sourceFile, line));
     }
 
+    public static boolean socketChannelFinishConnect(SocketChannel channel) throws IOException {
+        return socketChannelFinishConnect(channel, "", 0);
+    }
+
     public static boolean socketChannelFinishConnect(SocketChannel channel, String sourceFile, int line)
             throws IOException {
         if (!RewindScheduler.isActive()) {
             return channel.finishConnect();
         }
         return RewindIoReactor.finishConnectChannel(channel, fileLoc(sourceFile, line));
+    }
+
+    public static int byteChannelRead(ReadableByteChannel ch, ByteBuffer dst, String sourceFile, int line)
+            throws IOException {
+        if (ch instanceof SocketChannel) {
+            return socketChannelRead((SocketChannel) ch, dst, sourceFile, line);
+        }
+        return ch.read(dst);
+    }
+
+    public static int byteChannelWrite(WritableByteChannel ch, ByteBuffer src, String sourceFile, int line)
+            throws IOException {
+        if (ch instanceof SocketChannel) {
+            return socketChannelWrite((SocketChannel) ch, src, sourceFile, line);
+        }
+        return ch.write(src);
+    }
+
+    public static long scatteringChannelRead(ScatteringByteChannel ch, ByteBuffer[] dsts, String sourceFile, int line)
+            throws IOException {
+        if (ch instanceof SocketChannel) {
+            return socketChannelRead((SocketChannel) ch, dsts, sourceFile, line);
+        }
+        return ch.read(dsts);
+    }
+
+    public static long scatteringChannelRead(
+            ScatteringByteChannel ch, ByteBuffer[] dsts, int offset, int length, String sourceFile, int line)
+            throws IOException {
+        if (ch instanceof SocketChannel) {
+            return socketChannelRead((SocketChannel) ch, dsts, offset, length, sourceFile, line);
+        }
+        return ch.read(dsts, offset, length);
+    }
+
+    public static long gatheringChannelWrite(GatheringByteChannel ch, ByteBuffer[] srcs, String sourceFile, int line)
+            throws IOException {
+        if (ch instanceof SocketChannel) {
+            return socketChannelWrite((SocketChannel) ch, srcs, sourceFile, line);
+        }
+        return ch.write(srcs);
+    }
+
+    public static long gatheringChannelWrite(
+            GatheringByteChannel ch, ByteBuffer[] srcs, int offset, int length, String sourceFile, int line)
+            throws IOException {
+        if (ch instanceof SocketChannel) {
+            return socketChannelWrite((SocketChannel) ch, srcs, offset, length, sourceFile, line);
+        }
+        return ch.write(srcs, offset, length);
     }
 
     public static SocketChannel socketChannelOpen(SocketAddress remote, String sourceFile, int line)

@@ -105,10 +105,11 @@ pub fn audit_classpath(
     };
 
     let (concurrency_findings, analysis_notes) =
-        detectors::run_concurrency_detectors_with_notes(&classes)?;
+        detectors::run_concurrency_detectors_with_summary(&classes, Some(&summary))?;
 
     let gradle_report = if gradle_mode {
-        let mut report = gradle_static::audit_gradle_classes(&classes, &origins)?;
+        let mut report =
+            gradle_static::audit_gradle_classes_with_summary(&classes, &origins, Some(&summary))?;
         report.scanned_roots = entries.iter().map(|p| p.display().to_string()).collect();
         Some(report)
     } else {

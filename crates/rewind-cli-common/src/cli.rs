@@ -1237,6 +1237,10 @@ pub struct EventsArgs {
     #[arg(long, value_name = "KIND")]
     pub kind: Option<String>,
 
+    /// Maximum number of events to output.
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,

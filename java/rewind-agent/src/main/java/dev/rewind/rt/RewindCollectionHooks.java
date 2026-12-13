@@ -11,6 +11,7 @@ import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -19,15 +20,20 @@ import java.util.Deque;
 import java.util.Dictionary;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Hashtable;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.NavigableSet;
 import java.util.Objects;
+import java.util.PriorityQueue;
 import java.util.Properties;
 import java.util.Queue;
 import java.util.Set;
@@ -35,7 +41,10 @@ import java.util.SortedMap;
 import java.util.SortedSet;
 import java.util.Spliterator;
 import java.util.Stack;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.Vector;
+import java.util.WeakHashMap;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -73,14 +82,18 @@ public final class RewindCollectionHooks {
     enum ShadowKind {
         NONE,
         SYNCHRONIZED_SELF,
-        SHADOW_CHM
+        SHADOW_CHM,
+        UNSAFE_CONTAINER
     }
 
     private enum LockMode {
         SYNC_SELF_ONLY,
         ALWAYS_SHADOW,
+        ALWAYS_SHADOW_MUTATE,
         CONDITIONAL_CHM_MUTATE
     }
+
+    private static final Object UNSAFE_MUTATION_TOKEN = new Object();
 
     private static final ClassValue<ShadowKind> SHADOW_KIND = new ClassValue<ShadowKind>() {
         @Override
@@ -95,6 +108,20 @@ public final class RewindCollectionHooks {
                     || CopyOnWriteArrayList.class.isAssignableFrom(type)
                     || CopyOnWriteArraySet.class.isAssignableFrom(type)) {
                 return ShadowKind.SHADOW_CHM;
+            }
+            if (type == ArrayList.class
+                    || type == LinkedList.class
+                    || type == HashSet.class
+                    || type == LinkedHashSet.class
+                    || type == TreeSet.class
+                    || type == ArrayDeque.class
+                    || type == PriorityQueue.class
+                    || type == HashMap.class
+                    || type == LinkedHashMap.class
+                    || type == TreeMap.class
+                    || type == IdentityHashMap.class
+                    || type == WeakHashMap.class) {
+                return ShadowKind.UNSAFE_CONTAINER;
             }
             return ShadowKind.NONE;
         }
@@ -197,6 +224,12 @@ public final class RewindCollectionHooks {
             Object lockObj = resolveMutex(target);
             return sched.shadowCollectionMonitorEnter(lockObj, loc) ? lockObj : null;
         }
+        if (kind == ShadowKind.UNSAFE_CONTAINER) {
+            if (mode == LockMode.CONDITIONAL_CHM_MUTATE || mode == LockMode.ALWAYS_SHADOW_MUTATE) {
+                return sched.beginUnsafeCollectionMutation(target, "mutate", loc) ? UNSAFE_MUTATION_TOKEN : null;
+            }
+            return null;
+        }
         if (mode == LockMode.SYNC_SELF_ONLY) {
             return null;
         }
@@ -214,6 +247,10 @@ public final class RewindCollectionHooks {
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) {
+            return;
+        }
+        if (lockToken == UNSAFE_MUTATION_TOKEN) {
+            sched.endUnsafeCollectionMutation(target);
             return;
         }
         String loc = RewindLoc.fileLoc(sourceFile, line);
@@ -705,7 +742,7 @@ public final class RewindCollectionHooks {
 
     public static <E> boolean collectionRemoveIf(
             Collection<E> col, Predicate<? super E> filter, String sourceFile, int line) {
-        Object lockToken = acquireShadow(col, LockMode.ALWAYS_SHADOW, sourceFile, line);
+        Object lockToken = acquireShadow(col, LockMode.ALWAYS_SHADOW_MUTATE, sourceFile, line);
         try {
             return col.removeIf(filter);
         } finally {
@@ -778,7 +815,7 @@ public final class RewindCollectionHooks {
 
     public static <E> void listReplaceAll(
             List<E> list, UnaryOperator<E> operator, String sourceFile, int line) {
-        Object lockToken = acquireShadow(list, LockMode.ALWAYS_SHADOW, sourceFile, line);
+        Object lockToken = acquireShadow(list, LockMode.ALWAYS_SHADOW_MUTATE, sourceFile, line);
         try {
             list.replaceAll(operator);
         } finally {
@@ -788,7 +825,7 @@ public final class RewindCollectionHooks {
 
     public static <E> void listSort(
             List<E> list, Comparator<? super E> c, String sourceFile, int line) {
-        Object lockToken = acquireShadow(list, LockMode.ALWAYS_SHADOW, sourceFile, line);
+        Object lockToken = acquireShadow(list, LockMode.ALWAYS_SHADOW_MUTATE, sourceFile, line);
         try {
             list.sort(c);
         } finally {
@@ -1726,7 +1763,7 @@ public final class RewindCollectionHooks {
     public static <K, V> void mapReplaceAll(
             Map<K, V> map, BiFunction<? super K, ? super V, ? extends V> function,
             String sourceFile, int line) {
-        Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
+        Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW_MUTATE, sourceFile, line);
         try {
             pubObserveAll(map);
             map.replaceAll(function);
@@ -1810,7 +1847,7 @@ public final class RewindCollectionHooks {
             stored[0] = true;
             return mappingFunction.apply(k);
         };
-        Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
+        Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW_MUTATE, sourceFile, line);
         try {
             V value = map.computeIfAbsent(key, fn);
             if (value != null) {
@@ -1836,7 +1873,7 @@ public final class RewindCollectionHooks {
             pubObserve(map, slot, false);
             return remappingFunction.apply(k, old);
         };
-        Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
+        Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW_MUTATE, sourceFile, line);
         try {
             V value = map.computeIfPresent(key, fn);
             if (value != null) {
@@ -1862,7 +1899,7 @@ public final class RewindCollectionHooks {
             }
             return remappingFunction.apply(k, old);
         };
-        Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
+        Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW_MUTATE, sourceFile, line);
         try {
             V value = map.compute(key, fn);
             if (value != null) {
@@ -1887,7 +1924,7 @@ public final class RewindCollectionHooks {
             pubObserve(map, slot, false);
             return remappingFunction.apply(old, given);
         };
-        Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW, sourceFile, line);
+        Object lockToken = acquireShadow(map, LockMode.ALWAYS_SHADOW_MUTATE, sourceFile, line);
         try {
             V merged = map.merge(key, value, fn);
             if (merged != null) {

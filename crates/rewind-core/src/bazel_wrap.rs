@@ -92,7 +92,7 @@ pub fn is_sensitive_name(name: &str) -> bool {
 ///    does not redact every "ci"). The password part of a URL-userinfo value
 ///    (`scheme://user:pass@host`) is registered as a known value too.
 /// 2. **Pattern scrubbing (best-effort).** `--password=…` / `--token …` style flags,
-///    `-Dsome.secret.key=…`, `key=value` / `"key": "value"` pairs whose key looks
+///    `-Dsome.secret.key=…`, `-Psome.secret.key=…`, `key=value` / `"key": "value"` pairs whose key looks
 ///    sensitive, `Authorization:` headers, `Bearer` tokens and URL userinfo are replaced by
 ///    `[REDACTED]`. Heuristics can miss secrets in unusual shapes and can over-redact
 ///    harmless values; only layer 1 is a guarantee.
@@ -154,6 +154,14 @@ impl SecretScrubber {
             return format!("[excerpt omitted: value of {name} is too short to scrub reliably]");
         }
         self.scrub(text)
+    }
+
+    /// Build a scrubber pre-loaded with sensitive values from the current process environment.
+    pub fn from_ambient_env() -> Self {
+        let env_pairs: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, v)| !v.is_empty() && is_sensitive_name(k))
+            .collect();
+        Self::new(env_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
     }
 
     /// Scrubber for one wrapper run: `--env` values plus sensitive ambient variables.
@@ -370,7 +378,7 @@ fn scrub_secret_patterns(text: &str) -> Option<String> {
         push_redaction_span(text, &mut spans, s, e);
     }
 
-    // key=value, key: value, "key": "value", -Dsome.secret.key=value, --password=value.
+    // key=value, key: value, "key": "value", -Dsome.secret.key=value, -Psome.secret.key=value, --password=value.
     for j in 0..bytes.len() {
         let c = bytes[j];
         if c != b'=' && c != b':' {
@@ -1246,7 +1254,10 @@ where
     }
     let output = output?;
     let refusal = if output.exit_code == 0
-        && invocation.target_kind == BazelTargetKind::Jvm
+        && matches!(
+            invocation.target_kind,
+            BazelTargetKind::Jvm | BazelTargetKind::Python
+        )
         && invocation.session_report.is_some()
     {
         session_refusal(sessions.as_ref())
@@ -2202,7 +2213,16 @@ mod tests {
             ..Default::default()
         };
 
-        let report = run_bazel_wrap_with(&cfg, &bazel_env, |_| {
+        let report = run_bazel_wrap_with(&cfg, &bazel_env, |inv| {
+            let path = inv
+                .session_report
+                .as_ref()
+                .expect("Python run requests a session receipt");
+            fs::write(
+                path,
+                r#"{"schema":"rewind-session-report/v1","runtime":"python","activated":true,"sessionsStarted":1,"sessionsEnded":1}"#,
+            )
+            .unwrap();
             Ok(BazelProcessOutput {
                 exit_code: 0,
                 stdout: "OK".to_string(),
@@ -2910,9 +2930,10 @@ mod tests {
         );
 
         let (missing, _d2) = python_receipt_run(None, 0, true);
-        assert!(missing.passed);
-        assert_eq!(missing.exit_code, 0);
-        assert!(missing.refusal.is_none());
+        assert!(!missing.passed);
+        assert_eq!(missing.exit_code, 1);
+        assert_eq!(missing.wrapped_exit_code, 0);
+        assert!(missing.refusal.is_some());
         assert!(missing.sessions.is_none());
         assert_eq!(
             missing.instrumentation.scheduler_activation,
@@ -2965,6 +2986,91 @@ mod tests {
         let (partial, _d4) =
             jvm_handshake_run(Some(r#"{"sessionsStarted":1,"unmanagedTestStarts":2}"#), 1);
         assert_eq!(partial.instrumentation.scheduler_activation, "partial");
+    }
+
+    #[test]
+    fn python_target_with_missing_session_report_is_refused() {
+        let (missing, _d1) = python_receipt_run(None, 0, true);
+        assert!(!missing.passed);
+        assert_eq!(missing.exit_code, 1);
+        assert_eq!(missing.wrapped_exit_code, 0);
+        assert!(missing.refusal.is_some());
+        assert!(missing.capsule_path.is_some());
+
+        let (ok, _d2) = python_receipt_run(
+            Some(
+                r#"{"schema":"rewind-session-report/v1","runtime":"python","activationRequested":true,"activated":true,"seed":7,"strategy":"pct","sessionsStarted":1,"sessionsEnded":1,"statusCounts":{"pass":1},"unmanagedTestStarts":0,"unmanagedTests":[]}"#,
+            ),
+            0,
+            true,
+        );
+        assert!(ok.passed, "{:?}", ok.refusal);
+        assert_eq!(ok.exit_code, 0);
+        assert!(ok.refusal.is_none());
+        assert!(ok.capsule_path.is_none());
+    }
+
+    #[test]
+    fn scrubber_from_ambient_env_and_gradle_p_properties() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<String>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.prev.as_deref() {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+        let key = "REWIND_TEST_AMBIENT_API_TOKEN";
+        let _guard = EnvGuard {
+            key,
+            prev: std::env::var(key).ok(),
+        };
+        std::env::set_var(key, "SENTINEL_ambient_secret_987");
+
+        let s = SecretScrubber::from_ambient_env();
+        let argv = vec![
+            "./gradlew".to_string(),
+            "test".to_string(),
+            "-PapiToken=supersecret".to_string(),
+            "-Psigning.password=pw123".to_string(),
+            "-PmavenPassword=xyz".to_string(),
+            "-Pversion=1.2.3".to_string(),
+            "-Daws.secretAccessKey=aws_secret_val".to_string(),
+            "-Drewind.seed=42".to_string(),
+            "https://alice:url_pass@example.com/repo".to_string(),
+            "Bearer eyJhbGciOi.payload.sig".to_string(),
+            "SENTINEL_ambient_secret_987".to_string(),
+        ];
+        assert_eq!(
+            s.scrub_argv(&argv),
+            vec![
+                "./gradlew",
+                "test",
+                "-PapiToken=[REDACTED]",
+                "-Psigning.password=[REDACTED]",
+                "-PmavenPassword=[REDACTED]",
+                "-Pversion=1.2.3",
+                "-Daws.secretAccessKey=[REDACTED]",
+                "-Drewind.seed=42",
+                "https://alice:[REDACTED]@example.com/repo",
+                "Bearer [REDACTED]",
+                "[REDACTED:REWIND_TEST_AMBIENT_API_TOKEN]",
+            ]
+        );
+
+        let text = "cmd -PapiToken=supersecret -Psigning.password=pw123 -PmavenPassword=xyz \
+                    -Daws.secretAccessKey=aws_secret_val https://alice:url_pass@example.com/repo \
+                    Bearer eyJhbGciOi.payload.sig SENTINEL_ambient_secret_987";
+        assert_eq!(
+            s.scrub(text),
+            "cmd -PapiToken=[REDACTED] -Psigning.password=[REDACTED] -PmavenPassword=[REDACTED] \
+             -Daws.secretAccessKey=[REDACTED] https://alice:[REDACTED]@example.com/repo \
+             Bearer [REDACTED] [REDACTED:REWIND_TEST_AMBIENT_API_TOKEN]"
+        );
     }
 
     #[test]

@@ -242,10 +242,13 @@ def test_async_and_legacy_scheduler():
         c.n += 1
 
     m = RewindMonitor(Legacy())
-    assert m._concurrent_epoch
+    assert not m._concurrent_epoch
     code = update.__code__
     assert offsets(code, "SEND", "YIELD_VALUE") <= m._code_shared_ops_for(code)
     store, = offsets(code, "STORE_ATTR")
+    m._on_instruction(code, store)
+    assert m.scheduler.steps == []
+    m.scheduler.live_thread_count = 2
     m._on_instruction(code, store)
     assert m.scheduler.steps == ["shared_op"]
 

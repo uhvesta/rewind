@@ -13,6 +13,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use walkdir::{DirEntry, WalkDir};
 
+use super::cha_summary::{ClasspathSummary, FLAG_HAS_ENV_OR_CLOCK};
 use super::parser::{
     parse_class, AnnotationInfo, ClassView, CodeView, MethodView, Operand, ACC_STATIC,
     ACC_SYNTHETIC,
@@ -1114,6 +1115,7 @@ fn analyze_method(
     class_index: &HashMap<&str, usize>,
     subclasses: &HashMap<&str, Vec<usize>>,
     prop_meta: &[ClassPropertyMeta],
+    summary_flags: &HashMap<(&str, &str, &str), u16>,
     queue: &mut VecDeque<VisitState>,
     findings: &mut Vec<GradleStaticFinding>,
 ) {
@@ -1175,8 +1177,10 @@ fn analyze_method(
 
         match op {
             0x00 => {} // NOP
-            0x01..=0x08 | 0x10 | 0x11 => push_slots(&mut stack, StackVal::Other, 1),
-            0x09 | 0x0A => push_slots(&mut stack, StackVal::Other, 2),
+            0x01..=0x08 | 0x0B..=0x0D | 0x10 | 0x11 => {
+                push_slots(&mut stack, StackVal::Other, 1)
+            }
+            0x09 | 0x0A | 0x0E | 0x0F => push_slots(&mut stack, StackVal::Other, 2),
             0x12 | 0x13 => {
                 // LDC / LDC_W
                 let cp_idx = match inst.operand {
@@ -1329,6 +1333,36 @@ fn analyze_method(
                     stack.push(top);
                 }
             }
+            0x5D => {
+                // DUP2_X1
+                if stack.len() >= 3 {
+                    let popped = pop_slots(&mut stack, 3);
+                    let v3 = popped[0].clone();
+                    let v2 = popped[1].clone();
+                    let v1 = popped[2].clone();
+                    stack.push(v2.clone());
+                    stack.push(v1.clone());
+                    stack.push(v3);
+                    stack.push(v2);
+                    stack.push(v1);
+                }
+            }
+            0x5E => {
+                // DUP2_X2
+                if stack.len() >= 4 {
+                    let popped = pop_slots(&mut stack, 4);
+                    let v4 = popped[0].clone();
+                    let v3 = popped[1].clone();
+                    let v2 = popped[2].clone();
+                    let v1 = popped[3].clone();
+                    stack.push(v2.clone());
+                    stack.push(v1.clone());
+                    stack.push(v4);
+                    stack.push(v3);
+                    stack.push(v2);
+                    stack.push(v1);
+                }
+            }
             0x5F => {
                 // SWAP
                 if stack.len() >= 2 {
@@ -1336,31 +1370,44 @@ fn analyze_method(
                     stack.swap(len - 1, len - 2);
                 }
             }
-            0x60..=0x83 => {
-                let is_wide_op = matches!(op & 3, 1 | 3);
-                if is_wide_op && !matches!(op, 0x78 | 0x7A | 0x7C) {
-                    pop_slots(&mut stack, 4);
-                    push_slots(&mut stack, StackVal::Other, 2);
-                } else if matches!(op, 0x79 | 0x7B | 0x7D) {
-                    pop_slots(&mut stack, 3);
-                    push_slots(&mut stack, StackVal::Other, 2);
-                } else if matches!(op, 0x74..=0x77) {
-                    let w = if matches!(op, 0x75 | 0x77) { 2 } else { 1 };
-                    pop_slots(&mut stack, w);
-                    push_slots(&mut stack, StackVal::Other, w);
-                } else {
-                    pop_slots(&mut stack, 2);
-                    push_slots(&mut stack, StackVal::Other, 1);
-                }
+            0x74 | 0x76 => {
+                // ineg, fneg
+                pop_slots(&mut stack, 1);
+                push_slots(&mut stack, StackVal::Other, 1);
+            }
+            0x75 | 0x77 => {
+                // lneg, dneg
+                pop_slots(&mut stack, 2);
+                push_slots(&mut stack, StackVal::Other, 2);
+            }
+            0x78 | 0x7A | 0x7C => {
+                // ishl, ishr, iushr
+                pop_slots(&mut stack, 2);
+                push_slots(&mut stack, StackVal::Other, 1);
+            }
+            0x79 | 0x7B | 0x7D => {
+                // lshl, lshr, lushr
+                pop_slots(&mut stack, 3);
+                push_slots(&mut stack, StackVal::Other, 2);
+            }
+            op @ (0x60..=0x73 | 0x7E..=0x83) if matches!(op & 3, 1 | 3) => {
+                // ladd, dadd, lsub, dsub, lmul, dmul, ldiv, ddiv, lrem, drem, land, lor, lxor
+                pop_slots(&mut stack, 4);
+                push_slots(&mut stack, StackVal::Other, 2);
+            }
+            0x60..=0x73 | 0x7E..=0x83 => {
+                // iadd, fadd, isub, fsub, imul, fmul, idiv, fdiv, irem, frem, iand, ior, ixor
+                pop_slots(&mut stack, 2);
+                push_slots(&mut stack, StackVal::Other, 1);
             }
             0x84 => {} // IINC
             0x85..=0x93 => {
-                let pop_w = if matches!(op, 0x8A | 0x8B | 0x8C | 0x8E | 0x8F | 0x90) {
+                let pop_w = if matches!(op, 0x88 | 0x89 | 0x8A | 0x8E | 0x8F | 0x90) {
                     2
                 } else {
                     1
                 };
-                let push_w = if matches!(op, 0x85 | 0x87 | 0x89 | 0x8D | 0x8F) {
+                let push_w = if matches!(op, 0x85 | 0x87 | 0x8A | 0x8C | 0x8D | 0x8F) {
                     2
                 } else {
                     1
@@ -1400,11 +1447,16 @@ fn analyze_method(
             }
             0xA8 | 0xC9 => {
                 // JSR / JSR_W
-                push_slots(&mut stack, StackVal::Other, 1);
                 if let Operand::Branch(off) = inst.operand {
+                    push_slots(&mut stack, StackVal::Other, 1);
                     let target = (i64::from(inst.bci) + i64::from(off)).max(0) as u32;
                     record_branch_state(&mut branch_states, target, &stack, &locals);
+                    pop_slots(&mut stack, 1);
                 }
+            }
+            0xA9 => {
+                // RET
+                prev_fell_through = false;
             }
             0xAA => {
                 // TABLESWITCH
@@ -1643,9 +1695,10 @@ fn analyze_method(
                         }
 
                         // Check flagged Gradle-unsafe APIs
-                        if let Some((kind, severity, description, remediation)) =
-                            check_flagged_api_call(owner, name, first_arg_tracked)
-                        {
+                        let direct_flagged =
+                            check_flagged_api_call(owner, name, first_arg_tracked);
+                        let was_directly_flagged = direct_flagged.is_some();
+                        if let Some((kind, severity, description, remediation)) = direct_flagged {
                             findings.push(GradleStaticFinding {
                                 kind,
                                 severity: severity.to_string(),
@@ -1703,7 +1756,7 @@ fn analyze_method(
                                 }
                             }
                             let is_virtual = matches!(op, 0xB6 | 0xB9);
-                            for (t_c_idx, t_m_idx) in resolve_call_targets(
+                            let targets = resolve_call_targets(
                                 owner,
                                 name,
                                 desc,
@@ -1711,7 +1764,42 @@ fn analyze_method(
                                 class_index,
                                 classes,
                                 subclasses,
-                            ) {
+                            );
+                            if targets.is_empty()
+                                && !was_directly_flagged
+                                && !is_std_library_owner(owner)
+                            {
+                                if let Some(&flags) = summary_flags.get(&(owner, name, desc)) {
+                                    if (flags & FLAG_HAS_ENV_OR_CLOCK) != 0 {
+                                        findings.push(GradleStaticFinding {
+                                            kind: GradleStaticFindingKind::UncapturedEnvVar,
+                                            severity: "high".to_string(),
+                                            class_name: cv.this_class.replace('/', "."),
+                                            method_name: mv.name.to_string(),
+                                            source_file: cv
+                                                .source_file
+                                                .as_ref()
+                                                .map(|s| s.to_string()),
+                                            line: code.line_for_bci(inst.bci),
+                                            bci: inst.bci,
+                                            target_api_or_property: format!(
+                                                "{}.{}",
+                                                owner.replace('/', "."),
+                                                name
+                                            ),
+                                            task_entry_point: entry.label.clone(),
+                                            origin: origin.to_string(),
+                                            description: format!(
+                                                "Call to {}.{}() transitively reads environment, system property, clock, or randomness (via ClasspathSummary), bypassing Gradle configuration and build cache input tracking.",
+                                                owner.replace('/', "."),
+                                                name
+                                            ),
+                                            remediation: "Inject environment variables, properties, or time inputs explicitly via Gradle ProviderFactory or @Input properties.".to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                            for (t_c_idx, t_m_idx) in targets {
                                 queue.push_back(VisitState {
                                     class_idx: t_c_idx,
                                     method_idx: t_m_idx,
@@ -1745,6 +1833,7 @@ fn analyze_method(
                             }
                         }
                         if let Some(target) = cv.resolve_invokedynamic_target(idx) {
+                            let mut expanded_locally = false;
                             if let Some(&t_c_idx) = class_index.get(target.impl_owner.as_str()) {
                                 if let Some(t_m_idx) =
                                     classes[t_c_idx].methods.iter().position(|m| {
@@ -1753,12 +1842,58 @@ fn analyze_method(
                                             && m.code.is_some()
                                     })
                                 {
+                                    let callee = &classes[t_c_idx].methods[t_m_idx];
+                                    let is_instance_handle =
+                                        matches!(target.impl_ref_kind, 5 | 7 | 9);
+                                    let effective_mask = if is_instance_handle
+                                        && (callee.access_flags & ACC_STATIC) == 0
+                                    {
+                                        tracked_mask >> 1
+                                    } else {
+                                        tracked_mask
+                                    };
                                     queue.push_back(VisitState {
                                         class_idx: t_c_idx,
                                         method_idx: t_m_idx,
-                                        tracked_param_mask: tracked_mask,
+                                        tracked_param_mask: effective_mask,
                                         from_task_action: state.from_task_action,
                                     });
+                                    expanded_locally = true;
+                                }
+                            }
+                            if !expanded_locally && !is_std_library_owner(&target.impl_owner) {
+                                if let Some(&flags) = summary_flags.get(&(
+                                    target.impl_owner.as_str(),
+                                    target.impl_name.as_str(),
+                                    target.impl_descriptor.as_str(),
+                                )) {
+                                    if (flags & FLAG_HAS_ENV_OR_CLOCK) != 0 {
+                                        findings.push(GradleStaticFinding {
+                                            kind: GradleStaticFindingKind::UncapturedEnvVar,
+                                            severity: "high".to_string(),
+                                            class_name: cv.this_class.replace('/', "."),
+                                            method_name: mv.name.to_string(),
+                                            source_file: cv
+                                                .source_file
+                                                .as_ref()
+                                                .map(|s| s.to_string()),
+                                            line: code.line_for_bci(inst.bci),
+                                            bci: inst.bci,
+                                            target_api_or_property: format!(
+                                                "{}.{}",
+                                                target.impl_owner.replace('/', "."),
+                                                target.impl_name
+                                            ),
+                                            task_entry_point: entry.label.clone(),
+                                            origin: origin.to_string(),
+                                            description: format!(
+                                                "Lambda target {}.{}() transitively reads environment, system property, clock, or randomness (via ClasspathSummary), bypassing Gradle configuration and build cache input tracking.",
+                                                target.impl_owner.replace('/', "."),
+                                                target.impl_name
+                                            ),
+                                            remediation: "Inject environment variables, properties, or time inputs explicitly via Gradle ProviderFactory or @Input properties.".to_string(),
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -1818,6 +1953,17 @@ pub fn audit_gradle_classes(
     classes: &[ClassView<'_>],
     origins: &[String],
 ) -> Result<GradleStaticAuditReport> {
+    audit_gradle_classes_with_summary(classes, origins, None)
+}
+
+/// Audit a slice of parsed [`ClassView`]s and parallel `origins` for Gradle build-cache
+/// and configuration-cache static anti-patterns, using optional precomputed [`ClasspathSummary`]
+/// flags for unexpanded callees.
+pub fn audit_gradle_classes_with_summary(
+    classes: &[ClassView<'_>],
+    origins: &[String],
+    summary: Option<&ClasspathSummary>,
+) -> Result<GradleStaticAuditReport> {
     let mut class_index: HashMap<&str, usize> = HashMap::with_capacity(classes.len());
     let mut subclasses: HashMap<&str, Vec<usize>> = HashMap::new();
 
@@ -1828,6 +1974,19 @@ pub fn audit_gradle_classes(
         }
         for iface in &cv.interfaces {
             subclasses.entry(iface.as_ref()).or_default().push(idx);
+        }
+    }
+
+    let mut summary_flags: HashMap<(&str, &str, &str), u16> = HashMap::new();
+    if let Some(s) = summary {
+        for m in &s.methods {
+            *summary_flags
+                .entry((
+                    m.class_name.as_str(),
+                    m.method_name.as_str(),
+                    m.descriptor.as_str(),
+                ))
+                .or_insert(0) |= m.flags;
         }
     }
 
@@ -1870,6 +2029,7 @@ pub fn audit_gradle_classes(
                 &class_index,
                 &subclasses,
                 &prop_meta,
+                &summary_flags,
                 &mut queue,
                 &mut findings,
             );
@@ -1976,6 +2136,7 @@ mod tests {
         source_file: Option<String>,
         fields: Vec<SyntheticField>,
         methods: Vec<SyntheticMethod>,
+        bootstrap_methods: Vec<(u16, Vec<u16>)>,
         cp_entries: Vec<CpEntry>,
         cp_lookup: HashMap<CpKey, u16>,
     }
@@ -2008,6 +2169,9 @@ mod tests {
         Fieldref(String, String, String),
         Methodref(String, String, String),
         InterfaceMethodref(String, String, String),
+        MethodHandle(u8, u16),
+        MethodType(String),
+        InvokeDynamic(u16, String, String),
     }
 
     enum CpEntry {
@@ -2017,6 +2181,9 @@ mod tests {
         Fieldref(u16, u16),
         Methodref(u16, u16),
         InterfaceMethodref(u16, u16),
+        MethodHandle(u8, u16),
+        MethodType(u16),
+        InvokeDynamic(u16, u16),
     }
 
     impl SyntheticClassBuilder {
@@ -2028,6 +2195,7 @@ mod tests {
                 source_file: None,
                 fields: Vec::new(),
                 methods: Vec::new(),
+                bootstrap_methods: Vec::new(),
                 cp_entries: Vec::new(),
                 cp_lookup: HashMap::new(),
             }
@@ -2159,6 +2327,48 @@ mod tests {
             idx
         }
 
+        fn method_handle(&mut self, ref_kind: u8, ref_index: u16) -> u16 {
+            let key = CpKey::MethodHandle(ref_kind, ref_index);
+            if let Some(&idx) = self.cp_lookup.get(&key) {
+                return idx;
+            }
+            self.cp_entries
+                .push(CpEntry::MethodHandle(ref_kind, ref_index));
+            let idx = self.cp_entries.len() as u16;
+            self.cp_lookup.insert(key, idx);
+            idx
+        }
+
+        fn method_type(&mut self, desc: &str) -> u16 {
+            let key = CpKey::MethodType(desc.to_string());
+            if let Some(&idx) = self.cp_lookup.get(&key) {
+                return idx;
+            }
+            let d = self.utf8(desc);
+            self.cp_entries.push(CpEntry::MethodType(d));
+            let idx = self.cp_entries.len() as u16;
+            self.cp_lookup.insert(key, idx);
+            idx
+        }
+
+        fn bootstrap_method(&mut self, method_ref: u16, args: Vec<u16>) -> u16 {
+            let idx = self.bootstrap_methods.len() as u16;
+            self.bootstrap_methods.push((method_ref, args));
+            idx
+        }
+
+        fn invoke_dynamic(&mut self, bsm_idx: u16, name: &str, desc: &str) -> u16 {
+            let key = CpKey::InvokeDynamic(bsm_idx, name.to_string(), desc.to_string());
+            if let Some(&idx) = self.cp_lookup.get(&key) {
+                return idx;
+            }
+            let nat = self.nat(name, desc);
+            self.cp_entries.push(CpEntry::InvokeDynamic(bsm_idx, nat));
+            let idx = self.cp_entries.len() as u16;
+            self.cp_lookup.insert(key, idx);
+            idx
+        }
+
         fn build(mut self) -> Vec<u8> {
             let this_idx = self.class(&self.this_class.clone());
             let super_idx = self.class(&self.super_class.clone());
@@ -2177,6 +2387,11 @@ mod tests {
                 let val = self.utf8(&sf);
                 (attr, val)
             });
+            let bsm_attr_idx = if self.bootstrap_methods.is_empty() {
+                None
+            } else {
+                Some(self.utf8("BootstrapMethods"))
+            };
 
             let mut fields_out = Vec::new();
             for f in self.fields.clone() {
@@ -2242,6 +2457,20 @@ mod tests {
                         out.extend_from_slice(&c.to_be_bytes());
                         out.extend_from_slice(&nat.to_be_bytes());
                     }
+                    CpEntry::MethodHandle(kind, idx) => {
+                        out.push(15);
+                        out.push(*kind);
+                        out.extend_from_slice(&idx.to_be_bytes());
+                    }
+                    CpEntry::MethodType(idx) => {
+                        out.push(16);
+                        out.extend_from_slice(&idx.to_be_bytes());
+                    }
+                    CpEntry::InvokeDynamic(bsm, nat) => {
+                        out.push(18);
+                        out.extend_from_slice(&bsm.to_be_bytes());
+                        out.extend_from_slice(&nat.to_be_bytes());
+                    }
                 }
             }
 
@@ -2305,11 +2534,27 @@ mod tests {
             }
 
             // Class attributes
-            out.extend_from_slice(&u16::from(sf_attr_idx.is_some()).to_be_bytes());
+            let cls_attr_count =
+                u16::from(sf_attr_idx.is_some()) + u16::from(bsm_attr_idx.is_some());
+            out.extend_from_slice(&cls_attr_count.to_be_bytes());
             if let Some((attr, val)) = sf_attr_idx {
                 out.extend_from_slice(&attr.to_be_bytes());
                 out.extend_from_slice(&2u32.to_be_bytes());
                 out.extend_from_slice(&val.to_be_bytes());
+            }
+            if let Some(attr) = bsm_attr_idx {
+                let mut payload = Vec::new();
+                payload.extend_from_slice(&(self.bootstrap_methods.len() as u16).to_be_bytes());
+                for (method_ref, args) in &self.bootstrap_methods {
+                    payload.extend_from_slice(&method_ref.to_be_bytes());
+                    payload.extend_from_slice(&(args.len() as u16).to_be_bytes());
+                    for &arg in args {
+                        payload.extend_from_slice(&arg.to_be_bytes());
+                    }
+                }
+                out.extend_from_slice(&attr.to_be_bytes());
+                out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                out.extend_from_slice(&payload);
             }
 
             out
@@ -2641,5 +2886,204 @@ mod tests {
         assert!(discovered.contains(&root.join("build-logic/convention/build/classes")));
         assert!(discovered.contains(&root.join("kotlin-dsl/scripts/abc/classes")));
         assert!(!discovered.contains(&root.join(".git/build/classes")));
+    }
+
+    #[test]
+    fn stack_slot_accounting_handles_fconst_dconst_lshl_lneg_conversions_and_dup2_x2() {
+        let mut b = SyntheticClassBuilder::new("com/acme/SlotTask", "org/gradle/api/DefaultTask")
+            .source_file("SlotTask.kt")
+            .add_field(
+                0x0002,
+                "inputFile",
+                "Ljava/io/File;",
+                &["Lorg/gradle/api/tasks/InputFile;"],
+            );
+
+        let tracked_field = b.fieldref("com/acme/SlotTask", "inputFile", "Ljava/io/File;");
+        let to_path_ref = b.methodref("java/io/File", "toPath", "()Ljava/nio/file/Path;");
+        let read_string_ref = b.methodref(
+            "java/nio/file/Files",
+            "readString",
+            "(Ljava/nio/file/Path;)Ljava/lang/String;",
+        );
+
+        let mut code = vec![0x2A]; // ALOAD_0
+        emit_u16_op(&mut code, 0xB4, tracked_field); // GETFIELD -> [Tracked]
+        code.push(0x0B); // FCONST_0 -> [Tracked, f]
+        code.push(0x57); // POP -> [Tracked]
+        code.push(0x0F); // DCONST_1 -> [Tracked, d_hi, d_lo]
+        code.push(0x90); // D2F -> [Tracked, f]
+        code.push(0x8C); // F2L -> [Tracked, l_hi, l_lo]
+        code.push(0x75); // LNEG -> [Tracked, l_hi, l_lo]
+        code.push(0x04); // ICONST_1 -> [Tracked, l_hi, l_lo, i]
+        code.push(0x79); // LSHL -> [Tracked, l_hi, l_lo]
+        code.push(0x89); // L2F -> [Tracked, f]
+        code.push(0x8C); // F2L -> [Tracked, l_hi, l_lo]
+        code.push(0x88); // L2I -> [Tracked, i]
+        code.push(0x85); // I2L -> [Tracked, l_hi, l_lo]
+        code.push(0x09); // LCONST_0 -> [Tracked, l_hi, l_lo, l0_hi, l0_lo]
+        code.push(0x5E); // DUP2_X2 -> [Tracked, l0_hi, l0_lo, l_hi, l_lo, l0_hi, l0_lo]
+        code.push(0x58); // POP2
+        code.push(0x58); // POP2
+        code.push(0x58); // POP2 -> [Tracked]
+        emit_u16_op(&mut code, 0xB6, to_path_ref);
+        emit_u16_op(&mut code, 0xB8, read_string_ref);
+        code.push(0x57); // POP
+        code.push(0xB1); // RETURN
+
+        b = b.add_method(
+            0x0001,
+            "act",
+            "()V",
+            &[TASK_ACTION_DESC],
+            8,
+            1,
+            Some(code),
+            &[(0, 12)],
+        );
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).expect("parse SlotTask");
+        let report = audit_gradle_classes(&[cv], &["buildSrc".to_string()]).expect("audit");
+        assert!(
+            report.findings.is_empty(),
+            "expected TrackedInputFile to survive slot-width ops without UntrackedFileRead, got {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn instance_lambda_shifts_tracked_param_mask_past_captured_receiver() {
+        let mut b =
+            SyntheticClassBuilder::new("com/acme/LambdaTask", "org/gradle/api/DefaultTask")
+                .source_file("LambdaTask.kt")
+                .add_field(
+                    0x0002,
+                    "inputFile",
+                    "Ljava/io/File;",
+                    &["Lorg/gradle/api/tasks/InputFile;"],
+                );
+
+        let tracked_field = b.fieldref("com/acme/LambdaTask", "inputFile", "Ljava/io/File;");
+        let to_path_ref = b.methodref("java/io/File", "toPath", "()Ljava/nio/file/Path;");
+        let read_string_ref = b.methodref(
+            "java/nio/file/Files",
+            "readString",
+            "(Ljava/nio/file/Path;)Ljava/lang/String;",
+        );
+        let mf_ref = b.methodref(
+            "java/lang/invoke/LambdaMetafactory",
+            "metafactory",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        );
+        let mf_mh = b.method_handle(6, mf_ref); // REF_invokeStatic
+        let sam_mt = b.method_type("()V");
+        let lambda_ref = b.methodref("com/acme/LambdaTask", "lambda$act$0", "(Ljava/io/File;)V");
+        let lambda_mh = b.method_handle(7, lambda_ref); // REF_invokeSpecial (instance method)
+        let inst_mt = b.method_type("()V");
+        let bsm_idx = b.bootstrap_method(mf_mh, vec![sam_mt, lambda_mh, inst_mt]);
+        let indy_idx = b.invoke_dynamic(
+            bsm_idx,
+            "run",
+            "(Lcom/acme/LambdaTask;Ljava/io/File;)Ljava/lang/Runnable;",
+        );
+
+        // @TaskAction act(): captures `this` (arg 0) + `inputFile` (arg 1) into instance lambda
+        let mut act_code = vec![0x2A, 0x2A]; // ALOAD_0, ALOAD_0
+        emit_u16_op(&mut act_code, 0xB4, tracked_field); // GETFIELD inputFile
+        emit_u16_op(&mut act_code, 0xBA, indy_idx);
+        act_code.extend_from_slice(&[0x00, 0x00]); // invokedynamic reserved bytes
+        act_code.push(0x57); // POP Runnable
+        act_code.push(0xB1); // RETURN
+        b = b.add_method(
+            0x0001,
+            "act",
+            "()V",
+            &[TASK_ACTION_DESC],
+            2,
+            1,
+            Some(act_code),
+            &[(0, 10)],
+        );
+
+        // Non-static instance lambda body: local 0 = this, local 1 = File
+        let mut lam_code = vec![0x2B]; // ALOAD_1 (File)
+        emit_u16_op(&mut lam_code, 0xB6, to_path_ref);
+        emit_u16_op(&mut lam_code, 0xB8, read_string_ref);
+        lam_code.push(0x57); // POP
+        lam_code.push(0xB1); // RETURN
+        b = b.add_method(
+            0x0002 | ACC_SYNTHETIC,
+            "lambda$act$0",
+            "(Ljava/io/File;)V",
+            &[],
+            2,
+            2,
+            Some(lam_code),
+            &[(0, 15)],
+        );
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).expect("parse LambdaTask");
+        let report = audit_gradle_classes(&[cv], &["buildSrc".to_string()]).expect("audit");
+        assert!(
+            report.findings.is_empty(),
+            "expected instance lambda tracked param mask to shift past captured `this`, got {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn classpath_summary_flags_transitive_env_or_clock_read() {
+        use super::super::cha_summary::{ClasspathSummary, MethodSummaryEntry};
+
+        let mut b = SyntheticClassBuilder::new("com/acme/SumTask", "org/gradle/api/DefaultTask")
+            .source_file("SumTask.kt");
+        let helper_ref = b.methodref("com/acme/ExternalHelper", "readClock", "()J");
+        let mut code = Vec::new();
+        emit_u16_op(&mut code, 0xB8, helper_ref);
+        code.push(0x58); // POP2 (long)
+        code.push(0xB1); // RETURN
+        b = b.add_method(
+            0x0001,
+            "act",
+            "()V",
+            &[TASK_ACTION_DESC],
+            2,
+            1,
+            Some(code),
+            &[(0, 20)],
+        );
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).expect("parse SumTask");
+        let classes = vec![cv];
+        let origins = vec!["buildSrc".to_string()];
+
+        let without_summary = audit_gradle_classes(&classes, &origins).expect("audit without summary");
+        assert!(without_summary.findings.is_empty());
+
+        let summary = ClasspathSummary {
+            version: 1,
+            classpath_fingerprint: [0u8; 32],
+            methods: vec![MethodSummaryEntry {
+                class_name: "com/acme/ExternalHelper".to_string(),
+                method_name: "readClock".to_string(),
+                descriptor: "()J".to_string(),
+                flags: FLAG_HAS_ENV_OR_CLOCK,
+            }],
+            effectively_final_fields: Vec::new(),
+        };
+        let with_summary = audit_gradle_classes_with_summary(&classes, &origins, Some(&summary))
+            .expect("audit with summary");
+        assert_eq!(with_summary.findings.len(), 1);
+        assert_eq!(
+            with_summary.findings[0].kind,
+            GradleStaticFindingKind::UncapturedEnvVar
+        );
+        assert_eq!(
+            with_summary.findings[0].target_api_or_property,
+            "com.acme.ExternalHelper.readClock"
+        );
     }
 }

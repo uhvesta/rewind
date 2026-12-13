@@ -101,10 +101,15 @@ pub enum Capability {
     CancelChaos,
     CheckObstructionFreedom,
     PropagateChildren,
+    FaultSpec,
+    QueueDelayMaxMs,
+    PortIsolation,
+    ExecutorDescriptors,
 }
 
 const JVM: &[RuntimeKind] = &[RuntimeKind::Jvm];
 const PYTHON: &[RuntimeKind] = &[RuntimeKind::Python];
+const BOTH: &[RuntimeKind] = &[RuntimeKind::Jvm, RuntimeKind::Python];
 const NONE: &[RuntimeKind] = &[];
 
 /// `(capability, CLI flag, runtimes that implement it, enabled by --all-deterministic)`.
@@ -112,8 +117,8 @@ const NONE: &[RuntimeKind] = &[];
 /// "Implements" means the flag changes behaviour in that runtime's worker; a
 /// shim that exists but has no live call site does not count.
 pub const CAPABILITIES: &[(Capability, &str, &[RuntimeKind], bool)] = &[
-    (Capability::TzChaos, "--tz-chaos", JVM, false),
-    (Capability::LocaleChaos, "--locale-chaos", JVM, false),
+    (Capability::TzChaos, "--tz-chaos", BOTH, false),
+    (Capability::LocaleChaos, "--locale-chaos", BOTH, false),
     (Capability::FsChaos, "--fs-chaos", PYTHON, false),
     (Capability::DnsChaos, "--dns-chaos", PYTHON, false),
     (Capability::SqlRowShuffle, "--sql-row-shuffle", PYTHON, true),
@@ -123,6 +128,10 @@ pub const CAPABILITIES: &[(Capability, &str, &[RuntimeKind], bool)] = &[
     (Capability::CancelChaos, "--cancel-chaos", PYTHON, false),
     (Capability::CheckObstructionFreedom, "--check-obstruction-freedom", NONE, true),
     (Capability::PropagateChildren, "--propagate-children", NONE, false),
+    (Capability::FaultSpec, "--fault-spec", JVM, false),
+    (Capability::QueueDelayMaxMs, "--queue-delay-max-ms", JVM, false),
+    (Capability::PortIsolation, "--port-isolation", JVM, false),
+    (Capability::ExecutorDescriptors, "--executor-descriptors", JVM, false),
 ];
 
 fn entry(cap: Capability) -> &'static (Capability, &'static str, &'static [RuntimeKind], bool) {
@@ -137,20 +146,61 @@ pub fn runtime_implements(cap: Capability, runtime: RuntimeKind) -> bool {
     entry(cap).2.contains(&runtime)
 }
 
-fn flag_mut(p: &mut PerturbationConfig, cap: Capability) -> &mut bool {
+fn is_enabled(p: &PerturbationConfig, cap: Capability) -> bool {
     match cap {
-        Capability::TzChaos => &mut p.tz_chaos,
-        Capability::LocaleChaos => &mut p.locale_chaos,
-        Capability::FsChaos => &mut p.fs_chaos,
-        Capability::DnsChaos => &mut p.dns_chaos,
-        Capability::SqlRowShuffle => &mut p.sql_row_shuffle,
-        Capability::DetectFsCaseMismatch => &mut p.detect_fs_case_mismatch,
-        Capability::NetRecord => &mut p.net_record,
-        Capability::NetReplay => &mut p.net_replay,
-        Capability::CancelChaos => &mut p.cancel_chaos,
-        Capability::CheckObstructionFreedom => &mut p.check_obstruction_freedom,
-        Capability::PropagateChildren => &mut p.propagate_children,
+        Capability::TzChaos => p.tz_chaos,
+        Capability::LocaleChaos => p.locale_chaos,
+        Capability::FsChaos => p.fs_chaos,
+        Capability::DnsChaos => p.dns_chaos,
+        Capability::SqlRowShuffle => p.sql_row_shuffle,
+        Capability::DetectFsCaseMismatch => p.detect_fs_case_mismatch,
+        Capability::NetRecord => p.net_record,
+        Capability::NetReplay => p.net_replay,
+        Capability::CancelChaos => p.cancel_chaos,
+        Capability::CheckObstructionFreedom => p.check_obstruction_freedom,
+        Capability::PropagateChildren => p.propagate_children,
+        Capability::FaultSpec => !p.fault_specs.is_empty(),
+        Capability::QueueDelayMaxMs => p.queue_delay_max_ms.is_some(),
+        Capability::PortIsolation => false,
+        Capability::ExecutorDescriptors => p.executor_descriptors.is_some(),
     }
+}
+
+fn disable_cap(p: &mut PerturbationConfig, cap: Capability) {
+    match cap {
+        Capability::TzChaos => p.tz_chaos = false,
+        Capability::LocaleChaos => p.locale_chaos = false,
+        Capability::FsChaos => p.fs_chaos = false,
+        Capability::DnsChaos => p.dns_chaos = false,
+        Capability::SqlRowShuffle => p.sql_row_shuffle = false,
+        Capability::DetectFsCaseMismatch => p.detect_fs_case_mismatch = false,
+        Capability::NetRecord => p.net_record = false,
+        Capability::NetReplay => p.net_replay = false,
+        Capability::CancelChaos => p.cancel_chaos = false,
+        Capability::CheckObstructionFreedom => p.check_obstruction_freedom = false,
+        Capability::PropagateChildren => p.propagate_children = false,
+        Capability::FaultSpec => p.fault_specs.clear(),
+        Capability::QueueDelayMaxMs => p.queue_delay_max_ms = None,
+        Capability::PortIsolation => {}
+        Capability::ExecutorDescriptors => p.executor_descriptors = None,
+    }
+}
+
+/// Capabilities explicitly requested via `perturbations` (plus `port_isolation`).
+pub fn requested_perturbations(
+    perturbations: &PerturbationConfig,
+    port_isolation: bool,
+) -> Vec<Capability> {
+    CAPABILITIES
+        .iter()
+        .filter_map(|&(cap, ..)| {
+            let active = match cap {
+                Capability::PortIsolation => port_isolation,
+                _ => is_enabled(perturbations, cap),
+            };
+            active.then_some(cap)
+        })
+        .collect()
 }
 
 fn runtime_list(runtimes: &[RuntimeKind]) -> String {
@@ -158,6 +208,28 @@ fn runtime_list(runtimes: &[RuntimeKind]) -> String {
         return "none yet".to_string();
     }
     runtimes.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+}
+
+fn collect_rejected(
+    perturbations: &mut PerturbationConfig,
+    runtime: RuntimeKind,
+    all_deterministic: bool,
+) -> Vec<String> {
+    let mut rejected = Vec::new();
+    for &(cap, flag, runtimes, in_all_det) in CAPABILITIES {
+        if !is_enabled(perturbations, cap) || runtimes.contains(&runtime) {
+            continue;
+        }
+        if all_deterministic && in_all_det {
+            disable_cap(perturbations, cap);
+        } else {
+            rejected.push(format!(
+                "{flag} is not implemented for the {runtime} runtime (implemented for: {})",
+                runtime_list(runtimes)
+            ));
+        }
+    }
+    rejected
 }
 
 /// Reject perturbation flags `runtime` does not implement.
@@ -171,20 +243,27 @@ pub fn enforce_runtime_capabilities(
     runtime: RuntimeKind,
     all_deterministic: bool,
 ) -> Result<()> {
-    let mut rejected = Vec::new();
-    for &(cap, flag, runtimes, in_all_det) in CAPABILITIES {
-        let enabled = flag_mut(perturbations, cap);
-        if !*enabled || runtimes.contains(&runtime) {
-            continue;
-        }
-        if all_deterministic && in_all_det {
-            *enabled = false;
-        } else {
-            rejected.push(format!(
-                "{flag} is not implemented for the {runtime} runtime (implemented for: {})",
-                runtime_list(runtimes)
-            ));
-        }
+    let rejected = collect_rejected(perturbations, runtime, all_deterministic);
+    if !rejected.is_empty() {
+        bail!("{}", rejected.join("; "));
+    }
+    Ok(())
+}
+
+/// Reject perturbation flags `runtime` does not implement, including `--port-isolation`.
+pub fn enforce_request_capabilities(
+    perturbations: &mut PerturbationConfig,
+    port_isolation: bool,
+    runtime: RuntimeKind,
+    all_deterministic: bool,
+) -> Result<()> {
+    let mut rejected = collect_rejected(perturbations, runtime, all_deterministic);
+    if port_isolation && !runtime_implements(Capability::PortIsolation, runtime) {
+        let (_, flag, runtimes, _) = entry(Capability::PortIsolation);
+        rejected.push(format!(
+            "{flag} is not implemented for the {runtime} runtime (implemented for: {})",
+            runtime_list(runtimes)
+        ));
     }
     if !rejected.is_empty() {
         bail!("{}", rejected.join("; "));
@@ -240,9 +319,15 @@ mod tests {
                 effective_locale(RuntimeKind::Jvm, seed, "", &p),
                 chaos_locale_for_seed(seed)
             );
-            // Python does not implement tz/locale chaos: no silent record of a zone it never used.
-            assert_eq!(effective_timezone(RuntimeKind::Python, seed, "", &p), DEFAULT_TIMEZONE);
-            assert_eq!(effective_locale(RuntimeKind::Python, seed, "", &p), DEFAULT_LOCALE);
+            // Python also implements tz/locale chaos (F-PREEMPT-60).
+            assert_eq!(
+                effective_timezone(RuntimeKind::Python, seed, "", &p),
+                chaos_timezone_for_seed(seed)
+            );
+            assert_eq!(
+                effective_locale(RuntimeKind::Python, seed, "", &p),
+                chaos_locale_for_seed(seed)
+            );
         }
         // A pinned (or recorded, on replay/fork) zone/locale wins over chaos.
         assert_eq!(effective_timezone(RuntimeKind::Jvm, 5, "Asia/Tokyo", &p), "Asia/Tokyo");
@@ -267,12 +352,13 @@ mod tests {
         );
         let mut p = PerturbationConfig {
             tz_chaos: true,
+            locale_chaos: true,
             ..Default::default()
         };
-        let err = enforce_runtime_capabilities(&mut p, RuntimeKind::Python, false).unwrap_err();
-        assert!(err.to_string().contains("--tz-chaos is not implemented for the python runtime"));
+        enforce_runtime_capabilities(&mut p, RuntimeKind::Python, false).unwrap();
+        assert!(p.tz_chaos && p.locale_chaos);
         enforce_runtime_capabilities(&mut p, RuntimeKind::Jvm, false).unwrap();
-        assert!(p.tz_chaos);
+        assert!(p.tz_chaos && p.locale_chaos);
         for runtime in [RuntimeKind::Jvm, RuntimeKind::Python] {
             let mut p = PerturbationConfig {
                 propagate_children: true,
@@ -300,5 +386,44 @@ mod tests {
         // Without --all-deterministic the same flags are explicit and rejected.
         let mut jvm = all_det;
         assert!(enforce_runtime_capabilities(&mut jvm, RuntimeKind::Jvm, false).is_err());
+    }
+
+    #[test]
+    fn jvm_boundary_flags_are_accepted_on_jvm_and_rejected_on_python() {
+        let fault = crate::fault_spec::parse_inline_fault_rule("http:api.example.com=status:503")
+            .expect("parse fault rule");
+        let mut p = PerturbationConfig {
+            fault_specs: vec![fault],
+            queue_delay_max_ms: Some(50),
+            executor_descriptors: Some("executors.json".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            requested_perturbations(&p, true),
+            vec![
+                Capability::FaultSpec,
+                Capability::QueueDelayMaxMs,
+                Capability::PortIsolation,
+                Capability::ExecutorDescriptors,
+            ]
+        );
+
+        enforce_request_capabilities(&mut p, true, RuntimeKind::Jvm, false).unwrap();
+
+        let err = enforce_request_capabilities(&mut p, true, RuntimeKind::Python, false)
+            .unwrap_err()
+            .to_string();
+        for flag in [
+            "--fault-spec",
+            "--queue-delay-max-ms",
+            "--port-isolation",
+            "--executor-descriptors",
+        ] {
+            assert!(
+                err.contains(flag),
+                "expected {flag} rejection for Python, got: {err}"
+            );
+        }
     }
 }

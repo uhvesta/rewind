@@ -324,7 +324,13 @@ impl RunStore {
     }
 
     pub fn write_run_record(&self, run_dir: &Path, record: &RunRecord) -> Result<()> {
-        let json = serde_json::to_string_pretty(record)?;
+        let scrubber = crate::bazel_wrap::SecretScrubber::from_ambient_env();
+        let mut sanitized = record.clone();
+        sanitized.command = scrubber.scrub_argv(&record.command);
+        if let Some(ref mut failure) = sanitized.failure {
+            failure.message = scrubber.scrub(&failure.message);
+        }
+        let json = serde_json::to_string_pretty(&sanitized)?;
         use std::io::Write;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -480,8 +486,8 @@ impl RunStore {
 mod tests {
     use super::*;
     use crate::schema::{
-        PerturbationConfig, RunStatus, RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
-        DEFAULT_VIRTUAL_CPUS,
+        FailureInfo, PerturbationConfig, RunStatus, RuntimeKind, StrategyKind, DEFAULT_LOCALE,
+        DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
     };
     use tempfile::tempdir;
 
@@ -663,5 +669,67 @@ mod tests {
                 .collect();
             assert_eq!(names, vec!["run.json".to_string()]);
         }
+    }
+
+    #[test]
+    fn write_run_record_scrubs_secrets_in_command_and_failure_message() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_owned());
+        let (_, path) = store.allocate_run_dir("scrubrec1").unwrap();
+
+        let mut record = dummy_record("scrubrec1", RunStatus::Fail);
+        record.command = vec![
+            "./gradlew".to_string(),
+            "test".to_string(),
+            "-Daws.secretAccessKey=supersecret123".to_string(),
+            "-Pdb.password=hunter2".to_string(),
+            "--token".to_string(),
+            "my-secret-token".to_string(),
+            "Bearer eyJhbGciOi.payload.sig".to_string(),
+            "-Drewind.seed=42".to_string(),
+        ];
+        record.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "failed invoking -Daws.secretAccessKey=supersecret123 -Pdb.password=hunter2 \
+                      --token my-secret-token with Authorization: Bearer eyJhbGciOi.payload.sig"
+                .to_string(),
+            step: Some(5),
+            thread: None,
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+
+        store.write_run_record(&path, &record).unwrap();
+
+        let raw = fs::read_to_string(path.join("run.json")).unwrap();
+        for secret in [
+            "supersecret123",
+            "hunter2",
+            "my-secret-token",
+            "eyJhbGciOi",
+        ] {
+            assert!(!raw.contains(secret), "run.json leaked {secret}: {raw}");
+        }
+
+        let (loaded, _) = store.read_run_record("scrubrec1").unwrap();
+        assert_eq!(
+            loaded.command,
+            vec![
+                "./gradlew",
+                "test",
+                "-Daws.secretAccessKey=[REDACTED]",
+                "-Pdb.password=[REDACTED]",
+                "--token",
+                "[REDACTED]",
+                "Bearer [REDACTED]",
+                "-Drewind.seed=42",
+            ]
+        );
+        let msg = &loaded.failure.as_ref().unwrap().message;
+        assert!(msg.contains("-Daws.secretAccessKey=[REDACTED]"), "{msg}");
+        assert!(msg.contains("-Pdb.password=[REDACTED]"), "{msg}");
+        assert!(msg.contains("--token [REDACTED]"), "{msg}");
+        assert!(msg.contains("Authorization: [REDACTED]"), "{msg}");
     }
 }

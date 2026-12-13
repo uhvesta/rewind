@@ -56,10 +56,18 @@ def rewind_java_test(
         visibility = ["//visibility:private"],
     )
 
+    effective_no_cache = (seeds > 1) if no_cache == None else no_cache
+    tags = list(kwargs.pop("tags", []))
+    if effective_no_cache:
+        for tag in ("external", "no-cache"):
+            if tag not in tags:
+                tags.append(tag)
+
     sh_test(
         name = name,
         srcs = [":" + runner_name],
         data = [":" + runner_name] + data,
+        tags = tags,
         **kwargs
     )
 
@@ -169,10 +177,18 @@ def rewind_py_test(
         visibility = ["//visibility:private"],
     )
 
+    effective_no_cache = (seeds > 1) if no_cache == None else no_cache
+    tags = list(kwargs.pop("tags", []))
+    if effective_no_cache:
+        for tag in ("external", "no-cache"):
+            if tag not in tags:
+                tags.append(tag)
+
     sh_test(
         name = name,
         srcs = [":" + runner_name],
         data = [":" + runner_name] + data,
+        tags = tags,
         **kwargs
     )
 

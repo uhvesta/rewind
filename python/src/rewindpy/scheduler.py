@@ -1392,7 +1392,9 @@ class RewindScheduler:
         self._reported_lock_cycles: set[tuple[str, ...]] = set()
 
         # Passive data-race & check-then-act detector state
-        self._queue_hb_vcs: dict[int, deque[list[int]]] = {}
+        self._queue_hb_vcs: dict[
+            int, deque[tuple[list[int], dict[tuple[int, int], int]] | list[int]]
+        ] = {}
         self._race_obj_ids: dict[int, str] = {}
         self._race_obj_keepalive: list[Any] = []
         self._race_obj_counter: dict[str, int] = {}
@@ -1430,6 +1432,10 @@ class RewindScheduler:
         self._asyncio_lock_owner: dict[str, tuple[int, int]] = {}
         self._asyncio_hb_res_ids: dict[int, str] = {}
         self._next_asyncio_hb_id: int = 0
+        self._asyncio_future_done_vcs: dict[
+            int, tuple[list[int], dict[tuple[int, int], int]]
+        ] = {}
+        self.had_external_io: bool = False
         self._chaos_cancelled_tasks: set[str] = set()
         self._reported_orphan_tasks: set[str] = set()
         self._tracked_asyncio_loops: dict[int, weakref.ref[Any]] = {}
@@ -1673,6 +1679,8 @@ class RewindScheduler:
         res: str = "",
         detail: str = "",
     ) -> str:
+        if kind == "EXTERNAL_IO":
+            self.had_external_io = True
         if op.startswith("diag."):
             if (op, res) in self._turbo_replayed_diag_res:
                 return loc
@@ -2573,6 +2581,7 @@ class RewindScheduler:
         self._asyncio_sync_vcs.clear()
         self._asyncio_lock_owner.clear()
         self._asyncio_hb_res_ids.clear()
+        self._asyncio_future_done_vcs.clear()
 
     def _should_write_branch_points(self, status: str) -> bool:
         return bool(
@@ -2769,14 +2778,7 @@ class RewindScheduler:
         self._update_concurrency_epoch()
 
     def _update_concurrency_epoch(self) -> None:
-        concurrent = (
-            self.live_thread_count > 1
-            or self._active_asyncio_tasks > 1
-            or (
-                (self.detect_races or self.detect_check_then_act)
-                and self._saw_multiple_asyncio_tasks
-            )
-        )
+        concurrent = self.live_thread_count > 1 or self._active_asyncio_tasks > 1
         if concurrent != self._last_concurrent_epoch:
             self._last_concurrent_epoch = concurrent
             notify = getattr(self._monitor, "on_concurrency_epoch_changed", None)
@@ -2815,6 +2817,24 @@ class RewindScheduler:
                 child_vc = list(caller.vc)
                 self._vc_ensure(child_vc, tid)
                 child_vc[tid] = 1
+                creator_task_num = self._current_asyncio_task_num_locked()
+                if creator_task_num > 0:
+                    creator_actor = (caller.tid, creator_task_num)
+                    creator_actor_vc = self._get_actor_vc_locked(caller, creator_task_num)
+                    self._sync_caller_vc_into_actor_locked(caller, creator_actor, creator_actor_vc)
+                    child_actor_vc = dict(creator_actor_vc)
+                    for (tid_idx, tnum), val in creator_actor_vc.items():
+                        if tnum == 0 and val > 0:
+                            self._vc_ensure(child_vc, tid_idx)
+                            if val > child_vc[tid_idx]:
+                                child_vc[tid_idx] = val
+                    for tid_idx, val in enumerate(child_vc):
+                        if val > 0:
+                            k = (tid_idx, 0)
+                            if val > child_actor_vc.get(k, 0):
+                                child_actor_vc[k] = val
+                    self._actor_vcs[(tid, 0)] = child_actor_vc
+                    creator_actor_vc[creator_actor] = creator_actor_vc.get(creator_actor, 0) + 1
                 self._vc_inc(caller.vc, caller.tid)
             mt = ManagedThread(
                 tid=tid,
@@ -3052,13 +3072,29 @@ class RewindScheduler:
                 else:
                     self._active_tid = None
 
+    def _merge_joined_thread_vc_locked(self, caller: ManagedThread, mt: ManagedThread) -> None:
+        self._merge_vc(caller.vc, mt.exit_vc)
+        target_actor_vc = self._actor_vcs.get((mt.tid, 0))
+        task_num = self._current_asyncio_task_num_locked()
+        if target_actor_vc is not None or task_num > 0:
+            actor_key = (caller.tid, task_num)
+            actor_vc = self._get_actor_vc_locked(caller, task_num)
+            self._sync_caller_vc_into_actor_locked(caller, actor_key, actor_vc)
+            if target_actor_vc is not None:
+                self._merge_actor_vc(actor_vc, target_actor_vc)
+                for (tid_idx, tnum), val in target_actor_vc.items():
+                    if tnum == 0 and val > 0:
+                        self._vc_ensure(caller.vc, tid_idx)
+                        if val > caller.vc[tid_idx]:
+                            caller.vc[tid_idx] = val
+
     def join_thread(self, mt: ManagedThread, timeout: float | None = None, loc: str = "") -> None:
         did_yield = False
         with self._sched_lock:
             caller = self._require_caller_locked()
             if mt.state == "finished":
                 if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
-                    self._merge_vc(caller.vc, mt.exit_vc)
+                    self._merge_joined_thread_vc_locked(caller, mt)
                 if mt.tid != 0:
                     self._joined_tids.add(mt.tid)
                     self._unjoined_finished_tids.discard(mt.tid)
@@ -3104,7 +3140,7 @@ class RewindScheduler:
                     break
             if not timed_out and mt.state == "finished":
                 if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
-                    self._merge_vc(caller.vc, mt.exit_vc)
+                    self._merge_joined_thread_vc_locked(caller, mt)
                 if mt.tid != 0:
                     self._joined_tids.add(mt.tid)
                     self._unjoined_finished_tids.discard(mt.tid)
@@ -4396,6 +4432,7 @@ class RewindScheduler:
 
         if audit_enabled:
             for _proc, cmd, spawn_loc in leaked:
+                self.had_external_io = True
                 self.event_writer.emit(
                     step=self.current_step,
                     t=self.virtual_time_ns,
@@ -4407,6 +4444,7 @@ class RewindScheduler:
                     detail=f"cmd={cmd}",
                 )
             for orphan_pid, parent_pid, orphan_cmd, parent_cmd, spawn_loc in orphans:
+                self.had_external_io = True
                 self.event_writer.emit(
                     step=self.current_step,
                     t=self.virtual_time_ns,
@@ -5824,6 +5862,208 @@ class RewindScheduler:
         if actor_vc.get(actor_key, 0) < min_clk:
             actor_vc[actor_key] = min_clk
 
+    def _snapshot_current_actor_vc_locked(
+        self, caller: ManagedThread
+    ) -> tuple[list[int], dict[tuple[int, int], int]]:
+        task_num = self._current_asyncio_task_num_locked()
+        actor_key = (caller.tid, task_num)
+        actor_vc = self._get_actor_vc_locked(caller, task_num)
+        self._sync_caller_vc_into_actor_locked(caller, actor_key, actor_vc)
+        snap = (list(caller.vc), dict(actor_vc))
+        actor_vc[actor_key] = actor_vc.get(actor_key, 0) + 1
+        self._vc_inc(caller.vc, caller.tid)
+        return snap
+
+    def _merge_actor_vc_snapshot_locked(
+        self,
+        caller: ManagedThread,
+        snap: tuple[list[int], dict[tuple[int, int], int]] | None,
+        *,
+        task_num_override: int | None = None,
+    ) -> None:
+        if not snap:
+            return
+        t_vc, a_vc = snap
+        if t_vc:
+            self._merge_vc(caller.vc, t_vc)
+        task_num = (
+            self._current_asyncio_task_num_locked()
+            if task_num_override is None
+            else task_num_override
+        )
+        actor_key = (caller.tid, task_num)
+        actor_vc = self._get_actor_vc_locked(caller, task_num)
+        self._sync_caller_vc_into_actor_locked(caller, actor_key, actor_vc)
+        if a_vc:
+            self._merge_actor_vc(actor_vc, a_vc)
+            for (tid_idx, tnum), val in a_vc.items():
+                if tnum == 0 and val > 0:
+                    self._vc_ensure(caller.vc, tid_idx)
+                    if val > caller.vc[tid_idx]:
+                        caller.vc[tid_idx] = val
+
+    def hb_snapshot_put(
+        self,
+    ) -> tuple[list[int], dict[tuple[int, int], int]] | None:
+        if (
+            (not self.detect_races and not self.detect_check_then_act)
+            or self._in_turbo_prefix
+            or self._should_bypass_sync()
+        ):
+            return None
+        with self._sched_lock:
+            if self._abort_requested or self._finished or self._in_turbo_prefix:
+                return None
+            caller = self.get_managed_thread()
+            if caller is None:
+                return None
+            return self._snapshot_current_actor_vc_locked(caller)
+
+    def hb_merge_get(self, snap: Any) -> None:
+        if (
+            snap is None
+            or (not self.detect_races and not self.detect_check_then_act)
+            or self._in_turbo_prefix
+            or self._should_bypass_sync()
+        ):
+            return
+        with self._sched_lock:
+            if self._abort_requested or self._finished or self._in_turbo_prefix:
+                return
+            caller = self.get_managed_thread()
+            if caller is None:
+                return
+            if isinstance(snap, list):
+                self._merge_actor_vc_snapshot_locked(caller, (snap, {}))
+            else:
+                self._merge_actor_vc_snapshot_locked(caller, snap)
+
+    def record_asyncio_future_done_vc(self, fut: Any, snap: Any = None) -> None:
+        if (
+            fut is None
+            or (not self.detect_races and not self.detect_check_then_act)
+            or self._in_turbo_prefix
+            or self._should_bypass_sync()
+        ):
+            return
+        with self._sched_lock:
+            if self._abort_requested or self._finished or self._in_turbo_prefix:
+                return
+            if snap is None:
+                caller = self.get_managed_thread()
+                if caller is None:
+                    return
+                snap = self._snapshot_current_actor_vc_locked(caller)
+            fut_id = id(fut)
+            self._asyncio_future_done_vcs[fut_id] = snap
+            try:
+                _orig.orig_weakref_finalize(
+                    fut, self._asyncio_future_done_vcs.pop, fut_id, None
+                )
+            except TypeError:
+                pass
+
+    def on_asyncio_task_completed(self, task: Any) -> None:
+        if (
+            task is None
+            or (not self.detect_races and not self.detect_check_then_act)
+            or self._in_turbo_prefix
+            or self._should_bypass_sync()
+        ):
+            return
+        with self._sched_lock:
+            if self._abort_requested or self._finished or self._in_turbo_prefix:
+                return
+            caller = self.get_managed_thread()
+            if caller is None:
+                return
+            task_num = self._get_or_alloc_asyncio_task_num_locked(task)
+            actor_key = (caller.tid, task_num)
+            actor_vc = self._get_actor_vc_locked(caller, task_num)
+            self._sync_caller_vc_into_actor_locked(caller, actor_key, actor_vc)
+            snap = (list(caller.vc), dict(actor_vc))
+            actor_vc[actor_key] = actor_vc.get(actor_key, 0) + 1
+            task_id = id(task)
+            self._asyncio_future_done_vcs[task_id] = snap
+            try:
+                _orig.orig_weakref_finalize(
+                    task, self._asyncio_future_done_vcs.pop, task_id, None
+                )
+            except TypeError:
+                pass
+
+    def _merge_future_vc_tree_locked(
+        self,
+        caller: ManagedThread,
+        fut: Any,
+        *,
+        task_num_override: int | None = None,
+        seen: set[int] | None = None,
+    ) -> None:
+        if fut is None:
+            return
+        if seen is None:
+            seen = set()
+        fut_id = id(fut)
+        if fut_id in seen:
+            return
+        seen.add(fut_id)
+        snap = self._asyncio_future_done_vcs.get(fut_id)
+        if snap is None:
+            snap = getattr(fut, "_rewind_done_vc", None)
+        if snap is not None:
+            self._merge_actor_vc_snapshot_locked(
+                caller, snap, task_num_override=task_num_override
+            )
+        children = getattr(fut, "_children", None)
+        if children is not None:
+            try:
+                it = iter(children)
+            except TypeError:
+                it = None
+            if it is not None:
+                for child in it:
+                    self._merge_future_vc_tree_locked(
+                        caller,
+                        child,
+                        task_num_override=task_num_override,
+                        seen=seen,
+                    )
+
+    def on_asyncio_task_wakeup_from_future(self, task: Any, fut: Any) -> None:
+        if (
+            task is None
+            or fut is None
+            or (not self.detect_races and not self.detect_check_then_act)
+            or self._in_turbo_prefix
+            or self._should_bypass_sync()
+        ):
+            return
+        with self._sched_lock:
+            if self._abort_requested or self._finished or self._in_turbo_prefix:
+                return
+            caller = self.get_managed_thread()
+            if caller is None:
+                return
+            task_num = self._get_or_alloc_asyncio_task_num_locked(task)
+            self._merge_future_vc_tree_locked(caller, fut, task_num_override=task_num)
+
+    def on_asyncio_future_observed(self, fut: Any) -> None:
+        if (
+            fut is None
+            or (not self.detect_races and not self.detect_check_then_act)
+            or self._in_turbo_prefix
+            or self._should_bypass_sync()
+        ):
+            return
+        with self._sched_lock:
+            if self._abort_requested or self._finished or self._in_turbo_prefix:
+                return
+            caller = self.get_managed_thread()
+            if caller is None:
+                return
+            self._merge_future_vc_tree_locked(caller, fut)
+
     def on_asyncio_lock_acquire(
         self,
         lock_obj: Any,
@@ -5948,9 +6188,6 @@ class RewindScheduler:
             thread_clk = self._vc_get(caller_vc, other_actor[0])
             actor_clk = curr_actor_vc.get(other_actor, 0) if curr_actor_vc is not None else 0
             return prev_clk <= (thread_clk if thread_clk >= actor_clk else actor_clk)
-        if other_actor[0] != caller_tid and prev_tid_clk > 0:
-            if prev_tid_clk <= self._vc_get(caller_vc, other_actor[0]):
-                return True
         if curr_actor_vc is None:
             return False
         return prev_clk <= curr_actor_vc.get(other_actor, 0)
@@ -5975,14 +6212,13 @@ class RewindScheduler:
         ):
             return
         with self._sched_lock:
-            if self._in_turbo_prefix:
+            if self._abort_requested or self._finished or self._in_turbo_prefix:
                 return
             caller = self.get_managed_thread()
             if caller is None:
                 return
             q = self._queue_hb_vcs.setdefault(id(q_obj), deque())
-            q.append(list(caller.vc))
-            self._vc_inc(caller.vc, caller.tid)
+            q.append(self._snapshot_current_actor_vc_locked(caller))
 
     def hb_queue_get(self, q_obj: Any) -> None:
         if (
@@ -5992,15 +6228,18 @@ class RewindScheduler:
         ):
             return
         with self._sched_lock:
-            if self._in_turbo_prefix:
+            if self._abort_requested or self._finished or self._in_turbo_prefix:
                 return
             caller = self.get_managed_thread()
             if caller is None:
                 return
             q = self._queue_hb_vcs.get(id(q_obj))
             if q:
-                put_vc = q.popleft()
-                self._merge_vc(caller.vc, put_vc)
+                put_snap = q.popleft()
+                if isinstance(put_snap, list):
+                    self._merge_actor_vc_snapshot_locked(caller, (put_snap, {}))
+                else:
+                    self._merge_actor_vc_snapshot_locked(caller, put_snap)
 
     def alloc_race_obj_id(self, obj: Any, prefix: str = "obj") -> str:
         with self._sched_lock:
