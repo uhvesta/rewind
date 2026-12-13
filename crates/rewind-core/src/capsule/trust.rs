@@ -1637,6 +1637,7 @@ mod tests {
         fs::create_dir_all(pkg_jar.parent().unwrap()).unwrap();
         fs::write(&pkg_jar, b"jar").unwrap();
         let tools_jar = fx.jdks.join("jdk-17/lib/tools.jar");
+        fs::create_dir_all(tools_jar.parent().unwrap()).unwrap();
         fs::write(&tools_jar, b"jar").unwrap();
         let p = policy(&fx, TrustOptions::default());
         let mut l = launch();
