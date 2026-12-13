@@ -116,6 +116,8 @@ public final class RewindIoReactor {
         volatile Socket stashed;
         volatile RawAccept rawAcceptor;
         volatile int waiters;
+        /** Registered at accept time rather than at a hooked bind: unhooked clients may connect to it. */
+        volatile boolean lazy;
         final BooleanSupplier acceptReady = () -> pendingConnects > 0 || closed || stashed != null;
 
         Listener(int port, ServerSocket server) {
@@ -143,6 +145,12 @@ public final class RewindIoReactor {
         final Map<Socket, Endpoint> endpoints = new IdentityHashMap<>();
         final Map<String, Dir> dirs = new HashMap<>();
         final Map<Integer, Listener> listeners = new HashMap<>();
+        /**
+         * Hooked connects whose model endpoint is not counted through {@link Endpoint#countedListener}: clients
+         * that connected before the target listener was known to the session, and SocketChannel clients (whose
+         * bytes are not accounted until M2). Keyed by target port, values are the clients' "ip:port".
+         */
+        final Map<Integer, java.util.Set<String>> announced = new HashMap<>();
 
         Session(RewindScheduler owner) {
             this.owner = owner;
@@ -153,6 +161,10 @@ public final class RewindIoReactor {
         }
 
         synchronized Listener listener(ServerSocket ss, boolean create) {
+            return listener(ss, create, false);
+        }
+
+        synchronized Listener listener(ServerSocket ss, boolean create, boolean lazy) {
             int port = physicalLocalPort(ss);
             if (port <= 0) {
                 return null;
@@ -166,7 +178,12 @@ public final class RewindIoReactor {
             }
             if (l == null && create) {
                 l = new Listener(port, ss);
+                l.lazy = lazy;
                 listeners.put(port, l);
+                java.util.Set<String> early = announced.get(port);
+                if (early != null && !early.isEmpty()) {
+                    l.connectDelta(early.size());
+                }
             }
             return l;
         }
@@ -293,6 +310,7 @@ public final class RewindIoReactor {
         }
         Listener l = s.listenerForPort(physicalRemotePort(sock));
         if (l == null) {
+            announce(s, la(sock.getLocalAddress(), sock.getLocalPort()), physicalRemotePort(sock));
             return;
         }
         synchronized (s) {
@@ -302,6 +320,59 @@ public final class RewindIoReactor {
         }
         l.connectDelta(1);
         signal(sched, l, l.waiters);
+    }
+
+    private static String la(InetAddress a, int port) {
+        return a == null || port <= 0 ? null : a.getHostAddress() + ":" + port;
+    }
+
+    /** Records a hooked connect the model does not count via an endpoint; feeds the listener's pendingConnects. */
+    private static void announce(Session s, String client, int targetPort) {
+        if (client == null || targetPort <= 0) {
+            return;
+        }
+        Listener l;
+        synchronized (s) {
+            java.util.Set<String> set = s.announced.get(targetPort);
+            if (set == null) {
+                set = new java.util.HashSet<>();
+                s.announced.put(targetPort, set);
+            }
+            if (!set.add(client)) {
+                return;
+            }
+            l = s.listenerForPort(targetPort);
+        }
+        if (l != null) {
+            l.connectDelta(1);
+            signal(s.owner, l, l.waiters);
+        }
+    }
+
+    /**
+     * SocketChannel connect hook (blocking connect, or a non-blocking connect that completed at once). The
+     * channel's bytes are not accounted in M1, so both directions stay untracked; the connection is only
+     * announced to the target listener so that a cooperative accept takes it without a deadlock-time probe.
+     */
+    public static void onChannelConnected(java.nio.channels.SocketChannel ch) {
+        RewindScheduler sched = activeScheduler();
+        if (sched == null || ch == null || !ch.isConnected()) {
+            return;
+        }
+        try {
+            java.net.SocketAddress local = ch.getLocalAddress();
+            java.net.SocketAddress remote = ch.getRemoteAddress();
+            if (!(local instanceof java.net.InetSocketAddress) || !(remote instanceof java.net.InetSocketAddress)) {
+                return;
+            }
+            java.net.InetSocketAddress li = (java.net.InetSocketAddress) local;
+            java.net.InetSocketAddress ri = (java.net.InetSocketAddress) remote;
+            if (ri.getAddress() == null || !(ri.getAddress().isLoopbackAddress() || ri.getAddress().equals(li.getAddress()))) {
+                return;
+            }
+            announce(sessionFor(sched), la(li.getAddress(), li.getPort()), ri.getPort());
+        } catch (IOException ignored) {
+        }
     }
 
     /** Bind hook: a ServerSocket of this session started listening. */
@@ -314,6 +385,16 @@ public final class RewindIoReactor {
     }
 
     private static void onAccepted(Session s, Listener l, Socket sock) {
+        if (l != null && sock != null) {
+            boolean wasAnnounced;
+            synchronized (s) {
+                java.util.Set<String> set = s.announced.get(l.port);
+                wasAnnounced = set != null && set.remove(la(sock.getInetAddress(), physicalRemotePort(sock)));
+            }
+            if (wasAnnounced) {
+                l.connectDelta(-1);
+            }
+        }
         Endpoint ep = register(s, sock, false);
         if (ep == null || l == null) {
             return;
@@ -689,7 +770,7 @@ public final class RewindIoReactor {
                 }
                 return sock;
             }
-            Listener l = s.listener(ss, true);
+            Listener l = s.listener(ss, true, true);
             if (l == null) {
                 return raw.accept();
             }
@@ -742,7 +823,9 @@ public final class RewindIoReactor {
                     ready.add(k);
                 }
             }
-            if (!ready.isEmpty() || System.nanoTime() >= deadline) {
+            // A fully hooked world needs one non-sleeping pass; the bounded wall wait (bytes or a connection
+            // still in flight) is only worth paying when some key has a peer the hooks did not see.
+            if (!ready.isEmpty() || System.nanoTime() >= deadline || !anySuspect(keys)) {
                 return ready;
             }
             try {
@@ -752,6 +835,19 @@ public final class RewindIoReactor {
                 return ready;
             }
         }
+    }
+
+    private static boolean anySuspect(List<Object> keys) {
+        for (int i = 0; i < keys.size(); i++) {
+            Object k = keys.get(i);
+            if (k instanceof Listener && ((Listener) k).lazy) {
+                return true;
+            }
+            if (k instanceof Dir && (((Dir) k).writerEp == null || ((Dir) k).readerEp == null)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean probeOnce(Object key) {

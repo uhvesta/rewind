@@ -349,6 +349,21 @@ public class CooperativeSocketTest {
             + "    cli.join();\n"
             + "    check();\n"
             + "  }\n"
+            // k. hooked SocketChannel connect, then cooperative ServerSocket.accept in the same thread
+            + "  public static void channelConnectThenAccept(ServerSocket external) throws Exception {\n"
+            + "    ServerSocket ss = external != null ? external : new ServerSocket(0, 50, lo());\n"
+            + "    try (java.nio.channels.SocketChannel ch = java.nio.channels.SocketChannel.open()) {\n"
+            + "      ch.connect(new InetSocketAddress(lo(), ss.getLocalPort()));\n"
+            + "      try (Socket s = ss.accept()) {\n"
+            + "        if (!s.isConnected()) throw new AssertionError(\"not connected\");\n"
+            + "      }\n"
+            + "    } finally {\n"
+            + "      if (external == null) ss.close();\n"
+            + "    }\n"
+            + "  }\n"
+            + "  public static void channelConnectThenAcceptOwn() throws Exception {\n"
+            + "    channelConnectThenAccept(null);\n"
+            + "  }\n"
             // j. untracked peer that never answers: the run must end promptly with an honest failure
             + "  public static void untrackedSilentPeer(int port) throws Exception {\n"
             + "    srvErr = null;\n"
@@ -690,6 +705,42 @@ public class CooperativeSocketTest {
                 assertEquals("pass", single.status, () -> "seed " + s + ": " + describe(single));
                 assertEquals("pass", multi.status, () -> "busy seed " + s + ": " + describe(multi));
             }
+        }
+    }
+
+    private static long probeEvents(Path runDir) throws IOException {
+        return EventLog.readAll(runDir.resolve("events.jsonl")).stream()
+                .filter(e -> "io.probe_ready".equals(e.op))
+                .count();
+    }
+
+    @Test
+    void hookedChannelConnectIsAcceptedWithoutReadinessProbe(@TempDir Path dir) throws Throwable {
+        Path own = dir.resolve("chan-own");
+        SessionConfig ownCfg = newConfig(own, 11L);
+        SessionResult ownRes = runTarget(ownCfg, "channelConnectThenAcceptOwn");
+        assertEquals("pass", ownRes.status, () -> describe(ownRes));
+        assertEquals(0L, probeEvents(own), "hooked connect must feed the listener model");
+        SessionResult replay = runTarget(replayConfig(dir.resolve("chan-own-replay"), ownCfg, own),
+                "channelConnectThenAcceptOwn");
+        assertEquals("pass", replay.status, () -> "replay: " + describe(replay));
+        assertEquals(ownRes.eventHash, replay.eventHash);
+
+        // Listener created outside the session and outside instrumented code (known to the reactor only at accept).
+        try (ServerSocket ss = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            Path ext = dir.resolve("chan-ext");
+            try (TransformingDirClassLoader loader = newLoader()) {
+                Class<?> cls = loadTarget(loader);
+                SessionResult res = runSession(newConfig(ext, 12L), () -> {
+                    try {
+                        cls.getMethod("channelConnectThenAccept", ServerSocket.class).invoke(null, ss);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+                assertEquals("pass", res.status, () -> describe(res));
+            }
+            assertEquals(0L, probeEvents(ext), "early hooked connect must be counted when the listener appears");
         }
     }
 

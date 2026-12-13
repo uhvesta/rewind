@@ -3350,7 +3350,11 @@ public final class RewindHooks {
             String sourceFile,
             int line) throws java.io.IOException {
         SocketAddress target = prepareSocketConnect(null, endpoint, sourceFile, line);
-        return channel.connect(target);
+        boolean connected = channel.connect(target);
+        if (connected) {
+            RewindIoReactor.onChannelConnected(channel);
+        }
+        return connected;
     }
 
     public static java.nio.channels.SocketChannel serverSocketChannelAccept(
