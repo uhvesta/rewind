@@ -1147,6 +1147,31 @@ def write_probe_outcome(path: str | Path, outcome: ProbeOutcome, *, slot_index: 
         os.close(fd)
 
 
+def invalidate_probe_outcome(path: str | Path, *, slot_index: int = 0) -> None:
+    """Zero the 96-byte slot so it decodes as "no result" until a new attempt publishes one.
+
+    A zero slot has no ``RWPO0001`` magic: ``read_probe_outcome`` raises and the Rust reader
+    (``ProbeOutcome::read_from_slot``) errors and falls back to ``.worker_result.json``.
+    A missing file or a file that does not reach the slot already holds no result for it.
+    """
+    if slot_index < 0:
+        raise ValueError(f"slot_index must be >= 0, got {slot_index}")
+    offset = slot_index * PROBE_OUTCOME_SIZE
+    try:
+        fd = _orig.orig_os_open(os.fspath(path), os.O_RDWR)
+    except FileNotFoundError:
+        return
+    try:
+        if _orig.orig_os_fstat(fd).st_size < offset + PROBE_OUTCOME_SIZE:
+            return
+        os.lseek(fd, offset, os.SEEK_SET)
+        view = memoryview(bytes(PROBE_OUTCOME_SIZE))
+        while view:
+            view = view[_orig.orig_os_write(fd, view):]
+    finally:
+        os.close(fd)
+
+
 def read_probe_outcome(path: str | Path, *, slot_index: int = 0) -> ProbeOutcome:
     """Read and unpack a 96-byte ProbeOutcome record at slot_index via mmap."""
     if slot_index < 0:

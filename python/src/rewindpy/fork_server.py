@@ -26,6 +26,7 @@ from .protocol import (
     ProbeOutcome,
     WorkerConfig,
     WorkerResult,
+    invalidate_probe_outcome,
     read_probe_outcome,
     read_worker_config,
     write_probe_outcome,
@@ -200,8 +201,135 @@ def _parse_run_request(raw: dict[str, Any]) -> tuple[Path, WorkerConfig, dict[st
     return cfg_path, read_worker_config(cfg_path), extra_env
 
 
+def _attempt_slot(cfg: WorkerConfig, extra_env: dict[str, str] | None = None) -> tuple[Path, int] | None:
+    """The probe-outcome slot an attempt for cfg may publish to (config or REWIND_PROBE_OUTCOME_PATH)."""
+    raw = cfg.probe_outcome_path
+    if raw is None and extra_env:
+        env_path = extra_env.get("REWIND_PROBE_OUTCOME_PATH", "").strip()
+        raw = Path(env_path) if env_path else None
+    return (Path(raw), cfg.probe_outcome_slot) if raw is not None else None
+
+
+def _invalidate_attempt_outputs(cfg: WorkerConfig, extra_env: dict[str, str] | None = None) -> None:
+    """Before launching an attempt, destroy every result a previous attempt could have left behind.
+
+    After this, a .worker_result.json or probe slot found for cfg can only come from the new attempt.
+    """
+    result_path = cfg.run_dir / ".worker_result.json"
+    for stale in (result_path, result_path.with_suffix(".json.tmp")):
+        try:
+            _orig.orig_os_unlink(stale)
+        except FileNotFoundError:
+            pass
+    slot = _attempt_slot(cfg, extra_env)
+    if slot is not None:
+        invalidate_probe_outcome(slot[0], slot_index=slot[1])
+
+
+def _publish_attempt_error(cfg: WorkerConfig, slot: tuple[Path, int] | None, kind: str, message: str) -> dict[str, Any]:
+    err_res = WorkerResult(
+        status="error",
+        exit_code=1,
+        steps=0,
+        virtual_time_ns=0,
+        event_count=0,
+        event_hash="sha256:" + "0" * 64,
+        failure=FailureInfo(kind=kind, message=message),
+    )
+    write_worker_result(cfg.run_dir / ".worker_result.json", err_res)
+    if slot is not None:
+        try:
+            write_probe_outcome(
+                slot[0],
+                ProbeOutcome.from_worker_result(err_res, has_json_fallback=True),
+                slot_index=slot[1],
+            )
+        except Exception:
+            pass
+    return err_res.to_dict()
+
+
+def _describe_exit(wait_status: int | None, returncode: int | None = None) -> tuple[int | None, str]:
+    """Return (exit_code or None if not a normal exit, description) for a waitpid status or Popen returncode."""
+    sig: int | None = None
+    code: int | None = None
+    if returncode is not None:
+        if returncode < 0:
+            sig = -returncode
+        else:
+            code = returncode
+    elif wait_status is None or wait_status < 0:
+        return None, "has an unknown exit status"
+    elif os.WIFSIGNALED(wait_status):
+        sig = os.WTERMSIG(wait_status)
+    elif os.WIFEXITED(wait_status):
+        code = os.WEXITSTATUS(wait_status)
+    else:
+        return None, f"has wait status {wait_status}"
+    if sig is not None:
+        try:
+            name = signal.Signals(sig).name
+        except ValueError:
+            name = f"signal {sig}"
+        return None, f"was killed by {name} ({sig})"
+    assert code is not None
+    hint = " (Rewind process watchdog: wall-clock timeout or parent death)" if code == 137 else ""
+    return code, f"exited with code {code}{hint}"
+
+
+def _reconcile_attempt_result(
+    cfg: WorkerConfig,
+    describe: str,
+    wait_status: int | None,
+    *,
+    returncode: int | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Return the result this attempt earned, checked against how the attempt actually ended.
+
+    Must only be called for an attempt launched after _invalidate_attempt_outputs(cfg). A published
+    result whose exitCode disagrees with the reaped exit (signal, or another exit code) is replaced
+    by an explicit error stating both facts; a missing or unreadable result becomes a crash error.
+    """
+    slot = _attempt_slot(cfg, extra_env)
+    exit_code, how = _describe_exit(wait_status, returncode)
+    published: dict[str, Any] | None = None
+    result_path = cfg.run_dir / ".worker_result.json"
+    if result_path.is_file():
+        try:
+            parsed = json.loads(result_path.read_text(encoding="utf-8"))
+            published = parsed if isinstance(parsed, dict) else None
+        except Exception:
+            published = None
+    elif slot is not None:
+        try:
+            published = read_probe_outcome(slot[0], slot_index=slot[1]).to_worker_result().to_dict()
+        except Exception:
+            published = None
+    if published is None:
+        return _publish_attempt_error(
+            cfg, slot, "exception", f"{describe} {how} without writing a readable .worker_result.json"
+        )
+    try:
+        claimed = int(published.get("exitCode"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        claimed = None
+    if exit_code is None or claimed is None or (claimed & 0xFF) != exit_code:
+        return _publish_attempt_error(
+            cfg,
+            slot,
+            "exception",
+            f"{describe} published status={published.get('status')!r} exitCode={claimed} but {how}; "
+            "the published result is not trusted",
+        )
+    return published
+
+
 def _read_or_write_crash_result(cfg: WorkerConfig, message: str) -> dict[str, Any]:
-    """Load .worker_result.json or ProbeOutcome slot if present, or write/return a synthetic crash error result."""
+    """Child-side only: keep this attempt's result if it published one, else write a crash error result.
+
+    Parents never call this; they reap the child and use _reconcile_attempt_result.
+    """
     result_path = cfg.run_dir / ".worker_result.json"
     if result_path.is_file():
         return json.loads(result_path.read_text(encoding="utf-8"))
@@ -292,6 +420,7 @@ def _execute_forked(
     sys.stderr.flush()
     if out_stream is not sys.stdout:
         out_stream.flush()
+    _invalidate_attempt_outputs(cfg, extra_env)
 
     was_patched = is_patched()
     if was_patched:
@@ -402,9 +531,8 @@ def _execute_forked(
             except ChildProcessError:
                 break
 
-    result_dict = _read_or_write_crash_result(
-        eff_cfg,
-        f"Forked worker pid={pid} exited unexpectedly (wait_status={wait_status}) without writing .worker_result.json",
+    result_dict = _reconcile_attempt_result(
+        eff_cfg, f"Forked worker pid={pid}", wait_status if reaped else None, extra_env=extra_env
     )
     return _build_run_response("fork", eff_cfg, pid, result_dict)
 
@@ -464,6 +592,7 @@ def _execute_subprocess(
     sub_env.setdefault("REWIND_PARENT_PID", str(os.getpid()))
     sub_env["REWIND_STDIN_SENTINEL"] = "0"
     cwd = str((cfg.project_root or default_root).resolve())
+    _invalidate_attempt_outputs(cfg, extra_env)
 
     with (
         _orig.orig_builtins_open(cfg.run_dir / "worker.stdout.log", "w", encoding="utf-8") as log_out,
@@ -479,9 +608,8 @@ def _execute_subprocess(
         )
         rc = proc.wait()
 
-    result_dict = _read_or_write_crash_result(
-        cfg,
-        f"Subprocess worker pid={proc.pid} exited with code {rc} without writing .worker_result.json",
+    result_dict = _reconcile_attempt_result(
+        cfg, f"Subprocess worker pid={proc.pid}", None, returncode=rc, extra_env=extra_env
     )
     return _build_run_response("subprocess_fallback", cfg, proc.pid, result_dict)
 
@@ -813,6 +941,8 @@ def _execute_checkpoint_mid_exec(
     sys.stderr.flush()
     if out_stream is not sys.stdout:
         out_stream.flush()
+    for p_cfg in probe_configs:
+        _invalidate_attempt_outputs(p_cfg, extra_env)
 
     r_fd, w_fd = os.pipe()
     was_patched = is_patched()
@@ -951,9 +1081,8 @@ def _execute_checkpoint_mid_exec(
                             break
                         except InterruptedError:
                             continue
-                    p_res = _read_or_write_crash_result(
-                        p_cfg,
-                        f"Mid-exec forked probe pid={p_pid} exited (wait_status={p_wait_status}) without result",
+                    p_res = _reconcile_attempt_result(
+                        p_cfg, f"Mid-exec forked probe pid={p_pid}", p_wait_status, extra_env=extra_env
                     )
                     mid_exec_results.append(_build_run_response("fork", p_cfg, p_pid, p_res))
 

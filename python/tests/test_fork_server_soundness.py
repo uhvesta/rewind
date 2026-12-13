@@ -1,0 +1,152 @@
+"""Soundness of the warm fork server (F-PY-07): it must never return a result it did not earn."""
+
+import io
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+
+import pytest
+
+from rewindpy import fork_server, patch
+from rewindpy.protocol import read_probe_outcome
+
+posix_fork = pytest.mark.skipif(os.name != "posix" or not hasattr(os, "fork"), reason="requires POSIX os.fork")
+
+TARGETS = """
+import os, random, signal, sys
+
+def test_ok():
+    assert 1 + 1 == 2
+
+def test_exit3():
+    os._exit(3)
+
+def test_sigkill():
+    os.kill(os.getpid(), signal.SIGKILL)
+"""
+
+
+@pytest.fixture(autouse=True)
+def restore_patches(monkeypatch):
+    monkeypatch.setenv("REWIND_WALL_TIMEOUT_MS", "20000")
+    monkeypatch.delenv("REWIND_PROBE_OUTCOME_PATH", raising=False)
+    installed = patch._PATCHED
+    patch.uninstall_patches()
+    try:
+        yield
+    finally:
+        patch.uninstall_patches()
+        if installed:
+            patch.install_patches()
+        _assert_no_children()
+
+
+def _assert_no_children() -> None:
+    """Every child the server forked or spawned has been reaped."""
+    if os.name != "posix":
+        return
+    try:
+        pid, _ = os.waitpid(-1, os.WNOHANG)
+    except ChildProcessError:
+        return
+    pytest.fail(f"a child process was left behind (waitpid(-1, WNOHANG) -> pid {pid})")
+
+
+@pytest.fixture
+def proj(tmp_path):
+    (tmp_path / "tgt_fork_soundness.py").write_text(TARGETS, encoding="utf-8")
+    return tmp_path
+
+
+def _cfg(proj: Path, run_dir: Path, name: str, seed: int = 1, **extra) -> dict:
+    cfg = {
+        "runId": f"r-{name}-{seed}",
+        "runDir": str(run_dir),
+        "mode": "run",
+        "strategy": "pct",
+        "seed": seed,
+        "target": f"{proj / 'tgt_fork_soundness.py'}::{name}",
+        "targetKind": "pytest",
+        "projectRoot": str(proj),
+    }
+    cfg.update(extra)
+    return cfg
+
+
+def _serve(proj: Path, reqs: list[dict], *, allow_fork: bool = True) -> list[dict]:
+    lines = "".join(json.dumps(r) + "\n" for r in [*reqs, {"op": "shutdown"}])
+    out = io.StringIO()
+    assert fork_server.serve(stdin=io.StringIO(lines), stdout=out, project_root=proj, allow_fork=allow_fork) == 0
+    resps = [json.loads(ln) for ln in out.getvalue().splitlines() if ln.strip()]
+    assert resps[-1]["type"] == "shutdown"
+    return resps[:-1]
+
+
+# F01: a stale result from an earlier attempt is never returned after a crash.
+
+
+@posix_fork
+def test_f01_stale_json_pass_not_returned_after_crash(proj):
+    run_dir = proj / "run"
+    first, second = _serve(
+        proj,
+        [
+            {"type": "run", "config": _cfg(proj, run_dir, "test_ok")},
+            {"type": "run", "config": _cfg(proj, run_dir, "test_exit3", seed=2)},
+        ],
+    )
+    assert first["status"] == "pass"
+    assert second["status"] == "error"
+    assert "exited with code 3" in second["failure"]["message"]
+    on_disk = json.loads((run_dir / ".worker_result.json").read_text(encoding="utf-8"))
+    assert on_disk["status"] == "error"
+
+
+@posix_fork
+def test_f01_stale_probe_slot_pass_not_returned_after_crash(proj):
+    slot = proj / "slots.bin"
+    first, second = _serve(
+        proj,
+        [
+            {"op": "fork_at_step", "config": _cfg(proj, proj / "a", "test_ok"), "checkpointStep": 0,
+             "probeOutcomePath": str(slot), "probeOutcomeSlot": 0},
+            {"op": "fork_at_step", "config": _cfg(proj, proj / "b", "test_sigkill", seed=2), "checkpointStep": 0,
+             "probeOutcomePath": str(slot), "probeOutcomeSlot": 0},
+        ],
+    )
+    assert first["probes"][0]["status"] == "pass"
+    assert second["probes"][0]["status"] == "error"
+    assert "SIGKILL" in second["probes"][0]["failure"]["message"]
+    assert read_probe_outcome(slot, slot_index=0).status == "error"
+
+
+def test_f01_subprocess_stale_pass_not_returned_after_crash(proj):
+    run_dir = proj / "sub"
+    (first,) = _serve(proj, [{"type": "run", "config": _cfg(proj, run_dir, "test_ok")}])
+    assert first["status"] == "pass"
+    cfg_path, cfg, extra_env = fork_server._parse_run_request({"config": _cfg(proj, run_dir, "test_exit3", seed=2)})
+    resp = fork_server._execute_subprocess(cfg_path, cfg, extra_env, proj)
+    assert resp["mode"] == "subprocess_fallback"
+    assert resp["status"] == "error"
+    assert "exited with code 3" in resp["failure"]["message"]
+
+
+@posix_fork
+def test_f01_published_pass_then_signal_death_is_an_error(proj, monkeypatch):
+    real = fork_server.execute_worker_config
+
+    def publish_then_die(cfg, write_result=True):
+        res = real(cfg, write_result=write_result)
+        os.kill(os.getpid(), signal.SIGKILL)
+        return res
+
+    monkeypatch.setattr(fork_server, "execute_worker_config", publish_then_die)
+    run_dir = proj / "pd"
+    (resp,) = _serve(proj, [{"type": "run", "config": _cfg(proj, run_dir, "test_ok")}])
+    assert resp["mode"] == "fork"
+    assert resp["status"] == "error"
+    msg = resp["failure"]["message"]
+    assert "status='pass'" in msg and "SIGKILL" in msg
+    assert json.loads((run_dir / ".worker_result.json").read_text(encoding="utf-8"))["status"] == "error"
