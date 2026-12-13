@@ -12,8 +12,10 @@ import java.lang.instrument.ClassFileTransformer;
 import java.security.ProtectionDomain;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -22,8 +24,11 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p>Emits pure record-only {@code INVOKESTATIC} hooks into
  * {@code dev/rewind/rt/RewindSyncSketchRecorder} using {@link ClassWriter#COMPUTE_MAXS}
- * without adding local variables, labels, or branches so {@code StackMapTable} stays intact
- * and program semantics are never altered.
+ * without adding branches, so the existing {@code StackMapTable} stays valid and program semantics are
+ * never altered. Observation only: acquisitions are recorded after the operation succeeded, releases
+ * before it runs; arguments that must be inspected below the top of the stack are spilled to locals
+ * above the method's {@code max_locals} (never live across a frame); synchronized / task methods get one
+ * rethrowing catch-all handler (with its own full frame) to record exceptional exits.
  *
  * <p>Completely decoupled from {@link RewindClassTransformer} and lazily loads
  * {@link ExecutorDescriptorRegistry} only when custom or third-party async APIs are seen.
@@ -157,8 +162,10 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
         IN_TRANSFORM.set(Boolean.TRUE);
         try {
             ClassReader cr = new ClassReader(classfileBuffer);
+            Map<String, Integer> maxLocals = (hasCustomExecutorsConfigured()
+                    || constantPoolMentions(cr, SPILL_TRIGGER_NAMES)) ? collectMaxLocals(cr) : null;
             ClassWriter cw = new ClassWriter(cr, ClassWriter.COMPUTE_MAXS);
-            SketchClassVisitor cv = new SketchClassVisitor(cw, loader);
+            SketchClassVisitor cv = new SketchClassVisitor(cw, loader, maxLocals);
             cr.accept(cv, 0);
             return cv.modified ? cw.toByteArray() : null;
         } catch (Throwable ignored) {
@@ -166,6 +173,71 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
         } finally {
             IN_TRANSFORM.set(Boolean.FALSE);
         }
+    }
+
+    /**
+     * Method names whose call sites may need their arguments spilled to fresh locals (timed {@code tryLock}; a task
+     * argument that is neither last nor first of two, e.g. {@code schedule(task, delay, unit)}). Only classes whose
+     * constant pool mentions one of them pay for the {@code max_locals} pre-pass.
+     */
+    private static final byte[][] SPILL_TRIGGER_NAMES = spillTriggerNames();
+
+    private static byte[][] spillTriggerNames() {
+        Set<String> names = new HashSet<String>(JDK_EXECUTOR_SUBMIT_METHODS);
+        names.addAll(THIRD_PARTY_DESCRIPTOR_METHODS);
+        // Very common names that only match vert.x callbacks (never a SUBMIT rule) would make most classes pay.
+        names.remove("map");
+        names.remove("compose");
+        names.add("tryLock");
+        byte[][] out = new byte[names.size()][];
+        int i = 0;
+        for (String n : names) {
+            out[i++] = n.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        }
+        return out;
+    }
+
+    /** True when a CONSTANT_Utf8 entry of the class equals one of {@code names} (ASCII). */
+    static boolean constantPoolMentions(ClassReader cr, byte[][] names) {
+        int count = cr.getItemCount();
+        for (int i = 1; i < count; i++) {
+            int off = cr.getItem(i);
+            if (off <= 0 || cr.readByte(off - 1) != 1) {
+                continue;
+            }
+            int len = cr.readUnsignedShort(off);
+            for (byte[] name : names) {
+                if (name.length != len) {
+                    continue;
+                }
+                int k = 0;
+                while (k < len && cr.readByte(off + 2 + k) == (name[k] & 0xFF)) {
+                    k++;
+                }
+                if (k == len) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** {@code name + descriptor -> max_locals} of every method with code, read from the class file. */
+    static Map<String, Integer> collectMaxLocals(ClassReader cr) {
+        final Map<String, Integer> out = new HashMap<String, Integer>();
+        cr.accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(
+                    int access, final String name, final String descriptor, String signature, String[] exceptions) {
+                return new MethodVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visitMaxs(int maxStack, int maxLocals) {
+                        out.put(name + descriptor, Integer.valueOf(maxLocals));
+                    }
+                };
+            }
+        }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        return out;
     }
 
     private static boolean hasCustomExecutorsConfigured() {
@@ -190,11 +262,13 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
         private Boolean cachedRunnable;
         private Boolean cachedCallable;
         private Boolean cachedSupplier;
+        private final Map<String, Integer> maxLocals;
         boolean modified = false;
 
-        SketchClassVisitor(ClassVisitor cv, ClassLoader loader) {
+        SketchClassVisitor(ClassVisitor cv, ClassLoader loader, Map<String, Integer> maxLocals) {
             super(Opcodes.ASM9, cv);
             this.loader = loader;
+            this.maxLocals = maxLocals;
         }
 
         ExecutorDescriptorRegistry getDescriptorRegistryLazy() {
@@ -234,7 +308,8 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
             this.className = name != null ? name : "";
             this.superName = superName;
             this.isInterface = (access & Opcodes.ACC_INTERFACE) != 0;
-            RewindTypeFilter.cacheTypeInfo(name, superName, interfaces, this.isInterface);
+            // A1:SK-03: metadata of the class being defined belongs to its defining loader's cache.
+            RewindTypeFilter.cacheTypeInfo(loader, name, superName, interfaces, this.isInterface);
             super.visit(version, access, name, signature, superName, interfaces);
         }
 
@@ -268,6 +343,7 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
             boolean isStatic = (access & Opcodes.ACC_STATIC) != 0;
             boolean hookSynchronized = !isInit && !isClinit && (access & Opcodes.ACC_SYNCHRONIZED) != 0;
             boolean hookTask = !isStatic && !isInit && !isClinit && isTaskEntryMethod(name, descriptor);
+            Integer ml = maxLocals != null ? maxLocals.get(name + descriptor) : null;
 
             return new SketchMethodVisitor(
                     mv,
@@ -279,7 +355,8 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
                     isStatic,
                     hookSynchronized,
                     hookTask,
-                    loader
+                    loader,
+                    ml != null ? ml.intValue() : -1
             );
         }
 
@@ -345,6 +422,11 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
         private final boolean hookSynchronized;
         private final boolean hookTask;
         private final ClassLoader loader;
+        /** First local slot above the method's own {@code max_locals} (spill area), or -1 when unknown. */
+        private final int firstFreeLocal;
+        /** Start of the catch-all range that records exits of synchronized / task methods (A1:SK-02). */
+        private final Label bodyStart = new Label();
+        private boolean slot0Written = false;
 
         private int currentLine = 0;
 
@@ -358,7 +440,8 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
                 boolean isStatic,
                 boolean hookSynchronized,
                 boolean hookTask,
-                ClassLoader loader
+                ClassLoader loader,
+                int firstFreeLocal
         ) {
             super(Opcodes.ASM9, mv);
             this.ownerVisitor = ownerVisitor;
@@ -370,6 +453,7 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
             this.hookSynchronized = hookSynchronized;
             this.hookTask = hookTask;
             this.loader = loader;
+            this.firstFreeLocal = firstFreeLocal;
         }
 
         private String entryLoc() {
@@ -405,16 +489,79 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
                 mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORDER, "onMonitorEnter", HOOK_DESC, false);
                 ownerVisitor.modified = true;
             }
+            if (hookSynchronized || hookTask) {
+                mv.visitLabel(bodyStart);
+            }
+        }
+
+        @Override
+        public void visitVarInsn(int opcode, int var) {
+            if (var == 0 && opcode >= Opcodes.ISTORE && opcode <= Opcodes.ASTORE) {
+                slot0Written = true;
+            }
+            super.visitVarInsn(opcode, var);
+        }
+
+        @Override
+        public void visitIincInsn(int var, int increment) {
+            if (var == 0) {
+                slot0Written = true;
+            }
+            super.visitIincInsn(var, increment);
+        }
+
+        /**
+         * A1:SK-02: exits of synchronized / task methods by ANY exception (thrown here or by a callee) are recorded
+         * by a catch-all handler that runs the exit hooks and rethrows the same Throwable; it is the last entry of
+         * the exception table, so the method's own handlers still see their exceptions first. Normal exits are
+         * recorded before each return opcode.
+         */
+        @Override
+        public void visitMaxs(int maxStack, int maxLocals) {
+            if (hookSynchronized || hookTask) {
+                if (!isStatic && slot0Written) {
+                    // The handler frame needs `this` in slot 0; leave the whole class untransformed.
+                    throw new IllegalStateException("sketch: slot 0 reassigned in " + className + "." + methodName);
+                }
+                Label bodyEnd = new Label();
+                Label handler = new Label();
+                mv.visitLabel(bodyEnd);
+                mv.visitTryCatchBlock(bodyStart, bodyEnd, handler, null);
+                mv.visitLabel(handler);
+                if (classVersion >= Opcodes.V1_6) {
+                    Object[] locals = isStatic ? new Object[0] : new Object[]{className};
+                    mv.visitFrame(Opcodes.F_FULL, locals.length, locals, 1, new Object[]{"java/lang/Throwable"});
+                }
+                emitExitHooks(entryLoc());
+                mv.visitInsn(Opcodes.ATHROW);
+            }
+            super.visitMaxs(maxStack, maxLocals);
+        }
+
+        private void emitExitHooks(String loc) {
+            if (hookSynchronized) {
+                pushSynchronizedMonitor();
+                mv.visitLdcInsn(loc);
+                mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORDER, "onMonitorExit", HOOK_DESC, false);
+                ownerVisitor.modified = true;
+            }
+            if (hookTask) {
+                mv.visitVarInsn(Opcodes.ALOAD, 0);
+                mv.visitLdcInsn(loc);
+                mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORDER, "onTaskExit", HOOK_DESC, false);
+                ownerVisitor.modified = true;
+            }
         }
 
         @Override
         public void visitInsn(int opcode) {
             if (opcode == Opcodes.MONITORENTER) {
+                // A1:SK-01: record the acquisition after MONITORENTER succeeded (a blocked thread does not hold it).
                 mv.visitInsn(Opcodes.DUP);
+                super.visitInsn(opcode);
                 mv.visitLdcInsn(currentLoc());
                 mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORDER, "onMonitorEnter", HOOK_DESC, false);
                 ownerVisitor.modified = true;
-                super.visitInsn(opcode);
                 return;
             }
             if (opcode == Opcodes.MONITOREXIT) {
@@ -425,19 +572,8 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
                 super.visitInsn(opcode);
                 return;
             }
-            if (isMethodExitOpcode(opcode)) {
-                if (hookSynchronized) {
-                    pushSynchronizedMonitor();
-                    mv.visitLdcInsn(currentLoc());
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORDER, "onMonitorExit", HOOK_DESC, false);
-                    ownerVisitor.modified = true;
-                }
-                if (hookTask) {
-                    mv.visitVarInsn(Opcodes.ALOAD, 0);
-                    mv.visitLdcInsn(currentLoc());
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORDER, "onTaskExit", HOOK_DESC, false);
-                    ownerVisitor.modified = true;
-                }
+            if (isReturnOpcode(opcode)) {
+                emitExitHooks(currentLoc());
             }
             super.visitInsn(opcode);
         }
@@ -460,21 +596,24 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
 
             String loc = currentLoc();
 
-            // 1. java.util.concurrent.locks.Lock lock() / lockInterruptibly() / unlock()
+            // 1. java.util.concurrent.locks.Lock lock() / lockInterruptibly() / tryLock(..) / unlock()
+            //    A1:SK-01: acquisitions are recorded after the call returned normally (tryLock: only when it
+            //    returned true); the release is recorded before unlock() runs. The receiver is DUPed below the
+            //    original call, whose operands are untouched.
             if ((opcode == Opcodes.INVOKEINTERFACE
                     || opcode == Opcodes.INVOKEVIRTUAL
                     || opcode == Opcodes.INVOKESPECIAL)
-                    && "()V".equals(descriptor)
+                    && isLockMethod(name, descriptor)
                     && isLockOwner(owner)) {
-                if ("lock".equals(name) || "lockInterruptibly".equals(name)) {
+                if ("()V".equals(descriptor) && ("lock".equals(name) || "lockInterruptibly".equals(name))) {
                     mv.visitInsn(Opcodes.DUP);
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                     mv.visitLdcInsn(loc);
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORDER, "onLockAcquire", HOOK_DESC, false);
                     ownerVisitor.modified = true;
-                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                     return;
                 }
-                if ("unlock".equals(name)) {
+                if ("()V".equals(descriptor) && "unlock".equals(name)) {
                     mv.visitInsn(Opcodes.DUP);
                     mv.visitLdcInsn(loc);
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORDER, "onLockRelease", HOOK_DESC, false);
@@ -482,6 +621,25 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
                     super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                     return;
                 }
+                if ("()Z".equals(descriptor)) {
+                    mv.visitInsn(Opcodes.DUP);
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    emitTryAcquireHook(loc);
+                    return;
+                }
+                if (firstFreeLocal >= 0) {
+                    // tryLock(long, TimeUnit): spill the arguments to reach the receiver.
+                    Type[] args = Type.getArgumentTypes(descriptor);
+                    int[] slots = spillArgs(args);
+                    mv.visitInsn(Opcodes.DUP);
+                    reloadArgs(args, slots);
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    emitTryAcquireHook(loc);
+                    return;
+                }
+                // max_locals unknown: leave the call as is and record nothing for it.
+                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                return;
             }
 
             // 2. Thread.start()
@@ -543,12 +701,14 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
                     if (("complete".equals(name) && "(Ljava/lang/Object;)Z".equals(descriptor))
                             || ("completeExceptionally".equals(name)
                             && "(Ljava/lang/Throwable;)Z".equals(descriptor))) {
+                        // A1:SK-01: [f v] -> [f v f v] -> call -> [f v Z] -> hook(f, v, Z, loc) -> [Z]; the
+                        // completion is recorded only when this call completed the future.
                         mv.visitInsn(Opcodes.DUP2);
-                        mv.visitInsn(Opcodes.POP);
-                        mv.visitLdcInsn(loc);
-                        mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORDER, "onFutureComplete", HOOK_DESC, false);
-                        ownerVisitor.modified = true;
                         super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                        mv.visitLdcInsn(loc);
+                        mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORDER, "onFutureCompleteResult",
+                                "(Ljava/lang/Object;Ljava/lang/Object;ZLjava/lang/String;)Z", false);
+                        ownerVisitor.modified = true;
                         return;
                     }
                 }
@@ -626,6 +786,14 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
                     mv.visitLdcInsn(loc);
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORDER, "onExecutorEnqueue", HOOK_DESC, false);
                     ownerVisitor.modified = true;
+                } else if (firstFreeLocal >= 0) {
+                    // A1:SK-04: e.g. schedule(task, long, TimeUnit): spill the arguments, record the task, reload.
+                    int[] slots = spillArgs(argTypes);
+                    mv.visitVarInsn(Opcodes.ALOAD, slots[taskIdx]);
+                    mv.visitLdcInsn(loc);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORDER, "onExecutorEnqueue", HOOK_DESC, false);
+                    reloadArgs(argTypes, slots);
+                    ownerVisitor.modified = true;
                 }
             }
             super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
@@ -680,6 +848,46 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
             }
         }
 
+        /** [.. lock Z] -> onLockTryAcquire(lock, Z, loc) -> [.. Z] */
+        private void emitTryAcquireHook(String loc) {
+            mv.visitLdcInsn(loc);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORDER, "onLockTryAcquire",
+                    "(Ljava/lang/Object;ZLjava/lang/String;)Z", false);
+            ownerVisitor.modified = true;
+        }
+
+        /**
+         * Stores the top {@code args.length} operands (args[0] deepest) into fresh locals above the method's own
+         * {@code max_locals}; returns each argument's slot. The slots are dead right after {@link #reloadArgs}, so
+         * every call site reuses the same area and no stack map frame ever has to describe them.
+         */
+        private int[] spillArgs(Type[] args) {
+            int[] slots = new int[args.length];
+            int next = firstFreeLocal;
+            for (int i = 0; i < args.length; i++) {
+                slots[i] = next;
+                next += args[i].getSize();
+            }
+            for (int i = args.length - 1; i >= 0; i--) {
+                mv.visitVarInsn(args[i].getOpcode(Opcodes.ISTORE), slots[i]);
+            }
+            return slots;
+        }
+
+        private void reloadArgs(Type[] args, int[] slots) {
+            for (int i = 0; i < args.length; i++) {
+                mv.visitVarInsn(args[i].getOpcode(Opcodes.ILOAD), slots[i]);
+            }
+        }
+
+        private static boolean isLockMethod(String name, String descriptor) {
+            if ("()V".equals(descriptor)) {
+                return "lock".equals(name) || "lockInterruptibly".equals(name) || "unlock".equals(name);
+            }
+            return "tryLock".equals(name)
+                    && ("()Z".equals(descriptor) || "(JLjava/util/concurrent/TimeUnit;)Z".equals(descriptor));
+        }
+
         private boolean isLockOwner(String owner) {
             if (LOCK_OWNERS.contains(owner)) {
                 return true;
@@ -690,8 +898,8 @@ public final class RewindSyncSketchTransformer implements ClassFileTransformer {
             return RewindTypeFilter.isAssignableType(loader, owner, "java/util/concurrent/locks/Lock");
         }
 
-        private static boolean isMethodExitOpcode(int opcode) {
-            return (opcode >= Opcodes.IRETURN && opcode <= Opcodes.RETURN) || opcode == Opcodes.ATHROW;
+        private static boolean isReturnOpcode(int opcode) {
+            return opcode >= Opcodes.IRETURN && opcode <= Opcodes.RETURN;
         }
 
         private static boolean isReferenceType(Type t) {

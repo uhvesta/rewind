@@ -708,9 +708,13 @@ public final class RewindAgent {
             home = System.getProperty("user.home");
         }
         Path baseCacheDir = resolveSecureCacheDir(rewindHome, home);
-        Path cacheDir = resolveVersionedCacheDir(baseCacheDir);
+        return extractProfileRtBootstrapJar(agentFile, resolveVersionedCacheDir(baseCacheDir));
+    }
+
+    static File extractProfileRtBootstrapJar(File agentFile, Path cacheDir) throws Exception {
         Path agentPath = agentFile.toPath();
-        String cacheKey = Files.size(agentPath) + "-" + Files.getLastModifiedTime(agentPath).toMillis();
+        // A1:SK-06: content-addressed (size + mtime could reuse a jar extracted from different agent bytes).
+        String cacheKey = sha256Hex(agentPath);
         String prefix = "rewind-profile-rt-boot-";
         Path cachedJar = cacheDir.resolve(prefix + cacheKey + ".jar");
         if (Files.isRegularFile(cachedJar) && Files.size(cachedJar) > 0) {
@@ -722,21 +726,27 @@ public final class RewindAgent {
         try {
             try (ZipFile src = new ZipFile(agentFile);
                  JarOutputStream out = new JarOutputStream(Files.newOutputStream(tempFile))) {
+                Set<String> copied = new HashSet<String>();
                 for (String entryName : PROFILE_RT_FIXED_ENTRIES) {
                     ZipEntry entry = src.getEntry(entryName);
-                    if (entry != null && !entry.isDirectory()) {
+                    if (entry != null && !entry.isDirectory() && copied.add(entryName)) {
                         copyBootEntry(src, entry, entryName, out, buf);
                     }
                 }
-                for (String anonPrefix : PROFILE_RT_ANON_PREFIXES) {
-                    for (int i = 1; i <= 16; i++) {
-                        String entryName = anonPrefix + i + ".class";
-                        ZipEntry entry = src.getEntry(entryName);
-                        if (entry == null) {
-                            break;
-                        }
-                        if (!entry.isDirectory()) {
+                // A1:SK-06: every nested class of the profile recorders (anonymous or named, any numbering),
+                // not a probe of $1..$16 that stopped at the first gap.
+                Enumeration<? extends ZipEntry> all = src.entries();
+                while (all.hasMoreElements()) {
+                    ZipEntry entry = all.nextElement();
+                    String entryName = entry.getName();
+                    if (entry.isDirectory() || !entryName.endsWith(".class") || copied.contains(entryName)) {
+                        continue;
+                    }
+                    for (String nestedPrefix : PROFILE_RT_ANON_PREFIXES) {
+                        if (entryName.startsWith(nestedPrefix)) {
+                            copied.add(entryName);
                             copyBootEntry(src, entry, entryName, out, buf);
+                            break;
                         }
                     }
                 }

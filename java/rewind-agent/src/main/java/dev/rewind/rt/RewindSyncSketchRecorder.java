@@ -108,6 +108,13 @@ public final class RewindSyncSketchRecorder {
         int runDepth = 0;
         long acquireCounter = 0L;
         long releaseCounter = 0L;
+        /**
+         * A1:SK-05: locks this thread acquired while sampling was on (innermost last), each with the sampling
+         * decision taken at acquisition, so the matching release keeps or drops the same pair. Allocated lazily.
+         */
+        Object[] heldLocks;
+        boolean[] heldSampled;
+        int heldDepth = 0;
         long windowStartNanos = 0L;
         long windowLockEvents = 0L;
 
@@ -400,6 +407,25 @@ public final class RewindSyncSketchRecorder {
         recordLock(KIND_LOCK_RELEASE, lock, loc, false);
     }
 
+    /** A1:SK-01: called after {@code tryLock}; records an acquisition only when it succeeded. Returns the result. */
+    public static boolean onLockTryAcquire(Object lock, boolean acquired, String loc) {
+        if (acquired) {
+            recordLock(KIND_LOCK_ACQUIRE, lock, loc, true);
+        }
+        return acquired;
+    }
+
+    /**
+     * A1:SK-01: called after {@code CompletableFuture.complete/completeExceptionally}; records the completion only
+     * when this call completed the future. Returns the result.
+     */
+    public static boolean onFutureCompleteResult(Object future, Object value, boolean completed, String loc) {
+        if (completed) {
+            onFutureComplete(future, loc);
+        }
+        return completed;
+    }
+
     public static void onThreadStart(Object threadObj, String loc) {
         if (!isEnabled()) {
             return;
@@ -603,18 +629,22 @@ public final class RewindSyncSketchRecorder {
                 }
             }
             int rate = forcedSampleRate ? configuredSampleRate : adaptiveSampleRate;
-            if (rate > 1) {
-                long seq = isAcquire ? ring.acquireCounter++ : ring.releaseCounter++;
-                if ((seq % rate) != 0L) {
-                    SKIPPED_BY_SAMPLING.incrementAndGet();
-                    return;
+            // A1:SK-05: sample acquisitions; a release keeps the decision of its own acquisition (independent
+            // release counters kept acquire(A) with release(B) of a nested A/B section).
+            boolean sampled;
+            if (isAcquire) {
+                long seq = ring.acquireCounter++;
+                sampled = rate <= 1 || (seq % rate) == 0L;
+                if (rate > 1) {
+                    pushHeldLock(ring, lock, sampled);
                 }
             } else {
-                if (isAcquire) {
-                    ring.acquireCounter++;
-                } else {
-                    ring.releaseCounter++;
-                }
+                ring.releaseCounter++;
+                sampled = popHeldLockSampled(ring, lock);
+            }
+            if (!sampled) {
+                SKIPPED_BY_SAMPLING.incrementAndGet();
+                return;
             }
             emitToRing(
                     ring,
@@ -629,6 +659,44 @@ public final class RewindSyncSketchRecorder {
         } catch (Throwable t) {
             disableInternal();
         }
+    }
+
+    private static final int HELD_LOCK_CAP = 32;
+
+    /**
+     * Remembers the sampling decision for a lock acquired while sampling is on. Past the cap the acquisition is
+     * not remembered; it must then be recorded, because its release (not found) is recorded too.
+     */
+    private static void pushHeldLock(ThreadRing ring, Object lock, boolean sampled) {
+        if (ring.heldLocks == null) {
+            ring.heldLocks = new Object[HELD_LOCK_CAP];
+            ring.heldSampled = new boolean[HELD_LOCK_CAP];
+        }
+        int d = ring.heldDepth;
+        if (d < HELD_LOCK_CAP) {
+            ring.heldLocks[d] = lock;
+            ring.heldSampled[d] = sampled;
+            ring.heldDepth = d + 1;
+        }
+    }
+
+    /** Sampling decision of the innermost remembered acquisition of {@code lock} (removed); true if none. */
+    private static boolean popHeldLockSampled(ThreadRing ring, Object lock) {
+        Object[] held = ring.heldLocks;
+        for (int i = ring.heldDepth - 1; i >= 0; i--) {
+            if (held[i] == lock) {
+                boolean sampled = ring.heldSampled[i];
+                int last = ring.heldDepth - 1;
+                for (int j = i; j < last; j++) {
+                    held[j] = held[j + 1];
+                    ring.heldSampled[j] = ring.heldSampled[j + 1];
+                }
+                held[last] = null;
+                ring.heldDepth = last;
+                return sampled;
+            }
+        }
+        return true;
     }
 
     private static void stepUpAdaptiveRate() {
