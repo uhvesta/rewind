@@ -1049,9 +1049,20 @@ class RewindAgentTest {
 
         Class<?> disabledCls = defineClass("sample.DynamicDisabledContainer", cw.toByteArray(),
                 RewindAgentTest.class.getClassLoader());
+        // F-FRAME-11: a disabled container is handled (no error) but counts as skipped, never as executed.
+        TestRunCounts.reset();
         assertTrue(JUnitPlatformInvoker.tryRun(disabledCls, null));
-        assertDoesNotThrow(() -> RewindRunner.runTarget(AbstractTestTarget.class.getName(), "junit"));
-        assertDoesNotThrow(() -> RewindRunner.runTarget(AbstractTestTarget.class.getName() + "#inheritedTest", "junit"));
+        assertEquals(0, TestRunCounts.executedCount());
+        assertTrue(TestRunCounts.skippedCount() > 0);
+        // An explicitly requested abstract target is a clear "no tests" outcome, never a silent pass.
+        for (String target : new String[]{
+                AbstractTestTarget.class.getName(), AbstractTestTarget.class.getName() + "#inheritedTest"}) {
+            RewindRunner.NoTestsExecutedException e = assertThrows(RewindRunner.NoTestsExecutedException.class,
+                    () -> RewindRunner.runTarget(target, "junit"));
+            assertTrue(e.getMessage().contains(AbstractTestTarget.class.getName()
+                    + " is an abstract class and cannot be run; target a concrete subclass"), e.getMessage());
+            assertTrue(e.getMessage().contains("(0 tests executed)"), e.getMessage());
+        }
     }
 
     @Test
