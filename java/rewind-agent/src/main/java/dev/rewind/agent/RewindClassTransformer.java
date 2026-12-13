@@ -1027,6 +1027,19 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 return null;
             }
+            String unsupportedVersion =
+                    dev.rewind.rt.RewindInstrumentationCoverage.unsupportedClassVersionReason(classfileBuffer);
+            if (unsupportedVersion != null) {
+                // Newer than the shaded ASM can read: left as is, recorded, and named once per JVM.
+                dev.rewind.rt.RewindInstrumentationCoverage.record(
+                        className, dev.rewind.rt.RewindInstrumentationCoverage.KIND_UNINSTRUMENTED,
+                        unsupportedVersion, codeSourceText(protectionDomain));
+                if (UNSUPPORTED_CLASS_VERSION_WARNED.compareAndSet(false, true)) {
+                    System.err.println("[rewind-agent] Warning: " + className.replace('/', '.') + ": "
+                            + unsupportedVersion + "; such classes are not instrumented");
+                }
+                return null;
+            }
             boolean isTestEngineImpl = !isParentRunner
                     && isTestEngineImplementation(loader, className, classfileBuffer);
             dev.rewind.rt.RewindScheduler.touchHeartbeat();
@@ -1196,6 +1209,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             IN_TRANSFORM.set(Boolean.FALSE);
         }
     }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean UNSUPPORTED_CLASS_VERSION_WARNED =
+            new java.util.concurrent.atomic.AtomicBoolean();
 
     private static String codeSourceText(ProtectionDomain pd) {
         try {

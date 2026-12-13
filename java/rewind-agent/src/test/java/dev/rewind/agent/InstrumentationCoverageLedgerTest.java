@@ -27,10 +27,39 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * uninstrumented is reported as {@code instrumentation_abort}, not a clean pass.
  */
 public class InstrumentationCoverageLedgerTest {
-    /** Class-file header with major version 99: ASM rejects it, so the transform pipeline throws. */
-    private static final byte[] UNSUPPORTED_CLASS = {
-            (byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE, 0, 0, 0, 99, 0, 0
-    };
+    /** Class-file header with major version 99: newer than the shaded ASM reads, so it is left uninstrumented. */
+    private static final byte[] UNSUPPORTED_CLASS = header(99);
+    /** A Java 8 header with no body: ASM accepts the version, then the transform pipeline throws. */
+    private static final byte[] TRUNCATED_CLASS = header(52);
+
+    private static byte[] header(int major) {
+        return new byte[] {
+                (byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE, 0, 0, (byte) (major >> 8), (byte) major, 0, 0
+        };
+    }
+
+    @Test
+    void maxSupportedClassMajorMatchesTheShadedAsm() {
+        int max = RewindInstrumentationCoverage.MAX_SUPPORTED_CLASS_MAJOR;
+        new org.objectweb.asm.ClassReader(header(max));
+        IllegalArgumentException tooNew = org.junit.jupiter.api.Assertions.assertThrows(
+                IllegalArgumentException.class, () -> new org.objectweb.asm.ClassReader(header(max + 1)));
+        assertTrue(tooNew.getMessage().contains("major version " + (max + 1)), tooNew.getMessage());
+        assertNull(RewindInstrumentationCoverage.unsupportedClassVersionReason(header(max)));
+        assertEquals("unsupported_class_version: Java 26 class file (major 70); "
+                        + "this Rewind build instruments class files up to Java 25",
+                RewindInstrumentationCoverage.unsupportedClassVersionReason(header(70)));
+    }
+
+    @Test
+    void malformedClassIsRecordedAsTransformError() throws Exception {
+        newTransformer().transform(
+                ClassLoader.getSystemClassLoader(), "com/acme/orders/Broken", null,
+                domainAt("file:/tmp/acme/build/classes/java/main/"), TRUNCATED_CLASS);
+        List<RewindInstrumentationCoverage.Gap> gaps = RewindInstrumentationCoverage.snapshot();
+        assertEquals(1, gaps.size());
+        assertTrue(gaps.get(0).reason.startsWith("transform_error: "), gaps.get(0).reason);
+    }
 
     @BeforeEach
     @AfterEach
@@ -71,7 +100,10 @@ public class InstrumentationCoverageLedgerTest {
         assertEquals("error", res.status, "uninstrumented application class must not report a clean pass");
         assertNotNull(res.failure);
         assertEquals("instrumentation_abort", res.failure.kind);
-        assertTrue(res.failure.message.contains("com.acme.orders.OrderService"), res.failure.message);
+        assertTrue(res.failure.message.startsWith("1 application class(es) could not be instrumented: "
+                + "com.acme.orders.OrderService (unsupported_class_version: Java 55 class file (major 99); "
+                + "this Rewind build instruments class files up to Java 25); interleavings inside them were "
+                + "not explored. Compile with --release 25 or older."), res.failure.message);
         assertFalse(res.validCompletion);
         assertEquals(1, res.instrumentationGaps.size());
         assertEquals("target", res.instrumentationGaps.get(0).phase);
@@ -92,7 +124,7 @@ public class InstrumentationCoverageLedgerTest {
         List<RewindInstrumentationCoverage.Gap> gaps = RewindInstrumentationCoverage.snapshot();
         assertEquals(1, gaps.size());
         assertEquals("pre_session", gaps.get(0).phase);
-        assertTrue(gaps.get(0).reason.startsWith("transform_error: "), gaps.get(0).reason);
+        assertTrue(gaps.get(0).reason.startsWith("unsupported_class_version: Java 55 "), gaps.get(0).reason);
 
         RewindScheduler sched = RewindScheduler.startSession(config(tmp.resolve("run-pre")));
         RewindScheduler.SessionResult res;

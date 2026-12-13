@@ -13018,9 +13018,11 @@ public final class RewindScheduler {
             return;
         }
         List<String> appClasses = new ArrayList<>();
+        String firstReason = null;
         for (RewindInstrumentationCoverage.Gap g : gaps) {
             if (g.isUninstrumented() && RewindInstrumentationCoverage.isApplicationClass(g, r.targetName)) {
                 appClasses.add(g.className.replace('/', '.'));
+                if (firstReason == null) firstReason = g.reason;
             }
         }
         if (appClasses.isEmpty()) {
@@ -13031,9 +13033,19 @@ public final class RewindScheduler {
         for (int i = 0; i < appClasses.size() && i < 5; i++) {
             if (i > 0) msg.append(", ");
             msg.append(appClasses.get(i));
+            if (i == 0 && firstReason != null && !firstReason.isEmpty()) {
+                msg.append(" (").append(firstReason).append(')');
+            }
         }
         if (appClasses.size() > 5) msg.append(", ...");
         msg.append("; interleavings inside them were not explored");
+        if (firstReason != null
+                && firstReason.startsWith(RewindInstrumentationCoverage.UNSUPPORTED_CLASS_VERSION)) {
+            msg.append(". Compile with --release ")
+                    .append(RewindInstrumentationCoverage.javaRelease(
+                            RewindInstrumentationCoverage.MAX_SUPPORTED_CLASS_MAJOR))
+                    .append(" or older.");
+        }
         FailureInfo info = new FailureInfo();
         info.kind = "instrumentation_abort";
         info.message = msg.toString();

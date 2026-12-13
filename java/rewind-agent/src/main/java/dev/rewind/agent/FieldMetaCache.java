@@ -289,6 +289,9 @@ public final class FieldMetaCache {
                 return parseMeta(new ClassReader(stream));
             } catch (IOException ignored) {
                 return null;
+            } catch (RuntimeException unparseable) {
+                // e.g. a JDK newer than the shaded ASM ("Unsupported class file major version"):
+                // JDK types fall through to reflection below; anything else stays unknown.
             }
         }
         if (!(internalName.startsWith("java/") || internalName.startsWith("javax/")
