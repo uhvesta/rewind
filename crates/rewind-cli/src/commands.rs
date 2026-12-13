@@ -1122,6 +1122,11 @@ fn write_outcome_breakdown_diagnostics(
                 breakdown.target_not_reached
             ),
         )?;
+        if keep {
+            if let Some(line) = rewind_core::schema::no_tests_executed_guidance(records) {
+                keep = write_line_ignoring_broken_pipe(out, format_args!("{line}"))?;
+            }
+        }
     }
     Ok(keep)
 }

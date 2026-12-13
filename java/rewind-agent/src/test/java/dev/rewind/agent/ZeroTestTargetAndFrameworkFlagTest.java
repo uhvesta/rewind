@@ -107,7 +107,8 @@ class ZeroTestTargetAndFrameworkFlagTest {
     void allSkippedTargetIsReportedAsSkippedNotPass() {
         RewindRunner.NoTestsExecutedException e = assertThrows(RewindRunner.NoTestsExecutedException.class,
                 () -> RewindRunner.runTarget(AllDisabledJupiter.class.getName(), "junit"));
-        assertTrue(e.getMessage().contains("2 test(s) skipped, 0 tests executed"), e.getMessage());
+        assertTrue(e.getMessage().contains("all 2 tests in " + AllDisabledJupiter.class.getName()
+                + " were skipped or disabled; nothing was executed"), e.getMessage());
     }
 
     @Test
@@ -163,24 +164,44 @@ class ZeroTestTargetAndFrameworkFlagTest {
     }
 
     @Test
-    void zeroTestSessionResultIsFailWithNoTestsMessage(@TempDir Path dir) throws Exception {
-        SessionConfig cfg = new SessionConfig();
-        cfg.runDir = dir;
-        cfg.seed = 7L;
-        cfg.targetName = HelperWithoutTests.class.getName();
-        RewindScheduler sched = RewindScheduler.startSession(cfg);
-        Throwable failure = null;
-        try {
-            RewindRunner.runTarget(HelperWithoutTests.class.getName(), "junit");
-        } catch (Throwable t) {
-            failure = t;
+    void zeroTestSessionResultIsTypedNoTestsExecutedNotFailure(@TempDir Path dir) throws Exception {
+        // Each sub-case ends as the typed non-evidence outcome, never pass and never a product failure.
+        String[][] cases = {
+                {HelperWithoutTests.class.getName(), "junit", "no JUnit Platform, JUnit 4, TestNG, sbt or ScalaTest tests found"},
+                {AbstractJupiterBase.class.getName(), "junit", "is an abstract class and cannot be run; target a concrete subclass"},
+                {AllDisabledJupiter.class.getName(), "junit", "were skipped or disabled; nothing was executed"},
+                {PassingJupiter.class.getName(), "testng", "TestNG (--testng) found no tests"},
+                {PassingJupiter.class.getName() + "#noSuchMethod", "junit", "noSuchMethod"},
+        };
+        int i = 0;
+        for (String[] c : cases) {
+            SessionConfig cfg = new SessionConfig();
+            cfg.runDir = dir.resolve("run-" + (i++));
+            cfg.seed = 7L;
+            cfg.targetName = c[0];
+            RewindScheduler sched = RewindScheduler.startSession(cfg);
+            Throwable failure = null;
+            try {
+                RewindRunner.runTarget(c[0], c[1]);
+            } catch (Throwable t) {
+                failure = t;
+            }
+            SessionResult res = sched.endSession(failure);
+            assertInstanceOf(RewindRunner.NoTestsExecutedException.class, failure, c[0]);
+            assertEquals("error", res.status, c[0]);
+            assertEquals(1, res.exitCode, c[0]);
+            assertFalse(res.targetReached, c[0]);
+            assertFalse(res.validCompletion, c[0]);
+            assertNull(res.firstBlocker, c[0]);
+            assertNotNull(res.failure, c[0]);
+            assertEquals("no_tests_executed", res.failure.kind, c[0]);
+            assertTrue(res.failure.message.startsWith("No tests were executed for target " + c[0]), res.failure.message);
+            assertTrue(res.failure.message.contains(c[2]), res.failure.message);
+            String json = RewindScheduler.formatWorkerResultJson(res);
+            assertTrue(json.contains("\"status\":\"error\""), json);
+            assertTrue(json.contains("\"targetReached\":false"), json);
+            assertTrue(json.contains("\"validCompletion\":false"), json);
+            assertTrue(json.contains("\"kind\":\"no_tests_executed\""), json);
         }
-        SessionResult res = sched.endSession(failure);
-        assertNotNull(failure);
-        assertEquals("fail", res.status);
-        assertEquals(1, res.exitCode);
-        assertFalse(res.targetReached);
-        assertNotNull(res.failureMessage);
-        assertTrue(res.failureMessage.contains("0 tests executed"), res.failureMessage);
     }
 }

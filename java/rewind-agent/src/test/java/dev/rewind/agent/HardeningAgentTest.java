@@ -833,7 +833,9 @@ class HardeningAgentTest {
         // F-FRAME-11: a junit-mode target that executes zero tests is reported, never a silent pass.
         assertThrows(RewindRunner.NoTestsExecutedException.class,
                 () -> RewindRunner.runTarget(EmptyTarget.class.getName(), "junit"));
-        assertThrows(NoSuchMethodException.class, () -> RewindRunner.runTarget(EmptyTarget.class.getName(), "auto"));
+        RewindRunner.NoTestsExecutedException auto = assertThrows(RewindRunner.NoTestsExecutedException.class,
+                () -> RewindRunner.runTarget(EmptyTarget.class.getName(), "auto"));
+        assertTrue(auto.getMessage().contains("No main(String[]) or @Test methods in"), auto.getMessage());
     }
 
     @Test

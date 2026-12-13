@@ -12769,12 +12769,24 @@ public final class RewindScheduler {
         r.assertionEntry = this.assertionEntry;
         r.causalBoundaryReached = this.causalBoundaryReached;
         boolean isAbortThrowable = (testFailure instanceof RewindAbortError);
-        r.validCompletion = this.targetReached && this.abortFailure == null && !isAbortThrowable;
+        // F-FRAME-11: zero tests executed is typed non-evidence: never a pass, never a product failure.
+        boolean noTests = abortFailure == null && testFailure instanceof RewindNoTestsExecuted;
+        r.validCompletion = this.targetReached && this.abortFailure == null && !isAbortThrowable && !noTests;
+        if (noTests) {
+            r.targetReached = false;
+        }
 
         if (abortFailure != null) {
             r.status = abortStatus;
             r.exitCode = "divergence".equals(abortStatus) ? 2 : 1;
             r.failure = abortFailure;
+        } else if (noTests) {
+            r.status = "error";
+            r.exitCode = 1;
+            r.failure = failureFromThrowable(testFailure);
+            r.failure.kind = RewindNoTestsExecuted.FAILURE_KIND;
+            r.failure.message = String.valueOf(testFailure.getMessage());
+            this.firstBlocker = null; // endSession echoed the no-tests throwable as a setup blocker; it is not one
         } else if (testFailure != null) {
             r.status = classifyThrowableStatus(testFailure);
             r.exitCode = "divergence".equals(r.status) ? 2 : 1;
@@ -12791,7 +12803,8 @@ public final class RewindScheduler {
             r.failureClass = abortFailure.kind;
             r.failureMessage = abortFailure.message;
         }
-        if (!r.validCompletion && this.firstBlocker == null && (testFailure != null || abortFailure != null)) {
+        if (!r.validCompletion && !noTests && this.firstBlocker == null
+                && (testFailure != null || abortFailure != null)) {
             FirstBlockerInfo fb = new FirstBlockerInfo();
             fb.phase = this.targetReached ? "target" : "setup";
             fb.className = r.targetName;

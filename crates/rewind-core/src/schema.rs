@@ -1717,6 +1717,28 @@ fn is_target_not_reached_failure(f: &FailureInfo) -> bool {
         .any(|p| kind_lower.contains(p) || msg_lower.contains(p))
 }
 
+/// Failure kind the JVM worker emits when the target executed zero tests (abstract/interface
+/// target, no discoverable tests, framework flag mismatch, missing method, or every test
+/// skipped/disabled). Not a pass and not a product failure: classified as `TargetNotReached`.
+pub const NO_TESTS_EXECUTED_KIND: &str = "no_tests_executed";
+
+/// Returns `true` when `f` is the typed [`NO_TESTS_EXECUTED_KIND`] worker failure.
+pub fn is_no_tests_executed_failure(f: &FailureInfo) -> bool {
+    f.kind.trim().eq_ignore_ascii_case(NO_TESTS_EXECUTED_KIND)
+}
+
+/// User-facing line for runs in `records` that executed no tests, or `None` when none did.
+pub fn no_tests_executed_guidance(records: &[RunRecord]) -> Option<String> {
+    let msgs: Vec<&str> = records
+        .iter()
+        .filter_map(|r| r.failure.as_ref())
+        .filter(|f| is_no_tests_executed_failure(f))
+        .map(|f| f.message.as_str())
+        .collect();
+    let first = msgs.first()?;
+    Some(format!("{} run(s) executed no tests: {first}", msgs.len()))
+}
+
 /// Failure kind the JVM and Python workers emit when a run exceeds `--max-steps`.
 pub const STEP_BUDGET_EXHAUSTED_KIND: &str = "step_budget_exhausted";
 
@@ -1748,6 +1770,14 @@ pub fn is_step_budget_exhausted_failure(f: &FailureInfo) -> bool {
 pub fn classify_outcome(record: &RunRecord) -> OutcomeClass {
     if record_has_instrumentation_linkage_corruption(record) {
         return OutcomeClass::InstrumentationAbort;
+    }
+
+    if record
+        .failure
+        .as_ref()
+        .is_some_and(is_no_tests_executed_failure)
+    {
+        return OutcomeClass::TargetNotReached;
     }
 
     if record.status == RunStatus::HarnessError
@@ -2817,6 +2847,25 @@ mod tests {
             classify_outcome(&no_tests_err),
             OutcomeClass::TargetNotReached
         );
+
+        // F-FRAME-11: typed JVM zero-test outcome is never a pass and never a product failure,
+        // whatever status/target_reached the worker reported.
+        for status in [RunStatus::Error, RunStatus::Fail, RunStatus::Pass] {
+            let mut no_tests = base_test_record(status);
+            no_tests.target_reached = Some(true);
+            no_tests.failure = Some(make_failure(
+                NO_TESTS_EXECUTED_KIND,
+                "No tests were executed for target a.AbstractFooTest: a.AbstractFooTest is an abstract class and cannot be run; target a concrete subclass",
+            ));
+            assert_eq!(classify_outcome(&no_tests), OutcomeClass::TargetNotReached);
+            let mut bd = OutcomeBreakdown::default();
+            bd.add_outcome(classify_outcome(&no_tests));
+            assert_eq!(bd.valid_runs(), 0);
+            assert_eq!(bd.target_failure, 0);
+            let line = no_tests_executed_guidance(std::slice::from_ref(&no_tests)).unwrap();
+            assert!(line.starts_with("1 run(s) executed no tests: No tests were executed for target a.AbstractFooTest"), "{line}");
+        }
+        assert!(no_tests_executed_guidance(std::slice::from_ref(&no_tests_err)).is_none());
 
         for invalid in [
             OutcomeClass::InstrumentationAbort,

@@ -1420,7 +1420,7 @@ public final class RewindRunner {
     }
 
     /** Message marker matched by rewind-core's target_not_reached classifier ("0 tests executed"). */
-    static final class NoTestsExecutedException extends RuntimeException {
+    static final class NoTestsExecutedException extends dev.rewind.rt.RewindNoTestsExecuted {
         private static final long serialVersionUID = 1L;
 
         NoTestsExecutedException(String message) {
@@ -1430,7 +1430,18 @@ public final class RewindRunner {
 
     static void runTarget(String target, String targetKind) throws Throwable {
         TestRunCounts.reset();
-        runTargetParts(target, targetKind);
+        String name = target == null ? "" : target.trim();
+        try {
+            runTargetParts(target, targetKind);
+        } catch (NoSuchMethodException e) {
+            if (TestRunCounts.executedCount() > 0) {
+                throw e; // thrown by an executed test body: a real failure
+            }
+            String msg = "No tests were executed for target " + name + ": " + e.getMessage()
+                    + " (0 tests executed). Check the class and method name.";
+            System.err.println("[rewind-runner] " + msg);
+            throw new NoTestsExecutedException(msg);
+        }
         int executed = TestRunCounts.executedCount();
         if (executed > 0) {
             return;
@@ -1440,7 +1451,8 @@ public final class RewindRunner {
         String reason;
         String hint;
         if (skipped > 0) {
-            reason = skipped + " test(s) skipped, 0 tests executed (all disabled, ignored or assumption-aborted)";
+            reason = "all " + skipped + " tests in " + name
+                    + " were skipped or disabled; nothing was executed (0 tests executed)";
             hint = "Enable at least one test in the target, or pick a target whose tests run.";
         } else {
             reason = (notes.isEmpty() ? "no tests were discovered" : notes) + " (0 tests executed)";
