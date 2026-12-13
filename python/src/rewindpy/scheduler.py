@@ -163,7 +163,7 @@ def get_active_scheduler() -> RewindScheduler | None:
     sched = _active_scheduler
     if sched is not None and getattr(sched, "_owner_pid", None) != os.getpid():
         return None
-    if sched is not None and sched._cleanup_only_ident is not None:
+    if sched is not None and getattr(sched, "_cleanup_only_ident", None) is not None:
         # Cleanup-only after an abort (F-PY-03): the cleanup thread and threads that are not
         # managed (e.g. started natively during teardown) use native primitives; other managed
         # threads still see the aborted scheduler and stay parked/terminated.
@@ -2105,6 +2105,27 @@ class RewindScheduler:
                 else:
                     self.result_status = "pass"
                     self.failure_info = None
+            if (
+                self.mode == "replay"
+                and self._in_prefix
+                and not self._counterfactual_diverged
+                and self.forced_step is None
+                and self.result_status in ("pass", "fail")
+                and self.current_step < len(self._parent_decisions)
+            ):
+                # The program finished before consuming the recorded schedule: it took a
+                # different path (e.g. fewer asyncio loop turns), so this is not a replay (F-PY-13).
+                step = self.current_step + 1
+                rec = self._parent_decisions[self.current_step]
+                expected = f"T{rec.thread_id} kind={rec.decision_kind} (unconsumed recorded decision)"
+                actual = f"run ended at step {self.current_step} ({self.result_status})"
+                self.result_status = "divergence"
+                self.failure_info = FailureInfo(
+                    kind="divergence",
+                    message=f"Schedule divergence at step {step}: expected {expected}, got {actual}",
+                    step=step,
+                    divergence=DivergenceInfo(step=step, expected=expected, actual=actual),
+                )
 
             self._abort_requested = True
             self._active_tid = None
@@ -2734,6 +2755,7 @@ class RewindScheduler:
         if self._sched_lock.owner_tid == _orig.orig_get_ident():
             return self.virtual_time_ns + self._clock_read_offset_ns
         with self._sched_lock:
+            self._clock_read_seq += 1
             self._clock_read_offset_ns += 1_000
             return self.virtual_time_ns + self._clock_read_offset_ns
 
@@ -2741,6 +2763,7 @@ class RewindScheduler:
         if self._sched_lock.owner_tid == _orig.orig_get_ident():
             return self.base_wall_epoch_ns + self.virtual_time_ns + self._wall_clock_skew_ns
         with self._sched_lock:
+            self._clock_read_seq += 1
             self._consecutive_time_polls += 1
             if self._consecutive_time_polls >= 64:
                 self._consecutive_time_polls = 0
@@ -3040,11 +3063,17 @@ class RewindScheduler:
             return self.step_cost_ns
 
     # A03 liveness: after this many consecutive ready-spin loop turns without the
-    # virtual clock moving, advance it by at most one quantum toward the earliest
-    # pending deadline. The session's loop turns are capped at max_steps * factor.
+    # virtual clock moving, advance it toward the earliest pending deadline by the
+    # loop's current quantum, which starts at ASYNCIO_SPIN_QUANTUM_NS and doubles while
+    # the same spin continues (F-PY-13). Every turn that runs a handle is a scheduler
+    # step (note_asyncio_turn_step), so max_steps bounds loop turns directly; a turn
+    # that runs nothing blocks in the selector, which is itself a scheduler operation,
+    # so no separate loop-turn budget is needed.
     ASYNCIO_SPIN_TURNS = 64
     ASYNCIO_SPIN_QUANTUM_NS = 1_000_000
-    ASYNCIO_TURN_BUDGET_FACTOR = 10
+    # Program clock reads (time.monotonic/perf_counter/time, loop.time); a read during a
+    # spin resets its quantum so `while loop.time() < t` cannot overshoot t by a big jump.
+    _clock_read_seq: int = 0
 
     def earliest_thread_deadline_ns_locked(self) -> int | None:
         """Earliest virtual deadline of a managed thread sleeping or blocked with a timeout."""
@@ -3080,27 +3109,28 @@ class RewindScheduler:
             if self._abort_requested or self._finished:
                 return 0
             self._asyncio_loop_turns += 1
-            budget = self.max_steps * self.ASYNCIO_TURN_BUDGET_FACTOR
-            if self._asyncio_loop_turns > budget:
-                caller = self._require_caller_locked()
-                self._abort_max_steps_locked(
-                    caller, caller.loc, detail=f"asyncio loop turn budget exhausted ({budget} turns)"
-                )
+            # state: [spin turns, clock at last turn, quantum ns, clock-read seq at last turn step]
             state = self._asyncio_spin_state.get(loop)
             if state is None:
-                state = [0, None]
+                state = [0, None, self.ASYNCIO_SPIN_QUANTUM_NS, self._clock_read_seq]
                 self._asyncio_spin_state[loop] = state
             now = self.virtual_time_ns
             if not ready_spin:
                 state[0] = 0
                 state[1] = None
+                state[2] = self.ASYNCIO_SPIN_QUANTUM_NS
                 return 0
             # Step-cost charges made by this turn do not count as progress.
             if state[1] is not None and now == state[1] + step_cost_charged_ns:
                 state[0] += 1
             else:
                 state[0] = 1
+                state[2] = self.ASYNCIO_SPIN_QUANTUM_NS
             state[1] = now
+            if state[3] != self._clock_read_seq:
+                # The program read the clock since the last turn: keep the 1 ms resolution.
+                state[2] = self.ASYNCIO_SPIN_QUANTUM_NS
+                state[3] = self._clock_read_seq
             if state[0] < self.ASYNCIO_SPIN_TURNS:
                 return 0
             state[0] = 0
@@ -3117,7 +3147,10 @@ class RewindScheduler:
                 target = thread_deadline
             if target is None:
                 return 0
-            delta = max(1, min(target - now, self.ASYNCIO_SPIN_QUANTUM_NS))
+            quantum = state[2]
+            delta = max(1, min(target - now, quantum))
+            # The same spin continues: the next advance may cover twice the distance.
+            state[2] = quantum * 2
             self._emit_event_locked(
                 step=self.current_step,
                 t=now,
@@ -3137,6 +3170,7 @@ class RewindScheduler:
                 self._abort_virtual_timeout_locked(self.current_step, caller, caller.loc)
             woken_sleep, woken_timed = self._wake_expired_timers_locked()
             if woken_sleep or woken_timed:
+                state[2] = self.ASYNCIO_SPIN_QUANTUM_NS  # a thread woke: progress
                 self._asyncio_spin_yield_locked(caller)
             return delta
 
@@ -3150,6 +3184,38 @@ class RewindScheduler:
             op="asyncio.spin_yield",
             loc=caller.loc,
         )
+
+    def note_asyncio_turn_step(self, loop: Any, *, timers_fired: bool = False) -> None:
+        """A patched loop turn about to run its ready batch is one scheduler step (F-PY-13).
+
+        One YIELD decision by the loop thread (op ``asyncio.turn``): written to schedule.bin,
+        consumed on replay, charged against the step budget, and a real scheduling point when
+        other managed threads are runnable. The turn's step cost was already charged at its
+        start (advance_step_cost_for_asyncio), so this decision charges none. A timer firing is
+        progress for the spin detector: it resets the loop's spin count and quantum.
+        """
+        if self._cleanup_only_ident is not None and self._cleanup_only_ident == _orig.orig_get_ident():
+            return
+        if self._should_bypass_sync():
+            return
+        with self._sched_lock:
+            if self._abort_requested or self._finished or self.get_managed_thread() is None:
+                return
+            caller = self._require_caller_locked()
+            state = self._asyncio_spin_state.get(loop)
+            if state is not None and timers_fired:
+                state[0] = 0
+                state[2] = self.ASYNCIO_SPIN_QUANTUM_NS
+            self._schedule_decision_locked(
+                caller=caller,
+                decision_kind=DECISION_YIELD,
+                op="asyncio.turn",
+                loc=caller.loc,
+                charge_step_cost=False,
+            )
+            if state is not None:
+                # Clock reads up to here were the loop's own (run_once's timeout/end time).
+                state[3] = self._clock_read_seq
 
     def note_timing_margin_asyncio(self, label: str = "asyncio") -> None:
         """Record that step-cost advancement woke an asyncio timer while other tasks were ready."""
@@ -7001,6 +7067,7 @@ class RewindScheduler:
         wait_for_turn: bool = True,
         is_sync: bool = True,
         is_rmw_commit: bool = False,
+        charge_step_cost: bool = True,
     ) -> str:
         if self._abort_requested or self._finished:
             raise RewindAbortError()
@@ -7074,7 +7141,7 @@ class RewindScheduler:
                 runnable = [caller]
             else:
                 runnable = [t for t in self._threads_ordered if t.state == "runnable"]
-            if self.step_cost_ns > 0:
+            if self.step_cost_ns > 0 and charge_step_cost:
                 had_other_runnable = bool(runnable)
                 self._advance_clock_locked(self.step_cost_ns)
                 if self._virtual_budget_exhausted_locked():
