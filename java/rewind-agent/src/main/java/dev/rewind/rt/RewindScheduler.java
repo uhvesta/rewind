@@ -10426,7 +10426,7 @@ public final class RewindScheduler {
             advanceVirtualClockForDecisionLocked(deltaNs);
             decisionKind = ScheduleCodec.KIND_CLOCK_JUMP;
             emitEventLocked(step, "T" + activeTid, EventKind.CLOCK_JUMP, "advance", "",
-                    "delta_ns=" + deltaNs, "vtime_ns=" + virtualTimeNs + " reason=no_progress");
+                    "delta_ns=" + deltaNs, "vtime_ns=" + virtualTimeNs);
             runnable = collectRunnableLocked();
         }
 
