@@ -77,6 +77,47 @@ class PrimitiveSemanticsRtTest {
         return sched.endSession(err);
     }
 
+    /**
+     * Body of the deep fork/join session. Run and replay must execute the same code: event locations
+     * include the caller's source line, so a copy of the body at other lines changes the eventHash.
+     */
+    private static void deepForkJoin(long[] out) {
+        RewindForkJoinPool pool = new RewindForkJoinPool(2);
+        out[0] = pool.invoke(new HookSum(0, 64, true));
+        out[1] = pool.invoke(new HookSum(0, 64, false));
+        pool.shutdown();
+    }
+
+    /** First differing line of two events.jsonl files, for diagnosing a replay mismatch. */
+    private static String firstDivergence(Path run, Path replay) {
+        try {
+            List<String> a = java.nio.file.Files.readAllLines(run);
+            List<String> b = java.nio.file.Files.readAllLines(replay);
+            int n = Math.min(a.size(), b.size());
+            for (int i = 0; i < n; i++) {
+                if (!a.get(i).equals(b.get(i))) {
+                    StringBuilder sb = new StringBuilder("first divergence at line " + (i + 1) + " of " + a.size()
+                            + "/" + b.size() + ":");
+                    for (int j = Math.max(0, i - 3); j <= i; j++) {
+                        sb.append("\n run[").append(j + 1).append("] ").append(clip(a.get(j)));
+                    }
+                    sb.append("\n rep[").append(i + 1).append("] ").append(clip(b.get(i)));
+                    if (i + 1 < b.size()) {
+                        sb.append("\n rep[").append(i + 2).append("] ").append(clip(b.get(i + 1)));
+                    }
+                    return sb.toString();
+                }
+            }
+            return "no differing line; lengths " + a.size() + "/" + b.size();
+        } catch (java.io.IOException | RuntimeException e) {
+            return "events unreadable: " + e;
+        }
+    }
+
+    private static String clip(String line) {
+        return line.length() > 400 ? line.substring(0, 400) + "..." : line;
+    }
+
     private static String describe(RewindScheduler.SessionResult res) {
         return res.status + (res.failure != null ? (": " + res.failure.kind + " " + res.failure.message) : "");
     }
@@ -125,12 +166,7 @@ class PrimitiveSemanticsRtTest {
                 final long[] out = new long[2];
                 final RewindScheduler.SessionConfig c = cfg(dir, "fjdeep-" + s + "-" + seed, seed, s);
                 RewindScheduler.SessionResult res = assertTimeoutPreemptively(Duration.ofSeconds(60), () ->
-                        runSession(c, () -> {
-                            RewindForkJoinPool pool = new RewindForkJoinPool(2);
-                            out[0] = pool.invoke(new HookSum(0, 64, true));
-                            out[1] = pool.invoke(new HookSum(0, 64, false));
-                            pool.shutdown();
-                        }));
+                        runSession(c, () -> deepForkJoin(out)));
                 assertEquals("pass", res.status, describe(res));
                 assertEquals(64L * 63 / 2, out[0]);
                 assertEquals(64L * 63 / 2, out[1]);
@@ -141,14 +177,10 @@ class PrimitiveSemanticsRtTest {
                     rc.parentEventsPath = c.runDir.resolve("events.jsonl");
                     final long[] rout = new long[2];
                     RewindScheduler.SessionResult replay = assertTimeoutPreemptively(Duration.ofSeconds(60), () ->
-                            runSession(rc, () -> {
-                                RewindForkJoinPool pool = new RewindForkJoinPool(2);
-                                rout[0] = pool.invoke(new HookSum(0, 64, true));
-                                rout[1] = pool.invoke(new HookSum(0, 64, false));
-                                pool.shutdown();
-                            }));
+                            runSession(rc, () -> deepForkJoin(rout)));
                     assertEquals("pass", replay.status, describe(replay));
-                    assertEquals(res.eventHash, replay.eventHash, "replay eventHash parity for " + s);
+                    assertEquals(res.eventHash, replay.eventHash, "replay eventHash parity for " + s + "; "
+                            + firstDivergence(c.runDir.resolve("events.jsonl"), rc.runDir.resolve("events.jsonl")));
                 }
             }
         }
