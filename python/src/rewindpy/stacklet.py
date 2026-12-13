@@ -357,7 +357,7 @@ class StackletPool:
             and _orig.orig_active_count() <= 1
             and len(_orig.orig_enumerate()) <= 1
             and self._active_os_threads <= 1
-            and os_thread_count() == 1
+            and _single_os_thread()
         )
 
     def fork_checkpoint(
@@ -457,6 +457,19 @@ def os_thread_count() -> int | None:
     return None
 
 
+def _single_os_thread(settle_s: float = 0.05) -> bool:
+    """True if the kernel reports exactly one thread, allowing a thread that just signalled completion
+    (e.g. a finished blocking-call offload) a few milliseconds to leave; unknown counts are False."""
+    deadline = _orig.orig_monotonic() + settle_s
+    while True:
+        count = os_thread_count()
+        if count == 1:
+            return True
+        if count is None or _orig.orig_monotonic() >= deadline:
+            return False
+        _orig.orig_sleep(0.001)
+
+
 def can_fork_mid_execution(pool: StackletPool | None = None) -> bool:
     """Return True only if the process provably has one OS thread and supports fork.
 
@@ -470,5 +483,5 @@ def can_fork_mid_execution(pool: StackletPool | None = None) -> bool:
         and hasattr(os, "fork")
         and _orig.orig_active_count() <= 1
         and len(_orig.orig_enumerate()) <= 1
-        and os_thread_count() == 1
+        and _single_os_thread()
     )
