@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::parser::{
-    ClassView, CodeView, Instruction, MethodView, Operand, ACC_FINAL, ACC_STATIC,
-    ACC_SYNCHRONIZED, ACC_VOLATILE,
+    ClassView, CodeView, Instruction, MethodView, Operand, ACC_FINAL, ACC_PRIVATE, ACC_STATIC,
+    ACC_SYNCHRONIZED, ACC_SYNTHETIC, ACC_VOLATILE,
 };
 
 /// Test-only javac-compiled fixture classes (seeded corpus + library false-positive shapes).
@@ -370,6 +370,34 @@ fn is_collection_cta_write(owner: &str, name: &str) -> bool {
         && matches!(name, "put" | "remove" | "add" | "set" | "offer" | "poll")
 }
 
+/// `java.util.concurrent` collection types (internal name): their users expect concurrent access.
+fn is_concurrent_collection_type(ty: &str) -> bool {
+    let Some(simple) = ty.strip_prefix("java/util/concurrent/") else {
+        return false;
+    };
+    !simple.contains('/')
+        && (simple.starts_with("Concurrent")
+            || simple.starts_with("CopyOnWrite")
+            || simple.ends_with("BlockingQueue")
+            || simple.ends_with("BlockingDeque")
+            || simple == "LinkedTransferQueue"
+            || simple == "TransferQueue")
+}
+
+/// Atomic compare-and-set style calls whose boolean/previous-value result elects one winner.
+fn is_cas_call(owner: &str, name: &str) -> bool {
+    (owner.starts_with("java/util/concurrent/atomic/")
+        && matches!(
+            name,
+            "compareAndSet"
+                | "weakCompareAndSet"
+                | "weakCompareAndSetVolatile"
+                | "weakCompareAndSetPlain"
+                | "getAndSet"
+        ))
+        || (owner == "java/lang/invoke/VarHandle" && name == "compareAndSet")
+}
+
 // ---------------------------------------------------------------------------
 // Program index
 // ---------------------------------------------------------------------------
@@ -379,6 +407,11 @@ struct ProgramIndex<'a> {
     subclasses: HashMap<String, Vec<String>>,
     field_flags: HashMap<(String, String), (u16, String)>,
     fields_written_outside_init: HashSet<(String, String)>,
+    /// Types a field is initialized with in its declaring class's `<init>`/`<clinit>`
+    /// (`new T(..)` -> `T`, `factory(..)` -> the factory's declared return type).
+    field_init_types: HashMap<(String, String), Vec<String>>,
+    /// Fields annotated `@GuardedBy` (any package).
+    guarded_by_fields: HashSet<(String, String)>,
 }
 
 impl<'a> ProgramIndex<'a> {
@@ -386,6 +419,7 @@ impl<'a> ProgramIndex<'a> {
         let mut class_map = HashMap::new();
         let mut subclasses: HashMap<String, Vec<String>> = HashMap::new();
         let mut field_flags = HashMap::new();
+        let mut guarded_by_fields = HashSet::new();
 
         for cv in classes {
             let cls = s(&cv.this_class).to_string();
@@ -404,25 +438,49 @@ impl<'a> ProgramIndex<'a> {
                     (cls.clone(), s(&f.name).to_string()),
                     (f.access_flags, s(&f.descriptor).to_string()),
                 );
+                if f.annotations.iter().any(|a| a.descriptor.ends_with("GuardedBy;")) {
+                    guarded_by_fields.insert((cls.clone(), s(&f.name).to_string()));
+                }
             }
         }
 
         let mut fields_written_outside_init = HashSet::new();
+        let mut field_init_types: HashMap<(String, String), Vec<String>> = HashMap::new();
         for cv in classes {
+            let cls = s(&cv.this_class);
             for m in &cv.methods {
                 let mname = s(&m.name);
-                if mname == "<init>" || mname == "<clinit>" {
+                let is_init = mname == "<init>" || mname == "<clinit>";
+                let Some(code) = m.code.as_ref() else {
                     continue;
-                }
-                if let Some(code) = m.code.as_ref() {
-                    if let Ok(insns) = code.decode_instructions() {
-                        for insn in &insns {
-                            if insn.opcode == OP_PUTFIELD || insn.opcode == OP_PUTSTATIC {
-                                if let Some((owner, name, _)) = field_ref_target(cv, insn) {
-                                    fields_written_outside_init.insert((owner, name));
-                                }
-                            }
-                        }
+                };
+                let Ok(insns) = code.decode_instructions() else {
+                    continue;
+                };
+                for (idx, insn) in insns.iter().enumerate() {
+                    if insn.opcode != OP_PUTFIELD && insn.opcode != OP_PUTSTATIC {
+                        continue;
+                    }
+                    let Some((owner, name, _)) = field_ref_target(cv, insn) else {
+                        continue;
+                    };
+                    if !is_init {
+                        fields_written_outside_init.insert((owner, name));
+                        continue;
+                    }
+                    // `this.f = new T(..)` / `F = factory(..)`: the value comes straight from the
+                    // preceding constructor or factory call (javac shape).
+                    if owner != cls || idx == 0 || !is_invoke(insns[idx - 1].opcode) {
+                        continue;
+                    }
+                    if let Some((c_owner, c_name, c_desc)) = invoke_target(cv, &insns[idx - 1]) {
+                        let ty = if c_name == "<init>" {
+                            c_owner
+                        } else {
+                            let ret = c_desc.rsplit(')').next().unwrap_or("V");
+                            ret.trim_start_matches('L').trim_end_matches(';').to_string()
+                        };
+                        field_init_types.entry((owner, name)).or_default().push(ty);
                     }
                 }
             }
@@ -433,7 +491,44 @@ impl<'a> ProgramIndex<'a> {
             subclasses,
             field_flags,
             fields_written_outside_init,
+            field_init_types,
+            guarded_by_fields,
         }
+    }
+
+    /// Declaring class, access flags and descriptor of a field, resolved through superclasses.
+    fn resolve_field(&self, owner: &str, name: &str) -> Option<(String, u16, &str)> {
+        let (decl, flags) = self.resolve_field_flags(owner, name)?;
+        let desc = self
+            .field_flags
+            .get(&(decl.clone(), name.to_string()))
+            .map(|(_, d)| d.as_str())?;
+        Some((decl, flags, desc))
+    }
+
+    /// True when the field's declared type, or a type it is initialized with in its declaring
+    /// class's constructor / static initializer, is a `java.util.concurrent` collection: the
+    /// author expects concurrent access, so a non-atomic compound operation on it is a bug.
+    fn is_concurrent_collection_field(&self, owner: &str, name: &str) -> bool {
+        let Some((decl, _, desc)) = self.resolve_field(owner, name) else {
+            return false;
+        };
+        is_concurrent_collection_type(desc.trim_start_matches('L').trim_end_matches(';'))
+            || self
+                .field_init_types
+                .get(&(decl, name.to_string()))
+                .is_some_and(|tys| tys.iter().any(|t| is_concurrent_collection_type(t)))
+    }
+
+    /// Primitive, boolean or (program) enum descriptor: a state flag rather than a reference.
+    fn is_state_flag_type(&self, desc: &str) -> bool {
+        if desc.len() == 1 {
+            return true;
+        }
+        desc.strip_prefix('L')
+            .and_then(|d| d.strip_suffix(';'))
+            .and_then(|d| self.class_map.get(d))
+            .is_some_and(|cv| cv.super_class.as_deref() == Some("java/lang/Enum"))
     }
 
     fn resolve_field_flags(&self, owner: &str, name: &str) -> Option<(String, u16)> {
@@ -1405,6 +1500,94 @@ fn cfg_reachable_between(
     false
 }
 
+/// True when a return/throw is reachable from `from_idx` without passing `avoid_idx`, i.e.
+/// `avoid_idx` does not post-dominate `from_idx` (exception edges are not modeled).
+fn can_exit_avoiding(am: &AnalyzedMethod<'_>, from_idx: usize, avoid_idx: usize) -> bool {
+    let scan = |range: std::ops::RangeInclusive<usize>| -> Option<bool> {
+        for idx in range {
+            if idx == avoid_idx {
+                return Some(false);
+            }
+            if is_return_or_throw(am.insns[idx].opcode) {
+                return Some(true);
+            }
+        }
+        None
+    };
+    let start_blk = am.insn_to_block[from_idx];
+    if let Some(found) = scan((from_idx + 1)..=am.blocks[start_blk].end_idx) {
+        return found;
+    }
+    let mut visited = vec![false; am.blocks.len()];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for &b in &am.blocks[start_blk].succs {
+        if !visited[b] {
+            visited[b] = true;
+            queue.push_back(b);
+        }
+    }
+    while let Some(b) = queue.pop_front() {
+        let blk = &am.blocks[b];
+        match scan(blk.start_idx..=blk.end_idx) {
+            Some(true) => return true,
+            Some(false) => continue,
+            None => {
+                for &s_blk in &blk.succs {
+                    if !visited[s_blk] {
+                        visited[s_blk] = true;
+                        queue.push_back(s_blk);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True when the value consumed at `idx` is (transitively, through operand producers and
+/// locals) computed from the value produced at `src_bci`.
+fn value_depends_on(am: &AnalyzedMethod<'_>, idx: usize, src_bci: u32) -> bool {
+    let mut stack: Vec<u32> = am.consumed_producers[idx].iter().copied().collect();
+    let mut seen = HashSet::new();
+    while let Some(bci) = stack.pop() {
+        if bci == src_bci {
+            return true;
+        }
+        if !seen.insert(bci) || seen.len() > 512 {
+            continue;
+        }
+        if let Some(&p_idx) = am.bci_to_idx.get(&bci) {
+            if p_idx != idx {
+                stack.extend(am.consumed_producers[p_idx].iter().copied());
+            }
+        }
+    }
+    false
+}
+
+/// True when every path from method entry to `r_idx` passes an atomic CAS (or `tryLock`) whose
+/// result feeds a branch: only the thread that won the CAS reaches the window.
+fn cas_guard_dominates(am: &AnalyzedMethod<'_>, r_idx: usize) -> bool {
+    for (i, insn) in am.insns.iter().enumerate().take(r_idx) {
+        if !is_invoke(insn.opcode) {
+            continue;
+        }
+        let Some((owner, name, _)) = invoke_target(am.cv, insn) else {
+            continue;
+        };
+        if !(is_cas_call(&owner, &name) || (name == "tryLock" && is_lock_owner(&owner))) {
+            continue;
+        }
+        let feeds_branch = am.insns.iter().enumerate().any(|(c, ci)| {
+            is_cond_branch(ci.opcode) && am.consumed_producers[c].contains(&insn.bci)
+        });
+        if feeds_branch && !cfg_reachable_between(am, 0, r_idx, false, false, Some(i)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn make_finding(
     am: &AnalyzedMethod<'_>,
     kind: ConcurrencyBugKind,
@@ -1869,9 +2052,45 @@ fn detect_non_atomic_volatile_rmw(
 // Detector 3: Unsynchronized Check-Then-Act
 // ---------------------------------------------------------------------------
 
+/// Program-wide facts the check-then-act detector needs as evidence of concurrent use.
+struct CtaEvidence {
+    /// `(accessing class, declaring class, field)` read or written somewhere in the accessing
+    /// class while a lock is held (outside constructors / static initializers).
+    locked_field_access: HashSet<(String, String, String)>,
+}
+
+impl CtaEvidence {
+    fn collect(methods: &[AnalyzedMethod<'_>], prog: &ProgramIndex<'_>) -> Self {
+        let mut locked_field_access = HashSet::new();
+        for am in methods {
+            let mname = s(&am.method.name);
+            if mname == "<init>" || mname == "<clinit>" {
+                continue;
+            }
+            let cls = s(&am.cv.this_class);
+            for (idx, insn) in am.insns.iter().enumerate() {
+                if am.min_lock_depth[idx] == 0
+                    || !matches!(insn.opcode, OP_GETFIELD | OP_PUTFIELD | OP_GETSTATIC | OP_PUTSTATIC)
+                {
+                    continue;
+                }
+                if let Some((owner, name, _)) = field_ref_target(am.cv, insn) {
+                    let decl = prog
+                        .resolve_field_flags(&owner, &name)
+                        .map(|(d, _)| d)
+                        .unwrap_or(owner);
+                    locked_field_access.insert((cls.to_string(), decl, name));
+                }
+            }
+        }
+        Self { locked_field_access }
+    }
+}
+
 fn detect_unsynchronized_cta(
     am: &AnalyzedMethod<'_>,
     prog: &ProgramIndex<'_>,
+    ev: &CtaEvidence,
     dcl_reported: &HashSet<(String, String, String, String, String)>,
     rmw_reported: &HashSet<(String, String, String, String, String)>,
     out: &mut Vec<ConcurrencyFinding>,
@@ -1910,9 +2129,50 @@ fn detect_unsynchronized_cta(
     let cls = s(&am.cv.this_class).to_string();
     let mdesc = s(&am.method.descriptor).to_string();
 
-    // (a) Field Check-Then-Act
+    // Index the unlocked candidate instructions once instead of rescanning the method per read.
+    let mut branches: Vec<usize> = Vec::new();
+    let mut field_writes: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    let mut coll_writes: HashMap<(String, String), Vec<(usize, String)>> = HashMap::new();
+    for (idx, insn) in am.insns.iter().enumerate() {
+        if am.min_lock_depth[idx] > 0 {
+            continue;
+        }
+        let op = insn.opcode;
+        if is_cond_branch(op) {
+            branches.push(idx);
+        } else if op == OP_PUTFIELD || op == OP_PUTSTATIC {
+            if let Some((o, n, _)) = field_ref_target(am.cv, insn) {
+                field_writes.entry((o, n)).or_default().push(idx);
+            }
+        } else if is_invoke(op) {
+            let Some((o, m, _)) = invoke_target(am.cv, insn) else {
+                continue;
+            };
+            let is_write = is_collection_cta_write(&o, &m)
+                || (m == "replace" && is_collection_cta_write(&o, "put"));
+            if !is_write {
+                continue;
+            }
+            if let Some(ValOrigin::Field(fo, fnm)) = am.operand_origins[idx].first() {
+                coll_writes
+                    .entry((fo.clone(), fnm.clone()))
+                    .or_default()
+                    .push((idx, m));
+            }
+        }
+    }
+
+    // (a) Field Check-Then-Act. Reported only with evidence of intended concurrent use:
+    //   high   - the field is accessed with a lock held elsewhere in this class (inconsistent
+    //            synchronization, SpotBugs IS2 style) or is annotated @GuardedBy;
+    //   medium - a volatile primitive/boolean/enum state flag (`if (!started) started = true`).
+    // Plain fields with no lock evidence (lazy-init caches, iterator cursors, confined state)
+    // are not reported: nothing indicates they are shared.
     let mut reported_fields = HashSet::new();
     for (r_idx, r_insn) in am.insns.iter().enumerate() {
+        if field_writes.is_empty() {
+            break;
+        }
         if r_insn.opcode != OP_GETFIELD && r_insn.opcode != OP_GETSTATIC {
             continue;
         }
@@ -1922,7 +2182,14 @@ fn detect_unsynchronized_cta(
         let Some((owner, fname, fdesc)) = field_ref_target(am.cv, r_insn) else {
             continue;
         };
-        let Some((_, flags)) = prog.resolve_field_flags(&owner, &fname) else {
+        let fkey = (owner.clone(), fname.clone());
+        let Some(writes) = field_writes.get(&fkey) else {
+            continue;
+        };
+        if reported_fields.contains(&fkey) {
+            continue;
+        }
+        let Some((decl, flags)) = prog.resolve_field_flags(&owner, &fname) else {
             continue;
         };
         if (flags & ACC_FINAL) != 0 {
@@ -1938,60 +2205,94 @@ fn detect_unsynchronized_cta(
         if dcl_reported.contains(&key) || rmw_reported.contains(&key) {
             continue;
         }
+        let lock_evidence = ev
+            .locked_field_access
+            .contains(&(cls.clone(), decl.clone(), fname.clone()))
+            || prog.guarded_by_fields.contains(&(decl.clone(), fname.clone()));
+        let volatile_flag = (flags & ACC_VOLATILE) != 0 && prog.is_state_flag_type(&fdesc);
+        let severity = if lock_evidence {
+            "high"
+        } else if volatile_flag {
+            "medium"
+        } else {
+            continue;
+        };
 
-        // Conditional branch consuming r_insn.bci.
-        for (c_idx, c_insn) in am.insns.iter().enumerate() {
-            if c_idx <= r_idx || !is_cond_branch(c_insn.opcode) || am.min_lock_depth[c_idx] > 0 {
+        // A branch on the read must control the write: the write must not post-dominate the
+        // branch (`if (x == 0) log(); x = 4;` is not check-then-act) unless the written value is
+        // computed from the read.
+        let mut hit = None;
+        'search: for &c_idx in &branches {
+            if c_idx <= r_idx || !am.consumed_producers[c_idx].contains(&r_insn.bci) {
                 continue;
             }
-            if !am.consumed_producers[c_idx].contains(&r_insn.bci) {
-                continue;
-            }
-            // Write to the SAME field reachable from c_idx with lock_depth == 0.
-            for (w_idx, w_insn) in am.insns.iter().enumerate() {
-                if w_idx <= c_idx || am.min_lock_depth[w_idx] > 0 {
-                    continue;
-                }
-                if w_insn.opcode != OP_PUTFIELD && w_insn.opcode != OP_PUTSTATIC {
-                    continue;
-                }
-                let Some((w_o, w_n, _)) = field_ref_target(am.cv, w_insn) else {
-                    continue;
-                };
-                if w_o != owner || w_n != fname {
+            for &w_idx in writes {
+                if w_idx <= c_idx {
                     continue;
                 }
                 if cfg_reachable_between(am, c_idx, w_idx, true, false, Some(r_idx))
-                    && reported_fields.insert((owner.clone(), fname.clone()))
+                    && (can_exit_avoiding(am, c_idx, w_idx)
+                        || value_depends_on(am, w_idx, r_insn.bci))
                 {
-                    let fq = format!("{}.{}:{}", owner.replace('/', "."), fname, fdesc);
-                    out.push(make_finding(
-                        am,
-                        ConcurrencyBugKind::UnsynchronizedCheckThenAct,
-                        "high",
-                        r_insn.bci,
-                        fq.clone(),
-                        format!(
-                            "Unsynchronized check-then-act on field {fq}: state checked at bci {} can be invalidated before write at bci {}",
-                            c_insn.bci, w_insn.bci
-                        ),
-                        format!(
-                            "Protect the check and update on `{fname}` with a shared lock or atomic CAS."
-                        ),
-                        vec![
-                            format!("check_read@{}:{owner}.{fname}", r_insn.bci),
-                            format!("branch@{}", c_insn.bci),
-                            format!("act_write@{}:{owner}.{fname}", w_insn.bci),
-                        ],
-                    ));
+                    hit = Some((c_idx, w_idx));
+                    break 'search;
                 }
             }
         }
+        let Some((c_idx, w_idx)) = hit else {
+            continue;
+        };
+        if cas_guard_dominates(am, r_idx) {
+            continue;
+        }
+        reported_fields.insert(fkey);
+        let (c_insn, w_insn) = (&am.insns[c_idx], &am.insns[w_idx]);
+        let fq = format!("{}.{}:{}", owner.replace('/', "."), fname, fdesc);
+        let (description, remediation) = if lock_evidence {
+            (
+                format!(
+                    "Unsynchronized check-then-act on field {fq}: state checked at bci {} can be invalidated before write at bci {}, while other accesses to `{fname}` in this class hold a lock (inconsistent synchronization)",
+                    c_insn.bci, w_insn.bci
+                ),
+                format!(
+                    "Hold the same lock that guards `{fname}` elsewhere across the check and the update, or use an atomic CAS."
+                ),
+            )
+        } else {
+            (
+                format!(
+                    "Non-atomic check-then-act on volatile state flag {fq}: two threads can both pass the check at bci {} before either writes at bci {}",
+                    c_insn.bci, w_insn.bci
+                ),
+                format!(
+                    "Replace `{fname}` with an `AtomicBoolean`/`AtomicReference` and `compareAndSet`, or guard the transition with a lock."
+                ),
+            )
+        };
+        out.push(make_finding(
+            am,
+            ConcurrencyBugKind::UnsynchronizedCheckThenAct,
+            severity,
+            r_insn.bci,
+            fq,
+            description,
+            remediation,
+            vec![
+                format!("check_read@{}:{owner}.{fname}", r_insn.bci),
+                format!("branch@{}", c_insn.bci),
+                format!("act_write@{}:{owner}.{fname}", w_insn.bci),
+            ],
+        ));
     }
 
-    // (b) Map/Collection Check-Then-Act
+    // (b) Map/Collection Check-Then-Act, only on java.util.concurrent collections (declared or
+    // constructed type): a compound op on a concurrent collection defeats its thread safety,
+    // while HashMap/ArrayList fields carry no evidence of concurrent use.
     let mut reported_cols = HashSet::new();
     for (r_idx, r_insn) in am.insns.iter().enumerate() {
+        if coll_writes.is_empty() {
+            break;
+        }
         if !is_invoke(r_insn.opcode) || am.min_lock_depth[r_idx] > 0 {
             continue;
         }
@@ -2005,56 +2306,83 @@ fn detect_unsynchronized_cta(
         else {
             continue;
         };
+        let fkey = (f_owner.clone(), f_name.clone());
+        let Some(writes) = coll_writes.get(&fkey) else {
+            continue;
+        };
+        if reported_cols.contains(&fkey) || !prog.is_concurrent_collection_field(&f_owner, &f_name)
+        {
+            continue;
+        }
 
-        for (c_idx, c_insn) in am.insns.iter().enumerate() {
-            if c_idx <= r_idx || !is_cond_branch(c_insn.opcode) || am.min_lock_depth[c_idx] > 0 {
+        // (b1) a branch on the check result controls the mutation.
+        let mut hit: Option<(Option<usize>, usize, &str)> = None;
+        'search: for &c_idx in &branches {
+            if c_idx <= r_idx || !am.consumed_producers[c_idx].contains(&r_insn.bci) {
                 continue;
             }
-            if !am.consumed_producers[c_idx].contains(&r_insn.bci) {
-                continue;
-            }
-
-            for (w_idx, w_insn) in am.insns.iter().enumerate() {
-                if w_idx <= c_idx || !is_invoke(w_insn.opcode) || am.min_lock_depth[w_idx] > 0 {
+            for (w_idx, w_method) in writes {
+                if *w_idx <= c_idx {
                     continue;
                 }
-                let Some((w_owner, w_method, _)) = invoke_target(am.cv, w_insn) else {
-                    continue;
-                };
-                if !is_collection_cta_write(&w_owner, &w_method) {
-                    continue;
-                }
-                let Some(ValOrigin::Field(wo, wn)) = am.operand_origins[w_idx].first() else {
-                    continue;
-                };
-                if wo != &f_owner || wn != &f_name {
-                    continue;
-                }
-                if cfg_reachable_between(am, c_idx, w_idx, true, false, Some(r_idx))
-                    && reported_cols.insert((f_owner.clone(), f_name.clone()))
+                if cfg_reachable_between(am, c_idx, *w_idx, true, false, Some(r_idx))
+                    && can_exit_avoiding(am, c_idx, *w_idx)
                 {
-                    let fq = format!("{}.{}", f_owner.replace('/', "."), f_name);
-                    out.push(make_finding(
-                        am,
-                        ConcurrencyBugKind::UnsynchronizedCheckThenAct,
-                        "high",
-                        r_insn.bci,
-                        fq.clone(),
-                        format!(
-                            "Unsynchronized collection check-then-act on {fq}: `{c_method}` checked before `{w_method}` without holding a lock"
-                        ),
-                        format!(
-                            "Use atomic map operations (`putIfAbsent`, `computeIfAbsent`) or synchronize the check and mutation on `{f_name}`."
-                        ),
-                        vec![
-                            format!("check_call@{}:{f_name}.{c_method}", r_insn.bci),
-                            format!("branch@{}", c_insn.bci),
-                            format!("act_call@{}:{f_name}.{w_method}", w_insn.bci),
-                        ],
-                    ));
+                    hit = Some((Some(c_idx), *w_idx, w_method.as_str()));
+                    break 'search;
                 }
             }
         }
+        // (b2) get-then-put: the value written back is computed from the value read.
+        if hit.is_none() && c_method == "get" {
+            hit = writes
+                .iter()
+                .find(|(w_idx, w_method)| {
+                    *w_idx > r_idx
+                        && matches!(w_method.as_str(), "put" | "replace")
+                        && value_depends_on(am, *w_idx, r_insn.bci)
+                        && cfg_reachable_between(am, r_idx, *w_idx, true, false, None)
+                })
+                .map(|(w_idx, w_method)| (None, *w_idx, w_method.as_str()));
+        }
+        let Some((c_idx, w_idx, w_method)) = hit else {
+            continue;
+        };
+        reported_cols.insert(fkey);
+        let w_insn = &am.insns[w_idx];
+        let fq = format!("{}.{}", f_owner.replace('/', "."), f_name);
+        let (description, remediation, middle) = match c_idx {
+            Some(c) => (
+                format!(
+                    "Unsynchronized check-then-act on concurrent collection {fq}: `{c_method}` checked before `{w_method}` without holding a lock"
+                ),
+                format!(
+                    "Use atomic operations (`putIfAbsent`, `computeIfAbsent`, `remove(key, value)`) or synchronize the check and mutation on `{f_name}`."
+                ),
+                format!("branch@{}", am.insns[c].bci),
+            ),
+            None => (
+                format!(
+                    "Non-atomic get-then-{w_method} on concurrent collection {fq}: the value read by `get` is written back by `{w_method}`, so concurrent updates are lost"
+                ),
+                format!("Use `merge`/`compute` (or a CAS loop with `replace(key, old, new)`) on `{f_name}`."),
+                format!("value_flow@{}->{}", r_insn.bci, w_insn.bci),
+            ),
+        };
+        out.push(make_finding(
+            am,
+            ConcurrencyBugKind::UnsynchronizedCheckThenAct,
+            "high",
+            r_insn.bci,
+            fq,
+            description,
+            remediation,
+            vec![
+                format!("check_call@{}:{f_name}.{c_method}", r_insn.bci),
+                middle,
+                format!("act_call@{}:{f_name}.{w_method}", w_insn.bci),
+            ],
+        ));
     }
 }
 
@@ -2784,6 +3112,90 @@ impl<'g> CycleSearch<'g, '_> {
 }
 
 // ---------------------------------------------------------------------------
+// Entry locksets of non-overridable helpers
+// ---------------------------------------------------------------------------
+
+/// Must-lockset over the call graph for methods that can only be called from code we see:
+/// private methods and synthetic `access$NNN` accessors. If EVERY call site of such a method
+/// holds a lock (the caller is `synchronized`, the call sits at lock depth > 0, or the caller
+/// itself inherits an entry lock), the helper runs with a lock held and its minimum lock depth is
+/// raised by one. Greatest fixpoint, so mutually recursive helpers called only under a lock stay
+/// locked. Uncalled helpers (reflection, dead code) and public/protected/package methods keep
+/// their own depth (unknown callers). Lambda bodies are deliberately excluded: creating a lambda
+/// under a lock does not mean its body runs under that lock.
+fn inherit_caller_entry_locks(methods: &mut [AnalyzedMethod<'_>]) {
+    let n = methods.len();
+    let is_candidate = |am: &AnalyzedMethod<'_>| {
+        let name = s(&am.method.name);
+        let flags = am.method.access_flags;
+        if name == "<init>" || name == "<clinit>" || (flags & ACC_SYNCHRONIZED) != 0 {
+            return false;
+        }
+        ((flags & ACC_PRIVATE) != 0 && !name.starts_with("lambda$"))
+            || ((flags & ACC_SYNTHETIC) != 0
+                && (flags & ACC_STATIC) != 0
+                && name.starts_with("access$"))
+    };
+    let mut index: HashMap<(String, String, String), usize> = HashMap::new();
+    for (i, am) in methods.iter().enumerate() {
+        if is_candidate(am) {
+            index.insert(
+                (
+                    s(&am.cv.this_class).to_string(),
+                    s(&am.method.name).to_string(),
+                    s(&am.method.descriptor).to_string(),
+                ),
+                i,
+            );
+        }
+    }
+    if index.is_empty() {
+        return;
+    }
+    // sites[callee] = (caller, call site already holds a lock)
+    let mut sites: Vec<Vec<(usize, bool)>> = vec![Vec::new(); n];
+    for (caller, am) in methods.iter().enumerate() {
+        for call in &am.calls {
+            if call.opcode == OP_INVOKEDYNAMIC {
+                continue;
+            }
+            let key = (call.owner.clone(), call.name.clone(), call.descriptor.clone());
+            if let Some(&callee) = index.get(&key) {
+                let locked = am
+                    .bci_to_idx
+                    .get(&call.bci)
+                    .is_some_and(|&idx| am.min_lock_depth[idx] > 0);
+                sites[callee].push((caller, locked));
+            }
+        }
+    }
+    let mut entry_locked: Vec<bool> = (0..n).map(|i| !sites[i].is_empty()).collect();
+    loop {
+        let mut changed = false;
+        for m in 0..n {
+            if entry_locked[m]
+                && sites[m]
+                    .iter()
+                    .any(|&(caller, locked)| !locked && !entry_locked[caller])
+            {
+                entry_locked[m] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (am, locked) in methods.iter_mut().zip(entry_locked) {
+        if locked {
+            for d in &mut am.min_lock_depth {
+                *d += 1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Public entry point
 // ---------------------------------------------------------------------------
 
@@ -2819,6 +3231,9 @@ fn run_detectors_with_budgets(
         }
     }
 
+    inherit_caller_entry_locks(&mut analyzed);
+    let cta_evidence = CtaEvidence::collect(&analyzed, &prog);
+
     let mut findings = Vec::new();
     let mut dcl_reported = HashSet::new();
     let mut rmw_reported = HashSet::new();
@@ -2830,7 +3245,14 @@ fn run_detectors_with_budgets(
     }
 
     for am in &analyzed {
-        detect_unsynchronized_cta(am, &prog, &dcl_reported, &rmw_reported, &mut findings);
+        detect_unsynchronized_cta(
+            am,
+            &prog,
+            &cta_evidence,
+            &dcl_reported,
+            &rmw_reported,
+            &mut findings,
+        );
     }
 
     detect_laog_cycles(&analyzed, &prog, laog_budgets, &mut findings, &mut notes);
@@ -3239,24 +3661,50 @@ mod tests {
 
     #[test]
     fn unsynchronized_cta_field_and_map_positive_and_negative() {
-        // Field CTA positive
-        let mut bf = MiniClassBuilder::new("com/example/FieldCta", "java/lang/Object");
-        bf.add_field(0x0002, "initialized", "Z");
-        let f_init = bf.fieldref("com/example/FieldCta", "initialized", "Z");
-        // 0: aload_0; 1: getfield; 4: ifne +7 (-> 11); 7: aload_0; 8: iconst_1; 9: putfield; 12: return
-        let mut f_code = vec![OP_ALOAD_0, OP_GETFIELD];
-        f_code.extend_from_slice(&u16_be(f_init));
-        f_code.push(OP_IFNE);
-        f_code.extend_from_slice(&8i16.to_be_bytes()); // 4 + 8 = 12
-        f_code.extend_from_slice(&[OP_ALOAD_0, 0x04, OP_PUTFIELD]);
-        f_code.extend_from_slice(&u16_be(f_init));
-        f_code.push(OP_RETURN);
-        bf.add_method(0x0001, "initOnce", "()V".into(), 2, 1, f_code.clone(), vec![(0, 15)]);
-        let bf_bytes = bf.build();
+        // Field CTA: `if (initialized) return; initialized = true;` in initOnce(). Reported (high)
+        // only when the class also accesses the field under a lock (synchronized reset()).
+        // Before PREEMPT F-02 the no-evidence variant was reported too; that encoded a false
+        // positive (nothing says the object is shared), so it is now a negative case.
+        fn build_field_cta(cls: &str, with_locked_reset: bool) -> Vec<u8> {
+            let mut bf = MiniClassBuilder::new(cls, "java/lang/Object");
+            bf.add_field(0x0002, "initialized", "Z");
+            let f_init = bf.fieldref(cls, "initialized", "Z");
+            // 0: aload_0; 1: getfield; 4: ifne +8 (-> 12); 7: aload_0; 8: iconst_1; 9: putfield; 12: return
+            let mut f_code = vec![OP_ALOAD_0, OP_GETFIELD];
+            f_code.extend_from_slice(&u16_be(f_init));
+            f_code.push(OP_IFNE);
+            f_code.extend_from_slice(&8i16.to_be_bytes()); // 4 + 8 = 12
+            f_code.extend_from_slice(&[OP_ALOAD_0, 0x04, OP_PUTFIELD]);
+            f_code.extend_from_slice(&u16_be(f_init));
+            f_code.push(OP_RETURN);
+            bf.add_method(0x0001, "initOnce", "()V".into(), 2, 1, f_code, vec![(0, 15)]);
+            if with_locked_reset {
+                let mut r_code = vec![OP_ALOAD_0, 0x03, OP_PUTFIELD];
+                r_code.extend_from_slice(&u16_be(f_init));
+                r_code.push(OP_RETURN);
+                bf.add_method(
+                    0x0001 | ACC_SYNCHRONIZED,
+                    "reset",
+                    "()V".into(),
+                    2,
+                    1,
+                    r_code,
+                    vec![(0, 16)],
+                );
+            }
+            bf.build()
+        }
+        let bf_bytes = build_field_cta("com/example/FieldCta", true);
         let bf_cv = parse_class(&bf_bytes).unwrap();
         let f_res = run_concurrency_detectors(&[bf_cv]).unwrap();
         assert_eq!(f_res.len(), 1);
         assert_eq!(f_res[0].kind, ConcurrencyBugKind::UnsynchronizedCheckThenAct);
+        assert_eq!(f_res[0].severity, "high");
+        assert_eq!(f_res[0].method_name, "initOnce");
+
+        let plain_bytes = build_field_cta("com/example/FieldCtaUnshared", false);
+        let plain_cv = parse_class(&plain_bytes).unwrap();
+        assert!(run_concurrency_detectors(&[plain_cv]).unwrap().is_empty());
 
         // Field CTA negative: ACC_SYNCHRONIZED method -> 0 findings
         let mut bf_sync = MiniClassBuilder::new("com/example/FieldCtaSync", "java/lang/Object");
@@ -3282,43 +3730,52 @@ mod tests {
         let bf_sync_cv = parse_class(&bf_sync_bytes).unwrap();
         assert!(run_concurrency_detectors(&[bf_sync_cv]).unwrap().is_empty());
 
-        // Map CTA positive: if (!map.containsKey(k)) map.put(k, v)
-        let mut bm = MiniClassBuilder::new("com/example/MapCta", "java/lang/Object");
-        bm.add_field(0x0002 | ACC_FINAL, "cache", "Ljava/util/Map;");
-        let f_cache = bm.fieldref("com/example/MapCta", "cache", "Ljava/util/Map;");
-        let m_ck = bm.iface_methodref("java/util/Map", "containsKey", "(Ljava/lang/Object;)Z");
-        let m_put = bm.iface_methodref(
-            "java/util/Map",
-            "put",
-            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-        );
-        // 0: aload_0; 1: getfield cache; 4: aload_1; 5: invokeinterface containsKey (5) -> 10
-        // 10: ifne +12 (-> 22); 13: aload_0; 14: getfield cache; 17: aload_1; 18: aload_2; 19: invokeinterface put (5) -> 24; 24: pop; 25: return
-        let mut m_code = vec![OP_ALOAD_0, OP_GETFIELD];
-        m_code.extend_from_slice(&u16_be(f_cache));
-        m_code.extend_from_slice(&[OP_ALOAD_1, OP_INVOKEINTERFACE]);
-        m_code.extend_from_slice(&u16_be(m_ck));
-        m_code.extend_from_slice(&[2, 0, OP_IFNE]);
-        m_code.extend_from_slice(&15i16.to_be_bytes()); // 10 + 15 = 25
-        m_code.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
-        m_code.extend_from_slice(&u16_be(f_cache));
-        m_code.extend_from_slice(&[OP_ALOAD_1, OP_ALOAD_2, OP_INVOKEINTERFACE]);
-        m_code.extend_from_slice(&u16_be(m_put));
-        m_code.extend_from_slice(&[3, 0, OP_POP, OP_RETURN]);
-        bm.add_method(
-            0x0001,
-            "putIfMissing",
-            "(Ljava/lang/Object;Ljava/lang/Object;)V".into(),
-            3,
-            3,
-            m_code,
-            vec![(0, 22)],
-        );
-        let bm_bytes = bm.build();
+        // Map CTA: if (!map.containsKey(k)) map.put(k, v). Reported only when the field is a
+        // java.util.concurrent collection; a plain Map field carries no evidence of sharing.
+        fn build_map_cta(cls: &str, map_ty: &str) -> Vec<u8> {
+            let field_desc = format!("L{map_ty};");
+            let mut bm = MiniClassBuilder::new(cls, "java/lang/Object");
+            bm.add_field(0x0002 | ACC_FINAL, "cache", &field_desc);
+            let f_cache = bm.fieldref(cls, "cache", &field_desc);
+            let m_ck = bm.iface_methodref(map_ty, "containsKey", "(Ljava/lang/Object;)Z");
+            let m_put = bm.iface_methodref(
+                map_ty,
+                "put",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            );
+            // 0: aload_0; 1: getfield cache; 4: aload_1; 5: invokeinterface containsKey (5) -> 10
+            // 10: ifne +12 (-> 22); 13: aload_0; 14: getfield cache; 17: aload_1; 18: aload_2; 19: invokeinterface put (5) -> 24; 24: pop; 25: return
+            let mut m_code = vec![OP_ALOAD_0, OP_GETFIELD];
+            m_code.extend_from_slice(&u16_be(f_cache));
+            m_code.extend_from_slice(&[OP_ALOAD_1, OP_INVOKEINTERFACE]);
+            m_code.extend_from_slice(&u16_be(m_ck));
+            m_code.extend_from_slice(&[2, 0, OP_IFNE]);
+            m_code.extend_from_slice(&15i16.to_be_bytes()); // 10 + 15 = 25
+            m_code.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+            m_code.extend_from_slice(&u16_be(f_cache));
+            m_code.extend_from_slice(&[OP_ALOAD_1, OP_ALOAD_2, OP_INVOKEINTERFACE]);
+            m_code.extend_from_slice(&u16_be(m_put));
+            m_code.extend_from_slice(&[3, 0, OP_POP, OP_RETURN]);
+            bm.add_method(
+                0x0001,
+                "putIfMissing",
+                "(Ljava/lang/Object;Ljava/lang/Object;)V".into(),
+                3,
+                3,
+                m_code,
+                vec![(0, 22)],
+            );
+            bm.build()
+        }
+        let bm_bytes = build_map_cta("com/example/MapCta", "java/util/concurrent/ConcurrentMap");
         let bm_cv = parse_class(&bm_bytes).unwrap();
         let m_res = run_concurrency_detectors(&[bm_cv]).unwrap();
         assert_eq!(m_res.len(), 1);
         assert_eq!(m_res[0].kind, ConcurrencyBugKind::UnsynchronizedCheckThenAct);
+
+        let plain_map = build_map_cta("com/example/PlainMapCta", "java/util/Map");
+        let plain_map_cv = parse_class(&plain_map).unwrap();
+        assert!(run_concurrency_detectors(&[plain_map_cv]).unwrap().is_empty());
 
         // Map CTA negative: putIfAbsent without containsKey -> 0 findings
         let mut bma = MiniClassBuilder::new("com/example/MapAtomic", "java/lang/Object");
