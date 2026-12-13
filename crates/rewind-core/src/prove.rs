@@ -3096,8 +3096,462 @@ fn enumerate_active_perturbations(rec: &RunRecord) -> Vec<ActivePerturbation> {
     active
 }
 
-/// Isolate the exact single perturbation flag/option that is both necessary (leave-one-out passes)
-/// and sufficient (enabling only that factor on a clean baseline reproduces the failure).
+/// One run configuration of a single-factor contrast: the request and the environment overlay it
+/// is launched with (empty for perturbation factors).
+#[derive(Clone, Debug)]
+struct ContrastSpec {
+    req: RunRequest,
+    env: Vec<(String, String)>,
+}
+
+/// Names of the factor-relevant fields in which `a` and `b` differ: `seed`, every differing
+/// `PerturbationConfig` key (camelCase, as serialized), `failOnExternalIo`, `faultInject`,
+/// `timezone`, `locale`, `virtualCpus`, and `env:<NAME>` for every differing overlay variable.
+fn factor_contrast_fields(a: &ContrastSpec, b: &ContrastSpec) -> Vec<String> {
+    let mut out = Vec::new();
+    if a.req.seed != b.req.seed {
+        out.push("seed".to_string());
+    }
+    let pa = serde_json::to_value(&a.req.perturbations).unwrap_or(serde_json::Value::Null);
+    let pb = serde_json::to_value(&b.req.perturbations).unwrap_or(serde_json::Value::Null);
+    match (pa.as_object(), pb.as_object()) {
+        (Some(ma), Some(mb)) => {
+            let keys: BTreeSet<&String> = ma.keys().chain(mb.keys()).collect();
+            for key in keys {
+                if ma.get(key) != mb.get(key) {
+                    out.push(key.clone());
+                }
+            }
+        }
+        _ => {
+            if a.req.perturbations != b.req.perturbations {
+                out.push("perturbations".to_string());
+            }
+        }
+    }
+    if a.req.fail_on_external_io != b.req.fail_on_external_io {
+        out.push("failOnExternalIo".to_string());
+    }
+    if a.req.fault_inject != b.req.fault_inject {
+        out.push("faultInject".to_string());
+    }
+    if a.req.timezone != b.req.timezone {
+        out.push("timezone".to_string());
+    }
+    if a.req.locale != b.req.locale {
+        out.push("locale".to_string());
+    }
+    if a.req.virtual_cpus != b.req.virtual_cpus {
+        out.push("virtualCpus".to_string());
+    }
+    let env_a: BTreeMap<&str, &str> = a.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let env_b: BTreeMap<&str, &str> = b.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let env_keys: BTreeSet<&str> = env_a.keys().chain(env_b.keys()).copied().collect();
+    for key in env_keys {
+        if env_a.get(key) != env_b.get(key) {
+            out.push(format!("env:{key}"));
+        }
+    }
+    out
+}
+
+/// A candidate factor A of a single-factor proof, with the two runs it adds to FULL and CLEAN.
+struct FactorCandidate {
+    /// The [`factor_contrast_fields`] name of A.
+    field: String,
+    /// Overlay variables that only carry A's value (allowed beside `field` as `env:<NAME>`).
+    env_keys: Vec<String>,
+    /// FULL with only A at its pass value.
+    full_minus: ContrastSpec,
+    /// CLEAN with only A at its fail value.
+    clean_plus: ContrastSpec,
+}
+
+/// `diff` (from [`factor_contrast_fields`]) names `cand.field` and nothing but A's own overlay keys.
+fn is_single_factor_contrast(diff: &[String], cand: &FactorCandidate) -> bool {
+    diff.iter().any(|f| *f == cand.field)
+        && diff.iter().all(|f| {
+            *f == cand.field
+                || f
+                    .strip_prefix("env:")
+                    .is_some_and(|k| cand.env_keys.iter().any(|e| e == k))
+        })
+}
+
+/// The four runs a single-factor verdict rests on (two of them the same runs when one factor is active).
+struct FactorWitness {
+    candidate: usize,
+    full: RunRecord,
+    full_minus: RunRecord,
+    clean: RunRecord,
+    clean_plus: RunRecord,
+    single_active: bool,
+}
+
+enum FactorSearchOutcome {
+    Witness(Box<FactorWitness>),
+    Inconclusive {
+        cause_kind: String,
+        explanation: String,
+    },
+}
+
+/// Run `spec` with `adapter`, through an [`EnvOverlayAdapter`] when it carries overlay variables.
+fn execute_contrast_spec(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    spec: &ContrastSpec,
+) -> Result<RunRecord> {
+    if spec.env.is_empty() {
+        execute_single_run(store, adapter, &spec.req)
+    } else {
+        let overlay = EnvOverlayAdapter {
+            inner: adapter,
+            env_overrides: spec.env.clone(),
+        };
+        execute_single_run(store, &overlay, &spec.req)
+    }
+}
+
+/// Cold replay of `rec` under the configuration it was executed with
+/// ([`replay_run_and_verify_counted`]: the replay enters `outcome_breakdown`).
+fn replay_contrast_run(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    rec: &RunRecord,
+    spec: &ContrastSpec,
+    probes_executed: &mut usize,
+    guard: &ProveProbeGuard<'_>,
+    outcome_breakdown: &mut OutcomeBreakdown,
+) -> Result<bool> {
+    if spec.env.is_empty() {
+        replay_run_and_verify_counted(
+            store,
+            adapter,
+            rec,
+            &spec.req,
+            probes_executed,
+            Some(guard),
+            outcome_breakdown,
+        )
+    } else {
+        let overlay = EnvOverlayAdapter {
+            inner: adapter,
+            env_overrides: spec.env.clone(),
+        };
+        replay_run_and_verify_counted(
+            store,
+            &overlay,
+            rec,
+            &spec.req,
+            probes_executed,
+            Some(guard),
+            outcome_breakdown,
+        )
+    }
+}
+
+/// Execute one contrast run: counted, tracked by the guard, and entered in `outcome_breakdown` once.
+fn run_contrast_probe(
+    spec: &ContrastSpec,
+    execute: &mut dyn FnMut(&ContrastSpec) -> Result<RunRecord>,
+    guard: &ProveProbeGuard<'_>,
+    outcome_breakdown: &mut OutcomeBreakdown,
+    probes_executed: &mut usize,
+) -> Result<RunRecord> {
+    *probes_executed += 1;
+    let rec = execute(spec)?;
+    guard.track(rec.run_id.clone());
+    outcome_breakdown.add_outcome(classify_outcome(&rec));
+    Ok(rec)
+}
+
+/// Search `candidates` for a factor A with two single-field contrasts against the original failure:
+/// necessity (FULL, re-executed, fails the same way; FULL minus A is an eligible pass) and
+/// sufficiency (CLEAN is an eligible pass; CLEAN plus A fails the same way). FULL and CLEAN run
+/// at most once; with one active factor they are the whole witness. A candidate starts only when
+/// every run and replay it still needs fits in `config.max_probes`.
+#[allow(clippy::too_many_arguments)]
+fn search_single_factor_witness(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    fail_rec: &RunRecord,
+    config: &ProveConfig,
+    full: &ContrastSpec,
+    clean: &ContrastSpec,
+    candidates: &[FactorCandidate],
+    execute: &mut dyn FnMut(&ContrastSpec) -> Result<RunRecord>,
+    guard: &ProveProbeGuard<'_>,
+    outcome_breakdown: &mut OutcomeBreakdown,
+    probes_executed: &mut usize,
+    no_witness_cause: &str,
+) -> Result<FactorSearchOutcome> {
+    use crate::evidence::{evidence_eligibility, is_evidence_eligible, EvidenceRole};
+    let sig = config.expected_signature.as_ref();
+    let mut full_rec: Option<RunRecord> = None;
+    let mut clean_rec: Option<RunRecord> = None;
+    let mut full_replayed: Option<bool> = None;
+    let mut clean_replayed: Option<bool> = None;
+    let mut rejections: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut budget_stopped = false;
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        let necessity_diff = factor_contrast_fields(full, &cand.full_minus);
+        let sufficiency_diff = factor_contrast_fields(clean, &cand.clean_plus);
+        if !is_single_factor_contrast(&necessity_diff, cand)
+            || !is_single_factor_contrast(&sufficiency_diff, cand)
+        {
+            return Ok(FactorSearchOutcome::Inconclusive {
+                cause_kind: "twin_contrast_not_single_factor".to_string(),
+                explanation: format!(
+                    "Refusing to compare twins for factor '{}': the full configuration and full-minus-factor differ in [{}], the clean baseline and clean-plus-factor differ in [{}]; each pair must differ in that factor alone.",
+                    cand.field,
+                    necessity_diff.join(", "),
+                    sufficiency_diff.join(", ")
+                ),
+            });
+        }
+        let single_active = factor_contrast_fields(&cand.full_minus, clean).is_empty()
+            && factor_contrast_fields(&cand.clean_plus, full).is_empty();
+        let needed = usize::from(full_rec.is_none())
+            + usize::from(full_replayed.is_none())
+            + usize::from(clean_rec.is_none())
+            + usize::from(clean_replayed.is_none())
+            + if single_active { 0 } else { 4 };
+        if *probes_executed + needed > config.max_probes {
+            budget_stopped = true;
+            break;
+        }
+
+        if full_rec.is_none() {
+            let rec = run_contrast_probe(full, execute, guard, outcome_breakdown, probes_executed)?;
+            if !is_evidence_eligible(&rec, EvidenceRole::FailingTwin)
+                || !is_same_failure(sig, fail_rec, &rec)
+            {
+                let reference = crate::evidence::FailureFingerprint::of(fail_rec)
+                    .map(|f| f.describe())
+                    .unwrap_or_else(|| "none".to_string());
+                return Ok(FactorSearchOutcome::Inconclusive {
+                    cause_kind: "original_not_reproduced".to_string(),
+                    explanation: format!(
+                        "Re-executing the original configuration of '{}' (every active factor, seed {}) did not reproduce its failure ({reference}): {}. No factor can be shown necessary for a failure the full configuration does not produce.",
+                        fail_rec.run_id,
+                        full.req.seed,
+                        describe_fresh_run(&rec)
+                    ),
+                });
+            }
+            full_rec = Some(rec);
+        }
+        if clean_rec.is_none() {
+            let rec = run_contrast_probe(clean, execute, guard, outcome_breakdown, probes_executed)?;
+            if let Err(why) = evidence_eligibility(&rec, EvidenceRole::PassingTwin) {
+                let cause_kind = if rec.status.is_pass() {
+                    "clean_baseline_invalid"
+                } else {
+                    "baseline_also_fails"
+                };
+                return Ok(FactorSearchOutcome::Inconclusive {
+                    cause_kind: cause_kind.to_string(),
+                    explanation: format!(
+                        "The clean baseline (every active factor reverted, seed {}) is not an evidence-eligible pass ({why}): {}. No single active factor can be shown sufficient.",
+                        clean.req.seed,
+                        describe_fresh_run(&rec)
+                    ),
+                });
+            }
+            clean_rec = Some(rec);
+        }
+        let (Some(full_run), Some(clean_run)) = (full_rec.as_ref(), clean_rec.as_ref()) else {
+            bail!("internal error: full/clean contrast runs missing after execution");
+        };
+
+        let (minus_run, plus_run) = if single_active {
+            (clean_run.clone(), full_run.clone())
+        } else {
+            let minus = run_contrast_probe(
+                &cand.full_minus,
+                execute,
+                guard,
+                outcome_breakdown,
+                probes_executed,
+            )?;
+            if !is_evidence_eligible(&minus, EvidenceRole::PassingTwin) {
+                let reason = if minus.status.is_pass() {
+                    "full_minus_factor_invalid"
+                } else {
+                    "factor_not_necessary"
+                };
+                *rejections.entry(reason).or_default() += 1;
+                guard.discard(&minus.run_id);
+                continue;
+            }
+            let plus = run_contrast_probe(
+                &cand.clean_plus,
+                execute,
+                guard,
+                outcome_breakdown,
+                probes_executed,
+            )?;
+            let plus_eligible = is_evidence_eligible(&plus, EvidenceRole::FailingTwin);
+            if !plus_eligible || !is_same_failure(sig, fail_rec, &plus) {
+                let reason = if plus.status.is_pass() {
+                    "factor_not_sufficient"
+                } else if plus_eligible {
+                    "incidental_failure"
+                } else {
+                    "clean_plus_factor_invalid"
+                };
+                *rejections.entry(reason).or_default() += 1;
+                guard.discard(&minus.run_id);
+                guard.discard(&plus.run_id);
+                continue;
+            }
+            (minus, plus)
+        };
+
+        if full_replayed.is_none() {
+            full_replayed = Some(replay_contrast_run(
+                store,
+                adapter,
+                full_run,
+                full,
+                probes_executed,
+                guard,
+                outcome_breakdown,
+            )?);
+        }
+        if clean_replayed.is_none() {
+            clean_replayed = Some(replay_contrast_run(
+                store,
+                adapter,
+                clean_run,
+                clean,
+                probes_executed,
+                guard,
+                outcome_breakdown,
+            )?);
+        }
+        if full_replayed != Some(true) || clean_replayed != Some(true) {
+            return Ok(FactorSearchOutcome::Inconclusive {
+                cause_kind: "non_deterministic_replay".to_string(),
+                explanation: format!(
+                    "The re-executed full configuration (run '{}', replay identical: {}) or the clean baseline (run '{}', replay identical: {}) did not replay identically, so neither contrast is reproducible evidence.",
+                    full_run.run_id,
+                    full_replayed == Some(true),
+                    clean_run.run_id,
+                    clean_replayed == Some(true)
+                ),
+            });
+        }
+        if !single_active {
+            let minus_replayed = replay_contrast_run(
+                store,
+                adapter,
+                &minus_run,
+                &cand.full_minus,
+                probes_executed,
+                guard,
+                outcome_breakdown,
+            )?;
+            let plus_replayed = replay_contrast_run(
+                store,
+                adapter,
+                &plus_run,
+                &cand.clean_plus,
+                probes_executed,
+                guard,
+                outcome_breakdown,
+            )?;
+            if !minus_replayed || !plus_replayed {
+                *rejections.entry("non_deterministic_replay").or_default() += 1;
+                guard.discard(&minus_run.run_id);
+                guard.discard(&plus_run.run_id);
+                continue;
+            }
+        }
+
+        for id in [
+            &full_run.run_id,
+            &clean_run.run_id,
+            &minus_run.run_id,
+            &plus_run.run_id,
+        ] {
+            guard.protect(id);
+        }
+        return Ok(FactorSearchOutcome::Witness(Box::new(FactorWitness {
+            candidate: idx,
+            full: full_run.clone(),
+            full_minus: minus_run,
+            clean: clean_run.clone(),
+            clean_plus: plus_run,
+            single_active,
+        })));
+    }
+
+    let tally = rejections
+        .iter()
+        .map(|(reason, n)| format!("{reason}={n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut explanation = format!(
+        "No single factor out of {} candidates was shown both necessary (the full configuration fails, the full configuration minus the factor passes) and sufficient (the clean baseline passes, the clean baseline plus the factor fails the same way) for '{}'.",
+        candidates.len(),
+        fail_rec.run_id
+    );
+    if !tally.is_empty() {
+        explanation.push_str(&format!(" Rejected candidates: {tally}."));
+    }
+    let cause_kind = if budget_stopped {
+        explanation.push_str(&format!(
+            " Stopped after {} probes: the next candidate's runs and replays did not fit max_probes={}.",
+            *probes_executed, config.max_probes
+        ));
+        "probe_budget_exhausted"
+    } else {
+        no_witness_cause
+    };
+    Ok(FactorSearchOutcome::Inconclusive {
+        cause_kind: cause_kind.to_string(),
+        explanation,
+    })
+}
+
+/// Overlay variables for the env dimensions `dims` at the values `req` carries, so every run of an
+/// env contrast is launched with the overlay its own request implies.
+fn env_dims_overlay(req: &RunRequest, dims: &[EnvDimension]) -> Vec<(String, String)> {
+    let mut vars = Vec::new();
+    for dim in dims {
+        let current = match dim {
+            EnvDimension::Timezone(_) => EnvFactorOverride {
+                timezone: Some(req.timezone.clone()),
+                ..Default::default()
+            },
+            EnvDimension::Locale(_) => EnvFactorOverride {
+                locale: Some(req.locale.clone()),
+                ..Default::default()
+            },
+            EnvDimension::VirtualCpus(_) => EnvFactorOverride {
+                virtual_cpus: Some(req.virtual_cpus),
+                ..Default::default()
+            },
+            EnvDimension::ListdirShuffle => EnvFactorOverride {
+                listdir_shuffle: Some(req.perturbations.listdir_shuffle),
+                ..Default::default()
+            },
+            EnvDimension::ScrubEnv => EnvFactorOverride {
+                scrub_env: Some(req.perturbations.scrub_env),
+                ..Default::default()
+            },
+        };
+        vars.extend(current.effective_env_vars());
+    }
+    vars
+}
+
+/// Isolate the single active perturbation A that is both necessary (the original configuration,
+/// re-executed, fails the same way and differs from a passing run in A alone) and sufficient (a
+/// clean baseline passes and differs in A alone from a run that fails the same way).
 pub fn prove_perturbation_causation(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
@@ -3152,11 +3606,41 @@ pub fn prove_perturbation_causation(
         return Ok(proof);
     }
 
+    // CLEAN = FULL with every active factor reverted; everything else (target kind, preemption
+    // points, non-factor perturbation settings) stays as the original ran it.
     let mut clean_req = full_req.clone();
-    clean_req.seed = fail_rec.seed;
-    clean_req.perturbations = PerturbationConfig::default();
-    clean_req.fail_on_external_io = false;
-    clean_req.fault_inject.clear();
+    for pert in &active {
+        pert.set_enabled(&mut clean_req, false);
+    }
+    let full = ContrastSpec {
+        req: full_req.clone(),
+        env: Vec::new(),
+    };
+    let clean = ContrastSpec {
+        req: clean_req.clone(),
+        env: Vec::new(),
+    };
+    let candidates: Vec<FactorCandidate> = active
+        .iter()
+        .map(|pert| {
+            let mut minus = full_req.clone();
+            pert.set_enabled(&mut minus, false);
+            let mut plus = clean_req.clone();
+            pert.set_enabled(&mut plus, true);
+            FactorCandidate {
+                field: pert.name().to_string(),
+                env_keys: Vec::new(),
+                full_minus: ContrastSpec {
+                    req: minus,
+                    env: Vec::new(),
+                },
+                clean_plus: ContrastSpec {
+                    req: plus,
+                    env: Vec::new(),
+                },
+            }
+        })
+        .collect();
 
     let warm_pool = create_warm_pool_with_options(
         adapter,
@@ -3167,192 +3651,117 @@ pub fn prove_perturbation_causation(
         false,
     )?;
     let mut warm_run_idx = 0usize;
+    let mut execute = |spec: &ContrastSpec| -> Result<RunRecord> {
+        let rec = execute_run_with_optional_warm_pool(
+            store,
+            adapter,
+            &spec.req,
+            warm_run_idx,
+            warm_pool.as_ref(),
+        );
+        warm_run_idx += 1;
+        rec
+    };
 
-    let mut probes_executed = 1usize;
-    let base_rec = execute_run_with_optional_warm_pool(
+    let mut probes_executed = 0usize;
+    let outcome = search_single_factor_witness(
         store,
         adapter,
-        &clean_req,
-        warm_run_idx,
-        warm_pool.as_ref(),
+        &fail_rec,
+        config,
+        &full,
+        &clean,
+        &candidates,
+        &mut execute,
+        &guard,
+        &mut outcome_breakdown,
+        &mut probes_executed,
+        "no_single_perturbation_witness",
     )?;
-    warm_run_idx += 1;
-    outcome_breakdown.add_outcome(classify_outcome(&base_rec));
-    guard.track_and_discard(base_rec.run_id.clone());
-    if classify_outcome(&base_rec) != OutcomeClass::TargetPass {
-        let mut proof = build_inconclusive_proof(
-            "baseline_also_fails",
-            format!(
-                "Clean baseline (all perturbations disabled, seed={}) also failed with '{}', so failure is not solely perturbation-caused.",
-                fail_rec.seed, base_rec.status
-            ),
-            Some(fail_rec.run_id.clone()),
-            Some(fail_rec.target.clone()),
-            Some(fail_rec.seed),
-            probes_executed,
-        )
-        .with_replay_metadata(&full_req, Some(&fail_rec))
-        .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
-        proof.outcome_breakdown = outcome_breakdown;
-        proof.write_proof_file(&proof_path)?;
-        return Ok(proof);
-    }
-
-    for pert in &active {
-        if probes_executed >= config.max_probes {
-            break;
-        }
-        // Necessity: leave-one-out (`all - {pert}`) must pass.
-        let mut loo_req = full_req.clone();
-        loo_req.seed = fail_rec.seed;
-        pert.set_enabled(&mut loo_req, false);
-        probes_executed += 1;
-        let loo_rec = execute_run_with_optional_warm_pool(
-            store,
-            adapter,
-            &loo_req,
-            warm_run_idx,
-            warm_pool.as_ref(),
-        )?;
-        warm_run_idx += 1;
-        guard.track(loo_rec.run_id.clone());
-        outcome_breakdown.add_outcome(classify_outcome(&loo_rec));
-        if classify_outcome(&loo_rec) != OutcomeClass::TargetPass {
-            guard.discard(&loo_rec.run_id);
-            continue;
-        }
-
-        if probes_executed >= config.max_probes {
-            guard.discard(&loo_rec.run_id);
-            break;
-        }
-
-        // Sufficiency: single-factor (`base + {pert}`) must fail.
-        let mut single_req = clean_req.clone();
-        single_req.seed = fail_rec.seed;
-        pert.set_enabled(&mut single_req, true);
-        probes_executed += 1;
-        let single_rec = execute_run_with_optional_warm_pool(
-            store,
-            adapter,
-            &single_req,
-            warm_run_idx,
-            warm_pool.as_ref(),
-        )?;
-        warm_run_idx += 1;
-        guard.track(single_rec.run_id.clone());
-        outcome_breakdown.add_outcome(classify_outcome(&single_rec));
-        if classify_outcome(&single_rec) != OutcomeClass::TargetFailure
-            || !is_same_failure(config.expected_signature.as_ref(), &fail_rec, &single_rec)
-        {
-            guard.discard(&loo_rec.run_id);
-            guard.discard(&single_rec.run_id);
-            continue;
-        }
-
-        let pass_replayed = replay_run_and_verify_counted(
-            store,
-            adapter,
-            &loo_rec,
-            &loo_req,
-            &mut probes_executed,
-            Some(&guard),
-            &mut outcome_breakdown,
-        )?;
-        let fail_replayed = replay_run_and_verify_counted(
-            store,
-            adapter,
-            &single_rec,
-            &single_req,
-            &mut probes_executed,
-            Some(&guard),
-            &mut outcome_breakdown,
-        )?;
-
-        if !pass_replayed || !fail_replayed {
-            guard.discard(&loo_rec.run_id);
-            guard.discard(&single_rec.run_id);
-            continue;
-        }
-
-        guard.protect(&loo_rec.run_id);
-        guard.protect(&single_rec.run_id);
-
-        let pass_events = read_events_or_empty(&store.root().join(&loo_rec.run_id))?;
-        let fail_events = read_events_or_empty(&store.root().join(&single_rec.run_id))?;
-        let (common_prefix_steps, minimal_events_diff) =
-            build_minimal_events_diff(&pass_events, &fail_events, 1);
-
-        let name = pert.name().to_string();
-        let pass_value = pert.pass_value();
-        let fail_value = pert.fail_value();
-        let explanation = format!(
-            "Perturbation '{name}={fail_value}' is both necessary (disabling only '{name}' turns '{}' into PASS) and sufficient (enabling only '{name}={fail_value}' on a clean baseline triggers '{}').",
-            fail_rec.status, single_rec.status
-        );
-
-        let proof = CausalProof {
-            schema_version: PROOF_SCHEMA_VERSION.to_string(),
-            verdict: ProofVerdict::ProvenPerturbationCausal,
-            cause_kind: "single_perturbation".to_string(),
-            common_prefix_steps,
-            minimal_diff_size: 1,
-            pivot: None,
-            flipped_order: None,
-            minimal_events_diff,
-            pass_twin: Some(TwinRunSummary::from_record(&loo_rec)),
-            fail_twin: Some(TwinRunSummary::from_record(&single_rec)),
-            necessity_proven: true,
-            sufficiency_proven: true,
-            verification: ProofVerification {
-                pass_replayed_identical: true,
-                fail_replayed_identical: true,
-                prefix_identical: true,
-            },
+    let w = match outcome {
+        FactorSearchOutcome::Witness(w) => w,
+        FactorSearchOutcome::Inconclusive {
+            cause_kind,
             explanation,
-            original_run_id: Some(fail_rec.run_id.clone()),
-            target: Some(fail_rec.target.clone()),
-            seed: Some(fail_rec.seed),
-            factor: Some(FactorIntervention {
-                kind: "perturbation".to_string(),
-                name,
-                pass_value,
-                fail_value,
-            }),
-            build_evidence: None,
-            probes_executed,
-            outcome_breakdown,
-            snapshot_stats: None,
-            replay_target: None,
-            replay_config: None,
-            signature_matched: None,
+        } => {
+            let mut proof = build_inconclusive_proof(
+                &cause_kind,
+                explanation,
+                Some(fail_rec.run_id.clone()),
+                Some(fail_rec.target.clone()),
+                Some(fail_rec.seed),
+                probes_executed,
+            )
+            .with_replay_metadata(&full_req, Some(&fail_rec))
+            .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
+            proof.outcome_breakdown = outcome_breakdown;
+            proof.write_proof_file(&proof_path)?;
+            return Ok(proof);
         }
-        .with_replay_metadata(&full_req, Some(&fail_rec))
-        .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
-        proof.write_proof_file(&proof_path)?;
-        return Ok(proof);
-    }
-
-    let cause_kind = if probes_executed >= config.max_probes {
-        "probe_budget_exhausted"
-    } else {
-        "no_single_perturbation_witness"
     };
-    let mut proof = build_inconclusive_proof(
-        cause_kind,
+
+    let pert = &active[w.candidate];
+    let pass_events = read_events_or_empty(&store.root().join(&w.full_minus.run_id))?;
+    let fail_events = read_events_or_empty(&store.root().join(&w.full.run_id))?;
+    let (common_prefix_steps, minimal_events_diff) =
+        build_minimal_events_diff(&pass_events, &fail_events, 1);
+
+    let name = pert.name().to_string();
+    let pass_value = pert.pass_value();
+    let fail_value = pert.fail_value();
+    let fingerprint = crate::evidence::FailureFingerprint::of(&w.full)
+        .map(|f| f.describe())
+        .unwrap_or_default();
+    let explanation = if w.single_active {
         format!(
-            "No single perturbation out of {} active flags was both necessary and sufficient to explain '{}'.",
-            active.len(),
-            fail_rec.run_id
-        ),
-        Some(fail_rec.run_id.clone()),
-        Some(fail_rec.target.clone()),
-        Some(fail_rec.seed),
+            "Perturbation '{name}={fail_value}' is necessary and sufficient for '{}' ({fingerprint}): it is the only active factor; the original configuration re-executed (run '{}') fails the same way and the same configuration with only '{name}' disabled (run '{}') passes. Both runs differ in '{name}' alone and replayed identically.",
+            w.full.status, w.full.run_id, w.full_minus.run_id
+        )
+    } else {
+        format!(
+            "Perturbation '{name}={fail_value}' is necessary and sufficient for '{}' ({fingerprint}). Necessity: the original configuration re-executed (run '{}') fails the same way and the same configuration with only '{name}' disabled (run '{}') passes. Sufficiency: the clean baseline with every active factor disabled (run '{}') passes and the same baseline with only '{name}={fail_value}' enabled (run '{}') fails the same way. Each pair differs in '{name}' alone; all four runs replayed identically.",
+            w.full.status, w.full.run_id, w.full_minus.run_id, w.clean.run_id, w.clean_plus.run_id
+        )
+    };
+
+    let proof = CausalProof {
+        schema_version: PROOF_SCHEMA_VERSION.to_string(),
+        verdict: ProofVerdict::ProvenPerturbationCausal,
+        cause_kind: "single_perturbation".to_string(),
+        common_prefix_steps,
+        minimal_diff_size: 1,
+        pivot: None,
+        flipped_order: None,
+        minimal_events_diff,
+        pass_twin: Some(TwinRunSummary::from_record(&w.full_minus)),
+        fail_twin: Some(TwinRunSummary::from_record(&w.full)),
+        necessity_proven: true,
+        sufficiency_proven: true,
+        verification: ProofVerification {
+            pass_replayed_identical: true,
+            fail_replayed_identical: true,
+            prefix_identical: true,
+        },
+        explanation,
+        original_run_id: Some(fail_rec.run_id.clone()),
+        target: Some(fail_rec.target.clone()),
+        seed: Some(fail_rec.seed),
+        factor: Some(FactorIntervention {
+            kind: "perturbation".to_string(),
+            name,
+            pass_value,
+            fail_value,
+        }),
+        build_evidence: None,
         probes_executed,
-    )
+        outcome_breakdown,
+        snapshot_stats: None,
+        replay_target: None,
+        replay_config: None,
+        signature_matched: None,
+    }
     .with_replay_metadata(&full_req, Some(&fail_rec))
     .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
-    proof.outcome_breakdown = outcome_breakdown;
     proof.write_proof_file(&proof_path)?;
     Ok(proof)
 }
@@ -3484,12 +3893,16 @@ pub fn prove_env_factor_causation(
     )?;
     outcome_breakdown.add_outcome(classify_outcome(&pass_rec));
 
-    if classify_outcome(&pass_rec) != OutcomeClass::TargetPass {
+    if !crate::evidence::is_evidence_eligible(&pass_rec, crate::evidence::EvidenceRole::PassingTwin) {
         guard.discard(&pass_rec.run_id);
         let mut proof = build_inconclusive_proof(
-            "baseline_also_fails",
+            if pass_rec.status.is_pass() {
+                "clean_baseline_invalid"
+            } else {
+                "baseline_also_fails"
+            },
             format!(
-                "Baseline with {}='{}' failed ({}), so factor '{}' alone could not be proved causal.",
+                "Baseline with {}='{}' is not an evidence-eligible pass ({}), so factor '{}' alone could not be proved causal.",
                 factor_name, pass_override.value_label, pass_rec.status, factor_name
             ),
             None,
@@ -3515,7 +3928,7 @@ pub fn prove_env_factor_causation(
     outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
 
     // A configured expected signature is enforced on the failing side, not just annotated.
-    if classify_outcome(&fail_rec) != OutcomeClass::TargetFailure
+    if !crate::evidence::is_evidence_eligible(&fail_rec, crate::evidence::EvidenceRole::FailingTwin)
         || expected_signature_matches_run(config.expected_signature.as_ref(), &fail_rec)
             == Some(false)
     {
@@ -3787,149 +4200,135 @@ pub fn prove_env_causation(
     let mut probes_executed = 0usize;
 
     if !dims.is_empty() {
-        // Check clean baseline passes first.
-        let (base_rec, _) = execute_and_replay_env_override_counted(
+        // Every run carries the overlay its own request implies, so FULL/CLEAN and their one-factor
+        // variants differ in the factor's field and that factor's overlay variables only.
+        let spec_for = |req: RunRequest| ContrastSpec {
+            env: env_dims_overlay(&req, &dims),
+            req,
+        };
+        let full = spec_for(full_req.clone());
+        let clean = spec_for(clean_req.clone());
+        let candidates: Vec<FactorCandidate> = dims
+            .iter()
+            .map(|dim| {
+                let (pass_ov, fail_ov) = dim.overrides();
+                let mut minus = full_req.clone();
+                pass_ov.apply_to_request(&mut minus);
+                let mut plus = clean_req.clone();
+                fail_ov.apply_to_request(&mut plus);
+                FactorCandidate {
+                    field: dim.name().to_string(),
+                    env_keys: pass_ov
+                        .effective_env_vars()
+                        .into_iter()
+                        .chain(fail_ov.effective_env_vars())
+                        .map(|(k, _)| k)
+                        .collect(),
+                    full_minus: spec_for(minus),
+                    clean_plus: spec_for(plus),
+                }
+            })
+            .collect();
+        let mut execute =
+            |spec: &ContrastSpec| -> Result<RunRecord> { execute_contrast_spec(store, adapter, spec) };
+        let outcome = search_single_factor_witness(
             store,
             adapter,
-            &clean_req,
-            &EnvFactorOverride {
-                value_label: "default".to_string(),
-                ..Default::default()
-            },
-            &mut probes_executed,
+            &fail_rec,
+            config,
+            &full,
+            &clean,
+            &candidates,
+            &mut execute,
             &guard,
             &mut outcome_breakdown,
+            &mut probes_executed,
+            "no_single_env_factor",
         )?;
-        outcome_breakdown.add_outcome(classify_outcome(&base_rec));
-        guard.discard(&base_rec.run_id);
-
-        if classify_outcome(&base_rec) != OutcomeClass::TargetPass {
-            let mut proof = build_inconclusive_proof(
-                "baseline_also_fails",
-                format!(
-                    "Default-environment baseline also failed ({}), so non-default env flags alone did not cause the failure.",
-                    base_rec.status
-                ),
-                Some(fail_rec.run_id.clone()),
-                Some(fail_rec.target.clone()),
-                Some(fail_rec.seed),
-                probes_executed,
-            )
-            .with_replay_metadata(&full_req, Some(&fail_rec))
-            .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
-            proof.outcome_breakdown = outcome_breakdown;
-            proof.write_proof_file(&proof_path)?;
-            return Ok(proof);
-        }
-
-        for dim in &dims {
-            if probes_executed >= config.max_probes {
-                break;
-            }
-            let (pass_ov, fail_ov) = dim.overrides();
-
-            // Necessity: remove ONLY `dim` from `full_req` -> must pass.
-            let (loo_rec, loo_replayed) = execute_and_replay_env_override_counted(
-                store,
-                adapter,
-                &full_req,
-                &pass_ov,
-                &mut probes_executed,
-                &guard,
-                &mut outcome_breakdown,
-            )?;
-            outcome_breakdown.add_outcome(classify_outcome(&loo_rec));
-            if classify_outcome(&loo_rec) != OutcomeClass::TargetPass || !loo_replayed {
-                guard.discard(&loo_rec.run_id);
-                continue;
-            }
-
-            if probes_executed >= config.max_probes {
-                guard.discard(&loo_rec.run_id);
-                break;
-            }
-
-            // Sufficiency: apply ONLY `dim` to `clean_req` -> must fail.
-            let (single_rec, single_replayed) = execute_and_replay_env_override_counted(
-                store,
-                adapter,
-                &clean_req,
-                &fail_ov,
-                &mut probes_executed,
-                &guard,
-                &mut outcome_breakdown,
-            )?;
-            outcome_breakdown.add_outcome(classify_outcome(&single_rec));
-            if classify_outcome(&single_rec) != OutcomeClass::TargetFailure
-                || !single_replayed
-                || !is_same_failure(config.expected_signature.as_ref(), &fail_rec, &single_rec)
-            {
-                guard.discard(&loo_rec.run_id);
-                guard.discard(&single_rec.run_id);
-                continue;
-            }
-
-            guard.protect(&loo_rec.run_id);
-            guard.protect(&single_rec.run_id);
-
-            let pass_events = read_events_or_empty(&store.root().join(&loo_rec.run_id))?;
-            let fail_events = read_events_or_empty(&store.root().join(&single_rec.run_id))?;
-            let (common_prefix_steps, minimal_events_diff) =
-                build_minimal_events_diff(&pass_events, &fail_events, 1);
-
-            let name = dim.name().to_string();
-            let explanation = format!(
-                "Environment factor '{}={}' is both necessary (reverting '{}' to '{}' turns '{}' into PASS) and sufficient (setting '{}={}' on clean baseline triggers '{}').",
-                name,
-                fail_ov.value_label,
-                name,
-                pass_ov.value_label,
-                fail_rec.status,
-                name,
-                fail_ov.value_label,
-                single_rec.status
-            );
-            let proof = CausalProof {
-                schema_version: PROOF_SCHEMA_VERSION.to_string(),
-                verdict: ProofVerdict::ProvenInputCausal,
-                cause_kind: "single_env_factor".to_string(),
-                common_prefix_steps,
-                minimal_diff_size: 1,
-                pivot: None,
-                flipped_order: None,
-                minimal_events_diff,
-                pass_twin: Some(TwinRunSummary::from_record(&loo_rec)),
-                fail_twin: Some(TwinRunSummary::from_record(&single_rec)),
-                necessity_proven: true,
-                sufficiency_proven: true,
-                verification: ProofVerification {
-                    pass_replayed_identical: true,
-                    fail_replayed_identical: true,
-                    prefix_identical: true,
-                },
+        let w = match outcome {
+            FactorSearchOutcome::Witness(w) => w,
+            FactorSearchOutcome::Inconclusive {
+                cause_kind,
                 explanation,
-                original_run_id: Some(fail_rec.run_id.clone()),
-                target: Some(fail_rec.target.clone()),
-                seed: Some(fail_rec.seed),
-                factor: Some(FactorIntervention {
-                    kind: "env".to_string(),
-                    name,
-                    pass_value: pass_ov.value_label,
-                    fail_value: fail_ov.value_label,
-                }),
-                build_evidence: None,
-                probes_executed,
-                outcome_breakdown,
-                snapshot_stats: None,
-                replay_target: None,
-                replay_config: None,
-                signature_matched: None,
+            } => {
+                let mut proof = build_inconclusive_proof(
+                    &cause_kind,
+                    explanation,
+                    Some(fail_rec.run_id.clone()),
+                    Some(fail_rec.target.clone()),
+                    Some(fail_rec.seed),
+                    probes_executed,
+                )
+                .with_replay_metadata(&full_req, Some(&fail_rec))
+                .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
+                proof.outcome_breakdown = outcome_breakdown;
+                proof.write_proof_file(&proof_path)?;
+                return Ok(proof);
             }
-            .with_replay_metadata(&full_req, Some(&fail_rec))
-            .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
-            proof.write_proof_file(&proof_path)?;
-            return Ok(proof);
+        };
+
+        let dim = &dims[w.candidate];
+        let (pass_ov, fail_ov) = dim.overrides();
+        let pass_events = read_events_or_empty(&store.root().join(&w.full_minus.run_id))?;
+        let fail_events = read_events_or_empty(&store.root().join(&w.full.run_id))?;
+        let (common_prefix_steps, minimal_events_diff) =
+            build_minimal_events_diff(&pass_events, &fail_events, 1);
+
+        let name = dim.name().to_string();
+        let fail_label = &fail_ov.value_label;
+        let pass_label = &pass_ov.value_label;
+        let sufficiency = if w.single_active {
+            "it is the only non-default environment factor, so these two runs are also the clean baseline and the clean baseline plus the factor".to_string()
+        } else {
+            format!(
+                "the default-environment baseline (run '{}') passes and the same baseline with only '{name}={fail_label}' (run '{}') fails the same way",
+                w.clean.run_id, w.clean_plus.run_id
+            )
+        };
+        let explanation = format!(
+            "Environment factor '{name}={fail_label}' is necessary and sufficient for '{}'. Necessity: the original configuration re-executed (run '{}') fails the same way and the same configuration with only '{name}' reverted to '{pass_label}' (run '{}') passes. Sufficiency: {sufficiency}. Each pair differs in '{name}' alone and every run replayed identically.",
+            w.full.status, w.full.run_id, w.full_minus.run_id
+        );
+        let proof = CausalProof {
+            schema_version: PROOF_SCHEMA_VERSION.to_string(),
+            verdict: ProofVerdict::ProvenInputCausal,
+            cause_kind: "single_env_factor".to_string(),
+            common_prefix_steps,
+            minimal_diff_size: 1,
+            pivot: None,
+            flipped_order: None,
+            minimal_events_diff,
+            pass_twin: Some(TwinRunSummary::from_record(&w.full_minus)),
+            fail_twin: Some(TwinRunSummary::from_record(&w.full)),
+            necessity_proven: true,
+            sufficiency_proven: true,
+            verification: ProofVerification {
+                pass_replayed_identical: true,
+                fail_replayed_identical: true,
+                prefix_identical: true,
+            },
+            explanation,
+            original_run_id: Some(fail_rec.run_id.clone()),
+            target: Some(fail_rec.target.clone()),
+            seed: Some(fail_rec.seed),
+            factor: Some(FactorIntervention {
+                kind: "env".to_string(),
+                name,
+                pass_value: pass_ov.value_label.clone(),
+                fail_value: fail_ov.value_label.clone(),
+            }),
+            build_evidence: None,
+            probes_executed,
+            outcome_breakdown,
+            snapshot_stats: None,
+            replay_target: None,
+            replay_config: None,
+            signature_matched: None,
         }
+        .with_replay_metadata(&full_req, Some(&fail_rec))
+        .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
+        proof.write_proof_file(&proof_path)?;
+        return Ok(proof);
     } else if probes_executed < config.max_probes {
         let sweep = execute_sweep_env(store, adapter, &clean_req, None, false)?;
         probes_executed += 1 + sweep.factors_tested.len();
@@ -3988,6 +4387,24 @@ pub fn prove_env_causation(
                     &inner_cfg,
                 )?;
                 proof.probes_executed += probes_executed;
+                probes_executed = proof.probes_executed;
+                // The sweep factor explains this run only if it produces this run's failure.
+                let same_failure = proof
+                    .fail_twin
+                    .as_ref()
+                    .and_then(|t| store.read_run_record(&t.run_id).ok())
+                    .is_some_and(|(twin, _)| {
+                        is_same_failure(config.expected_signature.as_ref(), &fail_rec, &twin)
+                    });
+                if proof.verdict == ProofVerdict::ProvenInputCausal && !same_failure {
+                    for twin in [proof.pass_twin.as_ref(), proof.fail_twin.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        let _ = store.delete_run(&twin.run_id);
+                    }
+                    continue;
+                }
                 if proof.verdict == ProofVerdict::ProvenInputCausal {
                     proof.original_run_id = Some(fail_rec.run_id.clone());
                     proof.outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
@@ -6024,6 +6441,9 @@ pub fn verify_proof(
 mod adv_depth1;
 
 #[cfg(test)]
+mod adv_factor;
+
+#[cfg(test)]
 mod adv_flip;
 
 #[cfg(test)]
@@ -7948,9 +8368,10 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
             assert_eq!(proof.verdict, ProofVerdict::ProvenPerturbationCausal);
             assert_eq!(proof.factor.as_ref().unwrap().name, expected_factor);
             assert_eq!(adapter.fork_calls.load(Ordering::Relaxed), 0);
+            // FULL re-executed, CLEAN, FULL minus the factor, CLEAN plus the factor, and a replay of each.
             assert!(
-                adapter.total_calls.load(Ordering::Relaxed) <= 5,
-                "expected <= 5 perturbation probes, got {}",
+                adapter.total_calls.load(Ordering::Relaxed) <= 8,
+                "expected <= 8 perturbation probes (4 runs + 4 replays), got {}",
                 adapter.total_calls.load(Ordering::Relaxed)
             );
         }
