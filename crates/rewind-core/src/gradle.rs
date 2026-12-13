@@ -4229,6 +4229,20 @@ pub fn run_gradle_diagnose_with_log(
     for pt in &pseudo_tests {
         apply_test_worker_crash(pt, raw_report.as_ref(), &mut failed_tasks, &mut seen_failed_tasks);
     }
+    // `FooTest > bar() FAILED` in the console is a recorded test failure too.
+    let log_names_failed_test = extra_log.as_ref().is_some_and(|(_, body)| {
+        body.lines()
+            .map(str::trim)
+            .any(|t| t.ends_with(" FAILED") && t.contains(" > "))
+    });
+    if !log_names_failed_test {
+        apply_test_results_missing(
+            raw_report.as_ref(),
+            &mut failed_tasks,
+            &failed_tests,
+            log_analysis.as_ref(),
+        );
+    }
 
     let mut owned_sig_sources: Vec<(String, String)> = Vec::new();
     // Keyword signatures only see failure-relevant log text (failure block, failed task and
@@ -4437,7 +4451,9 @@ pub fn run_gradle_diagnose_with_log(
     // A dead worker is more specific than the report's generic `task_failure`.
     let worker_kind = failed_tasks
         .iter()
-        .filter(|t| t.worker_exit.is_some())
+        .filter(|t| {
+            t.worker_exit.is_some() || t.root_cause_kind.as_deref() == Some("test_results_missing")
+        })
         .find_map(|t| t.root_cause_kind.clone());
     let kind = if status == "no_failures_found" {
         None
@@ -4712,6 +4728,89 @@ fn apply_test_worker_crash(
     });
 }
 
+/// `There were failing tests` with no failing test anywhere (no `failedTests`, no JUnit XML, no
+/// executor pseudo-test): the results never got written, typically because the test worker
+/// died. Say exactly that instead of "trace the cause through the task chain" and drop the
+/// task-order hypothesis; the worker's heap flags from `processLedger` are the first suspect.
+fn apply_test_results_missing(
+    rep: Option<&RawFailureReport>,
+    failed_tasks: &mut [DiagnosedFailedTask],
+    failed_tests: &[DiagnosedFailedTest],
+    log_analysis: Option<&crate::gradle::failure::GradleLogAnalysis>,
+) {
+    for task in failed_tasks.iter_mut() {
+        if task.worker_exit.is_some()
+            || failed_tests
+                .iter()
+                .any(|t| t.task_path.as_deref().is_none_or(|p| p == task.task_path))
+        {
+            continue;
+        }
+        // `There were failing tests` is a wrapper, so it is rarely the root cause: look at the
+        // report's whole cause chain and the log's `* What went wrong:` chain as well.
+        let report_chain: Vec<String> = rep
+            .map(|r| {
+                r.failed_tasks
+                    .iter()
+                    .filter_map(|e| match e {
+                        RawFailedTaskEntry::Obj(o) if o.path.trim() == task.task_path => {
+                            Some(crate::gradle::failure::flatten_chain(&o.failures))
+                        }
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let log_chain: Vec<String> = log_analysis
+            .and_then(|la| la.failure_for_task(&task.task_path))
+            .map(|f| f.what_went_wrong.clone())
+            .unwrap_or_default();
+        let found: Option<Option<String>> = [&task.root_cause, &task.wrapper_message, &task.message]
+            .into_iter()
+            .filter_map(|m| m.as_deref())
+            .chain(report_chain.iter().map(String::as_str))
+            .chain(log_chain.iter().map(String::as_str))
+            .find_map(|m| {
+                if !m.contains("There were failing tests") {
+                    return None;
+                }
+                Some(m.split_once("See the report at: ").map(|(_, r)| {
+                    let r = r.trim();
+                    r.strip_prefix("file://").unwrap_or(r).to_string()
+                }))
+            });
+        let Some(report) = found else {
+            continue;
+        };
+        let ledger = rep
+            .and_then(|r| r.process_ledger.as_deref())
+            .and_then(|l| l.iter().find(|e| e.task_path.as_deref() == Some(task.task_path.as_str())));
+        let heap = worker_heap_args(ledger.and_then(|e| e.argv.as_deref()));
+        let description = format!(
+            "{} reported failing tests, but no failing test was recorded ({}): the test worker likely died before writing results{}{}",
+            task.task_path,
+            if rep.is_some() {
+                "failure-report.json lists none, no JUnit XML was found"
+            } else {
+                "no failure-report.json, no JUnit XML, no failed test in the log"
+            },
+            if heap.is_empty() {
+                String::new()
+            } else {
+                format!("; it ran with {}", heap.join(" "))
+            },
+            report.map(|r| format!("; test report: {r}")).unwrap_or_default()
+        );
+        if task.wrapper_message.is_none() {
+            task.wrapper_message = task.root_cause.take();
+        }
+        task.root_cause = Some(description.clone());
+        task.message = Some(description);
+        task.root_cause_kind = Some("test_results_missing".to_string());
+    }
+}
+
 /// Next action for a failed non-test task, chosen from its root-cause kind: a missing
 /// file/class makes an undeclared task dependency plausible (`rewind why-failed` names the
 /// producer); a compilation error points at the first compiler error (re-running shuffled builds
@@ -4835,6 +4934,18 @@ fn diagnose_task_next_action(
                 reason,
             }
         }
+        Some("test_results_missing") => DiagnoseNextAction {
+            tool: "inspect_worker_crash".to_string(),
+            args: json!({
+                "project_dir": project_dir_str,
+                "task": task.task_path,
+            }),
+            reason: format!(
+                "{}. Re-run {} with --info: the test worker's last output (an OutOfMemoryError, a System.exit or a JVM crash) shows there; check the Test task's maxHeapSize/jvmArgs. Re-running a shuffled build cannot help",
+                task.root_cause.as_deref().unwrap_or("no test results were written"),
+                task.task_path
+            ),
+        },
         _ => why_failed(format!(
             "Trace the cause of {} through the task chain and build reports",
             task.task_path
@@ -8469,6 +8580,25 @@ fi
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"Gradle Test Executor 1\" tests=\"1\" failures=\"1\">\n  <testcase name=\"failed to execute tests\" classname=\"Gradle Test Executor 1\" time=\"0.0\">\n    <failure message=\"org.gradle.api.internal.tasks.testing.TestSuiteExecutionException: Could not complete execution for Gradle Test Executor 1.\" type=\"org.gradle.api.internal.tasks.testing.TestSuiteExecutionException\">{trace}</failure>\n  </testcase>\n</testsuite>\n"
         )
+    }
+
+    #[test]
+    fn diagnose_failing_tests_without_any_test_result_names_missing_results_and_heap() {
+        // The t-oom replay: report + log, but the JUnit XML is gone (no pseudo-test either).
+        let (_d, rep) = diagnose_dir_with_files(Some(t_oom_report()), T_OOM_LOG, &[], 15);
+        assert_eq!(rep.status, "failed");
+        assert_eq!(rep.kind.as_deref(), Some("test_results_missing"));
+        let t = &rep.failed_tasks[0];
+        assert_eq!(t.root_cause_kind.as_deref(), Some("test_results_missing"));
+        let rc = t.root_cause.as_deref().unwrap();
+        assert!(rc.contains(":injTest reported failing tests, but no failing test was recorded"), "{rc}");
+        assert!(rc.contains("-Xmx32m"), "{rc}");
+        assert!(rc.contains("/w/build/reports/tests/injTest/index.html"), "{rc}");
+        assert_eq!(rep.next_actions.len(), 1, "{:?}", rep.next_actions);
+        assert_eq!(rep.next_actions[0].tool, "inspect_worker_crash");
+        assert_eq!(rep.next_actions[0].args["task"], ":injTest");
+        assert!(rep.next_actions[0].reason.contains("--info"));
+        assert!(rep.next_actions.iter().all(|a| a.tool != "rewind_gradle_check_build"));
     }
 
     #[test]
