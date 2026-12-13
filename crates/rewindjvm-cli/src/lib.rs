@@ -365,7 +365,10 @@ impl CliBackend for JvmBackend {
         let overrides = if self.extra.jvm_args.is_empty() && self.extra.gradle_task.is_none() {
             rec_jvm_args
                 .iter()
-                .filter(|a| !a.starts_with("-Drewind.gradleTask="))
+                .filter(|a| {
+                    !a.starts_with("-Drewind.gradleTask=")
+                        && !a.starts_with("-Drewind.classpathOrigin=")
+                })
                 .cloned()
                 .collect()
         } else {
@@ -378,6 +381,16 @@ impl CliBackend for JvmBackend {
                 None
             }
         });
+        // Resolve a requested JDK first so the Gradle probe runs under it too.
+        let requested_java = if jdk_vendor.is_some() || jdk_version.is_some() {
+            Some(resolve_cached_java_executable(jdk_vendor, jdk_version)?)
+        } else {
+            None
+        };
+        let ctx = agent::ProbeContext {
+            task_required: self.extra.gradle_task.is_some(),
+            java_home: requested_java.as_deref().and_then(agent::java_home_of),
+        };
         let (_, mut classpath, meta) = agent::resolve_launch(
             cp,
             &agent_jar,
@@ -385,15 +398,18 @@ impl CliBackend for JvmBackend {
             task,
             &overrides,
             Some(record.target.as_str()),
+            &ctx,
         )?;
+        let mut used_recorded_cp = false;
         if meta.classpath.is_empty() && self.extra.gradle_task.is_none() && self.extra.cp.is_none()
         {
             if let Some(cp) = rec_cp {
                 classpath = cp;
+                used_recorded_cp = true;
             }
         }
-        let java_exe = if jdk_vendor.is_some() || jdk_version.is_some() {
-            resolve_cached_java_executable(jdk_vendor, jdk_version)?
+        let java_exe = if let Some(java) = requested_java {
+            java
         } else {
             meta.java_executable
                 .filter(|p| p.is_file())
@@ -410,6 +426,19 @@ impl CliBackend for JvmBackend {
         let junit_mode =
             self.extra.junit || record.target_kind().map_or(rec_junit, |k| k == "junit");
         let mut jvm_args = meta.jvm_args;
+        if used_recorded_cp {
+            // The recorded classpath is the one the recorded task was probed for: keep both.
+            for arg in &mut jvm_args {
+                if arg.starts_with("-Drewind.classpathOrigin=") {
+                    *arg = "-Drewind.classpathOrigin=recorded".to_string();
+                }
+            }
+            if let Some(task) = recorded_task {
+                if !jvm_args.iter().any(|a| a.starts_with("-Drewind.gradleTask=")) {
+                    jvm_args.push(format!("-Drewind.gradleTask={task}"));
+                }
+            }
+        }
         let jdk_major = jdk_version
             .or_else(|| {
                 worker::read_jdk_release_version_string(&java_exe)
@@ -763,7 +792,18 @@ mod tests {
         record.command.insert(2, "-Drewind.gradleTask=:sub:test".into());
         record.set_target_kind(Some("junit".into()));
         record.set_preempt_on(Some("sync".into()));
-        for (task, expected) in [(None, ":sub:test"), (Some(":next:test"), ":next:test")] {
+        // An explicit --gradle-task that cannot be probed (no Gradle build here) is an error, not
+        // a silent heuristic classpath stamped with that task.
+        let explicit = JvmBackend {
+            extra: JvmCliExtra {
+                gradle_task: Some(":next:test".into()),
+                ..Default::default()
+            },
+        };
+        let err = explicit.resolve_for_existing(&record).err().unwrap().to_string();
+        assert!(err.contains("--gradle-task :next:test"), "{err}");
+        // The recorded task is kept with the recorded classpath it was probed for.
+        for (task, expected) in [(None, ":sub:test")] {
             let backend = JvmBackend {
                 extra: JvmCliExtra {
                     gradle_task: task.map(str::to_owned),

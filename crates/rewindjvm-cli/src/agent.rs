@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use rewind_core::gradle::{
-    extract_forwarded_gradle_properties, gradle_target_class, probe_gradle_tasks,
-    resolve_gradle_test_task, select_gradle_task_probe, GradleTaskProbeMetadata,
+    extract_forwarded_gradle_properties, gradle_target_class, probe_gradle_tasks_with,
+    resolve_gradle_test_task, select_gradle_task_probe, GradleProbeEnv, GradleTaskProbeMetadata,
 };
 use rewind_core::hash::sha256_hex;
 use rewind_core::jdk_toolchain::{
@@ -479,16 +479,35 @@ pub fn resolve_classpath_with_gradle_task(
     work_dir: &Path,
     gradle_task: Option<&str>,
 ) -> (Vec<PathBuf>, String) {
-    match resolve_launch(cli_cp, agent_jar, work_dir, gradle_task, &[], None) {
+    let ctx = ProbeContext::default();
+    match resolve_launch(cli_cp, agent_jar, work_dir, gradle_task, &[], None, &ctx) {
         Ok((entries, cp, _)) => (entries, cp),
         Err(_) => heuristic_classpath(cli_cp, agent_jar, work_dir, gradle_task),
     }
 }
 
+/// How `resolve_launch` runs the Gradle classpath probe.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProbeContext {
+    /// The task came from the user's `--gradle-task`: a failed probe is an error instead of a
+    /// heuristic fallback (a recorded task on replay is not required).
+    pub task_required: bool,
+    /// `JAVA_HOME` for the probe (the JDK chosen with `--jdk-vendor/--jdk-version`).
+    pub java_home: Option<PathBuf>,
+}
+
+/// `JAVA_HOME` for a `<home>/bin/java` executable.
+pub(crate) fn java_home_of(java_exe: &Path) -> Option<PathBuf> {
+    let bin = java_exe.parent()?;
+    (bin.file_name()? == "bin").then(|| bin.parent().map(Path::to_path_buf))?
+}
+
 /// Resolve classpath and Gradle `Test` task metadata. `target` (a CLI test target such as
-/// `pkg.Cls#method`) picks the task that owns the class when several projects match; the only
-/// error is a target class whose source exists but is not compiled (Gradle probe failures fall
-/// back to heuristics).
+/// `pkg.Cls#method`) picks the task that owns the class when several projects match. Errors: a
+/// target class whose source exists but is not compiled, and a failed probe for a required task
+/// (`ctx.task_required`); other probe failures warn and fall back to heuristics. The worker args
+/// record where the classpath came from as `-Drewind.classpathOrigin=` (`gradle-probe`,
+/// `maven-probe`, `heuristic` or `cp`) and, only for a probed classpath, `-Drewind.gradleTask=`.
 pub(crate) fn resolve_launch(
     cli_cp: Option<&str>,
     agent_jar: &Path,
@@ -496,32 +515,59 @@ pub(crate) fn resolve_launch(
     task: Option<&str>,
     args: &[String],
     target: Option<&str>,
+    ctx: &ProbeContext,
 ) -> Result<(Vec<PathBuf>, String, GradleTaskProbeMetadata)> {
     let explicit_cp = cli_cp.is_some() || env::var("CLASSPATH").is_ok_and(|s| !s.trim().is_empty());
     let task = task.map(str::trim).filter(|t| !t.is_empty());
     let mut meta = GradleTaskProbeMetadata::default();
-    let mut selected = task.map(str::to_owned);
+    let mut selected = None;
+    let mut probed_origin = None;
     let is_gradle = ["gradlew", "gradlew.bat", "build.gradle", "build.gradle.kts"]
         .iter()
         .any(|f| root.join(f).is_file());
     if task.is_some() || (!explicit_cp && is_gradle) {
         let info = resolve_gradle_test_task(root, task);
         let props = extract_forwarded_gradle_properties(args);
-        if let Ok(probes) = probe_gradle_tasks(root, &info, &props) {
-            let class = target.and_then(gradle_target_class);
-            let selection = select_gradle_task_probe(probes, root, class.as_deref())?;
-            if let Some(warning) = &selection.warning {
-                eprintln!("warning: {warning}");
+        let env = GradleProbeEnv {
+            java_home: ctx.java_home.clone(),
+        };
+        match probe_gradle_tasks_with(root, &info, &props, &env) {
+            Ok(probes) => {
+                let class = target.and_then(gradle_target_class);
+                let selection = select_gradle_task_probe(probes, root, class.as_deref())?;
+                if let Some(warning) = &selection.warning {
+                    eprintln!("warning: {warning}");
+                }
+                selected = Some(selection.probe.task_path.clone().unwrap_or(info.task_path));
+                meta = selection.probe;
+                probed_origin = Some("gradle-probe");
             }
-            selected = Some(selection.probe.task_path.clone().unwrap_or(info.task_path));
-            meta = selection.probe;
+            Err(err) if ctx.task_required => {
+                bail!(
+                    "--gradle-task {}: the Gradle classpath probe failed: {err:#}",
+                    task.unwrap_or(&info.task_path)
+                );
+            }
+            Err(err) => {
+                let cause = format!("{err:#}");
+                let cause = cause.lines().next().unwrap_or_default();
+                eprintln!(
+                    "warning: Gradle classpath probe failed ({cause}); using heuristic classpath from build/ directories"
+                );
+            }
         }
     } else if !explicit_cp && root.join("pom.xml").is_file() {
         let mvn_cp = probe_maven_classpath(root);
         if !mvn_cp.is_empty() {
             meta.classpath = mvn_cp;
+            probed_origin = Some("maven-probe");
         }
     }
+    let origin = match probed_origin {
+        Some(probe) if cli_cp.is_none() && !meta.classpath.is_empty() => probe,
+        _ if explicit_cp => "cp",
+        _ => "heuristic",
+    };
     let (entries, cp) = if meta.classpath.is_empty() || cli_cp.is_some() {
         heuristic_classpath(cli_cp, agent_jar, root, task)
     } else {
@@ -575,9 +621,10 @@ pub(crate) fn resolve_launch(
             meta.jvm_args.push(format!("{prefix}{v}"));
         }
     }
-    if let Some(task) = selected {
+    if let Some(task) = selected.filter(|_| origin == "gradle-probe") {
         meta.jvm_args.push(format!("-Drewind.gradleTask={task}"));
     }
+    meta.jvm_args.push(format!("-Drewind.classpathOrigin={origin}"));
     for arg in args {
         if !arg.starts_with("-P") && !meta.jvm_args.contains(arg) {
             meta.jvm_args.push(arg.clone());
@@ -699,15 +746,25 @@ pub fn discover_launch_at(
 ) -> Result<DiscoveredJvmEnv> {
     let root = root.to_path_buf();
     let agent_jar = find_agent_jar(cli_agent_jar, &root)?;
-    let (classpath_entries, classpath_string, meta) =
-        resolve_launch(cli_cp, &agent_jar, &root, gradle_task, args, target)?;
-    let java_exe = if jdk_vendor.is_some() || jdk_version.is_some() {
-        resolve_cached_java_executable(jdk_vendor, jdk_version)?
+    // Resolve a requested JDK first so the Gradle probe runs under it too.
+    let requested_java = if jdk_vendor.is_some() || jdk_version.is_some() {
+        Some(resolve_cached_java_executable(jdk_vendor, jdk_version)?)
     } else {
-        meta.java_executable
+        None
+    };
+    let ctx = ProbeContext {
+        task_required: gradle_task.is_some_and(|t| !t.trim().is_empty()),
+        java_home: requested_java.as_deref().and_then(java_home_of),
+    };
+    let (classpath_entries, classpath_string, meta) =
+        resolve_launch(cli_cp, &agent_jar, &root, gradle_task, args, target, &ctx)?;
+    let java_exe = match requested_java {
+        Some(java) => java,
+        None => meta
+            .java_executable
             .filter(|p| p.is_file())
             .map(Ok)
-            .unwrap_or_else(find_java_executable)?
+            .unwrap_or_else(find_java_executable)?,
     };
     let java_version = query_java_version(&java_exe)?;
     let work_dir = meta.working_dir.unwrap_or(root);
@@ -1299,6 +1356,7 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
                 Some(":sub:test"),
                 &[prop.to_owned()],
                 None,
+                &ProbeContext::default(),
             )
             .unwrap()
         };
@@ -1355,7 +1413,8 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
         write_fake_file(&root.join("b/classes/p/BTest.class"), b"");
         let launch = |target: &str| {
-            resolve_launch(None, Path::new("/agent.jar"), &root, None, &[], Some(target))
+            let ctx = ProbeContext::default();
+            resolve_launch(None, Path::new("/agent.jar"), &root, None, &[], Some(target), &ctx)
         };
         let (entries, _, meta) = launch("p.BTest#m").unwrap();
         assert!(entries.contains(&PathBuf::from("/b-lib.jar")), "{entries:?}");
@@ -1369,9 +1428,11 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
             Some(":b:test"),
             &[],
             Some("p.BTest#m"),
+            &ProbeContext::default(),
         )
         .unwrap();
         assert!(meta.jvm_args.contains(&"-Drewind.gradleTask=:b:test".into()));
+        assert!(meta.jvm_args.contains(&"-Drewind.classpathOrigin=gradle-probe".into()));
         // Not found anywhere: deterministic fallback to the root project's task.
         let (_, _, meta) = launch("p.Missing#m").unwrap();
         assert!(meta.jvm_args.contains(&"-Drewind.gradleTask=:test".into()));
@@ -1379,5 +1440,59 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
         write_fake_file(&root.join("src/test/java/p/RootTest.java"), b"");
         let err = launch("p.RootTest#m").unwrap_err().to_string();
         assert!(err.contains("./gradlew :testClasses"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gradle_probe_failure_errors_for_explicit_task_and_warns_otherwise() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestTempDir::new("probe-fail");
+        let root = fs_canon(dir.path());
+        let wrapper = root.join("gradlew");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\n\
+             echo \"$JAVA_HOME\" > java_home.seen\n\
+             echo 'FAILURE: Build failed with an exception.' >&2\n\
+             echo '' >&2\n\
+             echo '* What went wrong:' >&2\n\
+             echo \"Task 'integrationTest' not found in project ':x'.\" >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let launch = |task: Option<&str>, ctx: &ProbeContext| {
+            resolve_launch(None, Path::new("/agent.jar"), &root, task, &[], Some("p.T#m"), ctx)
+        };
+        // Explicit --gradle-task: hard error naming the task and Gradle's reason.
+        let required = ProbeContext {
+            task_required: true,
+            java_home: Some(PathBuf::from("/jdks/temurin-21")),
+        };
+        let err = launch(Some(":x:integrationTest"), &required)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--gradle-task :x:integrationTest"), "{err}");
+        assert!(err.contains("Task 'integrationTest' not found"), "{err}");
+        // The probe ran under the requested JDK.
+        assert_eq!(
+            fs::read_to_string(root.join("java_home.seen")).unwrap().trim(),
+            "/jdks/temurin-21"
+        );
+        // No task (or a recorded one on replay): heuristic classpath, no task stamped on it.
+        for task in [None, Some(":x:integrationTest")] {
+            let (_, _, meta) = launch(task, &ProbeContext::default()).unwrap();
+            assert!(
+                !meta.jvm_args.iter().any(|a| a.starts_with("-Drewind.gradleTask=")),
+                "{:?}",
+                meta.jvm_args
+            );
+            assert!(meta.jvm_args.contains(&"-Drewind.classpathOrigin=heuristic".into()));
+        }
+        assert_eq!(
+            java_home_of(Path::new("/jdk/Contents/Home/bin/java")).as_deref(),
+            Some(Path::new("/jdk/Contents/Home"))
+        );
+        assert_eq!(java_home_of(Path::new("/usr/local/java")), None);
     }
 }

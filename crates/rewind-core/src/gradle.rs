@@ -6111,12 +6111,42 @@ pub fn probe_gradle_task(
     Ok(select_gradle_task_probe(probes, root, None)?.probe)
 }
 
+/// How the classpath probe launches Gradle. Part of the probe cache key.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct GradleProbeEnv {
+    /// JDK the wrapper runs under (`JAVA_HOME`), e.g. from `--jdk-vendor/--jdk-version`.
+    pub java_home: Option<PathBuf>,
+}
+
+/// One line saying why a Gradle invocation failed: the text under `* What went wrong:`, else the
+/// first non-empty stderr line.
+pub fn gradle_failure_summary(stderr: &str) -> Option<String> {
+    let mut lines = stderr.lines().map(str::trim);
+    let what = lines
+        .by_ref()
+        .skip_while(|l| *l != "* What went wrong:")
+        .nth(1)
+        .filter(|l| !l.is_empty());
+    what.or_else(|| stderr.lines().map(str::trim).find(|l| !l.is_empty()))
+        .map(str::to_owned)
+}
+
 /// Probe every `Test` task matching `task` (one record per project for a bare task name).
-/// Cache only task-specific environment overrides, never the inherited process environment.
 pub fn probe_gradle_tasks(
     root: &Path,
     task: &GradleTestTaskInfo,
     props: &GradleForwardedProperties,
+) -> Result<Vec<GradleTaskProbeMetadata>> {
+    probe_gradle_tasks_with(root, task, props, &GradleProbeEnv::default())
+}
+
+/// [`probe_gradle_tasks`] with Gradle launched under `env`.
+/// Cache only task-specific environment overrides, never the inherited process environment.
+pub fn probe_gradle_tasks_with(
+    root: &Path,
+    task: &GradleTestTaskInfo,
+    props: &GradleForwardedProperties,
+    env: &GradleProbeEnv,
 ) -> Result<Vec<GradleTaskProbeMetadata>> {
     use std::io::Write;
     let root = root.canonicalize()?;
@@ -6149,6 +6179,7 @@ pub fn probe_gradle_tasks(
         props,
         files,
         &script,
+        env,
     ))?);
     let cache = root.join(".rewind-rt/cache/classpath");
     let dest = cache.join(format!("{key}.json"));
@@ -6169,7 +6200,11 @@ pub fn probe_gradle_tasks(
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let result = (|| -> Result<_> {
         options.open(&tmp)?.write_all(script.as_bytes())?;
-        let output = Command::new(wrapper)
+        let mut cmd = Command::new(wrapper);
+        if let Some(home) = &env.java_home {
+            cmd.env("JAVA_HOME", home);
+        }
+        let output = cmd
             .current_dir(&root)
             .args([
                 "--quiet",
@@ -6182,7 +6217,10 @@ pub fn probe_gradle_tasks(
             .arg("help")
             .output()?;
         if !output.status.success() {
-            bail!("Gradle probe exited with {}", output.status);
+            match gradle_failure_summary(&String::from_utf8_lossy(&output.stderr)) {
+                Some(why) => bail!("Gradle probe exited with {}: {why}", output.status),
+                None => bail!("Gradle probe exited with {}", output.status),
+            }
         }
         let data = parse_gradle_task_probes(&String::from_utf8(output.stdout)?)?;
         fs::write(&tmp, serde_json::to_vec(&data)?)?;
@@ -9242,6 +9280,20 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
         assert!(script.contains("REWIND_TEST_PROJECT_DIR=\" + proj.projectDir.absolutePath"));
         assert!(gradle_target_class("dev.x.FooTest#m(int)").as_deref() == Some("dev.x.FooTest"));
         assert_eq!(gradle_target_class("a.B(x) c.D").as_deref(), Some("a.B"));
+    }
+
+    #[test]
+    fn gradle_task_probe_failure_summary_names_gradle_reason() {
+        let stderr = "\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nTask 'integrationTest' not found in project ':x'.\n\n* Try:\n";
+        assert_eq!(
+            gradle_failure_summary(stderr).as_deref(),
+            Some("Task 'integrationTest' not found in project ':x'.")
+        );
+        assert_eq!(
+            gradle_failure_summary("\n  ERROR: JAVA_HOME is set to an invalid directory\n").as_deref(),
+            Some("ERROR: JAVA_HOME is set to an invalid directory")
+        );
+        assert_eq!(gradle_failure_summary(" \n"), None);
     }
 
     #[test]
