@@ -1465,6 +1465,7 @@ public final class RewindScheduler {
     private boolean pendingWakeupHandoff = false;
 
     private ScheduleData parentSchedule = null;
+    private long replayRecordsConsumed = 0L; // A2:REP-02: parent records consumed by the replay prefix
     private ScheduleCodec.Writer scheduleWriter = null;
     private EventLog eventLog = null;
 
@@ -10238,6 +10239,7 @@ public final class RewindScheduler {
                 throw new RewindAbortError("divergence", info.message);
             }
             StepRecord rec = parentSchedule.records.get(idx);
+            replayRecordsConsumed = idx + 1L;
             long deltaNs = 0L;
             if (rec.decisionKind == ScheduleCodec.KIND_CLOCK_JUMP) {
                 deltaNs = rec.clockAdvanceNs;
@@ -12220,6 +12222,22 @@ public final class RewindScheduler {
                                 fLoc, "timing_margin", fSummary);
                         System.err.println("[rewind] WARNING fragile timing assertion at "
                                 + (fLoc.isEmpty() ? "<unknown>" : fLoc) + ": " + fSummary);
+                    }
+                }
+
+                // A2:REP-02 (F-SYNC-45): a replay (or required fork prefix) that ended early did not reproduce.
+                long replayRequired = ReplayScheduleCoverage.requiredRecords(config, parentSchedule);
+                if (replayRecordsConsumed < replayRequired
+                        && !(abortFailure != null && "divergence".equals(abortFailure.kind))) {
+                    FailureInfo unconsumed = ReplayScheduleCoverage.unconsumedDivergence(
+                            parentSchedule.records, replayRecordsConsumed, replayRequired, step,
+                            abortFailure != null ? abortStatus
+                                    : (testFailure != null ? classifyThrowableStatus(testFailure) : "pass"),
+                            abortFailure != null ? abortFailure
+                                    : (testFailure != null ? failureFromThrowable(testFailure) : null));
+                    if (unconsumed != null) {
+                        abortStatus = "divergence";
+                        abortFailure = unconsumed;
                     }
                 }
 
