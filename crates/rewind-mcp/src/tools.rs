@@ -1112,6 +1112,49 @@ fn finish_definitions(mut defs: Value) -> Value {
     defs
 }
 
+/// Resolve a relative `working_dir` once against the server's cwd (it must be
+/// an existing directory) and a relative `store` once against the working
+/// directory, so every child gets absolute paths and never re-applies a
+/// relative prefix inside a cwd that already has it.
+fn absolutize_dirs(mut args: Value) -> std::result::Result<Value, ToolDispatchError> {
+    let Some(obj) = args.as_object_mut() else {
+        return Ok(args);
+    };
+    let cwd = std::env::current_dir().map_err(err_exec)?;
+    let raw_wd = obj
+        .get("working_dir")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string());
+    let base = match raw_wd {
+        Some(raw) if !raw.is_empty() => {
+            let abs = cwd.join(&raw);
+            if !abs.is_dir() {
+                return Err(ToolDispatchError::InvalidParams(format!(
+                    "working_dir '{raw}' (resolved to '{}') does not exist or is not a directory",
+                    abs.display()
+                )));
+            }
+            obj.insert("working_dir".into(), json!(abs.to_string_lossy()));
+            abs
+        }
+        Some(_) => {
+            obj.remove("working_dir");
+            cwd
+        }
+        None => cwd,
+    };
+    if let Some(store) = obj.get("store").and_then(Value::as_str) {
+        let store = store.trim();
+        // A flag-shaped value is left as given so the tool's own checks reject it
+        // (joining it to a directory would hide it from them).
+        if !store.is_empty() && !store.starts_with('-') && Path::new(store).is_relative() {
+            let abs = base.join(store);
+            obj.insert("store".into(), json!(abs.to_string_lossy()));
+        }
+    }
+    Ok(args)
+}
+
 /// Published `inputSchema` of `name`, computed once.
 fn tool_input_schema(name: &str) -> Option<&'static Value> {
     static DEFS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
@@ -1127,6 +1170,7 @@ pub fn call_tool(name: &str, raw_args: Value) -> std::result::Result<Value, Tool
         tool_input_schema(name).ok_or_else(|| ToolDispatchError::UnknownTool(name.to_string()))?;
     let args = crate::validate::validate_args(name, schema, raw_args)
         .map_err(ToolDispatchError::InvalidParams)?;
+    let args = absolutize_dirs(args)?;
 
     match name {
         "rewind_check" => {

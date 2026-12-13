@@ -1480,3 +1480,61 @@ fn mcp_stdio_rejects_arguments_outside_the_schema_with_invalid_params() {
         assert!(!props.contains_key("signatureFile"), "{}", t["name"]);
     }
 }
+
+/// A relative `working_dir` (and the store found under it) is resolved once
+/// against the server's cwd: the child runs in `<cwd>/example` and receives an
+/// absolute `--store`, instead of `example/.rewind-rt/runs` relative to a cwd
+/// that is already `example` (A6:M09).
+#[cfg(unix)]
+#[test]
+fn mcp_stdio_relative_working_dir_and_store_resolve_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let project = root.join("example");
+    let store_dir = project.join(".rewind-rt/runs");
+    let store = RunStore::new(store_dir.clone());
+    let (_, run_dir) = store.allocate_run_dir("feedbeef01").unwrap();
+    store
+        .write_run_record(&run_dir, &minimal_record("feedbeef01", RuntimeKind::Jvm))
+        .unwrap();
+    let log = root.join("argv.log");
+    let mock = root.join("rewindjvm");
+    std::fs::write(
+        &mock,
+        "#!/bin/sh\n{ pwd -P; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; } > \"$MOCK_LOG\"\necho '{\"identical\":true}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut s = McpSession::start(
+        &[("REWIND_JVM_BIN", mock.as_path()), ("MOCK_LOG", log.as_path())],
+        Some(&root),
+    );
+    let resp = s.call("rewind_replay", json!({"working_dir": "example", "run_id": "feedbeef01"}));
+    let out = parse_tool_json(&resp);
+    assert_eq!(out["identical"], true);
+    let argv: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(argv[0], project.to_string_lossy(), "child cwd: {argv:?}");
+    let i = argv.iter().position(|a| a == "--store").expect("--store");
+    assert_eq!(argv[i + 1], store_dir.to_string_lossy(), "{argv:?}");
+
+    // An explicit relative store resolves against working_dir, also once.
+    let resp = s.call(
+        "rewind_replay",
+        json!({"working_dir": "example", "store": ".rewind-rt/runs", "run_id": "feedbeef01"}),
+    );
+    parse_tool_json(&resp);
+    let argv = std::fs::read_to_string(&log).unwrap();
+    assert!(argv.contains(&format!("--store\n{}\n", store_dir.display())), "{argv}");
+
+    let resp = s.call("rewind_replay", json!({"working_dir": "nope", "run_id": "feedbeef01"}));
+    assert_eq!(resp["error"]["code"], -32602, "{resp}");
+    let msg = resp["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("working_dir 'nope'") && msg.contains("does not exist"), "{msg}");
+}
