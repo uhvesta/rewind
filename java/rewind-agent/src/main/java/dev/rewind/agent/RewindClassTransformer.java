@@ -4551,8 +4551,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
             // Pass this call's own submitted value (wrapped task or payload) so the runtime resolves
             // exactly this submission's token: nesting-safe, and a throwing submit leaves no state.
+            // A raw payload (not a wrapped Runnable/Callable) can only be entered through a run hook of the
+            // same descriptor; without one nothing could ever un-count it, so pass null (never pending).
+            boolean trackedTask = "Ljava/lang/Runnable;".equals(paramDesc)
+                    || "Ljava/util/concurrent/Callable;".equals(paramDesc);
             pushReceiverOrNull(recvLocal);
-            if (targetIdx >= 0 && targetIdx < argTypes.length && isReferenceType(argTypes[targetIdx])) {
+            if (targetIdx >= 0 && targetIdx < argTypes.length && isReferenceType(argTypes[targetIdx])
+                    && (trackedTask || !matched.descriptor.runMethods.isEmpty())) {
                 loadLocal(argLocals[targetIdx]);
             } else {
                 super.visitInsn(Opcodes.ACONST_NULL);

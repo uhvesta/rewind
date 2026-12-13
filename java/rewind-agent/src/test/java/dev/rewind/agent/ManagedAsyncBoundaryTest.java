@@ -1388,4 +1388,50 @@ class ManagedAsyncBoundaryTest {
         // while the submitter holds the turn (measured: 0, 2005, 2000, 2000 ms). Now none of them waits.
         assertTrue(submitMs < 1500L, "queued submissions burned the external-dispatch timeout: " + submitMs + " ms");
     }
+
+    @Test
+    void payloadSubmitThroughDescriptorWithoutRunHookIsNeverCountedPending(@TempDir Path dir) throws Exception {
+        // Shape of Vert.x runOnContext(Handler) / setTimer(long, Handler): a submit whose payload is neither a
+        // Runnable nor a Callable and whose descriptor has no run hook, so no hook can ever enter its token.
+        Path classes = dir.resolve("runless-bus");
+        compileSources(classes, Map.of(
+                "asfix/Bus.java", "package asfix;\npublic final class Bus {\n    public void post(Object job) { }\n}\n",
+                "asfix/PostSite.java", "package asfix;\npublic final class PostSite {\n"
+                        + "    public static void post(Bus bus, Object job) { bus.post(job); }\n}\n"), null);
+        Path desc = dir.resolve("runless-executors.json");
+        Files.writeString(desc, "{\"version\":1,\"executors\":[{\"id\":\"runless-bus\",\"owner\":\"asfix/Bus\","
+                + "\"matchSubclasses\":false,\"asyncDispatch\":true,\"submit\":[\"post(Ljava/lang/Object;)V\"]}]}",
+                StandardCharsets.UTF_8);
+        String previous = System.setProperty(ExecutorDescriptorRegistry.PROP_EXECUTORS, desc.toString());
+        Class<?> site;
+        Class<?> bus;
+        try {
+            TransformingLoader loader = new TransformingLoader(classes);
+            site = loader.loadClass("asfix.PostSite");
+            bus = loader.loadClass("asfix.Bus");
+        } finally {
+            if (previous == null) {
+                System.clearProperty(ExecutorDescriptorRegistry.PROP_EXECUTORS);
+            } else {
+                System.setProperty(ExecutorDescriptorRegistry.PROP_EXECUTORS, previous);
+            }
+        }
+        RewindScheduler sched = startSubmitSession(dir.resolve("runless"));
+        SessionResult res;
+        Throwable err = null;
+        try {
+            site.getMethod("post", bus, Object.class).invoke(null, bus.getConstructor().newInstance(), new Object());
+            assertFalse(sched.hasPendingAsyncWork(),
+                    "a payload no run hook can enter must not stay pending (it disables deadlock detection)");
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            res = sched.endSession(err);
+        }
+        assertEquals("pass", res.status, "session failed: "
+                + (res.failure != null ? res.failure.message : null));
+        assertEquals(1, EventLog.readAll(dir.resolve("runless").resolve("events.jsonl")).stream()
+                .filter(e -> "ASYNC_ENQUEUE".equals(e.op)).count(), "the submit site must still be instrumented");
+    }
 }
