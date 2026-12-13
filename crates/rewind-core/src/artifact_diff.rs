@@ -771,8 +771,12 @@ pub struct ArtifactEntryDiff {
     pub index_a: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_b: Option<usize>,
+    /// Primary (highest-severity) category; see `categories` for all of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<DiffCategory>,
+    /// Every category that applies to this entry (e.g. `timestamp` AND `embedded_absolute_path`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<DiffCategory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1198,38 +1202,222 @@ fn has_embedded_hostname_or_user(fragments: &[String]) -> bool {
     false
 }
 
-fn classify_content_bytes(entry_name: &str, bytes_a: &[u8], bytes_b: &[u8]) -> DiffCategory {
+/// JAR manifests (`*.MF`) wrap lines at 72 bytes with a `\r\n ` / `\n ` continuation; join them
+/// so attribute values (e.g. absolute paths) are seen whole.
+pub fn unwrap_manifest_text(text: &str) -> String {
+    text.replace("\r\n ", "").replace("\n ", "").replace("\r ", "")
+}
+
+fn is_manifest_entry(name: &str) -> bool {
+    name.to_ascii_uppercase().ends_with(".MF")
+}
+
+/// Text of an entry for line-level classification: UTF-8 only, manifests unwrapped.
+fn entry_text(name: &str, bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(if is_manifest_entry(name) {
+        unwrap_manifest_text(text)
+    } else {
+        text.to_string()
+    })
+}
+
+/// True when `line` holds an absolute path token: `/seg/seg...` starting at a token boundary, or a
+/// Windows `X:\seg`.
+fn has_absolute_path_token(line: &str) -> bool {
+    let b = line.as_bytes();
+    let seg = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'+' | b'@');
+    for i in 0..b.len() {
+        if b[i] == b'/' {
+            let boundary = i == 0
+                || matches!(b[i - 1], b' ' | b'\t' | b'=' | b':' | b'"' | b'\'' | b'(' | b',' | b';' | b'[');
+            if !boundary {
+                continue;
+            }
+            // Require `/seg/seg`.
+            let mut j = i + 1;
+            let start1 = j;
+            while j < b.len() && seg(b[j]) {
+                j += 1;
+            }
+            if j == start1 || j >= b.len() || b[j] != b'/' {
+                continue;
+            }
+            let start2 = j + 1;
+            let mut k = start2;
+            while k < b.len() && seg(b[k]) {
+                k += 1;
+            }
+            if k > start2 {
+                return true;
+            }
+        } else if i + 3 < b.len()
+            && b[i].is_ascii_alphabetic()
+            && b[i + 1] == b':'
+            && b[i + 2] == b'\\'
+            && seg(b[i + 3])
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_timestamp_line(line: &str) -> bool {
+    is_properties_date_comment(line)
+        || is_timestamp_key_line(line)
+        || normalize_iso_timestamps(line).1
+}
+
+fn category_severity(cat: DiffCategory) -> u8 {
+    match cat {
+        DiffCategory::EmbeddedAbsolutePath => 0,
+        DiffCategory::EmbeddedHostnameOrUser => 1,
+        DiffCategory::ContentDiff => 2,
+        DiffCategory::LambdaNumbering => 3,
+        DiffCategory::ReorderedLines => 4,
+        DiffCategory::EntryOrder => 5,
+        DiffCategory::Permissions => 6,
+        DiffCategory::Timestamp => 7,
+    }
+}
+
+/// Highest-severity category (embedded path > hostname/user > content > ... > timestamp).
+fn primary_category(cats: &[DiffCategory]) -> DiffCategory {
+    cats.iter()
+        .copied()
+        .min_by_key(|c| category_severity(*c))
+        .unwrap_or(DiffCategory::ContentDiff)
+}
+
+/// Every category that explains a content difference between two versions of one entry, in
+/// severity order. Text entries are compared line by line (manifests unwrapped first), so one
+/// entry can be both `timestamp` and `embedded_absolute_path`.
+fn classify_content_categories(entry_name: &str, bytes_a: &[u8], bytes_b: &[u8]) -> Vec<DiffCategory> {
     if normalize_lambda_bytes(bytes_a) == normalize_lambda_bytes(bytes_b)
         && (has_lambda_token(entry_name)
             || has_lambda_token(&String::from_utf8_lossy(bytes_a))
             || has_lambda_token(&String::from_utf8_lossy(bytes_b)))
     {
-        return DiffCategory::LambdaNumbering;
+        return vec![DiffCategory::LambdaNumbering];
     }
 
-    if let (Ok(ta), Ok(tb)) = (std::str::from_utf8(bytes_a), std::str::from_utf8(bytes_b)) {
-        if normalize_lambda_str(ta) == normalize_lambda_str(tb)
-            && (has_lambda_token(ta) || has_lambda_token(tb))
+    let mut cats = BTreeSet::new();
+    if let (Some(ta), Some(tb)) = (entry_text(entry_name, bytes_a), entry_text(entry_name, bytes_b)) {
+        if normalize_lambda_str(&ta) == normalize_lambda_str(&tb)
+            && (has_lambda_token(&ta) || has_lambda_token(&tb))
         {
-            return DiffCategory::LambdaNumbering;
+            return vec![DiffCategory::LambdaNumbering];
         }
-        if lines_differ_only_in_timestamps(ta, tb) {
-            return DiffCategory::Timestamp;
+        if lines_differ_only_in_timestamps(&ta, &tb) {
+            return vec![DiffCategory::Timestamp];
         }
-        if is_reordered_lines(ta, tb) {
-            return DiffCategory::ReorderedLines;
+        if is_reordered_lines(&ta, &tb) {
+            return vec![DiffCategory::ReorderedLines];
+        }
+        let lines = collect_differing_fragments(ta.as_bytes(), tb.as_bytes());
+        let mut unexplained = false;
+        for line in &lines {
+            let one = std::slice::from_ref(line);
+            let mut explained = false;
+            if has_absolute_path_token(line) || has_embedded_absolute_path(one) {
+                cats.insert(DiffCategory::EmbeddedAbsolutePath);
+                explained = true;
+            }
+            if has_embedded_hostname_or_user(one) {
+                cats.insert(DiffCategory::EmbeddedHostnameOrUser);
+                explained = true;
+            }
+            if is_timestamp_line(line) {
+                cats.insert(DiffCategory::Timestamp);
+                explained = true;
+            }
+            unexplained |= !explained;
+        }
+        if unexplained || cats.is_empty() {
+            cats.insert(DiffCategory::ContentDiff);
+        }
+    } else {
+        let frags = collect_differing_fragments(bytes_a, bytes_b);
+        if has_embedded_absolute_path(&frags) {
+            cats.insert(DiffCategory::EmbeddedAbsolutePath);
+        } else if has_embedded_hostname_or_user(&frags) {
+            cats.insert(DiffCategory::EmbeddedHostnameOrUser);
+        } else {
+            cats.insert(DiffCategory::ContentDiff);
         }
     }
+    let mut out: Vec<DiffCategory> = cats.into_iter().collect();
+    out.sort_by_key(|c| category_severity(*c));
+    out
+}
 
-    let frags = collect_differing_fragments(bytes_a, bytes_b);
-    if has_embedded_absolute_path(&frags) {
-        return DiffCategory::EmbeddedAbsolutePath;
-    }
-    if has_embedded_hostname_or_user(&frags) {
-        return DiffCategory::EmbeddedHostnameOrUser;
-    }
+/// One place where a root directory string occurs inside an artifact.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RootOccurrence {
+    /// Archive entry name (or relative file path inside a directory, or the file name).
+    pub entry: String,
+    /// The (manifest-unwrapped) line or printable string containing the root, truncated to 240 chars.
+    pub line: String,
+}
 
-    DiffCategory::ContentDiff
+const MAX_ROOT_OCCURRENCES: usize = 50;
+
+fn push_root_occurrences(entry: &str, bytes: &[u8], root: &str, out: &mut Vec<RootOccurrence>) {
+    let candidates: Vec<String> = match entry_text(entry, bytes) {
+        Some(text) => text.lines().map(str::to_string).collect(),
+        None => extract_printable_strings(bytes),
+    };
+    for line in candidates {
+        if out.len() >= MAX_ROOT_OCCURRENCES {
+            return;
+        }
+        if line.contains(root) {
+            out.push(RootOccurrence {
+                entry: entry.to_string(),
+                line: line.chars().take(240).collect(),
+            });
+        }
+    }
+}
+
+/// Finds where `root` (e.g. an absolute workspace directory) occurs in an artifact: every archive
+/// entry after decompression, manifests with continuation lines unwrapped, regular files, or every
+/// file under a directory (nested archives included). Returns at most 50 occurrences.
+pub fn find_root_occurrences(path: &Path, root: &str) -> Result<Vec<RootOccurrence>> {
+    let root = root.trim_end_matches(['/', '\\']);
+    let mut out = Vec::new();
+    if root.len() < 2 {
+        return Ok(out);
+    }
+    let files: Vec<(String, std::path::PathBuf)> = if path.is_dir() {
+        let (files, _) = collect_directory_files(path)?;
+        files.into_iter().map(|(rel, (full, _))| (rel, full)).collect()
+    } else {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        vec![(name, path.to_path_buf())]
+    };
+    for (rel, full) in files {
+        let bytes = fs::read(&full).with_context(|| format!("failed to read '{}'", full.display()))?;
+        if is_archive_bytes_or_ext(&full, &bytes) {
+            if let Ok(entries) = read_zip_entries_with_data(&bytes) {
+                for (info, data) in &entries {
+                    push_root_occurrences(&format!("{rel}!/{}", info.name), data, root, &mut out);
+                }
+                continue;
+            }
+        }
+        push_root_occurrences(&rel, &bytes, root, &mut out);
+        if out.len() >= MAX_ROOT_OCCURRENCES {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn normalize_manifest_path(raw: &str) -> String {
@@ -1333,6 +1521,7 @@ fn finalize_diff_metadata(
     let mut writer_attribution = BTreeMap::new();
 
     for diff in diffs.iter_mut() {
+        category_set.extend(diff.categories.iter().copied());
         if let Some(cat) = diff.category {
             category_set.insert(cat);
             if diff.remediation.is_none() {
@@ -1682,6 +1871,7 @@ fn diff_archive_bytes(
                     index_a: Some(ea.index),
                     index_b: None,
                     category: Some(cat),
+                    categories: Vec::new(),
                     remediation: Some(remediation_for_category(cat).to_string()),
                     writer_task: None,
                 });
@@ -1713,6 +1903,7 @@ fn diff_archive_bytes(
                     index_a: None,
                     index_b: Some(eb.index),
                     category: Some(cat),
+                    categories: Vec::new(),
                     remediation: Some(remediation_for_category(cat).to_string()),
                     writer_task: None,
                 });
@@ -1729,7 +1920,8 @@ fn diff_archive_bytes(
 
                 if !same_content {
                     content_changed += 1;
-                    let cat = classify_content_bytes(&ea.name, data_a, data_b);
+                    let cats = classify_content_categories(&ea.name, data_a, data_b);
+                    let cat = primary_category(&cats);
                     diffs.push(ArtifactEntryDiff {
                         path: ea.name.clone(),
                         kind: EntryDiffKind::ContentChanged,
@@ -1744,6 +1936,7 @@ fn diff_archive_bytes(
                         index_a: Some(ea.index),
                         index_b: Some(eb.index),
                         category: Some(cat),
+                        categories: cats,
                         remediation: Some(remediation_for_category(cat).to_string()),
                         writer_task: None,
                     });
@@ -1794,6 +1987,7 @@ fn diff_archive_bytes(
                         index_a: Some(ea.index),
                         index_b: Some(eb.index),
                         category: Some(cat),
+                        categories: Vec::new(),
                         remediation: Some(remediation_for_category(cat).to_string()),
                         writer_task: None,
                     });
@@ -1813,6 +2007,7 @@ fn diff_archive_bytes(
                         index_a: Some(ea.index),
                         index_b: Some(eb.index),
                         category: Some(cat),
+                        categories: Vec::new(),
                         remediation: Some(remediation_for_category(cat).to_string()),
                         writer_task: None,
                     });
@@ -1832,6 +2027,7 @@ fn diff_archive_bytes(
                         index_a: Some(ea.index),
                         index_b: Some(eb.index),
                         category: Some(cat),
+                        categories: Vec::new(),
                         remediation: Some(remediation_for_category(cat).to_string()),
                         writer_task: None,
                     });
@@ -1870,6 +2066,7 @@ fn diff_archive_bytes(
                 index_a: None,
                 index_b: None,
                 category: Some(cause.category()),
+                categories: Vec::new(),
                 remediation: Some(remediation),
                 writer_task: None,
             });
@@ -1972,7 +2169,8 @@ fn diff_regular_files(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path_a.to_string_lossy().into_owned());
-        let cat = classify_content_bytes(&rel, bytes_a, bytes_b);
+        let cats = classify_content_categories(&rel, bytes_a, bytes_b);
+        let cat = primary_category(&cats);
         (
             ArtifactDiffKind::ContentDiff,
             1,
@@ -1987,6 +2185,7 @@ fn diff_regular_files(
                 index_a: None,
                 index_b: None,
                 category: Some(cat),
+                categories: cats,
                 remediation: Some(remediation_for_category(cat).to_string()),
                 writer_task: None,
             }],
@@ -2119,6 +2318,7 @@ fn diff_directories(
                     index_a: None,
                     index_b: None,
                     category: Some(cat),
+                    categories: Vec::new(),
                     remediation: Some(remediation_for_category(cat).to_string()),
                     writer_task: None,
                 });
@@ -2152,6 +2352,7 @@ fn diff_directories(
                     index_a: None,
                     index_b: None,
                     category: Some(cat),
+                    categories: Vec::new(),
                     remediation: Some(remediation_for_category(cat).to_string()),
                     writer_task: None,
                 });
@@ -2193,7 +2394,8 @@ fn diff_directories(
                     }
                 } else {
                     content_changed += 1;
-                    let cat = classify_content_bytes(&rel, &bytes_a, &bytes_b);
+                    let cats = classify_content_categories(&rel, &bytes_a, &bytes_b);
+                    let cat = primary_category(&cats);
                     diffs.push(ArtifactEntryDiff {
                         path: rel,
                         kind: EntryDiffKind::ContentChanged,
@@ -2205,6 +2407,7 @@ fn diff_directories(
                         index_a: None,
                         index_b: None,
                         category: Some(cat),
+                        categories: cats,
                         remediation: Some(remediation_for_category(cat).to_string()),
                         writer_task: None,
                     });
@@ -2764,6 +2967,102 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].2, ContainerCause::Unexplained);
         assert_eq!(out[0].2.label(), "unexplained_byte_difference");
+    }
+
+    /// Wraps manifest lines at 72 bytes with `\r\n ` continuations, as `java.util.jar.Manifest` does.
+    fn wrap_manifest(lines: &[&str]) -> String {
+        let mut out = String::new();
+        for line in lines {
+            let bytes = line.as_bytes();
+            out.push_str(std::str::from_utf8(&bytes[..bytes.len().min(72)]).unwrap());
+            let mut pos = 72;
+            while pos < bytes.len() {
+                let end = (pos + 71).min(bytes.len());
+                out.push_str("\r\n ");
+                out.push_str(std::str::from_utf8(&bytes[pos..end]).unwrap());
+                pos = end;
+            }
+            out.push_str("\r\n");
+        }
+        out
+    }
+
+    const SHARED_ROOT: &str = "/work/ci/agents/runner-01/workspace/project-alpha/modules/core-library";
+
+    fn manifest_with(suffix: &str, time: &str) -> String {
+        wrap_manifest(&[
+            "Manifest-Version: 1.0",
+            &format!("Build-Time: {time}"),
+            &format!("Build-Dir: {SHARED_ROOT}/{suffix}"),
+        ])
+    }
+
+    #[test]
+    fn wrapped_manifest_path_with_shared_prefix_is_embedded_absolute_path_and_timestamp() {
+        let man_a = manifest_with("checkout-a", "2026-12-13T01:00:00Z");
+        let man_b = manifest_with("checkout-b", "2026-12-13T02:00:00Z");
+        // The differing physical lines are only the continuations, which do not start at the root.
+        let first_lines_a: Vec<&str> = man_a.lines().filter(|l| l.starts_with("Build-Dir")).collect();
+        let first_lines_b: Vec<&str> = man_b.lines().filter(|l| l.starts_with("Build-Dir")).collect();
+        assert_eq!(first_lines_a, first_lines_b);
+
+        let spec = |data: &'static [u8]| ZipSpec {
+            name: "META-INF/MANIFEST.MF",
+            data,
+            dos_time: 0x0800,
+            dos_date: 0x5821,
+            external_attr: 0o100644 << 16,
+            deflate: true,
+        };
+        let a_bytes: &'static [u8] = Box::leak(man_a.into_bytes().into_boxed_slice());
+        let b_bytes: &'static [u8] = Box::leak(man_b.into_bytes().into_boxed_slice());
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.jar");
+        let b = dir.path().join("b.jar");
+        fs::write(&a, build_zip(&[spec(a_bytes)])).unwrap();
+        fs::write(&b, build_zip(&[spec(b_bytes)])).unwrap();
+
+        let r = diff_artifacts(&a, &b, 50).unwrap();
+        assert_eq!(r.content_changed, 1);
+        let entry = &r.entry_diffs[0];
+        assert_eq!(entry.category, Some(DiffCategory::EmbeddedAbsolutePath));
+        assert!(entry.categories.contains(&DiffCategory::EmbeddedAbsolutePath));
+        assert!(entry.categories.contains(&DiffCategory::Timestamp));
+        assert!(r.categories.contains(&DiffCategory::EmbeddedAbsolutePath));
+        assert!(r.categories.contains(&DiffCategory::Timestamp));
+
+        // The root-search helper sees the unwrapped attribute in the archive.
+        let hits = find_root_occurrences(&a, &format!("{SHARED_ROOT}/checkout-a")).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry, "a.jar!/META-INF/MANIFEST.MF");
+        assert!(hits[0].line.starts_with("Build-Dir: "));
+        assert!(find_root_occurrences(&b, &format!("{SHARED_ROOT}/checkout-a"))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn plain_properties_file_with_absolute_path_is_detected() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.properties");
+        let b = dir.path().join("b.properties");
+        fs::write(&a, "name=demo\noutput.dir=/opt/build/agent7/out\n").unwrap();
+        fs::write(&b, "name=demo\noutput.dir=/opt/build/agent8/out\n").unwrap();
+        let r = diff_artifacts(&a, &b, 50).unwrap();
+        assert_eq!(r.entry_diffs[0].category, Some(DiffCategory::EmbeddedAbsolutePath));
+        assert_eq!(r.entry_diffs[0].categories, vec![DiffCategory::EmbeddedAbsolutePath]);
+        let hits = find_root_occurrences(&a, "/opt/build/agent7").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, "output.dir=/opt/build/agent7/out");
+    }
+
+    #[test]
+    fn absolute_path_token_detection() {
+        assert!(has_absolute_path_token("Build-Dir: /a/b"));
+        assert!(has_absolute_path_token("dir=C:\\work\\x"));
+        assert!(!has_absolute_path_token("Class-Path: lib/a.jar lib/b.jar"));
+        assert!(!has_absolute_path_token("url=https://example.org"));
+        assert!(!has_absolute_path_token("ratio 1/2"));
     }
 
     #[test]

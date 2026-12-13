@@ -586,9 +586,27 @@ pub(crate) fn compare_build_outputs(
                 for cat in &report.categories {
                     category_set.insert(*cat);
                 }
-                let categories = report.categories.clone();
+                let mut categories = report.categories.clone();
                 let status = report.kind.to_string();
-                let summary = report.summary.clone();
+                let mut summary = report.summary.clone();
+                if !identical {
+                    // Each side's own workspace root embedded in its output (manifests unwrapped,
+                    // archives decompressed) is path dependence even when the byte diff hides it.
+                    let evidence = workspace_root_evidence(&path_a, dir_a)
+                        .into_iter()
+                        .chain(workspace_root_evidence(&path_b, dir_b))
+                        .collect::<Vec<_>>();
+                    if !evidence.is_empty() {
+                        category_set.insert(DiffCategory::EmbeddedAbsolutePath);
+                        if !categories.contains(&DiffCategory::EmbeddedAbsolutePath) {
+                            categories.push(DiffCategory::EmbeddedAbsolutePath);
+                        }
+                        summary.push_str(&format!(
+                            "; embeds its workspace path: {}",
+                            evidence.join("; ")
+                        ));
+                    }
+                }
                 diffs.push(OutputArtifactDiff {
                     relative_path: rel,
                     identical,
@@ -648,6 +666,29 @@ pub(crate) fn compare_build_outputs(
         remediations,
         embedded_absolute_path,
     })
+}
+
+/// `entry: line` evidence (at most 3) of `workspace` (as given or canonicalized) inside `output`.
+fn workspace_root_evidence(output: &Path, workspace: &Path) -> Vec<String> {
+    let mut roots = vec![workspace.to_string_lossy().into_owned()];
+    if let Ok(canon) = fs::canonicalize(workspace) {
+        let canon = canon.to_string_lossy().into_owned();
+        if !roots.contains(&canon) {
+            roots.push(canon);
+        }
+    }
+    let mut out = Vec::new();
+    for root in roots {
+        if let Ok(hits) = crate::artifact_diff::find_root_occurrences(output, &root) {
+            for hit in hits {
+                let item = format!("{}: {}", hit.entry, hit.line);
+                if out.len() < 3 && !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn validate_tasks(tasks: &[String]) -> Result<()> {
@@ -1658,6 +1699,50 @@ mod tests {
         .unwrap();
         assert_eq!(report.verdict, CacheRelocationVerdict::NotRelocatable);
         assert!(report.verdict_reason.unwrap().contains("build/generated/meta.txt"));
+    }
+
+    #[test]
+    fn audit_relocatability_finds_workspace_path_in_wrapped_jar_manifest() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        let mut call = 0u16;
+        let report = audit_relocatability_with_runner(&audit_cfg(proj.path()), |inv| {
+            call += 1;
+            // `java.util.jar.Manifest` wraps at 72 bytes with "\r\n " continuations.
+            let line = format!("Build-Dir: {}", inv.work_dir.display());
+            let mut wrapped = String::from("Manifest-Version: 1.0\r\n");
+            let bytes = line.as_bytes();
+            wrapped.push_str(std::str::from_utf8(&bytes[..bytes.len().min(72)]).unwrap());
+            let mut pos = 72;
+            while pos < bytes.len() {
+                let end = (pos + 71).min(bytes.len());
+                wrapped.push_str("\r\n ");
+                wrapped.push_str(std::str::from_utf8(&bytes[pos..end]).unwrap());
+                pos = end;
+            }
+            wrapped.push_str(&format!("\r\nBuild-Time: 2026-12-13T0{call}:00:00Z\r\n"));
+            write_out(
+                &inv.work_dir,
+                "build/libs/app.jar",
+                &build_test_stored_zip(&[("META-INF/MANIFEST.MF", wrapped.as_bytes(), 0, 0, 33)]),
+            )?;
+            Ok(GradleInvocationOutput::default())
+        })
+        .unwrap();
+        assert_eq!(report.verdict, CacheRelocationVerdict::NotRelocatable);
+        assert!(report.embedded_absolute_path);
+        let diff = report
+            .diffs
+            .iter()
+            .find(|d| d.relative_path.ends_with("app.jar"))
+            .expect("app.jar compared");
+        assert!(diff.categories.contains(&DiffCategory::EmbeddedAbsolutePath));
+        assert!(
+            diff.summary.contains("embeds its workspace path")
+                && diff.summary.contains("META-INF/MANIFEST.MF: Build-Dir: "),
+            "{}",
+            diff.summary
+        );
     }
 
     #[cfg(unix)]
