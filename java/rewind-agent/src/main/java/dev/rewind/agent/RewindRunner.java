@@ -1033,7 +1033,9 @@ public final class RewindRunner {
                     sharedUndoLoader = null;
                 }
             }
-            RewindStaticMutationTracker.clearRegistry();
+            if (shouldClearStaticMutationRegistry(useStaticUndoLog, sharedUndoLoader != null)) {
+                RewindStaticMutationTracker.clearRegistry();
+            }
             if (runLoader != null && !useStaticUndoLog) {
                 try {
                     runLoader.close();
@@ -1243,6 +1245,14 @@ public final class RewindRunner {
         sb.append("}\n");
         rpcOut.print(sb.toString());
         rpcOut.flush();
+    }
+
+    /**
+     * A1:WW-04: static-mutation registrations are made when a class is transformed. A reused shared undo loader
+     * never transforms its classes again, so its registrations must live as long as the loader does.
+     */
+    static boolean shouldClearStaticMutationRegistry(boolean useStaticUndoLog, boolean sharedUndoLoaderAlive) {
+        return !useStaticUndoLog || !sharedUndoLoaderAlive;
     }
 
     private static final class ParentLastUserClassLoader extends URLClassLoader {
