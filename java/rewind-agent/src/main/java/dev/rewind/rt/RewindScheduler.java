@@ -10253,6 +10253,9 @@ public final class RewindScheduler {
         forced.pctSubprio = Long.MAX_VALUE;
     }
 
+    /** A2:CON-10: pending-task count at which a bounded wait for an external arrival last expired (-1 = never). */
+    private int asyncArrivalGiveUpPending = -1;
+
     private ThreadState selectAndRecordDecisionLocked(byte defaultDecisionKind, boolean isSyncYield, boolean isHandoff) {
         return selectAndRecordDecisionLocked(defaultDecisionKind, isSyncYield, isHandoff, "", "", "");
     }
@@ -10426,6 +10429,28 @@ public final class RewindScheduler {
         // Never let a virtual socket timeout fire while the real socket is ready (NET D-01 probe).
         if (runnable.isEmpty() && ioTimeoutIsNextLocked() && rescueIoWaitersLocked()) {
             runnable = collectRunnableLocked();
+        }
+        // A2:CON-10: an accepted external task normally arrives within milliseconds of real time; an instantaneous
+        // jump to a virtual deadline must not beat it. Bounded wait; whichever wins is what gets recorded. Skipped
+        // again after a wait expired with the same pending count (cancelled/discarded tasks never arrive: A2:CON-09).
+        if (runnable.isEmpty() && pendingExternalAsyncTasks > 0 && hasAnyTimedWaitersLocked()
+                && pendingExternalAsyncTasks != asyncArrivalGiveUpPending) {
+            long untilNs = System.nanoTime() + Math.min(config.unmanagedBlockMs > 0L ? config.unmanagedBlockMs : 250L, 250L) * 1_000_000L;
+            while (runnable.isEmpty() && pendingExternalAsyncTasks > 0 && !aborted && !finished && System.nanoTime() - untilNs < 0L) {
+                try {
+                    externalIoCond.await(1L, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException ignored) {
+                    if (aborted || finished) {
+                        break;
+                    }
+                }
+                lastStepWallNs = System.nanoTime();
+                runnable = collectRunnableLocked();
+            }
+            checkAbortedLocked();
+            if (runnable.isEmpty() && pendingExternalAsyncTasks > 0) {
+                asyncArrivalGiveUpPending = pendingExternalAsyncTasks;
+            }
         }
         if (runnable.isEmpty()) {
             if (hasAnyTimedWaitersLocked()) {

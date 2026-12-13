@@ -97,6 +97,51 @@ class ExternalPoolHandoffRtTest {
         }
     }
 
+    /**
+     * The decision is made by the waiting test thread itself (a wrapped executor gets no dispatch wait in afterSubmit):
+     * the external worker starts ~20 ms (real) later; the virtual 5 s deadline used to fire at once (CLI probe
+     * Con10Probe#futureGetOnWrappedExternalPool, seed 15: CLOCK_JUMP 5 s at step 3, ADOPT T1 at step 5).
+     */
+    @Test
+    @Timeout(60)
+    void timedWaitWaitsForAnAcceptedExternalTaskThatHasNotStartedYet(@TempDir Path dir) throws Exception {
+        for (long seed = 0; seed < 3; seed++) {
+            RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+            cfg.runDir = dir.resolve("slow-start-" + seed);
+            cfg.seed = seed;
+            ThreadPoolExecutor real = new ThreadPoolExecutor(1, 1, 60L, TimeUnit.SECONDS,
+                    new LinkedBlockingQueue<Runnable>(), r -> new Thread(() -> {
+                        try {
+                            Thread.sleep(20L); // real: this test class is not instrumented
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                        r.run();
+                    }, "external-slow-start-worker"));
+            java.util.concurrent.ExecutorService wrapped = java.util.concurrent.Executors.unconfigurableExecutorService(real);
+            RewindScheduler sched = RewindScheduler.startSession(cfg);
+            Throwable err = null;
+            RewindScheduler.SessionResult res;
+            try {
+                RewindCountDownLatch done = new RewindCountDownLatch(1);
+                Runnable w = RewindAsyncBoundary.wrapSubmitRunnable(wrapped, done::countDown, "execute", "Slow.java", 5);
+                wrapped.execute(w);
+                RewindAsyncBoundary.afterSubmit(wrapped, w, "execute", "Slow.java", 5);
+                assertTrue(done.await(5, TimeUnit.SECONDS), "virtual 5 s deadline beat an accepted external task");
+            } catch (Throwable t) {
+                err = t;
+            } finally {
+                res = sched.endSession(err);
+                real.shutdownNow();
+                assertTrue(real.awaitTermination(10, TimeUnit.SECONDS));
+            }
+            if (err != null) {
+                throw new AssertionError("seed " + seed, err);
+            }
+            assertEquals("pass", res.status, "seed " + seed);
+        }
+    }
+
     @Test
     void onlyLiveTrackedHeadsCountAsArrivals() throws Exception {
         assertFalse(ExternalPoolHandoff.isLiveTrackedSubmission(null));
