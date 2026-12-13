@@ -658,6 +658,14 @@ else:
         "failure": None if passed else {{"kind": "assertion", "message": "race lost", "step": 4,
                                          "location": {{"file": "race.py", "line": 12, "function": None}}}},
     }}
+    # Like a real worker: a complete decision manifest when requested or on failure
+    # (decision 3: T0 and T1 enabled; schedule record index 2 is the thread chosen there).
+    if cfg.get("recordBranchPoints") or not passed:
+        bp = {{"step": 3, "chosenTid": 1 if chose_t1 else 0, "alternatives": [0 if chose_t1 else 1],
+              "loc": "race.py:8", "op": "prep"}}
+        with open(os.path.join(run_dir, "branch_points.json"), "w") as out:
+            json.dump({{"schemaVersion": "rewind-branch-points/v1", "runId": cfg.get("runId"),
+                       "totalBranchPoints": 1, "truncated": False, "branchPoints": [bp]}}, out)
 
 with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
     json.dump(res, out)

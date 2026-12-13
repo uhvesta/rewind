@@ -1661,7 +1661,7 @@ if [ "$first" = "0" ] && [ "$is_fixed" = "1" ]; then
 {{"step":3,"t":3000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:12","res":"shared_x","detail":""}}
 {{"step":4,"t":4000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:21","res":"shared_x","detail":""}}
 EOF
-  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000" > "$run_dir/schedule.bin"
+  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000" > "$run_dir/schedule.bin"
   write_bp 0 1
   echo '{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":4000}}' > "$run_dir/.worker_result.json"
   exit 0
@@ -1674,7 +1674,7 @@ elif [ "$first" = "1" ]; then
 {{"step":3,"t":3000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:12","res":"shared_x","detail":""}}
 {{"step":4,"t":4000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:21","res":"shared_x","detail":""}}
 EOF
-  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000" > "$run_dir/schedule.bin"
+  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000" > "$run_dir/schedule.bin"
   echo '{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":4000}}' > "$run_dir/.worker_result.json"
   exit 0
 else
@@ -1686,7 +1686,7 @@ else
 {{"step":3,"t":3000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:12","res":"shared_x","detail":""}}
 {{"step":4,"t":4000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:21","res":"shared_x","detail":""}}
 EOF
-  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000" > "$run_dir/schedule.bin"
+  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000" > "$run_dir/schedule.bin"
   echo '{{"status":"fail","exitCode":1,"steps":4,"virtualTimeNs":4000,"failure":{{"kind":"assertion","message":"race","step":4,"thread":"T1","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
   exit 1
 fi

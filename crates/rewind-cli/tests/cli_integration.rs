@@ -2584,7 +2584,24 @@ else
 fi
 
 if [ -f "{marker}" ]; then
-  write_pass_events
+  # Fixed code still has the decision at step 2 with T0 and T1 enabled; both orders pass.
+  # Like a real worker: schedule record index 1 is the thread run at decision 2, the manifest is
+  # complete, and forcedTid at step 2 is honoured.
+  if [ "$mode" = "replay" ] && [ -n "$parent_events" ] && [ -f "$parent_events" ]; then
+    cp "$parent_events" "$run_dir/events.jsonl"
+    if grep -q '"step":2,"t":20,"tid":"T1"' "$parent_events"; then chosen=1; else chosen=0; fi
+  elif [ "$forced_step" = "2" ] && [ "$forced_tid" = "1" ]; then
+    chosen=1
+    write_pass_events
+    printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000\000\000" > "$run_dir/schedule.bin"
+  else
+    chosen=0
+    write_fail_events
+    printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000" > "$run_dir/schedule.bin"
+  fi
+  if [ "$record_bp" = "true" ]; then
+    echo "{{\"schemaVersion\":\"rewind-branch-points/v1\",\"totalBranchPoints\":1,\"truncated\":false,\"branchPoints\":[{{\"step\":2,\"chosenTid\":$chosen,\"alternatives\":[$((1 - chosen))],\"loc\":\"race.py:5\",\"op\":\"thread.start\"}}]}}" > "$run_dir/branch_points.json"
+  fi
   cat > "$run_dir/.worker_result.json" <<'EOF'
 {{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":40,"failure":null}}
 EOF
