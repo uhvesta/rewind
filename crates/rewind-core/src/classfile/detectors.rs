@@ -1455,8 +1455,11 @@ fn detect_missing_volatile_spin_loops(
             continue;
         };
 
-        // Check safety barriers across loop range t_idx..=br_idx.
+        // Check safety barriers and non-spin loop-progression indicators across loop range t_idx..=br_idx.
         let mut has_barrier = false;
+        let mut written_fields_in_loop: HashSet<(String, String)> = HashSet::new();
+        let mut has_loop_progression = false;
+        let mut stored_locals_in_loop: HashSet<u16> = HashSet::new();
         for idx in t_idx..=br_idx {
             let l_insn = &am.insns[idx];
             if am.min_lock_depth[idx] > 0
@@ -1466,11 +1469,22 @@ fn detect_missing_volatile_spin_loops(
                 has_barrier = true;
                 break;
             }
+            // Induction increments (IINC) or array writes (*ASTORE) indicate a traversal/computation loop,
+            // not a busy-wait spin loop waiting on another thread.
+            if l_insn.opcode == 0x84 || matches!(l_insn.opcode, 0x4F..=0x56) {
+                has_loop_progression = true;
+            }
+            if let Some(slot) = local_store_slot(l_insn) {
+                stored_locals_in_loop.insert(slot);
+            }
             if matches!(
                 l_insn.opcode,
                 OP_GETFIELD | OP_GETSTATIC | OP_PUTFIELD | OP_PUTSTATIC
             ) {
                 if let Some((owner, name, _)) = field_ref_target(am.cv, l_insn) {
+                    if matches!(l_insn.opcode, OP_PUTFIELD | OP_PUTSTATIC) {
+                        written_fields_in_loop.insert((owner.clone(), name.clone()));
+                    }
                     if let Some((_, flags)) = prog.resolve_field_flags(&owner, &name) {
                         if (flags & ACC_VOLATILE) != 0 {
                             has_barrier = true;
@@ -1488,16 +1502,30 @@ fn detect_missing_volatile_spin_loops(
                         has_barrier = true;
                         break;
                     }
+                    let is_spin_hint = (owner == "java/lang/Thread"
+                        && matches!(cname.as_str(), "yield" | "onSpinWait" | "sleep"))
+                        || (owner == "java/util/concurrent/locks/LockSupport"
+                            && matches!(cname.as_str(), "parkNanos" | "parkUntil"));
+                    if !is_spin_hint {
+                        has_loop_progression = true;
+                    }
                 }
             }
         }
-        if has_barrier {
+        if has_barrier || has_loop_progression {
             continue;
         }
 
-        // Find conditional branches inside loop that consume a non-volatile, non-final field read.
+        // Find conditional branches that control loop exit/repeat and consume a loop-invariant
+        // non-volatile, non-final field read.
         for c_idx in t_idx..=br_idx {
             if !is_cond_branch(am.insns[c_idx].opcode) {
+                continue;
+            }
+            let c_target = branch_target_bci(&am.insns[c_idx]);
+            let controls_loop = c_idx == br_idx
+                || c_target.is_some_and(|tb| tb > insn.bci || tb < target_bci);
+            if !controls_loop {
                 continue;
             }
             for &prod_bci in &am.consumed_producers[c_idx] {
@@ -1511,9 +1539,24 @@ fn detect_missing_volatile_spin_loops(
                 if p_insn.opcode != OP_GETFIELD && p_insn.opcode != OP_GETSTATIC {
                     continue;
                 }
+                if p_insn.opcode == OP_GETFIELD {
+                    // Reject linked-list/cursor traversals where the receiver local changes inside the loop.
+                    let receiver_mutated = am.consumed_producers[p_idx].iter().any(|&rbci| {
+                        am.bci_to_idx
+                            .get(&rbci)
+                            .and_then(|&ridx| local_load_slot(&am.insns[ridx]))
+                            .is_some_and(|(slot, _)| stored_locals_in_loop.contains(&slot))
+                    });
+                    if receiver_mutated {
+                        continue;
+                    }
+                }
                 let Some((owner, fname, fdesc)) = field_ref_target(am.cv, p_insn) else {
                     continue;
                 };
+                if written_fields_in_loop.contains(&(owner.clone(), fname.clone())) {
+                    continue;
+                }
                 let resolved = prog.resolve_field_flags(&owner, &fname);
                 if let Some((_, flags)) = resolved {
                     if (flags & ACC_VOLATILE) != 0 || (flags & ACC_FINAL) != 0 {
