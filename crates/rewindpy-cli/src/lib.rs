@@ -42,6 +42,25 @@ impl Default for PythonCliExtra {
     }
 }
 
+fn join_target_args(args: &[String]) -> String {
+    if let [only] = args {
+        return only.clone();
+    }
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty()
+                || arg.contains(char::is_whitespace)
+                || arg.contains(['\'', '"', '\\'])
+            {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn resolve_preempt_on(cli: PreemptOn, pyproject_preempt_on: Option<&str>) -> String {
     match cli {
         PreemptOn::SharedOp => pyproject_preempt_on
@@ -79,11 +98,15 @@ impl CliBackend for PythonBackend {
                 .clone()
                 .unwrap_or_else(|| ".".to_string())
         } else {
-            args.target.join(" ")
+            join_target_args(&args.target)
         };
 
-        let target_kind =
-            classify_target_kind(self.extra.runner, &proj.tool_config, &proj.project_root, &target);
+        let target_kind = classify_target_kind(
+            self.extra.runner,
+            &proj.tool_config,
+            &proj.project_root,
+            &target,
+        );
 
         let preempt_on = resolve_preempt_on(
             self.extra.preempt_on,
@@ -108,6 +131,7 @@ impl CliBackend for PythonBackend {
             python_exe: proj.python_exe,
             venv_dir: proj.venv_dir,
             project_root: proj.project_root,
+            has_rewindpy: proj.has_rewindpy,
             pythonpath_entries: proj.pythonpath_entries,
         };
 
@@ -135,16 +159,36 @@ impl CliBackend for PythonBackend {
             self.extra.venv.as_deref(),
             Some(&record.target),
         )?;
-        let target_kind = classify_target_kind(
-            self.extra.runner,
-            &proj.tool_config,
-            &proj.project_root,
-            &record.target,
-        );
-        let preempt_on = resolve_preempt_on(
-            self.extra.preempt_on,
-            proj.tool_config.preempt_on.as_deref(),
-        );
+        let target_kind = if self.extra.runner == RunnerMode::Auto {
+            record.target_kind().map(|s| s.to_string()).unwrap_or_else(|| {
+                classify_target_kind(
+                    self.extra.runner,
+                    &proj.tool_config,
+                    &proj.project_root,
+                    &record.target,
+                )
+            })
+        } else {
+            classify_target_kind(
+                self.extra.runner,
+                &proj.tool_config,
+                &proj.project_root,
+                &record.target,
+            )
+        };
+        let preempt_on = if self.extra.preempt_on == PreemptOn::SharedOp {
+            record.preempt_on().map(|s| s.to_string()).unwrap_or_else(|| {
+                resolve_preempt_on(
+                    self.extra.preempt_on,
+                    proj.tool_config.preempt_on.as_deref(),
+                )
+            })
+        } else {
+            resolve_preempt_on(
+                self.extra.preempt_on,
+                proj.tool_config.preempt_on.as_deref(),
+            )
+        };
 
         let python_exe = if self.extra.python.is_none() && self.extra.venv.is_none() {
             if let Some(cmd_py) = record.command.first() {
@@ -165,6 +209,7 @@ impl CliBackend for PythonBackend {
             python_exe,
             venv_dir: proj.venv_dir,
             project_root: proj.project_root,
+            has_rewindpy: proj.has_rewindpy,
             pythonpath_entries: proj.pythonpath_entries,
         };
 
@@ -174,6 +219,16 @@ impl CliBackend for PythonBackend {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preserves_node_ids_and_quotes() {
+        let id = "tests/test_a.py::test_f[a b]";
+        assert_eq!(super::join_target_args(&[id.into()]), id);
+        assert_eq!(
+            super::join_target_args(&[id.into(), "-k".into(), "it's".into()]),
+            format!("'{id}' -k 'it'\\''s'")
+        );
+    }
+
     use super::*;
     use clap::Parser;
 
@@ -218,8 +273,7 @@ mod tests {
         let parsed_shared =
             Wrap::try_parse_from(["rewindpy", "--preempt-on", "shared-op"]).unwrap();
         assert_eq!(parsed_shared.extra.preempt_on, PreemptOn::SharedOp);
-        let parsed_alias =
-            Wrap::try_parse_from(["rewindpy", "--preempt-on", "shared_op"]).unwrap();
+        let parsed_alias = Wrap::try_parse_from(["rewindpy", "--preempt-on", "shared_op"]).unwrap();
         assert_eq!(parsed_alias.extra.preempt_on, PreemptOn::SharedOp);
     }
 

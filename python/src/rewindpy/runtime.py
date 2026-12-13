@@ -33,6 +33,8 @@ class StateLeakSnapshot:
     warnings_filters: list[Any]
     live_os_thread_ids: set[int]
     live_managed_tids: set[int]
+    mock_patches: set[int]
+    modules: dict[str, int]
 
 
 def capture_state_snapshot(*, threads_only: bool = False, exclude_tz: bool = False) -> StateLeakSnapshot:
@@ -72,7 +74,11 @@ def capture_state_snapshot(*, threads_only: bool = False, exclude_tz: bool = Fal
     else:
         live_managed_tids = set()
 
+    patch_type = getattr(sys.modules.get("unittest.mock"), "_patch", None)
+    active = getattr(patch_type, "_active_patches", None) or ()
     return StateLeakSnapshot(
+        mock_patches=set() if threads_only else {id(p) for p in active},
+        modules={} if threads_only else {k: id(v) for k, v in list(sys.modules.items())},
         environ=env,
         cwd=cwd,
         sys_path=sys_path,
@@ -93,6 +99,16 @@ def diff_state_snapshots(
     """Return human-readable diff between two StateLeakSnapshots, or empty string if clean."""
     diffs: list[str] = []
     if not threads_only:
+        leaked = after.mock_patches - before.mock_patches
+        if leaked:
+            diffs.append(f"leaked_mock_patches={len(leaked)}")
+        replaced = sorted(k for k in before.modules.keys() & after.modules.keys()
+                          if before.modules[k] != after.modules[k])
+        removed_modules = sorted(before.modules.keys() - after.modules.keys())
+        if replaced:
+            diffs.append(f"sys_modules_replaced={replaced}")
+        if removed_modules:
+            diffs.append(f"sys_modules_removed={removed_modules}")
         added = sorted(after.environ.keys() - before.environ.keys())
         removed = sorted(before.environ.keys() - after.environ.keys())
         changed = sorted(
@@ -154,6 +170,17 @@ def ensure_supported_python() -> None:
 
 _ACTIVE_SESSION_LOCK = _orig.orig_Lock()
 _ACTIVE_SESSION_STACK: list[RewindSession] = []
+
+
+def _reset_sessions_after_fork() -> None:
+    global _ACTIVE_SESSION_LOCK
+    _ACTIVE_SESSION_STACK.clear()
+    _ACTIVE_SESSION_LOCK = _orig.orig_Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_sessions_after_fork)
+
 
 
 def get_active_session() -> RewindSession | None:
@@ -233,6 +260,7 @@ class RewindSession:
         step_cost_ns: int | None = None,
         sleep_jitter_pct: int | None = None,
         fail_on_unmanaged: bool = False,
+        unmanaged_policy: str | None = None,
         forced_step: int | None = None,
         forced_tid: int | None = None,
         record_branch_points: bool = False,
@@ -343,6 +371,11 @@ class RewindSession:
         else:
             self.sleep_jitter_pct = None
         self.fail_on_unmanaged = bool(fail_on_unmanaged)
+        self.unmanaged_policy: str | None = (
+            str(unmanaged_policy).strip().lower()
+            if unmanaged_policy is not None and str(unmanaged_policy).strip()
+            else None
+        )
         if forced_step is not None:
             forced_step_val = int(forced_step)
             if forced_step_val < 0:
@@ -457,6 +490,7 @@ class RewindSession:
                 step_cost_ns=self.step_cost_ns,
                 sleep_jitter_pct=self.sleep_jitter_pct,
                 fail_on_unmanaged=self.fail_on_unmanaged,
+                unmanaged_policy=self.unmanaged_policy,
                 forced_step=self.forced_step,
                 forced_tid=self.forced_tid,
                 record_branch_points=self.record_branch_points,
@@ -474,6 +508,7 @@ class RewindSession:
                 include_paths=self.include_paths,
                 project_root=self.project_root,
             )
+            self.scheduler.set_monitor(self.monitor)
             self.scheduler.start()
             self.monitor.start()
             if self.check_state_leak:
@@ -572,6 +607,7 @@ class RewindSession:
                     self.monitor.stop()
             finally:
                 if self.scheduler is not None:
+                    self.scheduler.set_monitor(None)
                     status, exit_code, failure, event_hash, event_count = self.scheduler.finish(exc_val)
                     self.result = WorkerResult(
                         status=status,

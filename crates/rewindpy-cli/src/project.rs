@@ -3,6 +3,7 @@ use clap::ValueEnum;
 use serde::Deserialize;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -10,6 +11,7 @@ use std::process::Command;
 pub enum RunnerMode {
     Auto,
     Pytest,
+    Unittest,
     Script,
 }
 
@@ -57,13 +59,14 @@ pub struct DiscoveredPyProject {
     pub tool_config: RewindPyToolConfig,
     pub python_exe: PathBuf,
     pub venv_dir: Option<PathBuf>,
+    pub has_rewindpy: bool,
     pub python_version: String,
     pub pythonpath_entries: Vec<PathBuf>,
 }
 
 pub fn find_project_root(start_dir: &Path, target_hint: Option<&str>) -> PathBuf {
     if let Some(hint) = target_hint {
-        let file_part = hint.split("::").next().unwrap_or(hint);
+        let file_part = file_part(hint);
         let p = Path::new(file_part);
         let abs = if p.is_absolute() {
             p.to_path_buf()
@@ -100,10 +103,7 @@ pub fn load_tool_config(pyproject_path: &Path) -> RewindPyToolConfig {
         return RewindPyToolConfig::default();
     };
     let parsed: PyProjectToml = toml::from_str(&text).unwrap_or_default();
-    parsed
-        .tool
-        .and_then(|t| t.rewindpy)
-        .unwrap_or_default()
+    parsed.tool.and_then(|t| t.rewindpy).unwrap_or_default()
 }
 
 pub fn find_repo_python_src(project_root: &Path) -> Option<PathBuf> {
@@ -132,33 +132,33 @@ pub fn find_repo_python_src(project_root: &Path) -> Option<PathBuf> {
 
 fn resolve_venv_python(venv_path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
     if !venv_path.exists() {
-        bail!(
-            "virtualenv path does not exist: {}",
-            venv_path.display()
-        );
+        bail!("virtualenv path does not exist: {}", venv_path.display());
     }
     if venv_path.is_file() {
-        let inferred_venv = venv_path
-            .parent()
-            .and_then(|bin_dir| {
-                let name = bin_dir.file_name().and_then(|s| s.to_str())?;
-                if name == "bin" || name.eq_ignore_ascii_case("scripts") {
-                    bin_dir.parent().map(Path::to_path_buf)
-                } else {
-                    None
-                }
-            });
+        let inferred_venv = venv_path.parent().and_then(|bin_dir| {
+            let name = bin_dir.file_name().and_then(|s| s.to_str())?;
+            if name == "bin" || name.eq_ignore_ascii_case("scripts") {
+                bin_dir.parent().map(Path::to_path_buf)
+            } else {
+                None
+            }
+        });
         return Ok((venv_path.to_path_buf(), inferred_venv));
     }
     if venv_path.is_dir() {
-        for rel in ["bin/python", "bin/python3", "Scripts/python.exe"] {
+        for rel in [
+            "bin/python",
+            "bin/python3",
+            "Scripts/python.exe",
+            "python.exe",
+        ] {
             let cand = venv_path.join(rel);
             if cand.is_file() {
                 return Ok((cand, Some(venv_path.to_path_buf())));
             }
         }
         bail!(
-            "could not find python executable inside virtualenv {} (checked bin/python, bin/python3, Scripts/python.exe)",
+            "could not find python executable inside virtualenv {} (checked bin/python, bin/python3, Scripts/python.exe, python.exe)",
             venv_path.display()
         );
     }
@@ -207,18 +207,23 @@ pub fn discover_python_executable(
             return resolve_venv_python(&resolved);
         }
     }
-    for rel in [".venv/bin/python", ".venv/bin/python3", ".venv/Scripts/python.exe"] {
-        let cand = project_root.join(rel);
-        if cand.is_file() {
-            return Ok((cand, Some(project_root.join(".venv"))));
+    for dir in project_root.ancestors() {
+        let workspace = dir.join("uv.lock").is_file()
+            || fs::read_to_string(dir.join("pyproject.toml"))
+                .is_ok_and(|text| text.contains("[tool.uv.workspace]"));
+        if dir == project_root || workspace {
+            if let Ok(found) = resolve_venv_python(&dir.join(".venv")) {
+                return Ok(found);
+            }
+        }
+        if workspace {
+            break;
         }
     }
-    if let Ok(venv) = env::var("VIRTUAL_ENV") {
-        let venv_path = PathBuf::from(venv);
-        for rel in ["bin/python", "bin/python3", "Scripts/python.exe"] {
-            let cand = venv_path.join(rel);
-            if cand.is_file() {
-                return Ok((cand, Some(venv_path)));
+    for key in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Some(path) = env::var_os(key) {
+            if let Ok(found) = resolve_venv_python(Path::new(&path)) {
+                return Ok(found);
             }
         }
     }
@@ -228,7 +233,7 @@ pub fn discover_python_executable(
         }
     }
     bail!(
-        "could not locate a Python interpreter (checked --python, --venv, REWIND_VENV, pyproject.toml, .venv, VIRTUAL_ENV, PATH)"
+        "could not locate a Python interpreter (checked --python, --venv, REWIND_VENV, pyproject.toml, .venv, VIRTUAL_ENV, CONDA_PREFIX, PATH)"
     )
 }
 
@@ -285,6 +290,9 @@ pub fn discover_project(
     let (python_version, has_rewindpy) = query_python_version_and_rewindpy(&python_exe)?;
 
     let mut pythonpath_entries = vec![project_root.clone()];
+    if project_root.join("src").is_dir() {
+        pythonpath_entries.push(project_root.join("src"));
+    }
     if !has_rewindpy {
         if let Some(repo_py_src) = find_repo_python_src(&project_root) {
             pythonpath_entries.push(repo_py_src);
@@ -296,9 +304,23 @@ pub fn discover_project(
         tool_config,
         python_exe,
         venv_dir,
+        has_rewindpy,
         python_version,
         pythonpath_entries,
     })
+}
+
+fn file_part(target: &str) -> &str {
+    let mut depth = 0usize;
+    for (i, ch) in target.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 && target[i..].starts_with("::") => return &target[..i],
+            _ => {}
+        }
+    }
+    target
 }
 
 pub fn classify_target_kind(
@@ -309,24 +331,56 @@ pub fn classify_target_kind(
 ) -> String {
     match runner_mode {
         RunnerMode::Pytest => return "pytest".to_string(),
+        RunnerMode::Unittest => return "unittest".into(),
         RunnerMode::Script => return "script".to_string(),
         RunnerMode::Auto => {}
     }
 
     if let Some(ref cfg_runner) = tool_cfg.runner {
-        if cfg_runner == "pytest" || cfg_runner == "script" {
+        if matches!(cfg_runner.as_str(), "pytest" | "script" | "unittest") {
             return cfg_runner.clone();
         }
     }
 
-    if target.contains("::") {
-        return "pytest".to_string();
-    }
-
-    let path_part = target.split("::").next().unwrap_or(target);
+    let path_part = file_part(target);
     let candidate = project_root.join(path_part);
-    if candidate.is_dir() {
-        return "pytest".to_string();
+    if candidate.is_dir() || path_part != target {
+        return "pytest".into();
+    }
+    if target.contains('.')
+        && !target.contains(['/', '\\'])
+        && !target.ends_with(".py")
+        && !target.starts_with('-')
+        && !target.contains(char::is_whitespace)
+        && !candidate.exists()
+    {
+        return "unittest".into();
+    }
+    if path_part.ends_with(".py") && candidate.is_file() {
+        let mut buf = Vec::new();
+        if let Ok(file) = fs::File::open(&candidate) {
+            let _ = file.take(16384).read_to_end(&mut buf);
+        }
+        let header = String::from_utf8_lossy(&buf);
+        if !header.contains("@pytest.")
+            && (header.contains("unittest.TestCase")
+                || header.contains("IsolatedAsyncioTestCase")
+                || header.contains("(TestCase)")
+                || header
+                    .lines()
+                    .any(|line| line.contains("from unittest import") && line.contains("TestCase")))
+        {
+            return "unittest".into();
+        }
+        if header.contains("def test_")
+            || header.contains("import pytest")
+            || header.contains("@pytest.")
+            || Path::new(path_part)
+                .components()
+                .any(|c| c.as_os_str() == "tests" || c.as_os_str() == "test")
+        {
+            return "pytest".into();
+        }
     }
 
     let file_name = Path::new(path_part)
@@ -346,6 +400,73 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn classify_files_and_workspace() {
+        let root = env::temp_dir().join(format!("rewindpy-workspace-{}", std::process::id()));
+        let member = root.join("aiosqlite");
+        fs::create_dir_all(member.join("tests")).unwrap();
+        fs::create_dir_all(member.join("src")).unwrap();
+        fs::write(member.join("pyproject.toml"), "").unwrap();
+        fs::write(root.join("uv.lock"), "").unwrap();
+        fs::create_dir_all(root.join(".venv/bin")).unwrap();
+        let py = root.join(".venv/bin/python");
+        fs::write(&py, "").unwrap();
+        let cfg = RewindPyToolConfig::default();
+        assert_eq!(
+            discover_python_executable(None, None, &member, &cfg)
+                .unwrap()
+                .0,
+            py
+        );
+        let project = discover_project(Some(Path::new("python3")), None, member.to_str()).unwrap();
+        assert_eq!(project.pythonpath_entries[1], member.join("src"));
+        let kind = |target| classify_target_kind(RunnerMode::Auto, &cfg, &member, target);
+        for base in ["TestCase", "IsolatedAsyncioTestCase"] {
+            fs::write(
+                member.join("tests/smoke.py"),
+                format!("class Smoke(unittest.{base}): pass"),
+            )
+            .unwrap();
+            assert_eq!(kind("tests/smoke.py"), "unittest");
+        }
+        fs::write(member.join("tests/helper_checks.py"), "def test_a(): pass").unwrap();
+        fs::write(member.join("main.py"), "print(1)").unwrap();
+        assert_eq!(kind("tests/helper_checks.py"), "pytest");
+        assert_eq!(kind("main.py"), "script");
+        assert_eq!(kind("pkg.mod.TestCls.test_m"), "unittest");
+        assert_eq!(kind("tests/smoke.py::test_x[a::b]"), "pytest");
+        assert_eq!(
+            classify_target_kind(RunnerMode::Unittest, &cfg, &member, "main.py"),
+            "unittest"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn conda_discovery() {
+        // Isolate environment overrides from concurrently running tests.
+        if let Ok(root) = env::var("REWIND_TEST_CONDA_ROOT") {
+            let py = discover_python_executable(None, None, Path::new(&root), &Default::default())
+                .unwrap()
+                .0;
+            assert_eq!(py, Path::new(&root).join("python.exe"));
+            return;
+        }
+        let root = env::temp_dir().join(format!("rewindpy-conda-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("python.exe"), "").unwrap();
+        let status = Command::new(env::current_exe().unwrap())
+            .arg("conda_discovery")
+            .env_remove("REWIND_VENV")
+            .env_remove("VIRTUAL_ENV")
+            .env("CONDA_PREFIX", &root)
+            .env("REWIND_TEST_CONDA_ROOT", &root)
+            .status()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
     fn explicit_venv_dir_resolves_bin_python_and_sets_venv_dir() {
         let dir = env::temp_dir().join(format!("rewindpy-venv-test-{}", std::process::id()));
         let bin = dir.join("bin");
@@ -353,13 +474,9 @@ mod tests {
         let py = bin.join("python");
         fs::write(&py, "#!/bin/sh\n").unwrap();
 
-        let (exe, venv_dir) = discover_python_executable(
-            None,
-            Some(&dir),
-            &dir,
-            &RewindPyToolConfig::default(),
-        )
-        .unwrap();
+        let (exe, venv_dir) =
+            discover_python_executable(None, Some(&dir), &dir, &RewindPyToolConfig::default())
+                .unwrap();
         assert_eq!(exe, py);
         assert_eq!(venv_dir.as_deref(), Some(dir.as_path()));
 

@@ -328,6 +328,7 @@ impl PerturbationArgs {
             executor_descriptors,
             queue_delay_max_ms: self.queue_delay_max_ms,
             fault_specs,
+            ..PerturbationConfig::default()
         }
     }
 
@@ -673,6 +674,7 @@ impl CheckArgs {
 
     fn apply_all_deterministic_defaults(&self, cfg: &mut PerturbationConfig) {
         if self.all_deterministic {
+            cfg.seed_entropy = true;
             cfg.spurious_wakeups = true;
             cfg.stale_reads = true;
             cfg.listdir_shuffle = true;
@@ -707,6 +709,7 @@ impl CheckArgs {
     pub fn with_resolved_perturbations(&self) -> Self {
         let mut cloned = self.clone();
         if self.all_deterministic {
+            cloned.perturbations.seed_entropy = true;
             cloned.perturbations.spurious_wakeups = true;
             cloned.perturbations.stale_reads = true;
             cloned.perturbations.listdir_shuffle = true;
@@ -720,6 +723,17 @@ impl CheckArgs {
         }
         cloned
     }
+}
+
+/// Use a zone with a daylight saving transition for the DST clock fixture.
+pub fn effective_timezone_for_clock_epoch(timezone: &str, clock_epoch: Option<ClockEpoch>) -> String {
+    use rewind_core::schema::DEFAULT_TIMEZONE;
+    match (timezone, clock_epoch) {
+        ("" | DEFAULT_TIMEZONE, Some(ClockEpoch::Dst)) => "America/Los_Angeles",
+        ("", _) => DEFAULT_TIMEZONE,
+        (zone, _) => zone,
+    }
+    .to_string()
 }
 
 #[derive(Clone, Debug, Args)]
@@ -1263,6 +1277,7 @@ mod tests {
                         executor_descriptors: None,
                         queue_delay_max_ms: None,
                         fault_specs: Vec::new(),
+                        ..PerturbationConfig::default()
                     }
                 );
 
@@ -1656,7 +1671,8 @@ mod tests {
         let materialized = check.with_resolved_perturbations().perturbations.to_config();
         assert_eq!(resolved, materialized);
 
-        // 10 zero-false-positive flags are enabled
+        assert!(resolved.seed_entropy);
+        assert!(check.try_resolved_perturbations().unwrap().seed_entropy);
         assert!(resolved.spurious_wakeups);
         assert!(resolved.stale_reads);
         assert!(resolved.listdir_shuffle);
@@ -2037,5 +2053,20 @@ mod tests {
                 _ => panic!("expected fork-sweep"),
             }
         }
+    }
+
+    #[test]
+    fn dst_uses_a_transition_zone_unless_overridden() {
+        for zone in ["", "UTC"] {
+            assert_eq!(
+                effective_timezone_for_clock_epoch(zone, Some(ClockEpoch::Dst)),
+                "America/Los_Angeles"
+            );
+            assert_eq!(effective_timezone_for_clock_epoch(zone, None), "UTC");
+        }
+        assert_eq!(
+            effective_timezone_for_clock_epoch("Europe/Berlin", Some(ClockEpoch::Dst)),
+            "Europe/Berlin"
+        );
     }
 }

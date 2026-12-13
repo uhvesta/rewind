@@ -157,6 +157,7 @@ where
     let mut max_seen_step: Option<u64> = None;
     let mut has_non_start_end_event = false;
 
+    let mut depths = BTreeMap::new();
     for ev_res in events {
         let ev = ev_res?;
         max_seen_step = Some(max_seen_step.map_or(ev.step, |m| m.max(ev.step)));
@@ -175,7 +176,13 @@ where
         }
 
         if ev.step <= step {
-            apply_event(&ev, &mut threads, &mut active_thread, &mut virtual_time_ns);
+            apply_event(
+                &ev,
+                &mut depths,
+                &mut threads,
+                &mut active_thread,
+                &mut virtual_time_ns,
+            );
             apply_connection_event(&ev, &mut connections, &mut conn_return_ts);
             apply_async_chain_event(&ev, &mut async_chains);
             if ev.step == step {
@@ -245,6 +252,7 @@ where
 
 fn apply_event(
     ev: &CanonicalEvent,
+    depths: &mut BTreeMap<(String, String), usize>,
     threads: &mut BTreeMap<String, ThreadSnapshot>,
     active_thread: &mut Option<String>,
     virtual_time_ns: &mut u64,
@@ -297,7 +305,10 @@ fn apply_event(
                 // Unblock any threads waiting in thread.join on this thread.
                 for other in threads.values_mut() {
                     if other.state == ThreadStateKind::Blocked
-                        && other.waiting_on.as_deref() == Some(ev.tid.as_str())
+                        && other
+                            .waiting_on
+                            .as_deref()
+                            .is_some_and(|w| w.strip_prefix("join:").unwrap_or(w) == ev.tid)
                     {
                         other.state = ThreadStateKind::Runnable;
                         other.waiting_on = None;
@@ -325,6 +336,9 @@ fn apply_event(
                 st.state = ThreadStateKind::Runnable;
                 st.waiting_on = None;
                 update_loc_op(st, ev);
+                if !ev.res.is_empty() {
+                    *depths.entry((ev.tid.clone(), ev.res.clone())).or_default() += 1;
+                }
                 if !ev.res.is_empty() && !st.held_resources.contains(&ev.res) {
                     st.held_resources.push(ev.res.clone());
                 }
@@ -349,6 +363,14 @@ fn apply_event(
                 st.waiting_on = None;
                 update_loc_op(st, ev);
                 if !ev.res.is_empty() {
+                    let key = (ev.tid.clone(), ev.res.clone());
+                    if let Some(depth) = depths.get_mut(&key) {
+                        *depth -= 1;
+                        if *depth > 0 {
+                            return;
+                        }
+                        depths.remove(&key);
+                    }
                     st.held_resources.retain(|r| r != &ev.res);
                 }
             }
@@ -1255,5 +1277,29 @@ mod tests {
         assert_eq!(blk.class_name.as_deref(), Some("com.example.EarlyFail"));
         assert_eq!(blk.message, "failed before events.jsonl created");
         assert!(snap.surrounding_events.is_empty());
+    }
+
+    #[test]
+    fn nested_lock_and_join() {
+        let mut threads = BTreeMap::new();
+        let mut depths = BTreeMap::new();
+        for (tid, kind, res) in [
+            ("T1", EventKind::SyncAcquire, "L"),
+            ("T1", EventKind::SyncAcquire, "L"),
+            ("T1", EventKind::SyncRelease, "L"),
+            ("T1", EventKind::SyncBlock, "join:T2"),
+            ("T2", EventKind::ThreadEnd, ""),
+        ] {
+            apply_event(
+                &ev(1, 0, tid, kind, "", "", res, ""),
+                &mut depths,
+                &mut threads,
+                &mut None,
+                &mut 0,
+            );
+        }
+        assert_eq!(threads["T1"].held_resources, ["L"]);
+        assert_eq!(threads["T1"].state, ThreadStateKind::Runnable);
+        assert!(threads["T1"].waiting_on.is_none());
     }
 }

@@ -7,6 +7,7 @@ import org.gradle.api.Task
 import org.gradle.api.file.Directory
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.logging.Logging
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
@@ -30,7 +31,6 @@ import java.io.File
 import java.lang.management.ManagementFactory
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.Instant
@@ -38,7 +38,16 @@ import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.jar.Attributes
+import java.util.jar.JarEntry
+import java.util.jar.JarOutputStream
+import java.util.jar.Manifest
 import javax.inject.Inject
+
+private val profileLogger = Logging.getLogger(RewindProfileBuildService::class.java)
+
+private inline fun <T> profileAttempt(block: () -> T): Result<T> =
+    runCatching(block).onFailure { profileLogger.debug("[rewind-profile] Could not collect profile metadata", it) }
 
 /**
  * Tier 0 always-on Gradle build recorder BuildService that buffers build/test telemetry
@@ -50,6 +59,7 @@ abstract class RewindProfileBuildService :
     AutoCloseable {
 
     interface Params : BuildServiceParameters {
+        val includedBuildRoot: Property<String>
         val capsuleFile: RegularFileProperty
         val rootDir: DirectoryProperty
         val profileEnabled: Property<Boolean>
@@ -77,7 +87,7 @@ abstract class RewindProfileBuildService :
         val jvmArgs: List<String>,
         val classpathPaths: List<String>,
         val systemProperties: Map<String, String>,
-        val envVars: Map<String, String>,
+        val rawEnvVars: Map<String, String>,
         val workingDir: String?,
         val maxParallelForks: Int,
         val forkEvery: Long
@@ -172,6 +182,7 @@ abstract class RewindProfileBuildService :
 
     private fun maybeInjectFault(hookName: String) {
         if (parameters.internalFaultTest.orNull == hookName) {
+            disableOnError()
             throw IllegalStateException("Injected internal fault test in $hookName")
         }
     }
@@ -238,8 +249,8 @@ abstract class RewindProfileBuildService :
                     ) { failuresDropped++ }
                 }
             }
-        } catch (_: Throwable) {
-            disabledDueToError.set(true)
+        } catch (t: Throwable) {
+            profileLogger.debug("[rewind-profile] Failed during task completion", t)
         }
     }
 
@@ -248,8 +259,8 @@ abstract class RewindProfileBuildService :
             if (!isEnabled()) return
             maybeInjectFault("recordTestLaunchSpec")
 
-            val launcherMeta = runCatching { testTask.javaLauncher.orNull?.metadata }.getOrNull()
-            val executable = runCatching { testTask.executable }.getOrNull()
+            val launcherMeta = profileAttempt { testTask.javaLauncher.orNull?.metadata }.getOrNull()
+            val executable = profileAttempt { testTask.executable }.getOrNull()
             val currentJavaHome = System.getProperty("java.home")
             val jdkHome = launcherMeta?.installationPath?.asFile?.absolutePath
                 ?: executable?.let { exe ->
@@ -260,49 +271,42 @@ abstract class RewindProfileBuildService :
             val jdkVersion = launcherMeta?.languageVersion?.toString()
                 ?: if (jdkHome == currentJavaHome) System.getProperty("java.version") else null
 
-            val rawJvmArgs = runCatching { testTask.allJvmArgs }
-                .getOrElse { runCatching { testTask.jvmArgs.orEmpty() }.getOrDefault(emptyList()) }
-            val redactedJvmArgs = rawJvmArgs.take(MAX_JVM_ARGS).map { redactJvmArg(it) }
+            val rawJvmArgs = profileAttempt { testTask.allJvmArgs }
+                .getOrElse { profileAttempt { testTask.jvmArgs.orEmpty() }.getOrDefault(emptyList()) }
 
             // Store paths only during doFirst; defer all classpath SHA-256 hashing until close() on failure.
-            val classpathPaths = runCatching {
+            val classpathPaths = profileAttempt {
                 testTask.classpath.files.take(MAX_CLASSPATH_ENTRIES).map { it.absolutePath }
             }.getOrDefault(emptyList())
 
             val sysProps = LinkedHashMap<String, String>()
-            val rawSysProps = runCatching { testTask.systemProperties }.getOrDefault(emptyMap())
+            val rawSysProps = profileAttempt { testTask.systemProperties }.getOrDefault(emptyMap())
             for ((k, v) in rawSysProps) {
                 if (sysProps.size >= MAX_SYS_PROPS) break
                 val strVal = v?.toString() ?: ""
-                sysProps[k] = if (isSecretKey(k)) {
-                    sha256Text(strVal)
-                } else {
-                    truncate(strVal, MAX_PROP_VALUE_LENGTH)
-                }
+                sysProps[k] = if (isSecretKey(k)) strVal else truncate(strVal, MAX_PROP_VALUE_LENGTH)
             }
 
-            // Hash ALL environment variable values immediately so plaintext env values are never retained.
-            val hashedEnvVars = LinkedHashMap<String, String>()
-            val rawEnv = runCatching { testTask.environment }.getOrDefault(emptyMap())
-            for ((k, v) in rawEnv) {
-                if (hashedEnvVars.size >= MAX_ENV_VARS) break
-                val strVal = v?.toString() ?: ""
-                hashedEnvVars[k] = sha256Text(strVal)
+            // Only retained in memory until close, including secrets duplicated in allJvmArgs.
+            val rawEnvVars = LinkedHashMap<String, String>()
+            for ((k, v) in testTask.environment) {
+                if (rawEnvVars.size >= MAX_ENV_VARS) break
+                rawEnvVars[k] = v?.toString().orEmpty()
             }
 
-            val workingDir = runCatching { testTask.workingDir.absolutePath }.getOrNull()
-            val maxParallelForks = runCatching { testTask.maxParallelForks }.getOrDefault(1)
-            val forkEvery = runCatching { testTask.forkEvery }.getOrDefault(0L)
+            val workingDir = profileAttempt { testTask.workingDir.absolutePath }.getOrNull()
+            val maxParallelForks = profileAttempt { testTask.maxParallelForks }.getOrDefault(1)
+            val forkEvery = profileAttempt { testTask.forkEvery }.getOrDefault(0L)
 
             val spec = RawTestLaunchSpec(
                 taskPath = taskPath,
                 jdkVersion = jdkVersion,
                 jdkHome = jdkHome,
                 executable = executable,
-                jvmArgs = redactedJvmArgs,
+                jvmArgs = rawJvmArgs.take(MAX_JVM_ARGS),
                 classpathPaths = classpathPaths,
                 systemProperties = sysProps,
-                envVars = hashedEnvVars,
+                rawEnvVars = rawEnvVars,
                 workingDir = workingDir,
                 maxParallelForks = maxParallelForks,
                 forkEvery = forkEvery
@@ -311,8 +315,8 @@ abstract class RewindProfileBuildService :
             synchronized(lock) {
                 appendBounded(testLaunches, MAX_TEST_LAUNCHES, spec) { testLaunchesDropped++ }
             }
-        } catch (_: Throwable) {
-            disabledDueToError.set(true)
+        } catch (t: Throwable) {
+            profileLogger.debug("[rewind-profile] Failed during test launch", t)
         }
     }
 
@@ -329,8 +333,8 @@ abstract class RewindProfileBuildService :
                     )
                 }
             }
-        } catch (_: Throwable) {
-            disabledDueToError.set(true)
+        } catch (t: Throwable) {
+            profileLogger.debug("[rewind-profile] Failed during artifact registration", t)
         }
     }
 
@@ -350,8 +354,8 @@ abstract class RewindProfileBuildService :
                     testStartOrders[key] = nextTestOrder++
                 }
             }
-        } catch (_: Throwable) {
-            disabledDueToError.set(true)
+        } catch (t: Throwable) {
+            profileLogger.debug("[rewind-profile] Failed during test start", t)
         }
     }
 
@@ -425,8 +429,8 @@ abstract class RewindProfileBuildService :
                     ) { failuresDropped++ }
                 }
             }
-        } catch (_: Throwable) {
-            disabledDueToError.set(true)
+        } catch (t: Throwable) {
+            profileLogger.debug("[rewind-profile] Failed during test completion", t)
         }
     }
 
@@ -461,8 +465,8 @@ abstract class RewindProfileBuildService :
                     }
                 }
             }
-        } catch (_: Throwable) {
-            disabledDueToError.set(true)
+        } catch (t: Throwable) {
+            profileLogger.debug("[rewind-profile] Failed during suite completion", t)
         }
     }
 
@@ -470,15 +474,28 @@ abstract class RewindProfileBuildService :
         try {
             if (!isEnabled()) return
             maybeInjectFault("close")
-            if (!anyFailure.get()) return
-            writeCapsule()
-        } catch (_: Throwable) {
-            disabledDueToError.set(true)
+            if (anyFailure.get()) {
+                writeCapsule()
+            } else {
+                val target = parameters.capsuleFile.asFile.orNull?.toPath() ?: return
+                for (path in listOf(target, target.resolveSibling("capsule-v2.json"))) {
+                    if (Files.isRegularFile(path)) Files.deleteIfExists(path)
+                }
+            }
+        } catch (t: Throwable) {
+            profileLogger.debug("[rewind-profile] Failed during service close", t)
+            disableOnError()
+        } finally {
+            synchronized(lock) { testLaunches.clear() }
         }
     }
 
     private fun writeCapsule() {
         val target = parameters.capsuleFile.asFile.orNull ?: return
+        if (Files.isDirectory(target.toPath())) {
+            disableOnError()
+            return
+        }
         val snapshot = synchronized(lock) {
             Snapshot(
                 tasks = tasks.toList(),
@@ -511,10 +528,12 @@ abstract class RewindProfileBuildService :
                 "jdkVersion" to launch.jdkVersion,
                 "jdkHome" to launch.jdkHome,
                 "executable" to launch.executable,
-                "jvmArgs" to launch.jvmArgs,
+                "jvmArgs" to launch.jvmArgs.map { redactJvmArg(it) },
                 "classpath" to classpathEntries,
-                "systemProperties" to launch.systemProperties,
-                "envVars" to launch.envVars,
+                "systemProperties" to launch.systemProperties.mapValues { (key, value) ->
+                    if (isSecretKey(key)) sha256Text(value) else value
+                },
+                "envVars" to launch.rawEnvVars.mapValues { sha256Text(it.value) },
                 "workingDir" to launch.workingDir,
                 "maxParallelForks" to launch.maxParallelForks,
                 "forkEvery" to launch.forkEvery
@@ -575,8 +594,8 @@ abstract class RewindProfileBuildService :
             }
         }
         val minModifiedMs = serviceStartEpochMs
-        val tier1EventsPath = if (tier == "tier1" || tier == "tier2") {
-            resolveRecordedArtifactPath(
+        val events = if (tier == "tier1" || tier == "tier2") {
+            resolveRecordedArtifactPaths(
                 artifacts = snapshot.recordedArtifacts,
                 failedTaskPaths = failedTaskPaths,
                 rootDir = rootDirFile,
@@ -585,8 +604,8 @@ abstract class RewindProfileBuildService :
         } else {
             null
         }
-        val tier2SketchPath = if (tier == "tier2") {
-            resolveRecordedArtifactPath(
+        val sketches = if (tier == "tier2") {
+            resolveRecordedArtifactPaths(
                 artifacts = snapshot.recordedArtifacts,
                 failedTaskPaths = failedTaskPaths,
                 rootDir = rootDirFile,
@@ -613,8 +632,10 @@ abstract class RewindProfileBuildService :
             "testLaunches" to serializedLaunches,
             "testRuns" to serializedTestRuns,
             "failures" to serializedFailures,
-            "tier1EventsPath" to tier1EventsPath,
-            "tier2SketchPath" to tier2SketchPath,
+            "tier1EventsPath" to events?.firstOrNull(),
+            "tier1EventsPaths" to events.orEmpty(),
+            "tier2SketchPath" to sketches?.firstOrNull(),
+            "tier2SketchPaths" to sketches.orEmpty(),
             "truncation" to linkedMapOf<String, Any?>(
                 "tasksDropped" to snapshot.tasksDropped,
                 "testLaunchesDropped" to snapshot.testLaunchesDropped,
@@ -623,39 +644,28 @@ abstract class RewindProfileBuildService :
             )
         )
 
+        parameters.includedBuildRoot.orNull?.let { capsule["includedBuildRoot"] = it }
         val json = RewindJson.write(capsule)
         writeAtomically(target, json)
     }
 
-    private fun resolveRecordedArtifactPath(
+    private fun resolveRecordedArtifactPaths(
         artifacts: List<RecordedTaskArtifacts>,
         failedTaskPaths: Set<String>,
         rootDir: File?,
         minModifiedMs: Long,
         selector: (RecordedTaskArtifacts) -> String?
-    ): String? {
-        if (artifacts.isEmpty()) return null
-        val ordered = ArrayList<RecordedTaskArtifacts>(artifacts.size)
-        for (a in artifacts) {
-            if (a.taskPath in failedTaskPaths) ordered.add(a)
+    ): List<String> = artifacts.sortedByDescending { it.taskPath in failedTaskPaths }
+        .flatMap { entry ->
+            val path = selector(entry) ?: return@flatMap emptyList()
+            profileArtifacts(File(path)).filter { file ->
+                file.isFile && file.length() > 0 && file.lastModified() >= minModifiedMs - 1000L
+            }.map { toRootRelativePath(rootDir, it) }
         }
-        for (a in artifacts) {
-            if (a.taskPath !in failedTaskPaths) ordered.add(a)
-        }
-        for (entry in ordered) {
-            val rawPath = selector(entry)?.takeIf { it.isNotBlank() } ?: continue
-            val file = File(rawPath)
-            if (!file.isFile || file.length() <= 0L) continue
-            val lastModified = runCatching { Files.getLastModifiedTime(file.toPath()).toMillis() }.getOrDefault(0L)
-            if (minModifiedMs > 0L && lastModified < minModifiedMs - 1000L) continue
-            return toRootRelativePath(rootDir, file)
-        }
-        return null
-    }
 
     private fun toRootRelativePath(rootDir: File?, file: File): String {
         if (rootDir != null) {
-            val rel = runCatching {
+            val rel = profileAttempt {
                 rootDir.toPath().toAbsolutePath().normalize()
                     .relativize(file.toPath().toAbsolutePath().normalize())
                     .toString()
@@ -664,7 +674,7 @@ abstract class RewindProfileBuildService :
             if (!rel.isNullOrBlank() && !rel.startsWith("..")) {
                 return rel
             }
-            val realRel = runCatching {
+            val realRel = profileAttempt {
                 rootDir.toPath().toRealPath()
                     .relativize(file.toPath().toRealPath())
                     .toString()
@@ -678,7 +688,7 @@ abstract class RewindProfileBuildService :
     }
 
     private fun captureHostInfo(): Map<String, Any?> {
-        val rawLoad = runCatching {
+        val rawLoad = profileAttempt {
             ManagementFactory.getOperatingSystemMXBean().systemLoadAverage
         }.getOrDefault(-1.0)
         val loadAvg: Double? = if (rawLoad.isFinite()) rawLoad else null
@@ -708,7 +718,7 @@ abstract class RewindProfileBuildService :
     }
 
     private fun runGitCommand(workDir: File, vararg args: String): String? {
-        return runCatching {
+        return profileAttempt {
             val cmd = ArrayList<String>(args.size + 1)
             cmd.add("git")
             cmd.addAll(args)
@@ -718,7 +728,7 @@ abstract class RewindProfileBuildService :
                 .start()
             val outBuffer = StringBuilder()
             val readerThread = Thread {
-                runCatching {
+                profileAttempt {
                     process.inputStream.bufferedReader(StandardCharsets.UTF_8).use { reader ->
                         val buf = CharArray(4096)
                         var total = 0
@@ -739,7 +749,7 @@ abstract class RewindProfileBuildService :
             if (!finished) {
                 process.destroyForcibly()
                 readerThread.join(200)
-                return@runCatching null
+                return@profileAttempt null
             }
             readerThread.join(500)
             if (process.exitValue() == 0) outBuffer.toString() else null
@@ -747,6 +757,10 @@ abstract class RewindProfileBuildService :
     }
 
     private fun writeAtomically(target: File, content: String) {
+        if (Files.isDirectory(target.toPath())) {
+            disableOnError()
+            return
+        }
         val parent = target.parentFile
         if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory) {
             return
@@ -761,12 +775,17 @@ abstract class RewindProfileBuildService :
                     StandardCopyOption.REPLACE_EXISTING,
                     StandardCopyOption.ATOMIC_MOVE
                 )
-            } catch (_: Exception) {
+            } catch (t: Exception) {
+                if (Files.isDirectory(target.toPath())) {
+                    disableOnError()
+                    return
+                }
+                profileLogger.debug("[rewind-profile] Atomic move failed, retrying", t)
                 Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
         } finally {
             if (tmp.exists()) {
-                runCatching { tmp.delete() }
+                profileAttempt { tmp.delete() }
             }
         }
     }
@@ -858,7 +877,7 @@ abstract class RewindProfileBuildService :
         }
 
         internal fun computeClasspathEntrySha256(file: File): String? {
-            return runCatching {
+            return profileAttempt {
                 when {
                     file.isFile -> RewindArtifactAuditor.sha256(file)
                     file.isDirectory -> hashDirectoryDeterministic(file)
@@ -868,16 +887,16 @@ abstract class RewindProfileBuildService :
         }
 
         private fun computeClasspathMetadata(file: File): ClasspathMetadata {
-            return runCatching {
+            return profileAttempt {
                 when {
                     file.isFile -> ClasspathMetadata(
                         kind = "file",
-                        sha256 = runCatching { RewindArtifactAuditor.sha256(file) }.getOrNull(),
-                        sizeBytes = runCatching { file.length() }.getOrNull()
+                        sha256 = profileAttempt { RewindArtifactAuditor.sha256(file) }.getOrNull(),
+                        sizeBytes = profileAttempt { file.length() }.getOrNull()
                     )
                     file.isDirectory -> ClasspathMetadata(
                         kind = "directory",
-                        sha256 = runCatching { hashDirectoryDeterministic(file) }.getOrNull(),
+                        sha256 = profileAttempt { hashDirectoryDeterministic(file) }.getOrNull(),
                         sizeBytes = null
                     )
                     else -> ClasspathMetadata(
@@ -942,9 +961,14 @@ abstract class RewindProfileBuildService :
         }
 
         private fun descriptorKey(taskPath: String, descriptor: TestDescriptor): String {
-            val idStr = runCatching {
-                descriptor.javaClass.getMethod("getId").invoke(descriptor)?.toString()
-            }.getOrNull()
+            val idMethod = descriptor.javaClass.methods.firstOrNull {
+                it.name == "getId" && it.parameterCount == 0
+            }
+            val idStr = if (idMethod != null) {
+                profileAttempt { idMethod.invoke(descriptor)?.toString() }.getOrNull()
+            } else {
+                null
+            }
             return if (!idStr.isNullOrBlank()) {
                 "$taskPath\u0000$idStr"
             } else {
@@ -1086,6 +1110,15 @@ abstract class RewindProfilePlugin @Inject constructor(
     }
 }
 
+private fun profileArtifacts(base: File): List<File> {
+    val prefix = base.nameWithoutExtension + "-fork-"
+    val forks = base.parentFile?.listFiles { _, name ->
+        name.startsWith(prefix) && name.endsWith(".json") &&
+            name.removePrefix(prefix).removeSuffix(".json").toLongOrNull() != null
+    }
+    return listOf(base) + forks.orEmpty().sortedBy { it.name }
+}
+
 private class RewindProfileJvmArgsProvider(
     @get:Internal val args: List<String>
 ) : CommandLineArgumentProvider {
@@ -1096,16 +1129,30 @@ private class RewindTestProfileAction(
     private val serviceProvider: Provider<RewindProfileBuildService>,
     private val taskPath: String,
     private val tier1EventsPathProvider: Provider<String>?,
-    private val tier2SketchPathProvider: Provider<String>?
+    private val tier2SketchPathProvider: Provider<String>?,
+    private val junit: org.gradle.api.file.FileCollection?,
+    private val args: List<String>
 ) : Action<Task> {
     override fun execute(task: Task) {
         try {
             val testTask = task as? Test ?: return
-            val service = runCatching { serviceProvider.get() }.getOrNull() ?: return
+            val service = serviceProvider.get()
+            if (junit != null) {
+                if (testTask.maxParallelForks > 1 || testTask.forkEvery > 0L) {
+                    testTask.systemProperty("rewind.profile.forkUnique", "true")
+                }
+                val junitFile = junit.files.firstOrNull()
+                if (junitFile != null) {
+                    testTask.systemProperty("rewind.profile.junitJar", junitFile.absolutePath)
+                }
+                installWorkerSetup(testTask)
+                testTask.classpath = testTask.classpath + junit
+                testTask.jvmArgumentProviders.add(RewindProfileJvmArgsProvider(args))
+            }
             val tier1Path = tier1EventsPathProvider?.orNull?.takeIf { it.isNotBlank() }
             val tier2Path = tier2SketchPathProvider?.orNull?.takeIf { it.isNotBlank() }
-            deleteIfExistsSilently(tier1Path)
-            deleteIfExistsSilently(tier2Path)
+            clearArtifacts(tier1Path)
+            clearArtifacts(tier2Path)
             service.recordTestArtifacts(taskPath, tier1Path, tier2Path)
             service.recordTestLaunchSpec(taskPath, testTask)
             if (!service.isEnabled()) return
@@ -1123,23 +1170,20 @@ private class RewindTestProfileAction(
                 override fun afterSuite(suite: TestDescriptor, result: TestResult) {
                     service.onSuiteFinish(taskPath, suite, result)
                     if (suite.parent == null) {
-                        runCatching { testTask.removeTestListener(this) }
+                        testTask.removeTestListener(this)
                     }
                 }
             }
             testTask.addTestListener(listener)
-        } catch (_: Throwable) {
-            runCatching { serviceProvider.get().disableOnError() }
+        } catch (t: Throwable) {
+            profileLogger.debug("[rewind-profile] Failed to instrument $taskPath", t)
         }
     }
 
-    private fun deleteIfExistsSilently(path: String?) {
-        if (path.isNullOrBlank()) return
-        runCatching {
-            val p = Paths.get(path)
-            if (Files.isRegularFile(p)) {
-                Files.deleteIfExists(p)
-            }
+    private fun clearArtifacts(path: String?) {
+        if (path == null) return
+        for (file in profileArtifacts(File(path))) {
+            if (Files.isRegularFile(file.toPath())) Files.deleteIfExists(file.toPath())
         }
     }
 }
@@ -1274,17 +1318,19 @@ internal object RewindProfileRegistrar {
         val args = ArrayList<String>(6)
         when (tier) {
             "tier1" -> {
-                args.add("-javaagent:$agentJarPath=mode=profile,tier=tier1,eventsOut=$eventsOutPath")
+                args.add("-javaagent:$agentJarPath=mode=profile,tier=tier1")
                 args.add("-Drewind.profile=tier1")
             }
             "tier2" -> {
-                args.add("-javaagent:$agentJarPath=mode=profile,tier=tier2,eventsOut=$eventsOutPath,sketchOut=$sketchOutPath")
+                args.add("-javaagent:$agentJarPath=mode=profile,tier=tier2")
+                args.add("-Drewind.sketchOut=$sketchOutPath")
                 args.add("-Drewind.profile=tier2")
                 if (!sketchSampleRate.isNullOrBlank() && !hasSystemPropConfigured(testTask, "rewind.sketchSampleRate")) {
                     args.add("-Drewind.sketchSampleRate=$sketchSampleRate")
                 }
             }
         }
+        args.add("-Drewind.eventsOut=$eventsOutPath")
         if (!jfr.isNullOrBlank() && !hasSystemPropConfigured(testTask, "rewind.profile.jfr")) {
             args.add("-Drewind.profile.jfr=$jfr")
         }
@@ -1310,6 +1356,11 @@ internal object RewindProfileRegistrar {
             runCatching { project.isolated.rootProject.projectDirectory }
                 .getOrElse { project.rootProject.layout.projectDirectory }
         }
+        val buildDir = when {
+            project.path == ":" -> project.layout.buildDirectory
+            !RewindPlugin.isIsolatedProjectsEnabled(project) -> project.rootProject.layout.buildDirectory
+            else -> project.objects.directoryProperty().value(rootDirProp.dir("build"))
+        }
         val requestedTasks = project.gradle.startParameter.taskNames.toList()
         val buildStartEpochMs = System.currentTimeMillis()
 
@@ -1317,10 +1368,10 @@ internal object RewindProfileRegistrar {
             RewindProfileBuildService.SERVICE_NAME,
             RewindProfileBuildService::class.java
         ) {
-            if (project.path == ":") {
-                parameters.capsuleFile.set(project.layout.buildDirectory.file("reports/rewind/capsule-v1.json"))
-            } else {
-                parameters.capsuleFile.set(rootDirProp.file("build/reports/rewind/capsule-v1.json"))
+            parameters.capsuleFile.set(buildDir.file("reports/rewind/capsule-v1.json"))
+            // Each included build owns its own reports and cleanup lifecycle.
+            if (project.gradle.parent != null) {
+                parameters.includedBuildRoot.set(rootDirProp.asFile.absolutePath)
             }
             parameters.rootDir.set(rootDirProp)
             parameters.profileEnabled.set(settings.enabled)
@@ -1338,103 +1389,109 @@ internal object RewindProfileRegistrar {
 
         val isTier1Or2 = settings.tier == "tier1" || settings.tier == "tier2"
 
-        project.tasks.withType(Test::class.java).configureEach {
-            val testTask = this
-            val extra = testTask.extensions.extraProperties
-            if (extra.has("rewind.profileAttached")) return@configureEach
-            extra.set("rewind.profileAttached", true)
-            testTask.usesService(serviceProvider)
+        // Gradle fingerprints the action implementation as well as @Classpath and
+        // nested JVM providers. Use the same action at every tier and attach both
+        // launch dependencies only after Gradle has decided to execute the task.
+        val attachAction: (Project) -> Unit = { evaluated ->
+            val active = isTier1Or2 && !RewindPlugin.isRewindEnabled(evaluated)
+            evaluated.tasks.withType(Test::class.java).configureEach {
+                val extra = extensions.extraProperties
+                if (extra.has("rewind.profileAttached")) return@configureEach
+                extra.set("rewind.profileAttached", true)
+                usesService(serviceProvider)
 
-            val taskPath = testTask.path
-            val suffix = if (taskPath == ":test") "" else "-" + RewindPlugin.sanitizeTaskPathForFile(taskPath)
-            val tier1RelPath = "reports/rewind/tier1-events$suffix.json"
-            val tier2RelPath = "reports/rewind/tier2-sketch$suffix.json"
-
-            val tier1PathProvider: Provider<String>? = if (isTier1Or2) {
-                if (project.path == ":") {
-                    project.layout.buildDirectory.file(tier1RelPath).map { it.asFile.absolutePath }
-                } else {
-                    project.objects.property(String::class.java)
-                        .value(rootDirProp.file("build/$tier1RelPath").asFile.absolutePath)
-                }
-            } else {
-                null
+                val suffix = if (path == ":test") "" else "-" + RewindPlugin.sanitizeTaskPathForFile(path)
+                val events = buildDir.file("reports/rewind/tier1-events$suffix.json").map { it.asFile.absolutePath }
+                val sketch = buildDir.file("reports/rewind/tier2-sketch$suffix.json").map { it.asFile.absolutePath }
+                val launch = active && !hasRewindAgentConfigured(this)
+                val args = if (launch) {
+                    val ext = evaluated.extensions.findByType(RewindExtension::class.java)
+                    val agent = RewindPlugin.resolveAgentJar(evaluated, ext)
+                    buildProfileJvmArgs(
+                        settings.tier, agent.absolutePath, events.get(), sketch.get(),
+                        settings.jfr, settings.sketchSampleRate, this
+                    )
+                } else emptyList()
+                doFirst(RewindTestProfileAction(
+                    serviceProvider, path,
+                    if (isTier1Or2) events else null,
+                    if (settings.tier == "tier2") sketch else null,
+                    if (launch) evaluated.files(RewindPlugin.resolveJunitJar(evaluated)) else null,
+                    args
+                ))
             }
-            val tier2PathProvider: Provider<String>? = if (settings.tier == "tier2") {
-                if (project.path == ":") {
-                    project.layout.buildDirectory.file(tier2RelPath).map { it.asFile.absolutePath }
-                } else {
-                    project.objects.property(String::class.java)
-                        .value(rootDirProp.file("build/$tier2RelPath").asFile.absolutePath)
-                }
-            } else {
-                null
-            }
-
-            testTask.doFirst(
-                RewindTestProfileAction(
-                    serviceProvider = serviceProvider,
-                    taskPath = taskPath,
-                    tier1EventsPathProvider = tier1PathProvider,
-                    tier2SketchPathProvider = tier2PathProvider
-                )
-            )
         }
+        if (project.state.executed) attachAction(project) else project.afterEvaluate { attachAction(this) }
+    }
+}
 
-        if (isTier1Or2) {
-            val attachAction: (Project) -> Unit = { evaluatedProject ->
-                if (!RewindPlugin.isRewindEnabled(evaluatedProject)) {
-                    evaluatedProject.tasks.withType(Test::class.java).configureEach {
-                        val testTask = this
-                        val extra = testTask.extensions.extraProperties
-                        if (extra.has("rewind.profileTierAgentAttached")) return@configureEach
-                        if (hasRewindAgentConfigured(testTask)) return@configureEach
-                        extra.set("rewind.profileTierAgentAttached", true)
+// Gradle copies the same fork options to every JVM. Run before the Rewind agent,
+// which resolves its output paths and port range once, during premain.
+// Keep this class JDK-only: neither Gradle nor Kotlin is on the worker system classpath.
+internal object RewindWorkerSetup {
+    private var lease: java.nio.channels.FileLock? = null
 
-                        val ext = evaluatedProject.extensions.findByType(RewindExtension::class.java)
-                        val agentJar = RewindPlugin.resolveAgentJar(evaluatedProject, ext)
-                        val junitJar = RewindPlugin.resolveJunitJar(evaluatedProject)
-
-                        val cp = testTask.classpath
-                        if (cp is org.gradle.api.file.ConfigurableFileCollection) {
-                            cp.from(junitJar)
-                        } else {
-                            testTask.classpath = cp + evaluatedProject.files(junitJar)
-                        }
-
-                        val taskPath = testTask.path
-                        val suffix = if (taskPath == ":test") "" else "-" + RewindPlugin.sanitizeTaskPathForFile(taskPath)
-                        val tier1RelPath = "reports/rewind/tier1-events$suffix.json"
-                        val tier2RelPath = "reports/rewind/tier2-sketch$suffix.json"
-                        val eventsOutFile = if (evaluatedProject.path == ":") {
-                            evaluatedProject.layout.buildDirectory.file(tier1RelPath).get().asFile
-                        } else {
-                            rootDirProp.file("build/$tier1RelPath").asFile
-                        }
-                        val sketchOutFile = if (evaluatedProject.path == ":") {
-                            evaluatedProject.layout.buildDirectory.file(tier2RelPath).get().asFile
-                        } else {
-                            rootDirProp.file("build/$tier2RelPath").asFile
-                        }
-
-                        val args = buildProfileJvmArgs(
-                            tier = settings.tier,
-                            agentJarPath = agentJar.absolutePath,
-                            eventsOutPath = eventsOutFile.absolutePath,
-                            sketchOutPath = sketchOutFile.absolutePath,
-                            jfr = settings.jfr,
-                            sketchSampleRate = settings.sketchSampleRate,
-                            testTask = testTask
-                        )
-                        testTask.jvmArgumentProviders.add(RewindProfileJvmArgsProvider(args))
-                    }
+    @JvmStatic
+    fun premain(options: String?, inst: java.lang.instrument.Instrumentation?) {
+        if (java.lang.Boolean.getBoolean("rewind.profile.forkUnique")) {
+            uniqueOutput("rewind.eventsOut")
+            uniqueOutput("rewind.sketchOut")
+        }
+        val junitJarPath = System.getProperty("rewind.profile.junitJar")
+        if (inst != null && junitJarPath != null && junitJarPath.length > 0 &&
+            ClassLoader.getSystemResource("dev/rewind/junit/RewindProfileTestExecutionListener.class") == null
+        ) {
+            try {
+                inst.appendToSystemClassLoaderSearch(java.util.jar.JarFile(junitJarPath))
+            } catch (_: Throwable) {
+                // Best-effort; non-configuration-cache builds already include rewind-junit.jar on the classpath.
+            }
+        }
+        if (java.lang.Boolean.getBoolean("rewind.portIsolation")) {
+            val base = Integer.getInteger("rewind.portIsolationBase", 20000).toInt()
+            val stride = Integer.getInteger("rewind.portIsolationStride", 1000).toInt()
+            if (base !in 1..65535 || stride !in 1..(65536 - base)) {
+                throw IllegalArgumentException("Invalid Rewind port isolation base or stride")
+            }
+            // A lease survives until process exit. Overlapping ranges contend even
+            // across composite builds and workers with different stride settings.
+            val file = File(System.getProperty("java.io.tmpdir"), "rewind-port-ranges.lock")
+            val channel = java.io.RandomAccessFile(file, "rw").channel
+            var start = base
+            while (start <= 65536 - stride) {
+                lease = channel.tryLock(start.toLong(), stride.toLong(), false)
+                if (lease != null) {
+                    System.setProperty("rewind.portRangeStart", start.toString())
+                    System.setProperty("rewind.portRangeEnd", (start + stride - 1).toString())
+                    return
                 }
+                start += stride
             }
-            if (project.state.executed) {
-                attachAction(project)
-            } else {
-                project.afterEvaluate { attachAction(this) }
-            }
+            throw IllegalStateException("No free Rewind worker port range")
         }
     }
+
+    private fun uniqueOutput(key: String?) {
+        val path = System.getProperty(key) ?: return
+        val output = StringBuilder(path).insert(path.length - 5, "-fork-${ProcessHandle.current().pid()}")
+        System.setProperty(key, output.toString())
+    }
+}
+
+internal fun installWorkerSetup(task: Test) {
+    val jar = File(task.temporaryDir, "rewind-worker-setup.jar")
+    jar.parentFile?.mkdirs()
+    val arg = "-javaagent:${jar.absolutePath}"
+    if (arg in task.jvmArgs.orEmpty()) return
+    val type = RewindWorkerSetup::class.java
+    val manifest = Manifest().apply {
+        mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0"
+        mainAttributes.putValue("Premain-Class", type.name)
+    }
+    JarOutputStream(jar.outputStream(), manifest).use { out ->
+        val name = type.name.replace('.', '/') + ".class"
+        out.putNextEntry(JarEntry(name))
+        requireNotNull(type.classLoader.getResourceAsStream(name)).use { it.copyTo(out) }
+    }
+    task.jvmArgs = listOf(arg) + task.jvmArgs.orEmpty()
 }

@@ -29,6 +29,17 @@ import selectors as _selectors
 import socket as _socket
 import subprocess as _subprocess
 import _thread as _raw_thread
+import concurrent.futures.process as _cf_process
+import ssl as _ssl
+
+try:
+    import _queue as _c_queue
+except ImportError:
+    _c_queue = None
+try:
+    import sqlite3 as _sqlite3
+except ImportError:
+    _sqlite3 = None
 import threading as _threading
 import time as _time
 import uuid as _uuid
@@ -37,6 +48,13 @@ import weakref as _weakref
 # Original threading primitives
 orig_Thread = _threading.Thread
 orig_Timer = _threading.Timer
+orig_raw_RLock = getattr(_raw_thread, "RLock", None)
+orig_c_SimpleQueue = getattr(_c_queue, "SimpleQueue", None)
+orig_sqlite3_connect = getattr(_sqlite3, "connect", None)
+orig_ssl_methods = {
+    name: getattr(_ssl.SSLSocket, name)
+    for name in ("do_handshake", "read", "recv", "recv_into", "write", "send")
+}
 orig_Lock = _raw_thread.allocate_lock
 orig_RLock = _threading.RLock
 orig_Condition = _threading.Condition
@@ -116,6 +134,12 @@ orig_SimpleQueue = _queue.SimpleQueue
 orig_queue_time = getattr(_queue, "time", _time.monotonic)
 
 # Original concurrent.futures
+orig_ProcessPoolExecutor = concurrent.futures.ProcessPoolExecutor
+orig_cf_ProcessPoolExecutor = _cf_process.ProcessPoolExecutor
+orig_ExecutorManagerThread = _cf_process._ExecutorManagerThread
+orig_process_threading = _cf_process.threading
+orig_Future_result = concurrent.futures.Future.result
+orig_Future_exception = concurrent.futures.Future.exception
 orig_ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor
 orig_cf_ThreadPoolExecutor = concurrent.futures.thread.ThreadPoolExecutor
 orig_cf_thread_threading = concurrent.futures.thread.threading
@@ -127,6 +151,7 @@ orig_Future_hash = concurrent.futures._base.Future.__hash__
 orig_Future_invoke_callbacks = concurrent.futures._base.Future._invoke_callbacks
 orig_AcquireFutures_init = concurrent.futures._base._AcquireFutures.__init__
 orig_cf_yield_finished_futures = getattr(concurrent.futures._base, "_yield_finished_futures", None)
+orig_create_and_install_waiters = concurrent.futures._base._create_and_install_waiters
 orig_cf_wait = concurrent.futures.wait
 orig_cf_base_wait = concurrent.futures._base.wait
 
@@ -177,6 +202,14 @@ orig_BaseEventLoop_run_once = _asyncio.BaseEventLoop._run_once
 orig_BaseEventLoop_run_until_complete = _asyncio.BaseEventLoop.run_until_complete
 orig_BaseEventLoop_close = _asyncio.BaseEventLoop.close
 orig_BaseEventLoop_create_task = _asyncio.BaseEventLoop.create_task
+orig_BaseEventLoop_call_at = _asyncio.BaseEventLoop.call_at
+orig_BaseEventLoop_time = _asyncio.BaseEventLoop.time
+orig_BaseEventLoop_run_in_executor = _asyncio.BaseEventLoop.run_in_executor
+orig_asyncio_to_thread = getattr(_asyncio, "to_thread", None)
+orig_asyncio_shield = _asyncio.shield
+orig_asyncio_tasks_shield = _asyncio_tasks.shield
+orig_asyncio_timeout = getattr(_asyncio, "timeout", None)
+orig_asyncio_timeout_at = getattr(_asyncio, "timeout_at", None)
 orig_BaseEventLoop_call_later = _asyncio.BaseEventLoop.call_later
 orig_asyncio_sleep = _asyncio.sleep
 orig_asyncio_tasks_sleep = _asyncio_tasks.sleep

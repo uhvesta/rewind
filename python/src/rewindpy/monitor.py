@@ -10,6 +10,7 @@ import sys
 import sysconfig
 import threading
 import types
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,18 @@ _SHARED_PREEMPT_OPNAMES = frozenset(
         "BINARY_SUBSCR",
         "STORE_SUBSCR",
         "DELETE_SUBSCR",
+        "FOR_ITER",
+        "LIST_EXTEND",
+        "SET_UPDATE",
+        "DICT_UPDATE",
+        "DICT_MERGE",
+        "LOAD_NAME",
+        "STORE_NAME",
+        "DELETE_NAME",
+        "YIELD_VALUE",
+        "SEND",
+        "LOAD_SPECIAL",
+        "CONTAINS_OP",
         "LOAD_SUPER_ATTR",
         "LOAD_ZERO_SUPER_ATTR",
         "LOAD_FROM_DICT_OR_GLOBALS",
@@ -135,7 +148,6 @@ _PURE_LOCAL_OPNAMES = frozenset(
         "BUILD_CONST_KEY_MAP",
         "BUILD_STRING",
         "BUILD_SLICE",
-        "UNPACK_SEQUENCE",
     }
 )
 _IGNORED_OBJ_MOD_PREFIXES = (
@@ -352,17 +364,31 @@ class RewindMonitor:
         self._force_settrace = bool(force_settrace)
         self._use_settrace = False
         self._tool_id: int | None = None
-        self._event_flag: int = 0
+        self._local_event_flag: int = 0
         self._ignored_file_cache: dict[str, bool] = {}
-        self._ignored_code_cache: dict[Any, bool] = {}
+        self._ignored_code_cache: weakref.WeakKeyDictionary[types.CodeType, bool] = weakref.WeakKeyDictionary()
         self._loc_cache: dict[tuple[str, int], str] = {}
         self._offset_loc_cache: dict[tuple[int, int], str] = {}
         self._line_loc_cache: dict[tuple[int, int], str] = {}
-        self._code_keepalive: set[Any] = set()
-        self._instr_line_cache: dict[Any, list[tuple[int, int, int]]] = {}
-        self._code_mem_ops: dict[Any, dict[int, tuple[str, Any, Any]]] = {}
-        self._code_pure_local: dict[Any, tuple[frozenset[int], frozenset[int]]] = {}
-        self._code_shared_ops: dict[Any, frozenset[int]] = {}
+        self._code_loc_keys: weakref.WeakKeyDictionary[types.CodeType, tuple[int, set[int], set[int]]] = weakref.WeakKeyDictionary()
+        self._code_rmw_commits = weakref.WeakKeyDictionary()
+        self._closure_mutated_cells = weakref.WeakKeyDictionary()
+        self._tracked_user_codes = weakref.WeakSet()
+        self._armed_codes = weakref.WeakSet()
+        self._watchdog_probe_code: Any = None
+        self._seen_dynamic_conflict_count = 0
+        self._concurrent_epoch = self._is_concurrent_now()
+        try:
+            params = inspect.signature(scheduler.yield_point).parameters
+            self._yield_supports_rmw_commit = "is_rmw_commit" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (AttributeError, TypeError, ValueError):
+            self._yield_supports_rmw_commit = False
+        self._instr_line_cache: weakref.WeakKeyDictionary[types.CodeType, list[tuple[int, int, int]]] = weakref.WeakKeyDictionary()
+        self._code_mem_ops: weakref.WeakKeyDictionary[types.CodeType, dict[int, tuple[str, Any, Any]]] = weakref.WeakKeyDictionary()
+        self._code_pure_local: weakref.WeakKeyDictionary[types.CodeType, tuple[frozenset[int], frozenset[int]]] = weakref.WeakKeyDictionary()
+        self._code_shared_ops: weakref.WeakKeyDictionary[types.CodeType, frozenset[int]] = weakref.WeakKeyDictionary()
         self._in_callback: set[int] = set()
         self._sched_lock = getattr(scheduler, "_sched_lock", None)
         self._os_to_managed = getattr(scheduler, "_os_to_managed", None)
@@ -429,15 +455,35 @@ class RewindMonitor:
         self._loc_cache[key] = loc
         return loc
 
+    def _track_code_loc_key(self, code: Any) -> tuple[int, set[int], set[int]]:
+        entry = self._code_loc_keys.get(code)
+        if entry is None:
+            cid = id(code)
+            off_keys: set[int] = set()
+            line_keys: set[int] = set()
+            entry = (cid, off_keys, line_keys)
+            self._code_loc_keys[code] = entry
+            off_cache = self._offset_loc_cache
+            line_cache = self._line_loc_cache
+
+            def _evict(_cid: int = cid, _ok: set[int] = off_keys, _lk: set[int] = line_keys) -> None:
+                for k in _ok:
+                    off_cache.pop((_cid, k), None)
+                for k in _lk:
+                    line_cache.pop((_cid, k), None)
+
+            weakref.finalize(code, _evict)
+        return entry
+
     def _format_offset_loc(self, code: Any, offset: int) -> str:
         """Cache normalized source locations per (id(code), offset)."""
         key = (id(code), offset)
         cached = self._offset_loc_cache.get(key)
         if cached is not None:
             return cached
-        self._code_keepalive.add(code)
         line_number = self._offset_to_line(code, offset)
         loc = self._format_loc(code.co_filename, line_number)
+        self._track_code_loc_key(code)[1].add(offset)
         self._offset_loc_cache[key] = loc
         return loc
 
@@ -447,8 +493,8 @@ class RewindMonitor:
         cached = self._line_loc_cache.get(key)
         if cached is not None:
             return cached
-        self._code_keepalive.add(code)
         loc = self._format_loc(code.co_filename, line_number)
+        self._track_code_loc_key(code)[2].add(line_number)
         self._line_loc_cache[key] = loc
         return loc
 
@@ -467,7 +513,12 @@ class RewindMonitor:
         return int(getattr(code, "co_firstlineno", 0) or 0)
 
     @staticmethod
-    def _analyze_code_mem_ops(code: Any) -> dict[int, tuple[str, Any, Any]]:
+    def _analyze_code_mem_ops(
+        code: Any,
+        *,
+        fresh: set[int] | None = None,
+        inplace_bracketed: set[int] | None = None,
+    ) -> dict[int, tuple[str, Any, Any]]:
         mem_ops: dict[int, tuple[str, Any, Any]] = {}
         try:
             instrs = list(dis.get_instructions(code))
@@ -476,8 +527,19 @@ class RewindMonitor:
 
         block_stacks: dict[int, list[Any]] = {}
         stack: list[Any] = []
+        scalar_locals: set[Any] = set()
         reachable = True
         kw_names_pending = False
+
+        def _is_scalar(expr: Any) -> bool:
+            if expr == ("scalar",):
+                return True
+            if isinstance(expr, tuple) and len(expr) == 2:
+                if expr[0] == "const":
+                    return isinstance(expr[1], (int, float, str, bytes, bool, type(None)))
+                if expr[0] == "local":
+                    return expr[1] in scalar_locals
+            return False
 
         def _pop_n(stk: list[Any], count: int) -> None:
             for _ in range(count):
@@ -599,10 +661,43 @@ class RewindMonitor:
                 base_expr = stack[-1] if len(stack) >= 1 else _UNKNOWN_EXPR
                 key_expr = stack[-2] if len(stack) >= 2 else _UNKNOWN_EXPR
                 mem_ops[offset] = ("subscr_read", base_expr, key_expr)
-            elif opname in ("STORE_GLOBAL", "DELETE_GLOBAL"):
+            elif opname in ("BINARY_SLICE", "STORE_SLICE"):
+                base = stack[-3] if len(stack) >= 3 else _UNKNOWN_EXPR
+                kind = "container_read" if opname == "BINARY_SLICE" else "container_write"
+                mem_ops[offset] = (kind, base, "*")
+            elif opname in ("LIST_EXTEND", "SET_UPDATE", "DICT_UPDATE", "DICT_MERGE"):
+                depth = (arg or 1) + 1
+                base = stack[-depth] if len(stack) >= depth else _UNKNOWN_EXPR
+                mem_ops[offset] = ("container_write", base, "*")
+            elif opname.startswith("INPLACE_") or (opname == "BINARY_OP" and arg in range(13, 26)):
+                base = stack[-2] if len(stack) >= 2 else _UNKNOWN_EXPR
+                rhs = stack[-1] if len(stack) >= 1 else _UNKNOWN_EXPR
+                if _is_scalar(base):
+                    if fresh is not None:
+                        fresh.add(offset)
+                else:
+                    mem_ops[offset] = ("container_write", base, "*")
+                    if (
+                        inplace_bracketed is not None
+                        and isinstance(base, tuple)
+                        and base
+                        and base[0] in ("attr", "subscr", "global")
+                        and _is_scalar(rhs)
+                    ):
+                        inplace_bracketed.add(offset)
+            elif opname in _DEREF_LOAD_OPNAMES:
+                mem_ops[offset] = ("deref_read", argval, None)
+            elif opname in ("STORE_DEREF", "DELETE_DEREF"):
+                mem_ops[offset] = ("deref_write", argval, None)
+            elif opname in ("STORE_GLOBAL", "DELETE_GLOBAL", "STORE_NAME", "DELETE_NAME"):
                 mem_ops[offset] = ("global_write", None, argval)
-            elif opname == "LOAD_GLOBAL":
+            elif opname in ("LOAD_GLOBAL", "LOAD_NAME"):
                 mem_ops[offset] = ("global_read", None, argval)
+
+            if fresh is not None and opname in ("LIST_APPEND", "SET_ADD", "MAP_ADD"):
+                depth = (arg or 1) + (2 if opname == "MAP_ADD" else 1)
+                if len(stack) >= depth and stack[-depth] == ("fresh", opname.split("_")[0]):
+                    fresh.add(offset)
 
             if has_jump and isinstance(argval, int) and argval > offset and argval not in block_stacks:
                 j_stack = list(stack)
@@ -622,17 +717,78 @@ class RewindMonitor:
                 a, b = argval
                 stack.append(("local", a))
                 stack.append(("local", b))
+            elif opname == "STORE_FAST":
+                val = stack.pop() if stack else _UNKNOWN_EXPR
+                if _is_scalar(val):
+                    scalar_locals.add(argval)
+                else:
+                    scalar_locals.discard(argval)
             elif opname == "STORE_FAST_LOAD_FAST":
-                _, b = argval
-                if stack:
-                    stack.pop()
+                a, b = argval
+                val = stack.pop() if stack else _UNKNOWN_EXPR
+                if _is_scalar(val):
+                    scalar_locals.add(a)
+                else:
+                    scalar_locals.discard(a)
                 stack.append(("local", b))
-            elif opname == "LOAD_GLOBAL":
-                if fall_eff == 2:
+            elif opname == "STORE_FAST_STORE_FAST":
+                a, b = argval
+                v1 = stack.pop() if stack else _UNKNOWN_EXPR
+                v2 = stack.pop() if stack else _UNKNOWN_EXPR
+                if _is_scalar(v1):
+                    scalar_locals.add(a)
+                else:
+                    scalar_locals.discard(a)
+                if _is_scalar(v2):
+                    scalar_locals.add(b)
+                else:
+                    scalar_locals.discard(b)
+            elif opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+                if fall_eff == 2 and sys.version_info < (3, 13):
                     stack.append(_UNKNOWN_EXPR)
                 stack.append(("global", argval))
+                if fall_eff == 2 and sys.version_info >= (3, 13):
+                    stack.append(_UNKNOWN_EXPR)
             elif opname in ("LOAD_CONST", "LOAD_SMALL_INT"):
-                stack.append(("const", argval))
+                stack.append(_UNKNOWN_EXPR if isinstance(argval, types.CodeType) else ("const", argval))
+            elif opname.startswith("INPLACE_") or (opname == "BINARY_OP" and arg != 26):
+                rhs = stack[-1] if len(stack) >= 1 else _UNKNOWN_EXPR
+                lhs = stack[-2] if len(stack) >= 2 else _UNKNOWN_EXPR
+                both_scalar = _is_scalar(lhs) and _is_scalar(rhs)
+                _apply_effect(stack, fall_eff, opname)
+                if both_scalar and stack:
+                    stack[-1] = ("scalar",)
+            elif fresh is not None and opname in ("BUILD_LIST", "BUILD_SET", "BUILD_MAP", "BUILD_TUPLE"):
+                _pop_n(stack, 1 - fall_eff)
+                stack.append(("fresh", opname[6:]))
+            elif opname in ("CALL", "CALL_FUNCTION") and arg in (1, 2, 3):
+                # CPython moved NULL after the callable in 3.13.
+                depth = arg + (2 if sys.version_info >= (3, 13) else 1)
+                if sys.version_info[:2] == (3, 11):
+                    depth = 1  # PRECALL has already consumed the arguments.
+                is_range = len(stack) >= depth and stack[-depth] == ("global", "range")
+                _apply_effect(stack, fall_eff, opname)
+                if is_range and stack:
+                    stack[-1] = ("fresh", "range")
+            elif opname == "GET_ITER" and stack:
+                src = stack.pop()
+                if src == ("fresh", "range"):
+                    stack.append(("fresh_range_iter",))
+                elif fresh is not None and (
+                    src in (("fresh", "LIST"), ("fresh", "TUPLE"))
+                    or (src[0] == "const" and isinstance(src[1], tuple))
+                ):
+                    stack.append(("fresh_iter",))
+                else:
+                    stack.append(_UNKNOWN_EXPR)
+            elif opname == "FOR_ITER":
+                iter_expr = stack[-1] if stack else _UNKNOWN_EXPR
+                is_range_iter = iter_expr == ("fresh_range_iter",)
+                if fresh is not None and iter_expr in (("fresh_iter",), ("fresh_range_iter",)):
+                    fresh.add(offset)
+                _apply_effect(stack, fall_eff, opname)
+                if is_range_iter and stack:
+                    stack[-1] = ("scalar",)
             elif opname == "COPY":
                 idx = int(arg or 1)
                 item = stack[-idx] if 1 <= idx <= len(stack) else _UNKNOWN_EXPR
@@ -643,6 +799,10 @@ class RewindMonitor:
                 idx = int(arg or 1)
                 if 2 <= idx <= len(stack):
                     stack[-1], stack[-idx] = stack[-idx], stack[-1]
+            elif opname == "DUP_TOP_TWO" and len(stack) >= 2:
+                stack.extend(stack[-2:])
+            elif opname == "ROT_THREE" and len(stack) >= 3:
+                stack[-3:] = [stack[-1], stack[-3], stack[-2]]
             elif opname == "ROT_TWO":
                 if len(stack) >= 2:
                     stack[-1], stack[-2] = stack[-2], stack[-1]
@@ -694,13 +854,23 @@ class RewindMonitor:
         except Exception:
             return frozenset(), frozenset()
 
+        if any(
+            i.opname in ("LIST_APPEND", "SET_ADD", "MAP_ADD")
+            or i.opname.startswith("INPLACE_")
+            or (i.opname == "BINARY_OP" and i.arg in range(13, 26))
+            for i in instrs
+        ):
+            fresh_local: set[int] = set()
+            RewindMonitor._analyze_code_mem_ops(code, fresh=fresh_local)
+            for_iter_offsets = {i.offset for i in instrs if i.opname == "FOR_ITER"}
+            pure_offsets.update(fresh_local - for_iter_offsets)
         r_idx = 0
         n_ranges = len(line_ranges)
         for instr in instrs:
             offset = instr.offset
             opname = instr.opname
-            is_pure = (opname in _PURE_LOCAL_OPNAMES) or (
-                opname == "BINARY_OP" and instr.arg != 26
+            is_pure = offset in pure_offsets or opname in _PURE_LOCAL_OPNAMES or (
+                opname == "BINARY_OP" and instr.arg in range(13)
             )
             if is_pure:
                 pure_offsets.add(offset)
@@ -733,29 +903,156 @@ class RewindMonitor:
         return cached
 
     @staticmethod
-    def _analyze_code_shared_ops(code: Any) -> frozenset[int]:
+    def _analyze_code_shared_ops(
+        code: Any,
+        *,
+        mutated_derefs: frozenset[Any] | None = None,
+        include_untracked_derefs: bool = False,
+    ) -> frozenset[int]:
         """Identify instruction offsets that access potentially shared attributes, globals, or subscripts."""
         try:
             instrs = list(dis.get_instructions(code))
         except Exception:
             return frozenset()
-        mutated_derefs = {
-            instr.argval
-            for instr in instrs
-            if instr.opname in ("STORE_DEREF", "DELETE_DEREF")
-        }
-        return frozenset(
-            instr.offset
-            for instr in instrs
-            if instr.opname in _SHARED_PREEMPT_OPNAMES
-            or (instr.opname == "BINARY_OP" and instr.arg == 26)
-            or (instr.opname in _DEREF_LOAD_OPNAMES and instr.argval in mutated_derefs)
-        )
+        fresh: set[int] = set()
+        inplace_bracketed: set[int] = set()
+        if any(
+            i.opname == "FOR_ITER"
+            or i.opname.startswith("INPLACE_")
+            or (i.opname == "BINARY_OP" and i.arg in range(13, 26))
+            for i in instrs
+        ):
+            RewindMonitor._analyze_code_mem_ops(
+                code, fresh=fresh, inplace_bracketed=inplace_bracketed
+            )
+        fresh.update(inplace_bracketed)
+
+        if mutated_derefs is None:
+            mutated_derefs = frozenset(
+                i.argval for i in instrs if i.opname in ("STORE_DEREF", "DELETE_DEREF")
+            )
+
+        shared = set()
+        # Rewritten asserts interleave helper calls with real user reads.
+        # Track the helper callable's stack depth, preserving argument accesses.
+        rewritten = "@pytest_ar" in code.co_names
+        helpers = []
+        after_locals = False
+        depth = 0
+        for instr in instrs:
+            op = instr.opname
+            effect = _safe_stack_effect(instr.opcode, instr.arg, jump=False) if rewritten else 0
+            helper = after_locals and op == "CONTAINS_OP"
+            after_locals = False
+            if rewritten and op in ("LOAD_GLOBAL", "LOAD_NAME") and instr.argval in (
+                "@pytest_ar", "@py_builtins", "AssertionError"
+            ):
+                helpers.append((depth, instr.argval))
+                helper = True
+            elif helpers and op in ("LOAD_ATTR", "LOAD_METHOD") and depth <= helpers[-1][0] + 2:
+                helper = True
+            elif helpers and op.startswith("CALL") and depth + effect == helpers[-1][0] + 1:
+                after_locals = helpers.pop()[1] == "@py_builtins"
+                helper = True
+            depth += effect
+            if helper or instr.offset in fresh:
+                continue
+            if op in ("LOAD_NAME", "STORE_NAME", "DELETE_NAME") and str(instr.argval).startswith("@py_"):
+                continue
+            if (
+                op in _SHARED_PREEMPT_OPNAMES
+                or op.startswith("INPLACE_")
+                or (op == "BINARY_OP" and instr.arg in range(13, 27))
+                or (
+                    op in _DEREF_LOAD_OPNAMES
+                    and (include_untracked_derefs or instr.argval in mutated_derefs)
+                )
+            ):
+                shared.add(instr.offset)
+        return frozenset(shared)
+
+    def _index_closure_cells(self, code: Any) -> None:
+        family = []
+        mutated = set()
+
+        def visit(node: types.CodeType) -> None:
+            family.append(node)
+            freevars = set(node.co_freevars)
+            instrs = list(dis.get_instructions(node))
+            seen_closure = False
+            write_counts: dict[Any, int] = {}
+            loop_ranges: list[tuple[int, int]] = [
+                (int(i.argval), i.offset)
+                for i in instrs
+                if isinstance(i.argval, int) and i.opcode in _HAS_JUMP and i.argval < i.offset
+            ]
+            for i in instrs:
+                op = i.opname
+                if op in ("MAKE_FUNCTION", "LOAD_CLOSURE"):
+                    seen_closure = True
+                elif op == "DELETE_DEREF":
+                    mutated.add(i.argval)
+                elif op == "STORE_DEREF":
+                    if i.argval in freevars:
+                        mutated.add(i.argval)
+                    else:
+                        cnt = write_counts.get(i.argval, 0) + 1
+                        write_counts[i.argval] = cnt
+                        in_loop = any(lo <= i.offset <= hi for lo, hi in loop_ranges)
+                        if seen_closure or cnt > 1 or in_loop:
+                            mutated.add(i.argval)
+            for child in node.co_consts:
+                if isinstance(child, types.CodeType):
+                    visit(child)
+
+        visit(code)
+        for node in family:
+            cells = mutated.intersection(node.co_freevars + node.co_cellvars)
+            self._closure_mutated_cells[node] = frozenset(cells)
+
+    @staticmethod
+    def _analyze_code_rmw_commits(code: Any) -> frozenset[int]:
+        """Match symbolic locations across temporaries and CTA fall-through edges."""
+        reads = set()
+        commits = set()
+        ops = RewindMonitor._analyze_code_mem_ops(code)
+        for instr in dis.get_instructions(code):
+            if instr.opname in _UNCONDITIONAL_TERM_OPS:
+                reads.clear()
+            access = ops.get(instr.offset)
+            if access is None:
+                continue
+            kind, base, key = access
+            family, _, action = kind.partition("_")
+            if family == "container" or base == _UNKNOWN_EXPR or key == _UNKNOWN_EXPR:
+                continue
+            location = (family, base, key)
+            if action == "read":
+                reads.add(location)
+            elif action == "write":
+                if location in reads and instr.opname.startswith("STORE_"):
+                    commits.add(instr.offset)
+                reads.discard(location)
+        return frozenset(commits)
+
+    def _code_rmw_commits_for(self, code: Any) -> frozenset[int]:
+        cached = self._code_rmw_commits.get(code)
+        if cached is None:
+            cached = self._analyze_code_rmw_commits(code)
+            self._code_rmw_commits[code] = cached
+        return cached
 
     def _code_shared_ops_for(self, code: Any) -> frozenset[int]:
         cached = self._code_shared_ops.get(code)
         if cached is None:
-            cached = self._analyze_code_shared_ops(code)
+            if code.co_cellvars and code not in self._closure_mutated_cells:
+                self._index_closure_cells(code)
+            mutated = self._closure_mutated_cells.get(code)
+            cached = self._analyze_code_shared_ops(
+                code,
+                mutated_derefs=mutated,
+                include_untracked_derefs=(mutated is None and self._race_monitoring_active()),
+            )
             self._code_shared_ops[code] = cached
         return cached
 
@@ -788,9 +1085,9 @@ class RewindMonitor:
     def _can_skip_race_check(self) -> bool:
         if getattr(self.scheduler, "_in_turbo_prefix", False):
             return True
-        if self.scheduler._next_tid <= 1:
+        if self.scheduler._next_tid <= 1 and getattr(self.scheduler, "_active_asyncio_tasks", 0) <= 1:
             return True
-        return self.scheduler.live_thread_count <= 1 and not getattr(
+        return not self._has_peers() and not getattr(
             self.scheduler, "_has_unjoined_finished_threads", True
         )
 
@@ -804,6 +1101,17 @@ class RewindMonitor:
             return True
 
         op_kind, base_expr, attr_or_key_expr = mem_op
+
+        if op_kind in ("deref_read", "deref_write"):
+            # Frames expose cell contents, which change on assignment. Use a
+            # conservative stable namespace shared by sibling closures.
+            module = self.scheduler.alloc_race_obj_id(frame.f_globals, "mod")
+            key = ("deref", module, code.co_filename, base_expr)
+            self.scheduler.record_mem_access(
+                key, f"cell:{base_expr}", op_kind == "deref_write",
+                self._format_offset_loc(code, offset),
+            )
+            return True
 
         if op_kind in ("global_read", "global_write"):
             name = attr_or_key_expr
@@ -901,8 +1209,9 @@ class RewindMonitor:
         code: Any,
         line_number: int,
         offset: int | None = None,
+        is_rmw_commit: bool = False,
     ) -> None:
-        if self.scheduler.live_thread_count <= 1:
+        if not self._has_peers():
             try:
                 self.scheduler._progress_counter += 1
             except AttributeError:
@@ -927,13 +1236,30 @@ class RewindMonitor:
                 if offset is not None
                 else self._format_line_loc(code, line_number)
             )
-            self.scheduler.yield_point(op=op, loc=loc, kind="STEP")
+            if is_rmw_commit and self._yield_supports_rmw_commit:
+                self.scheduler.yield_point(op=op, loc=loc, kind="STEP", is_rmw_commit=True)
+            else:
+                self.scheduler.yield_point(op=op, loc=loc, kind="STEP")
         finally:
             self._in_callback.discard(ident)
 
     def _matches_conflict_site(self, loc: str) -> bool:
+        self._conflict_sites()
         sites = self.scheduler.conflict_sites
-        return bool(sites) and any(site in loc for site in sites)
+        return loc in getattr(self.scheduler, "_dynamic_conflict_locs", ()) or (
+            bool(sites) and any(site in loc for site in sites)
+        )
+
+    def on_dynamic_conflict_loc_added(self, loc: str) -> None:
+        self._seen_dynamic_conflict_count = len(getattr(self.scheduler, "_dynamic_conflict_locs", ()))
+        if self._tool_id is not None and hasattr(sys, "monitoring"):
+            sys.monitoring.restart_events()
+
+    def _conflict_sites(self) -> Any:
+        dynamic = getattr(self.scheduler, "_dynamic_conflict_locs", ())
+        if len(dynamic) > self._seen_dynamic_conflict_count:
+            self.on_dynamic_conflict_loc_added("")
+        return self.scheduler.conflict_sites or dynamic
 
     def _is_internal_thread(self, ident: int) -> bool:
         return bool(
@@ -954,6 +1280,10 @@ class RewindMonitor:
             self._in_callback.discard(ident)
 
     def _on_line(self, code: Any, line_number: int) -> Any:
+        ident = _orig_get_ident()
+        sched = self.scheduler
+        if ident == sched.watchdog_ident or ident in _INTERNAL_OS_IDENTS:
+            return None
         ignored_cache = self._ignored_code_cache
         ignored = ignored_cache.get(code)
         if ignored is None:
@@ -963,13 +1293,8 @@ class RewindMonitor:
         if self.granularity == "sync":
             return _MONITORING_DISABLE
 
-        ident = _orig_get_ident()
-        in_cb = self._in_callback
-        if ident in in_cb:
+        if ident in self._in_callback:
             return None
-        sched = self.scheduler
-        if ident == sched.watchdog_ident or ident in _INTERNAL_OS_IDENTS:
-            return _MONITORING_DISABLE
         sched_lock = self._sched_lock
         if sched_lock is not None and sched_lock.owner_tid == ident:
             return None
@@ -982,25 +1307,62 @@ class RewindMonitor:
             self._report_unmanaged_and_abort(ident, code.co_filename, line_number, code.co_name)
 
         gc_chaos = sched.gc_chaos
+        conflict_sites = self._conflict_sites()
         if not gc_chaos:
             pure_entry = self._code_pure_local.get(code)
             if pure_entry is None:
                 pure_entry = self._code_pure_local_for(code)
             if line_number in pure_entry[1]:
-                conflict_sites = sched.conflict_sites
                 if not conflict_sites or not self._matches_conflict_site(
                     self._format_line_loc(code, line_number)
                 ):
                     return _MONITORING_DISABLE
 
-        if sched.live_thread_count <= 1 and not gc_chaos:
+        if not self._has_peers() and not gc_chaos:
             sched._progress_counter += 1
             return None
 
         self._maybe_yield_step(ident=ident, op="line", code=code, line_number=line_number)
         return None
 
+    def arm_watchdog_probe(self, code: Any) -> bool:
+        """Temporarily arm a single instruction/trace probe to detect Python bytecode progress."""
+        if code is None:
+            return False
+        if self._use_settrace:
+            self._watchdog_probe_code = code
+            return True
+        tid = self._tool_id
+        if tid is None or not hasattr(sys, "monitoring"):
+            return False
+        m = sys.monitoring
+        self._watchdog_probe_code = code
+        if not (self._local_event_flag & m.events.INSTRUCTION):
+            m.register_callback(tid, m.events.INSTRUCTION, self._on_instruction)
+        prev = m.get_local_events(tid, code)
+        if not (prev & m.events.INSTRUCTION):
+            m.set_local_events(tid, code, prev | m.events.INSTRUCTION)
+        m.restart_events()
+        return True
+
     def _on_instruction(self, code: Any, instruction_offset: int) -> Any:
+        ident = _orig_get_ident()
+        sched = self.scheduler
+        if ident == sched.watchdog_ident or ident in _INTERNAL_OS_IDENTS:
+            return None
+        if code is self._watchdog_probe_code:
+            self._watchdog_probe_code = None
+            sched._progress_counter += 1
+            if self._tool_id is not None and code not in self._armed_codes:
+                sys.monitoring.set_local_events(self._tool_id, code, 0)
+                return None
+            if not (self._local_event_flag & sys.monitoring.events.INSTRUCTION):
+                if self._tool_id is not None:
+                    prev = sys.monitoring.get_local_events(self._tool_id, code)
+                    sys.monitoring.set_local_events(
+                        self._tool_id, code, prev & ~sys.monitoring.events.INSTRUCTION
+                    )
+                return None
         ignored_cache = self._ignored_code_cache
         ignored = ignored_cache.get(code)
         if ignored is None:
@@ -1008,13 +1370,8 @@ class RewindMonitor:
         if ignored:
             return _MONITORING_DISABLE
 
-        ident = _orig_get_ident()
-        in_cb = self._in_callback
-        if ident in in_cb:
+        if ident in self._in_callback:
             return None
-        sched = self.scheduler
-        if ident == sched.watchdog_ident or ident in _INTERNAL_OS_IDENTS:
-            return _MONITORING_DISABLE
         sched_lock = self._sched_lock
         if sched_lock is not None and sched_lock.owner_tid == ident:
             return None
@@ -1056,7 +1413,7 @@ class RewindMonitor:
             )
 
         gc_chaos = sched.gc_chaos
-        conflict_sites = sched.conflict_sites
+        conflict_sites = self._conflict_sites()
         if preempt_on == "shared-op":
             shared_ops = self._code_shared_ops.get(code)
             if shared_ops is None:
@@ -1082,7 +1439,7 @@ class RewindMonitor:
                         self._record_race_instruction(ident, code, instruction_offset, frame)
             if not is_shared and not is_conflict and not gc_chaos:
                 return None if has_race_op else _MONITORING_DISABLE
-            if sched.live_thread_count <= 1 and not gc_chaos:
+            if not self._has_peers() and not gc_chaos:
                 sched._progress_counter += 1
                 return None
             self._maybe_yield_step(
@@ -1091,6 +1448,7 @@ class RewindMonitor:
                 code=code,
                 line_number=0,
                 offset=instruction_offset,
+                is_rmw_commit=instruction_offset in self._code_rmw_commits_for(code),
             )
             return None
 
@@ -1118,7 +1476,7 @@ class RewindMonitor:
             if frame is not None:
                 self._record_race_instruction(ident, code, instruction_offset, frame)
 
-        if sched.live_thread_count <= 1 and not gc_chaos:
+        if not self._has_peers() and not gc_chaos:
             sched._progress_counter += 1
             return None
 
@@ -1128,6 +1486,7 @@ class RewindMonitor:
             code=code,
             line_number=0,
             offset=instruction_offset,
+            is_rmw_commit=instruction_offset in self._code_rmw_commits_for(code),
         )
         return None
 
@@ -1139,6 +1498,10 @@ class RewindMonitor:
         ident = _orig.orig_get_ident()
         if self._is_internal_thread(ident):
             return None
+        if not self.scheduler.is_managed_os_thread(ident):
+            self._report_unmanaged_and_abort(
+                ident, frame.f_code.co_filename, frame.f_lineno, frame.f_code.co_name
+            )
         if self.preempt_on in ("shared-op", "instruction") or self._race_monitoring_active():
             frame.f_trace_opcodes = True
         return self._trace_local
@@ -1158,6 +1521,9 @@ class RewindMonitor:
             return None
         if self.scheduler._sched_lock_owner_tid == ident:
             return self._trace_local
+        if code is self._watchdog_probe_code:
+            self._watchdog_probe_code = None
+            self.scheduler._progress_counter += 1
         race_active = self._race_monitoring_active()
         if event == "opcode":
             if race_active and not self._can_skip_race_check():
@@ -1170,7 +1536,7 @@ class RewindMonitor:
                         ident, code.co_filename, frame.f_lineno, code.co_name
                     )
                 offset = frame.f_lasti
-                is_conflict = bool(self.scheduler.conflict_sites) and self._matches_conflict_site(
+                is_conflict = bool(self._conflict_sites()) and self._matches_conflict_site(
                     self._format_offset_loc(code, offset)
                 )
                 if self.preempt_on == "shared-op":
@@ -1185,6 +1551,7 @@ class RewindMonitor:
                             code=code,
                             line_number=frame.f_lineno,
                             offset=offset,
+                            is_rmw_commit=offset in self._code_rmw_commits_for(code),
                         )
                 else:
                     pure_offsets, _ = self._code_pure_local_for(code)
@@ -1195,6 +1562,7 @@ class RewindMonitor:
                             code=code,
                             line_number=frame.f_lineno,
                             offset=offset,
+                            is_rmw_commit=offset in self._code_rmw_commits_for(code),
                         )
             return self._trace_local
         if self.preempt_on in ("shared-op", "instruction") or race_active:
@@ -1208,6 +1576,79 @@ class RewindMonitor:
             return self._trace_local
         self._maybe_yield_step(ident=ident, op="line", code=code, line_number=line_number)
         return self._trace_local
+
+    def _has_peers(self) -> bool:
+        return self.scheduler.live_thread_count > 1 or getattr(self.scheduler, "_active_asyncio_tasks", 0) > 1
+
+    def _is_concurrent_now(self) -> bool:
+        return bool(
+            self._has_peers()
+            or self.scheduler.gc_chaos
+            or self.preempt_on == "instruction"
+            or (self._race_monitoring_active() and self.scheduler._next_tid > 1)
+        )
+
+    def _eligible(self, code: Any) -> bool:
+        return bool(
+            self.preempt_on != "shared-op" or self.scheduler.gc_chaos
+            or self._conflict_sites() or self._race_monitoring_active()
+            or self._code_shared_ops_for(code)
+        )
+
+    def _arm(self, code: Any) -> None:
+        if self._tool_id is not None and code not in self._armed_codes:
+            sys.monitoring.set_local_events(self._tool_id, code, self._local_event_flag)
+            self._armed_codes.add(code)
+
+    def _on_py_start(self, code: Any, instruction_offset: int) -> Any:
+        ident = _orig_get_ident()
+        sched = self.scheduler
+        if ident == sched.watchdog_ident or ident in _INTERNAL_OS_IDENTS:
+            return None
+        if self._is_ignored_code(code):
+            return _MONITORING_DISABLE
+        if ident in self._in_callback or (
+            self._sched_lock is not None and self._sched_lock.owner_tid == ident
+        ):
+            return None
+        managed = self._os_to_managed
+        if not (ident in managed if managed is not None else sched.is_managed_os_thread(ident)):
+            self._report_unmanaged_and_abort(
+                ident, code.co_filename, self._offset_to_line(code, instruction_offset), code.co_name
+            )
+        if code.co_cellvars and code not in self._closure_mutated_cells:
+            self._index_closure_cells(code)
+        if self._eligible(code):
+            self._tracked_user_codes.add(code)
+            if self._concurrent_epoch:
+                self._arm(code)
+        return _MONITORING_DISABLE
+
+    _on_py_resume = _on_py_start
+
+    def on_concurrency_epoch_changed(self, concurrent: bool) -> None:
+        previous = self._concurrent_epoch
+        self._concurrent_epoch = bool(
+            concurrent or self.scheduler.gc_chaos or self.preempt_on == "instruction"
+        )
+        if self._tool_id is None or self._use_settrace or previous == self._concurrent_epoch:
+            return
+        if self._concurrent_epoch:
+            for frame in sys._current_frames().values():
+                while frame is not None:
+                    code = frame.f_code
+                    if not self._is_ignored_code(code):
+                        if code.co_cellvars and code not in self._closure_mutated_cells:
+                            self._index_closure_cells(code)
+                        if self._eligible(code):
+                            self._tracked_user_codes.add(code)
+                    frame = frame.f_back
+            for code in list(self._tracked_user_codes):
+                self._arm(code)
+        else:
+            for code in list(self._armed_codes):
+                sys.monitoring.set_local_events(self._tool_id, code, 0)
+            self._armed_codes.clear()
 
     def _start_monitoring(self) -> None:
         m = sys.monitoring
@@ -1224,20 +1665,23 @@ class RewindMonitor:
 
         self._tool_id = chosen_id
         if self.granularity == "sync":
-            self._event_flag = m.events.INSTRUCTION
+            self._local_event_flag = m.events.INSTRUCTION
             m.register_callback(chosen_id, m.events.INSTRUCTION, self._on_instruction)
         elif self.preempt_on in ("instruction", "shared-op"):
-            self._event_flag = m.events.INSTRUCTION
+            self._local_event_flag = m.events.INSTRUCTION
             m.register_callback(chosen_id, m.events.INSTRUCTION, self._on_instruction)
         elif self._race_monitoring_active():
-            self._event_flag = m.events.LINE | m.events.INSTRUCTION
+            self._local_event_flag = m.events.LINE | m.events.INSTRUCTION
             m.register_callback(chosen_id, m.events.LINE, self._on_line)
             m.register_callback(chosen_id, m.events.INSTRUCTION, self._on_instruction)
         else:
-            self._event_flag = m.events.LINE
+            self._local_event_flag = m.events.LINE
             m.register_callback(chosen_id, m.events.LINE, self._on_line)
 
-        m.set_events(chosen_id, self._event_flag)
+        m.register_callback(chosen_id, m.events.PY_START, self._on_py_start)
+        m.register_callback(chosen_id, m.events.PY_RESUME, self._on_py_resume)
+        self._concurrent_epoch = self._is_concurrent_now()
+        m.set_events(chosen_id, m.events.PY_START | m.events.PY_RESUME)
         m.restart_events()
 
     def _start_settrace(self) -> None:
@@ -1268,11 +1712,22 @@ class RewindMonitor:
         self._tool_id = None
         try:
             m.set_events(tid, 0)
-            if self._event_flag & m.events.LINE:
+            if self._watchdog_probe_code is not None:
+                try:
+                    m.set_local_events(tid, self._watchdog_probe_code, 0)
+                except Exception:
+                    pass
+                self._watchdog_probe_code = None
+            for code in list(self._armed_codes):
+                m.set_local_events(tid, code, 0)
+            self._armed_codes.clear()
+            self._tracked_user_codes.clear()
+            m.register_callback(tid, m.events.PY_START, None)
+            m.register_callback(tid, m.events.PY_RESUME, None)
+            if self._local_event_flag & m.events.LINE:
                 m.register_callback(tid, m.events.LINE, None)
-            if self._event_flag & m.events.INSTRUCTION:
-                m.register_callback(tid, m.events.INSTRUCTION, None)
-            self._event_flag = 0
+            m.register_callback(tid, m.events.INSTRUCTION, None)
+            self._local_event_flag = 0
             m.restart_events()
         finally:
             try:

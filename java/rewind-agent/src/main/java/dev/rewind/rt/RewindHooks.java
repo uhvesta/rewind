@@ -503,7 +503,7 @@ public final class RewindHooks {
     }
 
     public static void onAtomicAfter(Object target, String methodName, boolean succeeded) {
-        if (!STALE_READS_ACTIVE || !RewindScheduler.isActive()) return;
+        if ((!STALE_READS_ACTIVE && !RewindScheduler.isDetectRacesActive()) || !RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.onAtomicAfter(target, methodName, succeeded);
@@ -566,28 +566,22 @@ public final class RewindHooks {
         sched.onAtomicCheckThenAct(target, methodName, isWrite, isAtomicRmw, fileLoc(sourceFile, line));
     }
 
-    private static Object defaultOldValueForVarHandle(Object boxedVal) {
-        if (boxedVal instanceof Integer) return Integer.valueOf(0);
-        if (boxedVal instanceof Long) return Long.valueOf(0L);
-        if (boxedVal instanceof Boolean) return Boolean.FALSE;
-        return null;
-    }
-
     public static void varHandleRecordWrite(
-            Object vh, Object target, Object boxedVal, String methodName,
+            Object vh, Object target, Object oldVal, Object boxedVal, String methodName,
             boolean establishHb, String sourceFile, int line) {
         String opName = (methodName != null && !methodName.isEmpty()) ? methodName : "set";
         Object keyTarget = target != null ? target : vh;
         onVarHandleAccess("java/lang/invoke/VarHandle", opName, sourceFile, line);
         onAtomicTarget(keyTarget, "java/lang/invoke/VarHandle", opName, sourceFile, line);
-        if (!STALE_READS_ACTIVE || !RewindScheduler.isActive() || keyTarget == null) {
+        if ((!STALE_READS_ACTIVE && !(establishHb && RewindScheduler.isDetectRacesActive()))
+                || !RewindScheduler.isActive() || keyTarget == null) {
             return;
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             String fieldId = "vh#" + identityHashCode(vh);
             sched.recordWeakWrite(
-                    keyTarget, fieldId, defaultOldValueForVarHandle(boxedVal), boxedVal,
+                    keyTarget, fieldId, oldVal, boxedVal,
                     establishHb, fileLoc(sourceFile, line));
         }
     }
@@ -598,7 +592,8 @@ public final class RewindHooks {
         Object keyTarget = target != null ? target : vh;
         onVarHandleAccess("java/lang/invoke/VarHandle", opName, sourceFile, line);
         onAtomicTarget(keyTarget, "java/lang/invoke/VarHandle", opName, sourceFile, line);
-        if (!STALE_READS_ACTIVE || !RewindScheduler.isActive() || keyTarget == null) {
+        if ((!STALE_READS_ACTIVE && !(establishHb && RewindScheduler.isDetectRacesActive()))
+                || !RewindScheduler.isActive() || keyTarget == null) {
             return actualVal;
         }
         RewindScheduler sched = RewindScheduler.current();
@@ -1773,15 +1768,23 @@ public final class RewindHooks {
         return sched != null ? sched.identityHashCode(obj) : System.identityHashCode(obj);
     }
 
-    public static int objectHashCode(Object obj) {
-        if (obj == null) {
-            return 0;
+    private static final ClassValue<Boolean> USES_OBJECT_HASH_CODE = new ClassValue<Boolean>() {
+        @Override
+        protected Boolean computeValue(Class<?> cls) {
+            try {
+                return cls.getMethod("hashCode").getDeclaringClass() == Object.class;
+            } catch (NoSuchMethodException | SecurityException ignored) {
+                return false;
+            }
         }
-        int realHash = obj.hashCode();
-        if (RewindScheduler.isActive() && realHash == System.identityHashCode(obj)) {
+    };
+
+    public static int objectHashCode(Object obj) {
+        if (obj == null) return 0;
+        if (RewindScheduler.isActive() && USES_OBJECT_HASH_CODE.get(obj.getClass())) {
             return identityHashCode(obj);
         }
-        return realHash;
+        return obj.hashCode();
     }
 
     public static int objectsHash(Object... values) {
@@ -1990,7 +1993,7 @@ public final class RewindHooks {
             }
             return Executors.newCachedThreadPool();
         }
-        return new RewindExecutor(64, null, true);
+        return new RewindExecutor(Integer.MAX_VALUE, null, true);
     }
 
     public static ExecutorService newThreadPerTaskExecutor(ThreadFactory threadFactory) {
@@ -2006,7 +2009,7 @@ public final class RewindHooks {
             }
             return Executors.newCachedThreadPool(threadFactory);
         }
-        return new RewindExecutor(64, threadFactory, false);
+        return new RewindExecutor(Integer.MAX_VALUE, threadFactory, false);
     }
 
     public static ScheduledExecutorService newScheduledThreadPool(int corePoolSize) {
@@ -2413,6 +2416,93 @@ public final class RewindHooks {
         return RewindCompletableFuture.allOfDeterministic(cfs);
     }
 
+    private static final ReferenceQueue<Object> FUTURE_QUEUE = new ReferenceQueue<>();
+    private static final Map<WeakIdentityKey, long[]> FUTURE_COMPLETION_HB = new HashMap<>();
+
+    private static void drainFutureQueue() {
+        WeakIdentityKey key;
+        while ((key = (WeakIdentityKey) FUTURE_QUEUE.poll()) != null) {
+            FUTURE_COMPLETION_HB.remove(key);
+        }
+    }
+
+    static void recordFutureCompletionHb(Object future) {
+        if (future instanceof RewindCompletableFuture<?>) return;
+        long[] clock = RewindScheduler.snapshotAndBumpHbClock();
+        if (clock == null) return;
+        synchronized (FUTURE_COMPLETION_HB) {
+            drainFutureQueue();
+            FUTURE_COMPLETION_HB.putIfAbsent(new WeakIdentityKey(future, FUTURE_QUEUE), clock);
+        }
+    }
+
+    static void mergeFutureCompletionHb(Object future) {
+        if (!RewindScheduler.isActive()) return;
+        long[] clock;
+        if (future instanceof RewindCompletableFuture<?>) {
+            clock = ((RewindCompletableFuture<?>) future).getCompletionHb();
+        } else {
+            synchronized (FUTURE_COMPLETION_HB) {
+                drainFutureQueue();
+                clock = FUTURE_COMPLETION_HB.get(new WeakIdentityKey(future, null));
+            }
+        }
+        RewindScheduler.mergeHbClock(clock);
+    }
+
+    public static <T> boolean cfComplete(CompletableFuture<T> cf, T value) {
+        boolean changed = cf.complete(value);
+        if (changed) recordFutureCompletionHb(cf);
+        return changed;
+    }
+
+    public static boolean cfCompleteExceptionally(CompletableFuture<?> cf, Throwable ex) {
+        boolean changed = cf.completeExceptionally(ex);
+        if (changed) recordFutureCompletionHb(cf);
+        return changed;
+    }
+
+    public static <T> T cfGetNow(CompletableFuture<T> cf, T fallback) {
+        try {
+            return cf.getNow(fallback);
+        } finally {
+            if (cf.isDone()) mergeFutureCompletionHb(cf);
+        }
+    }
+
+    private static <T> T completedGet(Future<T> future) throws InterruptedException, ExecutionException {
+        T result;
+        try {
+            result = future.get();
+        } catch (ExecutionException | java.util.concurrent.CancellationException ex) {
+            mergeFutureCompletionHb(future);
+            throw ex;
+        }
+        mergeFutureCompletionHb(future);
+        return result;
+    }
+
+    private static <T> T completedGet(Future<T> future, long timeout, TimeUnit unit)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        T result;
+        try {
+            result = future.get(timeout, unit);
+        } catch (ExecutionException | java.util.concurrent.CancellationException ex) {
+            mergeFutureCompletionHb(future);
+            throw ex;
+        }
+        mergeFutureCompletionHb(future);
+        return result;
+    }
+
+    private static <T> T completedJoin(CompletableFuture<T> cf) {
+        try {
+            return cf.join();
+        } finally {
+            mergeFutureCompletionHb(cf);
+        }
+    }
+
     public static <T> T cfGet(CompletableFuture<T> cf) throws InterruptedException, ExecutionException {
         return cfGet(cf, "", 0);
     }
@@ -2420,22 +2510,25 @@ public final class RewindHooks {
     public static <T> T cfGet(CompletableFuture<T> cf, String sourceFile, int line)
             throws InterruptedException, ExecutionException {
         if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture || isMockitoMock(cf)) {
-            return cf.get();
+            return completedGet(cf);
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork())) {
-            return cf.get();
+            return completedGet(cf);
         }
         if (Thread.interrupted()) {
             throw new InterruptedException();
         }
         if (cf.isDone()) {
-            return cf.get();
+            return completedGet(cf);
         }
         final Thread waiter = Thread.currentThread();
-        cf.whenComplete((v, ex) -> sched.wakeCfWaiter(waiter));
+        cf.whenComplete((v, ex) -> {
+            recordFutureCompletionHb(cf);
+            sched.wakeCfWaiter(waiter);
+        });
         sched.awaitCompletableFuture(cf, false, 0L, true, fileLoc(sourceFile, line));
-        return cf.get();
+        return completedGet(cf);
     }
 
     public static <T> T cfGet(CompletableFuture<T> cf, long timeout, TimeUnit unit)
@@ -2446,30 +2539,33 @@ public final class RewindHooks {
     public static <T> T cfGet(CompletableFuture<T> cf, long timeout, TimeUnit unit, String sourceFile, int line)
             throws InterruptedException, ExecutionException, TimeoutException {
         if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture || isMockitoMock(cf)) {
-            return cf.get(timeout, unit);
+            return completedGet(cf, timeout, unit);
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null
                 || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork() && !sched.isTimeoutChaosEnabled())) {
-            return cf.get(timeout, unit);
+            return completedGet(cf, timeout, unit);
         }
         if (Thread.interrupted()) {
             throw new InterruptedException();
         }
         if (cf.isDone()) {
-            return cf.get(timeout, unit);
+            return completedGet(cf, timeout, unit);
         }
         long timeoutNs = unit.toNanos(timeout);
         if (timeoutNs <= 0L) {
             throw new TimeoutException();
         }
         final Thread waiter = Thread.currentThread();
-        cf.whenComplete((v, ex) -> sched.wakeCfWaiter(waiter));
+        cf.whenComplete((v, ex) -> {
+            recordFutureCompletionHb(cf);
+            sched.wakeCfWaiter(waiter);
+        });
         boolean done = sched.awaitCompletableFuture(cf, true, timeoutNs, true, fileLoc(sourceFile, line));
         if (!done && !cf.isDone()) {
             throw new TimeoutException();
         }
-        return cf.get();
+        return completedGet(cf);
     }
 
     public static <T> T cfJoin(CompletableFuture<T> cf) {
@@ -2478,23 +2574,26 @@ public final class RewindHooks {
 
     public static <T> T cfJoin(CompletableFuture<T> cf, String sourceFile, int line) {
         if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture || isMockitoMock(cf)) {
-            return cf.join();
+            return completedJoin(cf);
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork())) {
-            return cf.join();
+            return completedJoin(cf);
         }
         if (cf.isDone()) {
-            return cf.join();
+            return completedJoin(cf);
         }
         final Thread waiter = Thread.currentThread();
-        cf.whenComplete((v, ex) -> sched.wakeCfWaiter(waiter));
+        cf.whenComplete((v, ex) -> {
+            recordFutureCompletionHb(cf);
+            sched.wakeCfWaiter(waiter);
+        });
         try {
             sched.awaitCompletableFuture(cf, false, 0L, false, fileLoc(sourceFile, line));
         } catch (InterruptedException impossible) {
             // interruptible=false never throws InterruptedException
         }
-        return cf.join();
+        return completedJoin(cf);
     }
 
     private static final ClassValue<Boolean> CUSTOM_NON_JDK_FUTURE = new ClassValue<Boolean>() {
@@ -2551,20 +2650,20 @@ public final class RewindHooks {
                 || future instanceof RewindCooperativeFuture
                 || isMockitoMock(future)
                 || isCustomNonJdkFuture(future)) {
-            return future.get();
+            return completedGet(future);
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork())) {
-            return future.get();
+            return completedGet(future);
         }
         if (Thread.interrupted()) {
             throw new InterruptedException();
         }
         if (future.isDone()) {
-            return future.get();
+            return completedGet(future);
         }
         sched.awaitFuture(future, false, 0L, true, fileLoc(sourceFile, line));
-        return future.get();
+        return completedGet(future);
     }
 
     public static <T> T futureGet(Future<T> future, long timeout, TimeUnit unit)
@@ -2582,18 +2681,18 @@ public final class RewindHooks {
                 || future instanceof RewindCooperativeFuture
                 || isMockitoMock(future)
                 || isCustomNonJdkFuture(future)) {
-            return future.get(timeout, unit);
+            return completedGet(future, timeout, unit);
         }
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null
                 || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork() && !sched.isTimeoutChaosEnabled())) {
-            return future.get(timeout, unit);
+            return completedGet(future, timeout, unit);
         }
         if (Thread.interrupted()) {
             throw new InterruptedException();
         }
         if (future.isDone()) {
-            return future.get(timeout, unit);
+            return completedGet(future, timeout, unit);
         }
         long timeoutNs = unit.toNanos(timeout);
         if (timeoutNs <= 0L) {
@@ -2603,7 +2702,7 @@ public final class RewindHooks {
         if (!done && !future.isDone()) {
             throw new TimeoutException();
         }
-        return future.get();
+        return completedGet(future);
     }
 
     public static void onThreadBodyEnter() {
@@ -4459,7 +4558,9 @@ public final class RewindHooks {
             return false;
         }
         Class<?> cls = map.getClass();
-        if (cls == HashMap.class || cls == ConcurrentHashMap.class) {
+        if (cls == HashMap.class || cls == ConcurrentHashMap.class
+                || cls == IdentityHashMap.class || cls == java.util.WeakHashMap.class
+                || cls == java.util.Hashtable.class) {
             return true;
         }
         return cls.getName().startsWith("java.util.ImmutableCollections$Map");
@@ -4477,6 +4578,15 @@ public final class RewindHooks {
         return "java.util.HashMap$KeySet".equals(name)
                 || "java.util.HashMap$EntrySet".equals(name)
                 || "java.util.HashMap$Values".equals(name)
+                || "java.util.IdentityHashMap$KeySet".equals(name)
+                || "java.util.IdentityHashMap$EntrySet".equals(name)
+                || "java.util.IdentityHashMap$Values".equals(name)
+                || "java.util.WeakHashMap$KeySet".equals(name)
+                || "java.util.WeakHashMap$EntrySet".equals(name)
+                || "java.util.WeakHashMap$Values".equals(name)
+                || "java.util.Hashtable$KeySet".equals(name)
+                || "java.util.Hashtable$EntrySet".equals(name)
+                || "java.util.Hashtable$ValueCollection".equals(name)
                 || "java.util.concurrent.ConcurrentHashMap$KeySetView".equals(name)
                 || "java.util.concurrent.ConcurrentHashMap$EntrySetView".equals(name)
                 || "java.util.concurrent.ConcurrentHashMap$ValuesView".equals(name)

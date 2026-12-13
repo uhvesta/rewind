@@ -1,0 +1,213 @@
+package dev.rewind.gradle
+
+import org.gradle.api.DefaultTask
+import org.gradle.api.Task
+import org.gradle.api.model.ReplacedBy
+import org.gradle.api.services.ServiceReference
+import org.gradle.api.tasks.Exec
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.Internal
+import org.gradle.testfixtures.ProjectBuilder
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Properties
+
+class RewindHermeticityAndCleanupWave1Test {
+    @TempDir lateinit var temp: File
+    private val root by lazy { temp.resolve("workspace").apply { mkdirs() }.canonicalFile }
+    private val project by lazy { ProjectBuilder.builder().withProjectDir(root).build() }
+    private val auditor = RewindHermeticityAuditor
+
+    private fun write(path: String) = root.resolve(path).apply {
+        parentFile.mkdirs()
+        writeText(path)
+    }
+
+    @Test fun cleanupAndCopyRespectSourceBoundaries() {
+        val source = "module/src/main/java/com/acme/build/Keep.java"
+        val keep = write(source)
+        write("module/src/main/java/com/acme/build.gradle")
+        write("module/build.gradle.kts")
+        val unrelated = write("assets/build/data")
+        val outside = write("../outside/data")
+        val cache = write(".gradle/cache")
+        val custom = write("custom/data")
+        val outputs = listOf(write("build/a.jar"), write("module/build/b.jar"))
+        Files.createSymbolicLink(root.resolve("build/link").toPath(), outside.parentFile.toPath())
+        val support = RewindMatrixAndCleanupSupport
+        val copy = temp.resolve("copy")
+        support.copyWorkspace(root, copy, true, listOf(custom.parentFile, keep.parentFile))
+        assertTrue(copy.resolve(source).isFile)
+        assertTrue(copy.resolve("assets/build/data").isFile)
+        for (dir in listOf("build", "module/build", ".gradle", "custom")) assertFalse(copy.resolve(dir).exists())
+        val snapshot = temp.resolve("snapshot")
+        support.snapshotBuildOutputs(root, snapshot)
+        assertFalse(snapshot.resolve(source).exists())
+        assertFalse(source in support.hashBuildOutputs(root, listOf("**/*")))
+        support.deleteBuildDirectories(root, listOf(root, outside.parentFile, keep.parentFile, custom.parentFile, outputs.last().parentFile))
+        assertFalse(custom.exists())
+        assertFalse(outputs.last().exists())
+        assertTrue(outputs.first().exists())
+        write("module/build/b.jar")
+        support.deleteBuildDirectories(root)
+        outputs.forEach { assertFalse(it.parentFile.exists()) }
+        listOf(keep, outside, cache, unrelated).forEach { assertTrue(it.isFile, it.path) }
+    }
+
+    private fun findings(task: Task, paths: Set<Path> = emptySet()) = auditor.analyzeUndeclaredInputs(
+        listOf(task), root, mapOf(task.path to paths), emptyMap(), emptyMap(),
+        mapOf(task.path to RewindHermeticityAuditor.CacheTaskOutcome(task.path, "EXECUTED", false, emptyList()))
+    )
+
+    @Test fun unusedInputsRequirePositiveTraceEvidence() {
+        val task = project.tasks.register("reader").get()
+        val used = write("used")
+        task.inputs.files(used, write("unused"))
+        task.doLast {}
+        assertFalse(findings(task).any { it.kind == "unused_declared_input" })
+        assertEquals(listOf("unused"), findings(task, setOf(used.toPath()))
+            .filter { it.kind == "unused_declared_input" }.map { it.inputPath })
+    }
+
+    @Test fun propertiesDelegateAndDeactivate() {
+        val original = System.getProperties()
+        val props = Properties().apply { setProperty("example.key", "a") }
+        val wrapper = RewindTracingProperties(props, true, true)
+        try {
+            assertEquals("a", wrapper.getOrDefault("example.key", "fallback"))
+            assertTrue("example.key" in wrapper.snapshotConfigReads())
+            assertEquals("b", wrapper.computeIfAbsent("other") { "b" })
+            assertEquals("b", wrapper.putIfAbsent("other", "x"))
+            assertEquals("b", wrapper.replace("other", "c"))
+            assertTrue(wrapper.replace("other", "c", "d"))
+            assertEquals("de", wrapper.merge("other", "e") { a, b -> "$a$b" })
+            wrapper.computeIfPresent("other") { _, v -> "$v!" }
+            wrapper.compute("extra") { _, _ -> "extra" }
+            assertTrue(wrapper.remove("extra", "extra"))
+            wrapper.replaceAll { _, v -> "$v." }
+            val seen = mutableMapOf<Any, Any>()
+            wrapper.forEach { k, v -> seen[k] = v }
+            assertEquals(mapOf("example.key" to "a.", "other" to "de!."), seen)
+            assertTrue(wrapper.containsKey("other"))
+            assertEquals(2, wrapper.size)
+            assertFalse(wrapper.isEmpty())
+            assertEquals(props, wrapper.clone())
+            assertNotSame(props, wrapper.clone())
+            val inner = RewindTracingProperties.install(recordTaskReads = true, recordConfigReads = true)
+            val outer = RewindTracingProperties(inner)
+            System.setProperties(outer)
+            RewindTracingProperties.restoreIfInstalled(inner)
+            assertFalse(inner.recordConfigReads || inner.recordTaskReads)
+            assertFalse(outer.recordConfigReads || outer.recordTaskReads)
+            assertSame(original, System.getProperties())
+        } finally {
+            System.setProperties(original)
+        }
+    }
+
+    interface Annotated { @get:Input val inherited: String }
+    interface Indirect : Annotated
+    open class ExampleTask : DefaultTask(), Indirect {
+        override val inherited = "ok"
+        @field:Internal val isFoo = true
+        @get:ServiceReference val service get() = "service"
+        @get:ReplacedBy("inherited") val legacy get() = "old"
+        val missing get() = "flag me"
+    }
+
+    @Test fun annotationsFollowInterfacesAndBooleanFields() {
+        val task = project.tasks.register("example", ExampleTask::class.java).get()
+        val untracked = auditor.collectTaskConfigLeaks(task, ":", root, root)
+            .filter { it.kind == "untracked_task_property" }.map { it.propertyKey }
+        assertEquals(listOf("missing"), untracked)
+    }
+
+    @Test fun normalizationCanStillBeConfiguredAfterInspection() {
+        val runtime = project.normalization.runtimeClasspath
+        runtime.ignore("META-INF/services/**")
+        assertTrue("META-INF/services/**" in auditor.collectRuntimeClasspathIgnorePatterns(project))
+        auditor.collectProjectConfigLeaks(project)
+        runtime.ignore("more/**")
+        assertTrue("more/**" in auditor.collectRuntimeClasspathIgnorePatterns(project))
+    }
+
+    @Test fun overlapIncludesEveryPath() {
+        val tasks = listOf("firstWriter", "secondWriter").map { name ->
+            project.tasks.register(name).get().apply {
+                outputs.files(root.resolve("one"), root.resolve("two"))
+                doLast {}
+            }
+        }
+        assertEquals(setOf("one", "two"), auditor.analyzeTaskGraphOverlaps(tasks, root)
+            .filter { it.kind == "write_write_overlap" }.map { it.overlappingPath }.toSet())
+    }
+
+    @Test fun executableTrackingIsToolSpecific() {
+        val task = project.tasks.register("shell", Exec::class.java).get()
+        task.commandLine("/bin/sh", "-c", "true")
+        for (key in listOf("apiVersion", "schemaVersion", "version", "releaseVersion", "appVersion")) {
+            task.inputs.property(key, "1")
+        }
+        assertTrue(findings(task).any { it.kind == "undeclared_executable_input" })
+        task.inputs.property("toolVersion", "1")
+        assertFalse(findings(task).any { it.kind == "undeclared_executable_input" })
+    }
+
+    @Test fun forksWriteSeparateManifestsAndMergeAllReadKinds() {
+        val jar = temp.resolve("tracer.jar")
+        javaClass.getResourceAsStream("/rewind-io-tracer.jar")!!.use { input ->
+            jar.outputStream().use { input.copyTo(it) }
+        }
+        val provider = "dev.rewind.gradle.tracer.RewindTaskIoFileSystemProvider"
+        val probe = write("Probe.java")
+        probe.writeText("""
+            import $provider;
+            public class Probe {
+                public static void main(String[] args) throws Exception {
+                    RewindTaskIoFileSystemProvider.recordEnvRead("ENV_" + args[0]);
+                    RewindTaskIoFileSystemProvider.recordSysPropRead("prop." + args[0]);
+                    java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(args[0]));
+                }
+            }
+        """.trimIndent())
+        val compiler = javax.tools.ToolProvider.getSystemJavaCompiler()
+        assertEquals(0, compiler.run(null, null, null, "-cp", jar.path, probe.path))
+        val manifests = temp.resolve("task-io")
+        val files = listOf(write("a"), write("b"))
+        val forks = files.map { file ->
+            ProcessBuilder(
+                File(System.getProperty("java.home"), "bin/java").path,
+                "-cp", jar.path + File.pathSeparator + root.path,
+                "-Djava.nio.file.spi.DefaultFileSystemProvider=$provider",
+                "-Drewind.taskIoManifest=$manifests/reader.json", "-Drewind.taskIoTaskPath=:reader",
+                "Probe", file.name
+            ).directory(root).redirectErrorStream(true).start()
+        }
+        forks.forEach { assertEquals(0, it.waitFor(), it.inputStream.bufferedReader().readText()) }
+        val names = manifests.list().orEmpty()
+        assertEquals(2, names.size)
+        assertTrue(names.all { it.matches(Regex("reader-pid[0-9]+[.]json")) })
+        val merged = auditor.ingestTaskIoManifests(listOf(manifests), root)
+        assertTrue(merged.filesByTask.getValue(":reader").containsAll(files.map { it.toPath() }))
+        assertEquals(setOf("ENV_a", "ENV_b"), merged.envByTask[":reader"])
+        assertEquals(setOf("prop.a", "prop.b"), merged.sysPropsByTask[":reader"])
+    }
+
+    @Test fun parallelWorkersExplainSkippedTracing() {
+        val report = root.resolve("hermeticity-report.json")
+        val service = project.gradle.sharedServices.registerIfAbsent("audit", RewindAuditService::class.java) {
+            parameters.rootDir.set(root)
+            parameters.reportFile.set(report)
+            parameters.passiveMode.set(true)
+            parameters.traceIo.set(true)
+            parameters.maxWorkerCount.set(2)
+        }.get()
+        service.attachToTaskGraph(project.gradle.taskGraph, listOf(root))
+        service.close()
+        assertEquals("parallel_workers", RewindJson.asObject(RewindJson.parse(report.readText()))["ioTraceSkippedReason"])
+    }
+}

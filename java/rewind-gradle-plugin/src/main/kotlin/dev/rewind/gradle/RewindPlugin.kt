@@ -112,6 +112,12 @@ abstract class RewindPlugin @Inject constructor(
             configureLevel1()
         }
 
+        // Register the lazy Test hook outside task realization. Gradle forbids
+        // registering verification tasks from within a configureEach callback.
+        project.plugins.withId("com.android.application") { configureLevel1() }
+        project.plugins.withId("com.android.library") { configureLevel1() }
+        project.afterEvaluate { configureLevel1() }
+
         configureWorkerSeedAndTaskIoForwarding(project, ext, isolatedProjects)
 
         // Level 2: register BuildService + rewindTaskOrder on root project
@@ -231,6 +237,17 @@ abstract class RewindPlugin @Inject constructor(
                 }
             }
 
+            val portOptions = listOf("rewind.portIsolation", "rewind.portIsolationBase", "rewind.portIsolationStride")
+                .mapNotNull { key -> localOrGradleProperty(project, key)?.let { key to it } }
+            if (portOptions.isNotEmpty()) {
+                project.tasks.withType(Test::class.java).configureEach {
+                    for ((key, value) in portOptions) appendSystemPropertyJvmArgIfAbsent(this, key, value)
+                    if (systemProperties["rewind.portIsolation"].toString().toBoolean()) {
+                        doFirst(PortIsolationAction())
+                    }
+                }
+            }
+
             if (workerSeed != null) {
                 project.tasks.withType(Test::class.java).configureEach {
                     appendSystemPropertyJvmArgIfAbsent(this, "rewind.workerSeed", workerSeed.toString())
@@ -315,7 +332,8 @@ abstract class RewindPlugin @Inject constructor(
         val hasProvider = task.allJvmArgs.any { it.contains("java.nio.file.spi.DefaultFileSystemProvider") } ||
             task.systemProperties.containsKey("java.nio.file.spi.DefaultFileSystemProvider")
         if (hasProvider) return
-        val taskPath = (task as Task).path
+        val gradleTask = task as Task
+        val taskPath = gradleTask.path
         val manifestFile = File(taskIoDir, "${sanitizeTaskPathForFile(taskPath)}.json")
         task.jvmArgs(
             "-Xbootclasspath/a:${ioTracerJar.absolutePath}",
@@ -323,6 +341,12 @@ abstract class RewindPlugin @Inject constructor(
             "-Drewind.taskIoManifest=${manifestFile.absolutePath}",
             "-Drewind.taskIoTaskPath=$taskPath"
         )
+        gradleTask.doFirst(RewindClearTaskIoManifestsAction(manifestFile))
+        gradleTask.doLast(RewindMergeTaskIoManifestsAction(manifestFile, taskPath))
+    }
+
+    private fun whenEvaluated(project: Project, action: () -> Unit) {
+        if (project.state.executed) action() else project.afterEvaluate { action() }
     }
 
     private fun configureTestIntegration(
@@ -340,7 +364,7 @@ abstract class RewindPlugin @Inject constructor(
         val propDepth = localOrGradleProperty(project, "rewind.depth")
 
         if (enabled) {
-            project.afterEvaluate {
+            whenEvaluated(project) {
                 val settings = resolveEffectiveSettings(project, ext)
                 val effectiveSeed = propSeed ?: if (settings.autoSeed) {
                     RewindTaskSupport.nextRandom63BitSeed().toString()
@@ -434,61 +458,10 @@ abstract class RewindPlugin @Inject constructor(
                     }
                     forwardUserCliProperties(project, testTask)
 
-                    val recordedTests = mutableListOf<String>()
-                    testTask.addTestListener(object : TestListener {
-                        override fun beforeSuite(suite: TestDescriptor) {}
-                        override fun beforeTest(testDescriptor: TestDescriptor) {}
-                        override fun afterTest(testDescriptor: TestDescriptor, result: TestResult) {
-                            val slug = "${testDescriptor.className}_${testDescriptor.name}_seed$effectiveSeed"
-                            val runDir = File(runsOutDir, slug)
-                            val eventsFile = File(runDir, "events.jsonl")
-                            val schedFile = File(runDir, "schedule.bin")
-                            recordedTests.add(
-                                "<li><strong>${testDescriptor.className}#${testDescriptor.name}</strong> " +
-                                    "(${result.resultType}) " +
-                                    "<a href=\"file://${eventsFile.absolutePath}\">events.jsonl</a> " +
-                                    "<a href=\"file://${schedFile.absolutePath}\">schedule.bin</a></li>"
-                            )
-                            if (eventsFile.exists()) {
-                                testTask.logger.lifecycle(
-                                    "[rewind] ${testDescriptor.className}#${testDescriptor.name} -> " +
-                                        "file://${eventsFile.absolutePath}"
-                                )
-                            }
-                            if (settings.autoSeed && result.resultType == TestResult.ResultType.FAILURE) {
-                                val cls = testDescriptor.className
-                                val method = testDescriptor.name.substringBefore('(').trim()
-                                val targetFilter = if (!cls.isNullOrBlank() && method.isNotBlank()) {
-                                    "$cls.$method"
-                                } else {
-                                    cls ?: testDescriptor.name
-                                }
-                                testTask.logger.lifecycle(
-                                    "[rewind] Reproduce with: ./gradlew ${testTask.path} --tests $targetFilter -Prewind.enabled=true -Prewind.seed=$effectiveSeed"
-                                )
-                            }
-                        }
-
-                        override fun afterSuite(suite: TestDescriptor, result: TestResult) {
-                            if (suite.parent == null) {
-                                val htmlFile = reportHtmlProp.get().asFile
-                                htmlFile.parentFile.mkdirs()
-                                val statusClass = if (result.resultType == TestResult.ResultType.SUCCESS) "pass" else "fail"
-                                htmlFile.writeText(
-                                    """
-                                    <!DOCTYPE html>
-                                    <html><head><meta charset="UTF-8"/><title>RewindJVM Test Report</title></head>
-                                    <body>
-                                    <h1>RewindJVM Instrumented Gradle Test Report ($statusClass)</h1>
-                                    <p>Strategy: <code>$strategy</code>, Seed: <code>$effectiveSeed</code>, Depth: <code>$depth</code>, Granularity: <code>${settings.granularity}</code></p>
-                                    <ul>${recordedTests.joinToString("\n")}</ul>
-                                    </body></html>
-                                    """.trimIndent()
-                                )
-                                testTask.logger.lifecycle("[rewind] Report: file://${htmlFile.absolutePath}")
-                            }
-                        }
-                    })
+                    testTask.doFirst(RewindReportAction(
+                        effectiveSeed, strategy, depth, settings.granularity, settings.autoSeed,
+                        runsOutDir, reportHtmlProp.get().asFile
+                    ))
                 }
             }
         }
@@ -517,7 +490,7 @@ abstract class RewindPlugin @Inject constructor(
             eagerlyRegisteredForTest = true
         }
 
-        project.afterEvaluate {
+        whenEvaluated(project) {
             val rawRequested = resolveRequestedTestTaskProperty(project)
                 ?: ext.testTask.orNull?.trim()?.takeIf { it.isNotEmpty() }
             val requestedTaskName = normalizeRequestedTestTaskName(project, rawRequested)
@@ -1655,7 +1628,8 @@ abstract class RewindPlugin @Inject constructor(
             "compileKotlinWatchos", "compileTestKotlinWatchos",
             "compileKotlinMingw", "compileTestKotlinMingw",
             "compileKotlinLinux", "compileTestKotlinLinux",
-            "kotlin",
+            "kotlinNodeJs", "kotlinYarn", "kotlinWasm", "kotlinNative", "kotlinNpm",
+            "kotlinStoreYarnLock", "kotlinUpgradeYarnLock", "kotlinRestoreYarnLock",
             "js", "wasm", "ios", "macos", "tvos", "watchos",
             "linux", "mingw", "native", "link", "cinterop",
             "embedAndSign", "pod"
@@ -2238,5 +2212,139 @@ internal abstract class RewindJarLocationValueSource :
             fileName = parameters.fileName.get()
         )
         return bundled?.absolutePath
+    }
+}
+
+
+private class RewindReportAction(
+    private val effectiveSeed: String,
+    private val strategy: String,
+    private val depth: String,
+    private val granularity: String,
+    private val autoSeed: Boolean,
+    private val runsOutDir: File,
+    private val htmlFile: File
+) : org.gradle.api.Action<Task> {
+    override fun execute(task: Task) {
+        val testTask = task as Test
+        val recordedTests = mutableListOf<String>()
+        testTask.addTestListener(object : TestListener {
+            override fun beforeSuite(suite: TestDescriptor) {}
+            override fun beforeTest(testDescriptor: TestDescriptor) {}
+            override fun afterTest(testDescriptor: TestDescriptor, result: TestResult) {
+                val slug = "${testDescriptor.className}_${testDescriptor.name}_seed$effectiveSeed"
+                val runDir = File(runsOutDir, slug)
+                val eventsFile = File(runDir, "events.jsonl")
+                val schedFile = File(runDir, "schedule.bin")
+                recordedTests.add(
+                    "<li><strong>${testDescriptor.className}#${testDescriptor.name}</strong> " +
+                        "(${result.resultType}) " +
+                        "<a href=\"file://${eventsFile.absolutePath}\">events.jsonl</a> " +
+                        "<a href=\"file://${schedFile.absolutePath}\">schedule.bin</a></li>"
+                )
+                if (eventsFile.exists()) {
+                    testTask.logger.lifecycle(
+                        "[rewind] ${testDescriptor.className}#${testDescriptor.name} -> " +
+                            "file://${eventsFile.absolutePath}"
+                    )
+                }
+                if (autoSeed && result.resultType == TestResult.ResultType.FAILURE) {
+                    val cls = testDescriptor.className
+                    val method = testDescriptor.name.substringBefore('(').trim()
+                    val targetFilter = if (!cls.isNullOrBlank() && method.isNotBlank()) {
+                        "$cls.$method"
+                    } else {
+                        cls ?: testDescriptor.name
+                    }
+                    testTask.logger.lifecycle(
+                        "[rewind] Reproduce with: ./gradlew ${testTask.path} --tests $targetFilter -Prewind.enabled=true -Prewind.seed=$effectiveSeed"
+                    )
+                }
+            }
+
+            override fun afterSuite(suite: TestDescriptor, result: TestResult) {
+                if (suite.parent == null) {
+                    testTask.removeTestListener(this)
+                    htmlFile.parentFile.mkdirs()
+                    val statusClass = if (result.resultType == TestResult.ResultType.SUCCESS) "pass" else "fail"
+                    htmlFile.writeText(
+                        """
+                        <!DOCTYPE html>
+                        <html><head><meta charset="UTF-8"/><title>RewindJVM Test Report</title></head>
+                        <body>
+                        <h1>RewindJVM Instrumented Gradle Test Report ($statusClass)</h1>
+                        <p>Strategy: <code>$strategy</code>, Seed: <code>$effectiveSeed</code>, Depth: <code>$depth</code>, Granularity: <code>${granularity}</code></p>
+                        <ul>${recordedTests.joinToString("\n")}</ul>
+                        </body></html>
+                        """.trimIndent()
+                    )
+                    testTask.logger.lifecycle("[rewind] Report: file://${htmlFile.absolutePath}")
+                }
+            }
+        })
+    }
+}
+
+
+private class PortIsolationAction : org.gradle.api.Action<Task> {
+    override fun execute(task: Task) = installWorkerSetup(task as Test)
+}
+
+private fun pidManifestFilesFor(canonical: File): List<File> {
+    val parent = canonical.parentFile ?: return emptyList()
+    if (!parent.isDirectory) return emptyList()
+    val prefix = "${canonical.nameWithoutExtension}-pid"
+    return parent.listFiles { f ->
+        f.isFile &&
+            f.name.startsWith(prefix) &&
+            f.name.endsWith(".json") &&
+            f.name.removePrefix(prefix).removeSuffix(".json").toLongOrNull() != null
+    }.orEmpty().sortedBy { it.name }
+}
+
+private class RewindClearTaskIoManifestsAction(
+    private val manifestFile: File
+) : org.gradle.api.Action<Task> {
+    override fun execute(task: Task) {
+        runCatching { Files.deleteIfExists(manifestFile.toPath()) }
+        for (pidFile in pidManifestFilesFor(manifestFile)) {
+            runCatching { Files.deleteIfExists(pidFile.toPath()) }
+        }
+    }
+}
+
+private class RewindMergeTaskIoManifestsAction(
+    private val manifestFile: File,
+    private val taskPath: String
+) : org.gradle.api.Action<Task> {
+    override fun execute(task: Task) {
+        val pidFiles = pidManifestFilesFor(manifestFile)
+        if (pidFiles.isEmpty()) return
+        val readFiles = java.util.TreeSet<String>()
+        val readEnv = java.util.TreeSet<String>()
+        val readSysProps = java.util.TreeSet<String>()
+        for (file in pidFiles) {
+            val parsed = runCatching { RewindJson.parse(file.readText()) }.getOrNull() as? Map<*, *> ?: continue
+            readFiles.addAll(RewindJson.asStringList(parsed["readFiles"]))
+            readEnv.addAll(RewindJson.asStringList(parsed["readEnv"]))
+            readSysProps.addAll(RewindJson.asStringList(parsed["readSysProps"]))
+        }
+        val merged = linkedMapOf<String, Any?>(
+            "taskPath" to taskPath,
+            "readFiles" to readFiles.toList(),
+            "readEnv" to readEnv.toList(),
+            "readSysProps" to readSysProps.toList()
+        )
+        val parent = manifestFile.parentFile
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs()
+        }
+        val tmp = File(parent, "${manifestFile.name}.tmp-${ProcessHandle.current().pid()}-${Thread.currentThread().id}")
+        try {
+            tmp.writeText(RewindJson.write(merged), java.nio.charset.StandardCharsets.UTF_8)
+            Files.move(tmp.toPath(), manifestFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            runCatching { Files.deleteIfExists(tmp.toPath()) }
+        }
     }
 }

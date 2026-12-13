@@ -5,7 +5,10 @@ PYTEST_DONT_REWRITE
 
 from __future__ import annotations
 
+import contextvars
+import hashlib
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -816,6 +819,44 @@ def pytest_runtest_teardown(item: pytest.Item) -> Any:
     return res
 
 
+def _sanitize_run_dir_component(name: str) -> str:
+    safe = re.sub(r"[\/\\:\s]|\.{2,}", "_", name).strip(".")
+    safe = safe.encode("utf-8")[:180].decode("utf-8", "ignore")
+    if safe != name or not safe:
+        return f"{safe or 'test'}-{hashlib.sha256(name.encode()).hexdigest()[:12]}"
+    return safe
+
+
+def _reset_function_fixtures(item: pytest.Item) -> None:
+    try:
+        from _pytest.tmpdir import tmppath_result_key
+    except Exception:
+        tmppath_result_key = None  # type: ignore[assignment]
+    saved_tmppath = (
+        dict(item.stash[tmppath_result_key])
+        if tmppath_result_key is not None and tmppath_result_key in item.stash
+        else None
+    )
+    state = getattr(item.session, "_setupstate", None)
+    managed = hasattr(state, "teardown_exact") and hasattr(state, "setup")
+    if managed:
+        # Keep shared class/module/session fixtures alive.
+        state.teardown_exact(item.parent)
+    else:
+        item.teardown()
+    init_request = getattr(item, "_initrequest", None)
+    if init_request:
+        init_request()
+    elif hasattr(item, "funcargs"):
+        item.funcargs.clear()
+    if managed:
+        state.setup(item)
+    else:
+        item.setup()
+    if tmppath_result_key is not None and saved_tmppath is not None:
+        item.stash.setdefault(tmppath_result_key, dict(saved_tmppath))
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item: pytest.Item) -> Any:
     if not is_multiprocessing_child():
@@ -841,12 +882,15 @@ def pytest_runtest_call(item: pytest.Item) -> Any:
         num_seeds = max(1, int(opts["seeds"]))
         for offset in range(num_seeds):
             seed = base_seed + offset
+            if offset:
+                _reset_function_fixtures(item)
+            run = contextvars.copy_context().run
             if store_opt:
-                run_dir = Path(store_opt) / f"{item.name}-seed-{seed}"
-                _run_single_seed(item, orig_runtest, run_dir, root_path, opts, seed)
+                run_dir = Path(store_opt) / f"{_sanitize_run_dir_component(item.name)}-seed-{seed}"
+                run(_run_single_seed, item, orig_runtest, run_dir, root_path, opts, seed)
             else:
                 with tempfile.TemporaryDirectory(prefix="rewindpy-pytest-") as tmp:
-                    _run_single_seed(item, orig_runtest, Path(tmp), root_path, opts, seed)
+                    run(_run_single_seed, item, orig_runtest, Path(tmp), root_path, opts, seed)
 
     item.runtest = _rewind_runtest  # type: ignore[method-assign]
     try:

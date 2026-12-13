@@ -349,8 +349,9 @@ class RewindExtendedAuditorsTest {
             .build()
         assertTrue(System.getProperties() === beforeProps, "System.getProperties() must remain clean in test runner")
 
-        val manifestFile = File(taskIoDir, "readerJavaExec.json")
-        assertTrue(manifestFile.isFile, "Expected JavaExec manifest file at ${manifestFile.absolutePath}")
+        assertTrue(taskIoDir.listFiles().orEmpty().any {
+            it.isFile && it.name.startsWith("readerJavaExec-pid") && it.extension == "json"
+        }, "Expected per-process JavaExec manifest in $taskIoDir")
 
         val reportFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
         assertTrue(reportFile.isFile, "Expected hermeticity-report.json")

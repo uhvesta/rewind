@@ -273,8 +273,9 @@ class RewindBuildOrchestratorsTest {
                 ).redirectErrorStream(true).start()
                 val runOut = runProc.inputStream.bufferedReader().readText()
                 assertEquals(0, runProc.waitFor(), "Execution failed on $label:\n$runOut")
-                assertTrue(manifestOut.isFile && manifestOut.length() > 0L, "Expected non-empty manifest for $label")
-                val parsed = RewindJson.asObject(RewindJson.parse(manifestOut.readText()))
+                val actualManifest = resolveForkedManifest(probeDir, manifestOut)
+                assertTrue(actualManifest.isFile && actualManifest.length() > 0L, "Expected non-empty manifest for $label")
+                val parsed = RewindJson.asObject(RewindJson.parse(actualManifest.readText()))
                 assertEquals(":probe", RewindJson.asString(parsed["taskPath"]))
                 val readFiles = RewindJson.asStringList(parsed["readFiles"])
                 val expectedNorm = inputFile.toPath().toAbsolutePath().normalize().toString()
@@ -1490,8 +1491,9 @@ class RewindBuildOrchestratorsTest {
         ).redirectErrorStream(true).start()
         val runOut = runProc.inputStream.bufferedReader().readText()
         assertEquals(0, runProc.waitFor(), "ToFileProbe failed:\n$runOut")
-        assertTrue(manifestOut.isFile && manifestOut.length() > 0L, "Expected non-empty manifest")
-        val parsed = RewindJson.asObject(RewindJson.parse(manifestOut.readText()))
+        val actualManifest = resolveForkedManifest(probeDir, manifestOut)
+        assertTrue(actualManifest.isFile && actualManifest.length() > 0L, "Expected non-empty manifest")
+        val parsed = RewindJson.asObject(RewindJson.parse(actualManifest.readText()))
         assertEquals(":toFileProbe", RewindJson.asString(parsed["taskPath"]))
         val readFiles = RewindJson.asStringList(parsed["readFiles"])
         val expectedNorm = inputFile.toPath().toAbsolutePath().normalize().toString()
@@ -1499,6 +1501,17 @@ class RewindBuildOrchestratorsTest {
             readFiles.any { it == expectedNorm || File(it).canonicalFile == inputFile.canonicalFile },
             "Expected $expectedNorm in readFiles: $readFiles"
         )
+    }
+
+    private fun resolveForkedManifest(dir: File, requested: File): File {
+        if (requested.isFile) return requested
+        val prefix = requested.nameWithoutExtension + "-pid"
+        return dir.listFiles { f ->
+            f.isFile &&
+                f.name.startsWith(prefix) &&
+                f.name.endsWith(".json") &&
+                f.name.removePrefix(prefix).removeSuffix(".json").toLongOrNull() != null
+        }.orEmpty().sortedBy { it.name }.singleOrNull() ?: requested
     }
 
     @Test

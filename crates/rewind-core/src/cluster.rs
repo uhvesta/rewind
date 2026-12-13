@@ -105,7 +105,7 @@ fn match_ascii_ci_at(chars: &[char], idx: usize, pat: &str) -> bool {
     true
 }
 
-/// Normalize a stack frame or diagnostic line by stripping `:line`, `@hex`, `0xHEX`,
+/// Normalize a stack frame or diagnostic line by preserving line numbers and stripping `@hex`, `0xHEX`,
 /// and thread/instance numbers so equivalent failures cluster together.
 pub fn normalize_stack_frame(line: &str) -> String {
     let chars: Vec<char> = line.trim().chars().collect();
@@ -134,42 +134,6 @@ pub fn normalize_stack_frame(line: &str) -> String {
                 i += 1;
             }
             continue;
-        }
-
-        // Strip `:line` or `:line:col` (skip `::` module separators).
-        if chars[i] == ':'
-            && (i == 0 || chars[i - 1] != ':')
-            && i + 1 < chars.len()
-            && chars[i + 1].is_ascii_digit()
-        {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j + 1 < chars.len() && chars[j] == ':' && chars[j + 1].is_ascii_digit() {
-                j += 1;
-                while j < chars.len() && chars[j].is_ascii_digit() {
-                    j += 1;
-                }
-            }
-            i = j;
-            continue;
-        }
-
-        // Strip `, line <digits>` or `line <digits>` in Python stack frames.
-        if is_word_boundary_before(&chars, i) && match_ascii_ci_at(&chars, i, "line ") {
-            let mut j = i + 5;
-            while j < chars.len() && chars[j] == ' ' {
-                j += 1;
-            }
-            if j < chars.len() && chars[j].is_ascii_digit() {
-                while j < chars.len() && chars[j].is_ascii_digit() {
-                    j += 1;
-                }
-                out.push_str("line");
-                i = j;
-                continue;
-            }
         }
 
         // Strip `#<digits>` instance numbers (e.g. `Worker#12`).
@@ -545,6 +509,21 @@ pub fn cluster_runs(
     type ClusterKey = (String, Vec<String>, String, bool, Option<String>);
     let mut grouped: BTreeMap<ClusterKey, (Vec<String>, String, Option<bool>)> = BTreeMap::new();
 
+    // Propagate only unambiguous annotations within the same failure site.
+    let mut sites = BTreeMap::new();
+    for rec in records {
+        if let Some(loc) = deciding_locs
+            .get(&rec.run_id)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+        {
+            let key = compute_failure_cluster_key(store, rec, None);
+            sites
+                .entry((&rec.target, key))
+                .or_insert_with(BTreeSet::new)
+                .insert(loc);
+        }
+    }
     for rec in records {
         let outcome = classify_outcome(rec);
         outcome_breakdown.add_outcome(outcome);
@@ -582,11 +561,19 @@ pub fn cluster_runs(
             .map(|f| f.message.clone())
             .unwrap_or_default();
 
-        let (exc, frames, dec_loc) = compute_failure_cluster_key(
-            store,
-            rec,
-            deciding_locs.get(&rec.run_id).map(String::as_str),
-        );
+        let key = compute_failure_cluster_key(store, rec, None);
+        let inherited = sites
+            .get(&(&rec.target, key.clone()))
+            .filter(|v| v.len() == 1)
+            .and_then(|v| v.first().copied());
+        let (exc, frames, fallback) = key;
+        let dec_loc = deciding_locs
+            .get(&rec.run_id)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .or(inherited)
+            .map(str::to_owned)
+            .unwrap_or(fallback);
         let pert_kind = if is_perturbation_induced {
             rec.perturbation_kind.clone()
         } else {
@@ -761,11 +748,11 @@ mod tests {
     }
 
     #[test]
-    fn normalize_stack_frame_strips_lines_hex_and_thread_instance_ids() {
+    fn normalize_stack_frame_keeps_lines_strips_hex_and_thread_instance_ids() {
         let a = normalize_stack_frame("at com.acme.Worker.run(Worker.java:42) [Thread-3 @1a2b3c]");
         let b = normalize_stack_frame("at com.acme.Worker.run(Worker.java:99) [Thread-17 @deadbeef]");
-        assert_eq!(a, b);
-        assert_eq!(a, "at com.acme.Worker.run(Worker.java) [Thread ]");
+        assert_ne!(a, b);
+        assert_eq!(a, "at com.acme.Worker.run(Worker.java:42) [Thread ]");
 
         let py_a = normalize_stack_frame(
             "File \"src/app.py\", line 14, in handle (T2 worker-1 #4 <Obj at 0x7f12ab>)",
@@ -773,8 +760,8 @@ mod tests {
         let py_b = normalize_stack_frame(
             "File \"src/app.py\", line 88, in handle (T9 worker-8 #19 <Obj at 0xdeadc0de>)",
         );
-        assert_eq!(py_a, py_b);
-        assert!(!py_a.contains("14"));
+        assert_ne!(py_a, py_b);
+        assert!(py_a.contains("14"));
         assert!(!py_a.contains("0x7f12ab"));
     }
 
@@ -827,12 +814,13 @@ mod tests {
             RunStatus::Fail,
             Some(FailureInfo {
                 kind: "exception".to_string(),
-                message: "NullPointerException: null ref\nat Foo.run(Foo.java:15) [T3 @def456]".to_string(),
+                message: "NullPointerException: null ref\nat Foo.run(Foo.java:10) [T3 @def456]"
+                    .to_string(),
                 step: Some(2),
                 thread: Some("T0".to_string()),
                 location: Some(LocationInfo {
                     file: "Foo.java".to_string(),
-                    line: Some(15),
+                    line: Some(10),
                     function: Some("run".to_string()),
                 }),
                 deadlock: None,
@@ -847,12 +835,13 @@ mod tests {
             RunStatus::Fail,
             Some(FailureInfo {
                 kind: "exception".to_string(),
-                message: "NullPointerException: null ref\nat Foo.run(Foo.java:22) [T4 @789abc]".to_string(),
+                message: "NullPointerException: null ref\nat Foo.run(Foo.java:10) [T4 @789abc]"
+                    .to_string(),
                 step: Some(2),
                 thread: Some("T0".to_string()),
                 location: Some(LocationInfo {
                     file: "Foo.java".to_string(),
-                    line: Some(22),
+                    line: Some(10),
                     function: Some("run".to_string()),
                 }),
                 deadlock: None,
@@ -889,12 +878,12 @@ mod tests {
             RunStatus::Fail,
             Some(FailureInfo {
                 kind: "assertion".to_string(),
-                message: "AssertionError: bad sum\nat Bar.calc(Bar.java:44)".to_string(),
+                message: "AssertionError: bad sum\nat Bar.calc(Bar.java:40)".to_string(),
                 step: Some(2),
                 thread: Some("T1".to_string()),
                 location: Some(LocationInfo {
                     file: "Bar.java".to_string(),
-                    line: Some(44),
+                    line: Some(40),
                     function: Some("calc".to_string()),
                 }),
                 deadlock: None,
@@ -930,7 +919,7 @@ mod tests {
         );
 
         let mut deciding_locs = BTreeMap::new();
-        for id in ["fail0001", "fail0002", "fail0003"] {
+        for id in ["fail0001"] {
             deciding_locs.insert(id.to_string(), "SiteB.java:20".to_string());
         }
         for id in ["fail0004", "fail0005"] {
@@ -1268,7 +1257,10 @@ mod tests {
 
         let key1 = compute_failure_cluster_key(&store, &r1, None);
         assert_eq!(key1.0, "assertion_error");
-        assert_eq!(key1.1, vec!["Bug.java".to_string(), "Noise.java".to_string()]);
+        assert_eq!(
+            key1.1,
+            vec!["Bug.java:42".to_string(), "Noise.java:10".to_string()]
+        );
 
         // Simulate pruned duplicate with `.cluster_frames.json` fallback.
         let r2_dir = store.resolve_run(&r2.run_id).unwrap().1;

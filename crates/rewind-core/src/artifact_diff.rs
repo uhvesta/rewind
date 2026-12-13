@@ -790,7 +790,7 @@ fn is_archive_bytes_or_ext(path: &Path, bytes: &[u8]) -> bool {
     has_zip_magic(bytes) || has_archive_extension(path)
 }
 
-/// Strip pure timestamp extra fields (Info-ZIP `0x5455` UT and NTFS `0x000A`) so timestamp-only
+/// Strip Unix owner and timestamp extra fields (Info-ZIP `0x5455` UT and NTFS `0x000A`) so timestamp-only
 /// archives are not misclassified as general metadata diffs when timestamps are duplicated in extra data.
 fn strip_timestamp_extra_fields(extra: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -802,7 +802,7 @@ fn strip_timestamp_extra_fields(extra: &[u8]) -> Vec<u8> {
             out.extend_from_slice(&extra[pos..]);
             return out;
         }
-        if tag != 0x5455 && tag != 0x000A {
+        if !matches!(tag, 0x5455 | 0x5855 | 0x7855 | 0x7875 | 0x000A) {
             out.extend_from_slice(&extra[pos..pos + 4 + size]);
         }
         pos += 4 + size;
@@ -2708,5 +2708,15 @@ mod tests {
             report_2.writer_attribution.get("com/acme/Gen.class").map(String::as_str),
             Some(":generateCode")
         );
+    }
+
+    #[test]
+    fn strips_unix_time_and_owner_fields_only() {
+        let mut extra = vec![1, 0, 1, 0, 9];
+        for tag in [0x5855u16, 0x7855, 0x7875, 0x5455, 0x000a] {
+            extra.extend(tag.to_le_bytes());
+            extra.extend([2, 0, 1, 2]);
+        }
+        assert_eq!(strip_timestamp_extra_fields(&extra), [1, 0, 1, 0, 9]);
     }
 }

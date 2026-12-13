@@ -2,6 +2,7 @@
 //! schema types, discovery, deterministic classpath hashing, and environment comparison.
 
 use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -378,9 +379,24 @@ pub fn hash_classpath_entry(path: &Path) -> Result<Option<String>> {
         return Ok(None);
     }
     if path.is_file() {
+        use std::sync::{Mutex, OnceLock};
+        type Key = (PathBuf, u64, SystemTime);
+        static HASHES: OnceLock<Mutex<HashMap<Key, String>>> = OnceLock::new();
+        let cache = HASHES.get_or_init(Default::default);
+        let meta = path.metadata()?;
+        let key = (path.canonicalize()?, meta.len(), meta.modified()?);
+        if let Some(hash) = cache.lock().unwrap().get(&key) {
+            return Ok(Some(hash.clone()));
+        }
         let mut hasher = Sha256::new();
         sha256_file_into(path, &mut hasher)?;
-        return Ok(Some(format!("sha256:{}", hex::encode(hasher.finalize()))));
+        let hash = format!("sha256:{}", hex::encode(hasher.finalize()));
+        let mut hashes = cache.lock().unwrap();
+        if hashes.len() >= 16384 {
+            hashes.clear();
+        }
+        hashes.insert(key, hash.clone());
+        return Ok(Some(hash));
     }
     if path.is_dir() {
         return hash_directory_deterministic(path).map(Some);
@@ -465,8 +481,38 @@ fn parse_java_version_output(text: &str) -> Option<String> {
     None
 }
 
+pub fn release_version(home: &Path) -> Option<String> {
+    let text = fs::read_to_string(home.join("release")).ok()?;
+    ["JAVA_VERSION=", "IMPLEMENTOR_VERSION="]
+        .into_iter()
+        .find_map(|key| {
+            text.lines().find_map(|line| {
+                let value = line.trim().strip_prefix(key)?.trim().trim_matches('"');
+                (!value.is_empty()).then(|| value.to_owned())
+            })
+        })
+}
+
 fn detect_local_jdk_version(capsule: &CapsuleV1) -> Option<String> {
     let java_bin = detect_java_executable(capsule);
+    let resolved = if java_bin == Path::new("java") {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("java"))
+                .find(|p| p.is_file())
+        })
+    } else {
+        Some(java_bin.clone())
+    };
+    if let Some(bin) = resolved.and_then(|p| p.canonicalize().ok()) {
+        if let Some(version) = bin
+            .parent()
+            .and_then(Path::parent)
+            .and_then(release_version)
+        {
+            return Some(version);
+        }
+    }
     let output = Command::new(java_bin).arg("-version").output().ok()?;
     let combined = format!(
         "{}\n{}",
@@ -599,51 +645,53 @@ pub fn compare_capsule_env_with_local(
     let mut classpath_mismatched = Vec::new();
 
     if check_local_classpath {
-        let mut seen: BTreeSet<(String, Option<String>)> = BTreeSet::new();
-        for launch in &capsule.test_launches {
-            for entry in &launch.classpath {
-                let key = (entry.path.clone(), entry.sha256.clone());
-                if !seen.insert(key) {
-                    continue;
-                }
-                classpath_checked += 1;
-
-                let local_hash = if let Some(override_hash) = local.classpath_hashes.get(&entry.path)
-                {
-                    override_hash.clone()
-                } else {
-                    hash_classpath_entry(Path::new(&entry.path)).ok().flatten()
-                };
-
-                match local_hash {
-                    None => {
-                        let recorded_missing = entry
-                            .kind
-                            .as_deref()
-                            .is_some_and(|k| k.eq_ignore_ascii_case("missing"))
-                            || (entry.sha256.as_deref().is_none_or(str::is_empty)
-                                && entry.size_bytes.unwrap_or(0) == 0);
-                        if !recorded_missing {
-                            classpath_missing.push(entry.path.clone());
-                            mismatches.push(format!("classpathMissing: {}", entry.path));
-                        }
+        let mut seen = BTreeSet::new();
+        let entries: Vec<_> = capsule
+            .test_launches
+            .iter()
+            .flat_map(|launch| &launch.classpath)
+            .filter(|entry| seen.insert((&entry.path, &entry.sha256)))
+            .collect();
+        let hashes: Vec<_> = entries
+            .par_iter()
+            .map(|entry| {
+                local
+                    .classpath_hashes
+                    .get(&entry.path)
+                    .cloned()
+                    .unwrap_or_else(|| hash_classpath_entry(Path::new(&entry.path)).ok().flatten())
+            })
+            .collect();
+        for (entry, local_hash) in entries.into_iter().zip(hashes) {
+            classpath_checked += 1;
+            match local_hash {
+                None => {
+                    let recorded_missing = entry
+                        .kind
+                        .as_deref()
+                        .is_some_and(|k| k.eq_ignore_ascii_case("missing"))
+                        || (entry.sha256.as_deref().is_none_or(str::is_empty)
+                            && entry.size_bytes.unwrap_or(0) == 0);
+                    if !recorded_missing {
+                        classpath_missing.push(entry.path.clone());
+                        mismatches.push(format!("classpathMissing: {}", entry.path));
                     }
-                    Some(loc_sha) => {
-                        if let Some(cap_sha) = entry.sha256.as_deref() {
-                            if loc_sha != cap_sha {
-                                classpath_mismatched.push(entry.path.clone());
-                                mismatches.push(format!(
-                                    "classpathHashMismatch: {} (capsule={}, local={})",
-                                    entry.path, cap_sha, loc_sha
-                                ));
-                            }
-                        } else {
+                }
+                Some(loc_sha) => {
+                    if let Some(cap_sha) = entry.sha256.as_deref() {
+                        if loc_sha != cap_sha {
                             classpath_mismatched.push(entry.path.clone());
                             mismatches.push(format!(
-                                "classpathHashMismatch: {} (capsule=missing, local={})",
-                                entry.path, loc_sha
+                                "classpathHashMismatch: {} (capsule={}, local={})",
+                                entry.path, cap_sha, loc_sha
                             ));
                         }
+                    } else {
+                        classpath_mismatched.push(entry.path.clone());
+                        mismatches.push(format!(
+                            "classpathHashMismatch: {} (capsule=missing, local={})",
+                            entry.path, loc_sha
+                        ));
                     }
                 }
             }
@@ -1371,5 +1419,18 @@ mod tests {
         assert!(edges
             .iter()
             .any(|e| e.edge_kind == "executor_handoff" && e.resource.as_deref() == Some("task-7")));
+    }
+
+    #[test]
+    fn release_and_classpath_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("release");
+        fs::write(&file, "IMPLEMENTOR_VERSION=vendor\nJAVA_VERSION=\"21.0.2\"").unwrap();
+        assert_eq!(release_version(dir.path()).as_deref(), Some("21.0.2"));
+        let hash = hash_classpath_entry(&file).unwrap().unwrap();
+        assert_eq!(hash_classpath_entry(&file).unwrap().unwrap(), hash);
+        fs::write(&file, "IMPLEMENTOR_VERSION=17").unwrap();
+        assert_eq!(release_version(dir.path()).as_deref(), Some("17"));
+        assert_ne!(hash_classpath_entry(&file).unwrap().unwrap(), hash);
     }
 }

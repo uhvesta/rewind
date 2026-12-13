@@ -497,6 +497,7 @@ abstract class RewindDiagnoseService :
                 writeCacheExplainReports()
             }
         } finally {
+            RewindDiagnoseConfigLeakAnalyzer.drainJpmsDiagnosticNotes()
             RewindDiagnoseTaskIoObserver.clear()
         }
     }
@@ -628,7 +629,7 @@ abstract class RewindDiagnoseService :
             }
         }
 
-        val configLeakJsonList = if (auditConfigLeaks) {
+        val configLeakJsonList = RewindDiagnoseConfigLeakAnalyzer.drainJpmsDiagnosticNotes().map { it.toJson() } + if (auditConfigLeaks) {
             collectMergedConfigLeakJsonList()
         } else {
             emptyList()
@@ -1026,8 +1027,8 @@ abstract class RewindDiagnoseService :
             }
 
         val currentDepHashes = TreeMap(resolvedDependencyHashes)
-        val mergedRecords = RewindCacheExplainAnalyzer.mergeFingerprints(previousRecords, currentRecords)
-        val mergedDepHashes = RewindCacheExplainAnalyzer.mergeDependencyHashes(previousDepHashes, currentDepHashes)
+        val mergedRecords = RewindCacheExplainAnalyzer.mergeFingerprints(previousRecords, currentRecords, maxEntries = 500)
+        val mergedDepHashes = RewindCacheExplainAnalyzer.mergeDependencyHashes(previousDepHashes, currentDepHashes, maxEntries = 500)
         val gradleVersion = parameters.gradleVersion.orNull?.takeIf { it.isNotBlank() }
         val javaVersion = parameters.javaVersion.orNull?.takeIf { it.isNotBlank() }
 
@@ -1133,12 +1134,19 @@ abstract class RewindDiagnoseService :
             for (ft in failedTasks) {
                 allFailureLines.addAll(collectFailureLines(ft.failures))
             }
-            for (test in failedTests) {
-                test.exceptionClass?.let { allFailureLines.add(it) }
-                test.message?.let { allFailureLines.add(it) }
+            // Test messages are user data. Only a directly thrown VM error is evidence.
+            val daemonTail = collectDaemonLogTail(
+                gradleUserHomeDir, gradleVersion, buildStartTimeMillis, 4000
+            )
+            // A reused daemon also logs earlier builds and JVM flags such as MaxMetaspaceSize.
+            val buildMarker = daemonTail.indexOfLast { it.contains("The daemon has started executing the build") }
+            val daemonLines = daemonTail.drop(buildMarker + 1).filterNot {
+                it.contains("DefaultDaemonContext[") || it.contains("GradleDaemon ") || it.contains("-XX:")
             }
-
-            val joinedFailureText = allFailureLines.joinToString("\n")
+            val joinedFailureText = (allFailureLines + daemonLines)
+                .flatMap { it.lines() }
+                .filterNot { ASSERTION_LINE.containsMatchIn(it) }
+                .joinToString("\n")
             val exitCode = extractCrashExitCode(joinedFailureText)
             val signal = decodeExitSignal(exitCode)
             val hsErrFiles = findRecentHsErrLogs(
@@ -1151,10 +1159,11 @@ abstract class RewindDiagnoseService :
             val isDaemonDisappeared = joinedFailureText.contains("daemon disappeared", ignoreCase = true) ||
                 joinedFailureText.contains("daemon has disappeared", ignoreCase = true) ||
                 joinedFailureText.contains("daemon process was killed", ignoreCase = true)
-            val isOom = joinedFailureText.contains("OutOfMemoryError", ignoreCase = true) ||
+            val isOom = failedTests.any { it.exceptionClass == "java.lang.OutOfMemoryError" } ||
+                joinedFailureText.contains("OutOfMemoryError", ignoreCase = true) ||
                 joinedFailureText.contains("Java heap space", ignoreCase = true) ||
                 joinedFailureText.contains("GC overhead limit exceeded", ignoreCase = true) ||
-                joinedFailureText.contains("Metaspace", ignoreCase = true) ||
+                joinedFailureText.lineSequence().any { it.trim().equals("Metaspace", ignoreCase = true) } ||
                 joinedFailureText.contains("Direct buffer memory", ignoreCase = true)
             val isCompilerCrash = joinedFailureText.contains("An exception has occurred in the compiler", ignoreCase = true) ||
                 joinedFailureText.contains("Internal compiler error", ignoreCase = true) ||
@@ -1190,12 +1199,7 @@ abstract class RewindDiagnoseService :
                 }.getOrNull()
             }
 
-            val stderrTail = collectStderrTail(
-                failureLines = allFailureLines,
-                gradleUserHomeDir = gradleUserHomeDir,
-                gradleVersion = gradleVersion,
-                minModifiedMillis = buildStartTimeMillis - 5000L
-            )
+            val stderrTail = (daemonLines + allFailureLines).filter { it.isNotBlank() }.takeLast(MAX_STDERR_TAIL_LINES)
 
             return CrashDiagnostics(
                 crashKind = crashKind,
@@ -1483,7 +1487,7 @@ abstract class RewindDiagnoseService :
                         }
                     }
                 }
-                return RewindDiagnoseHangAnalyzer.captureLiveThreadDump()
+                // close() runs in the daemon after the test fork has exited.
             }
 
             return null
@@ -1550,23 +1554,19 @@ abstract class RewindDiagnoseService :
                 file.name.endsWith(".log") &&
                 file.lastModified() >= minModifiedMillis
 
-        private fun collectStderrTail(
-            failureLines: List<String>,
-            gradleUserHomeDir: File?,
-            gradleVersion: String?,
-            minModifiedMillis: Long
-        ): List<String> {
-            val nonBlank = failureLines.map { it.trimEnd() }.filter { it.isNotBlank() }
-            if (nonBlank.isNotEmpty()) {
-                return nonBlank.takeLast(MAX_STDERR_TAIL_LINES)
+        private val ASSERTION_LINE = Regex("Assertion(?:Failed)?Error|ComparisonFailure|assertThrows|assertEquals")
+
+        internal fun readTailLines(file: File, maxBytes: Long = 64L * 1024L, maxLines: Int): List<String> =
+            java.io.RandomAccessFile(file, "r").use { input ->
+                val length = input.length()
+                val start = maxOf(0L, length - maxBytes)
+                input.seek(start)
+                val bytes = ByteArray((length - start).toInt())
+                input.readFully(bytes)
+                val text = bytes.toString(Charsets.UTF_8)
+                val complete = if (start == 0L) text else text.substringAfter('\n', "")
+                complete.lines().filter { it.isNotBlank() }.takeLast(maxLines)
             }
-            return collectDaemonLogTail(
-                gradleUserHomeDir = gradleUserHomeDir,
-                gradleVersion = gradleVersion,
-                minModifiedMillis = minModifiedMillis,
-                maxLines = MAX_STDERR_TAIL_LINES
-            )
-        }
 
         private fun collectDaemonLogTail(
             gradleUserHomeDir: File?,
@@ -1594,7 +1594,7 @@ abstract class RewindDiagnoseService :
                 ?: return emptyList()
 
             return runCatching {
-                latestLog.readLines().filter { it.isNotBlank() }.takeLast(maxLines)
+                readTailLines(latestLog, maxLines = maxLines)
             }.getOrDefault(emptyList())
         }
 

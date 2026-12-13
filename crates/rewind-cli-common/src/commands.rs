@@ -270,11 +270,10 @@ pub fn execute_check_with_backend(
         } else {
             ctx.virtual_cpus
         },
-        timezone: if ctx.timezone.is_empty() {
-            DEFAULT_TIMEZONE.to_string()
-        } else {
-            ctx.timezone
-        },
+        timezone: crate::cli::effective_timezone_for_clock_epoch(
+            &ctx.timezone,
+            ctx.perturbations.clock_epoch,
+        ),
         locale: if ctx.locale.is_empty() {
             DEFAULT_LOCALE.to_string()
         } else {
@@ -1823,6 +1822,9 @@ EOF
             executor_descriptors: None,
             queue_delay_max_ms: None,
             fault_specs: Vec::new(),
+            target_kind: Some("pytest".to_string()),
+            preempt_on: Some("line".to_string()),
+            ..PerturbationConfig::default()
         };
         assert_eq!(parent.perturbations, expected_perturbations);
 
@@ -2373,6 +2375,8 @@ EOF
         assert!(p.detect_port_leaks);
         assert!(p.detect_check_then_act);
         assert_eq!(p.clock_epoch, Some(ClockEpoch::Midnight));
+        assert!(p.seed_entropy);
+
         // Opt-in and adversarial flags must remain false/empty.
         assert!(!p.detect_fragile_asserts);
         assert!(!p.shuffle_classpath);
@@ -2386,7 +2390,6 @@ EOF
         assert!(!p.fail_on_unhermetic_fs);
         assert!(!p.detect_subprocess);
         assert!(!p.check_resource_leaks);
-        assert!(!p.seed_entropy);
         assert!(outcome_det.batch.records[0].fault_inject.is_empty());
 
         // Compare inputsHash against baseline without `--all-deterministic`.
@@ -2427,7 +2430,11 @@ EOF
         );
         assert_eq!(
             outcome_all.batch.records[0].perturbations,
-            PerturbationConfig::default()
+            PerturbationConfig {
+                target_kind: Some("pytest".to_string()),
+                preempt_on: Some("line".to_string()),
+                ..PerturbationConfig::default()
+            }
         );
         assert_eq!(
             outcome_all.batch.records[0].inputs_hash,

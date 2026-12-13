@@ -51,7 +51,7 @@ initscript {
     }
 }
 
-if (gradle.parent == null) {
+run {
     fun isProfileOffValue(raw: String?): Boolean {
         val v = raw?.trim() ?: return false
         return v.equals("off", ignoreCase = true) ||

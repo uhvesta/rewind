@@ -13,6 +13,11 @@ import java.util.concurrent.locks.ReentrantLock;
 public class RewindReentrantLock extends ReentrantLock {
     private final boolean fair;
     private final boolean internal;
+    private final boolean transferHb;
+
+    boolean transfersHb() {
+        return transferHb;
+    }
 
     public RewindReentrantLock() {
         this(false, false);
@@ -23,7 +28,12 @@ public class RewindReentrantLock extends ReentrantLock {
     }
 
     RewindReentrantLock(boolean fair, boolean internal) {
+        this(fair, internal, true);
+    }
+
+    RewindReentrantLock(boolean fair, boolean internal, boolean transferHb) {
         super(fair);
+        this.transferHb = transferHb;
         this.fair = fair;
         this.internal = internal;
     }
@@ -219,7 +229,6 @@ public class RewindReentrantLock extends ReentrantLock {
             }
             if (Thread.interrupted()) throw new InterruptedException();
             sched.conditionAwait(this, false, -1L, callerLoc());
-            if (Thread.interrupted()) throw new InterruptedException();
         }
 
         @Override
@@ -229,7 +238,11 @@ public class RewindReentrantLock extends ReentrantLock {
                 fallback.awaitUninterruptibly();
                 return;
             }
-            sched.conditionAwait(this, false, -1L, false, callerLoc());
+            try {
+                sched.conditionAwait(this, false, -1L, false, callerLoc());
+            } catch (InterruptedException impossible) {
+                throw new AssertionError(impossible);
+            }
         }
 
         @Override
@@ -245,7 +258,7 @@ public class RewindReentrantLock extends ReentrantLock {
             }
             long start = sched.nanoTime();
             boolean signaled = sched.conditionAwait(this, true, nanosTimeout, callerLoc());
-            if (Thread.interrupted()) throw new InterruptedException();
+
             if (!signaled) {
                 return 0L;
             }
@@ -261,9 +274,7 @@ public class RewindReentrantLock extends ReentrantLock {
             }
             if (Thread.interrupted()) throw new InterruptedException();
             long ns = unit.toNanos(time);
-            boolean signaled = sched.conditionAwait(this, true, ns, callerLoc());
-            if (Thread.interrupted()) throw new InterruptedException();
-            return signaled;
+            return sched.conditionAwait(this, true, ns, callerLoc());
         }
 
         @Override
@@ -275,9 +286,7 @@ public class RewindReentrantLock extends ReentrantLock {
             if (Thread.interrupted()) throw new InterruptedException();
             long remainingMs = deadline.getTime() - sched.currentTimeMillis();
             long ns = remainingMs <= 0L ? 0L : RewindScheduler.satMul(remainingMs, 1_000_000L);
-            boolean signaled = sched.conditionAwait(this, true, ns, callerLoc());
-            if (Thread.interrupted()) throw new InterruptedException();
-            return signaled;
+            return sched.conditionAwait(this, true, ns, callerLoc());
         }
 
         @Override

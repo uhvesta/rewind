@@ -195,7 +195,7 @@ public final class RewindAgent {
             RewindClassTransformer transformer = new RewindClassTransformer(
                     foreignAgentLocations, agentExcludeArg, agentIncludeArg);
             transformer.warmUp();
-            inst.addTransformer(transformer, false);
+            inst.addTransformer(RewindJava9ModuleSupport.wrapTransformer(transformer, inst), false);
         } catch (Throwable t) {
             recordBootstrapConflict(
                     "agent_conflict",

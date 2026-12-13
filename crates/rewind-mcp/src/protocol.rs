@@ -254,6 +254,12 @@ mod tests {
                 "rewind_prove",
                 "rewind_why_no_repro",
                 "rewind_repro",
+                "rewind_why_failed",
+                "rewind_audit_classpath",
+                "rewind_verify_cache",
+                "rewind_verify_inputs",
+                "rewind_triage",
+                "rewind_bisect_order",
             ]
         );
         for t in tools {

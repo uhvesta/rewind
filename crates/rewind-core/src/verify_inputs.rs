@@ -398,6 +398,7 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
         .and_then(|v| v.as_array())
         .with_context(|| format!("missing 'tasks' array in '{}'", path.display()))?;
 
+    let shared_hashes = parse_string_map(root.get("dependencyHashes"));
     let mut by_task = BTreeMap::new();
     for item in tasks_arr {
         let Some(obj) = item.as_object() else {
@@ -418,7 +419,11 @@ fn parse_fingerprints_or_manifest(path: &Path) -> Result<BTreeMap<String, Parsed
                 .to_string(),
             input_properties: parse_string_map(obj.get("inputProperties")),
             input_files: parse_input_files_value(obj.get("inputFiles")),
-            dependency_hashes: parse_string_map(obj.get("dependencyHashes")),
+            dependency_hashes: {
+                let mut hashes = shared_hashes.clone();
+                hashes.extend(parse_string_map(obj.get("dependencyHashes")));
+                hashes
+            },
             absolute_path_leaks: parse_leaks(obj.get("absolutePathLeaks")),
         };
         by_task.insert(task_path.to_string(), parsed);
@@ -491,10 +496,6 @@ fn is_scaffolding_filename(name: &str) -> bool {
     )
 }
 
-fn should_prune_scaffolding_walk(name: &str) -> bool {
-    matches!(name, ".git" | ".gradle" | "build" | "target") || name.starts_with(".rewind")
-}
-
 fn populate_scaffolding_symlinks(
     project_dir: &Path,
     sandbox_dir: &Path,
@@ -508,8 +509,11 @@ fn populate_scaffolding_symlinks(
             if e.depth() == 0 {
                 return true;
             }
-            let name = e.file_name().to_string_lossy();
-            !should_prune_scaffolding_walk(&name)
+            !crate::verify_cache::should_skip_copy_entry(
+                project_dir,
+                e.path(),
+                e.file_type().is_dir(),
+            )
         });
 
     for entry in walker {
@@ -670,13 +674,46 @@ fn build_seatbelt_profile(
         "(allow file-read* (subpath \"{}\"))\n",
         escape_seatbelt_path(sandbox_dir)
     ));
+    let mut ancestors = BTreeSet::new();
     for p in allowlisted_real_paths {
+        let filter = if p.is_dir() { "subpath" } else { "literal" };
         profile.push_str(&format!(
-            "(allow file-read* (literal \"{}\"))\n",
+            "(allow file-read* ({filter} \"{}\"))\n",
             escape_seatbelt_path(p)
+        ));
+        ancestors.extend(p.ancestors().skip(1));
+    }
+    ancestors.extend(sandbox_dir.ancestors().skip(1));
+    for dir in ancestors {
+        profile.push_str(&format!(
+            "(allow file-read-metadata (literal \"{}\"))\n",
+            escape_seatbelt_path(dir)
         ));
     }
     profile
+}
+
+fn bwrap_command(
+    project: &Path,
+    work: &Path,
+    gradle_home: &Path,
+    inputs: &BTreeSet<PathBuf>,
+) -> Command {
+    let mut cmd = Command::new("bwrap");
+    cmd.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
+    // Mask the checkout after mounting /tmp, including checkouts under /tmp.
+    cmd.args(["--bind", "/tmp", "/tmp"]);
+    cmd.arg("--tmpfs").arg(project);
+    // The writable sandbox contains all root and subproject build directories.
+    for dir in [work, gradle_home] {
+        cmd.arg("--bind").arg(dir).arg(dir);
+    }
+    for path in inputs {
+        if path.starts_with(project) && (path.is_file() || path.is_dir()) {
+            cmd.arg("--ro-bind").arg(path).arg(path);
+        }
+    }
+    cmd
 }
 
 fn run_sandboxed_gradlew(
@@ -705,15 +742,19 @@ fn run_sandboxed_gradlew(
                 .context("failed to execute gradlew under sandbox-exec")?
         }
         SandboxMode::Bwrap => {
-            let mut cmd = Command::new("bwrap");
-            cmd.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
-            cmd.arg("--tmpfs").arg(canonical_project);
-            cmd.arg("--bind").arg(&inv.work_dir).arg(&inv.work_dir);
-            for p in allowlisted_real_paths {
-                if p.starts_with(canonical_project) && p.is_file() {
-                    cmd.arg("--ro-bind").arg(p).arg(p);
-                }
-            }
+            let home = std::env::var_os("GRADLE_USER_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".gradle")))
+                .context("bwrap needs GRADLE_USER_HOME or HOME")?;
+            let home = inv.work_dir.join(home);
+            fs::create_dir_all(&home)?;
+            let mut cmd = bwrap_command(
+                canonical_project,
+                &inv.work_dir,
+                &home.canonicalize()?,
+                allowlisted_real_paths,
+            );
             cmd.arg(&gradlew).args(&inv.args).current_dir(&inv.work_dir);
             cmd.output().context("failed to execute gradlew under bwrap")?
         }
@@ -1724,6 +1765,15 @@ pub fn suggest_task_annotations(
     })
 }
 
+fn is_dependency_finding(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.values().filter_map(Value::as_str).any(|value| {
+        matches!(
+            value,
+            "dynamic_dependency_version" | "maven_local_repository" | "maven_local"
+        ) || value.contains("mavenLocal()")
+    })
+}
+
 fn collect_hermeticity_suggestions(
     herm_path: &Path,
     seen: &mut BTreeSet<(String, String, String, String)>,
@@ -1737,7 +1787,12 @@ fn collect_hermeticity_suggestions(
     // 1. Undeclared inputs -> @InputFiles / @PathSensitive(RELATIVE)
     if let Some(arr) = val.get("undeclaredInputs").and_then(|v| v.as_array()) {
         for item in arr {
-            let Some(obj) = item.as_object() else { continue };
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            if is_dependency_finding(obj) {
+                continue;
+            }
             let task_path = obj
                 .get("taskPath")
                 .and_then(|v| v.as_str())
@@ -1829,7 +1884,9 @@ fn collect_hermeticity_suggestions(
                 .and_then(|v| v.as_str())
                 .unwrap_or(":taskB")
                 .to_string();
-            let short_a = task_short_name(&task_a);
+            if task_a.trim_start_matches(':') == task_b.trim_start_matches(':') {
+                continue;
+            }
             let short_b = task_short_name(&task_b);
             let key = (
                 task_b.clone(),
@@ -1844,10 +1901,10 @@ fn collect_hermeticity_suggestions(
                     annotation: "mustRunAfter".to_string(),
                     reason: format!("Tasks '{task_a}' and '{task_b}' share an overlapping output directory."),
                     kotlin_snippet: format!(
-                        "tasks.named(\"{short_b}\") {{\n    mustRunAfter(tasks.named(\"{short_a}\"))\n    outputs.dir(layout.buildDirectory.dir(\"outputs/{short_b}\"))\n}}"
+                        "tasks.named(\"{short_b}\") {{\n    mustRunAfter(\"{task_a}\")\n    outputs.dir(layout.buildDirectory.dir(\"outputs/{short_b}\"))\n}}"
                     ),
                     groovy_snippet: format!(
-                        "tasks.named('{short_b}') {{\n    mustRunAfter tasks.named('{short_a}')\n    outputs.dir(layout.buildDirectory.dir('outputs/{short_b}'))\n}}"
+                        "tasks.named('{short_b}') {{\n    mustRunAfter '{task_a}'\n    outputs.dir(layout.buildDirectory.dir('outputs/{short_b}'))\n}}"
                     ),
                 });
             }
@@ -1872,7 +1929,9 @@ fn collect_hermeticity_suggestions(
                 .and_then(|v| v.as_str())
                 .unwrap_or(":second")
                 .to_string();
-            let short_earlier = task_short_name(&earlier);
+            if earlier.trim_start_matches(':') == later.trim_start_matches(':') {
+                continue;
+            }
             let short_later = task_short_name(&later);
             let key = (
                 later.clone(),
@@ -1892,7 +1951,7 @@ fn collect_hermeticity_suggestions(
                         "tasks.named(\"{short_later}\") {{ mustRunAfter(\"{earlier}\") }}"
                     ),
                     groovy_snippet: format!(
-                        "tasks.named('{short_later}') {{ mustRunAfter '{short_earlier}' }}"
+                        "tasks.named('{short_later}') {{ mustRunAfter '{earlier}' }}"
                     ),
                 });
             }
@@ -1940,7 +1999,12 @@ fn collect_hermeticity_suggestions(
     for field in ["configLeaks", "configIoFindings"] {
         if let Some(arr) = val.get(field).and_then(|v| v.as_array()) {
             for item in arr {
-                let Some(obj) = item.as_object() else { continue };
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                if is_dependency_finding(obj) {
+                    continue;
+                }
                 let task_path = obj
                     .get("taskPath")
                     .and_then(|v| v.as_str())
@@ -2498,5 +2562,87 @@ mod tests {
             report.missing_inputs[0].missing_path,
             "src/main/resources/undeclared.txt"
         );
+    }
+
+    #[test]
+    fn sandbox_rules_allow_directories_and_writable_gradle_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_test_project(root);
+        let dir = root.join("src/main/resources");
+        let file = root.join("build.gradle");
+        let inputs = BTreeSet::from([dir.clone(), file.clone()]);
+        let work = Path::new("/sandbox");
+        let profile = build_seatbelt_profile(root, work, &inputs);
+        assert!(profile.contains(&format!(
+            "(allow file-read* (subpath \"{}\"))",
+            dir.display()
+        )));
+        assert!(profile.contains(&format!(
+            "(allow file-read* (literal \"{}\"))",
+            file.display()
+        )));
+        for ancestor in dir.ancestors().skip(1) {
+            assert!(profile.contains(&format!(
+                "(allow file-read-metadata (literal \"{}\"))",
+                ancestor.display()
+            )));
+        }
+        let cmd = bwrap_command(root, work, Path::new("/cache"), &inputs);
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(&args[..3], ["--ro-bind", "/", "/"]);
+        for path in ["/tmp", "/sandbox", "/cache"] {
+            assert!(args.windows(3).any(|a| a == ["--bind", path, path]));
+        }
+        for path in &inputs {
+            let p = path.to_str().unwrap();
+            assert!(args.windows(3).any(|a| a == ["--ro-bind", p, p]));
+        }
+    }
+
+    #[test]
+    fn scaffolding_keeps_buildsrc_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        for file in [
+            "buildSrc/src/main/java/com/acme/build/Foo.java",
+            "buildSrc/src/main/kotlin/com/acme/target/Foo.kt",
+            "buildSrc/build.gradle",
+            "buildSrc/build/stale",
+        ] {
+            let path = tmp.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let mut paths = BTreeSet::new();
+        populate_scaffolding_symlinks(tmp.path(), out.path(), &mut paths, &mut BTreeSet::new())
+            .unwrap();
+        assert_eq!(paths.len(), 3);
+        assert!(!paths.contains("buildSrc/build/stale"));
+    }
+
+    #[test]
+    fn merges_shared_hashes_and_skips_invalid_advice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fp = tmp.path().join("fp.json");
+        fs::write(&fp, r#"{"dependencyHashes":{"a":"1"},"tasks":[{"taskPath":":x","dependencyHashes":{"b":"2"}}]}"#).unwrap();
+        let tasks = parse_fingerprints_or_manifest(&fp).unwrap();
+        assert_eq!(tasks[":x"].dependency_hashes["a"], "1");
+        assert_eq!(tasks[":x"].dependency_hashes["b"], "2");
+        let herm = tmp.path().join("herm.json");
+        fs::write(&herm, r#"{
+            "taskOverlaps":[{"taskA":":x","taskB":"x"},{"taskA":":a:x","taskB":":b:x"}],
+            "orderDependentFailures":{"conflictingTaskPairs":[{"earlierInPass":":x","laterInPass":":x"}]},
+            "undeclaredInputs":[{"inputPath":"mavenLocal()"}],
+            "configLeaks":[{"kind":"maven_local_repository"},{"kind":"dynamic_dependency_version"}]
+        }"#).unwrap();
+        let report = suggest_task_annotations(tmp.path(), Some(&herm), Some(&fp)).unwrap();
+        assert_eq!(report.suggestions.len(), 1);
+        assert!(report.suggestions[0]
+            .kotlin_snippet
+            .contains("mustRunAfter(\":a:x\")"));
+        assert!(report.suggestions[0]
+            .groovy_snippet
+            .contains("mustRunAfter ':a:x'"));
     }
 }

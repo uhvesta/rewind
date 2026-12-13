@@ -15,6 +15,25 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * so reader/writer contention and timed tryLock execute deterministically under RewindScheduler.
  */
 public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
+    private final String resourceBaseId = "rwlock@" + Integer.toHexString(System.identityHashCode(this));
+    private long[] writeReleaseHb;
+    private long[] readReleaseHb;
+
+    private void acquiredWrite() {
+        RewindScheduler.mergeHbClock(writeReleaseHb);
+        RewindScheduler.mergeHbClock(readReleaseHb);
+        RewindScheduler.recordHeldResourceAcquired(resourceBaseId + ":W");
+    }
+
+    private void releasedWrite() {
+        writeReleaseHb = RewindScheduler.snapshotAndBumpHbClock();
+        RewindScheduler.recordHeldResourceReleased(resourceBaseId + ":W");
+    }
+
+    private String readResource() {
+        return resourceBaseId + ":R#" + RewindScheduler.currentThreadId();
+    }
+
     private final RewindReentrantLock lock;
     private final Condition readCond;
     private final Condition writeCond;
@@ -35,7 +54,7 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
 
     public RewindReentrantReadWriteLock(boolean fair) {
         super(fair);
-        this.lock = new RewindReentrantLock(fair, true);
+        this.lock = new RewindReentrantLock(fair, true, false);
         this.readCond = this.lock.newCondition();
         this.writeCond = this.lock.newCondition();
         this.readerLock = new RewindReadLock(this);
@@ -67,13 +86,18 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
     }
 
     private void grantReadLocked(Thread me) {
-        readHolds.put(me, readHolds.getOrDefault(me, 0) + 1);
+        int count = readHolds.getOrDefault(me, 0);
+        if (count == 0) {
+            RewindScheduler.mergeHbClock(writeReleaseHb);
+            RewindScheduler.recordHeldResourceAcquired(readResource());
+        }
+        readHolds.put(me, count + 1);
         totalReadHolds++;
     }
 
     private void grantWriteLocked(Thread me) {
         writeOwner = me;
-        writeHolds++;
+        if (++writeHolds == 1) acquiredWrite();
     }
 
     private void signalAfterWriteReleaseLocked() {
@@ -342,6 +366,9 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
                 }
                 if (myReads == 1) {
                     readHolds.remove(me);
+                    readReleaseHb = RewindScheduler.mergeClockArrays(
+                            readReleaseHb, RewindScheduler.snapshotAndBumpHbClock());
+                    RewindScheduler.recordHeldResourceReleased(readResource());
                 } else {
                     readHolds.put(me, myReads - 1);
                 }
@@ -474,6 +501,7 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
                 }
                 writeHolds--;
                 if (writeHolds == 0) {
+                    releasedWrite();
                     writeOwner = null;
                     signalAfterWriteReleaseLocked();
                 }
@@ -513,6 +541,7 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
                 throw new IllegalMonitorStateException();
             }
             int savedHolds = writeHolds;
+            releasedWrite();
             writeHolds = 0;
             writeOwner = null;
             signalAfterWriteReleaseLocked();
@@ -532,6 +561,7 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
             }
             writeOwner = me;
             writeHolds = savedHolds;
+            acquiredWrite();
         }
 
         @Override

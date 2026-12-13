@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import importlib
-import importlib.util
 import json
 import os
+import select
 import signal
 import sys
 import threading
+from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Any, Sequence, TextIO
+from typing import Any, Iterator, Sequence, TextIO
 
 from . import _orig
 from .patch import install_patches, is_patched, uninstall_patches
@@ -37,7 +39,7 @@ try:
 except ImportError:
     def terminate_tracked_child_processes() -> int:
         return 0
-from .worker import execute_worker_config
+from .worker import _load_module_from_path, _split_nodeid, execute_worker_config
 
 
 def _has_background_threads() -> bool:
@@ -81,19 +83,14 @@ def _preimport_target_hints(target_hints: Sequence[str], project_root: Path) -> 
         hint = str(raw_hint).strip()
         if not hint:
             continue
-        file_part = hint.split("::", 1)[0].strip()
+        file_part = _split_nodeid(hint)[0].strip()
         if not file_part:
             continue
         try:
             cand = Path(file_part)
             resolved = cand.resolve() if cand.is_absolute() else (project_root / cand).resolve()
             if resolved.is_file() and resolved.suffix == ".py":
-                mod_name = f"_rewind_hint_{resolved.stem}"
-                spec = importlib.util.spec_from_file_location(mod_name, str(resolved))
-                if spec is not None and spec.loader is not None:
-                    module = importlib.util.module_from_spec(spec)
-                    sys.modules[mod_name] = module
-                    spec.loader.exec_module(module)
+                _load_module_from_path(resolved, project_root)
                 continue
             if "::" not in hint and os.sep not in file_part and "/" not in file_part:
                 importlib.import_module(file_part)
@@ -239,6 +236,9 @@ def _redirect_child_fds(run_dir: Path) -> None:
     sys.stdin = os.fdopen(0, "r", encoding="utf-8", closefd=False)
     sys.stdout = os.fdopen(1, "w", encoding="utf-8", closefd=False)
     sys.stderr = os.fdopen(2, "w", encoding="utf-8", closefd=False)
+    sys.__stdin__ = sys.stdin
+    sys.__stdout__ = sys.stdout
+    sys.__stderr__ = sys.stderr
 
 
 def _apply_extra_env_to_cfg(cfg: WorkerConfig, cfg_path: Path | None, extra_env: dict[str, str]) -> WorkerConfig:
@@ -288,12 +288,14 @@ def _execute_forked(
             eff_cfg = _apply_extra_env_to_cfg(cfg, cfg_path, extra_env)
             if hasattr(threading, "_active_limbo_lock"):
                 threading._active_limbo_lock = _orig.orig_RLock()  # type: ignore[attr-defined]
+            child_wall_ms = resolve_wall_timeout_ms(default_ms=120_000)
             child_pw = ProcessWatchdog(
                 parent_pids=tuple(
                     p for p in (resolve_parent_pid(), _orig.orig_os_getppid()) if p and p > 0
                 ),
-                wall_timeout_ms=resolve_wall_timeout_ms(default_ms=120_000),
+                wall_timeout_ms=child_wall_ms,
                 watch_stdin=False,
+                wall_grace_ms=2000 if child_wall_ms >= 5000 else 0,
             )
             set_active_process_watchdog(child_pw)
             install_patches(
@@ -451,6 +453,46 @@ def _execute_subprocess(
     return _build_run_response("subprocess_fallback", cfg, proc.pid, result_dict)
 
 
+def _rpc_lines(stream: TextIO, parent_pids: Sequence[int], initial_ppid: int | None) -> Iterator[str]:
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        yield from iter(stream.readline, "")
+        return
+
+    # TextIOWrapper.readline can buffer a second request, hiding it from select.
+    pending = bytearray()
+    while True:
+        try:
+            ready, _, _ = select.select([fd], [], [], 0.25)
+        except InterruptedError:
+            continue
+        except (OSError, ValueError):
+            return
+        if not ready:
+            if initial_ppid is not None and _orig.orig_os_getppid() != initial_ppid:
+                return
+            for pid in parent_pids:
+                try:
+                    _orig.orig_os_kill(pid, 0)
+                except ProcessLookupError:
+                    return
+                except PermissionError:
+                    pass
+            continue
+        chunk = _orig.orig_os_read(fd, 65536)
+        lines = chunk.split(b"\n")
+        pending.extend(lines[0])
+        if len(lines) > 1 or not chunk:
+            yield pending.decode("utf-8")
+            pending.clear()
+            for line in lines[1:-1]:
+                yield line.decode("utf-8")
+            pending.extend(lines[-1])
+        if not chunk:
+            return
+
+
 def serve(
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
@@ -458,6 +500,8 @@ def serve(
     target_hints: Sequence[str] = (),
     project_root: str | Path | None = None,
     allow_fork: bool = True,
+    parent_pids: Sequence[int] = (),
+    initial_ppid: int | None = None,
 ) -> int:
     """Run newline-delimited JSON RPC fork server loop on stdin/stdout."""
     in_stream = stdin if stdin is not None else sys.stdin
@@ -466,19 +510,22 @@ def serve(
     ensure_supported_python()
     initial_patched = is_patched()
     install_patches()
+    frozen = False
 
     try:
         resolved_root = (Path(project_root) if project_root else Path.cwd()).resolve()
         if str(resolved_root) not in sys.path:
             sys.path.insert(0, str(resolved_root))
-        _preimport_target_hints(target_hints, resolved_root)
+        with redirect_stdout(sys.stderr):
+            _preimport_target_hints(target_hints, resolved_root)
         if allow_fork:
             uninstall_patches()
+            if hasattr(gc, "freeze"):
+                gc.collect()
+                gc.freeze()
+                frozen = True
 
-        while True:
-            raw_line = in_stream.readline()
-            if not raw_line:
-                return 0
+        for raw_line in _rpc_lines(in_stream, parent_pids, initial_ppid):
             line = raw_line.strip()
             if not line:
                 continue
@@ -539,7 +586,10 @@ def serve(
                 continue
 
             _write_json_line(out_stream, resp)
+        return 0
     finally:
+        if frozen and hasattr(gc, "unfreeze"):
+            gc.unfreeze()
         if initial_patched:
             if not is_patched():
                 install_patches()
@@ -568,23 +618,18 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         help="Disable os.fork() and use in-process or subprocess fallback.",
     )
+    parser.add_argument("--skip-target-import", action="store_true",
+                        help="Leave script execution to the child worker.")
     args = parser.parse_args(argv)
-    ppid = resolve_parent_pid(fallback_ppid=_orig.orig_os_getppid())
-    pw = ProcessWatchdog(
+    initial_ppid = _orig.orig_os_getppid()
+    ppid = resolve_parent_pid(fallback_ppid=initial_ppid)
+    return serve(
+        target_hints=() if args.skip_target_import else args.target_hints,
+        project_root=args.project_root,
+        allow_fork=not args.no_fork,
         parent_pids=(ppid,) if ppid is not None else (),
-        wall_timeout_ms=0,
-        watch_stdin=False,
+        initial_ppid=initial_ppid,
     )
-    set_active_process_watchdog(pw)
-    try:
-        return serve(
-            target_hints=args.target_hints,
-            project_root=args.project_root,
-            allow_fork=not args.no_fork,
-        )
-    finally:
-        pw.stop()
-        set_active_process_watchdog(None)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,75 @@ initscript {
     }
 }
 
+// The standalone fallback has no plugin classes on its classpath. Package only
+// this JDK-only entry point so every fork leases a range before the agent starts.
+class RewindPortAction : org.gradle.api.Action<org.gradle.api.Task> {
+    object Worker {
+        private var lease: java.nio.channels.FileLock? = null
+
+        @JvmStatic
+        fun premain(options: String?) {
+            val base = Integer.getInteger("rewind.portIsolationBase", 20000).toInt()
+            val stride = Integer.getInteger("rewind.portIsolationStride", 1000).toInt()
+            if (base !in 1..65535 || stride !in 1..(65536 - base)) {
+                throw IllegalArgumentException("Invalid Rewind port isolation base or stride")
+            }
+            val file = File(System.getProperty("java.io.tmpdir"), "rewind-port-ranges.lock")
+            val channel = java.io.RandomAccessFile(file, "rw").channel
+            var start = base
+            while (start <= 65536 - stride) {
+                lease = channel.tryLock(start.toLong(), stride.toLong(), false)
+                if (lease != null) {
+                    System.setProperty("rewind.portRangeStart", start.toString())
+                    System.setProperty("rewind.portRangeEnd", (start + stride - 1).toString())
+                    return
+                }
+                start += stride
+            }
+            throw IllegalStateException("No free Rewind worker port range")
+        }
+    }
+
+    override fun execute(task: org.gradle.api.Task) {
+        val test = task as org.gradle.api.tasks.testing.Test
+        val jar = File(test.temporaryDir, "rewind-port-setup.jar")
+        val type = Worker::class.java
+        val manifest = java.util.jar.Manifest().apply {
+            mainAttributes.putValue("Manifest-Version", "1.0")
+            mainAttributes.putValue("Premain-Class", type.name)
+        }
+        java.util.jar.JarOutputStream(jar.outputStream(), manifest).use { out ->
+            val name = type.name.replace('.', '/') + ".class"
+            out.putNextEntry(java.util.jar.JarEntry(name))
+            requireNotNull(type.classLoader.getResourceAsStream(name)).use { it.copyTo(out) }
+        }
+        test.jvmArgs = listOf("-javaagent:${jar.absolutePath}") + test.jvmArgs.orEmpty()
+    }
+}
+
+class RewindSeedAction(private val seed: String) : org.gradle.api.Action<org.gradle.api.Task> {
+    override fun execute(task: org.gradle.api.Task) {
+        val testTask = task as org.gradle.api.tasks.testing.Test
+        testTask.addTestListener(object : org.gradle.api.tasks.testing.TestListener {
+            override fun beforeSuite(suite: org.gradle.api.tasks.testing.TestDescriptor) {}
+            override fun beforeTest(testDescriptor: org.gradle.api.tasks.testing.TestDescriptor) {}
+            override fun afterSuite(suite: org.gradle.api.tasks.testing.TestDescriptor, result: org.gradle.api.tasks.testing.TestResult) {
+                if (suite.parent == null) testTask.removeTestListener(this)
+            }
+            override fun afterTest(testDescriptor: org.gradle.api.tasks.testing.TestDescriptor, result: org.gradle.api.tasks.testing.TestResult) {
+                if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
+                    val cls = testDescriptor.className
+                    val method = testDescriptor.name.substringBefore('(').trim()
+                    val target = if (!cls.isNullOrBlank() && method.isNotBlank()) "$cls.$method" else (cls ?: testDescriptor.name)
+                    testTask.logger.lifecycle(
+                        "[rewind] Reproduce with: ./gradlew ${testTask.path} --tests $target -Prewind.enabled=true -Prewind.seed=$seed"
+                    )
+                }
+            }
+        })
+    }
+}
+
 val initScriptLoader = initscript.classLoader
 @Suppress("UNCHECKED_CAST")
 val rewindPluginClass: Class<out org.gradle.api.Plugin<*>>? = runCatching {
@@ -36,22 +105,20 @@ val rewindPluginClass: Class<out org.gradle.api.Plugin<*>>? = runCatching {
         .asSubclass(org.gradle.api.Plugin::class.java) as Class<out org.gradle.api.Plugin<*>>
 }.getOrNull()
 
-if (gradle.parent == null) {
+run {
     gradle.beforeProject {
         if (rewindPluginClass != null) {
-            if (path == ":") {
-                if (!plugins.hasPlugin(rewindPluginClass)) {
-                    plugins.apply(rewindPluginClass)
-                }
-            } else {
-                val applyRewind = org.gradle.api.Action<org.gradle.api.plugins.AppliedPlugin> {
-                    if (!plugins.hasPlugin(rewindPluginClass)) {
-                        plugins.apply(rewindPluginClass)
-                    }
-                }
-                pluginManager.withPlugin("java", applyRewind)
-                pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform", applyRewind)
-            }
+            // Nested build logic also needs failure recording. Avoid adding the
+            // verification DSL to convention builds unless active mode is requested.
+            val profileOnly = gradle.parent != null &&
+                providers.gradleProperty("rewind.enabled").orNull?.toBoolean() != true &&
+                gradle.startParameter.systemPropertiesArgs["rewind.enabled"]?.toBoolean() != true &&
+                gradle.startParameter.taskNames.none { it.substringAfterLast(':').startsWith("rewind") }
+            val plugin = if (profileOnly) {
+                Class.forName("dev.rewind.gradle.RewindProfilePlugin", true, initScriptLoader)
+                    .asSubclass(org.gradle.api.Plugin::class.java)
+            } else rewindPluginClass
+            if (!plugins.hasPlugin(plugin)) plugins.apply(plugin)
         } else {
             var fallbackConfigured = false
             val applyFallback = org.gradle.api.Action<org.gradle.api.plugins.AppliedPlugin> {
@@ -207,21 +274,7 @@ if (gradle.parent == null) {
                                 }
                             }
                             if (autoSeed) {
-                                addTestListener(object : org.gradle.api.tasks.testing.TestListener {
-                                    override fun beforeSuite(suite: org.gradle.api.tasks.testing.TestDescriptor) {}
-                                    override fun beforeTest(testDescriptor: org.gradle.api.tasks.testing.TestDescriptor) {}
-                                    override fun afterSuite(suite: org.gradle.api.tasks.testing.TestDescriptor, result: org.gradle.api.tasks.testing.TestResult) {}
-                                    override fun afterTest(testDescriptor: org.gradle.api.tasks.testing.TestDescriptor, result: org.gradle.api.tasks.testing.TestResult) {
-                                        if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
-                                            val cls = testDescriptor.className
-                                            val method = testDescriptor.name.substringBefore('(').trim()
-                                            val target = if (!cls.isNullOrBlank() && method.isNotBlank()) "$cls.$method" else (cls ?: testDescriptor.name)
-                                            testTask.logger.lifecycle(
-                                                "[rewind] Reproduce with: ./gradlew ${testTask.path} --tests $target -Prewind.enabled=true -Prewind.seed=$seed"
-                                            )
-                                        }
-                                    }
-                                })
+                                doFirst(RewindSeedAction(seed))
                             }
                         }
                         afterEvaluate {
@@ -249,6 +302,9 @@ if (gradle.parent == null) {
                     val auditConfigIoFallback = parseStrictBool(providers.gradleProperty("rewind.auditConfigIo").orNull) == true
                     val offlineTrapFallback = parseStrictBool(providers.gradleProperty("rewind.offlineTrap").orNull) == true
                     val fallbackBoolProps = listOf(
+                        "rewind.portIsolation",
+                        "rewind.portIsolationBase",
+                        "rewind.portIsolationStride",
                         "rewind.collectionShuffle",
                         "rewind.checkStaticMutation",
                         "rewind.detectPortLeaks",
@@ -256,7 +312,8 @@ if (gradle.parent == null) {
                         "rewind.detectFragileAsserts",
                         "rewind.shuffleClasspath"
                     ).mapNotNull { propName ->
-                        providers.gradleProperty(propName).orNull?.trim()?.takeIf { it.isNotEmpty() }?.let { propName to it }
+                        (providers.gradleProperty(propName).orNull ?: gradle.startParameter.systemPropertiesArgs[propName])
+                            ?.trim()?.takeIf { it.isNotEmpty() }?.let { propName to it }
                     }
 
                     afterEvaluate {
@@ -270,6 +327,9 @@ if (gradle.parent == null) {
                             }
                             for ((propName, propVal) in fallbackBoolProps) {
                                 appendPropIfAbsent(tTask, propName, propVal)
+                            }
+                            if (tTask.systemProperties["rewind.portIsolation"].toString().toBoolean()) {
+                                doFirst(RewindPortAction())
                             }
                             if (traceTaskIoFallback) {
                                 appendPropIfAbsent(tTask, "rewind.traceTaskIo", "true")
@@ -352,6 +412,9 @@ if (gradle.parent == null) {
                     }
                 }
             }
+            pluginManager.withPlugin("java-base", applyFallback)
+            pluginManager.withPlugin("com.android.application", applyFallback)
+            pluginManager.withPlugin("com.android.library", applyFallback)
             pluginManager.withPlugin("java", applyFallback)
             pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform", applyFallback)
 
@@ -584,7 +647,9 @@ if (gradle.parent == null) {
                             "compileKotlinWatchos", "compileTestKotlinWatchos",
                             "compileKotlinMingw", "compileTestKotlinMingw",
                             "compileKotlinLinux", "compileTestKotlinLinux",
-                            "kotlin", "js", "wasm", "ios", "macos", "tvos", "watchos",
+                            "kotlinNodeJs", "kotlinYarn", "kotlinWasm", "kotlinNative", "kotlinNpm",
+                            "kotlinStoreYarnLock", "kotlinUpgradeYarnLock", "kotlinRestoreYarnLock",
+                            "js", "wasm", "ios", "macos", "tvos", "watchos",
                             "linux", "mingw", "native", "link", "cinterop", "embedAndSign", "pod"
                         )
                         val excludedNames = setOf(

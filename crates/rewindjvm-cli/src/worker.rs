@@ -67,14 +67,66 @@ pub struct JvmWorker {
     pub agent_jar: PathBuf,
     pub classpath: String,
     pub jvm_args: Vec<String>,
+    pub environment: Vec<(String, String)>,
     pub junit_mode: bool,
     pub work_dir: PathBuf,
 }
 
-fn env_is_truthy(name: &str) -> bool {
-    env::var(name)
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
+/// Keep the classpath one quoted token even for spaces, quotes and Windows paths.
+pub fn classpath_args(cp: &str, run_dir: &Path) -> Result<Vec<String>> {
+    if cp.len() <= 8192 && env::split_paths(cp).take(33).count() <= 32 {
+        return Ok(vec!["-cp".into(), cp.into()]);
+    }
+    let dir = if run_dir.as_os_str().is_empty() {
+        env::temp_dir()
+    } else {
+        run_dir.to_owned()
+    };
+    std::fs::create_dir_all(&dir)?;
+    let name = format!(
+        "rewind-{}-{}.args",
+        std::process::id(),
+        rewind_core::hash::sha256_hex(cp.as_bytes())
+    );
+    let file = dir.canonicalize()?.join(name);
+    let escaped = cp
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
+    let content = format!("-cp \"{escaped}\"\n");
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = LOCK.lock().unwrap();
+    if std::fs::read_to_string(&file).ok().as_ref() != Some(&content) {
+        use std::io::Write;
+        std::fs::File::create_new(&file)?.write_all(content.as_bytes())?;
+    }
+    Ok(vec![format!("@{}", file.display())])
+}
+
+pub(crate) fn recorded_classpath(arg: &str) -> Option<String> {
+    let path = Path::new(arg.strip_prefix('@')?);
+    if !path.file_name()?.to_str()?.starts_with("rewind-") {
+        return None;
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut chars = content
+        .strip_prefix("-cp \"")?
+        .strip_suffix("\"\n")?
+        .chars();
+    let mut cp = String::new();
+    while let Some(c) = chars.next() {
+        cp.push(if c == '\\' {
+            match chars.next()? {
+                'n' => '\n',
+                'r' => '\r',
+                other => other,
+            }
+        } else {
+            c
+        });
+    }
+    Some(cp)
 }
 
 /// Parse a JVM version string (such as `"1.8.0_412"`, `"17.0.5"`, `"21"`, `"21-ea"`, or `"25.0.1"`)
@@ -159,7 +211,7 @@ impl WorkerAdapter for JvmWorker {
     fn build_command(
         &self,
         req: &RunRequest,
-        _run_dir: &Path,
+        run_dir: &Path,
         _config_path: &Path,
     ) -> Result<WorkerCommand> {
         let effective_cp = if req.perturbations.shuffle_classpath {
@@ -215,7 +267,11 @@ impl WorkerAdapter for JvmWorker {
         if !has_perf_data_flag {
             args.push("-XX:-UsePerfData".to_string());
         }
-        let tz = if req.timezone.is_empty() {
+        let tz = if req.perturbations.clock_epoch == Some(rewind_core::schema::ClockEpoch::Dst)
+            && (req.timezone.is_empty() || req.timezone == DEFAULT_TIMEZONE)
+        {
+            "America/Los_Angeles"
+        } else if req.timezone.is_empty() {
             DEFAULT_TIMEZONE
         } else {
             req.timezone.as_str()
@@ -244,21 +300,26 @@ impl WorkerAdapter for JvmWorker {
         for jvm_arg in &self.jvm_args {
             args.push(jvm_arg.clone());
         }
-        args.push("-cp".to_string());
-        args.push(effective_cp);
+        args.extend(classpath_args(&effective_cp, run_dir)?);
         args.push("dev.rewind.agent.RewindRunner".to_string());
 
         Ok(WorkerCommand {
             program: self.java_exe.to_string_lossy().into_owned(),
             args,
-            env: vec![("TZ".to_string(), tz.to_string())],
+            env: std::iter::once(("TZ".to_string(), tz.to_string()))
+                .chain(self.environment.iter().cloned())
+                .collect(),
             cwd: Some(self.work_dir.clone()),
         })
     }
 
     fn build_server_command(&self, req: &RunRequest) -> Result<Option<WorkerCommand>> {
         if req.perturbations.scrub_env
-            || (!env_is_truthy("REWIND_WARM_WORKER") && !env_is_truthy("REWIND_JVM_WARM_WORKER"))
+            || req.no_warm_pool
+            || env::var("REWIND_NO_WARM_POOL")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+            || env::var("REWIND_WARM_POOL")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false"))
         {
             return Ok(None);
         }
@@ -308,6 +369,7 @@ mod tests {
             agent_jar: PathBuf::from("/opt/rewind-agent-all.jar"),
             classpath: "/tmp/classes:/opt/rewind-agent-all.jar".to_string(),
             jvm_args: jvm_args.into_iter().map(String::from).collect(),
+            environment: Vec::new(),
             junit_mode: false,
             work_dir: PathBuf::from("/tmp/proj"),
         }
@@ -438,42 +500,36 @@ mod tests {
     }
 
     #[test]
-    fn jvm_worker_build_server_command_opt_in_and_scrub_env_exclusion() {
+    fn long_classpath_argfile_round_trip() {
+        let dir = crate::agent::tests::TestTempDir::new("args");
+        for cp in [
+            "x".repeat(8193),
+            vec![r#"a b\c"d"#; 33].join(if cfg!(windows) { ";" } else { ":" }),
+        ] {
+            let args = classpath_args(&cp, dir.path()).unwrap();
+            assert_eq!(args.len(), 1);
+            assert_eq!(recorded_classpath(&args[0]), Some(cp));
+        }
+    }
+
+    #[test]
+    fn server_defaults_on_and_respects_opt_out() {
         let _lock = ENV_LOCK.lock().unwrap();
-        let _guard = EnvVarGuard::new(&["REWIND_WARM_WORKER", "REWIND_JVM_WARM_WORKER"]);
-
-        env::remove_var("REWIND_WARM_WORKER");
-        env::remove_var("REWIND_JVM_WARM_WORKER");
-
-        let worker = sample_worker(vec!["-Xmx256m"]);
+        let _guard = EnvVarGuard::new(&["REWIND_NO_WARM_POOL", "REWIND_WARM_POOL"]);
+        env::remove_var("REWIND_NO_WARM_POOL");
+        env::remove_var("REWIND_WARM_POOL");
+        let worker = sample_worker(vec![]);
         let mut req = sample_req();
+        let cmd = worker.build_server_command(&req).unwrap().unwrap();
+        assert_eq!(cmd.args.last().unwrap(), "--server");
+        for (key, value) in [("REWIND_NO_WARM_POOL", "true"), ("REWIND_WARM_POOL", "0")] {
+            env::set_var(key, value);
+            assert!(worker.build_server_command(&req).unwrap().is_none());
+            env::remove_var(key);
+        }
+        req.no_warm_pool = true;
         assert!(worker.build_server_command(&req).unwrap().is_none());
-
-        env::set_var("REWIND_WARM_WORKER", "YES");
-        let cmd = worker
-            .build_server_command(&req)
-            .unwrap()
-            .expect("REWIND_WARM_WORKER=YES should enable server command");
-        assert_eq!(
-            cmd.args.last().map(String::as_str),
-            Some("--server")
-        );
-        assert_eq!(
-            cmd.args.get(cmd.args.len() - 2).map(String::as_str),
-            Some("dev.rewind.agent.RewindRunner")
-        );
-
-        env::remove_var("REWIND_WARM_WORKER");
-        env::set_var("REWIND_JVM_WARM_WORKER", "true");
-        let jvm_cmd = worker
-            .build_server_command(&req)
-            .unwrap()
-            .expect("REWIND_JVM_WARM_WORKER=true should enable server command");
-        assert_eq!(
-            jvm_cmd.args.last().map(String::as_str),
-            Some("--server")
-        );
-
+        req.no_warm_pool = false;
         req.perturbations.scrub_env = true;
         assert!(
             worker.build_server_command(&req).unwrap().is_none(),
@@ -541,6 +597,7 @@ mod tests {
             agent_jar: agent.clone(),
             classpath: cp.clone(),
             jvm_args: Vec::new(),
+            environment: Vec::new(),
             junit_mode: false,
             work_dir: PathBuf::from("/tmp/proj"),
         };

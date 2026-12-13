@@ -3,10 +3,7 @@
 use crate::pointers::{attach_next_json, print_next_pointers};
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use rewind_cli_common::commands::{
-    flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe,
-};
-use rewind_core::artifact_diff::read_zip_entries_with_data;
+use rewind_cli_common::commands::{flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe};
 use rewind_core::capsule::{find_latest_capsule, CapsuleV1, SyncSketchV1};
 use rewind_core::guided::{execute_guided_check_with_config, GuidedConfig};
 use rewind_core::hash::hash_jvm_inputs_with_config;
@@ -26,8 +23,8 @@ use rewindjvm_cli::agent::{
     find_agent_jar, find_java_executable, query_java_version, resolve_classpath,
 };
 use rewindjvm_cli::worker::JvmWorker;
-use std::collections::BTreeSet;
 use std::env;
+#[cfg(test)]
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -85,12 +82,6 @@ pub struct ReproArgs {
     pub capsule_path: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum JunitLauncher {
-    PlatformConsole,
-    Junit4Core,
-}
-
 /// Resolve the target `capsule-v1.json` path from explicit `<CAPSULE_PATH>` or `--last`.
 pub fn resolve_capsule_path(args: &ReproArgs) -> Result<PathBuf> {
     if let Some(ref explicit) = args.capsule_path {
@@ -119,6 +110,8 @@ pub fn resolve_capsule_path(args: &ReproArgs) -> Result<PathBuf> {
 
 /// Live JVM runtime adapter backing the 6-stage `rewind repro` pipeline.
 pub struct JvmReproExecutor {
+    pub jobs: Option<usize>,
+    pub expected_signature: Option<rewind_core::schema::ExpectedSignature>,
     pub project_dir: PathBuf,
     pub store_dir: PathBuf,
     pub agent_jar_override: Option<PathBuf>,
@@ -240,6 +233,7 @@ impl JvmReproExecutor {
             agent_jar,
             classpath: classpath_string,
             jvm_args,
+            environment: Vec::new(),
             junit_mode: true,
             work_dir,
         };
@@ -289,175 +283,32 @@ impl JvmReproExecutor {
     }
 }
 
-fn detect_junit_launcher(cp_entries: &[PathBuf]) -> Option<JunitLauncher> {
-    const CONSOLE_CLASS: &str = "org/junit/platform/console/ConsoleLauncher.class";
-    const JUPITER_TEST_CLASS: &str = "org/junit/jupiter/api/Test.class";
-    const JUNIT4_CLASS: &str = "org/junit/runner/JUnitCore.class";
-
-    let mut found_junit4 = false;
-    let mut found_jupiter = false;
-    for entry in cp_entries {
-        if entry.is_dir() {
-            if entry.join(CONSOLE_CLASS).is_file() {
-                return Some(JunitLauncher::PlatformConsole);
-            }
-            if entry.join(JUPITER_TEST_CLASS).is_file() {
-                found_jupiter = true;
-            }
-            if entry.join(JUNIT4_CLASS).is_file() {
-                found_junit4 = true;
-            }
-        } else if entry.is_file() {
-            if let Ok(bytes) = fs::read(entry) {
-                if let Ok(zip_entries) = read_zip_entries_with_data(&bytes) {
-                    for (info, _) in zip_entries {
-                        if info.name == CONSOLE_CLASS {
-                            return Some(JunitLauncher::PlatformConsole);
-                        }
-                        if info.name == JUPITER_TEST_CLASS {
-                            found_jupiter = true;
-                        }
-                        if info.name == JUNIT4_CLASS {
-                            found_junit4 = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if found_junit4 && !found_jupiter {
-        Some(JunitLauncher::Junit4Core)
-    } else {
-        None
-    }
-}
-
-fn find_gradlew(dirs: &[&Path]) -> Option<PathBuf> {
-    let names: &[&str] = if cfg!(windows) {
-        &["gradlew.bat", "gradlew"]
-    } else {
-        &["gradlew"]
-    };
-    for dir in dirs {
-        for name in names {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
-fn format_gradle_test_filter(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some((cls, method)) = trimmed.split_once('#') {
-        let m = method.split('(').next().unwrap_or(method).trim();
-        if m.is_empty() {
-            cls.trim().to_string()
-        } else {
-            format!("{}.{}", cls.trim(), m)
-        }
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn dedup_preserve_order<I, S>(items: I) -> Vec<String>
-where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-{
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for item in items {
-        let s: String = item.into();
-        if !s.is_empty() && seen.insert(s.clone()) {
-            out.push(s);
-        }
-    }
-    out
-}
-
 impl ReproExecutor for JvmReproExecutor {
     fn run_uninstrumented(&self, plan: &ReproLaunchPlan) -> Result<UninstrumentedRunResult> {
         let work_dir = self.resolve_working_dir(plan);
         let cp_entries = self.resolve_cp_entries(plan);
-        let launcher = detect_junit_launcher(&cp_entries);
-
-        let tests: Vec<String> = if plan.test_order.is_empty() {
-            if plan.target != plan.task_path {
-                vec![plan.target.clone()]
-            } else {
-                Vec::new()
-            }
+        let agent = find_agent_jar(self.agent_jar_override.as_deref(), &work_dir)?;
+        let cp = env::join_paths(&cp_entries)?.to_string_lossy().into_owned();
+        let (_, classpath) = resolve_classpath(Some(&cp), &agent, &work_dir);
+        let target = if plan.test_order.is_empty() {
+            plan.target.clone()
         } else {
-            plan.test_order.clone()
+            plan.test_order.join(" ")
         };
-
-        let mut cmd = if let Some(kind) = launcher {
-            let java_exe = self.resolve_java_exe(plan)?;
-            let cp_str = env::join_paths(&cp_entries)
-                .map(|os| os.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| {
-                    cp_entries
-                        .iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join(":")
-                });
-            let mut c = Command::new(&java_exe);
-            for arg in Self::safe_jvm_args_and_props(plan) {
-                c.arg(arg);
-            }
-            c.arg("-cp").arg(&cp_str);
-            match kind {
-                JunitLauncher::PlatformConsole => {
-                    c.arg("org.junit.platform.console.ConsoleLauncher");
-                    c.arg("--disable-banner");
-                    for t in &tests {
-                        if t.contains('#') {
-                            c.arg("--select-method").arg(t);
-                        } else {
-                            c.arg("--select-class").arg(t);
-                        }
-                    }
-                }
-                JunitLauncher::Junit4Core => {
-                    c.arg("org.junit.runner.JUnitCore");
-                    let classes = dedup_preserve_order(
-                        tests
-                            .iter()
-                            .map(|t| t.split('#').next().unwrap_or(t).trim().to_string()),
-                    );
-                    for cls in classes {
-                        c.arg(cls);
-                    }
-                }
-            }
-            c.current_dir(&work_dir);
-            c
-        } else if let Some(gradlew) = find_gradlew(&[work_dir.as_path(), self.project_dir.as_path()])
-        {
-            let mut c = Command::new(&gradlew);
-            c.arg(&plan.task_path)
-                .arg("--rerun-tasks")
-                .arg("--no-daemon")
-                .arg("-Prewind.profile=off");
-            for t in dedup_preserve_order(tests.iter().map(|s| format_gradle_test_filter(s))) {
-                c.arg("--tests").arg(t);
-            }
-            let gradlew_dir = gradlew.parent().unwrap_or(work_dir.as_path());
-            c.current_dir(gradlew_dir);
-            c
-        } else {
-            bail!(
-                "cannot run uninstrumented test '{}': neither ConsoleLauncher/JUnitCore found on classpath nor gradlew in '{}'",
-                plan.target,
-                work_dir.display()
-            );
-        };
+        let mut cmd = Command::new(self.resolve_java_exe(plan)?);
+        cmd.current_dir(work_dir)
+            .env_remove("REWIND_CONFIG")
+            .args(Self::safe_jvm_args_and_props(plan))
+            .args(rewindjvm_cli::worker::classpath_args(
+                &classpath,
+                Path::new(""),
+            )?)
+            .args([
+                "dev.rewind.agent.RewindRunner",
+                "--uninstrumented",
+                "--junit",
+                &target,
+            ]);
 
         let start = Instant::now();
         let output = cmd
@@ -536,7 +387,7 @@ impl ReproExecutor for JvmReproExecutor {
         plan: &ReproLaunchPlan,
         sketch: Option<&SyncSketchV1>,
         seeds: u64,
-        _jobs: Option<usize>,
+        jobs: Option<usize>,
     ) -> Result<GuidedCheckOutcome> {
         let store = RunStore::new(self.store_dir.clone());
         let (worker, template_req) =
@@ -545,9 +396,17 @@ impl ReproExecutor for JvmReproExecutor {
             sync_sketch: sketch.cloned(),
             sketch_path: None,
             sketch_window: 64,
+            jobs,
+            expected_signature: self.expected_signature.clone(),
+            early_stop_on_match: true,
+            no_warm_pool: template_req.no_warm_pool,
         };
-        let report =
+        let mut report =
             execute_guided_check_with_config(&store, &worker, &template_req, seeds, 1, &config)?;
+        // The repro pipeline proves the first failure. Prefer a matching one.
+        if let Some(sig) = &self.expected_signature {
+            report.failed_runs.sort_by_key(|r| !sig.matches_run(r));
+        }
         Ok(GuidedCheckOutcome {
             total_schedules: report.total_schedules,
             passed: report.passed,
@@ -565,7 +424,23 @@ impl ReproExecutor for JvmReproExecutor {
         let store = RunStore::new(self.store_dir.clone());
         let (worker, template_req) =
             self.build_worker_and_request(plan, StrategyKind::Pct, &plan.target)?;
+        // Use the last scheduling step before failure as a search hint.
+        let failure_step = store
+            .read_run_record(failing_run_id)?
+            .0
+            .failure
+            .and_then(|f| f.step);
+        let deciding_step = failure_step.and_then(|end| {
+            self.load_run_events(failing_run_id)
+                .into_iter()
+                .rev()
+                .find(|e| e.step <= end && e.kind == rewind_core::schema::EventKind::Step)
+                .map(|e| e.step)
+        });
         let cfg = ProveConfig {
+            jobs: self.jobs,
+            expected_signature: self.expected_signature.clone(),
+            deciding_step,
             template_req: Some(template_req),
             ..Default::default()
         };
@@ -738,6 +613,11 @@ pub fn handle_repro(args: &ReproArgs) -> Result<i32> {
     };
 
     let executor = JvmReproExecutor {
+        jobs: args.jobs,
+        expected_signature: cfg
+            .expected_signature
+            .clone()
+            .or_else(|| rewind_core::repro::extract_expected_signature_from_capsule(&capsule)),
         project_dir: args.dir.clone(),
         store_dir,
         agent_jar_override: args.agent_jar.clone(),
@@ -899,18 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn safe_jvm_args_strips_javaagent_and_detects_junit_launcher_in_dir() {
-        let tmp = tempdir().unwrap();
-        let classes_dir = tmp.path().join("classes");
-        let console_class = classes_dir.join("org/junit/platform/console/ConsoleLauncher.class");
-        fs::create_dir_all(console_class.parent().unwrap()).unwrap();
-        fs::write(&console_class, b"\xCA\xFE\xBA\xBE").unwrap();
-
-        assert_eq!(
-            detect_junit_launcher(&[classes_dir]),
-            Some(JunitLauncher::PlatformConsole)
-        );
-
+    fn safe_jvm_args_strips_javaagent_and_preserves_properties() {
         let plan = ReproLaunchPlan {
             task_path: ":test".to_string(),
             target: "com.example.T#m".to_string(),
@@ -941,6 +810,31 @@ mod tests {
 
         let args = JvmReproExecutor::safe_jvm_args_and_props(&plan);
         assert_eq!(args, vec!["-Xmx256m", "-Dfoo=bar", "-Dbaz=qux"]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempdir().unwrap();
+            let java = dir.path().join("java");
+            let agent = dir.path().join("agent.jar");
+            fs::write(&agent, []).unwrap();
+            fs::write(&java, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+            fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut plan = plan;
+            plan.executable = Some(java.to_string_lossy().into_owned());
+            let executor = JvmReproExecutor {
+                jobs: None,
+                expected_signature: None,
+                project_dir: dir.path().into(),
+                store_dir: dir.path().join("runs"),
+                agent_jar_override: Some(agent),
+                cp_override: None,
+            };
+            let out = executor.run_uninstrumented(&plan).unwrap();
+            assert!(out.passed);
+            assert!(out.stdout.contains("dev.rewind.agent.RewindRunner\n--uninstrumented\n--junit\ncom.example.T#m"));
+            assert!(!out.stdout.contains("-javaagent:"));
+        }
     }
 
     #[test]

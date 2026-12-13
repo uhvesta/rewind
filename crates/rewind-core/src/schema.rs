@@ -330,6 +330,10 @@ impl fmt::Display for UnmanagedPolicy {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerturbationConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preempt_on: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub clock_chaos: bool,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "clockEpochPreset")]
@@ -902,6 +906,20 @@ pub struct RunRecord {
 }
 
 impl RunRecord {
+    pub fn target_kind(&self) -> Option<&str> {
+        self.perturbations.target_kind.as_deref()
+    }
+    pub fn set_target_kind(&mut self, value: Option<String>) {
+        self.perturbations.target_kind = value;
+    }
+
+    pub fn preempt_on(&self) -> Option<&str> {
+        self.perturbations.preempt_on.as_deref()
+    }
+    pub fn set_preempt_on(&mut self, value: Option<String>) {
+        self.perturbations.preempt_on = value;
+    }
+
     pub fn is_replayable(&self) -> bool {
         self.replayable.unwrap_or(true)
     }
@@ -1179,12 +1197,12 @@ impl OutcomeBreakdown {
 
     /// Upper bound on failure probability at 95% confidence over `valid_runs()`,
     /// returning `None` if any target failure or harness error occurred, if `valid_runs() == 0`,
-    /// or if `distinct_schedules == 0`.
+    /// or if `distinct_schedules <= 1`.
     pub fn confidence_bound_95(&self, distinct_schedules: usize) -> Option<f64> {
         if self.target_failure == 0
             && self.harness_error == 0
             && self.valid_runs() > 0
-            && distinct_schedules > 0
+            && distinct_schedules > 1
         {
             Some(crate::analysis::zero_failure_confidence_upper_bound(
                 self.valid_runs(),
@@ -1810,10 +1828,15 @@ mod tests {
                 "http:api.example.com:/v1/orders:1=stream_reset",
             )
             .unwrap()],
+            ..PerturbationConfig::default()
         };
+        rec.set_preempt_on(Some("line".into()));
+        rec.set_target_kind(Some("junit".into()));
         assert!(!rec.perturbations.is_default());
 
         let val: serde_json::Value = serde_json::to_value(&rec).unwrap();
+        assert_eq!(val["preemptOn"], "line");
+        assert_eq!(val["targetKind"], "junit");
         assert_eq!(val["clockChaos"], true);
         assert_eq!(val["clockEpoch"], "leap_day");
         assert_eq!(val["listdirShuffle"], true);
@@ -2448,6 +2471,8 @@ mod tests {
 
         // Zero distinct schedules -> None
         assert_eq!(bd.confidence_bound_95(0), None);
+        assert_eq!(bd.confidence_bound_95(1), None);
+        assert!(bd.confidence_bound_95(2).is_some());
 
         // Any harness_error -> None
         let mut with_harness = bd;

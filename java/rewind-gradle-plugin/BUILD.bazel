@@ -84,5 +84,7 @@ kt_jvm_library(
         ("rewind_counterfactual_task_order_test", "dev.rewind.gradle.RewindCounterfactualTaskOrderTest"),
         ("rewind_profile_build_service_test", "dev.rewind.gradle.RewindProfileBuildServiceTest"),
         ("rewind_extended_auditors_test", "dev.rewind.gradle.RewindExtendedAuditorsTest"),
+        ("rewind_hermeticity_and_cleanup_wave1_test", "dev.rewind.gradle.RewindHermeticityAndCleanupWave1Test"),
+        ("rewind_profile_and_plugin_wave1_test", "dev.rewind.gradle.RewindProfileAndPluginWave1Test"),
     ]
 ]

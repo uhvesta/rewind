@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import functools
 import importlib.util
 import inspect
@@ -143,6 +144,14 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             mark_active_target_reached(getattr(item, "nodeid", None) or self.fallback_name)
 
     base_args = ["-q", "--no-header", "-p", "no:cacheprovider"]
+    if not any(arg in ("-s", "--capture") or arg.startswith("--capture=") for arg in pytest_args):
+        base_args.append("-s")
+    if not any(
+        (arg in ("-o", "--override-ini") and value.startswith("addopts="))
+        or arg.startswith(("-oaddopts=", "--override-ini=addopts="))
+        for arg, value in zip(pytest_args, [*pytest_args[1:], ""])
+    ):
+        base_args.extend(["-o", "addopts="])
     if not any(arg == "--tb" or arg.startswith("--tb=") for arg in pytest_args):
         base_args.append("--tb=short")
 
@@ -159,29 +168,111 @@ def _log_target_failure(target: str) -> None:
     print(f"FAILED {target}\n{traceback.format_exc(limit=6)}", file=sys.stdout, flush=True)
 
 
+def _split_nodeid(spec: str) -> list[str]:
+    parts = []
+    depth = start = 0
+    for i, ch in enumerate(spec):
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth = max(0, depth - 1)
+        elif depth == 0 and i >= start and spec.startswith("::", i):
+            parts.append(spec[start:i])
+            start = i + 2
+    return [*parts, spec[start:]]
+
+
+def _target_args(target: str, project_root: Path) -> list[str]:
+    if not target.startswith("-"):
+        file_part = _split_nodeid(target)[0]
+        try:
+            if (project_root / file_part).exists():
+                depth = 0
+                for ch in target[len(file_part):]:
+                    if ch == "[":
+                        depth += 1
+                    elif ch == "]":
+                        depth = max(0, depth - 1)
+                    elif ch.isspace() and not depth:
+                        break
+                else:
+                    return [target]
+        except OSError:
+            pass
+    return shlex.split(target)
+
+
+def _run_unittest_target(target: str, project_root: Path) -> None:
+    _ensure_sys_path(project_root)
+    loader = unittest.TestLoader()
+    name, *selectors = _split_nodeid(target)
+    path = project_root / name
+    if path.is_dir():
+        suite = loader.discover(str(path))
+    elif path.is_file():
+        module = _load_module_from_path(path, project_root)
+        suite = (loader.loadTestsFromName(".".join(selectors), module)
+                 if selectors else loader.loadTestsFromModule(module))
+    else:
+        suite = loader.loadTestsFromName(".".join([name, *selectors]))
+    if loader.errors:
+        raise RuntimeError("\n".join(loader.errors))
+    if not suite.countTestCases():
+        raise RuntimeError(f"No unittest tests discovered for {target}")
+
+    class Result(unittest.TextTestResult):
+        def startTest(self, test: unittest.TestCase) -> None:
+            mark_active_target_reached(test.id())
+            super().startTest(test)
+
+    result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2, resultclass=Result).run(suite)
+    if not result.wasSuccessful():
+        details = "\n".join(f"{test}: {tb}" for test, tb in result.failures + result.errors)
+        raise AssertionError(f"unittest failed for {target}\n{details}")
+
+
+def _validate_script(body: Path) -> None:
+    source = body.read_bytes()
+    compile(source, str(body), "exec")
+    if b"TestCase" not in source:
+        return
+    # An explicit script override can otherwise report success without running tests.
+    has_case = False
+    for node in ast.parse(source, filename=str(body)).body:
+        if isinstance(node, ast.ClassDef):
+            for base in node.bases:
+                if isinstance(base, (ast.Name, ast.Attribute)):
+                    name = base.id if isinstance(base, ast.Name) else base.attr
+                    if name in ("TestCase", "IsolatedAsyncioTestCase"):
+                        has_case = True
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue
+        elif not isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef)):
+            return
+    if has_case:
+        raise RuntimeError(f"{body} only defines tests. Use --runner unittest")
+
+
 def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Callable[[], Any], list[Path]]:
     target = cfg.target
-    is_single_target = (
-        len(target) < 255
-        and not any(ch.isspace() for ch in target)
-        and not target.startswith("-")
-    )
-    target_exists = False
-    if is_single_target:
-        raw_path = Path(target)
-        resolved_target = raw_path.resolve() if raw_path.is_absolute() else (project_root / raw_path).resolve()
-        file_part = target.split("::", 1)[0]
-        raw_file_part = Path(file_part)
-        resolved_file_part = raw_file_part.resolve() if raw_file_part.is_absolute() else (project_root / raw_file_part).resolve()
-        try:
-            target_exists = resolved_target.exists() or (
-                "::" in target and resolved_file_part.exists()
-            )
-        except OSError:
-            target_exists = False
+    if cfg.target_kind == "unittest":
+        return lambda: _run_unittest_target(target, project_root), [project_root]
 
-    if cfg.target_kind != "script" and not target_exists and not is_single_target:
-        raw_args = shlex.split(target)
+    raw_args = _target_args(target, project_root)
+    parts = _split_nodeid(target)
+    is_pytest_target = cfg.target_kind == "pytest" or (
+        cfg.target_kind != "script"
+        and (
+            len(parts) > 1
+            or (len(raw_args) > 1 and raw_args[:1] != ["-m"])
+            or (len(raw_args) == 1 and raw_args[0].startswith("-"))
+        )
+    )
+    if is_pytest_target:
+        if importlib.util.find_spec("pytest") is None:
+            if len(raw_args) != 1:
+                raise ImportError("pytest is required for pytest arguments")
+            return _without_pytest(target, project_root)
         include_paths = [project_root]
         pytest_args: list[str] = []
         expect_opt_value = False
@@ -190,6 +281,8 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
             "-m",
             "-o",
             "-W",
+            "--capture",
+            "--override-ini",
             "--tb",
             "--maxfail",
             "-c",
@@ -209,10 +302,10 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
             if arg.startswith("-"):
                 pytest_args.append(arg)
                 continue
-            arg_parts = arg.split("::")
+            arg_parts = _split_nodeid(arg)
             cand_resolved: Path | None = None
             cand_exists = False
-            if arg_parts[0] and len(arg_parts[0]) < 255:
+            if arg_parts[0]:
                 cand = Path(arg_parts[0])
                 cand_resolved = cand.resolve() if cand.is_absolute() else (project_root / cand).resolve()
                 try:
@@ -230,101 +323,97 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
             else:
                 pytest_args.append(arg)
 
+        if len(raw_args) == 1 and len(parts) > 1:
+            def run_pytest_node() -> None:
+                _run_pytest_with_target_plugin(pytest_args, cfg.target)
+
+            return run_pytest_node, include_paths
+
         def run_pytest_args() -> None:
             _run_pytest_with_target_plugin(pytest_args, cfg.target)
 
         return run_pytest_args, include_paths
 
-    if "::" in target or cfg.target_kind == "pytest":
-        parts = target.split("::")
-        file_part = parts[0]
-        file_path = Path(file_part)
-        if not file_path.is_absolute():
-            file_path = (project_root / file_path).resolve()
-        else:
-            file_path = file_path.resolve()
-
-        include_paths = [project_root]
-        if file_path.parent != project_root:
-            include_paths.append(file_path.parent)
-
-        if len(parts) == 1:
-            def run_pytest_file() -> None:
-                _run_pytest_with_target_plugin([str(file_path)], cfg.target)
-            return run_pytest_file, include_paths
-
-        if "[" not in parts[-1]:
-            try:
-                mod = _load_module_from_path(file_path, project_root)
-                obj: Any = mod
-                if len(parts) == 2:
-                    fn = getattr(obj, parts[1])
-                    if not isinstance(fn, type) and not inspect.iscoroutinefunction(fn):
-                        sig = inspect.signature(fn)
-                        if len(sig.parameters) == 0:
-                            @functools.wraps(fn)
-                            def run_fn() -> Any:
-                                mark_active_target_reached(cfg.target)
-                                try:
-                                    return fn()
-                                except Exception:
-                                    _log_target_failure(cfg.target)
-                                    raise
-
-                            return run_fn, include_paths
-                elif len(parts) == 3:
-                    cls = getattr(obj, parts[1])
-                    if not (isinstance(cls, type) and issubclass(cls, unittest.TestCase)):
-                        inst = cls()
-                        method = getattr(inst, parts[2])
-                        if not inspect.iscoroutinefunction(method):
-                            sig = inspect.signature(method)
-                            if len(sig.parameters) == 0:
-                                def run_method() -> None:
-                                    _call_lifecycle_hook(inst, "setup_method", method)
-                                    mark_active_target_reached(cfg.target)
-                                    try:
-                                        method()
-                                    except Exception:
-                                        _log_target_failure(cfg.target)
-                                        raise
-                                    finally:
-                                        _call_lifecycle_hook(inst, "teardown_method", method)
-                                return run_method, include_paths
-            except ImportError:
-                pass
-
-        # Fallback to pytest for tests requiring fixtures / parametrization
-        node_spec = f"{file_path}::{'::'.join(parts[1:])}"
-
-        def run_pytest_node() -> None:
-            _run_pytest_with_target_plugin([node_spec], cfg.target)
-        return run_pytest_node, include_paths
-
-    # Script mode
-    script_path = Path(target)
-    if not script_path.is_absolute():
-        script_path = (project_root / script_path).resolve()
-    else:
-        script_path = script_path.resolve()
+    is_module = raw_args[:1] == ["-m"]
+    argv = raw_args[1:] if is_module else raw_args
+    if not argv:
+        raise ValueError("Missing script or module name")
+    script = (project_root / argv[0]).resolve()
     include_paths = [project_root]
-    if script_path.parent != project_root:
-        include_paths.append(script_path.parent)
+    if not is_module and script.parent != project_root:
+        include_paths.append(script.parent)
 
     def run_script() -> None:
-        if not script_path.exists():
-            raise FileNotFoundError(f"Script path does not exist: {script_path}")
-        if script_path.is_dir():
-            main_py = script_path / "__main__.py"
-            if not main_py.is_file():
-                raise FileNotFoundError(f"Directory script missing __main__.py: {script_path}")
-            compile(main_py.read_bytes(), str(main_py), "exec")
-        elif script_path.suffix == ".py":
-            compile(script_path.read_bytes(), str(script_path), "exec")
-        mark_active_target_reached(cfg.target)
-        runpy.run_path(str(script_path), run_name="__main__")
+        old_argv = sys.argv
+        sys.argv = argv.copy()
+        try:
+            if is_module:
+                _ensure_sys_path(project_root)
+                name = argv[0]
+                spec = importlib.util.find_spec(name)
+                if spec and spec.submodule_search_locations is not None:
+                    spec = importlib.util.find_spec(name + ".__main__")
+                if not spec or not spec.loader or spec.loader.get_code(spec.name) is None:
+                    raise ImportError(f"Cannot execute module {name}")
+                mark_active_target_reached(target)
+                runpy.run_module(name, run_name="__main__", alter_sys=True)
+            else:
+                body = script / "__main__.py" if script.is_dir() else script
+                _validate_script(body)
+                mark_active_target_reached(target)
+                runpy.run_path(str(script), run_name="__main__")
+        finally:
+            sys.argv = old_argv
 
     return run_script, include_paths
+
+
+def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any], list[Path]]:
+    parts = _split_nodeid(target)
+    file_path = (project_root / parts[0]).resolve()
+    include_paths = [project_root, file_path.parent]
+    if len(parts) > 1 and file_path.is_file() and "[" not in parts[-1]:
+        try:
+            mod = _load_module_from_path(file_path, project_root)
+            obj: Any = mod
+            if len(parts) == 2:
+                fn = getattr(obj, parts[1])
+                if not isinstance(fn, type) and not inspect.iscoroutinefunction(fn):
+                    sig = inspect.signature(fn)
+                    if len(sig.parameters) == 0:
+                        @functools.wraps(fn)
+                        def run_fn() -> Any:
+                            mark_active_target_reached(target)
+                            try:
+                                return fn()
+                            except Exception:
+                                _log_target_failure(target)
+                                raise
+
+                        return run_fn, include_paths
+            elif len(parts) == 3:
+                cls = getattr(obj, parts[1])
+                if not (isinstance(cls, type) and issubclass(cls, unittest.TestCase)):
+                    inst = cls()
+                    method = getattr(inst, parts[2])
+                    if not inspect.iscoroutinefunction(method):
+                        sig = inspect.signature(method)
+                        if len(sig.parameters) == 0:
+                            def run_method() -> None:
+                                _call_lifecycle_hook(inst, "setup_method", method)
+                                mark_active_target_reached(target)
+                                try:
+                                    method()
+                                except Exception:
+                                    _log_target_failure(target)
+                                    raise
+                                finally:
+                                    _call_lifecycle_hook(inst, "teardown_method", method)
+                            return run_method, include_paths
+        except ImportError:
+            pass
+
+    return lambda: _run_unittest_target(target, project_root), include_paths
 
 
 def _build_error_result(
@@ -537,6 +626,7 @@ def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> Wo
         step_cost_ns=cfg.step_cost_ns,
         sleep_jitter_pct=cfg.sleep_jitter_pct,
         fail_on_unmanaged=cfg.fail_on_unmanaged,
+        unmanaged_policy=cfg.unmanaged_policy,
         forced_step=cfg.forced_step,
         forced_tid=cfg.forced_tid,
         record_branch_points=cfg.record_branch_points,
@@ -588,6 +678,7 @@ def main(argv: list[str] | None = None) -> int:
         parent_pids=(ppid,) if ppid is not None else (),
         wall_timeout_ms=wall_ms,
         watch_stdin=watch_stdin,
+        wall_grace_ms=2000 if wall_ms >= 5000 else 0,
     )
     set_active_process_watchdog(pw)
     try:

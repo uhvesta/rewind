@@ -31,7 +31,6 @@ import java.nio.file.spi.FileSystemProvider;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -52,17 +51,17 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
 
     private final FileSystemProvider delegate;
     private final ConcurrentHashMap<FileSystem, TracingFileSystem> wrappedFileSystems = new ConcurrentHashMap<>();
-    private final Set<String> recordedReads = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    private final AtomicBoolean hookRegistered = new AtomicBoolean(false);
+    private static final Set<String> recordedReads = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final AtomicBoolean hookRegistered = new AtomicBoolean(false);
 
     public RewindTaskIoFileSystemProvider(FileSystemProvider delegate) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
     }
 
-    private void ensureHookRegistered() {
+    private static void ensureHookRegistered() {
         if (hookRegistered.compareAndSet(false, true)) {
             try {
-                Runtime.getRuntime().addShutdownHook(new Thread(this::writeManifestSafely, "rewind-task-io-flush"));
+                Runtime.getRuntime().addShutdownHook(new Thread(RewindTaskIoFileSystemProvider::writeManifestSafely, "rewind-task-io-flush"));
             } catch (IllegalStateException ignored) {
                 // Shutdown already in progress
             }
@@ -88,37 +87,70 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         recordedReads.add(normalized);
     }
 
-    private void writeManifestSafely() {
+    private static final Set<String> recordedEnvReads = ConcurrentHashMap.newKeySet();
+    private static final Set<String> recordedSysPropReads = ConcurrentHashMap.newKeySet();
+
+    public static void recordEnvRead(String key) {
+        recordKey(recordedEnvReads, key);
+    }
+
+    public static void recordSysPropRead(String key) {
+        recordKey(recordedSysPropReads, key);
+    }
+
+    private static void recordKey(Set<String> keys, String key) {
+        if (key != null && !key.isEmpty() && !System.getProperty(PROP_MANIFEST, "").isEmpty()) {
+            ensureHookRegistered();
+            keys.add(key);
+        }
+    }
+
+    private static String processId() {
+        try {
+            String pid = java.lang.management.ManagementFactory.getRuntimeMXBean().getName().split("@", 2)[0];
+            if (pid.matches("[0-9]+")) return pid;
+        } catch (RuntimeException | LinkageError ignored) {
+            // Management may be unavailable in a minimal runtime.
+        }
+        return Long.toUnsignedString(System.nanoTime());
+    }
+
+    private static File manifestFile(String path) {
+        File file = new File(path);
+        String name = file.getName();
+        if (name.endsWith(".json")) name = name.substring(0, name.length() - 5);
+        if (!name.contains("-pid")) name += "-pid" + processId();
+        return new File(file.getParentFile(), name + ".json");
+    }
+
+    private static void appendReads(StringBuilder sb, String field, Set<String> reads) {
+        sb.append(",\n  ");
+        appendJsonString(sb, field);
+        sb.append(": [");
+        boolean first = true;
+        for (String read : new java.util.TreeSet<>(reads)) {
+            if (!first) sb.append(", ");
+            appendJsonString(sb, read);
+            first = false;
+        }
+        sb.append(']');
+    }
+
+    private static void writeManifestSafely() {
         String manifestPath = System.getProperty(PROP_MANIFEST);
         if (manifestPath == null || manifestPath.isEmpty()) {
             return;
         }
         String taskPath = System.getProperty(PROP_TASK_PATH, "");
-        List<String> sortedReads = new ArrayList<>(new LinkedHashSet<>(recordedReads));
-        Collections.sort(sortedReads);
-
         StringBuilder sb = new StringBuilder(256);
-        sb.append("{\n");
-        sb.append("  \"taskPath\": ");
+        sb.append("{\n  \"taskPath\": ");
         appendJsonString(sb, taskPath);
-        sb.append(",\n");
-        sb.append("  \"readFiles\": [");
-        if (!sortedReads.isEmpty()) {
-            sb.append('\n');
-            for (int i = 0; i < sortedReads.size(); i++) {
-                sb.append("    ");
-                appendJsonString(sb, sortedReads.get(i));
-                if (i + 1 < sortedReads.size()) {
-                    sb.append(',');
-                }
-                sb.append('\n');
-            }
-            sb.append("  ");
-        }
-        sb.append("]\n");
-        sb.append("}\n");
+        appendReads(sb, "readFiles", recordedReads);
+        appendReads(sb, "readEnv", recordedEnvReads);
+        appendReads(sb, "readSysProps", recordedSysPropReads);
+        sb.append("\n}\n");
 
-        File outFile = new File(manifestPath);
+        File outFile = manifestFile(manifestPath);
         File parent = outFile.getParentFile();
         if (parent != null && !parent.exists()) {
             parent.mkdirs();

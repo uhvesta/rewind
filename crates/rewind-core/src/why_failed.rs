@@ -87,17 +87,48 @@ impl RawTaskRef {
 
 #[derive(Debug, Deserialize)]
 struct RawFailureCause {
+    #[serde(alias = "error")]
     message: Option<String>,
     description: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "failures")]
     causes: Vec<RawFailureCause>,
 }
 
 impl RawFailureCause {
     fn best_message(&self) -> Option<String> {
-        non_empty(self.message.as_deref())
+        self.deepest_concrete()
+            .map(|(_, msg)| msg.to_owned())
+            .or_else(|| non_empty(self.message.as_deref()))
             .or_else(|| non_empty(self.description.as_deref()))
-            .or_else(|| self.causes.iter().find_map(RawFailureCause::best_message))
+            .or_else(|| self.causes.iter().find_map(Self::best_message))
+    }
+
+    fn deepest_concrete(&self) -> Option<(usize, &str)> {
+        if let Some((depth, message)) = self
+            .causes
+            .iter()
+            .rev()
+            .filter_map(Self::deepest_concrete)
+            .max_by_key(|&(depth, _)| depth)
+        {
+            return Some((depth + 1, message));
+        }
+        [self.message.as_deref(), self.description.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|msg| {
+                !msg.is_empty()
+                    && ![
+                        "Execution failed for task ",
+                        "A failure occurred while executing ",
+                        "Compilation failed; see the compiler error output for details",
+                        "Compilation error. See log",
+                    ]
+                    .iter()
+                    .any(|prefix| msg.starts_with(prefix))
+            })
+            .map(|message| (0, message))
     }
 }
 
@@ -107,12 +138,15 @@ struct RawFailedTaskObj {
     path: String,
     #[serde(alias = "failureType", alias = "type", alias = "exception", alias = "exceptionClass")]
     failure_type: Option<String>,
-    #[serde(alias = "error")]
-    message: Option<String>,
-    #[serde(alias = "stackTrace", alias = "stack_trace", alias = "stacktrace", alias = "stackTraceTop")]
+    #[serde(flatten)]
+    failure: RawFailureCause,
+    #[serde(
+        alias = "stackTrace",
+        alias = "stack_trace",
+        alias = "stacktrace",
+        alias = "stackTraceTop"
+    )]
     stack_trace: Option<RawStackTrace>,
-    #[serde(default)]
-    failures: Vec<RawFailureCause>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -691,6 +725,11 @@ fn extract_missing_resources(consumer: &str, text: &str) -> Vec<ParsedMissingRes
             }
         } else if let Some(idx) = line.find("does not exist") {
             let prefix = line[..idx].trim();
+            let lower = prefix.to_ascii_lowercase();
+            if lower.split_whitespace().rev().nth(1) == Some("task") {
+                i += 1;
+                continue;
+            }
             let extracted = if let Some(quoted) = prefix.rsplit('\'').nth(1) {
                 quoted.trim()
             } else if let Some(quoted) = prefix.rsplit('"').nth(1) {
@@ -704,6 +743,26 @@ fn extract_missing_resources(consumer: &str, text: &str) -> Vec<ParsedMissingRes
                     consumer_task: active_consumer.clone(),
                     resource: cleaned.to_string(),
                     kind: "file",
+                });
+            }
+        } else if let Some(rest) = [
+            "Unresolved reference",
+            "not found: type ",
+            "not found: value ",
+            "unable to resolve class ",
+        ]
+        .iter()
+        .find_map(|marker| line.split_once(marker).map(|(_, rest)| rest))
+        {
+            if let Some(name) = rest
+                .trim_start_matches([':', ' '])
+                .split_whitespace()
+                .next()
+            {
+                found.push(ParsedMissingResource {
+                    consumer_task: active_consumer.clone(),
+                    resource: name.trim_matches(['\'', '`', '.']).to_string(),
+                    kind: "symbol",
                 });
             }
         } else if line.contains("cannot find symbol") {
@@ -1014,9 +1073,7 @@ pub fn analyze_why_failed(project_dir: &Path, log_path: Option<&Path>) -> Result
                     if let Some(ftype) = non_empty(obj.failure_type.as_deref()) {
                         failure_texts.push((tp.clone(), ftype));
                     }
-                    if let Some(msg) = non_empty(obj.message.as_deref())
-                        .or_else(|| obj.failures.iter().find_map(RawFailureCause::best_message))
-                    {
+                    if let Some(msg) = obj.failure.best_message() {
                         failure_texts.push((tp.clone(), msg));
                     }
                     if let Some(st) = obj.stack_trace.as_ref().map(RawStackTrace::as_string) {
@@ -1748,5 +1805,52 @@ mod tests {
         );
         assert_eq!(report.signatures.len(), 1);
         assert_eq!(report.signatures[0].id, "gradle_lock_timeout");
+    }
+
+    #[test]
+    fn deepest_gradle_cause_beats_wrappers() {
+        let cause: RawFailureCause = serde_json::from_value(json!({
+            "message":"Execution failed for task ':foo'.",
+            "causes":[{"message":"secondary"}, {"message":"A failure occurred while executing worker",
+                "causes":[{"message":"Compilation failed; see the compiler error output for details.",
+                           "description":"Unresolved reference: Foo"}]}]
+        })).unwrap();
+        assert_eq!(
+            cause.best_message().as_deref(),
+            Some("Unresolved reference: Foo")
+        );
+        let fallback: RawFailureCause = serde_json::from_value(json!({
+            "message":"Execution failed for task ':foo'.", "causes":[{"message":"A failure occurred while executing worker"}]
+        })).unwrap();
+        assert_eq!(fallback.best_message(), fallback.message);
+        let dir = tempdir().unwrap();
+        let reports = dir.path().join("build/reports/rewind");
+        fs::create_dir_all(&reports).unwrap();
+        fs::write(
+            reports.join("failure-report.json"),
+            json!({"failedTasks":[{
+                "taskPath":":foo", "message":"Execution failed for task ':foo'.",
+                "failures":[{"causes":[{"description":"java.lang.AbstractMethodError: Foo"}]}]
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let report = analyze_why_failed(dir.path(), None).unwrap();
+        assert!(report
+            .signatures
+            .iter()
+            .any(|s| s.id == "classpath_abi_linkage"));
+    }
+
+    #[test]
+    fn task_lookup_errors_are_not_missing_files() {
+        let found = extract_missing_resources(":x", "Task ':foo' does not exist\nTask 'foo' not found in root project\nFile 'real.txt' does not exist\nUnresolved reference: Foo\nnot found: type Bar\nunable to resolve class Baz");
+        assert_eq!(
+            found
+                .iter()
+                .map(|r| r.resource.as_str())
+                .collect::<Vec<_>>(),
+            ["real.txt", "Foo", "Bar", "Baz"]
+        );
     }
 }

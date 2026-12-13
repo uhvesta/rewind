@@ -164,7 +164,7 @@ pub struct UninstrumentedRunResult {
 }
 
 /// Outcome of test-order isolation / shuffle probing (Stage 3).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderProbeResult {
     pub order_dependent: bool,
@@ -1411,6 +1411,7 @@ fn build_next_commands(
     failing_run_id: Option<&str>,
     proof: Option<&CausalProof>,
     signatures: &[LogSignatureMatch],
+    order: &[String],
 ) -> Vec<String> {
     let proj_str = proj.display().to_string();
     let mut cmds: Vec<String> = Vec::new();
@@ -1426,50 +1427,55 @@ fn build_next_commands(
         } => {
             if let Some(rid) = failing_run_id {
                 if let Some(step) = proof.and_then(|p| p.pivot.as_ref().map(|pv| pv.step)) {
-                    push_unique(format!("rewind where --run {rid} --step {step}"));
+                    push_unique(format!("rewind where {rid} --step {step}"));
                 } else {
-                    push_unique(format!("rewind where --run {rid}"));
+                    push_unique(format!("rewind where {rid}"));
                 }
-                push_unique(format!("rewind prove --run {rid}"));
+                push_unique(format!("rewind prove {rid}"));
             }
-            push_unique(format!("rewind check --seeds 200 --target {target}"));
+            push_unique(format!("rewind check --seeds 200 -- {target}"));
         }
         ReproVerdict::FlakeProven {
             kind: FlakeKind::Order,
         } => {
-            push_unique(format!("rewind bisect-order --target {target}"));
-            push_unique(format!("rewind check --seeds 200 --target {target}"));
+            let tests = if order.is_empty() {
+                target.to_owned()
+            } else {
+                order.join(" ")
+            };
+            push_unique(format!("rewind bisect-order --victim {target} -- {tests}"));
+            push_unique(format!("rewind check --seeds 200 -- {target}"));
         }
         ReproVerdict::FlakeProven {
             kind: FlakeKind::Time,
         } => {
             if let Some(rid) = failing_run_id {
-                push_unique(format!("rewind where --run {rid}"));
+                push_unique(format!("rewind where {rid}"));
             }
             push_unique(format!(
-                "rewind check --clock-chaos --seeds 200 --target {target}"
+                "rewind check --clock-chaos --seeds 200 -- {target}"
             ));
         }
         ReproVerdict::FlakeProven {
             kind: FlakeKind::Environment,
         } => {
-            push_unique(format!("rewind sweep-env --target {target}"));
+            push_unique(format!("rewind sweep-env -- {target}"));
             push_unique(format!("rewind verify-inputs --dir {proj_str}"));
         }
         ReproVerdict::DeterministicFailure => {
             if let Some(rid) = failing_run_id {
-                push_unique(format!("rewind where --run {rid}"));
+                push_unique(format!("rewind where {rid}"));
             }
             push_unique(format!("rewind why-failed --dir {proj_str}"));
         }
         ReproVerdict::FlakeSuspected { .. } => {
             if let Some(rid) = failing_run_id {
-                push_unique(format!("rewind prove --run {rid}"));
-                push_unique(format!("rewind where --run {rid}"));
+                push_unique(format!("rewind prove {rid}"));
+                push_unique(format!("rewind where {rid}"));
             } else {
-                push_unique(format!("rewind why-no-repro --dir {proj_str}"));
+                push_unique(format!("rewind why-no-repro --target {target}"));
             }
-            push_unique(format!("rewind check --seeds 200 --target {target}"));
+            push_unique(format!("rewind check --seeds 200 -- {target}"));
         }
         ReproVerdict::Infrastructure { .. } => {
             for sig in signatures {
@@ -1480,8 +1486,8 @@ fn build_next_commands(
             push_unique(format!("rewind why-failed --dir {proj_str}"));
         }
         ReproVerdict::Inconclusive { .. } => {
-            push_unique(format!("rewind why-no-repro --dir {proj_str}"));
-            push_unique(format!("rewind check --seeds 200 --target {target}"));
+            push_unique(format!("rewind why-no-repro --target {target}"));
+            push_unique(format!("rewind check --seeds 200 -- {target}"));
             push_unique(format!("rewind why-failed --dir {proj_str}"));
         }
     }
@@ -1602,8 +1608,15 @@ pub fn execute_repro_with_local_env(
             signature_ids,
             summary,
         };
-        let next_commands =
-            build_next_commands(&verdict, &target, &cfg.project_dir, None, None, &signatures);
+        let next_commands = build_next_commands(
+            &verdict,
+            &target,
+            &cfg.project_dir,
+            None,
+            None,
+            &signatures,
+            &[],
+        );
         return Ok(ReproReport {
             schema_version: REPRO_SCHEMA_VERSION.to_string(),
             verdict,
@@ -1655,8 +1668,15 @@ pub fn execute_repro_with_local_env(
             detail: reason.clone(),
         });
         let verdict = ReproVerdict::Inconclusive { reason };
-        let mut next_commands =
-            build_next_commands(&verdict, &target, &cfg.project_dir, None, None, &signatures);
+        let mut next_commands = build_next_commands(
+            &verdict,
+            &target,
+            &cfg.project_dir,
+            None,
+            None,
+            &signatures,
+            &[],
+        );
         if capsule.tasks.len() > 1 {
             let bisect_cmd = format!("rewind bisect-tasks --dir {}", cfg.project_dir.display());
             if !next_commands.contains(&bisect_cmd) {
@@ -1709,13 +1729,37 @@ pub fn execute_repro_with_local_env(
         uninstrumented_failures > 0 && uninstrumented_failures < uninstrumented_runs.len();
 
     if uninstrumented_failures == uninstrumented_runs.len() {
+        let mut order_probe = None;
+        if plan.test_order.len() > 1 {
+            let mut isolated = plan.clone();
+            isolated.test_order = vec![plan.target.clone()];
+            if executor.run_uninstrumented(&isolated)?.passed {
+                order_probe = Some(OrderProbeResult {
+                    order_dependent: true,
+                    isolated_passed: Some(true),
+                    detail: "Victim passed alone after repeated failures in recorded order".into(),
+                    ..Default::default()
+                });
+            }
+        }
         stages.push(ReproStageRecord {
             stage: 2,
             name: "deterministic_reruns".to_string(),
-            status: "deterministic_failure".to_string(),
+            status: if order_probe.is_some() {
+                "order_dependent"
+            } else {
+                "deterministic_failure"
+            }
+            .to_string(),
             detail: format!("{uninstrumented_failures}/{reruns} uninstrumented reruns failed"),
         });
-        let verdict = ReproVerdict::DeterministicFailure;
+        let verdict = if order_probe.is_some() {
+            ReproVerdict::FlakeProven {
+                kind: FlakeKind::Order,
+            }
+        } else {
+            ReproVerdict::DeterministicFailure
+        };
         let culprit_ranges = compute_culprit_ranges(capsule, sketch.as_ref(), None, &[]);
         let next_commands = build_next_commands(
             &verdict,
@@ -1724,11 +1768,12 @@ pub fn execute_repro_with_local_env(
             None,
             None,
             &signatures,
+            &plan.test_order,
         );
         let (signature_matched_runs, unmatched_failures) = evaluate_signature_counts(
             effective_signature.as_ref(),
             &uninstrumented_runs,
-            None,
+            order_probe.as_ref(),
             None,
             None,
             executor,
@@ -1744,7 +1789,7 @@ pub fn execute_repro_with_local_env(
             launch_plan: Some(plan),
             stages,
             uninstrumented_runs,
-            order_probe: None,
+            order_probe,
             guided_outcome: None,
             proof: None,
             failing_run_id: None,
@@ -1788,6 +1833,7 @@ pub fn execute_repro_with_local_env(
             None,
             None,
             &signatures,
+            &plan.test_order,
         );
         let (signature_matched_runs, unmatched_failures) = evaluate_signature_counts(
             effective_signature.as_ref(),
@@ -1862,6 +1908,7 @@ pub fn execute_repro_with_local_env(
             None,
             None,
             &signatures,
+            &plan.test_order,
         );
         let (signature_matched_runs, unmatched_failures) = evaluate_signature_counts(
             effective_signature.as_ref(),
@@ -1938,6 +1985,7 @@ pub fn execute_repro_with_local_env(
         Some(&failing_run_id),
         Some(&proof),
         &signatures,
+        &plan.test_order,
     );
 
     let (signature_matched_runs, unmatched_failures) = evaluate_signature_counts(
@@ -2393,6 +2441,7 @@ mod tests {
             uninstrumented: RefCell::new(VecDeque::from(vec![
                 fail_res.clone(),
                 fail_res.clone(),
+                fail_res.clone(),
                 fail_res,
             ])),
             order_probe: OrderProbeResult {
@@ -2419,6 +2468,18 @@ mod tests {
         assert_eq!(report.verdict, ReproVerdict::DeterministicFailure);
         assert_eq!(report.uninstrumented_runs.len(), 3);
         assert!(report.order_probe.is_none());
+        exec.uninstrumented
+            .borrow_mut()
+            .extend(report.uninstrumented_runs.clone());
+        let victim =
+            execute_repro_with_local_env(&cap, &cfg, &matching_local_env(), true, &exec).unwrap();
+        assert_eq!(
+            victim.verdict,
+            ReproVerdict::FlakeProven {
+                kind: FlakeKind::Order
+            }
+        );
+        assert!(victim.next_commands.iter().all(|c| !c.contains("--target")));
         assert!(report
             .culprit_ranges
             .iter()
@@ -2669,11 +2730,11 @@ mod tests {
         assert!(report
             .next_commands
             .iter()
-            .any(|c| c == "rewind where --run fail-1 --step 3"));
+            .any(|c| c == "rewind where fail-1 --step 3"));
         assert!(report
             .next_commands
             .iter()
-            .any(|c| c == "rewind prove --run fail-1"));
+            .any(|c| c == "rewind prove fail-1"));
 
         let proven: Vec<&CulpritRange> =
             report.culprit_ranges.iter().filter(|c| c.proven).collect();

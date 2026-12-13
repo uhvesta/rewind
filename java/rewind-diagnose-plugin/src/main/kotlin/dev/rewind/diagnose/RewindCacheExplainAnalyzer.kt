@@ -20,7 +20,9 @@ internal object RewindCacheExplainAnalyzer {
     internal const val FINGERPRINTS_SCHEMA_VERSION = "rewind-cache-fingerprints/v1"
     internal const val EXPLAIN_SCHEMA_VERSION = "rewind-cache-explain/v1"
     private const val MAX_PROVIDER_UNWRAP_DEPTH = 6
-    private val IDENTITY_HASH_REGEX = Regex("(?<=[A-Za-z0-9_\$\\]])@[0-9a-fA-F]{4,16}(?![0-9a-fA-F])")
+    private val IDENTITY_HASH_REGEX = Regex(
+        """(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)+|\[+L[A-Za-z0-9_/.$]+;|[A-Za-z_][A-Za-z0-9_]*\$[A-Za-z0-9_$]+)@[0-9a-fA-F]{4,16}\b"""
+    )
     private val REWIND_AGENT_ARG_REGEX = Regex("-javaagent:[^\\s,\\]\"]+")
     private val REWIND_REWIND_AGENT_ARG_REGEX = Regex("-javaagent:[^\\s,\\]\"]*rewind[^\\s,\\]\"]*\\.jar")
     private val REWIND_BOOTCLASSPATH_ARG_REGEX =
@@ -95,7 +97,18 @@ internal object RewindCacheExplainAnalyzer {
         val changedInputFiles: List<ChangedInputFile>,
         val changedInputProperties: List<ChangedInputProperty>,
         val absolutePathLeaks: List<AbsolutePathLeak>
-    )
+    ) {
+        val summary: String get() = buildString {
+            append("Task '$taskPath' cache miss ($missKind): ")
+            append("${changedInputFiles.size} file changes")
+            if (changedInputFiles.isNotEmpty()) {
+                append(changedInputFiles.joinToString(", ", " [", "]", limit = 3) { it.path + " (" + it.changeKind + ")" })
+            }
+            append(", ${changedInputProperties.size} property changes")
+            if (absolutePathLeaks.isNotEmpty()) append(", ${absolutePathLeaks.size} absolute path leaks")
+            executionReasons.firstOrNull()?.let { append(". ").append(it) }
+        }
+    }
 
     data class ChangedDependency(
         val coordinate: String,
@@ -143,9 +156,11 @@ internal object RewindCacheExplainAnalyzer {
 
     fun mergeDependencyHashes(
         previous: Map<String, String>,
-        current: Map<String, String>
+        current: Map<String, String>,
+        activeDependencyKeys: Set<String>? = null,
+        maxEntries: Int = Int.MAX_VALUE
     ): Map<String, String> {
-        val merged = TreeMap<String, String>(previous)
+        val merged = retainedHistory(previous, current.keys, activeDependencyKeys, maxEntries)
         merged.putAll(current)
         return merged
     }
@@ -365,8 +380,8 @@ internal object RewindCacheExplainAnalyzer {
         return current
     }
 
-    private fun normalizeIdentityHashes(text: String): String =
-        IDENTITY_HASH_REGEX.replace(text, "@<id>")
+    internal fun normalizeIdentityHashes(text: String): String =
+        IDENTITY_HASH_REGEX.replace(text, "$1@<id>")
 
     private fun snapshotInputFiles(task: Task, canonicalRoot: Path): List<InputFileFingerprint> {
         val rawFiles = runCatching { task.inputs.files.files }.getOrNull() ?: return emptyList()
@@ -512,7 +527,8 @@ internal object RewindCacheExplainAnalyzer {
     private fun containsPathSegment(text: String, prefix: String): Boolean {
         var idx = text.indexOf(prefix)
         while (idx >= 0) {
-            val beforeOk = idx == 0 || isPathBoundary(text[idx - 1])
+            val beforeOk = idx == 0 || isPathBoundary(text[idx - 1]) ||
+                (prefix.startsWith('/') && idx >= 3 && text.startsWith("://", idx - 3))
             val afterIdx = idx + prefix.length
             val afterOk = afterIdx == text.length || isPathAfterBoundary(text[afterIdx])
             if (beforeOk && afterOk) return true
@@ -527,15 +543,33 @@ internal object RewindCacheExplainAnalyzer {
     private fun isPathAfterBoundary(ch: Char): Boolean =
         ch == '/' || ch.isWhitespace() || ch in setOf(',', ':', ';', '"', '\'', ']', '}', ')')
 
+    // Always keep the current invocation. Fill remaining slots deterministically from prior builds.
+    private fun <T> retainedHistory(
+        previous: Map<String, T>,
+        current: Set<String>,
+        active: Set<String>?,
+        maxEntries: Int
+    ): TreeMap<String, T> {
+        val history = TreeMap<String, T>()
+        for (key in previous.keys.sorted()) {
+            if (history.size + current.size >= maxEntries) break
+            if (key !in current && (active == null || key in active)) history[key] = previous.getValue(key)
+        }
+        return history
+    }
+
     /**
      * Merges [previousRecords] with [currentRecords], updating any task present in the current
      * build while keeping unseen baselines from earlier runs.
      */
     fun mergeFingerprints(
         previousRecords: Map<String, TaskFingerprintRecord>,
-        currentRecords: List<TaskFingerprintRecord>
+        currentRecords: List<TaskFingerprintRecord>,
+        activeTaskPaths: Set<String>? = null,
+        maxEntries: Int = Int.MAX_VALUE
     ): List<TaskFingerprintRecord> {
-        val merged = TreeMap<String, TaskFingerprintRecord>(previousRecords)
+        val currentKeys = currentRecords.mapTo(HashSet()) { it.taskPath }
+        val merged = retainedHistory(previousRecords, currentKeys, activeTaskPaths, maxEntries)
         for (record in currentRecords) {
             merged[record.taskPath] = record
         }
@@ -579,7 +613,7 @@ internal object RewindCacheExplainAnalyzer {
                 it.contains("--rerun-tasks", ignoreCase = true)
             }
             val missKind = when {
-                changedFiles.isNotEmpty() || changedProps.isNotEmpty() -> "input_changed"
+                changedFiles.any { it.changeKind != "metadata_only_changed" } || changedProps.isNotEmpty() -> "input_changed"
                 isForcedRerun -> "forced_rerun"
                 else -> "execution_reason_only"
             }
@@ -803,6 +837,7 @@ internal object RewindCacheExplainAnalyzer {
                 sb.append("      \"taskPath\": ").append(RewindDiagnoseService.jsonStringOrNull(miss.taskPath)).append(",\n")
                 sb.append("      \"outcome\": ").append(RewindDiagnoseService.jsonStringOrNull(miss.outcome)).append(",\n")
                 sb.append("      \"missKind\": ").append(RewindDiagnoseService.jsonStringOrNull(miss.missKind)).append(",\n")
+                sb.append("      \"summary\": ").append(RewindDiagnoseService.jsonStringOrNull(miss.summary)).append(",\n")
                 sb.append("      \"executionReasons\": ")
                 RewindDiagnoseService.appendStringArray(sb, miss.executionReasons, indent = "      ")
                 sb.append(",\n")

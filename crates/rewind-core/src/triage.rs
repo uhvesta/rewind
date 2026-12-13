@@ -419,7 +419,19 @@ pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
         .any(|m| m.id == "order_dependent_state_leak")
         || all_runs.iter().any(|r| has_state_leak_failure(&r.record));
 
-    if isolated_pass_suite_fail || order_seed_disagreed || state_leak_matched {
+    let brittle = obs
+        .isolated_run
+        .as_ref()
+        .is_some_and(|r| r.record.status.is_test_failure())
+        && obs
+            .suite_run
+            .as_ref()
+            .is_some_and(|r| r.record.status.is_pass());
+    if brittle {
+        diagnostics
+            .push("Brittle test fails alone but passes after a suite state setter".to_string());
+    }
+    if brittle || isolated_pass_suite_fail || order_seed_disagreed || state_leak_matched {
         if isolated_pass_suite_fail {
             diagnostics.push(
                 "isolated run passed while suite run failed, indicating cross-test order pollution"
@@ -1120,7 +1132,7 @@ pub fn run_triage(
         && iso_obs.record.is_replayable()
         && iso_obs.record.unmanaged_threads_observed.unwrap_or(0) == 0;
 
-    if baseline_clean_pass {
+    if baseline_clean_pass || iso_obs.record.status.is_test_failure() {
         if let Some(suite) = &req.suite_target {
             let mut suite_req = req.base_req.clone();
             suite_req.target = suite.clone();
@@ -1136,7 +1148,7 @@ pub fn run_triage(
                 runs_executed += 1;
                 let failed = !obs.record.status.is_pass();
                 order_runs.push(obs);
-                if failed {
+                if failed == baseline_clean_pass {
                     break;
                 }
             }
@@ -2122,6 +2134,35 @@ fi
         });
         assert_eq!(r2.category, TriageCategory::OrderDependency);
 
+        let r2 = classify_triage_observations(&TriageObservations {
+            target: target.to_string(),
+            suite_target: Some("tests/test_prio.py".to_string()),
+            suite_tests: Vec::new(),
+            project_dir: dir.path().to_path_buf(),
+            runs_executed: 2,
+            isolated_run: Some(TriageRunObservation {
+                record: dummy_record("solo", target, RunStatus::Fail, 3),
+                events: vec![step_event(1, "T0", EventKind::Step)],
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            suite_run: Some(TriageRunObservation {
+                record: dummy_record("suite", target, RunStatus::Pass, 4),
+                events: Vec::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: None,
+            prior_runs: Vec::new(),
+        });
+        assert_eq!(r2.category, TriageCategory::OrderDependency);
+
+        assert!(r2.diagnostics.iter().any(|d| d.contains("Brittle")));
         // 3) Infrastructure beats OutsideManagedBoundary (e.g., exit 137 / wall_timeout with steps == 0)
         let mut infra_zero = dummy_record("infra_0", target, RunStatus::Timeout, 0);
         infra_zero.exit_code = 137;

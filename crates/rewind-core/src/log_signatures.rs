@@ -90,6 +90,8 @@ fn is_jvm_oom(line_lower: &str) -> bool {
         line_lower,
         &[
             "outofmemoryerror",
+            "direct buffer memory",
+            "unable to create native thread",
             "java heap space",
             "metaspace",
             "gc overhead limit exceeded",
@@ -173,7 +175,11 @@ pub fn is_environment_failure_signature(sig_id: &str) -> bool {
 }
 
 fn match_abi_keyword<'a>(line: &'a str) -> Option<&'static str> {
-    const KEYWORDS: [&str; 5] = [
+    const KEYWORDS: [&str; 9] = [
+        "UnsupportedClassVersionError",
+        "IncompatibleClassChangeError",
+        "AbstractMethodError",
+        "IllegalAccessError",
         "NoSuchMethodError",
         "NoSuchFieldError",
         "ClassNotFoundException",
@@ -187,6 +193,10 @@ fn extract_abi_symbol(line: &str, keyword: &str) -> Option<String> {
     let idx = line.find(keyword)?;
     let after = line[idx + keyword.len()..].trim_start();
     let after = after.strip_prefix(':')?.trim_start();
+    let after = after
+        .strip_prefix("Could not initialize class ")
+        .unwrap_or(after)
+        .trim();
     if after.is_empty() {
         return None;
     }
@@ -211,6 +221,97 @@ fn extract_abi_symbol(line: &str, keyword: &str) -> Option<String> {
     }
 }
 
+fn code_diagnostic(line: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    let has = |patterns: &[&str]| contains_any_ascii_ci(line, patterns);
+    let error = line.starts_with("e: ") || has(&["error", "failed", "exception"]);
+    let module_resolution = line
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == "resolutionexception");
+    Some(
+        if has(&[
+            "configuration cache problems found",
+            "cannot serialize object of type",
+        ]) {
+            (
+                "configuration_cache_error",
+                "Configuration cache serialization",
+                "Remove non-serializable state from task actions and use Gradle providers.",
+            )
+        } else if module_resolution
+            || has(&[
+                "java.lang.module.findexception",
+                "inaccessibleobjectexception",
+            ])
+        {
+            (
+                "jpms_module_error",
+                "Java module access or resolution",
+                "Check module paths, requires directives and package visibility.",
+            )
+        } else if line.contains("stackoverflowerror") {
+            (
+                "jvm_stack_overflow",
+                "JVM stack overflow",
+                "Inspect repeated stack frames for unintended recursion.",
+            )
+        } else if has(&["testtimedoutexception", "timed out after"]) {
+            (
+                "test_timeout",
+                "Test timeout",
+                "Check blocked threads and asynchronous test deadlines.",
+            )
+        } else if has(&[
+            "undefined symbols for architecture",
+            "undefined reference to",
+            "unsatisfiedlinkerror",
+        ]) || (has(&["file not found", "no such file or directory"])
+            && has(&["#include", "fatal error:", ".h:", ".hpp:"]))
+        {
+            (
+                "native_link_or_compile_error",
+                "Native compilation or linkage",
+                "Check include paths, linked libraries and JNI architecture.",
+            )
+        } else if has(&[
+            "symbolprocessingexception",
+            "kaptbaseerror",
+            "[ksp]",
+            "[kapt]",
+        ]) || (error && has(&["ksp", "kapt"]))
+        {
+            (
+                "annotation_processing_error",
+                "KSP or kapt failure",
+                "Check processor diagnostics and compatibility with the Kotlin compiler.",
+            )
+        } else if has(&["unresolved reference", "compilation error. see log"])
+            || (error && line.contains(".kt"))
+        {
+            (
+                "kotlin_compilation_error",
+                "Kotlin compilation",
+                "Check the reported Kotlin source location, imports and compile classpath.",
+            )
+        } else if has(&["not found: type", "not found: value", "[e006]"])
+            || (error && line.contains(".scala"))
+        {
+            (
+                "scala_compilation_error",
+                "Scala compilation",
+                "Check Scala imports and the compile classpath.",
+            )
+        } else if line.contains("unable to resolve class") || (error && line.contains(".groovy")) {
+            (
+                "groovy_compilation_error",
+                "Groovy compilation",
+                "Check Groovy imports and the compile classpath.",
+            )
+        } else {
+            return None;
+        },
+    )
+}
+
 fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMatch> {
     let lower = line.to_ascii_lowercase();
 
@@ -229,15 +330,30 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
         });
     }
 
-    if contains_http_status_code(&lower)
-        || contains_any_ascii_ci(
-            &lower,
-            &[
-                "could not resolve",
-                "connection timed out",
-                "unknownhostexception",
-            ],
-        )
+    let repository = contains_any_ascii_ci(
+        &lower,
+        &[
+            "could not resolve",
+            "could not get",
+            "could not head",
+            "repo.maven",
+            "jcenter",
+            "gradle.org",
+            "downloading https://",
+        ],
+    );
+    let socket_timeout = lower.contains("sockettimeoutexception");
+    if (!socket_timeout || repository)
+        && (contains_http_status_code(&lower)
+            || contains_any_ascii_ci(
+                &lower,
+                &[
+                    "could not resolve",
+                    "could not get 'http",
+                    "unknownhostexception",
+                ],
+            )
+            || (repository && (socket_timeout || lower.contains("connection timed out"))))
     {
         return Some(LogSignatureMatch {
             id: "dependency_resolve_http_error".to_string(),
@@ -256,6 +372,8 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
     if contains_any_ascii_ci(
         &lower,
         &[
+            "sockettimeoutexception",
+            "connection timed out",
             "connectionrefused",
             "connection refused",
             "econnrefused",
@@ -333,7 +451,7 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             label: "JVM OutOfMemoryError".to_string(),
             matched_text: truncate_line(line),
             source: source.to_string(),
-            remediation: "The JVM ran out of heap, metaspace, or GC budget. Increase -Xmx and reduce --max-workers=2.".to_string(),
+            remediation: "Check heap, metaspace, direct memory and native thread limits. Reduce worker parallelism before increasing memory limits.".to_string(),
             next_commands: vec![
                 "./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx2g".to_string(),
                 format!("rewind why-failed --dir {proj}"),
@@ -341,7 +459,17 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
         });
     }
 
-    if crate::schema::looks_like_instrumentation_linkage_corruption(line) {
+    // IncompatibleClassChangeError also occurs in ordinary dependency mismatches.
+    let app_class_change = lower.contains("incompatibleclasschangeerror")
+        && !contains_any_ascii_ci(
+            &lower,
+            &[
+                "rewind",
+                "does not implement collection",
+                "does not implement java.util.collection",
+            ],
+        );
+    if !app_class_change && crate::schema::looks_like_instrumentation_linkage_corruption(line) {
         return Some(LogSignatureMatch {
             id: "instrumentation_linkage_corruption".to_string(),
             category: SignatureCategory::Infra,
@@ -400,6 +528,18 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
         });
     }
 
+    if let Some((id, label, remediation)) = code_diagnostic(&lower) {
+        return Some(LogSignatureMatch {
+            id: id.to_string(),
+            category: SignatureCategory::Code,
+            label: label.to_string(),
+            matched_text: truncate_line(line),
+            source: source.to_string(),
+            remediation: remediation.to_string(),
+            next_commands: vec![format!("rewind why-failed --dir {proj}")],
+        });
+    }
+
     if is_statistical_assertion(&lower) {
         return Some(LogSignatureMatch {
             id: "statistical_assertion".to_string(),
@@ -418,6 +558,7 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
     if contains_any_ascii_ci(
         &lower,
         &[
+            "comparisonfailure",
             "assertionerror",
             "assertionfailederror",
             "compilation failed",
@@ -499,7 +640,7 @@ mod tests {
             "Received status code 503 from server: Service Unavailable",
             "HTTP 504 Gateway Timeout while fetching dependency",
             "Could not resolve com.example:lib:1.2.3.",
-            "java.net.SocketTimeoutException: Connection timed out",
+            "Could not GET repo.maven.apache.org: java.net.SocketTimeoutException: Connection timed out",
             "java.net.UnknownHostException: repo.maven.apache.org",
         ];
         for text in cases {
@@ -869,5 +1010,114 @@ mod tests {
         );
         assert_eq!(app_abi.len(), 1);
         assert_eq!(app_abi[0].id, "classpath_abi_linkage");
+    }
+
+    #[test]
+    fn recognizes_compiler_runtime_and_test_diagnostics() {
+        for (id, cases) in [
+            (
+                "kotlin_compilation_error",
+                &[
+                    "Unresolved reference: A",
+                    "Compilation error. See log",
+                    "e: file:///Foo.kt:3:2 missing",
+                ][..],
+            ),
+            (
+                "scala_compilation_error",
+                &[
+                    "not found: type X",
+                    "not found: value x",
+                    "[E006]",
+                    "[error] Foo.scala:4",
+                ],
+            ),
+            (
+                "annotation_processing_error",
+                &[
+                    "SymbolProcessingException",
+                    "KaptBaseError",
+                    "e: [ksp] missing",
+                    "kapt failed",
+                ],
+            ),
+            (
+                "groovy_compilation_error",
+                &["unable to resolve class X", "Foo.groovy: error"],
+            ),
+            (
+                "native_link_or_compile_error",
+                &[
+                    "#include <foo.h> file not found",
+                    "fatal error: 'jni.h' file not found",
+                    "Undefined symbols for architecture",
+                    "undefined reference to x",
+                    "UnsatisfiedLinkError",
+                ],
+            ),
+            (
+                "classpath_abi_linkage",
+                &[
+                    "UnsupportedClassVersionError",
+                    "IncompatibleClassChangeError",
+                    "AbstractMethodError",
+                    "IllegalAccessError",
+                ],
+            ),
+            (
+                "jpms_module_error",
+                &[
+                    "java.lang.module.FindException",
+                    "ResolutionException",
+                    "InaccessibleObjectException",
+                ],
+            ),
+            (
+                "jvm_out_of_memory",
+                &[
+                    "OutOfMemoryError",
+                    "Direct buffer memory",
+                    "unable to create native thread",
+                    "Java heap space",
+                    "Metaspace",
+                ],
+            ),
+            ("jvm_stack_overflow", &["StackOverflowError"]),
+            (
+                "configuration_cache_error",
+                &[
+                    "Configuration cache problems found",
+                    "cannot serialize object of type X",
+                ],
+            ),
+            ("test_or_compile_failure", &["org.junit.ComparisonFailure"]),
+            (
+                "test_timeout",
+                &["TestTimedOutException", "test timed out after 500 ms"],
+            ),
+        ] {
+            for line in cases {
+                assert_eq!(classify_line(line, "log", ".").unwrap().id, id, "{line}");
+            }
+        }
+        assert!(classify_line("> Task :kspKotlin UP-TO-DATE", "log", ".").is_none());
+        assert_eq!(
+            extract_abi_symbol(
+                "NoClassDefFoundError: Could not initialize class com.example.Foo",
+                "NoClassDefFoundError"
+            )
+            .as_deref(),
+            Some("com.example.Foo")
+        );
+        assert_eq!(
+            classify_line(
+                "java.net.SocketTimeoutException: Connection timed out",
+                ":test",
+                "."
+            )
+            .unwrap()
+            .id,
+            "network_connection_error"
+        );
     }
 }

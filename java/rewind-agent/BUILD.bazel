@@ -178,6 +178,9 @@ _AGENT_TEST_CLASSES = [
     ("scheduling_chaos_rt_test", "dev.rewind.rt.SchedulingChaosRtTest"),
     ("shims_and_runner_test", "dev.rewind.rt.ShimsAndRunnerTest"),
     ("wakeup_and_pct_sync_test", "dev.rewind.rt.WakeupAndPctSyncTest"),
+    ("wave1a_transformer_test", "dev.rewind.agent.Wave1ATransformerTest"),
+    ("wave1a_primitives_and_hooks_test", "dev.rewind.rt.Wave1APrimitivesAndHooksTest"),
+    ("wave1a_scheduler_conformance_test", "dev.rewind.rt.Wave1ASchedulerConformanceTest"),
 ]
 
 [

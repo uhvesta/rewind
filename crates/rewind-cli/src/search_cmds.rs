@@ -2393,7 +2393,7 @@ public class TimerTest {
             RunStatus::Fail,
             Some(FailureInfo {
                 kind: "exception".to_string(),
-                message: "AssertionError: bad count\nat Worker.run(Worker.java:42)".to_string(),
+                message: "AssertionError: bad count\nat Worker.run(Worker.java:10)".to_string(),
                 step: Some(2),
                 thread: Some("T0".to_string()),
                 location: Some(LocationInfo {

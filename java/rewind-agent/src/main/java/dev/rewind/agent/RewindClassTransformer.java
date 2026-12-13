@@ -937,7 +937,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             String cacheKey = null;
             if (cacheEnabled) {
                 String hierarchyFp = fieldMetaCache.computeHierarchyFingerprint(loader, className);
-                String transformFlags = "v4|gran=" + (syncGranularity ? "sync" : "full")
+                String transformFlags = "v5|gran=" + (syncGranularity ? "sync" : "full")
                         + "|sr=" + staleReadsProp
                         + "|hier=" + hierarchyFp
                         + "|edr=" + descriptorRegistry.getFingerprint()
@@ -954,23 +954,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             byte[] transformed;
             try {
                 transformed = transformWithFlags(
-                        cr, loader, ClassWriter.COMPUTE_FRAMES, syncGranularity, metaInfo, descriptorRegistry);
-            } catch (IllegalArgumentException iae) {
-                if (iae.getMessage() != null && iae.getMessage().contains("JSR/RET")) {
-                    int majorVersion = cr.readUnsignedShort(6);
-                    if (majorVersion < Opcodes.V1_6) {
-                        try {
-                            transformed = transformWithFlags(
-                                    cr, loader, ClassWriter.COMPUTE_MAXS, syncGranularity, metaInfo, descriptorRegistry);
-                        } catch (Throwable ignored) {
-                            return null;
-                        }
-                    } else {
-                        return null;
-                    }
-                } else {
-                    throw iae;
-                }
+                        cr, loader, ClassWriter.COMPUTE_FRAMES, syncGranularity, staleReadsProp, metaInfo, descriptorRegistry);
+            } catch (org.objectweb.asm.MethodTooLargeException oversized) {
+                if (syncGranularity && !staleReadsProp) throw oversized;
+                transformed = transformWithFlags(
+                        cr, loader, ClassWriter.COMPUTE_FRAMES, true, false, metaInfo, descriptorRegistry);
             }
             if (transformed != null) {
                 if (cacheEnabled && cacheKey != null) {
@@ -995,14 +983,14 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             ClassLoader loader,
             int writerFlags,
             boolean syncGranularity,
+            boolean staleReadsEnabled,
             FieldMetaCache.ClassFieldInfo metaInfo,
             ExecutorDescriptorRegistry descriptorRegistry
     ) {
         ClassWriter cw = new LoaderAwareClassWriter(cr, writerFlags, loader);
         boolean hasMutableStaticFields = metaInfo != null && metaInfo.hasMutableStaticFields();
-        boolean hasClinit = metaInfo != null && metaInfo.hasClinit();
         RewindClassVisitor cv = new RewindClassVisitor(
-                cw, loader, fieldMetaCache, syncGranularity, hasMutableStaticFields, hasClinit, descriptorRegistry);
+                cw, loader, fieldMetaCache, syncGranularity, staleReadsEnabled, hasMutableStaticFields, descriptorRegistry);
         cr.accept(cv, ClassReader.EXPAND_FRAMES);
         return cw.toByteArray();
     }
@@ -1093,10 +1081,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 return t1;
             }
             if (isAssignable(t1, t2)) {
-                return type1;
+                return t1;
             }
             if (isAssignable(t2, t1)) {
-                return type2;
+                return t2;
             }
             TypeInfo info1 = readTypeInfo(t1);
             TypeInfo info2 = readTypeInfo(t2);
@@ -1161,36 +1149,33 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         private final ClassLoader loader;
         private final FieldMetaCache fieldMetaCache;
         private final boolean syncGranularity;
+        private final boolean staleReadsEnabled;
         private boolean hasMutableStaticFields;
-        private final boolean hasClinit;
         private final ExecutorDescriptorRegistry descriptorRegistry;
         private final ExecutorDescriptorRegistry.HierarchyLookup hierarchyLookup;
         private int classVersion = Opcodes.V1_5;
         private String className = "";
-        private String superName = "";
         private String sourceFile = "";
         private boolean isThreadSubclass = false;
         private boolean isLockSubclass = false;
         private boolean isInterface = false;
-        private final java.util.Set<String> skipFields = new java.util.HashSet<>();
-        private final java.util.Set<String> volatileFields = new java.util.HashSet<>();
-        private boolean fieldsRegistered = false;
+        private int bridgeIndex;
 
         RewindClassVisitor(
                 ClassVisitor cv,
                 ClassLoader loader,
                 FieldMetaCache fieldMetaCache,
                 boolean syncGranularity,
+                boolean staleReadsEnabled,
                 boolean hasMutableStaticFields,
-                boolean hasClinit,
                 ExecutorDescriptorRegistry descriptorRegistry
         ) {
             super(Opcodes.ASM9, cv);
             this.loader = loader;
             this.fieldMetaCache = fieldMetaCache;
             this.syncGranularity = syncGranularity;
+            this.staleReadsEnabled = staleReadsEnabled;
             this.hasMutableStaticFields = hasMutableStaticFields;
-            this.hasClinit = hasClinit;
             this.descriptorRegistry = descriptorRegistry != null
                     ? descriptorRegistry
                     : ExecutorDescriptorRegistry.getCurrent();
@@ -1206,10 +1191,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
             this.classVersion = version;
             this.className = name;
-            this.superName = superName;
             this.isInterface = (access & Opcodes.ACC_INTERFACE) != 0;
             if (name != null) {
-                cacheTypeInfo(name, superName, interfaces, this.isInterface);
+                RewindTypeFilter.cacheTypeInfo(loader, name, superName, interfaces, this.isInterface);
             }
             String rewrittenSuper = TYPE_REWRITES.get(superName);
             if (rewrittenSuper == null && "java/util/Random".equals(superName)) {
@@ -1230,28 +1214,30 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             super.visitSource(source, debug);
         }
 
-        @Override
-        public org.objectweb.asm.FieldVisitor visitField(int access, String name, String descriptor, String signature, Object value) {
-            if ((access & (Opcodes.ACC_FINAL | Opcodes.ACC_SYNTHETIC)) != 0) {
-                skipFields.add(name);
-            } else {
-                if ((access & Opcodes.ACC_VOLATILE) != 0) {
-                    volatileFields.add(name);
-                }
-                if ((access & Opcodes.ACC_STATIC) != 0 && name != null && !name.startsWith("$")) {
-                    hasMutableStaticFields = true;
-                }
+        // LambdaMetafactory needs the original arity. Supply the two location arguments here.
+        Handle locationBridge(String hook, String descriptor, int line) {
+            String name = "$rewind$" + hook + "$" + bridgeIndex++;
+            int access = Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC
+                    | (isInterface ? Opcodes.ACC_PUBLIC : Opcodes.ACC_PRIVATE);
+            MethodVisitor bridge = super.visitMethod(access, name, descriptor, null, null);
+            bridge.visitCode();
+            int slot = 0;
+            for (Type arg : Type.getArgumentTypes(descriptor)) {
+                bridge.visitVarInsn(arg.getOpcode(Opcodes.ILOAD), slot);
+                slot += arg.getSize();
             }
-            return super.visitField(access, name, descriptor, signature, value);
+            bridge.visitLdcInsn(sourceFile);
+            bridge.visitLdcInsn(line);
+            bridge.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, hook,
+                    descriptor.replace(")V", "Ljava/lang/String;I)V"), false);
+            bridge.visitInsn(Opcodes.RETURN);
+            bridge.visitMaxs(0, 0);
+            bridge.visitEnd();
+            return new Handle(Opcodes.H_INVOKESTATIC, className, name, descriptor, isInterface);
         }
 
         @Override
         public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
-            if (!fieldsRegistered) {
-                fieldsRegistered = true;
-                fieldMetaCache.registerClassMeta(
-                        loader, className, superName, skipFields, volatileFields, hasMutableStaticFields, hasClinit);
-            }
             if ((access & Opcodes.ACC_NATIVE) != 0
                     && className != null
                     && dev.rewind.rt.RewindJniObserver.isEnabled()) {
@@ -1277,13 +1263,18 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 descriptorRunCall = descriptorRegistry.matchMethodEntry(className, name, descriptor, hierarchyLookup);
             }
 
-            return new RewindMethodVisitor(
-                    mv, outAccess, name, descriptor,
-                    classVersion, className, sourceFile, isStatic, isClinit, isInit, isInterface,
+            MethodVisitor visitor = new RewindMethodVisitor(
+                    this, mv, outAccess, name, descriptor,
+                    classVersion, className, sourceFile, isStatic, isClinit, isInit,
                     isThreadSubclass, isLockSubclass, wrapSynchronized, isThreadRun,
-                    syncGranularity, hasMutableStaticFields, loader, fieldMetaCache,
+                    syncGranularity, staleReadsEnabled, hasMutableStaticFields, loader, fieldMetaCache,
                     descriptorRegistry, hierarchyLookup, descriptorRunCall
             );
+            if ((classVersion & 0xffff) <= Opcodes.V1_6) {
+                return new org.objectweb.asm.commons.JSRInlinerAdapter(
+                        visitor, outAccess, name, descriptor, signature, exceptions);
+            }
+            return visitor;
         }
     }
 
@@ -1294,12 +1285,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         private final boolean isStatic;
         private final boolean isClinit;
         private final boolean isInit;
-        private final boolean isInterface;
         private final boolean isThreadSubclass;
         private final boolean isLockSubclass;
         private final boolean wrapSynchronized;
         private final boolean isThreadRun;
         private final boolean syncGranularity;
+        private final boolean staleReadsEnabled;
         private final boolean hasMutableStaticFields;
         private final ClassLoader loader;
         private final FieldMetaCache fieldMetaCache;
@@ -1314,7 +1305,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         private Label tryEnd;
         private Label catchHandler;
 
+        private final RewindClassVisitor enclosing;
+        private int normalReturn = -1;
+
         RewindMethodVisitor(
+                RewindClassVisitor enclosing,
                 MethodVisitor mv,
                 int access,
                 String name,
@@ -1325,12 +1320,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 boolean isStatic,
                 boolean isClinit,
                 boolean isInit,
-                boolean isInterface,
                 boolean isThreadSubclass,
                 boolean isLockSubclass,
                 boolean wrapSynchronized,
                 boolean isThreadRun,
                 boolean syncGranularity,
+                boolean staleReadsEnabled,
                 boolean hasMutableStaticFields,
                 ClassLoader loader,
                 FieldMetaCache fieldMetaCache,
@@ -1339,18 +1334,19 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 ExecutorDescriptorRegistry.MatchedCall descriptorRunCall
         ) {
             super(Opcodes.ASM9, mv, access, name, descriptor);
+            this.enclosing = enclosing;
             this.classVersion = classVersion;
             this.className = className;
             this.sourceFile = sourceFile;
             this.isStatic = isStatic;
             this.isClinit = isClinit;
             this.isInit = isInit;
-            this.isInterface = isInterface;
             this.isThreadSubclass = isThreadSubclass;
             this.isLockSubclass = isLockSubclass;
             this.wrapSynchronized = wrapSynchronized;
             this.isThreadRun = isThreadRun;
             this.syncGranularity = syncGranularity;
+            this.staleReadsEnabled = staleReadsEnabled;
             this.hasMutableStaticFields = hasMutableStaticFields;
             this.loader = loader;
             this.fieldMetaCache = fieldMetaCache;
@@ -1432,6 +1428,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         public void visitMaxs(int maxStack, int maxLocals) {
             if ((wrapSynchronized || isThreadRun || isClinit || descriptorRunCall != null) && tryStart != null) {
                 mv.visitLabel(tryEnd);
+                if (normalReturn != -1) {
+                    onMethodExit(normalReturn);
+                    mv.visitInsn(normalReturn);
+                }
                 mv.visitLabel(catchHandler);
                 if (wrapSynchronized) {
                     pushSynchronizedTarget();
@@ -1492,11 +1492,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
         @Override
         public void visitFieldInsn(int opcode, String owner, String name, String descriptor) {
-            if (!isClinit && !isInit && !isInterface
+            if (!isClinit && (!isInit || methodEntered)
                     && !owner.startsWith("java/") && !owner.startsWith("javax/")
                     && !owner.startsWith("org/jacoco/")
                     && !isRewindInternal(owner)) {
-                boolean instrumentField = (syncGranularity && !Boolean.getBoolean("rewind.staleReads"))
+                boolean instrumentField = (syncGranularity && !staleReadsEnabled)
                         ? fieldMetaCache.isVolatileField(loader, owner, name)
                         : !fieldMetaCache.shouldSkipField(loader, owner, name);
                 if (instrumentField) {
@@ -1505,7 +1505,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         super.visitLdcInsn(owner);
                         emitOnFieldAccess(owner, name, false, isVolatile);
                         super.visitFieldInsn(opcode, owner, name, descriptor);
-                        if (!isVolatile) {
+                        if (staleReadsEnabled && !isVolatile) {
                             Label skipStale = new Label();
                             super.visitFieldInsn(Opcodes.GETSTATIC, HOOKS, "STALE_READS_ACTIVE", "Z");
                             super.visitJumpInsn(Opcodes.IFEQ, skipStale);
@@ -1524,7 +1524,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     } else if (opcode == Opcodes.PUTSTATIC) {
                         super.visitLdcInsn(owner);
                         emitOnFieldAccess(owner, name, true, isVolatile);
-                        if (!isVolatile) {
+                        if (staleReadsEnabled && !isVolatile) {
                             Label skipStale = new Label();
                             super.visitFieldInsn(Opcodes.GETSTATIC, HOOKS, "STALE_READS_ACTIVE", "Z");
                             super.visitJumpInsn(Opcodes.IFEQ, skipStale);
@@ -1554,7 +1554,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     } else if (opcode == Opcodes.GETFIELD) {
                         super.visitInsn(Opcodes.DUP);
                         emitOnFieldAccess(owner, name, false, isVolatile);
-                        if (!isVolatile) {
+                        if (staleReadsEnabled && !isVolatile) {
                             Label fastPath = new Label();
                             Label doneLabel = new Label();
                             super.visitFieldInsn(Opcodes.GETSTATIC, HOOKS, "STALE_READS_ACTIVE", "Z");
@@ -1584,7 +1584,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         storeLocal(tmpVal);
                         super.visitInsn(Opcodes.DUP);
                         emitOnFieldAccess(owner, name, true, isVolatile);
-                        if (!isVolatile) {
+                        if (staleReadsEnabled && !isVolatile) {
                             Label skipStale = new Label();
                             super.visitFieldInsn(Opcodes.GETSTATIC, HOOKS, "STALE_READS_ACTIVE", "Z");
                             super.visitJumpInsn(Opcodes.IFEQ, skipStale);
@@ -1684,6 +1684,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
         @Override
         public void visitInsn(int opcode) {
+            // A throwing release must never run the exceptional release as well.
+            if (wrapSynchronized && opcode >= Opcodes.IRETURN && opcode <= Opcodes.RETURN) {
+                normalReturn = opcode;
+                mv.visitJumpInsn(Opcodes.GOTO, tryEnd);
+                return;
+            }
             if (!isClinit && opcode == Opcodes.MONITORENTER) {
                 pushFileLine();
                 super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorEnter", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
@@ -1973,6 +1979,35 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             String owner = h.getOwner();
             String name = h.getName();
             String desc = h.getDesc();
+            if (tag == Opcodes.H_INVOKESTATIC) {
+                if ("java/util/concurrent/locks/LockSupport".equals(owner)) {
+                    switch (name + desc) {
+                        case "unpark(Ljava/lang/Thread;)V":
+                        case "park()V": case "park(Ljava/lang/Object;)V":
+                        case "parkNanos(J)V": case "parkNanos(Ljava/lang/Object;J)V":
+                        case "parkUntil(J)V": case "parkUntil(Ljava/lang/Object;J)V":
+                            return enclosing.locationBridge(name, desc, currentLine);
+                    }
+                }
+                if ("java/lang/Thread".equals(owner) && "sleep".equals(name)
+                        && ("(J)V".equals(desc) || "(JI)V".equals(desc))) {
+                    return enclosing.locationBridge("threadSleep", desc, currentLine);
+                }
+            } else if (tag == Opcodes.H_INVOKEVIRTUAL) {
+                if ("java/lang/Object".equals(owner) && "()V".equals(desc)
+                        && ("notify".equals(name) || "notifyAll".equals(name))) {
+                    return enclosing.locationBridge("notify".equals(name) ? "objectNotify" : "objectNotifyAll",
+                            "(Ljava/lang/Object;)V", currentLine);
+                }
+                if ("java/lang/Thread".equals(owner)) {
+                    if ("interrupt".equals(name) && "()V".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "threadInterrupt", "(Ljava/lang/Thread;)V", false);
+                    }
+                    if ("join".equals(name) && ("()V".equals(desc) || "(J)V".equals(desc) || "(JI)V".equals(desc))) {
+                        return enclosing.locationBridge("threadJoin", "(Ljava/lang/Thread;" + desc.substring(1), currentLine);
+                    }
+                }
+            }
             if (tag == Opcodes.H_NEWINVOKESPECIAL && "<init>".equals(name)) {
                 if ("java/lang/Thread".equals(owner)) {
                     return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_THREAD, "<init>", desc, false);
@@ -2960,15 +2995,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
 
             // Atomic* pre-access preemption hook
-            if (opcode == Opcodes.INVOKEVIRTUAL && ATOMIC_OWNERS.contains(owner) && ATOMIC_METHODS.contains(name)) {
+            if (opcode == Opcodes.INVOKEVIRTUAL && ATOMIC_METHODS.contains(name) && isSubclassOf(owner, ATOMIC_OWNERS)) {
                 boolean isWeakCas = name.startsWith("weakCompareAndSet")
                         && Type.getReturnType(descriptor).getSort() == Type.BOOLEAN;
                 Type[] argTypes = Type.getArgumentTypes(descriptor);
-                Label normalLabel = new Label();
-                Label doneLabel = new Label();
-                super.visitFieldInsn(Opcodes.GETSTATIC, HOOKS, "STALE_READS_ACTIVE", "Z");
-                super.visitJumpInsn(Opcodes.IFEQ, normalLabel);
-
                 int[] argLocals = new int[argTypes.length];
                 for (int i = argTypes.length - 1; i >= 0; i--) {
                     argLocals[i] = newLocal(argTypes[i]);
@@ -2998,57 +3028,38 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 } else {
                     super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                 }
-                boolean isCasBoolean = "compareAndSet".equals(name) || isWeakCas;
-                if (isCasBoolean) {
-                    super.visitInsn(Opcodes.DUP);
-                    int okLocal = newLocal(Type.BOOLEAN_TYPE);
-                    storeLocal(okLocal);
+                if (staleReadsEnabled) {
+                    Type result = Type.getReturnType(descriptor);
+                    boolean exchange = name.startsWith("compareAndExchange") && argTypes.length >= 2
+                            && result.equals(argTypes[argTypes.length - 2]);
+                    boolean cas = ("compareAndSet".equals(name) || isWeakCas) && result.equals(Type.BOOLEAN_TYPE);
+                    int witness = -1;
+                    if (cas || exchange) {
+                        witness = newLocal(result);
+                        super.visitInsn(result.getSize() == 2 ? Opcodes.DUP2 : Opcodes.DUP);
+                        storeLocal(witness);
+                    }
                     loadLocal(targetLocal);
                     super.visitLdcInsn(name);
-                    loadLocal(okLocal);
-                } else {
-                    loadLocal(targetLocal);
-                    super.visitLdcInsn(name);
-                    super.visitInsn(Opcodes.ICONST_1);
-                }
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicAfter", "(Ljava/lang/Object;Ljava/lang/String;Z)V", false);
-                super.visitJumpInsn(Opcodes.GOTO, doneLabel);
-
-                super.visitLabel(normalLabel);
-                if (!isWeakCas) {
-                    super.visitLdcInsn(owner);
-                    super.visitLdcInsn(name);
-                    pushFileLine();
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicAccess",
-                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
-                }
-                if (argTypes.length == 0) {
-                    super.visitInsn(Opcodes.DUP);
-                } else {
-                    int[] normArgLocals = new int[argTypes.length];
-                    for (int i = argTypes.length - 1; i >= 0; i--) {
-                        normArgLocals[i] = newLocal(argTypes[i]);
-                        storeLocal(normArgLocals[i]);
+                    if (cas) {
+                        loadLocal(witness);
+                    } else if (exchange) {
+                        loadLocal(witness);
+                        loadLocal(argLocals[argTypes.length - 2]);
+                        Label equal = new Label();
+                        Label done = new Label();
+                        ifCmp(result, EQ, equal);
+                        push(false);
+                        goTo(done);
+                        mark(equal);
+                        push(true);
+                        mark(done);
+                    } else {
+                        push(true);
                     }
-                    int normTargetLocal = newLocal(Type.getObjectType(owner));
-                    super.visitInsn(Opcodes.DUP);
-                    storeLocal(normTargetLocal);
-                    for (int i = 0; i < argTypes.length; i++) {
-                        loadLocal(normArgLocals[i]);
-                    }
-                    loadLocal(normTargetLocal);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicAfter",
+                            "(Ljava/lang/Object;Ljava/lang/String;Z)V", false);
                 }
-                super.visitLdcInsn(owner);
-                super.visitLdcInsn(name);
-                pushFileLine();
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicTarget",
-                        "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
-                if (isWeakCas) {
-                    emitWeakCasOrInvoke(opcode, owner, name, descriptor, isInterface);
-                } else {
-                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-                }
-                super.visitLabel(doneLabel);
                 return;
             }
 
@@ -3921,119 +3932,140 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             Type[] argTypes = Type.getArgumentTypes(descriptor);
             Type retType = Type.getReturnType(descriptor);
 
-            if (name.startsWith("weakCompareAndSet") && retType.getSort() == Type.BOOLEAN) {
+            boolean weak = name.startsWith("weakCompareAndSet") && retType.equals(Type.BOOLEAN_TYPE);
+            boolean exchange = name.startsWith("compareAndExchange");
+            boolean cas = weak || "compareAndSet".equals(name);
+            boolean update = name.startsWith("getAnd");
+            boolean write = name.startsWith("set");
+            boolean read = !write && !cas && !exchange && !update;
+            boolean establishHb = !name.endsWith("Opaque") && !name.endsWith("Plain")
+                    && !"get".equals(name) && !"set".equals(name);
+            int coordinates = argTypes.length - (read ? 0 : cas || exchange ? 2 : 1);
+            boolean instrument = staleReadsEnabled && coordinates >= 0
+                    && (write || retType.getSort() != Type.VOID)
+                    && (!cas || retType.equals(Type.BOOLEAN_TYPE))
+                    && (!exchange || retType.equals(argTypes[coordinates])
+                            || (isReference(retType) && isReference(argTypes[coordinates])))
+                    && (!read || isSupportedVarHandleStaleType(retType));
+            Label normal = new Label();
+            Label done = new Label();
+            if (instrument) {
+                super.visitFieldInsn(Opcodes.GETSTATIC, HOOKS, "STALE_READS_ACTIVE", "Z");
+                super.visitJumpInsn(Opcodes.IFEQ, normal);
+                int[] args = new int[argTypes.length];
+                for (int i = args.length - 1; i >= 0; i--) {
+                    args[i] = newLocal(argTypes[i]);
+                    storeLocal(args[i]);
+                }
+                int handle = newLocal(Type.getObjectType(owner));
+                dup();
+                storeLocal(handle);
+                int target = coordinates > 0 && isReference(argTypes[0]) ? args[0] : handle;
+                int oldVal = -1;
+                if (write) {
+                    // Capture the real prior value before set* mutates the location so stale-read
+                    // history has the actual pre-write value without fabricating 0/null.
+                    oldVal = newLocal(Type.getType(Object.class));
+                    loadLocal(handle);
+                    Type[] coordTypes = new Type[coordinates];
+                    for (int i = 0; i < coordinates; i++) {
+                        coordTypes[i] = argTypes[i];
+                        loadLocal(args[i]);
+                    }
+                    super.visitMethodInsn(
+                            Opcodes.INVOKEVIRTUAL,
+                            VARHANDLE_OWNER,
+                            "get",
+                            Type.getMethodDescriptor(Type.getType(Object.class), coordTypes),
+                            false
+                    );
+                    storeLocal(oldVal);
+                }
+                for (int arg : args) loadLocal(arg);
+                if (weak) emitWeakCasOrInvoke(opcode, owner, name, descriptor, isInterface);
+                else super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+
+                int result = -1;
+                if (!write) {
+                    result = newLocal(retType);
+                    storeLocal(result);
+                    if (read || establishHb) {
+                        loadLocal(handle);
+                        loadLocal(target);
+                        loadLocal(result);
+                        if (!read) box(retType);
+                        push(establishHb);
+                        pushFileLine();
+                        emitVarHandleMaybeStaleCall(read ? retType : Type.getType(Object.class));
+                        // An atomic operation must always return its real witness.
+                        if (!read) pop();
+                    }
+                }
+                if (!read) {
+                    Label skipWrite = new Label();
+                    if (cas) {
+                        loadLocal(result);
+                        ifZCmp(EQ, skipWrite);
+                    } else if (exchange) {
+                        loadLocal(result);
+                        loadLocal(args[coordinates]);
+                        ifCmp(retType, NE, skipWrite);
+                    }
+                    loadLocal(handle);
+                    loadLocal(target);
+                    if (write) {
+                        loadLocal(oldVal);
+                    } else if (cas) {
+                        loadLocal(args[coordinates]);
+                        box(argTypes[coordinates]);
+                    } else {
+                        loadLocal(result);
+                        box(retType);
+                    }
+                    int last = args.length - 1;
+                    Type value = argTypes[last];
+                    if (update && !name.startsWith("getAndSet") && !isReference(value)
+                            && value.equals(retType)) {
+                        loadLocal(result);
+                        loadLocal(args[last]);
+                        int operation = name.startsWith("getAndAdd") ? ADD
+                                : name.startsWith("getAndBitwiseAnd") ? AND
+                                : name.startsWith("getAndBitwiseOr") ? OR : XOR;
+                        math(operation, value);
+                        if (value.equals(Type.BYTE_TYPE) || value.equals(Type.SHORT_TYPE)
+                                || value.equals(Type.CHAR_TYPE)) cast(Type.INT_TYPE, value);
+                    } else {
+                        loadLocal(args[last]);
+                    }
+                    box(value);
+                    super.visitLdcInsn(name);
+                    push(establishHb);
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "varHandleRecordWrite",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;ZLjava/lang/String;I)V",
+                            false);
+                    mark(skipWrite);
+                    if (!write) loadLocal(result);
+                }
+                goTo(done);
+                mark(normal);
+            }
+            if (weak) {
                 emitWeakCasOrInvoke(opcode, owner, name, descriptor, isInterface);
-                return true;
-            }
-
-            if (("get".equals(name) || "getPlain".equals(name) || "getOpaque".equals(name))
-                    && argTypes.length == 1
-                    && argTypes[0].getSort() == Type.OBJECT
-                    && isSupportedVarHandleStaleType(retType)) {
-                Label normalLabel = new Label();
-                Label doneLabel = new Label();
-                super.visitFieldInsn(Opcodes.GETSTATIC, HOOKS, "STALE_READS_ACTIVE", "Z");
-                super.visitJumpInsn(Opcodes.IFEQ, normalLabel);
-
-                int targetLocal = newLocal(argTypes[0]);
-                storeLocal(targetLocal);
-                int vhLocal = newLocal(Type.getObjectType(VARHANDLE_OWNER));
-                super.visitInsn(Opcodes.DUP);
-                storeLocal(vhLocal);
-                loadLocal(targetLocal);
-                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-
-                int valLocal = newLocal(retType);
-                storeLocal(valLocal);
-                loadLocal(vhLocal);
-                loadLocal(targetLocal);
-                loadLocal(valLocal);
-                super.visitInsn(Opcodes.ICONST_0);
-                pushFileLine();
-                emitVarHandleMaybeStaleCall(retType);
-                super.visitJumpInsn(Opcodes.GOTO, doneLabel);
-
-                super.visitLabel(normalLabel);
+            } else {
                 super.visitLdcInsn(owner);
                 super.visitLdcInsn(name);
                 pushFileLine();
-                super.visitMethodInsn(
-                        Opcodes.INVOKESTATIC,
-                        HOOKS,
-                        "onVarHandleAccess",
-                        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
-                        false
-                );
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onVarHandleAccess",
+                        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
                 super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-                super.visitLabel(doneLabel);
-                return true;
             }
-
-            if (("set".equals(name) || "setPlain".equals(name) || "setOpaque".equals(name) || "setRelease".equals(name))
-                    && argTypes.length == 2
-                    && argTypes[0].getSort() == Type.OBJECT
-                    && retType.getSort() == Type.VOID) {
-                Label normalLabel = new Label();
-                Label doneLabel = new Label();
-                super.visitFieldInsn(Opcodes.GETSTATIC, HOOKS, "STALE_READS_ACTIVE", "Z");
-                super.visitJumpInsn(Opcodes.IFEQ, normalLabel);
-
-                Type valType = argTypes[1];
-                int valLocal = newLocal(valType);
-                storeLocal(valLocal);
-                int targetLocal = newLocal(argTypes[0]);
-                storeLocal(targetLocal);
-                int vhLocal = newLocal(Type.getObjectType(VARHANDLE_OWNER));
-                super.visitInsn(Opcodes.DUP);
-                storeLocal(vhLocal);
-                loadLocal(targetLocal);
-                loadLocal(valLocal);
-                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-
-                loadLocal(vhLocal);
-                loadLocal(targetLocal);
-                loadLocal(valLocal);
-                box(valType);
-                super.visitLdcInsn(name);
-                super.visitInsn("setRelease".equals(name) ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
-                pushFileLine();
-                super.visitMethodInsn(
-                        Opcodes.INVOKESTATIC,
-                        HOOKS,
-                        "varHandleRecordWrite",
-                        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;ZLjava/lang/String;I)V",
-                        false
-                );
-                super.visitJumpInsn(Opcodes.GOTO, doneLabel);
-
-                super.visitLabel(normalLabel);
-                super.visitLdcInsn(owner);
-                super.visitLdcInsn(name);
-                pushFileLine();
-                super.visitMethodInsn(
-                        Opcodes.INVOKESTATIC,
-                        HOOKS,
-                        "onVarHandleAccess",
-                        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
-                        false
-                );
-                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-                super.visitLabel(doneLabel);
-                return true;
-            }
-
-            super.visitLdcInsn(owner);
-            super.visitLdcInsn(name);
-            pushFileLine();
-            super.visitMethodInsn(
-                    Opcodes.INVOKESTATIC,
-                    HOOKS,
-                    "onVarHandleAccess",
-                    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
-                    false
-            );
-            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+            if (instrument) mark(done);
             return true;
+        }
+
+        private static boolean isReference(Type type) {
+            return type.getSort() == Type.OBJECT || type.getSort() == Type.ARRAY;
         }
 
         private static boolean isSupportedVarHandleStaleType(Type retType) {
@@ -4250,25 +4282,17 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         }
 
         private boolean isSubclassOf(String owner, Set<String> targets) {
-            if (targets.contains(owner)) {
-                return true;
-            }
+            return matchesHierarchy(owner, targets, new HashSet<String>());
+        }
+
+        private boolean matchesHierarchy(String owner, Set<String> targets, Set<String> visited) {
+            if (owner == null || !visited.add(owner)) return false;
+            if (targets.contains(owner)) return true;
             TypeInfo info = readTypeInfo(loader, owner);
-            int depth = 0;
-            while (info != null && depth < 16) {
-                if (info.superName != null && targets.contains(info.superName)) {
-                    return true;
-                }
-                for (String iface : info.interfaces) {
-                    if (targets.contains(iface)) {
-                        return true;
-                    }
-                }
-                if (info.superName == null || "java/lang/Object".equals(info.superName)) {
-                    break;
-                }
-                info = readTypeInfo(loader, info.superName);
-                depth++;
+            if (info == null) return false;
+            if (matchesHierarchy(info.superName, targets, visited)) return true;
+            for (String iface : info.interfaces) {
+                if (matchesHierarchy(iface, targets, visited)) return true;
             }
             return false;
         }

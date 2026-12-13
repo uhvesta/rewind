@@ -56,5 +56,6 @@ kt_jvm_library(
     for test_name, test_class in [
         ("rewind_diagnose_plugin_test", "dev.rewind.diagnose.RewindDiagnosePluginTest"),
         ("rewind_diagnose_extended_auditors_test", "dev.rewind.diagnose.RewindDiagnoseExtendedAuditorsTest"),
+        ("rewind_diagnose_wave1_test", "dev.rewind.diagnose.RewindDiagnoseWave1Test"),
     ]
 ]

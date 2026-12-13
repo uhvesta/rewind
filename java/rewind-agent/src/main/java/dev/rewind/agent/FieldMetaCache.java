@@ -27,6 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class FieldMetaCache {
     public static final class ClassFieldInfo {
         final String superName;
+        final Set<String> declaredFields;
         final Set<String> skipFields;
         final Set<String> volatileFields;
         final boolean hasMutableStaticFields;
@@ -35,6 +36,7 @@ public final class FieldMetaCache {
 
         ClassFieldInfo(
                 String superName,
+                Set<String> declaredFields,
                 Set<String> skipFields,
                 Set<String> volatileFields,
                 boolean hasMutableStaticFields,
@@ -47,9 +49,14 @@ public final class FieldMetaCache {
             this.volatileFields = volatileFields == null || volatileFields.isEmpty()
                     ? Collections.emptySet()
                     : Collections.unmodifiableSet(new HashSet<>(volatileFields));
+            Set<String> names = new HashSet<>(this.skipFields);
+            names.addAll(this.volatileFields);
+            if (declaredFields != null) names.addAll(declaredFields);
+            this.declaredFields = Collections.unmodifiableSet(names);
             this.hasMutableStaticFields = hasMutableStaticFields;
             this.hasClinit = hasClinit;
-            this.flagsSummary = buildFlagsSummary(superName, this.skipFields, this.volatileFields, hasMutableStaticFields);
+            this.flagsSummary = buildFlagsSummary(superName, this.skipFields, this.volatileFields, hasMutableStaticFields)
+                    + "|d=" + new java.util.TreeSet<>(names);
         }
 
         public boolean hasMutableStaticFields() {
@@ -109,8 +116,8 @@ public final class FieldMetaCache {
             if (meta == null) {
                 break;
             }
-            if (meta.skipFields.contains(fieldName)) {
-                return true;
+            if (meta.declaredFields.contains(fieldName)) {
+                return meta.skipFields.contains(fieldName);
             }
             cur = meta.superName;
             depth++;
@@ -129,11 +136,8 @@ public final class FieldMetaCache {
             if (meta == null) {
                 break;
             }
-            if (meta.skipFields.contains(fieldName)) {
-                return false;
-            }
-            if (meta.volatileFields.contains(fieldName)) {
-                return true;
+            if (meta.declaredFields.contains(fieldName)) {
+                return meta.volatileFields.contains(fieldName);
             }
             cur = meta.superName;
             depth++;
@@ -260,7 +264,7 @@ public final class FieldMetaCache {
         if (internalName != null) {
             getCacheForLoader(loader).put(
                     internalName,
-                    new ClassFieldInfo(superName, skipFields, volatileFields, hasMutableStaticFields, hasClinit)
+                    new ClassFieldInfo(superName, null, skipFields, volatileFields, hasMutableStaticFields, hasClinit)
             );
         }
     }
@@ -280,28 +284,68 @@ public final class FieldMetaCache {
 
     private static ClassFieldInfo loadMeta(ClassLoader loader, String internalName) {
         String resource = internalName + ".class";
-        InputStream in = null;
-        if (loader != null) {
-            in = loader.getResourceAsStream(resource);
+        InputStream in = loader == null ? ClassLoader.getSystemResourceAsStream(resource) : loader.getResourceAsStream(resource);
+        if (in != null) {
+            try (InputStream stream = in) {
+                return parseMeta(new ClassReader(stream));
+            } catch (IOException ignored) {
+                return null;
+            }
         }
-        if (in == null) {
-            in = ClassLoader.getSystemResourceAsStream(resource);
+        if (!(internalName.startsWith("java/") || internalName.startsWith("javax/")
+                || internalName.startsWith("jdk/") || internalName.startsWith("sun/")
+                || internalName.startsWith("com/sun/"))) return null;
+        try {
+            Class<?> type = Class.forName(internalName.replace('/', '.'), false, null);
+            Fields fields = new Fields();
+            for (java.lang.reflect.Field field : type.getDeclaredFields()) {
+                fields.add(field.getModifiers(), field.getName(), org.objectweb.asm.Type.getDescriptor(field.getType()));
+            }
+            Class<?> parent = type.getSuperclass();
+            return fields.info(parent == null ? null : parent.getName().replace('.', '/'), false);
+        } catch (ClassNotFoundException | LinkageError | SecurityException ignored) {
+            return null;
         }
-        if (in == null) {
-            return new ClassFieldInfo(null, Collections.emptySet(), Collections.emptySet(), false, false);
+    }
+
+    private static final class Fields {
+        final Set<String> declared = new HashSet<>();
+        final Set<String> skip = new HashSet<>();
+        final Set<String> volatiles = new HashSet<>();
+        boolean mutable;
+
+        void add(int access, String name, String descriptor) {
+            declared.add(name);
+            boolean synthetic = (access & Opcodes.ACC_SYNTHETIC) != 0;
+            boolean immutableBinding = (access & Opcodes.ACC_FINAL) != 0;
+            if (synthetic || immutableBinding) skip.add(name);
+            else if ((access & Opcodes.ACC_VOLATILE) != 0) volatiles.add(name);
+            if (!synthetic && (access & Opcodes.ACC_STATIC) != 0
+                    && (immutableBinding ? mutableReference(descriptor) : !name.startsWith("$"))) mutable = true;
         }
-        try (InputStream stream = in) {
-            return parseMeta(new ClassReader(stream));
-        } catch (IOException e) {
-            return new ClassFieldInfo(null, Collections.emptySet(), Collections.emptySet(), false, false);
+
+        ClassFieldInfo info(String parent, boolean clinit) {
+            return new ClassFieldInfo(parent, declared, skip, volatiles, mutable, clinit);
+        }
+    }
+
+    private static boolean mutableReference(String descriptor) {
+        if (descriptor.startsWith("[")) return true;
+        if (!descriptor.startsWith("L") || descriptor.contains("Logger")) return false;
+        switch (descriptor) {
+            case "Ljava/lang/String;": case "Ljava/lang/Class;": case "Ljava/util/regex/Pattern;":
+            case "Ljava/lang/Integer;": case "Ljava/lang/Long;": case "Ljava/lang/Short;":
+            case "Ljava/lang/Boolean;": case "Ljava/lang/Character;": case "Ljava/lang/Byte;":
+            case "Ljava/lang/Float;": case "Ljava/lang/Double;": case "Ljava/lang/Void;":
+                return false;
+            default: return true;
         }
     }
 
     private static ClassFieldInfo parseMeta(ClassReader cr) {
+        Fields fields = new Fields();
         String[] superHolder = new String[1];
-        Set<String> skip = new HashSet<>();
-        Set<String> volatiles = new HashSet<>();
-        boolean[] flags = new boolean[2]; // [0]=hasMutableStaticFields, [1]=hasClinit
+        boolean[] clinit = new boolean[1];
         cr.accept(new ClassVisitor(Opcodes.ASM9) {
             @Override
             public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
@@ -310,27 +354,18 @@ public final class FieldMetaCache {
 
             @Override
             public FieldVisitor visitField(int access, String name, String descriptor, String signature, Object value) {
-                if ((access & (Opcodes.ACC_FINAL | Opcodes.ACC_SYNTHETIC)) != 0) {
-                    skip.add(name);
-                } else {
-                    if ((access & Opcodes.ACC_VOLATILE) != 0) {
-                        volatiles.add(name);
-                    }
-                    if ((access & Opcodes.ACC_STATIC) != 0 && name != null && !name.startsWith("$")) {
-                        flags[0] = true;
-                    }
-                }
+                fields.add(access, name, descriptor);
                 return null;
             }
 
             @Override
             public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
                 if ("<clinit>".equals(name)) {
-                    flags[1] = true;
+                    clinit[0] = true;
                 }
                 return null;
             }
         }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-        return new ClassFieldInfo(superHolder[0], skip, volatiles, flags[0], flags[1]);
+        return fields.info(superHolder[0], clinit[0]);
     }
 }

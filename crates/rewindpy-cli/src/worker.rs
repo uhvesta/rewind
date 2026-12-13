@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct PythonWorker {
+    pub has_rewindpy: bool,
     pub python_exe: PathBuf,
     pub venv_dir: Option<PathBuf>,
     pub project_root: PathBuf,
@@ -96,7 +97,8 @@ impl PythonWorker {
     }
 
     fn is_fork_server_enabled(&self) -> bool {
-        if parse_env_bool("REWIND_FORK_SERVER") == Some(false)
+        if parse_env_bool("REWIND_NO_WARM_POOL") == Some(true)
+            || parse_env_bool("REWIND_FORK_SERVER") == Some(false)
             || parse_env_bool("REWIND_WARM_WORKER") == Some(false)
         {
             return false;
@@ -106,9 +108,12 @@ impl PythonWorker {
         {
             return true;
         }
-        self.pythonpath_entries
-            .iter()
-            .any(|p| p.join("rewindpy/fork_server.py").is_file())
+        cfg!(unix)
+            && (self.has_rewindpy
+                || self
+                    .pythonpath_entries
+                    .iter()
+                    .any(|p| p.join("rewindpy/fork_server.py").is_file()))
     }
 }
 
@@ -151,17 +156,32 @@ impl WorkerAdapter for PythonWorker {
         if matches!(req.snapshot.mode, SnapshotMode::Criu | SnapshotMode::Vm) {
             return Ok(None);
         }
-        if !self.is_fork_server_enabled() {
+        if req.no_warm_pool || !self.is_fork_server_enabled() {
             return Ok(None);
         }
-        Ok(Some(self.build_module_command(req, "rewindpy.fork_server")))
+        let mut cmd = self.build_module_command(req, "rewindpy.fork_server");
+        cmd.args.extend([
+            "--project-root".into(),
+            self.project_root.to_string_lossy().into_owned(),
+        ]);
+        if !req.target.is_empty() {
+            cmd.args
+                .extend(["--target-hint".into(), req.target.clone()]);
+        }
+        if req.target_kind == "script" {
+            // Script top-level code must only run in the child, with its own argv.
+            cmd.args.push("--skip-target-import".into());
+        }
+        Ok(Some(cmd))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rewind_core::schema::{PerturbationConfig, RuntimeKind, StrategyKind, DEFAULT_WALL_TIMEOUT_MS};
+    use rewind_core::schema::{
+        PerturbationConfig, RuntimeKind, StrategyKind, DEFAULT_WALL_TIMEOUT_MS,
+    };
     use std::fs;
     use std::sync::Mutex;
 
@@ -214,6 +234,7 @@ mod tests {
 
     fn sample_worker(pythonpath_entries: Vec<PathBuf>) -> PythonWorker {
         PythonWorker {
+            has_rewindpy: false,
             python_exe: PathBuf::from("/tmp/.venv/bin/python"),
             venv_dir: Some(PathBuf::from("/tmp/.venv")),
             project_root: PathBuf::from("/tmp/proj"),
@@ -272,7 +293,11 @@ mod tests {
         ]);
         let req = sample_req();
         let cmd = worker
-            .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .build_command(
+                &req,
+                Path::new("/tmp/run"),
+                Path::new("/tmp/run/.worker_config.json"),
+            )
             .unwrap();
         assert_eq!(cmd.program, "/tmp/.venv/bin/python");
         assert_eq!(cmd.args, vec!["-m", "rewindpy.worker"]);
@@ -291,7 +316,12 @@ mod tests {
     #[test]
     fn python_worker_build_server_command_modes() {
         let _lock = ENV_LOCK.lock().unwrap();
-        let _guard = EnvVarGuard::new(&["REWIND_FORK_SERVER", "REWIND_WARM_WORKER"]);
+        let _guard = EnvVarGuard::new(&[
+            "REWIND_FORK_SERVER",
+            "REWIND_WARM_WORKER",
+            "REWIND_NO_WARM_POOL",
+        ]);
+        env::remove_var("REWIND_NO_WARM_POOL");
 
         env::remove_var("REWIND_FORK_SERVER");
         env::remove_var("REWIND_WARM_WORKER");
@@ -299,6 +329,18 @@ mod tests {
         let empty_dir = TempDirGuard::new("no_fork_server");
         let worker_without_server = sample_worker(vec![empty_dir.path.clone()]);
         let req = sample_req();
+
+        let mut installed = sample_worker(vec![]);
+        installed.has_rewindpy = true;
+        assert_eq!(installed.is_fork_server_enabled(), cfg!(unix));
+        env::set_var("REWIND_FORK_SERVER", "1");
+        let mut cold = req.clone();
+        cold.no_warm_pool = true;
+        assert!(installed.build_server_command(&cold).unwrap().is_none());
+        env::set_var("REWIND_NO_WARM_POOL", "1");
+        assert!(!installed.is_fork_server_enabled());
+        env::remove_var("REWIND_NO_WARM_POOL");
+        env::remove_var("REWIND_FORK_SERVER");
 
         // Disabled by default when no fork_server.py exists and env vars are unset.
         assert!(worker_without_server
@@ -313,8 +355,24 @@ mod tests {
             .unwrap()
             .expect("REWIND_FORK_SERVER=1 should enable fork server");
         assert_eq!(cmd.program, "/tmp/.venv/bin/python");
-        assert_eq!(cmd.args, vec!["-m", "rewindpy.fork_server"]);
-        assert_eq!(cmd.env, worker_without_server.build_command(&req, Path::new(""), Path::new("")).unwrap().env);
+        assert_eq!(
+            cmd.args,
+            [
+                "-m",
+                "rewindpy.fork_server",
+                "--project-root",
+                "/tmp/proj",
+                "--target-hint",
+                "tests/test_a.py::test_x"
+            ]
+        );
+        assert_eq!(
+            cmd.env,
+            worker_without_server
+                .build_command(&req, Path::new(""), Path::new(""))
+                .unwrap()
+                .env
+        );
 
         // Opt-in via REWIND_WARM_WORKER=true.
         env::remove_var("REWIND_FORK_SERVER");
@@ -323,7 +381,17 @@ mod tests {
             .build_server_command(&req)
             .unwrap()
             .expect("REWIND_WARM_WORKER=true should enable fork server");
-        assert_eq!(warm_cmd.args, vec!["-m", "rewindpy.fork_server"]);
+        assert_eq!(
+            warm_cmd.args,
+            [
+                "-m",
+                "rewindpy.fork_server",
+                "--project-root",
+                "/tmp/proj",
+                "--target-hint",
+                "tests/test_a.py::test_x"
+            ]
+        );
 
         // Auto-enabled when fork_server.py exists in pythonpath_entries.
         env::remove_var("REWIND_FORK_SERVER");
@@ -334,11 +402,7 @@ mod tests {
         fs::write(rewindpy_pkg.join("fork_server.py"), "# stub\n").unwrap();
 
         let worker_with_server = sample_worker(vec![server_dir.path.clone()]);
-        let auto_cmd = worker_with_server
-            .build_server_command(&req)
-            .unwrap()
-            .expect("fork_server.py on pythonpath should auto-enable fork server");
-        assert_eq!(auto_cmd.args, vec!["-m", "rewindpy.fork_server"]);
+        assert_eq!(worker_with_server.is_fork_server_enabled(), cfg!(unix));
 
         // Explicit opt-out via REWIND_FORK_SERVER=0 overrides fork_server.py and REWIND_WARM_WORKER.
         env::set_var("REWIND_FORK_SERVER", "0");
@@ -366,7 +430,12 @@ mod tests {
     #[test]
     fn python_worker_forwards_turbo_prefix_until_step_and_snapshot_server_modes() {
         let _lock = ENV_LOCK.lock().unwrap();
-        let _guard = EnvVarGuard::new(&["REWIND_FORK_SERVER", "REWIND_WARM_WORKER"]);
+        let _guard = EnvVarGuard::new(&[
+            "REWIND_FORK_SERVER",
+            "REWIND_WARM_WORKER",
+            "REWIND_NO_WARM_POOL",
+        ]);
+        env::remove_var("REWIND_NO_WARM_POOL");
 
         env::remove_var("REWIND_FORK_SERVER");
         env::remove_var("REWIND_WARM_WORKER");
@@ -390,9 +459,16 @@ mod tests {
         req_none.snapshot.mode = SnapshotMode::None;
         req_none.snapshot.turbo_prefix_until_step = Some(50);
         let cmd_none = worker
-            .build_command(&req_none, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .build_command(
+                &req_none,
+                Path::new("/tmp/run"),
+                Path::new("/tmp/run/.worker_config.json"),
+            )
             .unwrap();
-        assert_eq!(env_lookup(&cmd_none, "REWIND_TURBO_PREFIX_UNTIL_STEP"), None);
+        assert_eq!(
+            env_lookup(&cmd_none, "REWIND_TURBO_PREFIX_UNTIL_STEP"),
+            None
+        );
 
         // 2. SnapshotMode::Turbo + Fork forwards from_step when >= threshold_steps.
         let mut req_fork = sample_req();
@@ -404,7 +480,11 @@ mod tests {
         req_fork.snapshot.mode = SnapshotMode::Turbo;
         req_fork.snapshot.threshold_steps = Some(100);
         let cmd_fork = worker
-            .build_command(&req_fork, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .build_command(
+                &req_fork,
+                Path::new("/tmp/run"),
+                Path::new("/tmp/run/.worker_config.json"),
+            )
             .unwrap();
         assert_eq!(
             env_lookup(&cmd_fork, "REWIND_TURBO_PREFIX_UNTIL_STEP"),
@@ -415,7 +495,11 @@ mod tests {
         let mut req_forced = req_fork.clone();
         req_forced.forced_step = Some(120);
         let cmd_forced = worker
-            .build_command(&req_forced, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .build_command(
+                &req_forced,
+                Path::new("/tmp/run"),
+                Path::new("/tmp/run/.worker_config.json"),
+            )
             .unwrap();
         assert_eq!(
             env_lookup(&cmd_forced, "REWIND_TURBO_PREFIX_UNTIL_STEP"),
@@ -430,7 +514,11 @@ mod tests {
             from_step: 50,
         };
         let cmd_below_none = worker
-            .build_command(&req_below, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .build_command(
+                &req_below,
+                Path::new("/tmp/run"),
+                Path::new("/tmp/run/.worker_config.json"),
+            )
             .unwrap();
         assert_eq!(
             env_lookup(&cmd_below_none, "REWIND_TURBO_PREFIX_UNTIL_STEP"),
@@ -438,7 +526,11 @@ mod tests {
         );
         req_below.snapshot.turbo_prefix_until_step = Some(25);
         let cmd_below_fallback = worker
-            .build_command(&req_below, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .build_command(
+                &req_below,
+                Path::new("/tmp/run"),
+                Path::new("/tmp/run/.worker_config.json"),
+            )
             .unwrap();
         assert_eq!(
             env_lookup(&cmd_below_fallback, "REWIND_TURBO_PREFIX_UNTIL_STEP"),
@@ -454,7 +546,11 @@ mod tests {
         req_replay.snapshot.mode = SnapshotMode::Turbo;
         req_replay.snapshot.turbo_prefix_until_step = Some(75);
         let cmd_replay = worker
-            .build_command(&req_replay, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .build_command(
+                &req_replay,
+                Path::new("/tmp/run"),
+                Path::new("/tmp/run/.worker_config.json"),
+            )
             .unwrap();
         assert_eq!(
             env_lookup(&cmd_replay, "REWIND_TURBO_PREFIX_UNTIL_STEP"),
@@ -468,7 +564,17 @@ mod tests {
             .build_server_command(&req_server)
             .unwrap()
             .expect("SnapshotMode::Turbo should allow rewindpy.fork_server");
-        assert_eq!(turbo_server.args, vec!["-m", "rewindpy.fork_server"]);
+        assert_eq!(
+            turbo_server.args,
+            [
+                "-m",
+                "rewindpy.fork_server",
+                "--project-root",
+                "/tmp/proj",
+                "--target-hint",
+                "tests/test_a.py::test_x"
+            ]
+        );
 
         req_server.snapshot.mode = SnapshotMode::Criu;
         assert!(

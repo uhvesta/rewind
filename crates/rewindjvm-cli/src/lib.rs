@@ -1,10 +1,7 @@
 pub mod agent;
 pub mod worker;
 
-use agent::{
-    discover_jvm_env_with_toolchain_and_gradle_task, find_agent_jar, find_java_executable,
-    resolve_cached_java_executable, resolve_classpath, resolve_classpath_with_gradle_task,
-};
+use agent::{find_agent_jar, find_java_executable, resolve_cached_java_executable};
 use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
 use rewind_cli_common::cli::CheckArgs;
@@ -134,12 +131,13 @@ impl CliBackend for JvmBackend {
             validate_jdk_version(version)?;
         }
         let target = args.target.join(" ");
-        let env_info = discover_jvm_env_with_toolchain_and_gradle_task(
+        let env_info = agent::discover_launch(
             self.extra.cp.as_deref(),
             self.extra.agent_jar.as_deref(),
             jdk_vendor,
             self.extra.jdk_version,
             self.extra.gradle_task.as_deref(),
+            &self.extra.jvm_args,
         )?;
 
         let perturbations = args.try_resolved_perturbations()?;
@@ -153,7 +151,7 @@ impl CliBackend for JvmBackend {
             &target,
             args.max_steps,
             timeout_virtual_ns,
-            &self.extra.jvm_args,
+            &env_info.jvm_args,
             DEFAULT_VIRTUAL_CPUS,
             DEFAULT_TIMEZONE,
             DEFAULT_LOCALE,
@@ -170,7 +168,8 @@ impl CliBackend for JvmBackend {
             java_exe: env_info.java_exe,
             agent_jar: env_info.agent_jar,
             classpath: env_info.classpath_string,
-            jvm_args: self.extra.jvm_args.clone(),
+            jvm_args: env_info.jvm_args,
+            environment: env_info.environment,
             junit_mode: self.extra.junit,
             work_dir: env_info.work_dir,
         };
@@ -208,18 +207,6 @@ impl CliBackend for JvmBackend {
         if let Some(version) = jdk_version {
             validate_jdk_version(version)?;
         }
-        let java_exe = if jdk_vendor.is_some() || jdk_version.is_some() {
-            resolve_cached_java_executable(jdk_vendor, jdk_version)?
-        } else {
-            record
-                .command
-                .first()
-                .map(PathBuf::from)
-                .filter(|p| p.is_file())
-                .map(Ok)
-                .unwrap_or_else(find_java_executable)?
-        };
-
         let agent_jar = if let Some(ref cli_jar) = self.extra.agent_jar {
             find_agent_jar(Some(cli_jar), &work_dir)?
         } else if let Some(ref rj) = rec_agent {
@@ -232,26 +219,53 @@ impl CliBackend for JvmBackend {
             find_agent_jar(None, &work_dir)?
         };
 
-        let classpath = if let Some(ref cli_cp) = self.extra.cp {
-            resolve_classpath(Some(cli_cp), &agent_jar, &work_dir).1
-        } else if let Some(cp) = rec_cp {
-            cp
-        } else {
-            resolve_classpath_with_gradle_task(
-                None,
-                &agent_jar,
-                &work_dir,
-                self.extra.gradle_task.as_deref(),
-            )
-            .1
-        };
-
-        let junit_mode = self.extra.junit || rec_junit;
-        let jvm_args = if self.extra.jvm_args.is_empty() {
+        let recorded_task = rec_jvm_args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("-Drewind.gradleTask="));
+        let task = self.extra.gradle_task.as_deref().or(recorded_task);
+        let overrides = if self.extra.jvm_args.is_empty() && self.extra.gradle_task.is_none() {
             rec_jvm_args
+                .iter()
+                .filter(|a| !a.starts_with("-Drewind.gradleTask="))
+                .cloned()
+                .collect()
         } else {
             self.extra.jvm_args.clone()
         };
+        let cp = self.extra.cp.as_deref().or_else(|| {
+            if task.is_none() {
+                rec_cp.as_deref()
+            } else {
+                None
+            }
+        });
+        let (_, mut classpath, meta) =
+            agent::resolve_launch(cp, &agent_jar, &work_dir, task, &overrides);
+        if meta.classpath.is_empty() && self.extra.gradle_task.is_none() && self.extra.cp.is_none()
+        {
+            if let Some(cp) = rec_cp {
+                classpath = cp;
+            }
+        }
+        let java_exe = if jdk_vendor.is_some() || jdk_version.is_some() {
+            resolve_cached_java_executable(jdk_vendor, jdk_version)?
+        } else {
+            meta.java_executable
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    record
+                        .command
+                        .first()
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_file())
+                })
+                .map(Ok)
+                .unwrap_or_else(find_java_executable)?
+        };
+        let junit_mode =
+            self.extra.junit || record.target_kind().map_or(rec_junit, |k| k == "junit");
+        let jvm_args = meta.jvm_args;
+        let work_dir = meta.working_dir.unwrap_or(work_dir);
 
         let target_kind = if junit_mode {
             "junit".to_string()
@@ -265,10 +279,15 @@ impl CliBackend for JvmBackend {
             classpath,
             jvm_args,
             junit_mode,
+            environment: meta.environment.into_iter().collect(),
             work_dir,
         };
 
-        Ok((Box::new(adapter), target_kind, "line".to_string()))
+        Ok((
+            Box::new(adapter),
+            target_kind,
+            record.preempt_on().unwrap_or("line").to_string(),
+        ))
     }
 }
 
@@ -301,6 +320,8 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
             } else {
                 rec_jvm_args.push(arg.clone());
             }
+        } else if arg.starts_with('@') && arg.ends_with(".args") && arg.contains("rewind-") {
+            rec_cp = worker::recorded_classpath(arg);
         } else if arg == "-cp" || arg == "-classpath" {
             if let Some(cp_val) = iter.next() {
                 rec_cp = Some(cp_val.clone());
@@ -577,6 +598,37 @@ mod tests {
         assert_eq!(custom_cli.extra.jdk_vendor, Some(CliJdkVendor::ZuluCrac));
         assert_eq!(custom_cli.extra.jdk_version, Some(21));
         assert!(matches!(custom_cli.command, CliCommand::Check(_)));
+    }
+
+    #[test]
+    fn existing_run_recovers_gradle_task_and_honors_override() {
+        let dir = agent::tests::TestTempDir::new("recorded-gradle");
+        let jar = dir.path().join("agent.jar");
+        std::fs::write(&jar, []).unwrap();
+        let mut record = dummy_run_record(&jar, &jar);
+        record.command.insert(2, "-Drewind.gradleTask=:sub:test".into());
+        record.set_target_kind(Some("junit".into()));
+        record.set_preempt_on(Some("sync".into()));
+        for (task, expected) in [(None, ":sub:test"), (Some(":next:test"), ":next:test")] {
+            let backend = JvmBackend {
+                extra: JvmCliExtra {
+                    gradle_task: task.map(str::to_owned),
+                    ..Default::default()
+                },
+            };
+            let (worker, kind, policy) = backend.resolve_for_existing(&record).unwrap();
+            assert_eq!(kind, "junit");
+            assert_eq!(policy, "sync");
+            let cmd = worker
+                .build_command(&dummy_run_request(&record.target), dir.path(), dir.path())
+                .unwrap();
+            let tasks: Vec<_> = cmd
+                .args
+                .iter()
+                .filter_map(|arg| arg.strip_prefix("-Drewind.gradleTask="))
+                .collect();
+            assert_eq!(tasks, [expected]);
+        }
     }
 
     #[test]

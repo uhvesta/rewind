@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const SEARCH_SAMPLES: usize = 24;
+const SEARCH_SAMPLES: usize = 8;
 const CONFIRM_LO_SAMPLES: usize = 24;
 const CONFIRM_HI_SAMPLES: usize = 24;
 
@@ -421,7 +421,7 @@ pub fn analyze_failure(
         let mut cursor = already;
         while cursor < target_samples {
             // Stop early as soon as any sample passes:
-            // - SEARCH_SAMPLES (24) & CONFIRM_LO_SAMPLES (24) only need >= 1 passing run.
+            // - SEARCH_SAMPLES (8) & CONFIRM_LO_SAMPLES (24) only need >= 1 passing run.
             // - CONFIRM_HI_SAMPLES (24) only succeeds when ALL 24 fail.
             if !passing_runs.is_empty() {
                 break;
@@ -569,7 +569,7 @@ pub fn analyze_failure(
                         let mut first_fail_step = if hi_confirm.all_failed { Some(hi) } else { None };
 
                         for s in start..=end {
-                            let ps = run_probe(s, SEARCH_SAMPLES)?;
+                            let ps = run_probe(s, CONFIRM_HI_SAMPLES)?;
                             if divergence_aborted.get() {
                                 break;
                             }
@@ -1503,9 +1503,12 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         let fail_rec = execute_single_run(&store, &adapter, &base_req).unwrap();
         let (_, fail_dir) = store.resolve_run(&fail_rec.run_id).unwrap();
         let res = analyze_failure(&store, &adapter, &base_req, &fail_rec, &fail_dir, &[], Some(2)).unwrap();
-        assert_eq!(res.deciding_step, Some(5));
+        // The initial eight samples miss every passing seed. Confirmation
+        // contradicts the midpoint and the bounded range scan recovers step 4.
+        assert_eq!(res.deciding_step, None);
+        assert_eq!(res.deciding_range, Some((5, 5)));
         assert_eq!(res.passing_fork_step, Some(4));
-        assert_eq!(res.confidence_warning, None);
+        assert!(res.confidence_warning.unwrap().contains("decidingRange"));
 
         // Now verify confidence_warning when deciding_step == Some(0) despite multi-thread events:
         struct AlwaysFailAdapter;

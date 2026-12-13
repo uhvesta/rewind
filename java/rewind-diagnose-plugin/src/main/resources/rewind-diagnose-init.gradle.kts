@@ -36,7 +36,7 @@ val diagnosePluginClass: Class<out org.gradle.api.Plugin<*>>? = runCatching {
         .asSubclass(org.gradle.api.Plugin::class.java) as Class<out org.gradle.api.Plugin<*>>
 }.getOrNull()
 
-if (gradle.parent == null && diagnosePluginClass != null) {
+if (diagnosePluginClass != null) {
     gradle.beforeProject {
         if (!plugins.hasPlugin(diagnosePluginClass)) {
             plugins.apply(diagnosePluginClass)

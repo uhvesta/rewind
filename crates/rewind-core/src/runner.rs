@@ -371,6 +371,16 @@ impl ChildKillGuard {
             match child.try_wait() {
                 Ok(Some(_)) => {}
                 _ => {
+                    #[cfg(unix)]
+                    {
+                        unsafe extern "C" {
+                            fn kill(pid: i32, signal: i32) -> i32;
+                        }
+                        // A negative PID addresses the worker's isolated process group.
+                        unsafe {
+                            kill(-(child.id() as i32), 9);
+                        }
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                 }
@@ -390,8 +400,8 @@ impl ChildKillGuard {
             anyhow::bail!("child process handle is absent");
         }
         let deadline = Instant::now() + timeout;
-        let mut sleep_dur = std::time::Duration::from_micros(500);
-        let max_sleep = std::time::Duration::from_millis(20);
+        let mut sleep_dur = std::time::Duration::from_micros(200);
+        let max_sleep = std::time::Duration::from_millis(2);
         loop {
             if let Some(status) = self.try_wait()? {
                 return Ok(WaitOutcome::Exited(status));
@@ -585,13 +595,36 @@ pub trait WorkerAdapter: Send + Sync {
     }
 }
 
+fn cached_parent_events(path: &Path) -> Result<std::sync::Arc<Vec<CanonicalEvent>>> {
+    use std::sync::{Arc, OnceLock};
+    type Key = (PathBuf, u64, std::time::SystemTime);
+    type Trace = Arc<Vec<CanonicalEvent>>;
+    static CACHE: OnceLock<Mutex<std::collections::VecDeque<(Key, Trace)>>> = OnceLock::new();
+    let meta = path.metadata()?;
+    let key = (path.canonicalize()?, meta.len(), meta.modified()?);
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+    if let Some((_, events)) = cache.iter().find(|(k, _)| k == &key) {
+        return Ok(events.clone());
+    }
+    let events = Arc::new(read_and_validate_events(path)?.0);
+    if cache.len() >= 8 {
+        cache.pop_front();
+    }
+    cache.push_back((key, events.clone()));
+    Ok(events)
+}
+
 fn normalize_run_env_defaults(req: &RunRequest) -> (u32, String, String) {
     let virtual_cpus = if req.virtual_cpus == 0 {
         DEFAULT_VIRTUAL_CPUS
     } else {
         req.virtual_cpus
     };
-    let timezone = if req.timezone.is_empty() {
+    let timezone = if req.perturbations.clock_epoch == Some(crate::schema::ClockEpoch::Dst)
+        && (req.timezone.is_empty() || req.timezone == DEFAULT_TIMEZONE)
+    {
+        "America/Los_Angeles".into()
+    } else if req.timezone.is_empty() {
         DEFAULT_TIMEZONE.to_string()
     } else {
         req.timezone.clone()
@@ -783,7 +816,11 @@ pub(crate) fn check_result_cache(
         perturbation_kind: None,
         signature_matched: None,
         matched_signature: None,
-        perturbations: req.perturbations.clone(),
+        perturbations: PerturbationConfig {
+            preempt_on: (!req.preempt_on.is_empty()).then(|| req.preempt_on.clone()),
+            target_kind: (!req.target_kind.is_empty()).then(|| req.target_kind.clone()),
+            ..req.perturbations.clone()
+        },
     };
     store.write_run_record(&abs_run_dir, &record)?;
     let outcome = SingleRunOutcome {
@@ -1159,7 +1196,7 @@ pub(crate) fn finalize_worker_run(
                 if event_hash != parent_record.event_hash {
                     let parent_events_file = parent_dir.join("events.jsonl");
                     let div = if parent_events_file.is_file() {
-                        let (parent_events, _) = read_and_validate_events(&parent_events_file)?;
+                        let parent_events = cached_parent_events(&parent_events_file)?;
                         find_replay_divergence(&parent_events, &events).unwrap_or_else(|| {
                             DivergenceInfo {
                                 step: 0,
@@ -1205,7 +1242,7 @@ pub(crate) fn finalize_worker_run(
             {
                 let parent_events_file = parent_dir.join("events.jsonl");
                 if parent_events_file.is_file() {
-                    let (parent_events, _) = read_and_validate_events(&parent_events_file)?;
+                    let parent_events = cached_parent_events(&parent_events_file)?;
                     if let Some(div) =
                         verify_fork_prefix(&parent_events, &events, effective_prefix_end)
                     {
@@ -1320,7 +1357,11 @@ pub(crate) fn finalize_worker_run(
         perturbation_kind: None,
         signature_matched: None,
         matched_signature: None,
-        perturbations: req.perturbations.clone(),
+        perturbations: PerturbationConfig {
+            preempt_on: (!req.preempt_on.is_empty()).then(|| req.preempt_on.clone()),
+            target_kind: (!req.target_kind.is_empty()).then(|| req.target_kind.clone()),
+            ..req.perturbations.clone()
+        },
     };
 
     crate::schema::tag_perturbation_and_signature(&mut record, None, None);
@@ -1458,6 +1499,8 @@ fn execute_single_run_once(
         cmd.current_dir(cwd);
     }
 
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let spawn_wait = match cmd.spawn() {
         Ok(child) => {
             let mut guard = ChildKillGuard::from_child(child);
@@ -3170,7 +3213,14 @@ EOF
 
         let rec = execute_single_run(&store, &EnvInspectAdapter, &req).unwrap();
         assert_eq!(rec.status, RunStatus::Pass);
-        assert_eq!(rec.perturbations, req.perturbations);
+        assert_eq!(
+            rec.perturbations,
+            PerturbationConfig {
+                preempt_on: Some(req.preempt_on.clone()),
+                target_kind: Some(req.target_kind.clone()),
+                ..req.perturbations.clone()
+            }
+        );
 
         let (_, run_dir) = store.resolve_run(&rec.run_id).unwrap();
         let env_txt = fs::read_to_string(run_dir.join("captured_env.txt")).unwrap();
@@ -5933,5 +5983,51 @@ fi
             classify_outcome(&out_bootstrap.record),
             OutcomeClass::HarnessError
         );
+    }
+
+    #[test]
+    fn dst_clock_uses_pacific_unless_timezone_is_explicit() {
+        let mut req = test_req(RunMode::Check, 1);
+        req.perturbations.clock_epoch = Some(crate::schema::ClockEpoch::Dst);
+        assert_eq!(normalize_run_env_defaults(&req).1, "America/Los_Angeles");
+        req.timezone = "Europe/Paris".into();
+        assert_eq!(normalize_run_env_defaults(&req).1, "Europe/Paris");
+    }
+
+    #[test]
+    fn parent_cache_reuses_validated_trace_and_invalidates_on_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("events.jsonl");
+        let line = r#"{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}"#;
+        fs::write(&file, format!("{line}\n")).unwrap();
+        let first = cached_parent_events(&file).unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            &cached_parent_events(&file).unwrap()
+        ));
+        fs::write(&file, format!("{line}\n{line}\n")).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(
+            &first,
+            &cached_parent_events(&file).unwrap()
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_group_timeout() {
+        use std::os::unix::process::CommandExt;
+        use std::time::Duration;
+        let child = Command::new("sh")
+            .args(["-c", "sleep 10 & wait"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut guard = ChildKillGuard::from_child(child);
+        let start = Instant::now();
+        assert!(matches!(
+            guard.wait_with_timeout(Duration::from_millis(5)).unwrap(),
+            WaitOutcome::TimedOut
+        ));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

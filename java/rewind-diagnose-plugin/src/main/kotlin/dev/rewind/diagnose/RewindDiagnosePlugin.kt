@@ -275,6 +275,7 @@ abstract class RewindDiagnosePlugin @Inject constructor(
             if (traceTaskIo && !isolatedProjects && !isOrchestratorTask &&
                 buildState.graphSnapshotHooked.compareAndSet(false, true)
             ) {
+                val tracer = locateIoTracer(project, rootDirForAnalysis)
                 val graphNodesRef = buildState.taskGraphNodesJson
                 val stateRef = buildState
                 project.gradle.taskGraph.whenReady(
@@ -283,6 +284,15 @@ abstract class RewindDiagnosePlugin @Inject constructor(
                         RewindDiagnoseConfigLeakAnalyzer.uninstallPropertiesWrapper(stateRef.configIoSysPropWrapper)
                         stateRef.configIoSysPropWrapper = null
 
+                        if (stateRef.hasRewindJvm.get()) return@Action
+                        if (tracer != null) {
+                            val dir = File(rootDirForAnalysis, "build/reports/rewind/task-io")
+                            for (task in allTasks) {
+                                if (task is Test || task is JavaExec) {
+                                    configureIoTracer(task as org.gradle.process.JavaForkOptions, task.path, tracer, dir)
+                                }
+                            }
+                        }
                         val snapshots = RewindDiagnoseOverlapAnalyzer.captureGraphSnapshots(this)
                         graphNodesRef.clear()
                         snapshots.forEach { graphNodesRef.add(it.toJson()) }
@@ -453,6 +463,34 @@ abstract class RewindDiagnosePlugin @Inject constructor(
             val junitXmlDirProvider = reports.junitXml.outputLocation
             addTestListener(DiagnoseTestListener(serviceProvider, taskPath, junitXmlDirProvider))
         }
+    }
+
+    private fun locateIoTracer(project: Project, root: File): File? {
+        val providers = project.providers
+        val jar = "rewind-io-tracer.jar"
+        val candidates = listOfNotNull(
+            providers.systemProperty("rewind.ioTracerJar").orNull,
+            providers.gradleProperty("rewind.ioTracerJar").orNull,
+            providers.environmentVariable("REWIND_IO_TRACER_JAR").orNull,
+            providers.environmentVariable("REWIND_HOME").orNull?.let { "$it/lib/$jar" },
+            providers.systemProperty("user.home").orNull?.let { "$it/.rewind/lib/$jar" },
+            "java/rewind-gradle-plugin/build/libs/$jar",
+            "rewind-gradle-plugin/build/libs/$jar"
+        )
+        return candidates.asSequence().filter { it.isNotBlank() }.map { root.resolve(it) }
+            .firstOrNull { it.isFile && it.canRead() }
+    }
+
+    private fun configureIoTracer(fork: org.gradle.process.JavaForkOptions, path: String, jar: File, dir: File) {
+        val provider = "java.nio.file.spi.DefaultFileSystemProvider"
+        val existingArgs = runCatching { fork.allJvmArgs.filterNotNull() }.getOrDefault(emptyList())
+        if (provider in fork.systemProperties || existingArgs.any { it.startsWith("-D$provider=") }) return
+        val slug = path.removePrefix(":").replace(Regex("[^A-Za-z0-9_.-]"), "_")
+        val manifest = File(dir, "$slug.json")
+        fork.jvmArgs("-Xbootclasspath/a:${jar.absolutePath}")
+        fork.systemProperty(provider, "dev.rewind.gradle.tracer.RewindTaskIoFileSystemProvider")
+        fork.systemProperty("rewind.taskIoManifest", manifest.absolutePath)
+        fork.systemProperty("rewind.taskIoTaskPath", path)
     }
 
     private fun inspectAllTaskConfigLeaks(
@@ -710,10 +748,11 @@ abstract class RewindDiagnosePlugin @Inject constructor(
             }
         }
 
-        private fun filterNonClasspathArgs(args: List<String>): List<String> {
+        private fun filterNonClasspathArgs(args: List<String?>): List<String> {
             val out = ArrayList<String>(args.size)
             var skipNext = false
             for (arg in args) {
+                if (arg == null) continue
                 if (skipNext) {
                     skipNext = false
                     continue

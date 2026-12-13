@@ -16,8 +16,17 @@ use std::path::Path;
 
 /// Environment capsule snapshot captured from an original failing or CI run.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "SnapshotFields")]
 pub struct CapsuleSnapshot {
+    pub jdk_version: Option<String>,
+    pub classpath_hash: Option<String>,
+    pub os: Option<String>,
+    pub cpu_count: Option<u32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotFields {
     #[serde(
         default,
         alias = "jdk_version",
@@ -26,16 +35,16 @@ pub struct CapsuleSnapshot {
         alias = "runtimeVersion",
         alias = "runtime_version"
     )]
-    pub jdk_version: Option<String>,
+    jdk_version: Option<String>,
     #[serde(
         default,
         alias = "classpath_hash",
         alias = "inputsHash",
         alias = "inputs_hash"
     )]
-    pub classpath_hash: Option<String>,
+    classpath_hash: Option<String>,
     #[serde(default, alias = "os", alias = "osName", alias = "os_name")]
-    pub os: Option<String>,
+    os: Option<String>,
     #[serde(
         default,
         alias = "cpu_count",
@@ -43,11 +52,47 @@ pub struct CapsuleSnapshot {
         alias = "virtual_cpus",
         alias = "cpus"
     )]
-    pub cpu_count: Option<u32>,
+    cpu_count: Option<u32>,
+    available_processors: Option<u32>,
+    environment: Option<Box<SnapshotFields>>,
+    #[serde(default)]
+    test_launches: Vec<serde_json::Value>,
+}
+
+impl From<SnapshotFields> for CapsuleSnapshot {
+    fn from(fields: SnapshotFields) -> Self {
+        let env = fields.environment.unwrap_or_default();
+        let launch = fields.test_launches.first().unwrap_or(&serde_json::Value::Null);
+        let mut snapshot = Self {
+            jdk_version: env.jdk_version.or(fields.jdk_version),
+            os: env.os.or(fields.os),
+            cpu_count: env.available_processors.or(env.cpu_count)
+                .or(fields.available_processors).or(fields.cpu_count),
+            classpath_hash: fields.classpath_hash,
+        };
+        snapshot.jdk_version = snapshot
+            .jdk_version
+            .or_else(|| launch["jdkVersion"].as_str().map(str::to_owned));
+        snapshot.classpath_hash = launch["inputsHash"]
+            .as_str()
+            .or_else(|| launch["classpathHash"].as_str())
+            .map(str::to_owned)
+            .or(snapshot.classpath_hash)
+            .or_else(|| {
+                use sha2::{Digest, Sha256};
+                let cp = &launch["classpath"];
+                if let Some(hash) = cp.as_str() {
+                    return Some(hash.to_owned());
+                }
+                cp.as_array()
+                    .filter(|a| !a.is_empty())
+                    .map(|_| format!("sha256:{:x}", Sha256::digest(cp.to_string().as_bytes())))
+            });
+        snapshot
+    }
 }
 
 impl CapsuleSnapshot {
-    /// Read and deserialize a [`CapsuleSnapshot`] from a JSON file.
     pub fn read_from_file(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read capsule file {}", path.display()))?;
@@ -1510,7 +1555,7 @@ mod tests {
         assert!(report_match.environment.mismatches.is_empty());
         assert_eq!(report_match.schedule_diversity.distinct_schedules, 1);
         assert_eq!(report_match.schedule_diversity.valid_runs, 1);
-        assert!(report_match.schedule_diversity.confidence_bound_95.is_some());
+        assert!(report_match.schedule_diversity.confidence_bound_95.is_none());
 
         let footer_match = report_match.render_control_footer();
         assert!((2..=4).contains(&footer_match.len()), "footer len={}", footer_match.len());
@@ -1828,5 +1873,23 @@ mod tests {
             "missing_prerequisites={:?}",
             batch_report.missing_prerequisites
         );
+    }
+
+    #[test]
+    fn nested_capsule_prefers_first_launch_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capsule-v1.json");
+        fs::write(&path, r#"{"environment":{"jdkVersion":"21","osName":"Linux","availableProcessors":6},
+            "testLaunches":[{"classpath":[{"path":"app.jar"}],"inputsHash":"first"},{"inputsHash":"second"}]}"#).unwrap();
+        let snap = CapsuleSnapshot::read_from_file(&path).unwrap();
+        assert_eq!(snap.jdk_version.as_deref(), Some("21"));
+        assert_eq!(snap.os.as_deref(), Some("Linux"));
+        assert_eq!(snap.cpu_count, Some(6));
+        assert_eq!(snap.classpath_hash.as_deref(), Some("first"));
+        let cp: CapsuleSnapshot = serde_json::from_str(
+            r#"{"environment":{"cpus":2},"testLaunches":[{"classpath":["a.jar"]}]}"#
+        ).unwrap();
+        assert_eq!(cp.cpu_count, Some(2));
+        assert!(cp.classpath_hash.unwrap().starts_with("sha256:"));
     }
 }

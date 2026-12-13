@@ -180,7 +180,7 @@ fn mcp_stdio_end_to_end_py_uv_project() {
         }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 17);
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
         "rewind_check",
@@ -194,6 +194,12 @@ fn mcp_stdio_end_to_end_py_uv_project() {
         "rewind_prove",
         "rewind_why_no_repro",
         "rewind_repro",
+        "rewind_why_failed",
+        "rewind_audit_classpath",
+        "rewind_verify_cache",
+        "rewind_verify_inputs",
+        "rewind_triage",
+        "rewind_bisect_order",
     ] {
         assert!(
             tool_names.contains(&expected),
@@ -849,7 +855,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 17);
     assert!(tools.iter().any(|t| t["name"] == "rewind_prove"));
     assert!(tools.iter().any(|t| t["name"] == "rewind_why_no_repro"));
     assert!(tools.iter().any(|t| t["name"] == "rewind_repro"));

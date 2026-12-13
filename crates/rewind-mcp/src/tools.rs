@@ -6,6 +6,7 @@ use rewind_core::prove::{
     prove_build_causation, verify_proof, CausalProof, ProofVerdict, ProveBuildConfig,
 };
 use rewind_core::schema::{CanonicalEvent, ClockEpoch, EventKind, RunRecord, RunStatus, RuntimeKind};
+use rewind_core::snapshot::{SnapshotMode, SnapshotRunConfig};
 use rewind_core::store::{
     env_store_dir, list_runs_across_stores, resolve_store_for_run as core_resolve_store_for_run,
     RunStore,
@@ -27,6 +28,213 @@ pub enum ToolDispatchError {
     UnknownTool(String),
     InvalidParams(String),
     ExecutionError(String),
+}
+
+// Keep each command's typed inputs, schema and argv in sync. Only declared
+// fields can become options, and positional arguments always follow "--".
+macro_rules! cli_tool {
+    ($params:ident, $name:literal, $command:literal, $description:literal,
+     options { $($(#[$attr:meta])* $field:ident : $ty:ty => $flag:literal),* $(,)? }
+     switches { $($switch:ident),* $(,)? }
+     repeated { $($(#[$list_attr:meta])* $list:ident => $repeat:literal),* $(,)? }
+     $(positionals $pos:ident)?) => {
+        #[derive(Deserialize)]
+        struct $params {
+            #[serde(alias = "workingDir")]
+            working_dir: Option<String>,
+            $($(#[$attr])* $field: Option<$ty>,)*
+            $(#[serde(default)] $switch: bool,)*
+            $($(#[$list_attr])* #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+              $list: Vec<String>,)*
+            $(#[serde(default, deserialize_with = "deserialize_string_or_vec")]
+              $pos: Vec<String>,)?
+        }
+
+        impl $params {
+            fn definition() -> Value {
+                let mut properties = Map::new();
+                properties.insert("working_dir".into(), json!({"type":"string"}));
+                $(properties.insert(stringify!($field).into(), <$ty as CliValue>::schema());)*
+                $(properties.insert(stringify!($switch).into(), json!({"type":"boolean"}));)*
+                $(properties.insert(stringify!($list).into(), strings_schema());)*
+                $(properties.insert(stringify!($pos).into(), strings_schema());)?
+                json!({
+                    "name": $name, "description": $description,
+                    "inputSchema": {"type":"object", "properties":properties, "additionalProperties":false}
+                })
+            }
+
+            fn args(&self) -> Vec<String> {
+                let mut args = vec![$command.to_string(), "--json".to_string()];
+                $(push_option(&mut args, $flag, self.$field.as_ref());)*
+                $(if self.$switch {
+                    args.push(format!("--{}", stringify!($switch).replace('_', "-")));
+                })*
+                $(for item in &self.$list {
+                    if item.starts_with('-') {
+                        args.push(format!("{}={}", $repeat, item));
+                    } else {
+                        args.extend([$repeat.to_string(), item.clone()]);
+                    }
+                })*
+                $(if !self.$pos.is_empty() {
+                    args.push("--".into());
+                    args.extend(self.$pos.iter().cloned());
+                })?
+                args
+            }
+
+            fn dispatch(raw: Value) -> Result<Value, ToolDispatchError> {
+                let p: Self = parse_params(raw)?;
+                let bin = resolve_rewind_bin().map_err(err_exec)?;
+                run_cli_json(&bin, &p.args(), p.working_dir.as_deref()).map_err(err_exec)
+            }
+        }
+    };
+}
+
+fn strings_schema() -> Value {
+    json!({"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]})
+}
+
+trait CliValue {
+    fn schema() -> Value;
+}
+
+impl CliValue for String {
+    fn schema() -> Value {
+        json!({"type":"string"})
+    }
+}
+
+impl CliValue for u64 {
+    fn schema() -> Value {
+        json!({"type":"integer","minimum":0})
+    }
+}
+
+fn push_option(args: &mut Vec<String>, flag: &str, value: Option<impl ToString>) {
+    if let Some(value) = value {
+        args.extend([flag.to_string(), value.to_string()]);
+    }
+}
+
+cli_tool!(WhyFailedParams, "rewind_why_failed", "why-failed",
+    "Explain a failed Gradle build from a project directory or console log.",
+    options { #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir", log: String => "--log" }
+    switches {} repeated {}
+);
+
+cli_tool!(AuditClasspathParams, "rewind_audit_classpath", "audit-classpath",
+    "Inspect a JVM classpath or project for missing symbols and linkage errors.",
+    options {
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir",
+        #[serde(alias = "cp")] classpath: String => "--cp",
+    }
+    switches { include_metadata }
+    repeated { #[serde(alias = "symbols")] symbol => "--symbol", #[serde(alias = "errors")] error => "--error" }
+);
+
+cli_tool!(VerifyCacheParams, "rewind_verify_cache", "verify-cache",
+    "Verify Gradle cache results for tasks and output paths.",
+    options {
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir",
+        max_entries: u64 => "--max-entries", criu_vm: String => "--criu-vm",
+    }
+    switches { vm_matrix }
+    repeated {
+        #[serde(alias = "output_paths")] output_path => "--output-path",
+        #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg",
+    }
+    positionals tasks
+);
+
+cli_tool!(VerifyInputsParams, "rewind_verify_inputs", "verify-inputs",
+    "Verify declared Gradle task inputs in a sandbox.",
+    options {
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir",
+        fingerprints: String => "--fingerprints", sandbox: String => "--sandbox", criu_vm: String => "--criu-vm",
+    }
+    switches { vm, vm_offline }
+    repeated { allow => "--allow", #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg" }
+    positionals task
+);
+
+cli_tool!(TriageParams, "rewind_triage", "triage",
+    "Triage a run, log or test target. Use order_seeds to vary suite order.",
+    options {
+        #[serde(alias = "runId")] run_id: String => "--run-id", log: String => "--log", suite: String => "--suite",
+        #[serde(alias = "seeds", alias = "orderSeeds")] order_seeds: u64 => "--order-seeds",
+        wall_timeout: String => "--wall-timeout",
+        runtime: String => "--runtime", seed: u64 => "--seed", max_steps: u64 => "--max-steps",
+        timeout_virtual: String => "--timeout-virtual", store: String => "--store",
+        cp: String => "--cp", agent_jar: String => "--agent-jar", jdk_vendor: String => "--jdk-vendor",
+        jdk_version: u64 => "--jdk-version", #[serde(alias = "gradleTask")] gradle_task: String => "--gradle-task",
+        python: String => "--python", venv: String => "--venv", runner: String => "--runner",
+        preempt_on: String => "--preempt-on",
+    }
+    switches { junit }
+    repeated { jvm_args => "--jvm-arg" }
+    positionals target
+);
+
+cli_tool!(BisectOrderParams, "rewind_bisect_order", "bisect-order",
+    "Minimize the ordered list of tests that causes a victim test to fail.",
+    options {
+        victim: String => "--victim", test_order_seed: u64 => "--test-order-seed", max_runs: u64 => "--max-runs",
+        strategy: String => "--strategy", depth: u64 => "--depth", granularity: String => "--granularity",
+        clock_epoch: String => "--clock-epoch", step_cost_ns: u64 => "--step-cost-ns",
+        sleep_jitter_pct: u64 => "--sleep-jitter-pct", unmanaged: String => "--unmanaged",
+        executor_descriptors: String => "--executor-descriptors", queue_delay_max_ms: u64 => "--queue-delay-max-ms",
+        runtime: String => "--runtime", seed: u64 => "--seed", max_steps: u64 => "--max-steps",
+        timeout_virtual: String => "--timeout-virtual", store: String => "--store",
+        cp: String => "--cp", agent_jar: String => "--agent-jar", jdk_vendor: String => "--jdk-vendor",
+        jdk_version: u64 => "--jdk-version", #[serde(alias = "gradleTask")] gradle_task: String => "--gradle-task",
+        python: String => "--python", venv: String => "--venv", runner: String => "--runner",
+        preempt_on: String => "--preempt-on",
+    }
+    switches {
+        junit, debug, detect_external_io, fail_on_external_io, clock_chaos, listdir_shuffle,
+        hermetic_fs, fail_on_unhermetic_fs, scrub_env, gc_chaos, check_state_leak,
+        detect_subprocess, detect_lock_cycles, detect_races, check_resource_leaks, cancel_chaos,
+        seed_entropy, spurious_wakeups, stale_reads, timeout_chaos, interrupt_chaos,
+        collection_shuffle, check_static_mutation, detect_port_leaks, detect_check_then_act,
+        detect_fragile_asserts, shuffle_classpath, fail_on_unmanaged
+    }
+    repeated { jvm_args => "--jvm-arg", fault_spec => "--fault-spec", fault_inject => "--fault-inject" }
+    positionals tests
+);
+
+fn with_prove_options(mut properties: Value) -> Value {
+    let worker_props = json!({
+        "snapshot_mode": {"type":"string","enum":["none","turbo","criu","vm"]},
+        "gradle_task": {"type":"string"},
+        "preempt_on": {"type":"string"},
+        "fault_spec": {"type":"array","items":{"type":"string"}},
+        "queue_delay_max_ms": {"type":"integer","minimum":0},
+        "queue_delay_ms": {"type":"integer","minimum":0},
+        "jobs": {"type":"integer","minimum":1},
+        "build": {"type":"boolean"},
+        "targeted": {"type":"boolean"},
+        "deciding_step": {"type":"integer","minimum":0},
+        "unmanaged": {"type":"string"},
+        "executor_descriptors": {"type":"string"},
+        "no_warm_pool": {"type":"boolean"},
+        "criu_vm": {"type":"string"},
+        "snapshot_threshold_steps": {"type":"integer","minimum":0},
+        "agent_jar": {"type":"string"},
+        "jvm_args": {"type":"array","items":{"type":"string"}},
+        "jdk_vendor": {"type":"string"},
+        "jdk_version": {"type":"integer","minimum":0},
+        "venv": {"type":"string"},
+        "runner": {"type":"string"},
+        "expected_signature": strings_schema(),
+        "signature_file": {"type":"string"}
+    });
+    if let (Value::Object(props), Value::Object(worker)) = (&mut properties, worker_props) {
+        props.extend(worker);
+    }
+    properties
 }
 
 pub fn tool_definitions() -> Value {
@@ -118,6 +326,15 @@ pub fn tool_definitions() -> Value {
             "type": "string",
             "description": "Wall-clock watchdog timeout per worker run (e.g. `5000`, `10s`, `2m`)."
         },
+        "snapshot_mode": {"type":"string","enum":["none","turbo","criu","vm"]},
+        "gradle_task": {"type":"string"},
+        "preempt_on": {"type":"string"},
+        "fault_spec": {"type":"array","items":{"type":"string"}},
+        "queue_delay_max_ms": {"type":"integer","minimum":0},
+        "queue_delay_ms": {"type":"integer","minimum":0},
+        "port_isolation": {"type":"boolean"},
+        "expected_signature": strings_schema(),
+        "signature_file": {"type":"string"},
         "expectedSignature": {
             "type": "array",
             "items": { "type": "string" },
@@ -160,7 +377,7 @@ pub fn tool_definitions() -> Value {
         ("detect_fragile_asserts", "Opt-in: detect fragile assertions sensitive to ordering, timing, or formatting."),
         ("shuffle_classpath", "Opt-in: deterministically shuffle classpath/module discovery order across seeds."),
         ("fail_on_unmanaged", "Opt-in: fail runs that encounter unmanaged blocking operations."),
-        ("all_deterministic", "Opt-in: enable all zero-false-positive deterministic strategies (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and spec-legal detectors (`--spurious-wakeups`, `--stale-reads`, `--listdir-shuffle`, `--detect-lock-cycles`, `--detect-races`, `--check-state-leak`, `--collection-shuffle`, `--check-static-mutation`, `--detect-port-leaks`, `--detect-check-then-act`), excluding adversarial fault-injection modes."),
+        ("all_deterministic", "Opt-in: enable all zero-false-positive deterministic strategies (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and spec-legal detectors (`--seed-entropy`, `--spurious-wakeups`, `--stale-reads`, `--listdir-shuffle`, `--detect-lock-cycles`, `--detect-races`, `--check-state-leak`, `--collection-shuffle`, `--check-static-mutation`, `--detect-port-leaks`, `--detect-check-then-act`), excluding adversarial fault-injection modes."),
     ] {
         check_props.insert(
             name.to_string(),
@@ -171,6 +388,10 @@ pub fn tool_definitions() -> Value {
             }),
         );
     }
+
+    let mut triage = TriageParams::definition();
+    let triage_props = &mut triage["inputSchema"]["properties"];
+    triage_props["seeds"] = triage_props["order_seeds"].clone();
 
     Value::Array(vec![
         json!({
@@ -453,7 +674,7 @@ pub fn tool_definitions() -> Value {
             "description": "Construct or re-verify a machine-verifiable counterfactual causal proof (`rewind-proof/v1`) by finding a minimal twin pair differing by 1 atomic intervention (`|Δ|=1`) for concurrency schedules (`PROVEN_CAUSAL`), deterministic baseline failures (`PROVEN_DETERMINISTIC`), perturbations (`PROVEN_PERTURBATION_CAUSAL`), env/input factors (`PROVEN_INPUT_CAUSAL`), or Gradle task orders (`PROVEN_BUILD_CAUSAL`), and re-verify existing proofs after fixes (`verify` -> `FIXED`).\nWhen to call: After `rewind_check` captures a failing `runId` (or when isolating flaky Gradle task orders with `mode=\"build\"`), and after applying a fix with `verify` pointing to `proof.json` to prove the bug is `FIXED`.\nReturns: `CausalProof` (`schemaVersion`, `verdict`, `causeKind`, `commonPrefixSteps`, `minimalDiffSize`, `pivot`, `flippedOrder`, `minimalEventsDiff`, `passTwin`, `failTwin`, `factor`, `buildEvidence`, `explanation`).\nWhat to do next: Inspect `pivot`, `flippedOrder`, `factor`, or `buildEvidence` (`kotlinFix`/`groovyFix`/`inputsFix`), apply the fix, then re-run `rewind_prove(verify=<proof.json>)` to confirm `verdict=\"FIXED\"`.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
+                "properties": with_prove_options(json!({
                     "run_id": {
                         "type": "string",
                         "description": "Failing run ID or unique prefix (>= 4 chars) to prove (required unless `mode=\"build\"` or `verify` is set)."
@@ -550,7 +771,7 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Opt-in: path to a JSON expected-signature file passed via `--signature-file`."
                     }
-                },
+                })),
                 "additionalProperties": false
             }
         }),
@@ -580,11 +801,9 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Override run store directory."
                     },
-                    "expectedSignature": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Opt-in: expected failure signature expression(s) passed via `--expected-signature` (repeatable)."
-                    },
+                    "expected_signature": {"type":"string"},
+                    "signature_file": {"type":"string"},
+                    "expectedSignature": strings_schema(),
                     "signatureFile": {
                         "type": "string",
                         "description": "Opt-in: path to a JSON expected-signature file passed via `--signature-file`."
@@ -627,6 +846,11 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Override run store directory."
                     },
+                    "agent_jar": {"type":"string"},
+                    "cp": {"type":"string"},
+                    "project_dir": {"type":"string"},
+                    "expected_signature": strings_schema(),
+                    "signature_file": {"type":"string"},
                     "expectedSignature": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -639,7 +863,13 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
-        })
+        }),
+        WhyFailedParams::definition(),
+        AuditClasspathParams::definition(),
+        VerifyCacheParams::definition(),
+        VerifyInputsParams::definition(),
+        triage,
+        BisectOrderParams::definition(),
     ])
 }
 
@@ -697,6 +927,12 @@ pub fn call_tool(name: &str, raw_args: Value) -> std::result::Result<Value, Tool
             let p: ReproParams = parse_params(args)?;
             run_rewind_repro(p).map_err(err_exec)
         }
+        "rewind_why_failed" => WhyFailedParams::dispatch(args),
+        "rewind_audit_classpath" => AuditClasspathParams::dispatch(args),
+        "rewind_verify_cache" => VerifyCacheParams::dispatch(args),
+        "rewind_verify_inputs" => VerifyInputsParams::dispatch(args),
+        "rewind_triage" => TriageParams::dispatch(args),
+        "rewind_bisect_order" => BisectOrderParams::dispatch(args),
         other => Err(ToolDispatchError::UnknownTool(other.to_string())),
     }
 }
@@ -773,9 +1009,31 @@ where
 
 #[derive(Deserialize)]
 struct CheckParams {
+    #[serde(default, alias = "snapshotMode")]
+    snapshot_mode: Option<SnapshotMode>,
+    #[serde(default, alias = "gradleTask")]
+    gradle_task: Option<String>,
+    #[serde(default, alias = "preemptOn")]
+    preempt_on: Option<String>,
+    #[serde(
+        default,
+        alias = "faultSpec",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    fault_spec: Vec<String>,
+    #[serde(
+        default,
+        alias = "queueDelayMaxMs",
+        alias = "queueDelayMs",
+        alias = "queue_delay_ms"
+    )]
+    queue_delay_max_ms: Option<u64>,
+    #[serde(default, alias = "portIsolation")]
+    port_isolation: bool,
     #[serde(default)]
     runtime: RuntimeParam,
     target: String,
+    #[serde(alias = "workingDir")]
     working_dir: Option<String>,
     #[serde(default = "default_check_seeds")]
     seeds: u64,
@@ -805,13 +1063,20 @@ struct CheckParams {
     check_resource_leaks: Option<bool>,
     cancel_chaos: Option<bool>,
     seed_entropy: Option<bool>,
+    #[serde(alias = "spuriousWakeups")]
     spurious_wakeups: Option<bool>,
+    #[serde(alias = "staleReads")]
     stale_reads: Option<bool>,
+    #[serde(alias = "timeoutChaos")]
     timeout_chaos: Option<bool>,
+    #[serde(alias = "interruptChaos")]
     interrupt_chaos: Option<bool>,
     no_cache: Option<bool>,
+    #[serde(alias = "collectionShuffle")]
     collection_shuffle: Option<bool>,
+    #[serde(alias = "checkStaticMutation")]
     check_static_mutation: Option<bool>,
+    #[serde(alias = "detectPortLeaks")]
     detect_port_leaks: Option<bool>,
     detect_check_then_act: Option<bool>,
     detect_fragile_asserts: Option<bool>,
@@ -820,6 +1085,7 @@ struct CheckParams {
     sleep_jitter_pct: Option<u32>,
     fail_on_unmanaged: Option<bool>,
     wall_timeout: Option<String>,
+    #[serde(alias = "allDeterministic")]
     all_deterministic: Option<bool>,
     #[serde(
         default,
@@ -900,6 +1166,60 @@ fn default_ls_limit() -> usize {
 
 #[derive(Deserialize)]
 struct ProveParams {
+    #[serde(default, alias = "snapshotMode")]
+    snapshot_mode: Option<SnapshotMode>,
+    #[serde(default, alias = "gradleTask")]
+    gradle_task: Option<String>,
+    #[serde(default, alias = "preemptOn")]
+    preempt_on: Option<String>,
+    #[serde(
+        default,
+        alias = "faultSpec",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    fault_spec: Vec<String>,
+    #[serde(
+        default,
+        alias = "queueDelayMaxMs",
+        alias = "queueDelayMs",
+        alias = "queue_delay_ms"
+    )]
+    queue_delay_max_ms: Option<u64>,
+    #[serde(default)]
+    jobs: Option<usize>,
+    #[serde(default)]
+    build: bool,
+    #[serde(default)]
+    targeted: bool,
+    #[serde(default, alias = "decidingStep")]
+    deciding_step: Option<u64>,
+    #[serde(default)]
+    unmanaged: Option<String>,
+    #[serde(default, alias = "executorDescriptors")]
+    executor_descriptors: Option<String>,
+    #[serde(default, alias = "noWarmPool")]
+    no_warm_pool: bool,
+    #[serde(default, alias = "criuVm")]
+    criu_vm: Option<String>,
+    #[serde(default, alias = "snapshotThresholdSteps")]
+    snapshot_threshold_steps: Option<u64>,
+    #[serde(default, alias = "agentJar")]
+    agent_jar: Option<String>,
+    #[serde(
+        default,
+        alias = "jvmArgs",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    jvm_args: Vec<String>,
+    #[serde(default, alias = "jdkVendor")]
+    jdk_vendor: Option<String>,
+    #[serde(default, alias = "jdkVersion")]
+    jdk_version: Option<u16>,
+    #[serde(default)]
+    venv: Option<String>,
+    #[serde(default)]
+    runner: Option<String>,
+    #[serde(alias = "runId")]
     run_id: Option<String>,
     #[serde(default)]
     mode: ProveModeParam,
@@ -909,6 +1229,7 @@ struct ProveParams {
     max_probes: usize,
     #[serde(default)]
     runtime: RuntimeParam,
+    #[serde(alias = "workingDir")]
     working_dir: Option<String>,
     store: Option<String>,
     cp: Option<String>,
@@ -945,18 +1266,35 @@ fn default_prove_seeds() -> u64 {
 
 #[derive(Deserialize)]
 struct WhyNoReproParams {
+    #[serde(
+        default,
+        alias = "expectedSignature",
+        deserialize_with = "deserialize_signature"
+    )]
+    pub expected_signature: Option<String>,
+    #[serde(default, alias = "signatureFile")]
+    signature_file: Option<String>,
+    #[serde(alias = "runId")]
     run_id: Option<String>,
     capsule: Option<String>,
     target: Option<String>,
+    #[serde(alias = "workingDir")]
     working_dir: Option<String>,
     store: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ReproParams {
+    #[serde(default, alias = "agentJar")]
+    agent_jar: Option<String>,
+    #[serde(default)]
+    cp: Option<String>,
+    #[serde(default, alias = "projectDir", alias = "dir")]
+    project_dir: Option<String>,
     capsule: Option<String>,
     #[serde(default)]
     last: bool,
+    #[serde(alias = "workingDir")]
     working_dir: Option<String>,
     #[serde(default = "default_repro_seeds")]
     seeds: u64,
@@ -1112,7 +1450,7 @@ fn run_cli_json(bin: &Path, args: &[String], working_dir: Option<&str>) -> Resul
 }
 
 fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>> {
-    let mut args = Vec::new();
+    let mut args = vec!["check".to_string()];
 
     if runtime == RuntimeKind::Jvm {
         if let Some(cp) = p.cp.as_deref() {
@@ -1124,7 +1462,6 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
         }
     }
 
-    args.push("check".to_string());
     args.push("--json".to_string());
     args.push("--seeds".to_string());
     args.push(p.seeds.to_string());
@@ -1138,6 +1475,20 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
         args.push("--strategy".to_string());
         args.push(strategy);
     }
+    if p.port_isolation {
+        args.push("--port-isolation".into());
+    }
+    for rule in p.fault_spec {
+        args.extend(["--fault-spec".into(), rule]);
+    }
+    push_option(
+        &mut args,
+        "--snapshot-mode",
+        p.snapshot_mode.map(SnapshotMode::as_str),
+    );
+    push_option(&mut args, "--queue-delay-max-ms", p.queue_delay_max_ms);
+    push_option(&mut args, "--gradle-task", p.gradle_task);
+    push_option(&mut args, "--preempt-on", p.preempt_on);
     if p.all_deterministic.unwrap_or(false) {
         args.push("--all-deterministic".to_string());
     }
@@ -1344,9 +1695,19 @@ fn compact_check_json(val: &mut Value) {
 
 fn run_rewind_check(p: CheckParams) -> Result<Value> {
     let runtime = infer_check_runtime(p.runtime, &p.target, p.working_dir.as_deref())?;
-    let bin = resolve_runtime_bin(runtime)?;
+    // Signature options and mixed runtime flags belong to the unified parser.
+    let unified = !p.expected_signature.is_empty()
+        || p.signature_file.is_some()
+        || (runtime == RuntimeKind::Jvm && p.preempt_on.is_some())
+        || (runtime == RuntimeKind::Python && p.gradle_task.is_some());
     let working_dir = p.working_dir.clone();
-    let args = build_check_args(runtime, p)?;
+    let mut args = build_check_args(runtime, p)?;
+    let bin = if unified {
+        args.splice(1..1, ["--runtime".into(), runtime.to_string()]);
+        resolve_rewind_bin()?
+    } else {
+        resolve_runtime_bin(runtime)?
+    };
 
     let mut val = run_cli_json(&bin, &args, working_dir.as_deref())?;
     compact_check_json(&mut val);
@@ -1671,6 +2032,42 @@ fn append_prove_common_cli_args(args: &mut Vec<String>, p: &ProveParams) {
         args.push("--python".to_string());
         args.push(py.to_string());
     }
+    push_option(
+        args,
+        "--snapshot-mode",
+        p.snapshot_mode.map(SnapshotMode::as_str),
+    );
+    if p.no_warm_pool {
+        args.push("--no-warm-pool".into());
+    }
+    for rule in &p.fault_spec {
+        args.extend(["--fault-spec".into(), rule.clone()]);
+    }
+    for arg in &p.jvm_args {
+        args.push(format!("--jvm-arg={arg}"));
+    }
+    push_option(args, "--jobs", p.jobs.as_ref());
+    push_option(args, "--deciding-step", p.deciding_step.as_ref());
+    push_option(args, "--unmanaged", p.unmanaged.as_ref());
+    push_option(
+        args,
+        "--executor-descriptors",
+        p.executor_descriptors.as_ref(),
+    );
+    push_option(args, "--queue-delay-max-ms", p.queue_delay_max_ms.as_ref());
+    push_option(args, "--gradle-task", p.gradle_task.as_ref());
+    push_option(args, "--preempt-on", p.preempt_on.as_ref());
+    push_option(args, "--criu-vm", p.criu_vm.as_ref());
+    push_option(
+        args,
+        "--snapshot-threshold-steps",
+        p.snapshot_threshold_steps.as_ref(),
+    );
+    push_option(args, "--agent-jar", p.agent_jar.as_ref());
+    push_option(args, "--jdk-vendor", p.jdk_vendor.as_ref());
+    push_option(args, "--jdk-version", p.jdk_version.as_ref());
+    push_option(args, "--venv", p.venv.as_ref());
+    push_option(args, "--runner", p.runner.as_ref());
     append_signature_cli_args(args, &p.expected_signature, p.signature_file.as_deref());
 }
 
@@ -1689,11 +2086,14 @@ fn verify_proof_in_process(
 
 /// Dispatch `rewind_prove` in-process for Gradle build proofs/verification or via `rewind prove`.
 fn run_rewind_prove(p: ProveParams) -> Result<Value> {
+    if p.jobs == Some(0) {
+        bail!("jobs must be >= 1");
+    }
     if p.max_probes == 0 {
         bail!("max_probes must be >= 1");
     }
 
-    if p.mode == ProveModeParam::Build {
+    if p.build || p.mode == ProveModeParam::Build {
         if let Some(verify_path) = non_empty(p.verify.as_deref()) {
             let resolved_verify =
                 resolve_path_with_working_dir(verify_path, p.working_dir.as_deref());
@@ -1720,8 +2120,15 @@ fn run_rewind_prove(p: ProveParams) -> Result<Value> {
             check_seeds: p.seeds,
             max_probes: p.max_probes,
             out_path,
-            snapshot: Default::default(),
-            targeted: false,
+            snapshot: SnapshotRunConfig {
+                mode: p.snapshot_mode.unwrap_or_default(),
+                criu_vm: p.criu_vm,
+                threshold_steps: p.snapshot_threshold_steps,
+                jdk_vendor: p.jdk_vendor,
+                jdk_version: p.jdk_version,
+                ..Default::default()
+            },
+            targeted: p.targeted,
         };
         let proof = prove_build_causation(&cfg)?;
         return Ok(serde_json::to_value(&proof)?);
@@ -1771,6 +2178,14 @@ fn run_rewind_prove(p: ProveParams) -> Result<Value> {
     run_cli_json(&bin, &args, p.working_dir.as_deref())
 }
 
+// Retain compatibility with the original expectedSignature array schema.
+fn deserialize_signature<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    let values = deserialize_string_or_vec(d)?;
+    Ok((!values.is_empty()).then(|| values.join("\n")))
+}
+
 /// Inspect control-plane why-no-repro diagnostics in-process from recorded run stores.
 fn run_rewind_why_no_repro(p: WhyNoReproParams) -> Result<Value> {
     let store_path = non_empty(p.store.as_deref()).map(PathBuf::from);
@@ -1787,7 +2202,42 @@ fn run_rewind_why_no_repro(p: WhyNoReproParams) -> Result<Value> {
         target,
         capsule_path.as_deref(),
     )?;
-    Ok(serde_json::to_value(report)?)
+    // The core inspector takes no signature. Match the same selection with
+    // the core matcher, leaving the stored records and diagnostics intact.
+    let mut signature = rewind_core::schema::ExpectedSignature::default();
+    if let Some(expr) = p.expected_signature {
+        for line in expr.lines() {
+            signature.parse_expr(line);
+        }
+    }
+    if let Some(file) = non_empty(p.signature_file.as_deref()) {
+        signature.merge(rewind_core::schema::ExpectedSignature::from_file(
+            &resolve_path_with_working_dir(file, p.working_dir.as_deref()),
+        )?);
+    }
+    let mut result = serde_json::to_value(&report)?;
+    if !signature.is_empty() {
+        let matched = if let Some(id) = run_id {
+            let (_, record, _, _) =
+                core_resolve_store_for_run(id, store_path.as_deref(), working_dir_path.as_deref())?;
+            signature.matches_run(&record)
+        } else {
+            list_runs_across_stores(
+                store_path.as_deref(),
+                working_dir_path.as_deref(),
+                None,
+                target,
+                0,
+            )?
+            .runs
+            .iter()
+            .filter(|r| target.is_some() || r.target == report.target)
+            .any(|r| signature.matches_run(r))
+        };
+        result["expectedSignature"] = json!(signature.describe());
+        result["signatureMatched"] = json!(matched);
+    }
+    Ok(result)
 }
 
 /// Dispatch `rewind_repro` via `rewind repro ... --json`.
@@ -1807,12 +2257,15 @@ fn run_rewind_repro(p: ReproParams) -> Result<Value> {
     let mut args = vec!["repro".to_string()];
     if p.last {
         args.push("--last".to_string());
-        if let Some(wd) = non_empty(p.working_dir.as_deref()) {
+        if let Some(wd) =
+            non_empty(p.project_dir.as_deref()).or_else(|| non_empty(p.working_dir.as_deref()))
+        {
             args.push("--dir".to_string());
             args.push(wd.to_string());
         }
     } else if let Some(cap) = capsule {
         args.push(cap.to_string());
+        push_option(&mut args, "--dir", p.project_dir.as_ref());
     }
     args.push("--seeds".to_string());
     args.push(p.seeds.to_string());
@@ -1824,7 +2277,13 @@ fn run_rewind_repro(p: ReproParams) -> Result<Value> {
         args.push("--store".to_string());
         args.push(store.to_string());
     }
-    append_signature_cli_args(&mut args, &p.expected_signature, p.signature_file.as_deref());
+    push_option(&mut args, "--agent-jar", p.agent_jar);
+    push_option(&mut args, "--cp", p.cp);
+    append_signature_cli_args(
+        &mut args,
+        &p.expected_signature,
+        p.signature_file.as_deref(),
+    );
     args.push("--json".to_string());
 
     run_cli_json(&bin, &args, p.working_dir.as_deref())
@@ -2303,7 +2762,7 @@ mod tests {
     fn prove_tool_schema_and_parameter_validation() {
         let defs = tool_definitions();
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 17);
         let prove_tool = tools
             .iter()
             .find(|t| t["name"] == "rewind_prove")
@@ -2601,7 +3060,7 @@ fi
     fn why_no_repro_tool_schema_and_check_ls_metadata_are_present() {
         let defs = tool_definitions();
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 17);
 
         let wnr_tool = tools
             .iter()
@@ -2677,11 +3136,13 @@ fi
             "rewind_why_no_repro",
             json!({
                 "run_id": "pass",
+                "expected_signature": "message:race",
                 "store": store_str,
             }),
         )
         .unwrap_or_else(|e| panic!("rewind_why_no_repro by run_id failed: {e:?}"));
         assert_eq!(by_id["runId"], "pass0001");
+        assert_eq!(by_id["signatureMatched"], false);
         assert_eq!(by_id["targetExecuted"]["status"], "yes");
         assert_eq!(by_id["diagnostics"].as_array().unwrap().len(), 7);
         assert!(by_id["nextCommands"].as_array().is_some());
@@ -2970,7 +3431,7 @@ fi
 
         let defs = tool_definitions();
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 17);
         let repro_tool = tools
             .iter()
             .find(|t| t["name"] == "rewind_repro")
@@ -3379,5 +3840,201 @@ echo '{{"ok":true}}'
         assert_eq!(te["firstBlocker"]["className"], "com.example.Broken");
         assert_eq!(wnr_val["faultTelemetry"]["configured"], true);
         assert_eq!(wnr_val["faultTelemetry"]["targetCallReached"], false);
+    }
+
+    #[test]
+    fn parity_tools_have_object_schemas_and_typed_dispatch() {
+        let defs = tool_definitions();
+        for name in [
+            "rewind_repro",
+            "rewind_prove",
+            "rewind_why_no_repro",
+            "rewind_triage",
+            "rewind_why_failed",
+            "rewind_verify_cache",
+            "rewind_verify_inputs",
+            "rewind_audit_classpath",
+            "rewind_bisect_order",
+        ] {
+            let tool = defs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap();
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object");
+            assert_eq!(schema["additionalProperties"], false);
+            assert_eq!(schema["properties"]["working_dir"]["type"], "string");
+            assert!(
+                matches!(
+                    call_tool(name, json!({"working_dir": 42})),
+                    Err(ToolDispatchError::InvalidParams(_))
+                ),
+                "{name}"
+            );
+        }
+        for key in ["expected_signature", "expectedSignature"] {
+            let p: WhyNoReproParams = parse_params(json!({(key): "message:race"})).unwrap();
+            assert_eq!(p.expected_signature.as_deref(), Some("message:race"));
+        }
+        let p: ProveParams = parse_params(json!({"run_id":"abcd","jobs":2,
+            "snapshot_mode":"turbo","gradle_task":"test","expected_signature":"message:race"}))
+        .unwrap();
+        let mut args = Vec::new();
+        append_prove_common_cli_args(&mut args, &p);
+        assert_eq!(
+            args,
+            [
+                "--snapshot-mode",
+                "turbo",
+                "--jobs",
+                "2",
+                "--gradle-task",
+                "test",
+                "--expected-signature",
+                "message:race"
+            ]
+        );
+        let _: ReproParams =
+            parse_params(json!({"last":true,"agent_jar":"a.jar","cp":"classes"})).unwrap();
+    }
+
+    #[test]
+    fn parity_commands_forward_options_before_positional_arguments() {
+        let triage: TriageParams = parse_params(json!({"target":"Foo","seeds":4,
+            "runtime":"jvm","store":"runs","gradle_task":"test"}))
+        .unwrap();
+        assert_eq!(
+            triage.args(),
+            [
+                "triage",
+                "--json",
+                "--order-seeds",
+                "4",
+                "--runtime",
+                "jvm",
+                "--store",
+                "runs",
+                "--gradle-task",
+                "test",
+                "--",
+                "Foo"
+            ]
+        );
+        let why: WhyFailedParams =
+            parse_params(json!({"project_dir":"app","log":"build.log"})).unwrap();
+        assert_eq!(
+            why.args(),
+            ["why-failed", "--json", "--dir", "app", "--log", "build.log"]
+        );
+        let cache: VerifyCacheParams =
+            parse_params(json!({"tasks":["a","b"],"gradle_args":["--offline"],
+            "output_path":["out","other"]}))
+            .unwrap();
+        assert_eq!(
+            cache.args(),
+            [
+                "verify-cache",
+                "--json",
+                "--output-path",
+                "out",
+                "--output-path",
+                "other",
+                "--gradle-arg=--offline",
+                "--",
+                "a",
+                "b"
+            ]
+        );
+        let inputs: VerifyInputsParams =
+            parse_params(json!({"sandbox":"symlink","task":":test"})).unwrap();
+        assert_eq!(
+            inputs.args(),
+            [
+                "verify-inputs",
+                "--json",
+                "--sandbox",
+                "symlink",
+                "--",
+                ":test"
+            ]
+        );
+        let audit: AuditClasspathParams =
+            parse_params(json!({"classpath":"a.jar","symbol":"Foo#bar"})).unwrap();
+        assert_eq!(
+            audit.args(),
+            [
+                "audit-classpath",
+                "--json",
+                "--cp",
+                "a.jar",
+                "--symbol",
+                "Foo#bar"
+            ]
+        );
+        let order: BisectOrderParams =
+            parse_params(json!({"tests":["a","b"],"victim":"b"})).unwrap();
+        assert_eq!(
+            order.args(),
+            ["bisect-order", "--json", "--victim", "b", "--", "a", "b"]
+        );
+    }
+
+    #[test]
+    fn check_forwards_boundary_options_and_repeated_fault_rules() {
+        let defs = tool_definitions();
+        let check = defs.as_array().unwrap().iter().find(|t| t["name"] == "rewind_check").unwrap();
+        let props = &check["inputSchema"]["properties"];
+        for key in [
+            "all_deterministic", "port_isolation", "fault_spec", "snapshot_mode",
+            "queue_delay_max_ms", "stale_reads", "spurious_wakeups", "timeout_chaos",
+            "interrupt_chaos", "collection_shuffle", "check_static_mutation",
+            "detect_port_leaks", "expected_signature", "gradle_task", "preempt_on",
+        ] {
+            assert!(props[key].is_object(), "missing {key}");
+        }
+        let p = parse_params(json!({
+            "target":"Foo","seeds":3,"allDeterministic":true,"portIsolation":true,
+            "faultSpec":["one","two"],"snapshotMode":"turbo","queueDelayMs":25,
+            "staleReads":true,"spuriousWakeups":true,"timeoutChaos":true,"interruptChaos":true,
+            "collectionShuffle":true,"checkStaticMutation":true,"detectPortLeaks":true,
+            "expectedSignature":"message:race","gradleTask":"test","preemptOn":"line"
+        }))
+        .unwrap();
+        assert_eq!(
+            build_check_args(RuntimeKind::Jvm, p).unwrap(),
+            [
+                "check",
+                "--json",
+                "--seeds",
+                "3",
+                "--port-isolation",
+                "--fault-spec",
+                "one",
+                "--fault-spec",
+                "two",
+                "--snapshot-mode",
+                "turbo",
+                "--queue-delay-max-ms",
+                "25",
+                "--gradle-task",
+                "test",
+                "--preempt-on",
+                "line",
+                "--all-deterministic",
+                "--spurious-wakeups",
+                "--stale-reads",
+                "--timeout-chaos",
+                "--interrupt-chaos",
+                "--collection-shuffle",
+                "--check-static-mutation",
+                "--detect-port-leaks",
+                "--expected-signature",
+                "message:race",
+                "--",
+                "Foo"
+            ]
+        );
     }
 }

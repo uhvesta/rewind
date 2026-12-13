@@ -219,11 +219,19 @@ impl RunStore {
         hasher.update(b"\0");
         hasher.update(fork_tag.as_bytes());
         let digest = hasher.finalize();
-        hex::encode(&digest[..4])
+        hex::encode(&digest[..8])
+    }
+
+    fn validate_id(id: &str) -> Result<()> {
+        if id.is_empty() || id == "." || id.contains("..") || id.contains(['/', '\\', '\0', ':']) {
+            bail!("invalid run ID");
+        }
+        Ok(())
     }
 
     /// Atomically allocate `<store>/<base_id>` or `<store>/<base_id>-2`, `-3`, ...
     pub fn allocate_run_dir(&self, base_id: &str) -> Result<(String, PathBuf)> {
+        Self::validate_id(base_id)?;
         self.ensure_root()?;
 
         let candidate = self.root.join(base_id);
@@ -257,6 +265,7 @@ impl RunStore {
 
     /// Resolve exact run ID first, then unique prefix match (`>= 4` chars).
     pub fn resolve_run(&self, id_or_prefix: &str) -> Result<(String, PathBuf)> {
+        Self::validate_id(id_or_prefix)?;
         if !self.root.exists() {
             bail!(
                 "run '{}' not found (store directory {} does not exist)",
@@ -266,7 +275,9 @@ impl RunStore {
         }
 
         let exact = self.root.join(id_or_prefix);
-        if exact.is_dir() {
+        if exact.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && exact.join("run.json").symlink_metadata().is_ok_and(|m| m.is_file())
+        {
             return Ok((id_or_prefix.to_string(), exact));
         }
 
@@ -283,11 +294,11 @@ impl RunStore {
         {
             let entry = entry?;
             let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
             if let Some(name) = entry.file_name().to_str() {
-                if name.starts_with(id_or_prefix) {
+                if name.starts_with(id_or_prefix) && Self::validate_id(name).is_ok()
+                    && entry.file_type()?.is_dir()
+                    && path.join("run.json").symlink_metadata().is_ok_and(|m| m.is_file())
+                {
                     matches.push((name.to_string(), path));
                 }
             }
@@ -314,13 +325,32 @@ impl RunStore {
 
     pub fn write_run_record(&self, run_dir: &Path, record: &RunRecord) -> Result<()> {
         let json = serde_json::to_string_pretty(record)?;
-        let tmp_path = run_dir.join(".run.json.tmp");
-        let final_path = run_dir.join("run.json");
-        fs::write(&tmp_path, format!("{json}\n"))
-            .with_context(|| format!("failed to write {}", tmp_path.display()))?;
-        fs::rename(&tmp_path, &final_path)
-            .with_context(|| format!("failed to rename {} -> {}", tmp_path.display(), final_path.display()))?;
-        Ok(())
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (tmp, mut file) = loop {
+            let tmp = run_dir.join(format!(
+                ".run.json.{}.{}.tmp",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::File::create_new(&tmp) {
+                Ok(file) => break (tmp, file),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let result = (|| -> Result<()> {
+            writeln!(file, "{json}")?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, run_dir.join("run.json"))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
     }
 
     pub fn read_run_record(&self, run_id_or_prefix: &str) -> Result<(RunRecord, PathBuf)> {
@@ -338,12 +368,55 @@ impl RunStore {
     }
 
     pub fn delete_run(&self, run_id: &str) -> Result<()> {
+        Self::validate_id(run_id)?;
         let dir = self.root.join(run_id);
+        if dir.is_symlink() {
+            bail!("refusing to delete a symlink as a run directory");
+        }
         if dir.exists() {
             fs::remove_dir_all(&dir)
                 .with_context(|| format!("failed to remove run directory {}", dir.display()))?;
         }
         Ok(())
+    }
+
+    // Sort by publication time before opening any records.
+    fn published_runs(&self) -> Result<Vec<(std::time::SystemTime, PathBuf)>> {
+        let mut runs = Vec::new();
+        if self.root.exists() {
+            for entry in fs::read_dir(&self.root)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let path = entry.path().join("run.json");
+                let Ok(meta) = path.symlink_metadata() else {
+                    continue;
+                };
+                if meta.is_file() {
+                    runs.push((meta.modified()?, path));
+                }
+            }
+        }
+        runs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(runs)
+    }
+
+    pub fn prune_old_runs(&self, max_age: std::time::Duration, keep_min: usize) -> Result<usize> {
+        let mut removed = 0;
+        for (modified, path) in self.published_runs()?.into_iter().skip(keep_min) {
+            if modified.elapsed().is_ok_and(|age| age > max_age) {
+                if let Some(id) = path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|n| n.to_str())
+                {
+                    self.delete_run(id)?;
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
     }
 
     pub fn list_runs(
@@ -352,23 +425,8 @@ impl RunStore {
         target_substr: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RunRecord>> {
-        if !self.root.exists() {
-            return Ok(Vec::new());
-        }
-
         let mut records = Vec::new();
-        for entry in fs::read_dir(&self.root)
-            .with_context(|| format!("failed to read store directory {}", self.root.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let run_json = path.join("run.json");
-            if !run_json.is_file() {
-                continue;
-            }
+        for (_, run_json) in self.published_runs()? {
             let Ok(text) = fs::read_to_string(&run_json) else {
                 continue;
             };
@@ -386,16 +444,9 @@ impl RunStore {
                 }
             }
             records.push(record);
-        }
-
-        records.sort_by(|a, b| {
-            b.started_at_utc
-                .cmp(&a.started_at_utc)
-                .then_with(|| a.run_id.cmp(&b.run_id))
-        });
-
-        if limit > 0 && records.len() > limit {
-            records.truncate(limit);
+            if records.len() == limit {
+                break;
+            }
         }
         Ok(records)
     }
@@ -492,7 +543,7 @@ mod tests {
             3,
             "",
         );
-        assert_eq!(base.len(), 8);
+        assert_eq!(base.len(), 16);
 
         let (id1, p1) = store.allocate_run_dir(&base).unwrap();
         let (id2, p2) = store.allocate_run_dir(&base).unwrap();
@@ -518,7 +569,11 @@ mod tests {
         assert!(err.contains("ambiguous"));
 
         // Unique prefix works
-        let (uniq_id, _) = store.allocate_run_dir("deadbeef").unwrap();
+        let (uniq_id, path) = store.allocate_run_dir("deadbeef").unwrap();
+        store.allocate_run_dir("deadcrash").unwrap();
+        store
+            .write_run_record(&path, &dummy_record(&uniq_id, RunStatus::Pass))
+            .unwrap();
         assert_eq!(uniq_id, "deadbeef");
         let (resolved_uniq, _) = store.resolve_run("dead").unwrap();
         assert_eq!(resolved_uniq, "deadbeef");
@@ -550,5 +605,35 @@ mod tests {
             .unwrap();
         assert_eq!(sync_matches.len(), 1);
         assert_eq!(sync_matches[0].run_id, "passsync");
+    }
+
+    #[test]
+    fn safe_parallel_publication_and_retention() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_owned());
+        for id in ["", ".", "..", "../x", "/tmp", "a/b", "a\\b", "a\0b"] {
+            assert!(store.resolve_run(id).is_err());
+            assert!(store.delete_run(id).is_err());
+        }
+        for id in ["aaaa", "bbbb"] {
+            let (_, path) = store.allocate_run_dir(id).unwrap();
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        store
+                            .write_run_record(&path, &dummy_record(id, RunStatus::Pass))
+                            .unwrap()
+                    });
+                }
+            });
+            assert_eq!(fs::read_dir(path).unwrap().count(), 1);
+        }
+        store.allocate_run_dir("crash").unwrap();
+        assert_eq!(store.list_runs(None, None, 1).unwrap().len(), 1);
+        assert_eq!(
+            store.prune_old_runs(std::time::Duration::ZERO, 1).unwrap(),
+            1
+        );
+        assert_eq!(store.list_runs(None, None, 0).unwrap().len(), 1);
     }
 }

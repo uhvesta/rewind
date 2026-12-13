@@ -412,12 +412,14 @@ where
     })
 }
 
-fn should_preserve_incremental_entry(name: &str) -> bool {
-    matches!(name, ".gradle" | "build" | "target") || name.starts_with(".rewind")
-}
-
 /// Remove tracked/source files in `dir` while preserving Gradle incremental state (`build/`, `.gradle/`).
 fn clean_non_build_entries(dir: &Path) -> Result<()> {
+    clean_project_entries(dir, dir)
+}
+
+fn clean_project_entries(root: &Path, dir: &Path) -> Result<()> {
+    // Inspect build scripts before removing any entries.
+    let project = crate::verify_cache::is_project_dir(root, dir);
     if !dir.is_dir() {
         return Ok(());
     }
@@ -425,13 +427,18 @@ fn clean_non_build_entries(dir: &Path) -> Result<()> {
         let entry = entry?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if should_preserve_incremental_entry(&name_str) {
+        if name_str == ".gradle"
+            || name_str.starts_with(".rewind")
+            || (project
+                && entry.file_type()?.is_dir()
+                && matches!(name_str.as_ref(), "build" | "target"))
+        {
             continue;
         }
         let path = entry.path();
         let ft = entry.file_type()?;
         if ft.is_dir() {
-            clean_non_build_entries(&path)?;
+            clean_project_entries(root, &path)?;
             if fs::read_dir(&path)?.next().is_none() {
                 let _ = fs::remove_dir(&path);
             }
@@ -777,5 +784,29 @@ mod tests {
         );
         assert!(report.steps[3].diverged);
         assert!(!report.steps[3].outputs_identical);
+    }
+
+    #[test]
+    fn cleanup_removes_stale_packages_but_retains_project_outputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for file in [
+            "lib/build.gradle",
+            "lib/build/out",
+            "target/out",
+            "other/build/out",
+            "src/main/java/com/acme/build.gradle",
+            "src/main/java/com/acme/build/Foo.java",
+            "src/main/kotlin/com/acme/target/Foo.kt",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        clean_non_build_entries(root).unwrap();
+        assert!(root.join("lib/build/out").exists());
+        assert!(root.join("target/out").exists());
+        assert!(!root.join("other").exists());
+        assert!(!root.join("src").exists());
     }
 }

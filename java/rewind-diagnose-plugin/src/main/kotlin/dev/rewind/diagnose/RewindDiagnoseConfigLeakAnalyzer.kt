@@ -43,6 +43,9 @@ import java.nio.file.Path
 import java.time.LocalDate
 import java.util.ArrayDeque
 import java.util.Properties
+import java.util.function.BiConsumer
+import java.util.function.BiFunction
+import java.util.function.Function
 import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
@@ -307,32 +310,30 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
      * `System.getProperty(...)` lookups without mutating or copying the underlying [Properties].
      */
     internal class TrackingPropertiesWrapper(
-        private val delegate: Properties,
-        private val onPropertyRead: (String) -> Unit
+        @Volatile private var delegate: Properties,
+        @Volatile private var onPropertyRead: ((String) -> Unit)?
     ) : Properties() {
 
-        private val inHook = ThreadLocal.withInitial { false }
+        private val inHook = ThreadLocal<Boolean>()
+        val active: Boolean get() = onPropertyRead != null
 
-        init {
-            for (name in delegate.stringPropertyNames()) {
-                delegate.getProperty(name)?.let { super.put(name, it) }
-            }
-            for ((k, v) in delegate) {
-                super.put(k, v)
-            }
+        fun deactivate() { onPropertyRead = null }
+
+        fun unlink(wrapper: TrackingPropertiesWrapper) {
+            val next = delegate
+            if (next === wrapper) delegate = wrapper.unwrap()
+            else if (next is TrackingPropertiesWrapper) next.unlink(wrapper)
         }
 
         private fun recordIfRelevant(key: String?) {
-            if (key.isNullOrBlank()) return
-            if (inHook.get()) return
-            if (isIgnoredSystemPropertyKey(key)) return
+            if (!active || key.isNullOrBlank() || inHook.get() == true || isIgnoredSystemPropertyKey(key)) return
             inHook.set(true)
             try {
                 if (isNonInfrastructureCaller()) {
-                    onPropertyRead(key)
+                    onPropertyRead?.invoke(key)
                 }
             } finally {
-                inHook.set(false)
+                inHook.remove()
             }
         }
 
@@ -351,30 +352,31 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
             return delegate[key]
         }
 
-        override fun setProperty(key: String, value: String): Any? {
-            super.put(key, value)
-            return delegate.setProperty(key, value)
+        override fun getOrDefault(key: Any?, defaultValue: Any?): Any? {
+            if (key is String) recordIfRelevant(key)
+            return delegate.getOrDefault(key, defaultValue)
         }
 
-        override fun put(key: Any, value: Any): Any? {
-            super.put(key, value)
-            return delegate.put(key, value)
-        }
-
-        override fun putAll(from: Map<out Any?, Any?>) {
-            super.putAll(from)
-            delegate.putAll(from)
-        }
-
-        override fun remove(key: Any): Any? {
-            super.remove(key)
-            return delegate.remove(key)
-        }
-
-        override fun clear() {
-            super.clear()
-            delegate.clear()
-        }
+        override fun setProperty(key: String, value: String): Any? = delegate.setProperty(key, value)
+        override fun put(key: Any, value: Any): Any? = delegate.put(key, value)
+        override fun putAll(from: Map<out Any?, Any?>) = delegate.putAll(from)
+        override fun remove(key: Any): Any? = delegate.remove(key)
+        override fun clear() = delegate.clear()
+        override fun forEach(action: BiConsumer<in Any, in Any>) = delegate.forEach(action)
+        override fun computeIfAbsent(key: Any, fn: Function<in Any, out Any>): Any? =
+            delegate.computeIfAbsent(key, fn)
+        override fun computeIfPresent(key: Any, fn: BiFunction<in Any, in Any, out Any?>): Any? =
+            delegate.computeIfPresent(key, fn)
+        override fun compute(key: Any, fn: BiFunction<in Any, in Any?, out Any?>): Any? =
+            delegate.compute(key, fn)
+        override fun putIfAbsent(key: Any, value: Any): Any? = delegate.putIfAbsent(key, value)
+        override fun replace(key: Any, value: Any): Any? = delegate.replace(key, value)
+        override fun replace(key: Any, oldValue: Any, newValue: Any) = delegate.replace(key, oldValue, newValue)
+        override fun replaceAll(fn: BiFunction<in Any, in Any, out Any>) = delegate.replaceAll(fn)
+        override fun merge(key: Any, value: Any, fn: BiFunction<in Any, in Any, out Any?>): Any? =
+            delegate.merge(key, value, fn)
+        override fun remove(key: Any, value: Any) = delegate.remove(key, value)
+        public override fun clone(): Any = delegate.clone()
         override fun contains(value: Any?): Boolean = delegate.contains(value)
         override fun containsKey(key: Any?): Boolean = delegate.containsKey(key)
         override fun containsValue(value: Any?): Boolean = delegate.containsValue(value)
@@ -425,21 +427,25 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         return false
     }
 
+    @Synchronized
     internal fun installPropertiesWrapper(onPropertyRead: (String) -> Unit): TrackingPropertiesWrapper? =
         runCatching {
             val current = System.getProperties()
-            if (current is TrackingPropertiesWrapper) return@runCatching current
             val wrapper = TrackingPropertiesWrapper(current, onPropertyRead)
             System.setProperties(wrapper)
             wrapper
         }.getOrNull()
 
+    @Synchronized
     internal fun uninstallPropertiesWrapper(wrapper: TrackingPropertiesWrapper?) {
         if (wrapper == null) return
+        wrapper.deactivate()
         runCatching {
             val current = System.getProperties()
             if (current === wrapper) {
                 System.setProperties(wrapper.unwrap())
+            } else if (current is TrackingPropertiesWrapper) {
+                current.unlink(wrapper)
             }
         }
     }
@@ -571,11 +577,11 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
      * locking `EvaluatableFilter`.
      */
     @Suppress("UNCHECKED_CAST")
-    fun extractRuntimeClasspathIgnorePatterns(project: Project): List<String> = runCatching {
+    fun extractRuntimeClasspathIgnorePatterns(project: Project): List<String> = reflectSafely {
         val norm = project.normalization.runtimeClasspath
-        val rfField = findFieldInHierarchy(norm.javaClass, "resourceFilter") ?: return@runCatching emptyList()
+        val rfField = findFieldInHierarchy(norm.javaClass, "resourceFilter") ?: return@reflectSafely emptyList()
         rfField.isAccessible = true
-        val rf = rfField.get(norm) ?: return@runCatching emptyList()
+        val rf = rfField.get(norm) ?: return@reflectSafely emptyList()
 
         val valueField = findFieldInHierarchy(rf.javaClass, "value")
         val evaluated = valueField?.apply { isAccessible = true }?.get(rf)
@@ -583,16 +589,26 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
             val ignoresField = findFieldInHierarchy(evaluated.javaClass, "ignores")
             val ignores = ignoresField?.apply { isAccessible = true }?.get(evaluated) as? Set<*>
             if (ignores != null) {
-                return@runCatching ignores.mapNotNull { it as? String }.sorted()
+                return@reflectSafely ignores.mapNotNull { it as? String }.sorted()
             }
+            val getStateMethod = rf.javaClass.declaredMethods.firstOrNull { it.name == "getState" && it.parameterCount == 0 }
+            if (getStateMethod != null) {
+                getStateMethod.isAccessible = true
+                val state = getStateMethod.invoke(rf) as? Set<*>
+                if (state != null) {
+                    return@reflectSafely state.mapNotNull { it as? String }.sorted()
+                }
+            }
+            return@reflectSafely emptyList()
         }
 
-        val getStateMethod = rf.javaClass.declaredMethods.firstOrNull { it.name == "getState" && it.parameterCount == 0 }
-        if (getStateMethod != null) {
-            getStateMethod.isAccessible = true
-            val state = getStateMethod.invoke(rf) as? Set<*>
-            if (state != null) {
-                return@runCatching state.mapNotNull { it as? String }.sorted()
+        val builderField = findFieldInHierarchy(rf.javaClass, "builder")
+        val builder = builderField?.apply { isAccessible = true }?.get(rf)
+        if (builder != null) {
+            val buildMethod = builder.javaClass.methods.firstOrNull { it.name == "build" && it.parameterCount == 0 }
+            val built = buildMethod?.invoke(builder) as? Collection<*>
+            if (built != null) {
+                return@reflectSafely built.mapNotNull { it as? String }.sorted()
             }
         }
         emptyList()
@@ -1240,12 +1256,12 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         rootBuildTmpNorm: Path,
         out: MutableList<ConfigLeakFinding>
     ) {
-        val rawValue = runCatching {
+        val rawValue = reflectSafely {
             getter.isAccessible = true
             getter.invoke(task)
         }.getOrNull() ?: run {
             val field = findFieldInHierarchy(declaringClass, propName) ?: return
-            runCatching {
+            reflectSafely {
                 field.isAccessible = true
                 field.get(task)
             }.getOrNull()
@@ -1276,7 +1292,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         rootBuildTmpNorm: Path,
         out: MutableList<ConfigLeakFinding>
     ) {
-        val rawValue = runCatching {
+        val rawValue = reflectSafely {
             field.isAccessible = true
             field.get(task)
         }.getOrNull() ?: return
@@ -1639,7 +1655,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
             while (cur != null && cur != Any::class.java && !cur.name.startsWith("org.gradle.")) {
                 for (field in cur.declaredFields) {
                     if (Modifier.isStatic(field.modifiers) || field.isSynthetic) continue
-                    val value = runCatching {
+                    val value = reflectSafely {
                         field.isAccessible = true
                         field.get(task)
                     }.getOrNull() ?: continue
@@ -1647,7 +1663,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
                 }
                 for (method in cur.declaredMethods) {
                     if (!isInspectableGetter(method)) continue
-                    val value = runCatching {
+                    val value = reflectSafely {
                         method.isAccessible = true
                         method.invoke(task)
                     }.getOrNull() ?: continue
@@ -1672,14 +1688,14 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         if (value === serviceProvider) return true
         if (value is Provider<*>) {
             if (isSameBuildService(value, serviceProvider)) return true
-            val innerFromMethod = runCatching {
+            val innerFromMethod = reflectSafely {
                 val m = value.javaClass.getMethod("getProvider")
                 m.invoke(value) as? Provider<*>
             }.getOrNull()
             if (innerFromMethod != null && isSameBuildService(innerFromMethod, serviceProvider)) {
                 return true
             }
-            val innerFromField = runCatching {
+            val innerFromField = reflectSafely {
                 val f = findFieldInHierarchy(value.javaClass, "value")
                     ?: findFieldInHierarchy(value.javaClass, "provider")
                 f?.apply { isAccessible = true }?.get(value) as? Provider<*>
@@ -2120,9 +2136,30 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
     // Shared reflection / Gradle property visiting helpers
     // -------------------------------------------------------------------------
 
+    private val jpmsNotes = java.util.concurrent.ConcurrentHashMap.newKeySet<ConfigLeakFinding>()
+
+    internal fun drainJpmsDiagnosticNotes(): List<ConfigLeakFinding> =
+        jpmsNotes.toList().filter { jpmsNotes.remove(it) }.sortedBy { it.detail }
+
+    private inline fun <T> reflectSafely(block: () -> T): Result<T> =
+        runCatching(block).onFailure { failure ->
+            val denied = generateSequence(failure) { it.cause }.take(8).firstOrNull {
+                it is java.lang.reflect.InaccessibleObjectException || it is SecurityException
+            } ?: return@onFailure
+            jpmsNotes.add(ConfigLeakFinding(
+                kind = "jpms_inaccessible",
+                severity = "warning",
+                projectPath = ":",
+                detail = "Configuration inspection incomplete. ${denied.javaClass.name}: ${denied.message}",
+                remediation = "Check the Gradle JVM module opens and reflection permissions for the denied member."
+            ))
+        }
+
     internal fun unwrapDecoratedClass(clazz: Class<*>): Class<*> {
         var cur: Class<*>? = clazz
-        while (cur != null && cur.name.endsWith("_Decorated")) {
+        while (cur != null && (cur.name.endsWith("_Decorated") ||
+                cur.name.contains("\$Subclass") || cur.name.contains("\$\$FastClassByGuice") ||
+                cur.name.contains("\$\$EnhancerByGuice"))) {
             cur = cur.superclass
         }
         return cur ?: clazz
@@ -2150,27 +2187,27 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         if (!isGradleBuiltin && taskInternal != null) {
             val walker = resolvePropertyWalker(task)
             if (walker != null) {
-                runCatching {
+                reflectSafely {
                     TaskPropertyUtils.visitProperties(walker, taskInternal, visitor)
                 }
                 return
             }
         }
         val inputsInternal = task.inputs as? TaskInputsInternal ?: return
-        runCatching { inputsInternal.visitRegisteredProperties(visitor) }
+        reflectSafely { inputsInternal.visitRegisteredProperties(visitor) }
     }
 
     private fun resolvePropertyWalker(task: Task): PropertyWalker? {
         val inputs = task.inputs
         if (inputs is DefaultTaskInputs) {
-            val walker = runCatching {
+            val walker = reflectSafely {
                 val f = findFieldInHierarchy(DefaultTaskInputs::class.java, "propertyWalker")
                 f?.apply { isAccessible = true }?.get(inputs) as? PropertyWalker
             }.getOrNull()
             if (walker != null) return walker
         }
         if (task is AbstractTask) {
-            return runCatching {
+            return reflectSafely {
                 val m = AbstractTask::class.java.getDeclaredMethod("getServices")
                 m.isAccessible = true
                 val registry = m.invoke(task)
@@ -2372,7 +2409,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         var cur: Class<*>? = unwrappedClass
         while (cur != null && cur != Any::class.java) {
             val cls = cur
-            runCatching { cls.getDeclaredMethod(getter.name) }.getOrNull()?.let { m ->
+            reflectSafely { cls.getDeclaredMethod(getter.name) }.getOrNull()?.let { m ->
                 addTrackedAnnotations(m.annotations)
             }
             for (iface in cls.interfaces) {
@@ -2422,7 +2459,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         methodName: String,
         sink: (Array<Annotation>) -> Unit
     ) {
-        runCatching { iface.getDeclaredMethod(methodName) }.getOrNull()?.let { m ->
+        reflectSafely { iface.getDeclaredMethod(methodName) }.getOrNull()?.let { m ->
             sink(m.annotations)
         }
         for (parent in iface.interfaces) {
@@ -2434,7 +2471,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         var cur: Class<*>? = startClass
         while (cur != null && cur != Any::class.java) {
             val cls = cur
-            val f = runCatching { cls.getDeclaredField(fieldName) }.getOrNull()
+            val f = reflectSafely { cls.getDeclaredField(fieldName) }.getOrNull()
             if (f != null) return f
             cur = cls.superclass
         }

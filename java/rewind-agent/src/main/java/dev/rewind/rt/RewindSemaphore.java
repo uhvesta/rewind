@@ -5,6 +5,8 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.concurrent.Semaphore;
+import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 
@@ -13,6 +15,23 @@ import java.util.concurrent.locks.Condition;
  * so permit acquisition and release execute deterministically under RewindScheduler.
  */
 public class RewindSemaphore extends Semaphore {
+    private final String resourceBaseId = "sem@" + Integer.toHexString(System.identityHashCode(this));
+    private long[] releaseHb;
+    private final Map<Thread, Integer> heldByThread = new IdentityHashMap<>();
+
+    private void acquired(int n) {
+        if (n <= 0) return;
+        RewindScheduler.mergeHbClock(releaseHb);
+        Thread me = Thread.currentThread();
+        int held = heldByThread.getOrDefault(me, 0);
+        heldByThread.put(me, held + n);
+        if (held == 0) RewindScheduler.recordHeldResourceAcquired(resourceId());
+    }
+
+    private String resourceId() {
+        return resourceBaseId + "#" + RewindScheduler.currentThreadId();
+    }
+
     private final RewindReentrantLock lock;
     private final Condition cond;
     private final boolean fair;
@@ -27,7 +46,7 @@ public class RewindSemaphore extends Semaphore {
         super(Math.max(0, permits), fair);
         this.fair = fair;
         this.permits = permits;
-        this.lock = new RewindReentrantLock(fair, true);
+        this.lock = new RewindReentrantLock(fair, true, false);
         this.cond = lock.newCondition();
     }
 
@@ -52,6 +71,7 @@ public class RewindSemaphore extends Semaphore {
                 cond.await();
             }
             this.permits -= permits;
+            acquired(permits);
         } finally {
             if (enqueued && lock.isHeldByCurrentThread()) {
                 waiters.remove(me);
@@ -90,6 +110,7 @@ public class RewindSemaphore extends Semaphore {
                 }
             }
             this.permits -= permits;
+            acquired(permits);
         } finally {
             if (enqueued && lock.isHeldByCurrentThread()) {
                 waiters.remove(me);
@@ -118,6 +139,7 @@ public class RewindSemaphore extends Semaphore {
         try {
             if (this.permits >= permits) {
                 this.permits -= permits;
+                acquired(permits);
                 return true;
             }
             return false;
@@ -153,6 +175,7 @@ public class RewindSemaphore extends Semaphore {
                 nanos = cond.awaitNanos(nanos);
             }
             this.permits -= permits;
+            acquired(permits);
             return true;
         } finally {
             if (enqueued && lock.isHeldByCurrentThread()) {
@@ -178,6 +201,18 @@ public class RewindSemaphore extends Semaphore {
         lock.lock();
         try {
             this.permits += permits;
+            if (permits > 0) {
+                releaseHb = RewindScheduler.mergeClockArrays(
+                        releaseHb, RewindScheduler.snapshotAndBumpHbClock());
+                Thread me = Thread.currentThread();
+                int held = heldByThread.getOrDefault(me, 0);
+                if (held > permits) {
+                    heldByThread.put(me, held - permits);
+                } else if (held > 0) {
+                    heldByThread.remove(me);
+                    RewindScheduler.recordHeldResourceReleased(resourceId());
+                }
+            }
             if (!waiters.isEmpty()) {
                 cond.signalAll();
             }
@@ -206,6 +241,7 @@ public class RewindSemaphore extends Semaphore {
         try {
             int p = permits;
             permits = 0;
+            acquired(p);
             return p;
         } finally {
             if (lock.isHeldByCurrentThread()) {

@@ -3,7 +3,8 @@
 use crate::capsule::{SyncSketchOrderingEdge, SyncSketchV1};
 use crate::prng::derive_seed;
 use crate::runner::{
-    execute_single_run, extract_conflict_sites, RunMode, RunRequest, WorkerAdapter,
+    create_warm_pool_with_options, execute_run_with_optional_warm_pool, extract_conflict_sites,
+    RunMode, RunRequest, WorkerAdapter,
 };
 use crate::schema::{
     classify_outcome, CanonicalEvent, EventKind, OutcomeBreakdown, OutcomeClass, RunRecord,
@@ -47,6 +48,10 @@ pub enum CausalEdge {
 /// Configuration for coverage-guided schedule exploration, with optional `SyncSketchV1` guidance.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GuidedConfig {
+    pub early_stop_on_match: bool,
+    pub expected_signature: Option<crate::schema::ExpectedSignature>,
+    pub jobs: Option<usize>,
+    pub no_warm_pool: bool,
     pub sync_sketch: Option<SyncSketchV1>,
     pub sketch_path: Option<PathBuf>,
     pub sketch_window: usize,
@@ -636,7 +641,32 @@ pub fn execute_guided_check_with_config(
         initial_conflicts.extend(sketch_sites.iter().cloned());
         seed0_req.conflict_sites = initial_conflicts.into_iter().collect();
     }
-    let seed0_rec = execute_single_run(store, adapter, &seed0_req)?;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    let jobs = config.jobs.unwrap_or(1).max(1).min(num_seeds as usize);
+    let pool = create_warm_pool_with_options(
+        adapter,
+        &seed0_req,
+        num_seeds as usize,
+        Some(jobs),
+        config.no_warm_pool,
+        true,
+    )?;
+    let stop = AtomicBool::new(false);
+    let run = |idx, req: &RunRequest| -> Result<RunRecord> {
+        let rec = execute_run_with_optional_warm_pool(store, adapter, req, idx, pool.as_ref())?;
+        if config.early_stop_on_match
+            && classify_outcome(&rec) == OutcomeClass::TargetFailure
+            && crate::prove::expected_signature_matches_run(
+                config.expected_signature.as_ref(),
+                &rec,
+            )
+            .unwrap_or(true)
+        {
+            stop.store(true, AtomicOrdering::Release);
+        }
+        Ok(rec)
+    };
+    let seed0_rec = run(0, &seed0_req)?;
     let (seed0_dir_opt, seed0_events) = load_events(store, &seed0_rec.run_id);
     records.push(seed0_rec.clone());
 
@@ -675,89 +705,117 @@ pub fn execute_guided_check_with_config(
         }
     }
 
-    while (records.len() as u64) < num_seeds {
-        let step_idx = records.len();
-        let req = if let Some(mut parent) = heap.pop() {
-            let n_steps = parent.fork_steps.len();
-            let round = parent.cursor / n_steps;
-            let fork_idx = parent.cursor % n_steps;
-            let strat_idx = (fork_idx + round) % GUIDED_STRATEGIES.len();
-            let fork_step = parent.fork_steps[fork_idx];
-            let strategy = GUIDED_STRATEGIES[strat_idx];
-            let fork_seed = derive_seed(template_req.seed, fork_step, step_idx);
+    // Generate mutations serially and merge completed runs in seed order.
+    while (records.len() as u64) < num_seeds && !stop.load(AtomicOrdering::Acquire) {
+        let start = records.len();
+        let mut batch = Vec::new();
+        for step_idx in start..start.saturating_add(jobs).min(num_seeds as usize) {
+            let req = if let Some(mut parent) = heap.pop() {
+                let n_steps = parent.fork_steps.len();
+                let round = parent.cursor / n_steps;
+                let fork_idx = parent.cursor % n_steps;
+                let strat_idx = (fork_idx + round) % GUIDED_STRATEGIES.len();
+                let fork_step = parent.fork_steps[fork_idx];
+                let strategy = GUIDED_STRATEGIES[strat_idx];
+                let fork_seed = derive_seed(template_req.seed, fork_step, step_idx);
 
-            let mut child_req = template_req.clone();
-            child_req.mode = RunMode::Fork {
-                parent_run_id: parent.run_id.clone(),
-                parent_dir: parent.run_dir.clone(),
-                from_step: fork_step,
-            };
-            child_req.strategy = strategy;
-            child_req.seed = fork_seed;
-            child_req.conflict_sites = parent.conflict_sites.clone();
-            child_req.pass_fast = false;
-            child_req.no_cache = true;
-
-            parent.cursor += 1;
-            if parent.has_next_mutation() {
-                heap.push(parent);
-            }
-            child_req
-        } else {
-            let mut fallback_req = template_req.clone();
-            fallback_req.strategy = StrategyKind::Guided;
-            fallback_req.seed = template_req.seed.wrapping_add(step_idx as u64);
-            let mut fallback_conflicts = collect_edge_sites(&global_edges);
-            fallback_conflicts.extend(sketch_sites.iter().cloned());
-            fallback_req.conflict_sites = fallback_conflicts.into_iter().collect();
-            fallback_req.pass_fast = false;
-            fallback_req.no_cache = true;
-            fallback_req
-        };
-
-        let child_rec = execute_single_run(store, adapter, &req)?;
-        let (child_dir_opt, child_events) = load_events(store, &child_rec.run_id);
-        records.push(child_rec.clone());
-
-        let child_edges = extract_causal_edges(&child_events);
-        let novel: Vec<CausalEdge> = child_edges.difference(&global_edges).cloned().collect();
-        let child_sketch_score = sketch
-            .as_ref()
-            .map_or(0, |s| score_events_against_sketch(&child_events, s, sketch_window));
-        let sketch_improved = child_sketch_score > best_sketch_score;
-        if sketch_improved {
-            best_sketch_score = child_sketch_score;
-        }
-
-        if !novel.is_empty() || sketch_improved {
-            for edge in &novel {
-                global_edges.insert(edge.clone());
-            }
-            if let Some(child_dir) = child_dir_opt {
-                let novel_sites = collect_edge_sites(&novel);
-                let fork_steps = prioritized_fork_steps_with_sketch(
-                    &child_events,
-                    &novel_sites,
-                    &sketch_sites,
-                );
-                let mut conflict_sites = novel_sites;
-                conflict_sites.extend(sketch_sites.iter().cloned());
-                conflict_sites.extend(extract_conflict_sites(&child_events));
-
-                corpus_size += 1;
-                let entry = CorpusEntry {
-                    run_id: child_rec.run_id,
-                    run_dir: child_dir,
-                    novel_edges: novel.len(),
-                    sketch_score: child_sketch_score,
-                    fork_steps,
-                    conflict_sites: conflict_sites.into_iter().collect(),
-                    cursor: 0,
-                    seq_id: next_seq_id,
+                let mut child_req = template_req.clone();
+                child_req.mode = RunMode::Fork {
+                    parent_run_id: parent.run_id.clone(),
+                    parent_dir: parent.run_dir.clone(),
+                    from_step: fork_step,
                 };
-                next_seq_id += 1;
-                if entry.has_next_mutation() {
-                    heap.push(entry);
+                child_req.strategy = strategy;
+                child_req.seed = fork_seed;
+                child_req.conflict_sites = parent.conflict_sites.clone();
+                child_req.pass_fast = false;
+                child_req.no_cache = true;
+
+                parent.cursor += 1;
+                if parent.has_next_mutation() {
+                    heap.push(parent);
+                }
+                child_req
+            } else {
+                let mut fallback_req = template_req.clone();
+                fallback_req.strategy = StrategyKind::Guided;
+                fallback_req.seed = template_req.seed.wrapping_add(step_idx as u64);
+                let mut fallback_conflicts = collect_edge_sites(&global_edges);
+                fallback_conflicts.extend(sketch_sites.iter().cloned());
+                fallback_req.conflict_sites = fallback_conflicts.into_iter().collect();
+                fallback_req.pass_fast = false;
+                fallback_req.no_cache = true;
+                fallback_req
+            };
+
+            batch.push((step_idx, req));
+        }
+        let completed = if batch.len() == 1 {
+            vec![run(start, &batch[0].1)?]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|(idx, req)| {
+                        scope.spawn(|| {
+                            if stop.load(AtomicOrdering::Acquire) {
+                                None
+                            } else {
+                                Some(run(*idx, req))
+                            }
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().expect("guided worker panicked"))
+                    .collect::<Result<Vec<_>>>()
+            })?
+        };
+        for child_rec in completed {
+            let (child_dir_opt, child_events) = load_events(store, &child_rec.run_id);
+            records.push(child_rec.clone());
+
+            let child_edges = extract_causal_edges(&child_events);
+            let novel: Vec<CausalEdge> = child_edges.difference(&global_edges).cloned().collect();
+            let child_sketch_score = sketch.as_ref().map_or(0, |s| {
+                score_events_against_sketch(&child_events, s, sketch_window)
+            });
+            let sketch_improved = child_sketch_score > best_sketch_score;
+            if sketch_improved {
+                best_sketch_score = child_sketch_score;
+            }
+
+            if !novel.is_empty() || sketch_improved {
+                for edge in &novel {
+                    global_edges.insert(edge.clone());
+                }
+                if let Some(child_dir) = child_dir_opt {
+                    let novel_sites = collect_edge_sites(&novel);
+                    let fork_steps = prioritized_fork_steps_with_sketch(
+                        &child_events,
+                        &novel_sites,
+                        &sketch_sites,
+                    );
+                    let mut conflict_sites = novel_sites;
+                    conflict_sites.extend(sketch_sites.iter().cloned());
+                    conflict_sites.extend(extract_conflict_sites(&child_events));
+
+                    corpus_size += 1;
+                    let entry = CorpusEntry {
+                        run_id: child_rec.run_id,
+                        run_dir: child_dir,
+                        novel_edges: novel.len(),
+                        sketch_score: child_sketch_score,
+                        fork_steps,
+                        conflict_sites: conflict_sites.into_iter().collect(),
+                        cursor: 0,
+                        seq_id: next_seq_id,
+                    };
+                    next_seq_id += 1;
+                    if entry.has_next_mutation() {
+                        heap.push(entry);
+                    }
                 }
             }
         }
@@ -1133,6 +1191,29 @@ esac
         assert_eq!(rep.outcome_breakdown.environment_failure, 1);
         assert_eq!(rep.outcome_breakdown.harness_error, 1);
         assert_eq!(rep.outcome_breakdown.target_not_reached, 1);
+
+        let cfg = GuidedConfig {
+            early_stop_on_match: true,
+            expected_signature: Some(crate::schema::ExpectedSignature::from_exprs(&[
+                "assert:real bug".into(),
+            ])),
+            jobs: Some(2),
+            ..Default::default()
+        };
+        for (initial, max) in [(0, 3), (1, 1)] {
+            adapter.calls.store(initial, Ordering::SeqCst);
+            let report = execute_guided_check_with_config(
+                &store,
+                &adapter,
+                &base_req(100 + initial as u64),
+                6,
+                1,
+                &cfg,
+            )
+            .unwrap();
+            assert_eq!(report.failed, 1);
+            assert!(report.total_schedules <= max);
+        }
     }
 
     #[test]
@@ -1392,6 +1473,7 @@ exit 0
             sync_sketch: None,
             sketch_path: Some(sketch_path),
             sketch_window: 20,
+            ..Default::default()
         };
         let rep = execute_guided_check_with_config(&store, &adapter, &base_req(0), 4, 1, &cfg)
             .unwrap();

@@ -138,6 +138,9 @@ fn prefix_hash(events: &[CanonicalEvent], max_step: u64) -> String {
         hasher.update(ev.loc.as_bytes());
         hasher.update(b"\0");
         hasher.update(ev.res.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(ev.detail.as_bytes());
+        hasher.update(ev.t.to_le_bytes());
         hasher.update(b"\n");
     }
     hex::encode(hasher.finalize())
@@ -270,75 +273,53 @@ fn is_step_provably_independent(parent_events: &[CanonicalEvent], step: u64) -> 
     true
 }
 
-fn events_commute(a: &CanonicalEvent, b: &CanonicalEvent) -> bool {
-    if !matches!(a.kind, EventKind::MemRead | EventKind::MemWrite)
-        || !matches!(b.kind, EventKind::MemRead | EventKind::MemWrite)
-    {
-        return false;
-    }
-    if a.tid.is_empty() || b.tid.is_empty() || a.tid == b.tid {
-        return false;
-    }
-    if a.res.is_empty() || b.res.is_empty() {
-        return false;
-    }
-    a.res != b.res || (a.kind == EventKind::MemRead && b.kind == EventKind::MemRead)
-}
-
-/// Compute the canonical Mazurkiewicz trace SHA-256 hex digest for `events`.
-///
-/// Adjacent independent events (`MemRead | MemWrite` from distinct non-empty
-/// `tid`s on disjoint non-empty `res`s, or two `MemRead`s) are normalized into
-/// their deterministic lexicographic dependence-DAG normal form while
-/// preserving all non-commuting orderings (`Step`, `Sync*`, `Thread*`, etc.).
+/// Hash the dependence order in expected linear time. A thread's program
+/// order, the write generation seen by each access and a global barrier
+/// generation uniquely label the events. Independent events can therefore
+/// be accumulated in any order without building pairwise edges.
 pub fn canonical_trace_digest(events: &[CanonicalEvent]) -> String {
-    let filtered: Vec<&CanonicalEvent> = events
-        .iter()
-        .filter(|ev| !matches!(ev.kind, EventKind::RunStart | EventKind::RunEnd))
-        .collect();
-    let m = filtered.len();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); m];
-    let mut in_deg = vec![0usize; m];
-
-    for i in 0..m {
-        for j in (i + 1)..m {
-            if !events_commute(filtered[i], filtered[j]) {
-                adj[i].push(j);
-                in_deg[j] += 1;
+    use std::collections::HashMap;
+    let mut threads = HashMap::new();
+    let mut writes = HashMap::new();
+    let mut barrier = 0u64;
+    let mut digest = [0u8; 32];
+    for ev in events {
+        if matches!(ev.kind, EventKind::RunStart | EventKind::RunEnd) {
+            continue;
+        }
+        let seq = threads.entry(&ev.tid).or_insert(0u64);
+        *seq += 1;
+        let mut h = Sha256::new();
+        h.update(seq.to_le_bytes());
+        h.update(barrier.to_le_bytes());
+        if matches!(ev.kind, EventKind::MemRead | EventKind::MemWrite)
+            && !ev.tid.is_empty()
+            && !ev.res.is_empty()
+        {
+            let generation = writes.entry(&ev.res).or_insert(0u64);
+            h.update(generation.to_le_bytes());
+            if ev.kind == EventKind::MemWrite {
+                *generation += 1;
             }
+        } else {
+            barrier += 1;
+        }
+        for field in [
+            &ev.tid,
+            &ev.kind.to_string(),
+            &ev.op,
+            &ev.loc,
+            &ev.res,
+            &ev.detail,
+        ] {
+            h.update((field.len() as u64).to_le_bytes());
+            h.update(field.as_bytes());
+        }
+        for (byte, hash) in digest.iter_mut().zip(h.finalize()) {
+            *byte ^= hash;
         }
     }
-
-    let mut ready: BTreeSet<(String, usize)> = (0..m)
-        .filter(|&i| in_deg[i] == 0)
-        .map(|i| (filtered[i].tid.clone(), i))
-        .collect();
-
-    let mut hasher = Sha256::new();
-    while let Some((_, idx)) = ready.pop_first() {
-        let ev = filtered[idx];
-        hasher.update(ev.tid.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(ev.kind.to_string().as_bytes());
-        hasher.update(b"\0");
-        hasher.update(ev.op.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(ev.loc.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(ev.res.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(ev.detail.as_bytes());
-        hasher.update(b"\n");
-
-        for &next in &adj[idx] {
-            in_deg[next] -= 1;
-            if in_deg[next] == 0 {
-                ready.insert((filtered[next].tid.clone(), next));
-            }
-        }
-    }
-
-    hex::encode(hasher.finalize())
+    hex::encode(Sha256::digest(digest))
 }
 
 struct ProbeTask {
@@ -410,6 +391,7 @@ pub fn execute_exhaustive_check(
     let mut root_req = template_req.clone();
     root_req.strategy = StrategyKind::Pct;
     root_req.depth = cfg.max_preemptions;
+    root_req.record_branch_points = true;
     root_req.pass_fast = false;
     root_req.no_cache = true;
 
@@ -431,11 +413,14 @@ pub fn execute_exhaustive_check(
     }
     let mut visited_branch_keys: BTreeSet<(String, u64, String)> = BTreeSet::new();
     let mut probed_prefix_forks: BTreeSet<(String, u64)> = BTreeSet::new();
+    let mut uncovered = BTreeSet::new();
+    let mut complete = !root_events.is_empty() && root_dir_opt.is_some();
 
     let mut bfs_queue: VecDeque<(RunRecord, PathBuf, Vec<CanonicalEvent>)> = VecDeque::new();
     let root_preemptions = count_preemptions(&root_events, root_sched.as_ref());
     let root_outcome = classify_outcome(&root_rec);
     if root_preemptions > cfg.max_preemptions {
+        complete = false;
         pruned_preemption_bound += 1;
     } else if !matches!(
         root_outcome,
@@ -451,33 +436,83 @@ pub fn execute_exhaustive_check(
     let probes_per_step = cfg.branch_probe_seeds.max(1);
 
     'bfs: while let Some((parent_rec, parent_dir, parent_events)) = bfs_queue.pop_front() {
-        let decision_steps = candidate_decision_steps(&parent_events);
-        let mut seen_fork_steps = BTreeSet::new();
+        let bp_path = parent_dir.join("branch_points.json");
+        let recorded = bp_path.is_file();
+        let points = if recorded {
+            crate::prove::parse_branch_points_file(&bp_path)?
+        } else {
+            crate::prove::derive_branch_points_from_trace(None, &parent_events)
+        };
         let mut pending_tasks = Vec::new();
-
-        for step in decision_steps {
+        let mut choices = std::collections::BTreeMap::<u64, BTreeSet<u32>>::new();
+        for point in points {
+            choices
+                .entry(point.step)
+                .or_default()
+                .extend(point.alternatives);
+        }
+        if !recorded {
+            // Older workers expose only a trace. Keep probing possible hidden
+            // decisions, but sampling cannot certify complete coverage.
+            for step in candidate_decision_steps(&parent_events) {
+                choices.entry(step).or_default();
+            }
+            if !choices.is_empty() {
+                complete = false;
+            }
+        }
+        for (step, alternatives) in choices {
             let fork_step = step.saturating_sub(1);
-            if !seen_fork_steps.insert(fork_step) {
-                continue;
-            }
             let prefix_digest = prefix_hash(&parent_events, fork_step);
-            if !probed_prefix_forks.insert((prefix_digest.clone(), fork_step)) {
-                continue;
-            }
-            if count_preemptions_up_to(&parent_events, fork_step) > cfg.max_preemptions {
+            let preemptions = count_preemptions_up_to(&parent_events, fork_step);
+            if preemptions > cfg.max_preemptions {
                 pruned_preemption_bound += 1;
                 continue;
             }
-            if is_step_provably_independent(&parent_events, step) {
+            if !recorded && is_step_provably_independent(&parent_events, step) {
                 pruned_equivalent += 1;
                 pruned_equivalent_schedules += 1;
                 continue;
             }
 
             let parent_next = next_tid_after(&parent_events, fork_step);
-            visited_branch_keys.insert((prefix_digest.clone(), fork_step, parent_next));
-
-            for probe_idx in 0..probes_per_step {
+            let parent_next = crate::prove::parse_tid_str(&parent_next)
+                .map(|tid| format!("T{tid}"))
+                .unwrap_or(parent_next);
+            let key = |tid| (prefix_digest.clone(), fork_step, tid);
+            visited_branch_keys.insert(key(parent_next));
+            let alternatives_unknown = alternatives.is_empty();
+            let mut probes = Vec::new();
+            for tid in alternatives {
+                // A switch away from a still-runnable thread consumes one
+                // preemption. Blocked or finished threads yield for free.
+                if recorded && preemptions == cfg.max_preemptions
+                    && parent_events.iter().rev().find(|e| e.step <= fork_step && e.step > 0
+                        && !e.tid.is_empty()).is_some_and(|prev| {
+                            crate::prove::parse_tid_str(&prev.tid).is_some_and(|id| id != tid)
+                                && !matches!(prev.kind, EventKind::ThreadEnd | EventKind::SyncBlock
+                                    | EventKind::Sleep | EventKind::Timeout)
+                        })
+                {
+                    pruned_preemption_bound += 1;
+                    continue;
+                }
+                let branch = key(format!("T{tid}"));
+                if !visited_branch_keys.insert(branch.clone()) {
+                    pruned_equivalent += 1;
+                    continue;
+                }
+                uncovered.insert(branch);
+                probes.push(Some(tid));
+            }
+            if !recorded && (alternatives_unknown || !probes.is_empty()) {
+                if !probed_prefix_forks.insert((prefix_digest.clone(), fork_step)) {
+                    pruned_equivalent += 1;
+                    continue;
+                }
+                probes.resize(probes.len().max(probes_per_step as usize), None);
+            }
+            for (probe_idx, forced_tid) in probes.into_iter().enumerate() {
                 let strategy = PROBE_STRATEGIES[(probe_idx as usize) % PROBE_STRATEGIES.len()];
                 let seed = derive_seed(template_req.seed, fork_step, probe_idx as usize);
                 let mut req = template_req.clone();
@@ -486,6 +521,9 @@ pub fn execute_exhaustive_check(
                     parent_dir: parent_dir.clone(),
                     from_step: fork_step,
                 };
+                req.record_branch_points = true;
+                req.forced_step = forced_tid.map(|_| step);
+                req.forced_tid = forced_tid;
                 req.strategy = strategy;
                 req.seed = seed;
                 req.depth = cfg.max_preemptions;
@@ -521,7 +559,14 @@ pub fn execute_exhaustive_check(
             let (child_dir_opt, child_events, child_sched) =
                 load_run_artifacts(store, &child_rec.run_id);
             let chosen_next_tid = next_tid_after(&child_events, fork_step);
-            visited_branch_keys.insert((prefix_digest, fork_step, chosen_next_tid));
+            if child_events.is_empty() || child_dir_opt.is_none() {
+                complete = false;
+            }
+            let chosen_next_tid = crate::prove::parse_tid_str(&chosen_next_tid)
+                .map(|tid| format!("T{tid}"))
+                .unwrap_or(chosen_next_tid);
+            let branch = (prefix_digest, fork_step, chosen_next_tid);
+            visited_branch_keys.insert(branch.clone());
 
             let child_preemptions = count_preemptions(&child_events, child_sched.as_ref());
             records.push(child_rec.clone());
@@ -531,6 +576,7 @@ pub fn execute_exhaustive_check(
                 continue;
             }
 
+            uncovered.remove(&branch);
             if !visited_event_hashes.insert(child_rec.event_hash.clone()) {
                 pruned_equivalent += 1;
                 continue;
@@ -540,7 +586,14 @@ pub fn execute_exhaustive_check(
             {
                 pruned_equivalent += 1;
                 pruned_equivalent_schedules += 1;
-                continue;
+                // Equivalent interleavings can have different remaining budgets.
+                // Still account for recorded choices on this distinct prefix.
+                if !child_dir_opt
+                    .as_ref()
+                    .is_some_and(|d| d.join("branch_points.json").is_file())
+                {
+                    continue;
+                }
             }
 
             let child_outcome = classify_outcome(&child_rec);
@@ -588,7 +641,10 @@ pub fn execute_exhaustive_check(
 
     let passed = outcome_breakdown.target_pass;
     let failed = outcome_breakdown.target_failure;
-    let exhaustive_proven = !budget_exhausted
+    let exhaustive_proven = complete
+        && uncovered.is_empty()
+        && bfs_queue.is_empty()
+        && !budget_exhausted
         && outcome_breakdown.target_failure == 0
         && outcome_breakdown.invalid_runs() == 0
         && outcome_breakdown.target_pass > 0;
@@ -693,6 +749,17 @@ mod tests {
             _run_dir: &Path,
             _config_path: &Path,
         ) -> Result<WorkerCommand> {
+            if self.bug_at_preemption.is_none() {
+                assert_eq!(_req.depth, 1);
+                assert!(_req.record_branch_points);
+                let points = if matches!(_req.mode, RunMode::Fork { .. }) {
+                    assert_eq!((_req.forced_step, _req.forced_tid), (Some(2), Some(1)));
+                    r#"[{"step":2,"chosenTid":1,"alternatives":[0]}]"#
+                } else {
+                    r#"[{"step":2,"chosenTid":0,"alternatives":[1,1]}]"#
+                };
+                std::fs::write(_run_dir.join("branch_points.json"), points)?;
+            }
             let bug_k = self.bug_at_preemption.unwrap_or(999);
             let script = format!(
                 r#"
@@ -885,7 +952,7 @@ exit 0
     }
 
     #[test]
-    fn exhaustive_proves_clean_target_and_prunes_equivalents() {
+    fn exhaustive_proves_recorded_choices_once_and_prunes_equivalents() {
         let dir = tempdir().unwrap();
         let store = RunStore::new(dir.path().join("runs"));
         let adapter = ExhaustiveMockAdapter {
@@ -901,6 +968,7 @@ exit 0
 
         let report = execute_exhaustive_check(&store, &adapter, &base_req(0), &cfg).unwrap();
         assert!(report.exhaustive_proven);
+        assert_eq!(report.explored, 2);
         assert!(!report.budget_exhausted);
         assert_eq!(report.failed, 0);
         assert!(report.passed > 1);
@@ -931,7 +999,10 @@ exit 0
         )
         .unwrap();
         assert_eq!(rep0.failed, 0);
-        assert!(rep0.exhaustive_proven);
+        assert!(
+            !rep0.exhaustive_proven,
+            "trace-only probes lack recorded coverage"
+        );
 
         let dir1 = tempdir().unwrap();
         let store1 = RunStore::new(dir1.path().join("runs"));
@@ -1393,8 +1464,8 @@ exit 0
         .unwrap();
 
         assert!(
-            rep.exhaustive_proven,
-            "expected exhaustive_proven, got rep: explored={}, passed={}, failed={}, pruned_eq={}, pruned_sched={}, pruned_bound={}, budget_exhausted={}, breakdown={:?}",
+            !rep.exhaustive_proven,
+            "expected uncertified trace-only exploration, got rep: explored={}, passed={}, failed={}, pruned_eq={}, pruned_sched={}, pruned_bound={}, budget_exhausted={}, breakdown={:?}",
             rep.explored,
             rep.passed,
             rep.failed,

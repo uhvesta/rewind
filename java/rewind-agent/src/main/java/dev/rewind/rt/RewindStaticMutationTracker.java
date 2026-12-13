@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 /**
- * Single-pass snapshot and diff tracker for mutable non-final, non-synthetic {@code static}
+ * Single-pass snapshot and diff tracker for mutable, non-synthetic {@code static}
  * fields on loaded user-package classes.
  */
 public final class RewindStaticMutationTracker {
@@ -35,7 +35,7 @@ public final class RewindStaticMutationTracker {
     private static final int MAX_DISPLAY_STRING = 48;
 
     private static final Pattern LAMBDA_CLASS_PATTERN =
-            Pattern.compile("(\\$\\$Lambda)(?:\\$\\d+)?/0x[0-9a-fA-F]+");
+            Pattern.compile("(\\$\\$Lambda)(?:\\$\\d+)?/(?:0x)?[0-9a-fA-F]+");
     private static final Pattern IDENTITY_HASH_PATTERN =
             Pattern.compile("@[0-9a-fA-F]+");
 
@@ -181,7 +181,8 @@ public final class RewindStaticMutationTracker {
 
     private static void captureClassInto(Snapshot snap, ClassReg reg) {
         Class<?> cls = resolveClass(reg);
-        if (cls == null) {
+        if (cls == null || (!Boolean.getBoolean("rewind.staticMutation.includeDeps")
+                && isThirdPartyDependencyClass(cls, reg.internalName))) {
             return;
         }
         Field[] fields;
@@ -223,10 +224,52 @@ public final class RewindStaticMutationTracker {
         }
     }
 
+    private static final String[] DEPENDENCY_PREFIXES = {
+            "uk/org/lidalia/slf4jtest/", "com/github/valfirst/slf4jtest/", "com/google/common/",
+            "com/fasterxml/jackson/", "org/springframework/", "io/netty/", "org/mockito/",
+            "net/bytebuddy/", "org/junit/", "org/assertj/", "org/hamcrest/", "org/apache/commons/",
+            "kotlin/", "kotlinx/", "scala/"
+    };
+
+    static boolean isThirdPartyDependencyClass(Class<?> cls, String internalName) {
+        if (isExcludedLoggingClass(internalName)) return true;
+        for (String prefix : DEPENDENCY_PREFIXES) {
+            if (internalName.startsWith(prefix)) return true;
+        }
+        try {
+            java.security.ProtectionDomain domain = cls.getProtectionDomain();
+            java.security.CodeSource source = domain == null ? null : domain.getCodeSource();
+            if (source == null || source.getLocation() == null) return false;
+            String path = source.getLocation().getPath();
+            return path.endsWith(".jar") && (path.contains("/.gradle/caches/")
+                    || path.contains("/.m2/") || path.contains("/maven/") || path.contains("/caches/modules-"));
+        } catch (SecurityException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean infrastructureType(Class<?> type) {
+        return type == Class.class || type.getName().contains("Logger")
+                || Thread.class.isAssignableFrom(type)
+                || java.util.concurrent.Executor.class.isAssignableFrom(type)
+                || java.util.concurrent.locks.Lock.class.isAssignableFrom(type)
+                || java.util.WeakHashMap.class.isAssignableFrom(type);
+    }
+
     private static boolean isIgnoredField(Field field) {
         int mods = field.getModifiers();
-        if (!Modifier.isStatic(mods) || Modifier.isFinal(mods) || field.isSynthetic()) {
+        if (!Modifier.isStatic(mods) || field.isSynthetic()) {
             return true;
+        }
+        if (Modifier.isFinal(mods)) {
+            Class<?> type = field.getType();
+            if (type.isPrimitive() || type == String.class || type == Boolean.class || type == Byte.class
+                    || type == Short.class || type == Integer.class || type == Long.class
+                    || type == Float.class || type == Double.class || type == Character.class
+                    || Enum.class.isAssignableFrom(type) || type == Pattern.class || infrastructureType(type)
+                    || type == java.lang.reflect.Method.class || type == Field.class
+                    || type == java.lang.reflect.Constructor.class
+                    || type.getName().equals("java.lang.invoke.VarHandle")) return true;
         }
         String name = field.getName();
         return "$jacocoData".equals(name)
@@ -342,10 +385,71 @@ public final class RewindStaticMutationTracker {
             return describeArray(val, idHex, seen, depth);
         }
 
+        if (depth < MAX_POJO_DEPTH && !isJdkType(val.getClass()) && !skipPojoType(val.getClass())
+                && !isLambdaClass(val.getClass()) && !seen.containsKey(val)) {
+            return describePojo(val, idHex, seen, depth);
+        }
+
         return new FieldValue(
                 "obj:" + val.getClass().getName() + "@" + idHex,
                 normalizeMutationDetail(simpleClassName(val.getClass()) + "@" + idHex)
         );
+    }
+
+    private static final int MAX_POJO_DEPTH = 3;
+    private static final int MAX_POJO_FIELDS = 32;
+
+    private static boolean isJdkType(Class<?> type) {
+        String name = type.getName();
+        return name.startsWith("java.") || name.startsWith("javax.") || name.startsWith("jdk.")
+                || name.startsWith("sun.") || name.startsWith("com.sun.");
+    }
+
+    private static boolean isLambdaClass(Class<?> type) {
+        return type.getName().contains("$$Lambda");
+    }
+
+    private static boolean skipPojoType(Class<?> type) {
+        return infrastructureType(type) || ClassLoader.class.isAssignableFrom(type)
+                || WeakReference.class.isAssignableFrom(type)
+                || java.lang.ref.SoftReference.class.isAssignableFrom(type);
+    }
+
+    private static FieldValue describePojo(Object val, String idHex,
+            IdentityHashMap<Object, Boolean> seen, int depth) {
+        seen.put(val, Boolean.TRUE);
+        List<String> parts = new ArrayList<>();
+        try {
+            for (Class<?> cls = val.getClass(); cls != null && !isJdkType(cls)
+                    && parts.size() < MAX_POJO_FIELDS; cls = cls.getSuperclass()) {
+                Field[] fields;
+                try {
+                    fields = cls.getDeclaredFields();
+                    java.util.Arrays.sort(fields, java.util.Comparator.comparing(Field::getName));
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                for (Field field : fields) {
+                    if (parts.size() >= MAX_POJO_FIELDS) break;
+                    int mods = field.getModifiers();
+                    if (Modifier.isStatic(mods) || Modifier.isTransient(mods) || field.isSynthetic()
+                            || skipPojoType(field.getType())) continue;
+                    try {
+                        field.setAccessible(true);
+                        Object child = field.get(val);
+                        if (child != null && skipPojoType(child.getClass())) continue;
+                        parts.add(field.getName() + "=" + describeValue(child, seen, depth + 1).fingerprint);
+                    } catch (Throwable ignored) {
+                        // An inaccessible field should not hide the remaining state.
+                    }
+                }
+            }
+            String digest = sha256OfList(parts, parts.size());
+            return new FieldValue("obj:" + val.getClass().getName() + "@" + idHex + ":" + digest,
+                    simpleClassName(val.getClass()) + "(#" + digest.substring(0, 8) + ")");
+        } finally {
+            seen.remove(val);
+        }
     }
 
     private static FieldValue describeCollection(
@@ -562,7 +666,7 @@ public final class RewindStaticMutationTracker {
         return normalizeMutationDetail(base);
     }
 
-    static boolean isExcludedLoggingClass(String internalName) {
+    public static boolean isExcludedLoggingClass(String internalName) {
         if (internalName == null || internalName.isEmpty()) {
             return false;
         }

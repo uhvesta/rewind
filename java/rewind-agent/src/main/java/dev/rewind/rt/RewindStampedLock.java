@@ -1,5 +1,7 @@
 package dev.rewind.rt;
 
+import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
@@ -21,7 +23,26 @@ public class RewindStampedLock extends StampedLock {
     private static final long SBITS = ~RBITS;          // ~127L
     private static final long ORIGIN = WBIT << 1;      // 256L
 
-    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
+    private final String resourceBaseId = "stamped@" + Integer.toHexString(System.identityHashCode(this));
+    private long[] writeReleaseHb;
+    private long[] readReleaseHb;
+
+    private void acquiredWrite() {
+        RewindScheduler.mergeHbClock(writeReleaseHb);
+        RewindScheduler.mergeHbClock(readReleaseHb);
+        RewindScheduler.recordHeldResourceAcquired(resourceBaseId + ":W");
+    }
+
+    private void releasedWrite() {
+        writeReleaseHb = RewindScheduler.snapshotAndBumpHbClock();
+        RewindScheduler.recordHeldResourceReleased(resourceBaseId + ":W");
+    }
+
+    private String readResource() {
+        return resourceBaseId + ":R#" + RewindScheduler.currentThreadId();
+    }
+
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true, false);
     private final Condition readCond = lock.newCondition();
     private final Condition writeCond = lock.newCondition();
 
@@ -47,7 +68,27 @@ public class RewindStampedLock extends StampedLock {
         return (stampState & WBIT) == 0L && waitingWriters == 0;
     }
 
+    private final Map<Thread, Integer> readHoldCounts = new IdentityHashMap<>();
+
+    private void releasedRead() {
+        readReleaseHb = RewindScheduler.mergeClockArrays(
+                readReleaseHb, RewindScheduler.snapshotAndBumpHbClock());
+        Thread me = Thread.currentThread();
+        int count = readHoldCounts.getOrDefault(me, 0);
+        if (count == 1) {
+            readHoldCounts.remove(me);
+            RewindScheduler.recordHeldResourceReleased(readResource());
+        } else if (count > 1) {
+            readHoldCounts.put(me, count - 1);
+        }
+    }
+
     private long grantReadLocked() {
+        RewindScheduler.mergeHbClock(writeReleaseHb);
+        Thread me = Thread.currentThread();
+        int count = readHoldCounts.getOrDefault(me, 0);
+        readHoldCounts.put(me, count + 1);
+        if (count == 0) RewindScheduler.recordHeldResourceAcquired(readResource());
         long r = stampState & RBITS;
         if (r < RFULL) {
             stampState += RUNIT;
@@ -58,6 +99,7 @@ public class RewindStampedLock extends StampedLock {
     }
 
     private long releaseWriteLocked() {
+        releasedWrite();
         long next = stampState + WBIT;
         long s = (next == 0L) ? ORIGIN : next;
         stampState = s;
@@ -70,6 +112,7 @@ public class RewindStampedLock extends StampedLock {
     }
 
     private void releaseReadLocked() {
+        releasedRead();
         if ((stampState & RBITS) == RFULL && readerOverflow > 0) {
             readerOverflow--;
         } else {
@@ -103,6 +146,7 @@ public class RewindStampedLock extends StampedLock {
                 }
             }
             stampState += WBIT;
+            acquiredWrite();
             return stampState;
         } finally {
             unlockIfHeld();
@@ -132,6 +176,7 @@ public class RewindStampedLock extends StampedLock {
                 }
             }
             stampState += WBIT;
+            acquiredWrite();
             return stampState;
         } finally {
             unlockIfHeld();
@@ -144,6 +189,7 @@ public class RewindStampedLock extends StampedLock {
         try {
             if ((stampState & ABITS) == 0L) {
                 stampState += WBIT;
+                acquiredWrite();
                 return stampState;
             }
             return 0L;
@@ -185,6 +231,7 @@ public class RewindStampedLock extends StampedLock {
                 }
             }
             stampState += WBIT;
+            acquiredWrite();
             return stampState;
         } finally {
             unlockIfHeld();
@@ -279,7 +326,9 @@ public class RewindStampedLock extends StampedLock {
         }
         lock.lock();
         try {
-            return (stamp & SBITS) == (stampState & SBITS);
+            boolean valid = (stamp & SBITS) == (stampState & SBITS);
+            if (valid) RewindScheduler.mergeHbClock(writeReleaseHb);
+            return valid;
         } finally {
             unlockIfHeld();
         }
@@ -351,13 +400,16 @@ public class RewindStampedLock extends StampedLock {
                     return 0L;
                 }
                 stampState = s + WBIT;
+                acquiredWrite();
                 return stampState;
             }
             if (m == WBIT) {
                 return a == WBIT ? stamp : 0L;
             }
             if (m == RUNIT && a != 0L && a < WBIT) {
+                releasedRead();
                 stampState = s - RUNIT + WBIT;
+                acquiredWrite();
                 return stampState;
             }
             return 0L;
@@ -387,7 +439,9 @@ public class RewindStampedLock extends StampedLock {
                     return 0L;
                 }
                 long next = s + WBIT;
-                stampState = ((next == 0L) ? ORIGIN : next) + RUNIT;
+                releasedWrite();
+                stampState = (next == 0L) ? ORIGIN : next;
+                grantReadLocked();
                 if (waitingWriters == 0) {
                     readCond.signalAll();
                 }

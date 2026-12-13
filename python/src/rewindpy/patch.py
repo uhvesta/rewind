@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import _thread
 import asyncio
+import concurrent.futures.process
+import functools
+import ssl
 import asyncio.base_events
 import asyncio.locks
 import asyncio.queues
@@ -67,6 +71,7 @@ _IN_ENV_HOOK: set[int] = set()
 _IN_ENTROPY_HOOK: set[int] = set()
 _IN_COLLECTION_HOOK: set[int] = set()
 _IN_ASYNCIO_SLEEP_HOOK: set[int] = set()
+_SHIELDED_TASKS: weakref.WeakSet[Any] = weakref.WeakSet()
 _IN_REAL_WAIT_THREADS: dict[int, int] = {}
 _REAL_WAIT_DEADLINES: dict[int, list[tuple[Any, float | None]]] = {}
 _MP_POOL_INIT_LOCK = _orig.orig_Lock()
@@ -361,8 +366,8 @@ class RewindThread:
 
     @property
     def native_id(self) -> int | None:
-        if self._managed is not None and self._managed.os_thread is not None:
-            return self._managed.os_thread.native_id
+        if self._managed is not None:
+            return self._managed.os_native_id or self._managed.os_thread_ident
         if self._orig_thread is not None:
             return self._orig_thread.native_id
         return None
@@ -437,6 +442,54 @@ class RewindTimer(RewindThread):
         self.finished.set()
 
 
+def _raw_internal_caller(prefixes: tuple[str, ...]) -> bool:
+    module = sys._getframe(2).f_globals.get("__name__", "")
+    return any(module == p or module.startswith(p + ".") for p in prefixes)
+
+
+_RAW_LOCK_INTERNAL = ("rewindpy", "threading", "importlib", "_frozen_importlib",
+                      "_frozen_importlib_external", "logging", "io", "multiprocessing")
+
+
+def _patched_allocate_lock() -> Any:
+    return _orig.orig_Lock() if _raw_internal_caller(_RAW_LOCK_INTERNAL) else RewindLock()
+
+
+def _patched_raw_RLock() -> Any:
+    return _orig.orig_raw_RLock() if _raw_internal_caller(_RAW_LOCK_INTERNAL) else RewindRLock()
+
+
+def _patched_start_new_thread(fn: Any, args: tuple, kwargs: dict | None = None) -> int:
+    sched = get_active_scheduler()
+    if (
+        sched is None
+        or sched._should_bypass_sync()
+        or _raw_internal_caller(("rewindpy", "threading", "multiprocessing", "concurrent.futures"))
+    ):
+        return _orig.orig_start_new_thread(fn, args, kwargs or {})
+    policy = getattr(sched, "unmanaged_policy", None)
+    if policy != "adopt":
+        if policy in ("fail", "ignore"):
+            return _orig.orig_start_new_thread(fn, args, kwargs or {})
+        mon = getattr(sched, "_monitor", None)
+        if mon is not None:
+            caller_file = ""
+            try:
+                caller_file = sys._getframe(1).f_code.co_filename
+            except ValueError:
+                pass
+            fn_code = getattr(fn, "__code__", None)
+            fn_file = getattr(fn_code, "co_filename", "") if fn_code is not None else ""
+            if (caller_file and not mon._is_ignored_file(caller_file)) or (
+                fn_file and not mon._is_ignored_file(fn_file)
+            ):
+                return _orig.orig_start_new_thread(fn, args, kwargs or {})
+    thread = RewindThread(target=fn, args=args, kwargs=kwargs or {}, daemon=True)
+    thread.start()
+    assert thread.ident is not None
+    return thread.ident
+
+
 class RewindLock:
     """Cooperative replacement for threading.Lock."""
 
@@ -444,6 +497,7 @@ class RewindLock:
 
     def __init__(self) -> None:
         self._fallback: Any = None
+        self._fallback_owner_ident: int | None = None
 
     def _get_fallback(self) -> Any:
         if self._fallback is None:
@@ -460,13 +514,23 @@ class RewindLock:
                 timeout=timeout,
                 loc=_caller_loc(sched),
             )
-        return self._get_fallback().acquire(blocking=blocking, timeout=timeout)
+        acquired = self._get_fallback().acquire(blocking=blocking, timeout=timeout)
+        if acquired:
+            self._fallback_owner_ident = _orig.orig_get_ident()
+        return acquired
+
+    def _is_owned(self) -> bool:
+        sched = get_active_scheduler()
+        if sched is not None:
+            return sched.lock_is_owned(self, is_reentrant=False)
+        return self._fallback_owner_ident == _orig.orig_get_ident()
 
     def release(self) -> None:
         sched = get_active_scheduler()
         if sched is not None:
             sched.lock_release(self, is_reentrant=False, loc=_caller_loc(sched))
             return
+        self._fallback_owner_ident = None
         self._get_fallback().release()
 
     def locked(self) -> bool:
@@ -477,6 +541,7 @@ class RewindLock:
 
     def _at_fork_reinit(self) -> None:
         self._fallback = None
+        self._fallback_owner_ident = None
 
     def __enter__(self, *args: Any) -> bool:
         return self.acquire()
@@ -603,8 +668,6 @@ class RewindCondition:
     def _is_owned(self) -> bool:
         if hasattr(self._lock, "_is_owned"):
             return bool(self._lock._is_owned())
-        if isinstance(self._lock, RewindLock):
-            return bool(self._lock.locked())
         if self._lock.acquire(False):
             self._lock.release()
             return False
@@ -912,6 +975,19 @@ class RewindQueue:
     def _get(self) -> Any:
         return self.queue.popleft()
 
+    def shutdown(self, immediate: bool = False) -> None:
+        with self.mutex:
+            self.is_shutdown = True
+            if immediate:
+                while self._qsize():
+                    self._get()
+                    if self.unfinished_tasks:
+                        self.unfinished_tasks -= 1
+                if not self.unfinished_tasks:
+                    self.all_tasks_done.notify_all()
+            self.not_empty.notify_all()
+            self.not_full.notify_all()
+
     def task_done(self) -> None:
         with self.all_tasks_done:
             unfinished = self.unfinished_tasks - 1
@@ -949,6 +1025,8 @@ class RewindQueue:
                 elif timeout is None:
                     while self._qsize() >= self.maxsize:
                         self.not_full.wait()
+                        if self.is_shutdown:
+                            raise getattr(queue, "ShutDown", RuntimeError)()
                 elif timeout < 0:
                     raise ValueError("'timeout' must be a non-negative number")
                 else:
@@ -957,7 +1035,10 @@ class RewindQueue:
                         remaining = endtime - queue.time()
                         if remaining <= 0.0:
                             raise queue.Full
-                        if not self.not_full.wait(remaining) and self._qsize() >= self.maxsize:
+                        woke = self.not_full.wait(remaining)
+                        if self.is_shutdown:
+                            raise getattr(queue, "ShutDown", RuntimeError)()
+                        if not woke and self._qsize() >= self.maxsize:
                             raise queue.Full
             sched = get_active_scheduler()
             if sched is not None:
@@ -968,6 +1049,8 @@ class RewindQueue:
 
     def get(self, block: bool = True, timeout: float | None = None) -> Any:
         with self.not_empty:
+            if self.is_shutdown and not self._qsize():
+                raise getattr(queue, "ShutDown", queue.Empty)()
             if not block:
                 if not self._qsize():
                     raise queue.Empty
@@ -986,7 +1069,10 @@ class RewindQueue:
                     remaining = endtime - queue.time()
                     if remaining <= 0.0:
                         raise queue.Empty
-                    if not self.not_empty.wait(remaining) and not self._qsize():
+                    woke = self.not_empty.wait(remaining)
+                    if self.is_shutdown and not self._qsize():
+                        raise getattr(queue, "ShutDown", queue.Empty)()
+                    if not woke and not self._qsize():
                         raise queue.Empty
             item = self._get()
             sched = get_active_scheduler()
@@ -2123,8 +2209,81 @@ class RewindThreadPoolExecutor(_orig.orig_ThreadPoolExecutor):  # type: ignore[m
         return super().submit(_rewind_wrapped_fn, *args, **kwargs)
 
 
+def _external_call(fn: Any) -> Any:
+    @functools.wraps(fn)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        sched = get_active_scheduler()
+        if sched is None or sched._should_bypass_sync():
+            return fn(*args, **kwargs)
+        sched.enter_external_wait()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            sched.exit_external_wait()
+    return wrapped
+
+
+class _ProcessManager(_orig.orig_ExecutorManagerThread):
+    _is_rewind_internal = True
+
+    def __init__(self, executor: Any) -> None:
+        super().__init__(executor)
+        self._started = _orig.orig_Event()
+
+    def run(self) -> None:
+        ident = _orig.orig_get_ident()
+        register_internal_os_thread(ident)
+        try:
+            super().run()
+        finally:
+            unregister_internal_os_thread(ident)
+
+
+class RewindProcessPoolExecutor(_orig.orig_ProcessPoolExecutor):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # The manager runs outside the scheduler and must use native synchronization.
+        self._work_ids = _orig.orig_SimpleQueue()
+        self._idle_worker_semaphore._cond = _orig.orig_Condition(_orig.orig_Lock())
+
+    shutdown = _external_call(_orig.orig_ProcessPoolExecutor.shutdown)
+
+
+def _patched_sqlite3_connect(*args: Any, **kwargs: Any) -> Any:
+    conn = _orig.orig_sqlite3_connect(*args, **kwargs)
+    if hasattr(conn, "set_busy_handler"):
+        timeout = float(args[1] if len(args) > 1 else kwargs.get("timeout", 5.0))
+
+        def busy(attempt: int) -> bool:
+            if attempt >= timeout * 1000:
+                return False
+            sched = get_active_scheduler()
+            if sched is None or sched._should_bypass_sync():
+                _orig.orig_sleep(0.001)
+            else:
+                sched.sleep(0.001)
+            return True
+
+        conn.set_busy_handler(busy)
+    return conn
+
+
+def _wrap_future_wait(method: Any) -> Any:
+    external = _external_call(method)
+
+    @functools.wraps(method)
+    def wait(self: Any, *args: Any, **kwargs: Any) -> Any:
+        fn = external if getattr(self, "_rewind_process_future", False) else method
+        return fn(self, *args, **kwargs)
+
+    return wait
+
+
 def _patched_Future_init(self: Any) -> None:
     _orig.orig_Future_init(self)
+    if sys._getframe(1).f_globals.get("__name__") == "concurrent.futures.process":
+        self._condition = _orig.orig_Condition(_orig.orig_raw_RLock())
+        self._rewind_process_future = True
     sched = get_active_scheduler()
     self._rewind_id = sched.next_thread_hash_id() if sched is not None else id(self)
 
@@ -2175,6 +2334,31 @@ def _patched_yield_finished_futures(fs: list[Any], waiter: Any, ref_collect: Any
         )
     assert _orig.orig_cf_yield_finished_futures is not None
     return _orig.orig_cf_yield_finished_futures(fs, waiter, ref_collect)  # type: ignore[misc]
+
+
+class _ProcessWaitEvent(_orig.RawEvent):
+    @_external_call
+    def wait(self, timeout: float | None = None) -> bool:
+        sched = get_active_scheduler()
+        if sched is None or sched._should_bypass_sync():
+            return super().wait(timeout)
+        deadline = None if timeout is None else _orig.orig_monotonic() + timeout
+        delay = .001
+        while not self.is_set():
+            expired, delay = _real_wait_step(sched, deadline, delay, super().wait)
+            if expired:
+                return self.is_set()
+        return True
+
+
+def _patched_create_and_install_waiters(fs: Any, return_when: Any) -> Any:
+    waiter = _orig.orig_create_and_install_waiters(fs, return_when)
+    # All future conditions are still held here, before any worker can signal.
+    if any(getattr(f, "_rewind_process_future", False) for f in fs):
+        waiter.event = _ProcessWaitEvent()
+        if hasattr(waiter, "lock"):
+            waiter.lock = _orig.orig_Lock()
+    return waiter
 
 
 def _patched_cf_wait(
@@ -3575,15 +3759,17 @@ def _cooperative_select_poll(
     poll_fn: Callable[[float | None], Any],
     is_ready: Callable[[Any], bool],
     empty_result: Any,
+    has_fds: bool = True,
 ) -> Any:
     if timeout is not None and timeout <= 0:
         return poll_fn(timeout)
     if sched.live_thread_count <= 1:
-        ready = poll_fn(0)
+        bounded = timeout is not None and math.isfinite(timeout)
+        ready = poll_fn(min(timeout, 0.05) if has_fds and bounded else 0)
         if is_ready(ready):
             return ready
         if timeout is not None and timeout > 0 and math.isfinite(timeout):
-            sched.advance_virtual_time_ns(max(1, int(timeout * 1_000_000_000)))
+            sched.advance_virtual_time_ns(max(1, math.ceil(timeout * 1_000_000_000)))
             return empty_result
         return poll_fn(timeout)
 
@@ -3602,8 +3788,9 @@ def _cooperative_select_poll(
             rem_ns = deadline_ns - sched.virtual_time_ns
             if rem_ns <= 0:
                 return empty_result
-            sched.advance_virtual_time_ns(rem_ns)
-            return empty_result
+            return _cooperative_select_poll(
+                sched, rem_ns / 1e9, poll_fn, is_ready, empty_result, has_fds
+            )
         if deadline_ns is not None:
             remaining_ns = deadline_ns - sched.virtual_time_ns
             if remaining_ns <= 0:
@@ -3663,6 +3850,7 @@ def _make_patched_selector_select(orig_select: Any) -> Any:
                 empty_result=[],
             )
         return _cooperative_select_poll(
+            has_fds=bool(self.get_map()),
             sched=sched,
             timeout=timeout,
             poll_fn=lambda t: orig_select(self, t),
@@ -3699,6 +3887,7 @@ def _patched_select_select(
     wlist_seq = list(wlist)
     xlist_seq = list(xlist)
     return _cooperative_select_poll(
+        has_fds=bool(rlist_seq or wlist_seq or xlist_seq),
         sched=sched,
         timeout=timeout,
         poll_fn=lambda t: _orig.orig_select_select(rlist_seq, wlist_seq, xlist_seq, t),
@@ -4282,6 +4471,7 @@ def _patched_BaseEventLoop_create_task(
     task = _orig.orig_BaseEventLoop_create_task(self, coro, name=name, **kwargs)
     sched = get_active_scheduler()
     if sched is not None and not sched._should_bypass_sync():
+        sched.set_active_asyncio_tasks(len(asyncio.all_tasks(self)))
         sched.on_asyncio_task_created(
             task,
             explicit_context=context,
@@ -4526,6 +4716,8 @@ def _patched_BaseEventLoop_run_until_complete(self: Any, future: Any) -> Any:
     try:
         return _orig.orig_BaseEventLoop_run_until_complete(self, future)
     finally:
+        if sched is not None and not sched._should_bypass_sync():
+            sched.set_active_asyncio_tasks(0)
         if set_main_task:
             self._rewind_main_task = prev_main_task
 
@@ -4602,6 +4794,110 @@ async def _patched_asyncio_sleep(delay: float, result: Any = None) -> Any:
     )
 
 
+def _patched_BaseEventLoop_time(self: Any) -> float:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        return _orig.orig_BaseEventLoop_time(self)
+    return (sched.virtual_time_ns + sched._clock_read_offset_ns) / 1e9
+
+
+def _ceil_when_after(now: float, delay: float, when: float) -> float:
+    """Ensure virtual `when` satisfies `(target_ns / 1e9) - now >= delay` under IEEE-754."""
+    if delay <= 0:
+        return when
+    target_ns = math.ceil(when * 1_000_000_000)
+    while (target_ns / 1_000_000_000.0) - now < delay:
+        target_ns += 1
+    return target_ns / 1_000_000_000.0
+
+
+def _patched_BaseEventLoop_call_at(self: Any, when: float, callback: Any, *args: Any,
+                                   context: Any = None) -> Any:
+    sched = get_active_scheduler()
+    if sched is not None and not sched._should_bypass_sync() and when is not None:
+        now = self.time()
+        if when > now:
+            delay_est = round((when - now) * 1_000_000_000) / 1_000_000_000.0
+            if delay_est > 0:
+                when = _ceil_when_after(now, delay_est, when)
+    return _orig.orig_BaseEventLoop_call_at(self, when, callback, *args, context=context)
+
+
+def _patched_asyncio_timeout(delay: float | None) -> Any:
+    sched = get_active_scheduler()
+    if sched is not None and delay is not None and delay > 0 and not sched._should_bypass_sync():
+        if sched.should_timeout_chaos_asyncio(delay, loc=_external_caller_loc(sched)):
+            delay = 0
+    return _orig.orig_asyncio_timeout(delay)
+
+
+def _patched_asyncio_timeout_at(when: float | None) -> Any:
+    sched = get_active_scheduler()
+    if sched is not None and when is not None and not sched._should_bypass_sync():
+        now = asyncio.get_running_loop().time()
+        if when > now and sched.should_timeout_chaos_asyncio(when - now, loc=_external_caller_loc(sched)):
+            when = now
+    return _orig.orig_asyncio_timeout_at(when)
+
+
+def _patched_asyncio_shield(arg: Any) -> Any:
+    if get_active_scheduler() is None:
+        return _orig.orig_asyncio_shield(arg)
+    inner = asyncio.ensure_future(arg)
+    if not inner.done():
+        _SHIELDED_TASKS.add(inner)
+        inner.add_done_callback(_SHIELDED_TASKS.discard)
+    return _orig.orig_asyncio_shield(inner)
+
+
+def _patched_BaseEventLoop_run_in_executor(self: Any, executor: Any, func: Any, *args: Any) -> Any:
+    run = _orig.orig_BaseEventLoop_run_in_executor
+    sched = get_active_scheduler()
+    if (sched is None or sched._should_bypass_sync() or not (sched.detect_races or sched.detect_check_then_act)
+            or isinstance(executor, _orig.orig_ProcessPoolExecutor)):
+        return run(self, executor, func, *args)
+    caller = sched.get_managed_thread()
+    if caller is None:
+        return run(self, executor, func, *args)
+    submitted = list(caller.vc)
+    sched._vc_inc(caller.vc, caller.tid)
+    completed: list[int] = []
+
+    def invoke() -> Any:
+        worker = sched.get_managed_thread()
+        if worker is None:
+            return func(*args)
+        sched._merge_vc(worker.vc, submitted)
+        try:
+            return func(*args)
+        finally:
+            completed[:] = worker.vc
+            sched._vc_inc(worker.vc, worker.tid)
+
+    # Ready callbacks can be permuted. Publish the result only after merging
+    # the worker clock, so an awaiting task cannot overtake the merge.
+    source = run(self, executor, invoke)
+    future = self.create_future()
+
+    def publish(done: Any) -> None:
+        if done.cancelled():
+            future.cancel()
+            return
+        error = done.exception()
+        if future.cancelled():
+            return
+        future._rewind_done_vc = completed
+        sched._merge_vc(caller.vc, completed)
+        if error is None:
+            future.set_result(done.result())
+        else:
+            future.set_exception(error)
+
+    source.add_done_callback(publish)
+    future.add_done_callback(lambda f: source.cancel() if f.cancelled() else None)
+    return future
+
+
 def _patched_BaseEventLoop_call_later(
     self: Any,
     delay: float,
@@ -4623,7 +4919,12 @@ def _patched_BaseEventLoop_call_later(
         delay = sched.prepare_asyncio_sleep(delay, op="asyncio.call_later", loc=loc)
         if delay <= 0:
             is_zero_delay = True
-    timer = _orig.orig_BaseEventLoop_call_later(self, delay, callback, *args, context=context)
+    if sched is None or delay is None or sched._should_bypass_sync():
+        return _orig.orig_BaseEventLoop_call_later(self, delay, callback, *args, context=context)
+    # call_later already applied scaling, so bypass the patched call_at.
+    now = self.time()
+    when = _ceil_when_after(now, delay, now + delay) if delay > 0 else now + delay
+    timer = _orig.orig_BaseEventLoop_call_at(self, when, callback, *args, context=context)
     if is_zero_delay:
         _mark_zero_delay_timer(timer)
     return timer
@@ -4645,6 +4946,8 @@ def _patched_BaseEventLoop_close(self: Any) -> Any:
     sched = get_active_scheduler()
     if sched is not None and sched.cancel_chaos and not sched._should_bypass_sync():
         sched.check_orphan_asyncio_tasks(self, loc=_external_caller_loc(sched))
+    if sched is not None and not sched._should_bypass_sync():
+        sched.set_active_asyncio_tasks(0)
     return _orig.orig_BaseEventLoop_close(self)
 
 
@@ -4699,6 +5002,7 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
         return
 
     sched.register_asyncio_loop(self)
+    sched.set_active_asyncio_tasks(len(asyncio.all_tasks(self)))
     _register_loop_asyncgens(sched, self)
     maybe_cleanup = getattr(sched, "maybe_run_deterministic_cleanups", None)
     if maybe_cleanup is not None:
@@ -4744,17 +5048,18 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
     event_list = None
 
     had_ready_before_timers = bool(self._ready)
-    end_time = self.time() + self._clock_resolution
-    if self._scheduled and self._scheduled[0]._when < end_time:
+    end_time = self.time()
+    if self._scheduled and self._scheduled[0]._when <= end_time:
         earliest_when = self._scheduled[0]._when
         window_limit = min(earliest_when + 0.002, sched.timeout_virtual_ns / 1_000_000_000.0)
         fired_handles: list[Any] = []
-        while self._scheduled and self._scheduled[0]._when < end_time:
+        while self._scheduled and self._scheduled[0]._when <= end_time:
             handle = heapq.heappop(self._scheduled)
             handle._scheduled = False
             if not handle._cancelled:
                 fired_handles.append(handle)
-        if fired_handles and not any(_is_zero_delay_timer(h) for h in fired_handles):
+        coalesce = getattr(sched, "sleep_jitter_pct", 0) > 0 or sched.clock_chaos or sched.seed > 0
+        if coalesce and fired_handles and not any(_is_zero_delay_timer(h) for h in fired_handles):
             while (
                 self._scheduled
                 and self._scheduled[0]._when <= window_limit
@@ -4766,16 +5071,20 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
                     fired_handles.append(handle)
         if fired_handles:
             max_when = max(h._when for h in fired_handles)
-            cur_time = self.time()
-            if max_when > cur_time:
-                delta_ns = max(1, math.ceil((max_when - cur_time) * 1_000_000_000))
-                sched.advance_virtual_time_ns(delta_ns)
+            cur_ns = sched.virtual_time_ns
+            target_ns = math.ceil(max_when * 1_000_000_000)
+            while (target_ns / 1_000_000_000.0) < max_when:
+                target_ns += 1
+            if target_ns > cur_ns:
+                sched.advance_virtual_time_ns(target_ns - cur_ns)
             if had_ready_before_timers and getattr(sched, "step_cost_ns", 0) > 0:
                 sched.note_timing_margin_asyncio("asyncio.timer")
             if len(fired_handles) > 1:
                 fired_handles = sched.permute_asyncio_timers(
                     fired_handles, loc=_external_caller_loc(sched)
                 )
+                if not coalesce:
+                    fired_handles.sort(key=lambda h: h._when)
             self._ready.extend(fired_handles)
 
     ready_count = len(self._ready)
@@ -4795,6 +5104,7 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
             t
             for t in all_tasks
             if t is not main_task
+            and t not in _SHIELDED_TASKS
             and not t.done()
             and not (hasattr(t, "cancelling") and t.cancelling() > 0)
             and _is_task_suspended_at_await(t)
@@ -4848,6 +5158,21 @@ def install_patches(
         return
     _PATCHED = True
 
+    _thread.allocate_lock = _patched_allocate_lock
+    _thread.start_new_thread = _patched_start_new_thread
+    if _orig.orig_raw_RLock is not None:
+        _thread.RLock = _patched_raw_RLock
+    if _orig.orig_c_SimpleQueue is not None:
+        _orig._c_queue.SimpleQueue = RewindSimpleQueue
+    if _orig.orig_sqlite3_connect is not None:
+        _orig._sqlite3.connect = _patched_sqlite3_connect
+    for name, method in _orig.orig_ssl_methods.items():
+        setattr(ssl.SSLSocket, name, _external_call(method))
+    concurrent.futures.ProcessPoolExecutor = RewindProcessPoolExecutor
+    concurrent.futures.process.ProcessPoolExecutor = RewindProcessPoolExecutor
+    concurrent.futures.process._ExecutorManagerThread = _ProcessManager
+    concurrent.futures.process.threading = _UNPATCHED_MP_THREADING
+
     # threading
     threading.Thread = RewindThread  # type: ignore[misc]
     threading.Timer = RewindTimer  # type: ignore[misc]
@@ -4873,12 +5198,15 @@ def install_patches(
     concurrent.futures.thread.queue = queue  # type: ignore[attr-defined]
     concurrent.futures.thread._global_shutdown_lock = RewindLock()  # type: ignore[attr-defined]
     concurrent.futures._base.threading = threading  # type: ignore[attr-defined]
+    concurrent.futures.Future.result = _wrap_future_wait(_orig.orig_Future_result)
+    concurrent.futures.Future.exception = _wrap_future_wait(_orig.orig_Future_exception)
     concurrent.futures._base.Future.__init__ = _patched_Future_init  # type: ignore[method-assign]
     concurrent.futures._base.Future.__hash__ = _patched_Future_hash  # type: ignore[method-assign]
     concurrent.futures._base.Future._invoke_callbacks = _patched_Future_invoke_callbacks  # type: ignore[method-assign]
     concurrent.futures._base._AcquireFutures.__init__ = _patched_AcquireFutures_init  # type: ignore[method-assign]
     if _orig.orig_cf_yield_finished_futures is not None:
         concurrent.futures._base._yield_finished_futures = _patched_yield_finished_futures  # type: ignore[attr-defined]
+    concurrent.futures._base._create_and_install_waiters = _patched_create_and_install_waiters
     concurrent.futures.wait = _patched_cf_wait
     concurrent.futures._base.wait = _patched_cf_wait
 
@@ -4995,6 +5323,15 @@ def install_patches(
     asyncio.BaseEventLoop.run_until_complete = _patched_BaseEventLoop_run_until_complete  # type: ignore[method-assign]
     asyncio.BaseEventLoop.close = _patched_BaseEventLoop_close  # type: ignore[method-assign]
     asyncio.BaseEventLoop.create_task = _patched_BaseEventLoop_create_task  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.call_at = _patched_BaseEventLoop_call_at
+    asyncio.BaseEventLoop.time = _patched_BaseEventLoop_time
+    asyncio.BaseEventLoop.run_in_executor = _patched_BaseEventLoop_run_in_executor
+    asyncio.shield = _patched_asyncio_shield
+    asyncio.tasks.shield = _patched_asyncio_shield
+    if _orig.orig_asyncio_timeout is not None:
+        asyncio.timeout = _patched_asyncio_timeout
+    if _orig.orig_asyncio_timeout_at is not None:
+        asyncio.timeout_at = _patched_asyncio_timeout_at
     asyncio.BaseEventLoop.call_later = _patched_BaseEventLoop_call_later  # type: ignore[method-assign]
     asyncio.BaseEventLoop.shutdown_asyncgens = _patched_BaseEventLoop_shutdown_asyncgens  # type: ignore[method-assign]
     if _orig.orig_asyncio_cancel_all_tasks is not None:
@@ -5025,6 +5362,21 @@ def uninstall_patches() -> None:
         return
     _PATCHED = False
 
+    _thread.allocate_lock = _orig.orig_Lock
+    _thread.start_new_thread = _orig.orig_start_new_thread
+    if _orig.orig_raw_RLock is not None:
+        _thread.RLock = _orig.orig_raw_RLock
+    if _orig.orig_c_SimpleQueue is not None:
+        _orig._c_queue.SimpleQueue = _orig.orig_c_SimpleQueue
+    if _orig.orig_sqlite3_connect is not None:
+        _orig._sqlite3.connect = _orig.orig_sqlite3_connect
+    for name, method in _orig.orig_ssl_methods.items():
+        setattr(ssl.SSLSocket, name, method)
+    concurrent.futures.ProcessPoolExecutor = _orig.orig_ProcessPoolExecutor
+    concurrent.futures.process.ProcessPoolExecutor = _orig.orig_cf_ProcessPoolExecutor
+    concurrent.futures.process._ExecutorManagerThread = _orig.orig_ExecutorManagerThread
+    concurrent.futures.process.threading = _orig.orig_process_threading
+
     # threading
     threading.Thread = _orig.orig_Thread  # type: ignore[misc]
     threading.Timer = _orig.orig_Timer  # type: ignore[misc]
@@ -5050,12 +5402,15 @@ def uninstall_patches() -> None:
     concurrent.futures.thread.queue = _orig.orig_cf_thread_queue  # type: ignore[attr-defined]
     concurrent.futures.thread._global_shutdown_lock = _orig.orig_cf_global_shutdown_lock  # type: ignore[attr-defined]
     concurrent.futures._base.threading = _orig.orig_cf_base_threading  # type: ignore[attr-defined]
+    concurrent.futures.Future.result = _orig.orig_Future_result
+    concurrent.futures.Future.exception = _orig.orig_Future_exception
     concurrent.futures._base.Future.__init__ = _orig.orig_Future_init  # type: ignore[method-assign]
     concurrent.futures._base.Future.__hash__ = _orig.orig_Future_hash  # type: ignore[method-assign]
     concurrent.futures._base.Future._invoke_callbacks = _orig.orig_Future_invoke_callbacks  # type: ignore[method-assign]
     concurrent.futures._base._AcquireFutures.__init__ = _orig.orig_AcquireFutures_init  # type: ignore[method-assign]
     if _orig.orig_cf_yield_finished_futures is not None:
         concurrent.futures._base._yield_finished_futures = _orig.orig_cf_yield_finished_futures  # type: ignore[attr-defined]
+    concurrent.futures._base._create_and_install_waiters = _orig.orig_create_and_install_waiters
     concurrent.futures.wait = _orig.orig_cf_wait
     concurrent.futures._base.wait = _orig.orig_cf_base_wait
 
@@ -5164,6 +5519,15 @@ def uninstall_patches() -> None:
     asyncio.BaseEventLoop.run_until_complete = _orig.orig_BaseEventLoop_run_until_complete  # type: ignore[method-assign]
     asyncio.BaseEventLoop.close = _orig.orig_BaseEventLoop_close  # type: ignore[method-assign]
     asyncio.BaseEventLoop.create_task = _orig.orig_BaseEventLoop_create_task  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.call_at = _orig.orig_BaseEventLoop_call_at
+    asyncio.BaseEventLoop.time = _orig.orig_BaseEventLoop_time
+    asyncio.BaseEventLoop.run_in_executor = _orig.orig_BaseEventLoop_run_in_executor
+    asyncio.shield = _orig.orig_asyncio_shield
+    asyncio.tasks.shield = _orig.orig_asyncio_tasks_shield
+    if _orig.orig_asyncio_timeout is not None:
+        asyncio.timeout = _orig.orig_asyncio_timeout
+    if _orig.orig_asyncio_timeout_at is not None:
+        asyncio.timeout_at = _orig.orig_asyncio_timeout_at
     asyncio.BaseEventLoop.call_later = _orig.orig_BaseEventLoop_call_later  # type: ignore[method-assign]
     asyncio.BaseEventLoop.shutdown_asyncgens = _orig.orig_BaseEventLoop_shutdown_asyncgens  # type: ignore[method-assign]
     if _orig.orig_asyncio_cancel_all_tasks is not None:

@@ -13,6 +13,9 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RunnableFuture;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -270,6 +273,10 @@ public final class RewindAsyncBoundary {
         return inactiveOrAborted && adopted;
     }
 
+    private static boolean isMockitoMock(Object obj) {
+        return RewindHooks.isMockitoMock(obj);
+    }
+
     public static Runnable wrapSubmitRunnable(
             Object executor,
             Runnable task,
@@ -277,7 +284,7 @@ public final class RewindAsyncBoundary {
             String sourceFile,
             int line
     ) {
-        if (!RewindScheduler.isActive() || task == null) {
+        if (!RewindScheduler.isActive() || task == null || isMockitoMock(executor)) {
             return task;
         }
         if (task instanceof TrackedRunnable) {
@@ -290,7 +297,7 @@ public final class RewindAsyncBoundary {
         String loc = RewindLoc.fileLoc(sourceFile, line);
         AsyncTaskToken token = sched.beginAsyncEnqueue(executor, isRewindManagedExecutor(executor), op, loc);
         LAST_SUBMIT_TOKEN.set(token);
-        return new TrackedRunnable(task, token, op, loc);
+        return trackRunnable(task, token, op, loc);
     }
 
     public static <T> Callable<T> wrapSubmitCallable(
@@ -300,7 +307,7 @@ public final class RewindAsyncBoundary {
             String sourceFile,
             int line
     ) {
-        if (!RewindScheduler.isActive() || task == null) {
+        if (!RewindScheduler.isActive() || task == null || isMockitoMock(executor)) {
             return task;
         }
         if (task instanceof TrackedCallable<?>) {
@@ -322,7 +329,7 @@ public final class RewindAsyncBoundary {
             String op,
             String loc
     ) {
-        if (!RewindScheduler.isActive() || task == null || task instanceof TrackedRunnable) {
+        if (!RewindScheduler.isActive() || task == null || isMockitoMock(executor) || task instanceof TrackedRunnable) {
             return task;
         }
         RewindScheduler sched = RewindScheduler.current();
@@ -334,7 +341,7 @@ public final class RewindAsyncBoundary {
         if (token != null && !token.rewindManaged) {
             sched.recordAsyncEnqueuedPending(token);
         }
-        return new TrackedRunnable(task, token, op, safeLoc);
+        return trackRunnable(task, token, op, safeLoc);
     }
 
     public static void beforeSubmitPayload(
@@ -767,7 +774,33 @@ public final class RewindAsyncBoundary {
         };
     }
 
-    private static final class TrackedRunnable implements Runnable {
+    private static Runnable trackRunnable(Runnable task, AsyncTaskToken token, String op, String loc) {
+        if (task instanceof RunnableFuture<?>) {
+            RunnableFuture<?> future = (RunnableFuture<?>) task;
+            if (task instanceof Comparable<?>) return new TrackedComparableFuture<>(future, token, op, loc);
+            return new TrackedRunnableFuture<>(future, token, op, loc);
+        }
+        if (task instanceof Comparable<?>) return new TrackedComparableRunnable(task, token, op, loc);
+        return new TrackedRunnable(task, token, op, loc);
+    }
+
+    private static class TrackedRunnable implements Runnable {
+        Runnable unwrap() {
+            return delegate;
+        }
+
+        static Object unwrapOther(Object other) {
+            return other instanceof TrackedRunnable ? ((TrackedRunnable) other).unwrap() : other;
+        }
+
+        @Override public boolean equals(Object other) { return delegate.equals(unwrapOther(other)); }
+        @Override public int hashCode() { return delegate.hashCode(); }
+
+        @SuppressWarnings("unchecked")
+        final int compareDelegate(Object other) {
+            return ((Comparable<Object>) delegate).compareTo(unwrapOther(other));
+        }
+
         private final Runnable delegate;
         private final AsyncTaskToken token;
         private final String op;
@@ -793,6 +826,10 @@ public final class RewindAsyncBoundary {
                 markTokenPoolBusy(token);
                 wasAdopted = wasAdopted || sched.isCurrentThreadAdopted();
                 delegate.run();
+                if (delegate instanceof RunnableFuture<?>) {
+                    RunnableFuture<?> future = (RunnableFuture<?>) delegate;
+                    if (future.isDone() && !future.isCancelled()) RewindHooks.recordFutureCompletionHb(future);
+                }
             } catch (RewindAbortError err) {
                 if (shouldSwallowAdoptedAbort(sched, wasAdopted)) {
                     return;
@@ -805,7 +842,53 @@ public final class RewindAsyncBoundary {
         }
     }
 
+    @SuppressWarnings("ComparableType")
+    private static final class TrackedComparableRunnable extends TrackedRunnable implements Comparable<Object> {
+        TrackedComparableRunnable(Runnable task, AsyncTaskToken token, String op, String loc) {
+            super(task, token, op, loc);
+        }
+
+        @Override public int compareTo(Object other) { return compareDelegate(other); }
+    }
+
+    private static class TrackedRunnableFuture<V> extends TrackedRunnable implements RunnableFuture<V> {
+        private final RunnableFuture<V> future;
+
+        TrackedRunnableFuture(RunnableFuture<V> task, AsyncTaskToken token, String op, String loc) {
+            super(task, token, op, loc);
+            future = task;
+        }
+
+        @Override public boolean cancel(boolean interrupt) { return future.cancel(interrupt); }
+        @Override public boolean isCancelled() { return future.isCancelled(); }
+        @Override public boolean isDone() { return future.isDone(); }
+        @Override public V get() throws InterruptedException, ExecutionException {
+            return RewindHooks.futureGet(future);
+        }
+        @Override public V get(long timeout, TimeUnit unit)
+                throws InterruptedException, ExecutionException, TimeoutException {
+            return RewindHooks.futureGet(future, timeout, unit);
+        }
+    }
+
+    @SuppressWarnings("ComparableType")
+    private static final class TrackedComparableFuture<V> extends TrackedRunnableFuture<V>
+            implements Comparable<Object> {
+        TrackedComparableFuture(RunnableFuture<V> task, AsyncTaskToken token, String op, String loc) {
+            super(task, token, op, loc);
+        }
+
+        @Override public int compareTo(Object other) { return compareDelegate(other); }
+    }
+
     private static final class TrackedCallable<T> implements Callable<T> {
+        @Override public boolean equals(Object other) {
+            return delegate.equals(other instanceof TrackedCallable<?>
+                    ? ((TrackedCallable<?>) other).delegate : other);
+        }
+
+        @Override public int hashCode() { return delegate.hashCode(); }
+
         private final Callable<T> delegate;
         private final AsyncTaskToken token;
         private final String op;

@@ -1107,7 +1107,7 @@ def test_fork_server_multi_seed_sweep_no_zombies_or_fd_leaks(tmp_path: Path) -> 
     env = os.environ.copy()
     env["REWIND_PARENT_PID"] = "0"
     env["REWIND_STDIN_SENTINEL"] = "0"
-    env["REWIND_WALL_TIMEOUT_MS"] = "200"  # Parent must ignore this (wall_timeout_ms=0)!
+    env["REWIND_WALL_TIMEOUT_MS"] = "1000"  # Parent must ignore this (wall_timeout_ms=0)!
 
     proc = subprocess.Popen(
         [

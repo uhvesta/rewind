@@ -16,9 +16,11 @@ use rewind_core::prove::{
     ProveConfig,
 };
 use rewind_core::runner::{wall_timeout_ms_from_env, RunMode, RunRequest, WorkerAdapter};
+#[cfg(test)]
+use rewind_core::schema::PerturbationConfig;
 use rewind_core::schema::{
-    OutcomeBreakdown, PerturbationConfig, RunRecord, RuntimeKind, StrategyKind, DEFAULT_LOCALE,
-    DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    OutcomeBreakdown, RunRecord, RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+    DEFAULT_VIRTUAL_CPUS,
 };
 use rewind_core::store::{resolve_store_dir, resolve_store_for_run, RunStore};
 use rewindjvm_cli::{JvmBackend, JvmCliExtra};
@@ -39,6 +41,34 @@ pub enum ProveModeArg {
     Perturbation,
     /// Prove counterfactual environment/input causation (`PROVEN_INPUT_CAUSAL`).
     Env,
+}
+
+/// Keep preemption optional so an omitted flag preserves the recorded policy.
+#[derive(Clone, Debug, Args)]
+pub struct ProvePythonArgs {
+    /// Path to Python interpreter executable.
+    #[arg(long, global = true, value_name = "PATH")]
+    python: Option<PathBuf>,
+    /// Path to Python virtual environment directory.
+    #[arg(long, global = true, value_name = "PATH")]
+    venv: Option<PathBuf>,
+    /// Python test runner selection (`auto`, `pytest`, `unittest`, or `script`).
+    #[arg(long, global = true, value_enum, default_value_t = rewindpy_cli::project::RunnerMode::Auto)]
+    runner: rewindpy_cli::project::RunnerMode,
+    /// Preemption granularity for Python runs (`shared-op`, `line`, or `instruction`).
+    #[arg(long, global = true, value_enum)]
+    preempt_on: Option<rewindpy_cli::project::PreemptOn>,
+}
+
+impl ProvePythonArgs {
+    fn extra(&self) -> PythonCliExtra {
+        PythonCliExtra {
+            python: self.python.clone(),
+            venv: self.venv.clone(),
+            runner: self.runner,
+            preempt_on: self.preempt_on.unwrap_or_default(),
+        }
+    }
 }
 
 /// CLI arguments for `rewind prove`.
@@ -110,7 +140,7 @@ pub struct ProveArgs {
 
     /// Python runtime options when proving or verifying a Python run.
     #[command(flatten, next_help_heading = "Python Options")]
-    pub python: PythonCliExtra,
+    pub python: ProvePythonArgs,
 
     /// Maximum parallel probe workers for schedule causation (`1` disables parallel probing).
     #[arg(long, value_name = "N", help_heading = "Worker & Snapshot Options")]
@@ -212,14 +242,6 @@ fn build_prove_template_req(
     target_kind: String,
     preempt_on: String,
 ) -> Result<Option<RunRequest>> {
-    if args.unmanaged.is_none()
-        && args.executor_descriptors.is_none()
-        && args.queue_delay_max_ms.is_none()
-        && args.fault_spec.is_empty()
-    {
-        return Ok(None);
-    }
-
     let fault_specs = parse_fault_spec_args(&args.fault_spec)?;
     let executor_descriptors = args.executor_descriptors.as_ref().map(|path| {
         if path.exists() {
@@ -232,13 +254,27 @@ fn build_prove_template_req(
         }
     });
 
-    let perturbations = PerturbationConfig {
-        unmanaged_policy: args.unmanaged.map(Into::into),
-        executor_descriptors,
-        queue_delay_max_ms: args.queue_delay_max_ms,
-        fault_specs,
-        ..PerturbationConfig::default()
-    };
+    let mut perturbations = rec.perturbations.clone();
+    if let Some(policy) = args.unmanaged {
+        perturbations.unmanaged_policy = Some(policy.into());
+    }
+    if executor_descriptors.is_some() {
+        perturbations.executor_descriptors = executor_descriptors;
+    }
+    if args.queue_delay_max_ms.is_some() {
+        perturbations.queue_delay_max_ms = args.queue_delay_max_ms;
+    }
+    if !args.fault_spec.is_empty() {
+        perturbations.fault_specs = fault_specs;
+    }
+    let preempt_on = args
+        .python
+        .preempt_on
+        .map(|p| p.as_str())
+        .or(rec.preempt_on())
+        .unwrap_or(&preempt_on)
+        .to_owned();
+    let target_kind = rec.target_kind().unwrap_or(&target_kind).to_owned();
 
     Ok(Some(RunRequest {
         runtime: rec.runtime,
@@ -247,7 +283,7 @@ fn build_prove_template_req(
         strategy: rec.strategy,
         seed: rec.seed,
         depth: rec.depth,
-        max_steps: rec.max_steps.max(1),
+        max_steps: rec.max_steps,
         timeout_virtual_ns: rec.timeout_virtual_ns,
         debug: false,
         inputs_hash: rec.inputs_hash.clone(),
@@ -734,7 +770,8 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
                         (store, synth_rec)
                     }
                 };
-            let (adapter, _, _) = resolve_adapter(args.runtime, &rec, &args.jvm, &args.python)?;
+            let (adapter, _, _) =
+                resolve_adapter(args.runtime, &rec, &args.jvm, &args.python.extra())?;
             let res = verify_proof(Some(&store), Some(adapter.as_ref()), &input_proof, None)?;
             resolved_store = Some(store);
             res
@@ -795,7 +832,7 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
         .context("RUN_ID is required unless --verify is provided")?;
     let (store, rec, run_dir, _) = resolve_store_for_run(run_id, args.store.as_deref(), None)?;
     let (adapter, target_kind, preempt_on) =
-        resolve_adapter(args.runtime, &rec, &args.jvm, &args.python)?;
+        resolve_adapter(args.runtime, &rec, &args.jvm, &args.python.extra())?;
     let expected_sig = crate::commands::load_expected_signature(
         &args.expected_signature,
         args.signature_file.as_deref(),
@@ -1007,6 +1044,7 @@ mod tests {
             build_evidence: Some(BuildCausalEvidence {
                 project_dir: ".".to_string(),
                 tasks: vec![":a".into(), ":b".into()],
+                gradle_args: Vec::new(),
                 pass_order: vec![":a".into(), ":b".into()],
                 fail_order: vec![":b".into(), ":a".into()],
                 swapped_pair: (":a".into(), ":b".into()),
@@ -1359,16 +1397,23 @@ mod tests {
         assert_eq!(tmpl.preempt_on, "line");
 
         let default_parsed = Wrap::try_parse_from(["prove", "orig0001"]).unwrap();
-        assert!(
-            build_prove_template_req(
-                &default_parsed.args,
-                &rec,
-                "junit".to_string(),
-                "line".to_string()
-            )
+        let mut rec = rec;
+        rec.set_preempt_on(Some("sync".into()));
+        rec.set_target_kind(Some("method".into()));
+        rec.perturbations.clock_chaos = true;
+        let req =
+            build_prove_template_req(&default_parsed.args, &rec, "junit".into(), "line".into())
+                .unwrap()
+                .unwrap();
+        assert_eq!(req.preempt_on, "sync");
+        assert_eq!(req.target_kind, "method");
+        assert_eq!(req.perturbations, rec.perturbations);
+        let explicit =
+            Wrap::try_parse_from(["prove", "orig0001", "--preempt-on", "shared-op"]).unwrap();
+        let req = build_prove_template_req(&explicit.args, &rec, "junit".into(), "line".into())
             .unwrap()
-            .is_none()
-        );
+            .unwrap();
+        assert_eq!(req.preempt_on, "shared-op");
     }
 
     #[test]

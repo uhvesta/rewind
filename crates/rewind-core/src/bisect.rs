@@ -45,6 +45,12 @@ pub struct BisectTraceEntry {
     pub run_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OrderDependencyKind {
+    Victim,
+    Brittle,
+}
+
 /// Final delta-debugging report identifying the minimal failing test order.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +59,10 @@ pub struct BisectReport {
     pub status: String,
     pub initial_order: Vec<String>,
     pub minimal_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_kind: Option<OrderDependencyKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_setters: Vec<String>,
     pub polluter: Option<String>,
     pub polluters: Vec<String>,
     pub victim: Option<String>,
@@ -151,6 +161,8 @@ where
         failure_message: Option<String>,
     ) -> BisectReport {
         BisectReport {
+            dependency_kind: (!polluters.is_empty()).then_some(OrderDependencyKind::Victim),
+            state_setters: Vec::new(),
             status: status.to_string(),
             initial_order,
             minimal_order,
@@ -198,8 +210,41 @@ where
 
     let mut eval = Evaluator::new(runner, cfg.max_runs);
 
+    // A passing suite can mask a standalone failure. Probe each possible
+    // dependent test, retaining the original prefix for minimization.
+    let mut target = cfg.victim.clone();
+    let suite = if target.is_none() {
+        Some(eval.eval(&initial_order)?)
+    } else {
+        None
+    };
+    if matches!(&suite, Some(EvalResult::Outcome(o)) if o.passed) {
+        for test in initial_order.iter().skip(1) {
+            match eval.eval(std::slice::from_ref(test))? {
+                EvalResult::Outcome(o) if !o.passed => {
+                    target = Some(test.clone());
+                    break;
+                }
+                EvalResult::BudgetExhausted => {
+                    return Ok(eval.build_report(
+                        "budget_exhausted",
+                        initial_order,
+                        vec![],
+                        None,
+                        vec![],
+                        None,
+                        true,
+                        None,
+                        None,
+                    ))
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut brittle_failure = None;
     let (victim, mut best_prefix, mut best_run_id, mut best_failure_message) =
-        if let Some(ref explicit_victim) = cfg.victim {
+        if let Some(ref explicit_victim) = target {
             let prefix: Vec<String> =
                 if let Some(pos) = initial_order.iter().position(|t| t == explicit_victim) {
                     initial_order[..pos].to_vec()
@@ -226,22 +271,24 @@ where
                         None,
                     ));
                 }
-                EvalResult::Outcome(out) if !out.passed => {
-                    return Ok(eval.build_report(
-                        "standalone_failure",
-                        initial_order,
-                        solo,
-                        None,
-                        Vec::new(),
-                        Some(explicit_victim.clone()),
-                        false,
-                        out.run_id,
-                        out.failure_message,
-                    ));
-                }
+                EvalResult::Outcome(out) if !out.passed => brittle_failure = Some(out),
                 EvalResult::Outcome(_) => {}
             }
 
+            if prefix.is_empty() && brittle_failure.is_some() {
+                let out = brittle_failure.take().unwrap();
+                return Ok(eval.build_report(
+                    "standalone_failure",
+                    initial_order,
+                    solo,
+                    None,
+                    vec![],
+                    Some(explicit_victim.clone()),
+                    false,
+                    out.run_id,
+                    out.failure_message,
+                ));
+            }
             if prefix.is_empty() {
                 return Ok(eval.build_report(
                     "all_passed",
@@ -271,7 +318,21 @@ where
                         None,
                     ));
                 }
-                EvalResult::Outcome(out) if out.passed => {
+                EvalResult::Outcome(out) if !out.passed && brittle_failure.is_some() => {
+                    let failure = brittle_failure.take().unwrap();
+                    return Ok(eval.build_report(
+                        "standalone_failure",
+                        initial_order,
+                        solo,
+                        None,
+                        vec![],
+                        Some(explicit_victim.clone()),
+                        false,
+                        failure.run_id,
+                        failure.failure_message,
+                    ));
+                }
+                EvalResult::Outcome(out) if out.passed && brittle_failure.is_none() => {
                     return Ok(eval.build_report(
                         "all_passed",
                         initial_order,
@@ -292,7 +353,7 @@ where
                 ),
             }
         } else {
-            let full_out = match eval.eval(&initial_order)? {
+            let full_out = match suite.expect("discovery evaluated the suite") {
                 EvalResult::BudgetExhausted => {
                     return Ok(eval.build_report(
                         "budget_exhausted",
@@ -450,7 +511,7 @@ where
                     truncated = true;
                     break 'outer;
                 }
-                EvalResult::Outcome(out) if !out.passed => {
+                EvalResult::Outcome(out) if out.passed == brittle_failure.is_some() => {
                     best_prefix = chunk.to_vec();
                     best_run_id = out.run_id;
                     best_failure_message = out.failure_message;
@@ -474,7 +535,7 @@ where
                         truncated = true;
                         break 'outer;
                     }
-                    EvalResult::Outcome(out) if !out.passed => {
+                    EvalResult::Outcome(out) if out.passed == brittle_failure.is_some() => {
                         best_prefix = comp;
                         best_run_id = out.run_id;
                         best_failure_message = out.failure_message;
@@ -506,6 +567,22 @@ where
         "found_minimal_set"
     };
 
+    if let Some(failure) = brittle_failure {
+        let mut report = eval.build_report(
+            status,
+            initial_order,
+            minimal_order,
+            None,
+            vec![],
+            Some(victim),
+            truncated,
+            failure.run_id,
+            failure.failure_message,
+        );
+        report.dependency_kind = Some(OrderDependencyKind::Brittle);
+        report.state_setters = best_prefix;
+        return Ok(report);
+    }
     Ok(eval.build_report(
         status,
         initial_order,
@@ -571,6 +648,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(report.status, "found_pair");
+        assert_eq!(report.dependency_kind, Some(OrderDependencyKind::Victim));
         assert_eq!(report.polluter.as_deref(), Some("t3"));
         assert_eq!(report.polluters, vec!["t3".to_string()]);
         assert_eq!(report.victim.as_deref(), Some("t11"));
@@ -687,7 +765,7 @@ mod tests {
         .unwrap();
         assert_eq!(report3.status, "standalone_failure");
         assert_eq!(report3.victim.as_deref(), Some("t5"));
-        assert_eq!(report3.runs_executed, 1);
+        assert_eq!(report3.runs_executed, 2);
     }
 
     #[test]
@@ -699,7 +777,7 @@ mod tests {
         .unwrap();
         assert_eq!(report.status, "all_passed");
         assert!(report.minimal_order.is_empty());
-        assert_eq!(report.runs_executed, 1);
+        assert_eq!(report.runs_executed, tests.len());
 
         let report_explicit = bisect_test_order(
             &tests,
@@ -776,5 +854,28 @@ mod tests {
         assert_eq!(report.status, "found_pair");
         assert_eq!(report.polluter.as_deref(), Some(p_target.as_str()));
         assert_eq!(report.victim.as_deref(), Some(v_target.as_str()));
+    }
+
+    #[test]
+    fn brittle_minimizes_passing_prefix() {
+        for victim in [None, Some("t5".to_string())] {
+            let report = bisect_test_order(
+                &mk_tests(6),
+                &BisectConfig {
+                    victim,
+                    ..Default::default()
+                },
+                |seq| {
+                    Ok(outcome(
+                        !seq.iter().any(|t| t == "t5") || seq.iter().any(|t| t == "t2"),
+                        seq,
+                    ))
+                },
+            )
+            .unwrap();
+            assert_eq!(report.dependency_kind, Some(OrderDependencyKind::Brittle));
+            assert_eq!(report.state_setters, ["t2"]);
+            assert!(report.polluters.is_empty());
+        }
     }
 }

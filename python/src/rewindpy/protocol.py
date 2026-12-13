@@ -395,6 +395,7 @@ class WorkerConfig:
     step_cost_ns: int | None = None
     sleep_jitter_pct: int | None = None
     fail_on_unmanaged: bool = False
+    unmanaged_policy: str | None = None
     forced_step: int | None = None
     forced_tid: int | None = None
     record_branch_points: bool = False
@@ -656,6 +657,11 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         step_cost_ns=step_cost_ns,
         sleep_jitter_pct=sleep_jitter_pct,
         fail_on_unmanaged=fail_on_unmanaged,
+        unmanaged_policy=(
+            str(raw["unmanagedPolicy"]).strip().lower()
+            if raw.get("unmanagedPolicy") is not None and str(raw.get("unmanagedPolicy")).strip()
+            else None
+        ),
         forced_step=forced_step,
         forced_tid=forced_tid,
         record_branch_points=record_branch_points,

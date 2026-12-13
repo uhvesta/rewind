@@ -167,7 +167,21 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         sched.emitCfEvent("CF_CALLBACK_END", meta.chainId, meta.regLoc, "exec_tid=" + execTid, true);
     }
 
+    private volatile long[] completionHb;
+
+    long[] getCompletionHb() {
+        return completionHb;
+    }
+
+    private void captureCompletionHb() {
+        if (completionHb == null) {
+            long[] snap = RewindScheduler.snapshotAndBumpHbClock();
+            if (snap != null) completionHb = snap;
+        }
+    }
+
     private void signalDone() {
+        captureCompletionHb();
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null && sched.isAborted()) {
             return;
@@ -234,6 +248,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
     @Override
     public boolean complete(T value) {
+        if (!isDone()) captureCompletionHb();
         boolean changed = super.complete(value);
         if (changed) {
             signalDone();
@@ -243,6 +258,8 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
     @Override
     public boolean completeExceptionally(Throwable ex) {
+        Objects.requireNonNull(ex);
+        if (!isDone()) captureCompletionHb();
         boolean changed = super.completeExceptionally(ex);
         if (changed) {
             this.recordedEx = ex;
@@ -253,6 +270,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
 
     @Override
     public boolean cancel(boolean mayInterruptIfRunning) {
+        if (!isDone()) captureCompletionHb();
         boolean changed = super.cancel(mayInterruptIfRunning);
         if (changed) {
             signalDone();
@@ -265,15 +283,18 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         this.recordedEx = null;
         this.completeTid = null;
         completeEmitted.set(false);
+        captureCompletionHb();
         super.obtrudeValue(value);
         signalDone();
     }
 
     @Override
     public void obtrudeException(Throwable ex) {
+        Objects.requireNonNull(ex);
         this.recordedEx = ex;
         this.completeTid = null;
         completeEmitted.set(false);
+        captureCompletionHb();
         super.obtrudeException(ex);
         signalDone();
     }
@@ -1325,7 +1346,11 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 }
             }
         }
-        return super.get();
+        try {
+            return super.get();
+        } finally {
+            if (isDone()) RewindScheduler.mergeHbClock(completionHb);
+        }
     }
 
     @Override
@@ -1361,7 +1386,11 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 throw new TimeoutException();
             }
         }
-        return super.get(timeout, unit);
+        try {
+            return super.get(timeout, unit);
+        } finally {
+            if (isDone()) RewindScheduler.mergeHbClock(completionHb);
+        }
     }
 
     @Override
@@ -1387,6 +1416,19 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 }
             }
         }
-        return super.join();
+        try {
+            return super.join();
+        } finally {
+            if (isDone()) RewindScheduler.mergeHbClock(completionHb);
+        }
+    }
+
+    @Override
+    public T getNow(T valueIfAbsent) {
+        try {
+            return super.getNow(valueIfAbsent);
+        } finally {
+            if (isDone()) RewindScheduler.mergeHbClock(completionHb);
+        }
     }
 }

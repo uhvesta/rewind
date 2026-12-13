@@ -78,8 +78,18 @@ final class RewindTypeFilter {
         }
     }
 
-    private static final ConcurrentHashMap<String, TypeInfo> TYPE_INFO_CACHE =
+    private static final ConcurrentHashMap<String, TypeInfo> BOOTSTRAP_TYPE_INFO_CACHE =
             new ConcurrentHashMap<String, TypeInfo>();
+
+    private static final java.util.WeakHashMap<ClassLoader, ConcurrentHashMap<String, TypeInfo>>
+            LOADER_TYPE_INFO_CACHES = new java.util.WeakHashMap<>();
+
+    private static ConcurrentHashMap<String, TypeInfo> typeCache(ClassLoader loader) {
+        if (loader == null) return BOOTSTRAP_TYPE_INFO_CACHE;
+        synchronized (LOADER_TYPE_INFO_CACHES) {
+            return LOADER_TYPE_INFO_CACHES.computeIfAbsent(loader, key -> new ConcurrentHashMap<>());
+        }
+    }
 
     private RewindTypeFilter() {
     }
@@ -292,8 +302,12 @@ final class RewindTypeFilter {
     }
 
     static void cacheTypeInfo(String name, String superName, String[] interfaces, boolean isInterface) {
+        cacheTypeInfo(null, name, superName, interfaces, isInterface);
+    }
+
+    static void cacheTypeInfo(ClassLoader loader, String name, String superName, String[] interfaces, boolean isInterface) {
         if (name != null) {
-            TYPE_INFO_CACHE.put(name, new TypeInfo(superName, interfaces, isInterface));
+            typeCache(loader).put(name, new TypeInfo(superName, interfaces, isInterface));
         }
     }
 
@@ -301,7 +315,8 @@ final class RewindTypeFilter {
         if (internalName == null) {
             return null;
         }
-        TypeInfo cached = TYPE_INFO_CACHE.get(internalName);
+        ConcurrentHashMap<String, TypeInfo> cache = typeCache(loader);
+        TypeInfo cached = cache.get(internalName);
         if (cached != null) {
             return cached;
         }
@@ -329,7 +344,7 @@ final class RewindTypeFilter {
                         reader.getInterfaces(),
                         (reader.getAccess() & Opcodes.ACC_INTERFACE) != 0
                 );
-                TYPE_INFO_CACHE.put(internalName, info);
+                cache.put(internalName, info);
                 return info;
             } catch (Throwable ignored) {
                 // Fall through to bootstrap fallback if eligible
@@ -337,10 +352,11 @@ final class RewindTypeFilter {
         }
         if (internalName.startsWith("java/")
                 || internalName.startsWith("javax/")
-                || internalName.startsWith("jdk/")) {
+                || internalName.startsWith("jdk/") || internalName.startsWith("sun/")
+                || internalName.startsWith("com/sun/")) {
             TypeInfo info = readBootstrapTypeInfo(internalName);
             if (info != null) {
-                TYPE_INFO_CACHE.put(internalName, info);
+                cache.put(internalName, info);
                 return info;
             }
         }

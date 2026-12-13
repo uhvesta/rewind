@@ -48,7 +48,6 @@ import org.gradle.internal.properties.InputFilePropertyType
 import org.gradle.internal.properties.PropertyValue
 import org.gradle.internal.properties.PropertyVisitor
 import org.gradle.language.jvm.tasks.ProcessResources
-import org.gradle.normalization.internal.RuntimeClasspathNormalizationInternal
 import org.gradle.tooling.events.FinishEvent
 import org.gradle.tooling.events.OperationCompletionListener
 import org.gradle.tooling.events.task.TaskExecutionResult
@@ -381,9 +380,10 @@ object RewindTaskIoObserver {
         if (!stack.isEmpty()) {
             stack.removeLast()
         }
+        if (stack.isEmpty()) taskStack.remove()
     }
 
-    fun currentTask(): String? = taskStack.get().peekLast()
+    fun currentTask(): String? = taskStack.get().peekLast() ?: run { taskStack.remove(); null }
 
     fun <T> withTask(taskPath: String, block: () -> T): T {
         enterTask(taskPath)
@@ -444,7 +444,7 @@ object RewindTaskIoObserver {
         sysPropReadsByTask.mapValues { (_, set) -> synchronized(set) { set.toSet() } }
 
     fun clear() {
-        taskStack.get().clear()
+        taskStack.remove()
         fileReadsByTask.clear()
         envReadsByTask.clear()
         sysPropReadsByTask.clear()
@@ -516,12 +516,19 @@ internal class RewindTracingProperties(
     @Volatile var recordConfigReads: Boolean = false,
     private val configReads: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
 ) : Properties() {
+    @Volatile private var active = true
     private val inHook = ThreadLocal.withInitial { false }
+
+    private fun disable() {
+        active = false
+        recordTaskReads = false
+        recordConfigReads = false
+    }
 
     fun snapshotConfigReads(): Set<String> = synchronized(configReads) { configReads.toSet() }
 
     private fun recordKeyIfRelevant(key: String?) {
-        if (key == null || inHook.get()) return
+        if (!active || key == null || inHook.get()) return
         inHook.set(true)
         try {
             if (RewindHermeticityAuditor.isStandardSysPropKey(key)) return
@@ -534,7 +541,7 @@ internal class RewindTracingProperties(
                 configReads.add(key)
             }
         } finally {
-            inHook.set(false)
+            inHook.remove()
         }
     }
 
@@ -554,6 +561,32 @@ internal class RewindTracingProperties(
         }
         return delegate[key]
     }
+
+    override fun getOrDefault(key: Any?, defaultValue: Any?): Any? {
+        if (key is String) recordKeyIfRelevant(key)
+        return delegate.getOrDefault(key, defaultValue)
+    }
+
+    override fun forEach(action: java.util.function.BiConsumer<in Any, in Any>) = delegate.forEach(action)
+    override fun computeIfAbsent(key: Any, mappingFunction: java.util.function.Function<in Any, out Any>) =
+        delegate.computeIfAbsent(key, mappingFunction)
+    override fun computeIfPresent(key: Any, remappingFunction: java.util.function.BiFunction<in Any, in Any, out Any?>) =
+        delegate.computeIfPresent(key, remappingFunction)
+    override fun compute(key: Any, remappingFunction: java.util.function.BiFunction<in Any, in Any?, out Any?>) =
+        delegate.compute(key, remappingFunction)
+    override fun putIfAbsent(key: Any, value: Any) = delegate.putIfAbsent(key, value)
+    override fun replace(key: Any, value: Any) = delegate.replace(key, value)
+    override fun replace(key: Any, oldValue: Any, newValue: Any) = delegate.replace(key, oldValue, newValue)
+    override fun replaceAll(function: java.util.function.BiFunction<in Any, in Any, out Any>) = delegate.replaceAll(function)
+    override fun merge(key: Any, value: Any, remappingFunction: java.util.function.BiFunction<in Any, in Any, out Any?>) =
+        delegate.merge(key, value, remappingFunction)
+    override fun remove(key: Any?, value: Any?) = delegate.remove(key, value)
+    public override fun clone(): Any = delegate.clone()
+    override fun load(reader: java.io.Reader) = delegate.load(reader)
+    override fun load(input: java.io.InputStream) = delegate.load(input)
+    override fun loadFromXML(input: java.io.InputStream) = delegate.loadFromXML(input)
+    @Suppress("DEPRECATION")
+    override fun save(out: java.io.OutputStream, comments: String?) = delegate.save(out, comments)
 
     override fun setProperty(key: String?, value: String?): Any? = delegate.setProperty(key, value)
     override fun put(key: Any?, value: Any?): Any? = delegate.put(key, value)
@@ -598,16 +631,13 @@ internal class RewindTracingProperties(
         ): RewindTracingProperties {
             synchronized(lock) {
                 val current = System.getProperties()
-                if (current is RewindTracingProperties) {
+                if (current is RewindTracingProperties && current.active) {
                     if (recordTaskReads) current.recordTaskReads = true
                     if (recordConfigReads) current.recordConfigReads = true
                     activeWrapper = current
                     return current
                 }
-                val existing = activeWrapper
-                if (existing != null && recordTaskReads) {
-                    existing.recordTaskReads = true
-                }
+                activeWrapper?.disable()
                 val wrapper = RewindTracingProperties(
                     delegate = current,
                     recordTaskReads = recordTaskReads,
@@ -622,12 +652,24 @@ internal class RewindTracingProperties(
         fun restoreIfInstalled(wrapper: RewindTracingProperties?) {
             val target = wrapper ?: activeWrapper ?: return
             synchronized(lock) {
-                if (System.getProperties() === target) {
-                    System.setProperties(target.delegate)
+                target.disable()
+                // Unwind nested tracing wrappers together. A foreign wrapper may own
+                // independent mutations, so leave it in place with tracing disabled.
+                val current = System.getProperties()
+                val chain = generateSequence(current as? RewindTracingProperties) {
+                    it.delegate as? RewindTracingProperties
+                }.toList()
+                if (chain.any { it === target }) {
+                    for (layer in chain) {
+                        layer.disable()
+                        if (activeWrapper === layer) activeWrapper = null
+                        if (layer === target) break
+                    }
+                    var original = target.delegate
+                    while (original is RewindTracingProperties && !original.active) original = original.delegate
+                    System.setProperties(original)
                 }
-                if (activeWrapper === target) {
-                    activeWrapper = null
-                }
+                if (activeWrapper === target) activeWrapper = null
             }
         }
     }
@@ -896,7 +938,7 @@ internal object RewindHermeticityAuditor {
         val seenKeys = HashSet<String>()
 
         fun addFinding(finding: TaskOverlapFinding) {
-            val key = "${finding.kind}|${finding.taskA}|${finding.taskB}"
+            val key = "${finding.kind}|${finding.taskA}|${finding.taskB}|${finding.overlappingPath}"
             if (seenKeys.add(key)) {
                 findings.add(finding)
             }
@@ -1590,7 +1632,8 @@ internal object RewindHermeticityAuditor {
         orderDependentFailures: OrderDependentSummary,
         configLeaks: List<ConfigLeakFinding> = emptyList(),
         undeclaredInputs: List<UndeclaredInputFinding> = emptyList(),
-        configIoFindings: List<ConfigIoFinding> = emptyList()
+        configIoFindings: List<ConfigIoFinding> = emptyList(),
+        ioTraceSkippedReason: String? = null
     ): String {
         val failureCount = if (orderDependentFailures.failedSeeds.isNotEmpty()) {
             maxOf(1, orderDependentFailures.conflictingTaskPairs.size)
@@ -1675,6 +1718,7 @@ internal object RewindHermeticityAuditor {
                 }
             )
         )
+        if (ioTraceSkippedReason != null) rootObj["ioTraceSkippedReason"] = ioTraceSkippedReason
         return RewindJson.write(rootObj)
     }
 
@@ -1821,8 +1865,9 @@ internal object RewindHermeticityAuditor {
     private val RUNTIME_CLASSPATH_DATA_EXTS = setOf(
         "json", "yaml", "yml", "proto", "sql", "txt", "whl", "tar", "tgz", "gz", "csv"
     )
-    private val EXECUTABLE_TRACKED_PROP_TOKENS = listOf(
-        "version", "hash", "digest", "checksum", "executable", "tool"
+    private val PROPERTY_TOKEN_BOUNDARY = Regex("(?<=[a-z0-9])(?=[A-Z])|[^A-Za-z0-9]+")
+    private val EXECUTABLE_TRACKED_PROP_TOKENS = setOf(
+        "executable", "tool", "exe", "bin", "command", "cli", "compiler", "binary", "sdk"
     )
     private val STANDARD_TASK_GETTERS = setOf(
         "getActions", "getAnt", "getDependsOn", "getDescription", "getDestroyables",
@@ -2740,17 +2785,26 @@ internal object RewindHermeticityAuditor {
                 } else {
                     mName[2].lowercaseChar() + mName.substring(3)
                 }
-                val currentCls = cls
-                val backingField = runCatching { currentCls.getDeclaredField(propName) }.getOrNull()
                 val annotations = buildList {
-                    addAll(method.annotations)
-                    backingField?.let { addAll(it.annotations) }
+                    val visited = mutableSetOf<Class<*>>()
+                    fun collect(type: Class<*>?) {
+                        if (type == null || !visited.add(type)) return
+                        type.declaredMethods.filter { it.name == mName && it.parameterCount == 0 }
+                            .forEach { addAll(it.annotations) }
+                        type.declaredFields.filter { it.name == propName || (mName.startsWith("is") && it.name == mName) }
+                            .forEach { addAll(it.annotations) }
+                        type.interfaces.forEach(::collect)
+                        collect(type.superclass)
+                    }
+                    collect(cls)
                 }
 
                 val hasGradleAnnotation = annotations.any { ann ->
                     val annPkg = ann.annotationClass.java.packageName
                     annPkg.startsWith("org.gradle.api.tasks") ||
                         annPkg.startsWith("org.gradle.work") ||
+                        ann.annotationClass.java.name == "org.gradle.api.services.ServiceReference" ||
+                        ann.annotationClass.java.name == "org.gradle.api.model.ReplacedBy" ||
                         ann.annotationClass.java.name == "javax.inject.Inject" ||
                         ann.annotationClass.java.name == "jakarta.inject.Inject"
                 }
@@ -2835,13 +2889,10 @@ internal object RewindHermeticityAuditor {
 
         val ignorePatterns = collectRuntimeClasspathIgnorePatterns(project)
         if (ignorePatterns.isNotEmpty()) {
-            val resourceFilter = runCatching {
-                (project.normalization.runtimeClasspath as? RuntimeClasspathNormalizationInternal)?.classpathResourceFilter
-            }.getOrNull()
             val ignoresServiceLoader = ignorePatterns.any { pat ->
                 pat.contains("META-INF/services", ignoreCase = true) ||
                     RewindArtifactAuditor.matchesAnyPattern("META-INF/services/com.example.Service", listOf(pat))
-            } || (resourceFilter?.shouldBeIgnored { arrayOf("META-INF", "services", "com.example.Service") } == true)
+            }
 
             if (ignoresServiceLoader) {
                 findings.add(
@@ -2862,18 +2913,28 @@ internal object RewindHermeticityAuditor {
         return findings
     }
 
-    @Suppress("UNCHECKED_CAST")
-    internal fun collectRuntimeClasspathIgnorePatterns(project: Project): List<String> {
-        return runCatching {
-            val rtNorm = project.normalization.runtimeClasspath as? RuntimeClasspathNormalizationInternal
-                ?: return emptyList()
-            val filter = rtNorm.classpathResourceFilter
-            val field = filter.javaClass.declaredFields.firstOrNull { it.name == "ignores" }
-                ?: return emptyList()
-            field.isAccessible = true
-            (field.get(filter) as? Collection<*>)?.mapNotNull { it?.toString() }.orEmpty()
-        }.getOrDefault(emptyList())
-    }
+    // Reading classpathResourceFilter or EvaluatableFilter.getState() finalizes Gradle's filter and prevents subsequent ignore calls.
+    internal fun collectRuntimeClasspathIgnorePatterns(project: Project): List<String> = runCatching {
+        fun hierarchy(obj: Any) = generateSequence<Class<*>>(obj.javaClass) { it.superclass }
+        fun field(obj: Any, name: String): Any? = hierarchy(obj)
+            .flatMap { it.declaredFields.asSequence() }.firstOrNull { it.name == name }
+            ?.apply { isAccessible = true }?.get(obj)
+
+        val filter = field(project.normalization.runtimeClasspath, "resourceFilter") ?: return emptyList()
+        val evaluated = field(filter, "value")
+        val ignores = if (evaluated != null) {
+            field(evaluated, "ignores") as? Collection<*>
+                ?: (hierarchy(filter).flatMap { it.declaredMethods.asSequence() }
+                    .firstOrNull { it.name == "getState" && it.parameterCount == 0 }
+                    ?.apply { isAccessible = true }?.invoke(filter) as? Collection<*>)
+        } else {
+            field(filter, "builder")?.let { builder ->
+                builder.javaClass.methods.firstOrNull { it.name == "build" && it.parameterCount == 0 }
+                    ?.invoke(builder) as? Collection<*>
+            }
+        }
+        ignores.orEmpty().filterIsInstance<String>().sorted()
+    }.getOrDefault(emptyList())
 
     internal fun checkIgnoredClasspathReads(
         projectIgnores: Map<String, List<String>>,
@@ -3277,7 +3338,8 @@ internal object RewindHermeticityAuditor {
                 task is AbstractExecTask<*> ||
                 task is JavaExec ||
                 task is AbstractReportTask
-            if (!isExcludedBuiltin && outcome != null && outcome.outcome == "EXECUTED" && !outcome.isIncremental) {
+            val hasFileTrace = observedForTask.isNotEmpty()
+            if (hasFileTrace && !isExcludedBuiltin && outcome != null && outcome.outcome == "EXECUTED" && !outcome.isIncremental) {
                 val expandedDeclared = expandRegularFiles(runCatching { task.inputs.files.files }.getOrDefault(emptySet()))
                 for (declFile in expandedDeclared) {
                     val declPath = declFile.canonicalFile.toPath().normalize()
@@ -3339,10 +3401,11 @@ internal object RewindHermeticityAuditor {
                     val insideRoot = resolvedPath != null && resolvedPath.startsWith(rootPath)
                     val insideJavaHome = resolvedPath != null && javaHomePath != null && resolvedPath.startsWith(javaHomePath)
                     val inInputs = resolvedPath != null && isUnderAnyDir(resolvedPath, declaredInputs)
+                    val executableName = File(exeRaw).nameWithoutExtension.lowercase()
                     val hasTrackedToolProp = inputPropKeys.any { key ->
                         if (key == "executable") return@any false
-                        val lower = key.lowercase()
-                        EXECUTABLE_TRACKED_PROP_TOKENS.any { tok -> lower.contains(tok) }
+                        val tokens = key.split(PROPERTY_TOKEN_BOUNDARY).map { it.lowercase() }
+                        tokens.any { it in EXECUTABLE_TRACKED_PROP_TOKENS || it == executableName }
                     }
                     if (!insideRoot && !insideJavaHome && !inInputs && !hasTrackedToolProp) {
                         val disp = resolvedPath?.let { displayPath(it, rootPath) } ?: exeRaw
@@ -3678,7 +3741,16 @@ abstract class RewindAuditService :
     @Volatile
     private var ioObserverListener: RewindTaskIoObserver.Listener? = null
 
+    @Volatile private var ioTraceSkippedReason: String? = null
+
     fun attachToTaskGraph(taskGraph: TaskExecutionGraph, projectDirs: List<File>) {
+        if (parameters.traceIo.getOrElse(false) && parameters.maxWorkerCount.getOrElse(1) > 1) {
+            ioTraceSkippedReason = "parallel_workers"
+            org.gradle.api.logging.Logging.getLogger(RewindAuditService::class.java).warn(
+                "Rewind skipped -Prewind.traceIo=true because parallel workers prevent reliable output attribution. " +
+                    "Run with --max-workers=1 to trace undeclared outputs."
+            )
+        }
         if (parameters.configurationCacheRequested.getOrElse(false)) {
             return
         }
@@ -3756,6 +3828,7 @@ abstract class RewindAuditService :
         @Suppress("DEPRECATION")
         taskGraph.addTaskExecutionListener(object : org.gradle.api.execution.TaskExecutionListener {
             override fun beforeExecute(task: Task) {
+                RewindTracingProperties.activeInstance()?.recordConfigReads = false
                 testTaskPaths[task.path] = (task is Test)
                 recordObservedIo(task)
                 captureExplainFingerprintIfEnabled(task, overwrite = true)
@@ -3932,16 +4005,26 @@ abstract class RewindAuditService :
         } finally {
             ioObserverListener?.let { RewindTaskIoObserver.removeListener(it) }
             ioObserverListener = null
-            val currentProps = System.getProperties()
-            if (currentProps is RewindTracingProperties) {
-                RewindTracingProperties.restoreIfInstalled(currentProps)
-            } else {
-                RewindTracingProperties.restoreIfInstalled(sysPropWrapper)
-            }
+            graphTasks.clear()
+            testTaskPaths.clear()
+            observedInputs.clear()
+            observedOutputs.clear()
+            tracedFileReads.clear()
+            tracedEnvReads.clear()
+            tracedSysPropReads.clear()
+            manifestEntries.clear()
+            cacheOutcomes.clear()
+            capturedOutputFiles.clear()
+            executionConfigLeaks.clear()
+            executionConfigIoFindings.clear()
+            taskFingerprints.clear()
+            dependencyHashCache.clear()
+            processResourcesOutputDirs.clear()
+            precomputedPredecessors.clear()
+            ioTracer = null
+            if (sysPropWrapper != null) RewindTaskIoObserver.clear()
+            RewindTracingProperties.restoreIfInstalled(sysPropWrapper)
             sysPropWrapper = null
-            if (parameters.traceTaskIo.getOrElse(false)) {
-                RewindTaskIoObserver.clear()
-            }
         }
     }
 
@@ -4286,7 +4369,8 @@ abstract class RewindAuditService :
                 orderDependentFailures = RewindHermeticityAuditor.emptyOrderSummary(),
                 configLeaks = configLeaks,
                 undeclaredInputs = undeclaredInputs,
-                configIoFindings = configIoFindings
+                configIoFindings = configIoFindings,
+                ioTraceSkippedReason = ioTraceSkippedReason
             )
         )
 

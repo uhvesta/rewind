@@ -27,6 +27,15 @@ import java.security.MessageDigest
  * 3) no-daemon vs daemon, 4) configuration cache off vs store vs reuse.
  */
 abstract class RewindStateMatrixTask : DefaultTask() {
+    @get:Internal
+    abstract val projectBuildDirs: ListProperty<File>
+
+    init {
+        project.rootProject.allprojects.forEach { subproject ->
+            projectBuildDirs.add(subproject.layout.buildDirectory.map { it.asFile })
+        }
+    }
+
     @get:Input
     @get:Optional
     abstract val buildTasks: Property<String>
@@ -206,7 +215,7 @@ abstract class RewindStateMatrixTask : DefaultTask() {
                     File(rootDir, ".gradle/configuration-cache").deleteRecursively()
                 }
                 if (spec.clean && !hasCleanTask) {
-                    RewindMatrixAndCleanupSupport.deleteBuildDirectories(rootDir)
+                    RewindMatrixAndCleanupSupport.deleteBuildDirectories(rootDir, projectBuildDirs.get())
                 }
 
                 val cellTasks = if (spec.clean && hasCleanTask) {
@@ -454,6 +463,15 @@ abstract class RewindStateMatrixTask : DefaultTask() {
  * incremental `build/` outputs compared to a fresh clean build (`rewindCheckIncrementalCleanup`).
  */
 abstract class RewindCheckIncrementalCleanupTask : DefaultTask() {
+    @get:Internal
+    abstract val projectBuildDirs: ListProperty<File>
+
+    init {
+        project.rootProject.allprojects.forEach { subproject ->
+            projectBuildDirs.add(subproject.layout.buildDirectory.map { it.asFile })
+        }
+    }
+
     @get:Input
     @get:Optional
     abstract val buildTasks: Property<String>
@@ -562,6 +580,7 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask() {
             val sourceCopyDir = File(tempWorkDir, "clean-source")
             RewindMatrixAndCleanupSupport.copyWorkspace(
                 srcDir = rootDir,
+                excludedBuildDirs = projectBuildDirs.get(),
                 destDir = sourceCopyDir,
                 excludeBuildAndGradle = true
             )
@@ -921,25 +940,60 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask() {
 internal object RewindMatrixAndCleanupSupport {
     private val ALWAYS_SKIPPED_DIRS = setOf(".git", ".rewind", ".rewind-rt")
 
-    internal fun deleteBuildDirectories(rootDir: File) {
-        val rootPath = rootDir.canonicalFile.toPath().normalize()
-        if (!Files.isDirectory(rootPath)) return
-        val toDelete = mutableListOf<File>()
-        Files.walkFileTree(rootPath, object : SimpleFileVisitor<Path>() {
-            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                val name = dir.fileName?.toString().orEmpty()
-                if (dir != rootPath && (name in ALWAYS_SKIPPED_DIRS || name == ".gradle")) {
-                    return FileVisitResult.SKIP_SUBTREE
-                }
-                if (dir != rootPath && name == "build") {
-                    toDelete.add(dir.toFile())
-                    return FileVisitResult.SKIP_SUBTREE
-                }
-                return FileVisitResult.CONTINUE
+    private val scripts = listOf("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
+
+    private fun isProjectBuild(root: Path, dir: Path): Boolean =
+        dir.fileName.toString() == "build" &&
+            root.relativize(dir).none { it.toString() == "src" } &&
+            (dir.parent == root || scripts.any { Files.isRegularFile(dir.parent.resolve(it)) })
+
+    private fun safeBuildDirs(rootDir: File, dirs: Collection<File>): Set<Path> {
+        val root = rootDir.canonicalFile.toPath()
+        val original = rootDir.absoluteFile.toPath().normalize()
+        return dirs.mapNotNull { file ->
+            val path = file.absoluteFile.toPath().normalize()
+            val candidate = if (path.startsWith(original)) root.resolve(original.relativize(path)) else path
+            // Reject symlink aliases, including links to unrelated directories within this workspace.
+            candidate.takeIf {
+                it != root && it.startsWith(root) && root.relativize(it).none { part -> part.toString() == "src" } &&
+                    it.toFile().canonicalFile.toPath() == it
             }
-        })
-        for (dir in toDelete) {
-            dir.deleteRecursively()
+        }.toSet()
+    }
+
+    internal fun deleteBuildDirectories(rootDir: File, buildDirs: Collection<File> = emptyList()) {
+        val root = rootDir.canonicalFile.toPath()
+        if (!Files.isDirectory(root)) return
+        val targets = safeBuildDirs(rootDir, buildDirs).toMutableSet()
+        if (buildDirs.isEmpty()) {
+            Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (dir == root) return FileVisitResult.CONTINUE
+                    val name = dir.fileName.toString()
+                    if (name in ALWAYS_SKIPPED_DIRS || name == ".gradle" || name == "src") {
+                        return FileVisitResult.SKIP_SUBTREE
+                    }
+                    if (!isProjectBuild(root, dir)) return FileVisitResult.CONTINUE
+                    targets.add(dir)
+                    return FileVisitResult.SKIP_SUBTREE
+                }
+            })
+        }
+        for (target in targets) {
+            if (!Files.isDirectory(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
+            // walkFileTree does not follow links embedded in build outputs.
+            Files.walkFileTree(target, object : SimpleFileVisitor<Path>() {
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    Files.delete(file)
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun postVisitDirectory(dir: Path, exc: java.io.IOException?): FileVisitResult {
+                    if (exc != null) throw exc
+                    Files.delete(dir)
+                    return FileVisitResult.CONTINUE
+                }
+            })
         }
     }
 
@@ -962,7 +1016,7 @@ internal object RewindMatrixAndCleanupSupport {
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
                 val rel = rootPath.relativize(file).toString().replace(File.separatorChar, '/')
-                if (!isUnderBuildDir(rel)) return FileVisitResult.CONTINUE
+                if (!isUnderBuildDir(rootPath, file)) return FileVisitResult.CONTINUE
                 if (RewindArtifactAuditor.isExcludedArtifactPath(rel, includeTestReports = false)) {
                     return FileVisitResult.CONTINUE
                 }
@@ -1000,7 +1054,7 @@ internal object RewindMatrixAndCleanupSupport {
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
                 val rel = rootPath.relativize(file).toString().replace(File.separatorChar, '/')
-                if (!isUnderBuildDir(rel)) return FileVisitResult.CONTINUE
+                if (!isUnderBuildDir(rootPath, file)) return FileVisitResult.CONTINUE
                 if (RewindArtifactAuditor.isExcludedArtifactPath(rel, includeTestReports = false)) {
                     return FileVisitResult.CONTINUE
                 }
@@ -1015,11 +1069,13 @@ internal object RewindMatrixAndCleanupSupport {
     internal fun copyWorkspace(
         srcDir: File,
         destDir: File,
-        excludeBuildAndGradle: Boolean
+        excludeBuildAndGradle: Boolean,
+        excludedBuildDirs: Collection<File> = emptyList()
     ) {
         destDir.deleteRecursively()
         destDir.mkdirs()
         val srcRoot = srcDir.canonicalFile.toPath().normalize()
+        val excluded = safeBuildDirs(srcDir, excludedBuildDirs)
         val dstRoot = destDir.canonicalFile.toPath().normalize()
         Files.walkFileTree(srcRoot, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
@@ -1028,7 +1084,7 @@ internal object RewindMatrixAndCleanupSupport {
                     if (name in ALWAYS_SKIPPED_DIRS) {
                         return FileVisitResult.SKIP_SUBTREE
                     }
-                    if (excludeBuildAndGradle && (name == ".gradle" || name == "build")) {
+                    if (excludeBuildAndGradle && (name == ".gradle" || dir in excluded || isProjectBuild(srcRoot, dir))) {
                         return FileVisitResult.SKIP_SUBTREE
                     }
                 }
@@ -1068,7 +1124,6 @@ internal object RewindMatrixAndCleanupSupport {
         return "sha256:" + String(hexChars)
     }
 
-    private fun isUnderBuildDir(relPath: String): Boolean {
-        return relPath.startsWith("build/") || relPath.contains("/build/")
-    }
+    private fun isUnderBuildDir(root: Path, file: Path): Boolean =
+        generateSequence(file.parent) { it.parent }.takeWhile { it != root }.any { isProjectBuild(root, it) }
 }

@@ -195,13 +195,29 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn should_skip_copy_entry(name: &str) -> bool {
-    matches!(name, ".git" | ".gradle" | "build" | "target") || name.starts_with(".rewind")
+pub(crate) fn is_project_dir(root: &Path, dir: &Path) -> bool {
+    if dir == root {
+        return true;
+    }
+    dir.strip_prefix(root)
+        .is_ok_and(|rel| !rel.iter().any(|part| part == "src"))
+        && ["build.gradle", "build.gradle.kts", "pom.xml", "Cargo.toml"]
+            .iter()
+            .any(|script| dir.join(script).is_file())
+}
+
+pub(crate) fn should_skip_copy_entry(root: &Path, path: &Path, is_dir: bool) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    (is_dir
+        && matches!(name.as_ref(), "build" | "target")
+        && path.parent().is_some_and(|dir| is_project_dir(root, dir)))
+        || matches!(name.as_ref(), ".git" | ".gradle")
+        || name.starts_with(".rewind")
 }
 
 /// Recursively copy a project directory for isolated build execution.
 ///
-/// Skips `.git`, `.gradle`, `build`, `target`, and `.rewind*` directories/files,
+/// Skips project outputs and `.git`, `.gradle` and `.rewind*` entries,
 /// and preserves file permissions (including the executable bit on `gradlew`).
 pub fn copy_project_for_build(src: &Path, dst: &Path) -> Result<()> {
     if !src.is_dir() {
@@ -210,10 +226,11 @@ pub fn copy_project_for_build(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)
         .with_context(|| format!("failed to create destination '{}'", dst.display()))?;
 
-    copy_dir_filtered(src, dst, dst)
+    let root = src.canonicalize()?;
+    copy_dir_filtered(&root, dst, &dst.canonicalize()?, &root)
 }
 
-fn copy_dir_filtered(src_dir: &Path, dst_dir: &Path, dst_root: &Path) -> Result<()> {
+fn copy_dir_filtered(src_dir: &Path, dst_dir: &Path, dst_root: &Path, root: &Path) -> Result<()> {
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(src_dir)
         .with_context(|| format!("failed to read directory '{}'", src_dir.display()))?
         .collect::<std::io::Result<Vec<_>>>()
@@ -223,24 +240,21 @@ fn copy_dir_filtered(src_dir: &Path, dst_dir: &Path, dst_root: &Path) -> Result<
     for entry in entries {
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy();
-        if should_skip_copy_entry(&name) {
-            continue;
-        }
         let src_path = entry.path();
-        if src_path == dst_root {
-            continue;
-        }
         let dst_path = dst_dir.join(&file_name);
         let file_type = entry
             .file_type()
             .with_context(|| format!("failed to stat '{}'", src_path.display()))?;
 
+        if src_path == dst_root || should_skip_copy_entry(root, &src_path, file_type.is_dir()) {
+            continue;
+        }
         if file_type.is_dir() {
             fs::create_dir_all(&dst_path)
                 .with_context(|| format!("failed to create directory '{}'", dst_path.display()))?;
-            copy_dir_filtered(&src_path, &dst_path, dst_root)?;
+            copy_dir_filtered(&src_path, &dst_path, dst_root, root)?;
         } else if file_type.is_symlink() {
-            copy_symlink_entry(&src_path, &dst_path)?;
+            copy_symlink_entry(&src_path, &dst_path, root)?;
         } else if file_type.is_file() {
             copy_regular_file_preserving_mode(&src_path, &dst_path, &name)?;
         }
@@ -273,11 +287,24 @@ fn copy_regular_file_preserving_mode(src: &Path, dst: &Path, file_name: &str) ->
     Ok(())
 }
 
-fn copy_symlink_entry(src: &Path, dst: &Path) -> Result<()> {
+fn copy_symlink_entry(src: &Path, dst: &Path, root: &Path) -> Result<()> {
+    let resolved = src
+        .canonicalize()
+        .with_context(|| format!("cannot resolve symlink '{}'", src.display()))?;
+    if !resolved.starts_with(root) {
+        bail!("symlink '{}' escapes workspace", src.display());
+    }
+    #[cfg(unix)]
     let target = fs::read_link(src)
         .with_context(|| format!("failed to read symlink '{}'", src.display()))?;
     #[cfg(unix)]
     {
+        let target = if target.is_absolute() {
+            let depth = src.strip_prefix(root)?.components().count() - 1;
+            PathBuf::from("../".repeat(depth)).join(resolved.strip_prefix(root)?)
+        } else {
+            target
+        };
         std::os::unix::fs::symlink(&target, dst).with_context(|| {
             format!(
                 "failed to recreate symlink '{}' -> '{}'",
@@ -290,7 +317,10 @@ fn copy_symlink_entry(src: &Path, dst: &Path) -> Result<()> {
     {
         if src.is_dir() {
             fs::create_dir_all(dst)?;
-            copy_dir_filtered(src, dst, dst)?;
+            if src.starts_with(&resolved) {
+                bail!("recursive directory link '{}'", src.display());
+            }
+            copy_dir_filtered(&resolved, dst, dst, root)?;
         } else if src.is_file() {
             fs::copy(src, dst)?;
         }
@@ -366,6 +396,7 @@ fn build_cache_init_script(cache_dir: &Path) -> String {
         .replace('"', "\\\"");
     format!(
         "gradle.settingsEvaluated {{ settings ->\n\
+         \tsettings.buildCache.remote?.enabled = false\n\
          \tsettings.buildCache {{\n\
          \t\tlocal {{\n\
          \t\t\tdirectory = new File(\"{escaped}\")\n\
@@ -402,7 +433,12 @@ fn is_build_output_rel_path(rel: &Path) -> bool {
     if matches!(after_build[0].as_str(), "tmp" | "kotlin") {
         return false;
     }
-    if after_build.len() >= 2 && after_build[0] == "reports" && after_build[1] == "rewind" {
+    if comps[..build_idx]
+        .iter()
+        .any(|c| c == "src" || c == "buildSrc")
+        || after_build[0] == "reports"
+        || (after_build[0] == "test-results" && rel.extension().is_some_and(|ext| ext == "xml"))
+    {
         return false;
     }
     !comps
@@ -448,6 +484,21 @@ pub(crate) fn collect_output_paths(
         scan_build_outputs(dir_b, &mut paths)?;
     }
     Ok(paths.into_iter().collect())
+}
+
+impl OutputComparisonSummary {
+    fn relocation_counts(&self) -> (usize, usize) {
+        let different = self.diffs.iter().filter(|d| !d.identical);
+        let timestamps = different
+            .clone()
+            .filter(|d| {
+                d.report
+                    .as_ref()
+                    .is_some_and(|r| r.kind == ArtifactDiffKind::TimestampOnly)
+            })
+            .count();
+        (different.count() - timestamps, timestamps)
+    }
 }
 
 /// Compare outputs between `dir_a` and `dir_b` using `artifact_diff::diff_artifacts`.
@@ -713,18 +764,23 @@ where
         });
     }
 
-    let cmp = compare_build_outputs(&dir_b, &dir_b_clean, &cfg.output_paths, cfg.max_diff_entries)?;
-    let relocatable = cmp.all_identical;
-    let mismatched = cmp.diffs.iter().filter(|d| !d.identical).count();
+    let cmp = compare_build_outputs(
+        &dir_b,
+        &dir_b_clean,
+        &cfg.output_paths,
+        cfg.max_diff_entries,
+    )?;
+    let (mismatched, timestamps) = cmp.relocation_counts();
+    let relocatable = mismatched == 0;
     let summary = if relocatable {
         if from_cache_observed {
             format!(
-                "Build cache is relocatable across distinct workspace paths ({} output(s) byte-identical, FROM-CACHE observed).",
+                "Build cache is relocatable across distinct workspace paths ({} output(s) checked, {timestamps} timestamp-only, FROM-CACHE observed).",
                 cmp.diffs.len()
             )
         } else {
             format!(
-                "Outputs match clean build ({} output(s) byte-identical), but no FROM-CACHE hit was observed in dirB.",
+                "Outputs match clean build ({} output(s) checked, {timestamps} timestamp-only), but no FROM-CACHE hit was observed in dirB.",
                 cmp.diffs.len()
             )
         }
@@ -754,8 +810,49 @@ where
 }
 
 fn report_from_vm_matrix(
-    matrix: crate::build_snapshot::VmMatrixRelocatabilityReport,
+    mut matrix: crate::build_snapshot::VmMatrixRelocatabilityReport,
+    default_outputs: bool,
 ) -> AuditRelocatabilityReport {
+    // The matrix runner reports raw byte comparisons. Apply the same policy as local audits.
+    let original_count = matrix.diffs.len();
+    if default_outputs {
+        matrix
+            .diffs
+            .retain(|d| is_build_output_rel_path(Path::new(&d.artifact_path)));
+    }
+    let timestamps = matrix
+        .diffs
+        .iter()
+        .filter(|d| {
+            d.diff_report
+                .as_ref()
+                .is_some_and(|r| r.kind == ArtifactDiffKind::TimestampOnly)
+        })
+        .count();
+    if original_count != matrix.diffs.len() || timestamps > 0 {
+        let failures = matrix.diffs.iter().filter(|d| !d.identical).count() - timestamps;
+        let collisions = matrix.case_sensitivity_collisions.len();
+        matrix.relocatable = failures == 0 && collisions == 0;
+        matrix.summary = format!("VM relocation audit found {failures} differing outputs, {timestamps} timestamp-only differences and {collisions} case collisions.");
+        let categories: BTreeSet<_> = matrix
+            .diffs
+            .iter()
+            .filter_map(|d| d.diff_report.as_ref())
+            .flat_map(|r| r.categories.iter().copied())
+            .collect();
+        matrix.categories.retain(|cat| categories.contains(cat));
+        matrix.embedded_absolute_path = categories.contains(&DiffCategory::EmbeddedAbsolutePath);
+        matrix.remediations = matrix
+            .categories
+            .iter()
+            .map(|&cat| remediation_for_category(cat).to_owned())
+            .collect();
+        if collisions > 0 {
+            matrix
+                .remediations
+                .push("Resolve case-sensitive path collisions.".to_owned());
+        }
+    }
     let dir_a = matrix
         .cells
         .first()
@@ -786,8 +883,8 @@ fn report_from_vm_matrix(
             };
             let status = if d.identical {
                 "identical".to_string()
-            } else if d.diff_report.is_some() {
-                "differs".to_string()
+            } else if let Some(report) = &d.diff_report {
+                report.kind.to_string()
             } else {
                 "missing_in_one".to_string()
             };
@@ -832,7 +929,7 @@ pub fn audit_relocatability(cfg: &AuditRelocatabilityConfig) -> Result<AuditRelo
             &crate::jdk_toolchain::default_toolchains_root(),
             cfg.max_diff_entries,
         )?;
-        return Ok(report_from_vm_matrix(matrix));
+        return Ok(report_from_vm_matrix(matrix, cfg.output_paths.is_empty()));
     }
     audit_relocatability_with_runner(cfg, run_gradlew_command)
 }
@@ -864,7 +961,7 @@ where
             cfg.max_diff_entries,
             |_cell, inv| runner(inv),
         )?;
-        return Ok(report_from_vm_matrix(matrix));
+        return Ok(report_from_vm_matrix(matrix, cfg.output_paths.is_empty()));
     }
 
     let temp = TempDirGuard::new("audit-reloc")?;
@@ -910,10 +1007,11 @@ where
     }
 
     let cmp = compare_build_outputs(&dir_a, &dir_b, &cfg.output_paths, cfg.max_diff_entries)?;
-    let mismatched = cmp.diffs.iter().filter(|d| !d.identical).count();
-    let summary = if cmp.all_identical {
+    let (mismatched, timestamps) = cmp.relocation_counts();
+    let relocatable = mismatched == 0;
+    let summary = if relocatable {
         format!(
-            "Dual-path relocatability audit passed ({} output(s) identical across short and long paths).",
+            "Dual-path relocatability audit passed ({} output(s) checked, {timestamps} timestamp-only).",
             cmp.diffs.len()
         )
     } else {
@@ -925,7 +1023,7 @@ where
     };
 
     Ok(AuditRelocatabilityReport {
-        relocatable: cmp.all_identical,
+        relocatable,
         embedded_absolute_path: cmp.embedded_absolute_path,
         dir_a: dir_a.to_string_lossy().into_owned(),
         dir_b: dir_b.to_string_lossy().into_owned(),
@@ -1320,5 +1418,110 @@ mod tests {
             .expect("expected vm_matrix_report");
         assert_eq!(matrix.cells.len(), 3);
         assert_eq!(report.summary, matrix.summary);
+    }
+
+    #[test]
+    fn copy_keeps_source_packages() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        for file in [
+            "src/main/java/com/acme/build/Foo.java",
+            "src/main/kotlin/com/acme/target/Foo.kt",
+            "src/main/java/com/acme/build.gradle",
+            "docs/build/index",
+            "lib/build.gradle.kts",
+            "lib/build/out",
+            "lib/target/out",
+        ] {
+            let path = src.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        copy_project_for_build(src.path(), dst.path()).unwrap();
+        for file in [
+            "src/main/java/com/acme/build/Foo.java",
+            "src/main/kotlin/com/acme/target/Foo.kt",
+            "docs/build/index",
+        ] {
+            assert!(dst.path().join(file).is_file());
+        }
+        assert!(!dst.path().join("lib/build").exists());
+        assert!(!dst.path().join("lib/target").exists());
+        assert!(build_cache_init_script(dst.path()).contains("remote?.enabled = false"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_links_resolve_inside_copy_only() {
+        use std::os::unix::fs::symlink;
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        fs::create_dir(src.path().join("sub")).unwrap();
+        fs::write(src.path().join("data"), "old").unwrap();
+        symlink("../data", src.path().join("sub/link")).unwrap();
+        copy_project_for_build(src.path(), dst.path()).unwrap();
+        fs::write(dst.path().join("data"), "new").unwrap();
+        assert_eq!(
+            fs::read_to_string(dst.path().join("sub/link")).unwrap(),
+            "new"
+        );
+        for target in ["..", "missing"] {
+            symlink(target, src.path().join("bad")).unwrap();
+            assert!(copy_symlink_entry(
+                &src.path().join("bad"),
+                &dst.path().join("bad"),
+                src.path()
+            )
+            .is_err());
+            fs::remove_file(src.path().join("bad")).unwrap();
+        }
+    }
+
+    #[test]
+    fn default_relocation_ignores_reports_and_tracks_zip_times() {
+        for path in [
+            "build/test-results/test.xml",
+            "lib/build/test-results/test/a.xml",
+            "build/reports/a.txt",
+            "buildSrc/build/libs/x.jar",
+            "src/com/build/X.java",
+        ] {
+            assert!(!is_build_output_rel_path(Path::new(path)));
+        }
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        for (dir, time) in [(a.path(), 1), (b.path(), 2)] {
+            fs::create_dir(dir.join("build")).unwrap();
+            fs::write(
+                dir.join("build/a.jar"),
+                build_test_stored_zip(&[("x", b"x", 0, time, 33)]),
+            )
+            .unwrap();
+        }
+        let cmp = compare_build_outputs(a.path(), b.path(), &[], 10).unwrap();
+        assert!(!cmp.all_identical);
+        assert_eq!(cmp.relocation_counts(), (0, 1));
+        assert_eq!(cmp.diffs[0].status, "timestamp_only");
+        let report = report_from_vm_matrix(
+            crate::build_snapshot::VmMatrixRelocatabilityReport {
+                relocatable: false,
+                embedded_absolute_path: false,
+                case_sensitivity_collisions: vec![],
+                cells: vec![],
+                diffs: vec![crate::build_snapshot::MatrixArtifactPairDiff {
+                    cell_a: "a".into(),
+                    cell_b: "b".into(),
+                    artifact_path: "build/a.jar".into(),
+                    identical: false,
+                    diff_report: cmp.diffs[0].report.clone(),
+                }],
+                categories: cmp.categories,
+                remediations: cmp.remediations,
+                summary: String::new(),
+            },
+            true,
+        );
+        assert!(report.relocatable);
+        assert_eq!(report.diffs[0].status, "timestamp_only");
     }
 }

@@ -436,6 +436,7 @@ mod tests {
 
     struct MockParallelCollisionBackend {
         lock_file: PathBuf,
+        collided: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl WorkerAdapter for MockParallelCollisionBackend {
@@ -456,10 +457,21 @@ mod tests {
                         let _guard = LockCleanup {
                             path: &self.lock_file,
                         };
-                        std::thread::sleep(Duration::from_millis(120));
+                        self.collided
+                            .store(false, std::sync::atomic::Ordering::Release);
+                        let deadline = std::time::Instant::now() + Duration::from_millis(450);
+                        while std::time::Instant::now() < deadline
+                            && !self.collided.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
                         true
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        self.collided
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        false
+                    }
                     Err(e) => return Err(e.into()),
                 }
             } else {
@@ -554,6 +566,7 @@ mod tests {
                 perturbations: args.perturbations.to_config(),
                 adapter: Box::new(MockParallelCollisionBackend {
                     lock_file: self.lock_file.clone(),
+                    collided: std::sync::Arc::clone(&self.collided),
                 }),
             })
         }
@@ -601,7 +614,10 @@ mod tests {
             ],
         };
 
-        let backend = MockParallelCollisionBackend { lock_file };
+        let backend = MockParallelCollisionBackend {
+            lock_file,
+            collided: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
         let exec = execute_bisect_parallel_with_backend(&args, &backend).unwrap();
 
         assert_eq!(exec.report.status, "found_pair");

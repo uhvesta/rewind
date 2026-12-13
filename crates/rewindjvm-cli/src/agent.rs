@@ -1,4 +1,8 @@
 use anyhow::{bail, Context, Result};
+use rewind_core::gradle::{
+    extract_forwarded_gradle_properties, probe_gradle_task, resolve_gradle_test_task,
+    GradleTaskProbeMetadata,
+};
 use rewind_core::hash::sha256_hex;
 use rewind_core::jdk_toolchain::{
     default_toolchains_root, resolve_java_executable_from_cache, validate_jdk_version, JdkArch,
@@ -19,6 +23,8 @@ pub struct DiscoveredJvmEnv {
     pub classpath_entries: Vec<PathBuf>,
     pub classpath_string: String,
     pub work_dir: PathBuf,
+    pub jvm_args: Vec<String>,
+    pub environment: Vec<(String, String)>,
 }
 
 pub fn find_java_executable() -> Result<PathBuf> {
@@ -43,6 +49,11 @@ pub fn find_java_executable() -> Result<PathBuf> {
 }
 
 pub fn query_java_version(java_exe: &Path) -> Result<String> {
+    if let Some(home) = java_exe.parent().and_then(Path::parent) {
+        if let Some(version) = rewind_core::capsule::release_version(home) {
+            return Ok(version);
+        }
+    }
     let out = Command::new(java_exe)
         .arg("-version")
         .output()
@@ -330,6 +341,68 @@ pub fn resolve_classpath_with_gradle_task(
     work_dir: &Path,
     gradle_task: Option<&str>,
 ) -> (Vec<PathBuf>, String) {
+    let (entries, cp, _) = resolve_launch(cli_cp, agent_jar, work_dir, gradle_task, &[]);
+    (entries, cp)
+}
+
+pub(crate) fn resolve_launch(
+    cli_cp: Option<&str>,
+    agent_jar: &Path,
+    root: &Path,
+    task: Option<&str>,
+    args: &[String],
+) -> (Vec<PathBuf>, String, GradleTaskProbeMetadata) {
+    let explicit_cp = cli_cp.is_some() || env::var("CLASSPATH").is_ok_and(|s| !s.trim().is_empty());
+    let task = task.map(str::trim).filter(|t| !t.is_empty());
+    let mut meta = GradleTaskProbeMetadata::default();
+    let mut selected = task.map(str::to_owned);
+    if task.is_some()
+        || (!explicit_cp
+            && ["gradlew", "gradlew.bat", "build.gradle", "build.gradle.kts"]
+                .iter()
+                .any(|f| root.join(f).is_file()))
+    {
+        let info = resolve_gradle_test_task(root, task);
+        let props = extract_forwarded_gradle_properties(args);
+        if let Ok(probe) = probe_gradle_task(root, &info, &props) {
+            selected = Some(info.task_path);
+            meta = probe;
+        }
+    }
+    let (entries, cp) = if meta.classpath.is_empty() || cli_cp.is_some() {
+        heuristic_classpath(cli_cp, agent_jar, root, task)
+    } else {
+        let mut entries = meta.classpath.clone();
+        for dir in &meta.test_classes_dirs {
+            if !entries.contains(dir) {
+                entries.push(dir.clone());
+            }
+        }
+        finalize_classpath_entries(entries, agent_jar)
+    };
+    for (k, v) in &meta.system_properties {
+        let prefix = format!("-D{k}=");
+        if !meta.jvm_args.iter().any(|a| a.starts_with(&prefix)) {
+            meta.jvm_args.push(format!("{prefix}{v}"));
+        }
+    }
+    if let Some(task) = selected {
+        meta.jvm_args.push(format!("-Drewind.gradleTask={task}"));
+    }
+    for arg in args {
+        if !arg.starts_with("-P") && !meta.jvm_args.contains(arg) {
+            meta.jvm_args.push(arg.clone());
+        }
+    }
+    (entries, cp, meta)
+}
+
+fn heuristic_classpath(
+    cli_cp: Option<&str>,
+    agent_jar: &Path,
+    work_dir: &Path,
+    gradle_task: Option<&str>,
+) -> (Vec<PathBuf>, String) {
     let raw_cp = cli_cp
         .map(str::to_string)
         .or_else(|| env::var("CLASSPATH").ok().filter(|s| !s.trim().is_empty()));
@@ -409,18 +482,28 @@ pub fn resolve_cached_java_executable(
     resolve_cached_java_in_root(&root, jdk_vendor, jdk_version)
 }
 
-fn discover_jvm_env_with_java(
+pub(crate) fn discover_launch(
     cli_cp: Option<&str>,
     cli_agent_jar: Option<&Path>,
-    java_exe: PathBuf,
+    jdk_vendor: Option<JdkVendor>,
+    jdk_version: Option<u16>,
     gradle_task: Option<&str>,
+    args: &[String],
 ) -> Result<DiscoveredJvmEnv> {
-    let work_dir = env::current_dir().context("failed to determine current working directory")?;
+    let root = env::current_dir().context("failed to determine current working directory")?;
+    let agent_jar = find_agent_jar(cli_agent_jar, &root)?;
+    let (classpath_entries, classpath_string, meta) =
+        resolve_launch(cli_cp, &agent_jar, &root, gradle_task, args);
+    let java_exe = if jdk_vendor.is_some() || jdk_version.is_some() {
+        resolve_cached_java_executable(jdk_vendor, jdk_version)?
+    } else {
+        meta.java_executable
+            .filter(|p| p.is_file())
+            .map(Ok)
+            .unwrap_or_else(find_java_executable)?
+    };
     let java_version = query_java_version(&java_exe)?;
-    let agent_jar = find_agent_jar(cli_agent_jar, &work_dir)?;
-    let (classpath_entries, classpath_string) =
-        resolve_classpath_with_gradle_task(cli_cp, &agent_jar, &work_dir, gradle_task);
-
+    let work_dir = meta.working_dir.unwrap_or(root);
     Ok(DiscoveredJvmEnv {
         java_exe,
         java_version,
@@ -428,6 +511,8 @@ fn discover_jvm_env_with_java(
         classpath_entries,
         classpath_string,
         work_dir,
+        jvm_args: meta.jvm_args,
+        environment: meta.environment.into_iter().collect(),
     })
 }
 
@@ -435,8 +520,7 @@ pub fn discover_jvm_env(
     cli_cp: Option<&str>,
     cli_agent_jar: Option<&Path>,
 ) -> Result<DiscoveredJvmEnv> {
-    let java_exe = find_java_executable()?;
-    discover_jvm_env_with_java(cli_cp, cli_agent_jar, java_exe, None)
+    discover_launch(cli_cp, cli_agent_jar, None, None, None, &[])
 }
 
 /// Discover the JVM environment, optionally selecting a cached hermetic JDK toolchain.
@@ -466,12 +550,14 @@ pub fn discover_jvm_env_with_toolchain_and_gradle_task(
     jdk_version: Option<u16>,
     gradle_task: Option<&str>,
 ) -> Result<DiscoveredJvmEnv> {
-    let java_exe = if jdk_vendor.is_none() && jdk_version.is_none() {
-        find_java_executable()?
-    } else {
-        resolve_cached_java_executable(jdk_vendor, jdk_version)?
-    };
-    discover_jvm_env_with_java(cli_cp, cli_agent_jar, java_exe, gradle_task)
+    discover_launch(
+        cli_cp,
+        cli_agent_jar,
+        jdk_vendor,
+        jdk_version,
+        gradle_task,
+        &[],
+    )
 }
 
 fn fs_canon(path: &Path) -> PathBuf {
@@ -928,5 +1014,62 @@ pub(crate) mod tests {
         );
         assert_eq!(task_entries[0], sub_it);
         assert_eq!(task_entries[1], sub_main);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gradle_probe_caches_by_build_and_properties() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestTempDir::new("probe");
+        let root = dir.path();
+        fs::create_dir(root.join("sub")).unwrap();
+        let wrapper = root.join("gradlew");
+        fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+echo invoked >> count
+echo 'REWIND_TEST_CLASSES_DIRS=/classes'
+echo 'REWIND_TEST_CLASSPATH=/classes:/lib.jar'
+echo 'REWIND_TEST_JVM_ARGS_JSON=["-ea"]'
+echo 'REWIND_TEST_SYSPROPS_JSON={"foo":"a=b"}'
+echo 'REWIND_TEST_ENV_JSON={"X":"value"}'
+echo 'REWIND_TEST_WORKING_DIR=/work'
+echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let run = |prop: &str| {
+            resolve_launch(
+                None,
+                Path::new("/agent.jar"),
+                root,
+                Some(":sub:test"),
+                &[prop.to_owned()],
+            )
+        };
+        let (entries, _, meta) = run("-Px=1");
+        assert!(entries.contains(&PathBuf::from("/lib.jar")));
+        assert_eq!(meta.environment["X"], "value");
+        assert!(meta.jvm_args.contains(&"-Dfoo=a=b".into()));
+        assert_eq!(meta.java_executable.unwrap(), Path::new("/jdk/bin/java"));
+        run("-Px=1");
+        assert_eq!(
+            fs::read_to_string(root.join("count"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        fs::write(root.join("sub/build.gradle.kts"), "changed").unwrap();
+        run("-Px=1");
+        run("-Px=2");
+        assert_eq!(
+            fs::read_to_string(root.join("count"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
     }
 }

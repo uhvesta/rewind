@@ -3870,6 +3870,127 @@ fn escape_groovy_single_quoted(s: &str) -> String {
     out
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GradleTaskProbeMetadata {
+    pub test_classes_dirs: Vec<PathBuf>,
+    pub classpath: Vec<PathBuf>,
+    pub working_dir: Option<PathBuf>,
+    pub jvm_args: Vec<String>,
+    pub system_properties: BTreeMap<String, String>,
+    pub environment: BTreeMap<String, String>,
+    pub java_executable: Option<PathBuf>,
+}
+
+pub fn parse_gradle_task_probe(output: &str) -> Result<GradleTaskProbeMetadata> {
+    let mut data = GradleTaskProbeMetadata::default();
+    for line in output.lines() {
+        let Some((key, value)) = line.trim_start().split_once('=') else {
+            continue;
+        };
+        let paths = || {
+            std::env::split_paths(value)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        };
+        match key {
+            "REWIND_TEST_CLASSES_DIRS" => data.test_classes_dirs = paths(),
+            "REWIND_TEST_CLASSPATH" => data.classpath = paths(),
+            "REWIND_TEST_WORKING_DIR" if !value.is_empty() => data.working_dir = Some(value.into()),
+            "REWIND_TEST_JAVA_EXE" if !value.is_empty() => {
+                data.java_executable = Some(value.into())
+            }
+            "REWIND_TEST_JVM_ARGS_JSON" => data.jvm_args = serde_json::from_str(value)?,
+            "REWIND_TEST_SYSPROPS_JSON" => data.system_properties = serde_json::from_str(value)?,
+            "REWIND_TEST_ENV_JSON" => data.environment = serde_json::from_str(value)?,
+            _ => {}
+        }
+    }
+    if data.classpath.is_empty() {
+        bail!("Gradle returned no Test classpath");
+    }
+    Ok(data)
+}
+
+/// Cache only task-specific environment overrides, never the inherited process environment.
+pub fn probe_gradle_task(
+    root: &Path,
+    task: &GradleTestTaskInfo,
+    props: &GradleForwardedProperties,
+) -> Result<GradleTaskProbeMetadata> {
+    use std::io::Write;
+    let root = root.canonicalize()?;
+    let wrapper = resolve_gradlew(&root)?;
+    let mut files = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(&root).into_iter().filter_entry(|e| {
+        e.depth() == 0
+            || !matches!(
+                e.file_name().to_str(),
+                Some(
+                    "build" | "target" | ".git" | ".gradle" | ".rewind-rt" | "node_modules" | "src"
+                )
+            )
+    }) {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy();
+        if name.starts_with("settings.gradle")
+            || name.starts_with("build.gradle")
+            || name == "gradle.properties"
+            || entry.path().ends_with("gradle/libs.versions.toml")
+            || entry.path() == wrapper
+        {
+            let meta = entry.metadata()?;
+            files.insert(entry.path().to_owned(), (meta.len(), meta.modified()?));
+        }
+    }
+    let script = build_gradle_classpath_probe_init_script(task, props);
+    let key = crate::hash::sha256_hex(&serde_json::to_vec(&(
+        &task.task_path,
+        props,
+        files,
+        &script,
+    ))?);
+    let cache = root.join(".rewind-rt/cache/classpath");
+    let dest = cache.join(format!("{key}.json"));
+    if let Ok(bytes) = fs::read(&dest) {
+        if let Ok(data) = serde_json::from_slice::<GradleTaskProbeMetadata>(&bytes) {
+            if !data.classpath.is_empty() {
+                return Ok(data);
+            }
+        }
+    }
+    fs::create_dir_all(&cache)?;
+    let id = CLONE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = cache.join(format!("{key}.{}.{id}.gradle", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let result = (|| -> Result<_> {
+        options.open(&tmp)?.write_all(script.as_bytes())?;
+        let output = Command::new(wrapper)
+            .current_dir(&root)
+            .args([
+                "--quiet",
+                "--console=plain",
+                "--no-configuration-cache",
+                "--init-script",
+            ])
+            .arg(&tmp)
+            .args(props.to_gradle_cli_args())
+            .arg("help")
+            .output()?;
+        if !output.status.success() {
+            bail!("Gradle probe exited with {}", output.status);
+        }
+        let data = parse_gradle_task_probe(&String::from_utf8(output.stdout)?)?;
+        fs::write(&tmp, serde_json::to_vec(&data)?)?;
+        fs::rename(&tmp, &dest)?;
+        Ok(data)
+    })();
+    let _ = fs::remove_file(tmp);
+    result
+}
+
 /// Generate a Gradle init script that configures the target `Test` task (`task`), forwards
 /// `forwarded.to_test_jvm_args()` into its `systemProperties` / `jvmArgs`, and prints the
 /// task's resolved `testClassesDirs` and `classpath`.
@@ -3911,11 +4032,16 @@ pub fn build_gradle_classpath_probe_init_script(
 
     format!(
         "gradle.projectsEvaluated {{\n\
-         \x20   allprojects {{ proj ->\n\
+         \x20   gradle.rootProject.allprojects {{ proj ->\n\
          \x20       proj.tasks.withType(org.gradle.api.tasks.testing.Test).matching {{ t ->\n\
          \x20           {matcher}\n\
          \x20       }}.all {{ t ->\n\
          {prop_lines}\
+         \x20           println(\"REWIND_TEST_WORKING_DIR=\" + t.workingDir.absolutePath)\n\
+         \x20           println(\"REWIND_TEST_JVM_ARGS_JSON=\" + groovy.json.JsonOutput.toJson(t.allJvmArgs))\n\
+         \x20           println(\"REWIND_TEST_SYSPROPS_JSON=\" + groovy.json.JsonOutput.toJson(t.systemProperties.collectEntries {{ k,v -> [(k):String.valueOf(v)] }}))\n\
+         \x20           println(\"REWIND_TEST_ENV_JSON=\" + groovy.json.JsonOutput.toJson(t.environment.findAll {{ k,v -> System.getenv(k) != String.valueOf(v) }}.collectEntries {{ k,v -> [(k):String.valueOf(v)] }}))\n\
+         \x20           println(\"REWIND_TEST_JAVA_EXE=\" + (t.javaLauncher.getOrNull()?.executablePath?.asFile?.absolutePath ?: t.executable ?: ''))\n\
          \x20           println(\"REWIND_TEST_CLASSES_DIRS=\" + t.testClassesDirs.files.collect {{ it.absolutePath }}.join(File.pathSeparator))\n\
          \x20           println(\"REWIND_TEST_CLASSPATH=\" + t.classpath.files.collect {{ it.absolutePath }}.join(File.pathSeparator))\n\
          \x20       }}\n\
@@ -5776,6 +5902,25 @@ exit 0
         let auto_with_test = resolve_gradle_test_task(proj, None);
         assert_eq!(auto_with_test.task_name, "test");
         assert_eq!(auto_with_test.classes_task_name, "testClasses");
+    }
+
+    #[test]
+    fn probe_parses_json_and_rejects_partial_metadata() {
+        let text = r#"REWIND_TEST_CLASSES_DIRS=/test classes
+REWIND_TEST_CLASSPATH=/dependencies.jar
+REWIND_TEST_JVM_ARGS_JSON=["-Xmx256m","-Dkey=a b"]
+REWIND_TEST_SYSPROPS_JSON={"key":"a b"}
+REWIND_TEST_ENV_JSON={"VAR":"a=b"}
+REWIND_TEST_WORKING_DIR=/work
+REWIND_TEST_JAVA_EXE=/bin/java"#;
+        let probe = parse_gradle_task_probe(text).unwrap();
+        assert_eq!(probe.test_classes_dirs, vec![PathBuf::from("/test classes")]);
+        assert_eq!(probe.jvm_args[1], "-Dkey=a b");
+        assert_eq!(probe.system_properties["key"], "a b");
+        assert_eq!(probe.environment["VAR"], "a=b");
+        assert_eq!(probe.working_dir.unwrap(), Path::new("/work"));
+        assert!(parse_gradle_task_probe("REWIND_TEST_ENV_JSON={").is_err());
+        assert!(parse_gradle_task_probe("BUILD SUCCESSFUL").is_err());
     }
 
     #[test]

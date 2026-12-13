@@ -1,5 +1,6 @@
 load("@rules_python//python:defs.bzl", "py_library")
 load("//bazel/python:py_wheel.bzl", "rewind_py_wheel")
+load("//bazel/python:pytest.bzl", "pytest_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -27,3 +28,24 @@ rewind_py_wheel(
     summary = "Deterministic concurrency testing and replay runtime for Python",
     version = "0.1.0",
 )
+
+_WAVE1_PY_TESTS = [
+    ("test_monitor_soundness_and_epoch", "tests/test_monitor_soundness_and_epoch.py"),
+    ("test_scheduler_and_patch_soundness", "tests/test_scheduler_and_patch_soundness.py"),
+    ("test_worker_and_fork_server", "tests/test_worker_and_fork_server.py"),
+]
+
+[
+    pytest_test(
+        name = name,
+        chdir = "python",
+        data = glob(["tests/*.py"]),
+        imports = ["src"],
+        size = "medium",
+        srcs = [src],
+        deps = [
+            ":rewindpy",
+        ],
+    )
+    for name, src in _WAVE1_PY_TESTS
+]
