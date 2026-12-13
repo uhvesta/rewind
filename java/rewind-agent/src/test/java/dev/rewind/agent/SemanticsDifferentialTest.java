@@ -1,6 +1,8 @@
 package dev.rewind.agent;
 
 import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.DynamicContainer;
+import org.junit.jupiter.api.DynamicNode;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
@@ -28,6 +30,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.regex.Matcher;
@@ -155,7 +158,7 @@ public class SemanticsDifferentialTest {
     // -------------------------------------------------------------------------
 
     @TestFactory
-    List<DynamicTest> semanticsAreUnchangedByTheAgent() throws Exception {
+    List<DynamicNode> semanticsAreUnchangedByTheAgent() throws Exception {
         Map<String, String> resources = loadSemdiffResources();
         List<Fixture> fixtures = parseFixtures(resources);
         String fixtureFilter = System.getenv("SEMDIFF_FIXTURE");
@@ -182,7 +185,7 @@ public class SemanticsDifferentialTest {
         System.out.println("semdiff fixtures: " + fixtures.stream().map(f -> f.name).toList()
                 + " jdks: " + describeJdks(jdks));
 
-        List<DynamicTest> tests = new ArrayList<>();
+        List<DynamicNode> tests = new ArrayList<>();
         if (fixtures.isEmpty()) {
             tests.add(DynamicTest.dynamicTest("no fixtures", () ->
                     fail("No semdiff fixture found on the test classpath"
@@ -199,7 +202,40 @@ public class SemanticsDifferentialTest {
                 if (jdk.major < fx.minJdk) {
                     continue;
                 }
-                tests.add(DynamicTest.dynamicTest(fx.name + " jdk" + jdk.major, () -> runFixture(fx, jdk)));
+                // One container per fixture x JDK; one test per mode, so reports name fixture, JDK and mode.
+                // JUnit runs a container's children in order: "none" compiles and records the reference.
+                String id = fx.name + " jdk" + jdk.major;
+                AtomicReference<FixtureRun> ref = new AtomicReference<>();
+                List<DynamicTest> children = new ArrayList<>();
+                children.add(DynamicTest.dynamicTest(id + " none", () -> {
+                    FixtureRun run = FixtureRun.prepare(fx, jdk);
+                    ref.set(run);
+                    if (fx.modes.isEmpty()) {
+                        run.finish();
+                    }
+                }));
+                for (int i = 0; i < fx.modes.size(); i++) {
+                    String mode = fx.modes.get(i);
+                    boolean last = i == fx.modes.size() - 1;
+                    children.add(DynamicTest.dynamicTest(id + " " + mode, () -> {
+                        FixtureRun run = ref.get();
+                        if (run == null) {
+                            fail("Not run: the no-agent reference run (" + id + " none) failed");
+                        }
+                        String failure;
+                        try {
+                            failure = run.check(mode);
+                        } finally {
+                            if (last) {
+                                run.finish();
+                            }
+                        }
+                        if (failure != null) {
+                            fail("Agent changed program semantics:\n\n" + failure);
+                        }
+                    }));
+                }
+                tests.add(DynamicContainer.dynamicContainer(id, children));
             }
         }
         tests.add(DynamicTest.dynamicTest("matrix summary", () -> {
@@ -257,89 +293,142 @@ public class SemanticsDifferentialTest {
     // One fixture x JDK
     // -------------------------------------------------------------------------
 
+    /** Runs every declared mode of one fixture on one JDK and fails with all divergences (used by the self-test). */
     private static void runFixture(Fixture fx, Jdk jdk) throws Exception {
-        Path agentJar = locateAgentJar();
-        assertTrue(agentJar != null, "rewind-agent-all.jar not found (run :rewind-agent:shadowJar, or under Bazel "
-                + "depend on :rewind_agent_shadow as data)");
-        Path work = Files.createTempDirectory("semdiff-" + fx.name + "-jdk" + jdk.major + "-");
-        boolean ok = false;
+        FixtureRun run = FixtureRun.prepare(fx, jdk);
+        List<String> failures = new ArrayList<>();
         try {
-            Path src = work.resolve("src");
-            Path classes = work.resolve("classes");
-            Path hidden = work.resolve("hidden");
-            Files.createDirectories(src);
-            Files.createDirectories(classes);
-            Files.createDirectories(hidden);
-            Path srcFile = src.resolve(fx.name + ".java");
-            Files.writeString(srcFile, fx.source, StandardCharsets.UTF_8);
-            compile(jdk, classes, null, List.of(srcFile), fx.name);
-            if (!fx.hiddenSources.isEmpty()) {
-                Path hiddenSrc = work.resolve("hidden-src");
-                Files.createDirectories(hiddenSrc);
-                List<Path> files = new ArrayList<>();
-                for (Map.Entry<String, String> e : fx.hiddenSources.entrySet()) {
-                    Path f = hiddenSrc.resolve(e.getKey());
-                    Files.writeString(f, e.getValue(), StandardCharsets.UTF_8);
-                    files.add(f);
+            for (String mode : fx.modes) {
+                String failure = run.check(mode);
+                if (failure != null) {
+                    failures.add(failure);
                 }
-                compile(jdk, hidden, classes, files, fx.name + " (" + fx.hiddenDirName + ")");
             }
-            Path rewindHome = work.resolve("rewind-home");
-            Files.createDirectories(rewindHome);
+        } finally {
+            run.finish();
+        }
+        if (!failures.isEmpty()) {
+            fail("Agent changed program semantics:\n\n" + String.join("\n\n", failures));
+        }
+    }
 
-            ChildResult ref = runChild(jdk, fx, "none", work, classes, hidden, rewindHome, agentJar);
-            List<String> refLines = ref.semdiffLines();
-            if (ref.exitCode != 0 || refLines.isEmpty()) {
-                fail("Fixture " + fx.name + " is broken on JDK " + jdk.major + ": the no-agent run must exit 0 and print"
-                        + " at least one '" + LINE_PREFIX + "' line (exit=" + ref.exitCode + ", lines="
-                        + refLines.size() + ")\n" + tail(ref.combined()));
+    /** State of one fixture x JDK: compiled classes and the no-agent reference run. */
+    private static final class FixtureRun {
+        final Fixture fx;
+        final Jdk jdk;
+        final Path agentJar;
+        final Path work;
+        final Path classes;
+        final Path hidden;
+        final Path rewindHome;
+        final ChildResult ref;
+        final List<String> refLines;
+        boolean anyFailed;
+
+        private FixtureRun(Fixture fx, Jdk jdk, Path agentJar, Path work, Path classes, Path hidden, Path rewindHome,
+                           ChildResult ref) {
+            this.fx = fx;
+            this.jdk = jdk;
+            this.agentJar = agentJar;
+            this.work = work;
+            this.classes = classes;
+            this.hidden = hidden;
+            this.rewindHome = rewindHome;
+            this.ref = ref;
+            this.refLines = ref.semdiffLines();
+        }
+
+        /** Compiles the fixture (and hidden sources) with the JDK's own javac and runs it without the agent. */
+        static FixtureRun prepare(Fixture fx, Jdk jdk) throws Exception {
+            Path agentJar = locateAgentJar();
+            assertTrue(agentJar != null, "rewind-agent-all.jar not found (run :rewind-agent:shadowJar, or under "
+                    + "Bazel depend on :rewind_agent_shadow as data)");
+            Path work = Files.createTempDirectory("semdiff-" + fx.name + "-jdk" + jdk.major + "-");
+            boolean ok = false;
+            try {
+                Path src = work.resolve("src");
+                Path classes = work.resolve("classes");
+                Path hidden = work.resolve("hidden");
+                Files.createDirectories(src);
+                Files.createDirectories(classes);
+                Files.createDirectories(hidden);
+                Path srcFile = src.resolve(fx.name + ".java");
+                Files.writeString(srcFile, fx.source, StandardCharsets.UTF_8);
+                compile(jdk, classes, null, List.of(srcFile), fx.name);
+                if (!fx.hiddenSources.isEmpty()) {
+                    Path hiddenSrc = work.resolve("hidden-src");
+                    Files.createDirectories(hiddenSrc);
+                    List<Path> files = new ArrayList<>();
+                    for (Map.Entry<String, String> e : fx.hiddenSources.entrySet()) {
+                        Path f = hiddenSrc.resolve(e.getKey());
+                        Files.writeString(f, e.getValue(), StandardCharsets.UTF_8);
+                        files.add(f);
+                    }
+                    compile(jdk, hidden, classes, files, fx.name + " (" + fx.hiddenDirName + ")");
+                }
+                Path rewindHome = work.resolve("rewind-home");
+                Files.createDirectories(rewindHome);
+                ChildResult ref = runChild(jdk, fx, "none", work, classes, hidden, rewindHome, agentJar);
+                List<String> refLines = ref.semdiffLines();
+                if (ref.exitCode != 0 || refLines.isEmpty()) {
+                    fail("Fixture " + fx.name + " is broken on JDK " + jdk.major + ": the no-agent run must exit 0 and"
+                            + " print at least one '" + LINE_PREFIX + "' line (exit=" + ref.exitCode + ", lines="
+                            + refLines.size() + ")\n" + tail(ref.combined()));
+                }
+                EXERCISED_MAJORS.add(jdk.major);
+                ok = true;
+                return new FixtureRun(fx, jdk, agentJar, work, classes, hidden, rewindHome, ref);
+            } finally {
+                if (!ok) {
+                    System.out.println("semdiff work dir kept: " + work);
+                }
+            }
+        }
+
+        /** Runs one agent mode; returns null when it matches the reference, else a readable failure report. */
+        String check(String mode) throws Exception {
+            ChildResult res = runChild(jdk, fx, mode, work, classes, hidden, rewindHome, agentJar);
+            List<String> lines = res.semdiffLines();
+            List<String> problems = new ArrayList<>();
+            if (!lines.equals(refLines)) {
+                problems.add("SEMDIFF lines differ\n" + diff(refLines, lines));
+            }
+            if (mode.equals("inactive") && res.exitCode != ref.exitCode) {
+                problems.add("exit code " + res.exitCode + " != no-agent exit code " + ref.exitCode);
+            }
+            if (mode.startsWith("active")) {
+                String status = workerStatus(work.resolve("run-" + mode));
+                if (!"pass".equals(status)) {
+                    problems.add("worker status " + status + " (expected pass)");
+                }
             }
             String refCombined = ref.combined();
+            for (String bad : FORBIDDEN_IN_AGENT_MODES) {
+                if (res.combined().contains(bad) && !refCombined.contains(bad)) {
+                    problems.add("output contains '" + bad + "'");
+                }
+            }
+            boolean same = problems.isEmpty();
+            String summary = "semdiff " + fx.name + " jdk" + jdk.major + " " + mode + " " + (same ? "SAME" : "DIFF");
+            System.out.println(summary);
+            MATRIX.add(summary);
+            if (same) {
+                return null;
+            }
+            anyFailed = true;
+            return "fixture=" + fx.name + " jdk=" + jdk.major + " (" + jdk.home + ") mode=" + mode + "\n"
+                    + String.join("\n", problems) + "\n"
+                    + "expected (none): " + refLines + "\n"
+                    + "actual (" + mode + "): " + lines + "\n"
+                    + "last " + TAIL_LINES + " lines of " + mode + " output:\n" + tail(res.combined());
+        }
 
-            List<String> failures = new ArrayList<>();
-            for (String mode : fx.modes) {
-                ChildResult res = runChild(jdk, fx, mode, work, classes, hidden, rewindHome, agentJar);
-                List<String> lines = res.semdiffLines();
-                List<String> problems = new ArrayList<>();
-                if (!lines.equals(refLines)) {
-                    problems.add("SEMDIFF lines differ\n" + diff(refLines, lines));
-                }
-                if (mode.equals("inactive") && res.exitCode != ref.exitCode) {
-                    problems.add("exit code " + res.exitCode + " != no-agent exit code " + ref.exitCode);
-                }
-                if (mode.startsWith("active")) {
-                    String status = workerStatus(work.resolve("run-" + mode));
-                    if (!"pass".equals(status)) {
-                        problems.add("worker status " + status + " (expected pass)");
-                    }
-                }
-                for (String bad : FORBIDDEN_IN_AGENT_MODES) {
-                    if (res.combined().contains(bad) && !refCombined.contains(bad)) {
-                        problems.add("output contains '" + bad + "'");
-                    }
-                }
-                boolean same = problems.isEmpty();
-                String summary = "semdiff " + fx.name + " jdk" + jdk.major + " " + mode + " " + (same ? "SAME" : "DIFF");
-                System.out.println(summary);
-                MATRIX.add(summary);
-                if (!same) {
-                    failures.add("fixture=" + fx.name + " jdk=" + jdk.major + " (" + jdk.home + ") mode=" + mode + "\n"
-                            + String.join("\n", problems) + "\n"
-                            + "expected (none): " + refLines + "\n"
-                            + "actual (" + mode + "): " + lines + "\n"
-                            + "last " + TAIL_LINES + " lines of " + mode + " output:\n" + tail(res.combined()));
-                }
-            }
-            EXERCISED_MAJORS.add(jdk.major);
-            if (!failures.isEmpty()) {
-                fail("Agent changed program semantics:\n\n" + String.join("\n\n", failures));
-            }
-            ok = true;
-        } finally {
-            if (ok) {
-                deleteRecursively(work);
-            } else {
+        /** Deletes the work dir when every mode matched; keeps (and prints) it otherwise. */
+        void finish() {
+            if (anyFailed) {
                 System.out.println("semdiff work dir kept: " + work);
+            } else {
+                deleteRecursively(work);
             }
         }
     }
