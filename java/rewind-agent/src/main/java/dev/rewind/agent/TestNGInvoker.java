@@ -506,6 +506,11 @@ final class TestNGInvoker {
         }
 
         @Override
+        public void onTestStart(ITestResult result) {
+            // Required explicitly for TestNG 6.x where ITestListener methods are not default.
+        }
+
+        @Override
         public void onTestSuccess(ITestResult result) {
             executedOrSkipped.incrementAndGet();
             RewindScheduler sched = RewindScheduler.current();
@@ -545,12 +550,27 @@ final class TestNGInvoker {
         }
 
         @Override
+        public void onConfigurationSuccess(ITestResult itr) {
+            // Required explicitly for TestNG 6.x where IConfigurationListener methods are not default.
+        }
+
+        @Override
         public void onConfigurationFailure(ITestResult itr) {
             PendingLeak current = pendingLeak.get();
             if (current != null) {
                 current.hadFailure = true;
             }
             recordFailure(itr, "Configuration failed: " + itr.getName());
+        }
+
+        @Override
+        public void onConfigurationSkip(ITestResult itr) {
+            // Required explicitly for TestNG 6.x where IConfigurationListener methods are not default.
+        }
+
+        @Override
+        public void onStart(ITestContext context) {
+            // Required explicitly for TestNG 6.x where ITestListener methods are not default.
         }
 
         @Override

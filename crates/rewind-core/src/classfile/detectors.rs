@@ -2052,9 +2052,9 @@ fn is_symmetric_self_type(a: &LockId, b: &LockId) -> Option<String> {
     }
 }
 
-fn substitute_lock(lock: &LockId, recv: Option<&ValOrigin>, callee_owner: &str) -> Option<LockId> {
+fn substitute_lock(lock: &LockId, recv: Option<&ValOrigin>, _callee_owner: &str) -> Option<LockId> {
     match lock {
-        LockId::This(cls) => {
+        LockId::This(_) => {
             if let Some(ro) = recv {
                 match ro {
                     ValOrigin::This(c) => Some(LockId::This(c.clone())),
@@ -2062,11 +2062,11 @@ fn substitute_lock(lock: &LockId, recv: Option<&ValOrigin>, callee_owner: &str) 
                     ValOrigin::Param(t, slot) => Some(LockId::Param(t.clone(), *slot)),
                     ValOrigin::ClassObj(c) => Some(LockId::ClassLock(c.clone())),
                     ValOrigin::Other | ValOrigin::CollectionCheck(..) | ValOrigin::ArithOfField(..) => {
-                        Some(LockId::This(cls.clone()))
+                        None
                     }
                 }
             } else {
-                Some(LockId::This(callee_owner.to_string()))
+                None
             }
         }
         LockId::ClassLock(c) => Some(LockId::ClassLock(c.clone())),

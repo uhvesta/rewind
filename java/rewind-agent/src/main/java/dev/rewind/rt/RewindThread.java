@@ -110,6 +110,21 @@ public class RewindThread extends Thread {
             super.run();
         } catch (RewindAbortError ignored) {
             // Unwound cleanly on abort/deadlock/timeout
+        } catch (Throwable t) {
+            if (!internalJvmBypass && (active || RewindScheduler.isActive())) {
+                // Dispatch UncaughtExceptionHandler while still holding the scheduler token so
+                // handlers run deterministically before onThreadBodyExit() releases the turn.
+                Thread.UncaughtExceptionHandler ueh = getUncaughtExceptionHandler();
+                if (ueh != null) {
+                    try {
+                        ueh.uncaughtException(this, t);
+                    } catch (RewindAbortError ignored) {
+                        // Unwound cleanly on abort
+                    }
+                }
+            } else {
+                throw t;
+            }
         } finally {
             markExiting();
             if (!internalJvmBypass && (active || RewindScheduler.isActive())) {

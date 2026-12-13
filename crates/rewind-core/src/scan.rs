@@ -623,7 +623,10 @@ fn detect_java_mutable_static(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.starts_with("static {")
         || trimmed.starts_with("static{")
-        || matches!(trimmed.split_whitespace().next(), Some("import" | "package"))
+        || matches!(
+            trimmed.split_whitespace().next(),
+            Some("import" | "package" | "requires" | "exports" | "opens" | "uses" | "provides" | "module")
+        )
         || contains_word(trimmed, "class")
         || contains_word(trimmed, "interface")
         || contains_word(trimmed, "enum")

@@ -2394,6 +2394,49 @@ public final class RewindScheduler {
         return st;
     }
 
+    /**
+     * Returns {@code true} if the current thread should be governed by the scheduler's virtual
+     * synchronization primitives, or {@code false} if the current thread is ignored/bypassed
+     * (e.g., {@code --unmanaged ignore} or JVM internal bypass) and must fall back to real JDK
+     * primitives instead of turning locks/sleeps/parks into no-ops.
+     */
+    public boolean shouldControlCurrentThread() {
+        if (!active || aborted || finished) {
+            return false;
+        }
+        Thread curr = Thread.currentThread();
+        schedLock.lock();
+        try {
+            if (!active || aborted || finished) {
+                return false;
+            }
+            if (threadMap.containsKey(curr)) {
+                return true;
+            }
+            String name = curr.getName();
+            if (isJvmInternalThread(name)
+                    || (curr instanceof RewindThread && ((RewindThread) curr).isInternalJvmBypass())
+                    || (httpBridgeUsed && isBridgedHttpThread(name))
+                    || ignoredThreads.containsKey(curr)) {
+                return false;
+            }
+            if (getEffectiveUnmanagedPolicy() == UnmanagedThreadPolicy.IGNORE) {
+                ignoredThreads.put(curr, Boolean.TRUE);
+                ignoredThreadsCount++;
+                recordUnmanagedThreadLocked(name);
+                partiallyControlled = true;
+                replayable = false;
+                String safeName = (name != null && !name.isEmpty()) ? name : "<unnamed>";
+                emitEventLocked(step, "unmanaged:" + safeName, EventKind.STEP, "thread_ignored",
+                        "", safeName, "policy=ignore thread=" + safeName);
+                return false;
+            }
+            return true;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
     public boolean isCurrentThreadAdopted() {
         return isAdoptedThread(Thread.currentThread());
     }
@@ -5810,61 +5853,68 @@ public final class RewindScheduler {
         if (Thread.interrupted()) {
             throw new InterruptedException();
         }
+        boolean fallbackRealSleep = false;
         schedLock.lock();
         try {
             ThreadState me = requireManagedThreadLocked();
-            if (me == null) return;
-            checkAbortedLocked();
-            if (allowInterruptChaos && shouldInjectInterruptChaosLocked(me, "sleep", loc)) {
-                throw new InterruptedException();
-            }
-            long requestedNs = satAdd(satMul(millis, 1_000_000L), nanos);
-            if (requestedNs == 0L) {
-                me.tinyPollCount = 0;
-                yieldPointLocked(me, EventKind.SLEEP, "sleep", loc, "delta_ns=0", "", ScheduleCodec.KIND_YIELD);
-                if (Thread.interrupted()) {
-                    throw new InterruptedException();
-                }
-                return;
-            }
-            long scaledNs = scaleDurationNsForSite(requestedNs, loc);
-            if (scaledNs == 0L) {
-                me.tinyPollCount = 0;
-                yieldPointLocked(me, EventKind.SLEEP, "sleep", loc, "delta_ns=0", "scale=0x", ScheduleCodec.KIND_YIELD);
-                if (Thread.interrupted()) {
-                    throw new InterruptedException();
-                }
-                return;
-            }
-            long jitter = 0L;
-            if (scaledNs == SCALE_NEVER) {
-                me.tinyPollCount = 0;
-                me.status = ThreadStatus.BLOCKED;
-                me.hasTimeout = true;
-                me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
+            if (me == null) {
+                fallbackRealSleep = !aborted && !finished;
             } else {
-                jitter = computeSleepJitterNs(scaledNs);
-                long effectiveNs = satAdd(scaledNs, jitter);
-                me.status = ThreadStatus.BLOCKED;
-                me.hasTimeout = true;
-                if (scaledNs <= 100_000L) {
-                    me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, effectiveNs, Long.MAX_VALUE);
-                } else {
-                    me.tinyPollCount = 0;
-                    me.wakeTimeNs = satAdd(virtualTimeNs, effectiveNs);
+                checkAbortedLocked();
+                if (allowInterruptChaos && shouldInjectInterruptChaosLocked(me, "sleep", loc)) {
+                    throw new InterruptedException();
                 }
-            }
-            me.waitingForResource = null;
-            yieldPointLocked(me, EventKind.SLEEP, "sleep", loc,
-                    "delta_ns=" + (scaledNs == SCALE_NEVER ? "never" : Long.toString(scaledNs)),
-                    "jitter_ns=" + jitter,
-                    ScheduleCodec.KIND_YIELD);
-            me.hasTimeout = false;
-            if (Thread.interrupted()) {
-                throw new InterruptedException();
+                long requestedNs = satAdd(satMul(millis, 1_000_000L), nanos);
+                if (requestedNs == 0L) {
+                    me.tinyPollCount = 0;
+                    yieldPointLocked(me, EventKind.SLEEP, "sleep", loc, "delta_ns=0", "", ScheduleCodec.KIND_YIELD);
+                    if (Thread.interrupted()) {
+                        throw new InterruptedException();
+                    }
+                    return;
+                }
+                long scaledNs = scaleDurationNsForSite(requestedNs, loc);
+                if (scaledNs == 0L) {
+                    me.tinyPollCount = 0;
+                    yieldPointLocked(me, EventKind.SLEEP, "sleep", loc, "delta_ns=0", "scale=0x", ScheduleCodec.KIND_YIELD);
+                    if (Thread.interrupted()) {
+                        throw new InterruptedException();
+                    }
+                    return;
+                }
+                long jitter = 0L;
+                if (scaledNs == SCALE_NEVER) {
+                    me.tinyPollCount = 0;
+                    me.status = ThreadStatus.BLOCKED;
+                    me.hasTimeout = true;
+                    me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
+                } else {
+                    jitter = computeSleepJitterNs(scaledNs);
+                    long effectiveNs = satAdd(scaledNs, jitter);
+                    me.status = ThreadStatus.BLOCKED;
+                    me.hasTimeout = true;
+                    if (scaledNs <= 100_000L) {
+                        me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, effectiveNs, Long.MAX_VALUE);
+                    } else {
+                        me.tinyPollCount = 0;
+                        me.wakeTimeNs = satAdd(virtualTimeNs, effectiveNs);
+                    }
+                }
+                me.waitingForResource = null;
+                yieldPointLocked(me, EventKind.SLEEP, "sleep", loc,
+                        "delta_ns=" + (scaledNs == SCALE_NEVER ? "never" : Long.toString(scaledNs)),
+                        "jitter_ns=" + jitter,
+                        ScheduleCodec.KIND_YIELD);
+                me.hasTimeout = false;
+                if (Thread.interrupted()) {
+                    throw new InterruptedException();
+                }
             }
         } finally {
             schedLock.unlock();
+        }
+        if (fallbackRealSleep) {
+            Thread.sleep(millis, nanos);
         }
     }
 
@@ -5984,123 +6034,143 @@ public final class RewindScheduler {
 
     public void park(long timeoutNs, boolean isDeadlineMs, String loc) {
         if (!active) return;
+        boolean fallbackRealPark = false;
         schedLock.lock();
         try {
             ThreadState me = requireManagedThreadLocked();
-            if (me == null) return;
-            checkAbortedLocked();
-            if (Thread.currentThread().isInterrupted()) {
-                yieldPointLocked(me, EventKind.STEP, "park.interrupted", loc, "", "", ScheduleCodec.KIND_YIELD);
-                return;
-            }
-            if (!isDeadlineMs && timeoutNs == 0L) {
-                yieldPointLocked(me, EventKind.STEP, "park.expired", loc, me.tid, "", ScheduleCodec.KIND_YIELD);
-                return;
-            }
-            long scaledRemNs = timeoutNs;
-            if (isDeadlineMs) {
-                long relMs = satAdd(timeoutNs, -baseWallEpochMs);
-                long relNs = satMul(relMs, 1_000_000L);
-                long nowNs = satAdd(virtualTimeNs, wallClockSkewNs);
-                long remNs = satAdd(relNs, nowNs == Long.MIN_VALUE ? Long.MAX_VALUE : -nowNs);
-                if (remNs <= 0L) {
+            if (me == null) {
+                fallbackRealPark = !aborted && !finished;
+            } else {
+                checkAbortedLocked();
+                if (Thread.currentThread().isInterrupted()) {
+                    yieldPointLocked(me, EventKind.STEP, "park.interrupted", loc, "", "", ScheduleCodec.KIND_YIELD);
+                    return;
+                }
+                if (!isDeadlineMs && timeoutNs == 0L) {
                     yieldPointLocked(me, EventKind.STEP, "park.expired", loc, me.tid, "", ScheduleCodec.KIND_YIELD);
                     return;
                 }
-                scaledRemNs = scaleDurationNsForSite(remNs, loc);
-                if (scaledRemNs == 0L) {
-                    me.tinyPollCount = 0;
-                    yieldPointLocked(me, EventKind.STEP, "park.expired", loc, me.tid, "scale=0x", ScheduleCodec.KIND_YIELD);
+                long scaledRemNs = timeoutNs;
+                if (isDeadlineMs) {
+                    long relMs = satAdd(timeoutNs, -baseWallEpochMs);
+                    long relNs = satMul(relMs, 1_000_000L);
+                    long nowNs = satAdd(virtualTimeNs, wallClockSkewNs);
+                    long remNs = satAdd(relNs, nowNs == Long.MIN_VALUE ? Long.MAX_VALUE : -nowNs);
+                    if (remNs <= 0L) {
+                        yieldPointLocked(me, EventKind.STEP, "park.expired", loc, me.tid, "", ScheduleCodec.KIND_YIELD);
+                        return;
+                    }
+                    scaledRemNs = scaleDurationNsForSite(remNs, loc);
+                    if (scaledRemNs == 0L) {
+                        me.tinyPollCount = 0;
+                        yieldPointLocked(me, EventKind.STEP, "park.expired", loc, me.tid, "scale=0x", ScheduleCodec.KIND_YIELD);
+                        return;
+                    }
+                } else if (timeoutNs > 0L) {
+                    scaledRemNs = scaleDurationNsForSite(timeoutNs, loc);
+                    if (scaledRemNs == 0L) {
+                        me.tinyPollCount = 0;
+                        yieldPointLocked(me, EventKind.STEP, "park.expired", loc, me.tid, "scale=0x", ScheduleCodec.KIND_YIELD);
+                        return;
+                    }
+                }
+                if (me.unparkPermit) {
+                    me.unparkPermit = false;
+                    if (me.unparkHb != null) {
+                        me.hbClock = vcMerge(me.hbClock, me.unparkHb);
+                        me.unparkHb = null;
+                    }
+                    yieldPointLocked(me, EventKind.STEP, OP_PARK_PERMIT, null, loc, "", "", ScheduleCodec.KIND_YIELD, false);
                     return;
                 }
-            } else if (timeoutNs > 0L) {
-                scaledRemNs = scaleDurationNsForSite(timeoutNs, loc);
-                if (scaledRemNs == 0L) {
-                    me.tinyPollCount = 0;
-                    yieldPointLocked(me, EventKind.STEP, "park.expired", loc, me.tid, "scale=0x", ScheduleCodec.KIND_YIELD);
+                if (config.spuriousWakeups && me.consecutiveSpuriousWakeups < 2
+                        && spuriousWakeupRng.nextIntBound(100) < 40) {
+                    me.consecutiveSpuriousWakeups++;
+                    yieldPointLocked(me, EventKind.STEP, "chaos.spurious_wakeup", loc, "park:" + me.tid, "", ScheduleCodec.KIND_YIELD);
                     return;
                 }
-            }
-            if (me.unparkPermit) {
-                me.unparkPermit = false;
-                if (me.unparkHb != null) {
-                    me.hbClock = vcMerge(me.hbClock, me.unparkHb);
-                    me.unparkHb = null;
+                me.consecutiveSpuriousWakeups = 0;
+                if (shouldInjectInterruptChaosLocked(me, "park:" + me.tid, loc)) {
+                    Thread.currentThread().interrupt();
+                    return;
                 }
-                yieldPointLocked(me, EventKind.STEP, OP_PARK_PERMIT, null, loc, "", "", ScheduleCodec.KIND_YIELD, false);
-                return;
-            }
-            if (config.spuriousWakeups && me.consecutiveSpuriousWakeups < 2
-                    && spuriousWakeupRng.nextIntBound(100) < 40) {
-                me.consecutiveSpuriousWakeups++;
-                yieldPointLocked(me, EventKind.STEP, "chaos.spurious_wakeup", loc, "park:" + me.tid, "", ScheduleCodec.KIND_YIELD);
-                return;
-            }
-            me.consecutiveSpuriousWakeups = 0;
-            if (shouldInjectInterruptChaosLocked(me, "park:" + me.tid, loc)) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-            me.status = ThreadStatus.BLOCKED;
-            me.waitingForResource = "park:" + me.tid;
-            if (isDeadlineMs || timeoutNs > 0L) {
-                me.hasTimeout = true;
-                if (scaledRemNs == SCALE_NEVER) {
-                    me.tinyPollCount = 0;
-                    me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
-                } else if (isDeadlineMs) {
-                    me.tinyPollCount = 0;
-                    me.wakeTimeNs = satAdd(virtualTimeNs, scaledRemNs);
+                me.status = ThreadStatus.BLOCKED;
+                me.waitingForResource = "park:" + me.tid;
+                if (isDeadlineMs || timeoutNs > 0L) {
+                    me.hasTimeout = true;
+                    if (scaledRemNs == SCALE_NEVER) {
+                        me.tinyPollCount = 0;
+                        me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
+                    } else if (isDeadlineMs) {
+                        me.tinyPollCount = 0;
+                        me.wakeTimeNs = satAdd(virtualTimeNs, scaledRemNs);
+                    } else {
+                        me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, scaledRemNs, Long.MAX_VALUE);
+                    }
                 } else {
-                    me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, scaledRemNs, Long.MAX_VALUE);
+                    me.tinyPollCount = 0;
                 }
-            } else {
-                me.tinyPollCount = 0;
-            }
-            yieldPointLocked(me, EventKind.SYNC_BLOCK, "park", loc, me.tid, "", ScheduleCodec.KIND_YIELD);
-            me.hasTimeout = false;
-            me.waitingForResource = null;
-            if (me.unparkPermit) {
-                if (me.unparkHb != null) {
-                    me.hbClock = vcMerge(me.hbClock, me.unparkHb);
-                    me.unparkHb = null;
+                yieldPointLocked(me, EventKind.SYNC_BLOCK, "park", loc, me.tid, "", ScheduleCodec.KIND_YIELD);
+                me.hasTimeout = false;
+                me.waitingForResource = null;
+                if (me.unparkPermit) {
+                    if (me.unparkHb != null) {
+                        me.hbClock = vcMerge(me.hbClock, me.unparkHb);
+                        me.unparkHb = null;
+                    }
+                    me.unparkPermit = false;
                 }
-                me.unparkPermit = false;
             }
         } finally {
             schedLock.unlock();
+        }
+        if (fallbackRealPark) {
+            if (isDeadlineMs) {
+                java.util.concurrent.locks.LockSupport.parkUntil(timeoutNs);
+            } else if (timeoutNs > 0L) {
+                java.util.concurrent.locks.LockSupport.parkNanos(timeoutNs);
+            } else if (timeoutNs < 0L) {
+                java.util.concurrent.locks.LockSupport.park();
+            }
         }
     }
 
     public void unpark(Thread target, String loc) {
         if (!active || target == null) return;
+        boolean fallbackRealUnpark = false;
         schedLock.lock();
         try {
             ThreadState me = requireManagedThreadLocked();
-            if (me == null) return;
-            checkAbortedLocked();
-            ThreadState targetState = threadMap.get(target);
-            if (targetState == null) {
-                java.util.concurrent.locks.LockSupport.unpark(target);
-            } else if (!targetState.exited) {
-                targetState.unparkHb = vcMerge(targetState.unparkHb, me.hbClock);
-                me.hbClock = vcBump(me.hbClock, me.id);
-                targetState.unparkPermit = true;
-                targetState.tinyPollCount = 0;
-                if (targetState.status == ThreadStatus.BLOCKED
-                        && ("park:" + targetState.tid).equals(targetState.waitingForResource)) {
-                    targetState.status = ThreadStatus.RUNNABLE;
-                    targetState.hasTimeout = false;
-                    targetState.waitingForResource = null;
+            if (me == null) {
+                fallbackRealUnpark = !aborted && !finished;
+            } else {
+                checkAbortedLocked();
+                ThreadState targetState = threadMap.get(target);
+                if (targetState == null) {
+                    java.util.concurrent.locks.LockSupport.unpark(target);
+                } else if (!targetState.exited) {
+                    targetState.unparkHb = vcMerge(targetState.unparkHb, me.hbClock);
+                    me.hbClock = vcBump(me.hbClock, me.id);
+                    targetState.unparkPermit = true;
+                    targetState.tinyPollCount = 0;
+                    if (targetState.status == ThreadStatus.BLOCKED
+                            && ("park:" + targetState.tid).equals(targetState.waitingForResource)) {
+                        targetState.status = ThreadStatus.RUNNABLE;
+                        targetState.hasTimeout = false;
+                        targetState.waitingForResource = null;
+                    }
+                    if (targetState != me && targetState.status == ThreadStatus.RUNNABLE) {
+                        recordWakeupTargetLocked(targetState);
+                        pendingWakeupHandoff = true;
+                    }
                 }
-                if (targetState != me && targetState.status == ThreadStatus.RUNNABLE) {
-                    recordWakeupTargetLocked(targetState);
-                    pendingWakeupHandoff = true;
-                }
+                yieldPointLocked(me, EventKind.STEP, "unpark", loc, targetState != null ? targetState.tid : "", "", ScheduleCodec.KIND_YIELD);
             }
-            yieldPointLocked(me, EventKind.STEP, "unpark", loc, targetState != null ? targetState.tid : "", "", ScheduleCodec.KIND_YIELD);
         } finally {
             schedLock.unlock();
+        }
+        if (fallbackRealUnpark) {
+            java.util.concurrent.locks.LockSupport.unpark(target);
         }
     }
 

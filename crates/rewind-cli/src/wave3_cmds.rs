@@ -561,10 +561,18 @@ pub fn handle_install_maven(args: &InstallMavenArgs) -> Result<i32> {
 
     if args.status {
         let status = maven_install_status(&args.dir)?;
-        if args.json {
-            emit_json_with_next(serde_json::to_value(&status)?, next)?;
+        let status_next = if status.installed {
+            vec![
+                format!("rewind repro --last --dir {dir_arg}"),
+                format!("rewind install-maven --dir {dir_arg} --uninstall"),
+            ]
         } else {
-            emit_text_with_next(&format_maven_status_lines(&status), &next)?;
+            vec![format!("rewind install-maven --dir {dir_arg} --always-on")]
+        };
+        if args.json {
+            emit_json_with_next(serde_json::to_value(&status)?, status_next)?;
+        } else {
+            emit_text_with_next(&format_maven_status_lines(&status), &status_next)?;
         }
         return Ok(0);
     }
@@ -667,51 +675,52 @@ fn find_pytest_marker_bounds(content: &str) -> Option<(usize, usize)> {
 fn render_pytest_always_on_block(profile_tier: &str) -> String {
     let safe_tier = profile_tier.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
-        "{PYTEST_BEGIN_MARKER}\n\
-def _rewind_install_always_on():\n\
-    import json\n\
-    import os\n\
-    import pathlib\n\
-\n\
-    if os.environ.get(\"REWIND_PROFILE\") == \"off\":\n\
-        return None\n\
-\n\
-    tier = \"{safe_tier}\"\n\
-\n\
-    def _record_failure(item, call, rep):\n\
-        if not getattr(rep, \"failed\", False):\n\
-            return\n\
-        root = pathlib.Path(str(getattr(item.config, \"rootpath\", \".\")))\n\
-        out_dir = root / \".rewind\"\n\
-        out_dir.mkdir(parents=True, exist_ok=True)\n\
-        payload = {{\n\
-            \"nodeid\": item.nodeid,\n\
-            \"when\": rep.when,\n\
-            \"profileTier\": tier,\n\
-            \"longrepr\": str(rep.longrepr) if rep.longrepr is not None else None,\n\
-        }}\n\
-        (out_dir / \"pytest-last-failure.json\").write_text(\n\
-            json.dumps(payload, indent=2) + \"\\n\",\n\
-            encoding=\"utf-8\",\n\
-        )\n\
-\n\
-    return _record_failure\n\
-\n\
-\n\
-_rewind_record_failure = _rewind_install_always_on()\n\
-\n\
-try:\n\
-    import pytest as _rewind_pytest\n\
-\n\
-    @_rewind_pytest.hookimpl(hookwrapper=True)\n\
-    def pytest_runtest_makereport(item, call):\n\
-        outcome = yield\n\
-        rep = outcome.get_result()\n\
-        if _rewind_record_failure is not None and rep.failed:\n\
-            _rewind_record_failure(item, call, rep)\n\
-except Exception:\n\
-    pass\n\
-{PYTEST_END_MARKER}\n"
+        r#"{PYTEST_BEGIN_MARKER}
+def _rewind_install_always_on():
+    import json
+    import os
+    import pathlib
+
+    if os.environ.get("REWIND_PROFILE") == "off":
+        return None
+
+    tier = "{safe_tier}"
+
+    def _record_failure(item, call, rep):
+        if not getattr(rep, "failed", False):
+            return
+        root = pathlib.Path(str(getattr(item.config, "rootpath", ".")))
+        out_dir = root / ".rewind"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        payload = {{
+            "nodeid": item.nodeid,
+            "when": rep.when,
+            "profileTier": tier,
+            "longrepr": str(rep.longrepr) if rep.longrepr is not None else None,
+        }}
+        (out_dir / "pytest-last-failure.json").write_text(
+            json.dumps(payload, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    return _record_failure
+
+
+_rewind_record_failure = _rewind_install_always_on()
+
+try:
+    import pytest as _rewind_pytest
+
+    @_rewind_pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_makereport(item, call):
+        outcome = yield
+        rep = outcome.get_result()
+        if _rewind_record_failure is not None and rep.failed:
+            _rewind_record_failure(item, call, rep)
+except Exception:
+    pass
+{PYTEST_END_MARKER}
+"#
     )
 }
 

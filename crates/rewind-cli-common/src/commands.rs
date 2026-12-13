@@ -1612,16 +1612,28 @@ fn write_audit_bytecode_output(
     json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
+    let gradle_findings = report
+        .gradle_report
+        .as_ref()
+        .map_or(0, |g| g.findings.len());
+    let next_cmds: Vec<String> = if !report.concurrency_findings.is_empty() || gradle_findings > 0 {
+        vec![
+            "rewind slice-crash --classpath <CLASSES> --stack-trace-file <TRACE> --output-bci-set target-bci.json"
+                .to_string(),
+        ]
+    } else {
+        vec!["rewind check --all-deterministic --seeds 50 -- <TEST_CLASS>".to_string()]
+    };
     if json {
+        let mut val = serde_json::to_value(report)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("next".to_string(), serde_json::json!(next_cmds));
+        }
         write_line_ignoring_broken_pipe(
             out,
-            format_args!("{}", serde_json::to_string_pretty(report)?),
+            format_args!("{}", serde_json::to_string_pretty(&val)?),
         )?;
     } else {
-        let gradle_findings = report
-            .gradle_report
-            .as_ref()
-            .map_or(0, |g| g.findings.len());
         let mut keep = write_line_ignoring_broken_pipe(
             out,
             format_args!(
