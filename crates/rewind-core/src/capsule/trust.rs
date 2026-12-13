@@ -292,6 +292,18 @@ impl CapsuleTrustPolicy {
         self.is_trusted_jdk_home_canonical(home)
     }
 
+    /// True when `entry` (relative paths resolve against the workspace) canonically lies inside
+    /// the workspace, a `--trust-root`, a dependency cache, or a local JDK home. Used by callers
+    /// that must confine classpath/agent paths chosen by an automated client (MCP).
+    pub fn is_trusted_classpath_entry(&self, entry: &Path) -> bool {
+        let p = if entry.is_absolute() {
+            entry.to_path_buf()
+        } else {
+            self.workspace_root.join(entry)
+        };
+        canonicalize_lenient(&p).is_some_and(|c| self.classpath_roots().any(|r| c.starts_with(r)))
+    }
+
     fn is_trusted_jdk_home_canonical(&self, home: &Path) -> bool {
         has_jdk_structure(home)
             && self
@@ -1649,6 +1661,18 @@ mod tests {
         let s = sanitize_capsule(&capsule_with(l), &p);
         assert_eq!(s.report.accepted_classpath_entries, 1);
         assert_eq!(decision(&s.report, "testLaunches[0].classpath[1]").action, TrustAction::Blocked);
+    }
+
+    #[test]
+    fn is_trusted_classpath_entry_confines_to_workspace_and_caches() {
+        let fx = fixture();
+        let p = policy(&fx, TrustOptions::default());
+        assert!(p.is_trusted_classpath_entry(&fx.ws.join("build/classes")));
+        assert!(p.is_trusted_classpath_entry(Path::new("build/classes")));
+        assert!(p.is_trusted_classpath_entry(&fx.gradle.join("caches/x.jar")));
+        assert!(!p.is_trusted_classpath_entry(&fx.root.join("Downloads/x.jar")));
+        assert!(!p.is_trusted_classpath_entry(Path::new("../outside/x.jar")));
+        assert!(!p.is_trusted_classpath_entry(&fx.jdks.join("pkg/x.jar")));
     }
 
     #[test]

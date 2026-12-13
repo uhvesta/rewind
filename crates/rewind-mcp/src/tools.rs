@@ -1064,8 +1064,8 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Override run store directory."
                     },
-                    "agent_jar": {"type":"string"},
-                    "cp": {"type":"string"},
+                    "agent_jar": {"type":"string","description":"Agent jar override; must lie inside the project, the Gradle/Maven caches, or rewind's home."},
+                    "cp": {"type":"string","description":"Classpath override; every entry must lie inside the project, the Gradle/Maven caches, rewind's home, or a local JDK home."},
                     "project_dir": {"type":"string","description":"Project directory passed as `--dir` (capsule discovery for `last`; default working_dir)."},
                     "expected_signature": strings_schema(),
                     "signature_file": {"type":"string"},
@@ -1179,6 +1179,7 @@ pub fn call_tool(name: &str, raw_args: Value) -> std::result::Result<Value, Tool
         }
         "rewind_repro" => {
             let p: ReproParams = parse_params(args)?;
+            validate_repro_trust(&p).map_err(ToolDispatchError::InvalidParams)?;
             run_rewind_repro(p).map_err(err_exec)
         }
         "rewind_why_failed" => WhyFailedParams::dispatch(args),
@@ -1573,6 +1574,58 @@ struct ReproParams {
 
 fn default_repro_seeds() -> u64 {
     200
+}
+
+/// F-TRUST-09: over MCP the caller is a model, not the person, so `rewind_repro` confines what
+/// it forwards: no string argument may look like a CLI flag, and `cp` entries / `agent_jar` must
+/// lie inside the project, the dependency caches, rewind's home, or a local JDK home (the same
+/// `CapsuleTrustPolicy` the CLI applies to capsules). The CLI itself stays unrestricted.
+fn validate_repro_trust(p: &ReproParams) -> std::result::Result<(), String> {
+    let strings = [
+        ("capsule", p.capsule.as_deref()),
+        ("project_dir", p.project_dir.as_deref()),
+        ("working_dir", p.working_dir.as_deref()),
+        ("store", p.store.as_deref()),
+        ("agent_jar", p.agent_jar.as_deref()),
+        ("cp", p.cp.as_deref()),
+        ("signature_file", p.signature_file.as_deref()),
+        ("target", p.target.as_deref()),
+    ];
+    let sigs = p.expected_signature.iter().map(|s| ("expected_signature", Some(s.as_str())));
+    for (name, val) in strings.into_iter().chain(sigs) {
+        if let Some(v) = val.filter(|v| v.trim_start().starts_with('-')) {
+            return Err(format!("rewind_repro: `{name}` must not start with '-' (got '{v}')"));
+        }
+    }
+    if p.cp.is_none() && p.agent_jar.is_none() {
+        return Ok(());
+    }
+    let base = std::env::current_dir().unwrap_or_default();
+    let wd = non_empty(p.working_dir.as_deref()).map(|w| base.join(w)).unwrap_or(base);
+    let workspace = non_empty(p.project_dir.as_deref()).map(|d| wd.join(d)).unwrap_or(wd.clone());
+    let policy = rewind_core::capsule::trust::CapsuleTrustPolicy::discover(
+        &workspace,
+        rewind_core::capsule::trust::TrustOptions::default(),
+    );
+    let resolve = |e: &Path| if e.is_absolute() { e.to_path_buf() } else { wd.join(e) };
+    if let Some(jar) = non_empty(p.agent_jar.as_deref()) {
+        if !policy.is_trusted_classpath_entry(&resolve(Path::new(jar))) {
+            return Err(format!(
+                "rewind_repro: agent_jar '{jar}' is outside the project, dependency caches, and rewind home; a person can pass it to the CLI with --agent-jar"
+            ));
+        }
+    }
+    if let Some(cp) = non_empty(p.cp.as_deref()) {
+        for entry in std::env::split_paths(cp).filter(|e| !e.as_os_str().is_empty()) {
+            if !policy.is_trusted_classpath_entry(&resolve(&entry)) {
+                return Err(format!(
+                    "rewind_repro: cp entry '{}' is outside the project, dependency caches, and rewind home; a person can pass it to the CLI with --cp",
+                    entry.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve_bin(env_key: &str, bin_name: &str) -> Result<PathBuf> {
@@ -2514,8 +2567,7 @@ fn run_rewind_repro(p: ReproParams) -> Result<Value> {
             args.push("--dir".to_string());
             args.push(wd.to_string());
         }
-    } else if let Some(cap) = capsule {
-        args.push(cap.to_string());
+    } else if capsule.is_some() {
         push_option(&mut args, "--dir", p.project_dir.as_ref());
     }
     args.push("--seeds".to_string());
@@ -2539,6 +2591,13 @@ fn run_rewind_repro(p: ReproParams) -> Result<Value> {
         p.signature_file.as_deref(),
     );
     args.push("--json".to_string());
+    if !p.last {
+        if let Some(cap) = capsule {
+            // After `--` the capsule path can never be parsed as a flag.
+            args.push("--".to_string());
+            args.push(cap.to_string());
+        }
+    }
 
     run_cli_json(&bin, &args, p.working_dir.as_deref())
 }
@@ -3802,10 +3861,11 @@ echo '{{"schemaVersion":"rewind-repro/v1","verdict":{{"verdict":"flake_proven","
             logged_cap,
             vec![
                 "repro",
-                "build/reports/rewind/capsule-v1.json",
                 "--seeds",
                 "200",
                 "--json",
+                "--",
+                "build/reports/rewind/capsule-v1.json",
             ]
         );
 
@@ -3850,6 +3910,50 @@ exit 2
         for flag in ["--trust-capsule", "--trust-root", "--allow-jvm-arg", "--java-home"] {
             assert!(!logged_blocked.contains(flag), "{flag} forwarded: {logged_blocked}");
         }
+        for key in ["next", "nextCommands"] {
+            for cmd in blocked[key].as_array().into_iter().flatten() {
+                assert!(!cmd.as_str().unwrap_or("").contains("--trust-capsule"), "{key}: {cmd}");
+            }
+        }
+
+        // F-TRUST-09: a model cannot pick code from outside the project or turn a string into a flag.
+        std::fs::remove_file(&args_log).unwrap();
+        let outside = tempdir().unwrap();
+        let outside_jar = outside.path().join("evil.jar");
+        std::fs::write(&outside_jar, b"jar").unwrap();
+        let inside_jar = tmp.path().join("lib.jar");
+        std::fs::write(&inside_jar, b"jar").unwrap();
+        for (key, val) in [
+            ("cp", json!(format!("{}:{}", inside_jar.display(), outside_jar.display()))),
+            ("agent_jar", json!(outside_jar.display().to_string())),
+            ("capsule", json!("--trust-capsule")),
+            ("store", json!("--trust-capsule")),
+            ("target", json!("-x")),
+        ] {
+            let mut a = json!({"capsule": "c.json", "working_dir": wd});
+            a[key] = val;
+            match call_tool("rewind_repro", a) {
+                Err(ToolDispatchError::InvalidParams(msg)) => assert!(msg.contains(key), "{key}: {msg}"),
+                other => panic!("{key} must be rejected, got {other:?}"),
+            }
+            assert!(!args_log.exists(), "{key}: rewind was invoked");
+        }
+        // A classpath inside the project is still forwarded, with the capsule after `--`.
+        call_tool(
+            "rewind_repro",
+            json!({"capsule": "c.json", "working_dir": wd, "cp": inside_jar.display().to_string()}),
+        )
+        .unwrap();
+        let logged_ok: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let inside_cp = inside_jar.display().to_string();
+        assert_eq!(
+            logged_ok,
+            vec!["repro", "--seeds", "200", "--cp", inside_cp.as_str(), "--json", "--", "c.json"]
+        );
     }
 
     #[cfg(unix)]
