@@ -339,28 +339,29 @@ public final class RewindStaticMutationTracker {
         String idHex = Integer.toHexString(System.identityHashCode(val));
         if (val instanceof AtomicInteger) {
             int v = ((AtomicInteger) val).get();
-            return new FieldValue("AtomicInteger@" + idHex + ":" + v, "AtomicInteger(" + v + ")");
+            return new FieldValue("AtomicInteger:" + v, "AtomicInteger(" + v + ")");
         }
         if (val instanceof AtomicLong) {
             long v = ((AtomicLong) val).get();
-            return new FieldValue("AtomicLong@" + idHex + ":" + v, "AtomicLong(" + v + ")");
+            return new FieldValue("AtomicLong:" + v, "AtomicLong(" + v + ")");
         }
         if (val instanceof AtomicBoolean) {
             boolean v = ((AtomicBoolean) val).get();
-            return new FieldValue("AtomicBoolean@" + idHex + ":" + v, "AtomicBoolean(" + v + ")");
+            return new FieldValue("AtomicBoolean:" + v, "AtomicBoolean(" + v + ")");
         }
         if (val instanceof AtomicReference<?>) {
             if (depth >= MAX_DEPTH || seen.containsKey(val)) {
                 return new FieldValue(
-                        "AtomicReference@" + idHex + ":<cycle>",
-                        normalizeMutationDetail("AtomicReference@" + idHex)
+                        "AtomicReference:<cycle>",
+                        "AtomicReference@<cycle>"
                 );
             }
             seen.put(val, Boolean.TRUE);
             try {
                 FieldValue inner = describeValue(((AtomicReference<?>) val).get(), seen, depth + 1);
                 return new FieldValue(
-                        "AtomicReference@" + idHex + ":" + inner.fingerprint,
+                        "AtomicReference:" + inner.fingerprint,
+                        "AtomicReference:" + inner.canonicalFingerprint,
                         "AtomicReference(" + inner.display + ")"
                 );
             } finally {
@@ -368,31 +369,184 @@ public final class RewindStaticMutationTracker {
             }
         }
 
+        FieldValue jdkVal = describeJdkValue(val, seen, depth);
+        if (jdkVal != null) {
+            return jdkVal;
+        }
+
         if (depth >= MAX_DEPTH) {
+            String canon = "obj:" + normalizeMutationDetail(val.getClass().getName());
             return new FieldValue(
                     "obj:" + val.getClass().getName() + "@" + idHex,
+                    canon,
                     normalizeMutationDetail(simpleClassName(val.getClass()) + "@" + idHex)
             );
         }
 
         if (val instanceof Collection<?>) {
-            return describeCollection((Collection<?>) val, idHex, seen, depth);
+            return describeCollection((Collection<?>) val, seen, depth);
         }
         if (val instanceof Map<?, ?>) {
-            return describeMap((Map<?, ?>) val, idHex, seen, depth);
+            return describeMap((Map<?, ?>) val, seen, depth);
         }
         if (val.getClass().isArray()) {
-            return describeArray(val, idHex, seen, depth);
+            return describeArray(val, seen, depth);
+        }
+
+        if (isLambdaClass(val.getClass())) {
+            return describeLambda(val, seen, depth);
         }
 
         if (depth < MAX_POJO_DEPTH && !isJdkType(val.getClass()) && !skipPojoType(val.getClass())
-                && !isLambdaClass(val.getClass()) && !seen.containsKey(val)) {
-            return describePojo(val, idHex, seen, depth);
+                && !seen.containsKey(val)) {
+            return describePojo(val, seen, depth);
         }
 
+        String canon = "obj:" + normalizeMutationDetail(val.getClass().getName());
         return new FieldValue(
                 "obj:" + val.getClass().getName() + "@" + idHex,
+                canon,
                 normalizeMutationDetail(simpleClassName(val.getClass()) + "@" + idHex)
+        );
+    }
+
+    private static FieldValue describeJdkValue(Object val, IdentityHashMap<Object, Boolean> seen, int depth) {
+        if (val instanceof Class<?>) {
+            String name = ((Class<?>) val).getName();
+            return new FieldValue("Class:" + name, name + ".class");
+        }
+        if (val instanceof java.time.Duration
+                || val instanceof java.time.Instant
+                || val instanceof java.time.LocalDate
+                || val instanceof java.time.LocalTime
+                || val instanceof java.time.LocalDateTime
+                || val instanceof java.time.ZonedDateTime
+                || val instanceof java.time.OffsetDateTime
+                || val instanceof java.time.OffsetTime
+                || val instanceof java.time.Period
+                || val instanceof java.time.ZoneId
+                || val instanceof java.math.BigInteger
+                || val instanceof java.math.BigDecimal
+                || val instanceof java.util.UUID
+                || val instanceof java.util.Locale
+                || val instanceof java.util.Currency
+                || val instanceof java.io.File
+                || val instanceof java.nio.file.Path
+                || val instanceof java.net.URI
+                || val instanceof java.nio.charset.Charset) {
+            String s = val.toString();
+            String clsName = val.getClass().getName();
+            return new FieldValue(
+                    "jdk:" + clsName + ":" + s,
+                    simpleClassName(val.getClass()) + "(" + truncate(s, MAX_DISPLAY_STRING) + ")"
+            );
+        }
+        if (val instanceof Pattern) {
+            Pattern p = (Pattern) val;
+            String s = p.pattern() + "/" + p.flags();
+            return new FieldValue("jdk:Pattern:" + s, "Pattern(" + truncate(s, MAX_DISPLAY_STRING) + ")");
+        }
+        if (val instanceof java.net.URL) {
+            String s = ((java.net.URL) val).toExternalForm();
+            return new FieldValue("jdk:URL:" + s, "URL(" + truncate(s, MAX_DISPLAY_STRING) + ")");
+        }
+        if (val instanceof java.net.InetAddress) {
+            String s = ((java.net.InetAddress) val).getHostAddress();
+            return new FieldValue("jdk:InetAddress:" + s, "InetAddress(" + s + ")");
+        }
+        if (val instanceof java.net.InetSocketAddress) {
+            java.net.InetSocketAddress addr = (java.net.InetSocketAddress) val;
+            String s = addr.getHostString() + ":" + addr.getPort();
+            return new FieldValue("jdk:InetSocketAddress:" + s, "InetSocketAddress(" + s + ")");
+        }
+        if (val instanceof java.util.Optional<?>) {
+            java.util.Optional<?> opt = (java.util.Optional<?>) val;
+            if (!opt.isPresent()) {
+                return new FieldValue("jdk:Optional:empty", "Optional.empty");
+            }
+            if (depth >= MAX_DEPTH || seen.containsKey(val)) {
+                return new FieldValue("jdk:Optional:<cycle>", "Optional(<cycle>)");
+            }
+            seen.put(val, Boolean.TRUE);
+            try {
+                FieldValue inner = describeValue(opt.get(), seen, depth + 1);
+                return new FieldValue(
+                        "jdk:Optional:" + inner.fingerprint,
+                        "jdk:Optional:" + inner.canonicalFingerprint,
+                        "Optional(" + inner.display + ")"
+                );
+            } finally {
+                seen.remove(val);
+            }
+        }
+        if (val instanceof java.util.OptionalInt) {
+            java.util.OptionalInt o = (java.util.OptionalInt) val;
+            String s = o.isPresent() ? Integer.toString(o.getAsInt()) : "empty";
+            return new FieldValue("jdk:OptionalInt:" + s, "OptionalInt(" + s + ")");
+        }
+        if (val instanceof java.util.OptionalLong) {
+            java.util.OptionalLong o = (java.util.OptionalLong) val;
+            String s = o.isPresent() ? Long.toString(o.getAsLong()) : "empty";
+            return new FieldValue("jdk:OptionalLong:" + s, "OptionalLong(" + s + ")");
+        }
+        if (val instanceof java.util.OptionalDouble) {
+            java.util.OptionalDouble o = (java.util.OptionalDouble) val;
+            String s = o.isPresent() ? Long.toString(Double.doubleToLongBits(o.getAsDouble())) : "empty";
+            String disp = o.isPresent() ? Double.toString(o.getAsDouble()) : "empty";
+            return new FieldValue("jdk:OptionalDouble:" + s, "OptionalDouble(" + disp + ")");
+        }
+        return null;
+    }
+
+    private static FieldValue describeLambda(Object val, IdentityHashMap<Object, Boolean> seen, int depth) {
+        Class<?> cls = val.getClass();
+        String rawName = cls.getName();
+        String normName = normalizeMutationDetail(rawName);
+        String disp = simpleClassName(cls) + "@<id>";
+        if (depth >= MAX_DEPTH || seen.containsKey(val)) {
+            return new FieldValue("lambda:" + rawName, "lambda:" + normName, disp);
+        }
+        Field[] fields;
+        try {
+            fields = cls.getDeclaredFields();
+            java.util.Arrays.sort(fields, java.util.Comparator.comparing(Field::getName));
+        } catch (Throwable ignored) {
+            return new FieldValue("lambda:" + rawName, "lambda:" + normName, disp);
+        }
+        List<String> fpParts = new ArrayList<>();
+        List<String> canonParts = new ArrayList<>();
+        seen.put(val, Boolean.TRUE);
+        try {
+            for (Field field : fields) {
+                if (fpParts.size() >= MAX_POJO_FIELDS) break;
+                int mods = field.getModifiers();
+                if (Modifier.isStatic(mods) || skipPojoType(field.getType())) continue;
+                try {
+                    field.setAccessible(true);
+                    Object child = field.get(val);
+                    if (child != null && skipPojoType(child.getClass())) continue;
+                    FieldValue cfv = describeValue(child, seen, depth + 1);
+                    fpParts.add(field.getName() + "=" + cfv.fingerprint);
+                    canonParts.add(field.getName() + "=" + cfv.canonicalFingerprint);
+                } catch (Throwable ignored) {
+                    // Ignore inaccessible captured fields.
+                }
+            }
+        } finally {
+            seen.remove(val);
+        }
+        if (fpParts.isEmpty()) {
+            // Non-capturing (stateless) lambda: normalize volatile JVM $$Lambda$N/0x... suffix
+            // so functionally equivalent stateless lambdas from the same host (e.g. <clinit> vs reset())
+            // do not produce spurious (X -> X) diffs while still detecting null/type/host changes.
+            return new FieldValue("lambda:" + normName, "lambda:" + normName, disp);
+        }
+        String fpDigest = sha256OfList(fpParts, fpParts.size());
+        String canonDigest = sha256OfList(canonParts, canonParts.size());
+        return new FieldValue(
+                "lambda:" + normName + ":" + fpDigest,
+                "lambda:" + normName + ":" + canonDigest,
+                disp
         );
     }
 
@@ -415,13 +569,13 @@ public final class RewindStaticMutationTracker {
                 || java.lang.ref.SoftReference.class.isAssignableFrom(type);
     }
 
-    private static FieldValue describePojo(Object val, String idHex,
-            IdentityHashMap<Object, Boolean> seen, int depth) {
+    private static FieldValue describePojo(Object val, IdentityHashMap<Object, Boolean> seen, int depth) {
         seen.put(val, Boolean.TRUE);
-        List<String> parts = new ArrayList<>();
+        List<String> fpParts = new ArrayList<>();
+        List<String> canonParts = new ArrayList<>();
         try {
             for (Class<?> cls = val.getClass(); cls != null && !isJdkType(cls)
-                    && parts.size() < MAX_POJO_FIELDS; cls = cls.getSuperclass()) {
+                    && fpParts.size() < MAX_POJO_FIELDS; cls = cls.getSuperclass()) {
                 Field[] fields;
                 try {
                     fields = cls.getDeclaredFields();
@@ -430,7 +584,7 @@ public final class RewindStaticMutationTracker {
                     continue;
                 }
                 for (Field field : fields) {
-                    if (parts.size() >= MAX_POJO_FIELDS) break;
+                    if (fpParts.size() >= MAX_POJO_FIELDS) break;
                     int mods = field.getModifiers();
                     if (Modifier.isStatic(mods) || Modifier.isTransient(mods) || field.isSynthetic()
                             || skipPojoType(field.getType())) continue;
@@ -438,15 +592,21 @@ public final class RewindStaticMutationTracker {
                         field.setAccessible(true);
                         Object child = field.get(val);
                         if (child != null && skipPojoType(child.getClass())) continue;
-                        parts.add(field.getName() + "=" + describeValue(child, seen, depth + 1).fingerprint);
+                        FieldValue cfv = describeValue(child, seen, depth + 1);
+                        fpParts.add(field.getName() + "=" + cfv.fingerprint);
+                        canonParts.add(field.getName() + "=" + cfv.canonicalFingerprint);
                     } catch (Throwable ignored) {
                         // An inaccessible field should not hide the remaining state.
                     }
                 }
             }
-            String digest = sha256OfList(parts, parts.size());
-            return new FieldValue("obj:" + val.getClass().getName() + "@" + idHex + ":" + digest,
-                    simpleClassName(val.getClass()) + "(#" + digest.substring(0, 8) + ")");
+            String fpDigest = sha256OfList(fpParts, fpParts.size());
+            String canonDigest = sha256OfList(canonParts, canonParts.size());
+            String clsName = val.getClass().getName();
+            return new FieldValue(
+                    "obj:" + clsName + ":" + fpDigest,
+                    "obj:" + normalizeMutationDetail(clsName) + ":" + canonDigest,
+                    simpleClassName(val.getClass()) + "(#" + canonDigest.substring(0, 8) + ")");
         } finally {
             seen.remove(val);
         }
@@ -454,39 +614,45 @@ public final class RewindStaticMutationTracker {
 
     private static FieldValue describeCollection(
             Collection<?> col,
-            String idHex,
             IdentityHashMap<Object, Boolean> seen,
             int depth
     ) {
         String clsName = col.getClass().getName();
         String simple = simpleClassName(col.getClass());
         if (seen.containsKey(col)) {
-            return new FieldValue("cycle:" + clsName + "@" + idHex, simple + "@<cycle>");
+            return new FieldValue("cycle:" + clsName, simple + "@<cycle>");
         }
         seen.put(col, Boolean.TRUE);
         try {
             int size = col.size();
             List<String> elemFps = new ArrayList<>(Math.min(size, MAX_COLLECTION_ELEMENTS));
+            List<String> elemCanons = new ArrayList<>(Math.min(size, MAX_COLLECTION_ELEMENTS));
             int count = 0;
             for (Object elem : col) {
                 if (count >= MAX_COLLECTION_ELEMENTS) {
                     break;
                 }
-                elemFps.add(describeValue(elem, seen, depth + 1).fingerprint);
+                FieldValue efv = describeValue(elem, seen, depth + 1);
+                elemFps.add(efv.fingerprint);
+                elemCanons.add(efv.canonicalFingerprint);
                 count++;
             }
             if (col instanceof Set<?>) {
                 Collections.sort(elemFps);
+                Collections.sort(elemCanons);
             }
             String digest = sha256OfList(elemFps, size);
-            String shortHash = digest.substring(0, 8);
-            String fp = "Collection:" + clsName + "@" + idHex + ":size=" + size + ":" + digest;
+            String canonDigest = sha256OfList(elemCanons, size);
+            String shortHash = canonDigest.substring(0, 8);
+            String fp = "Collection:" + clsName + ":size=" + size + ":" + digest;
+            String canonFp = "Collection:" + normalizeMutationDetail(clsName) + ":size=" + size + ":" + canonDigest;
             String disp = simple + "(size=" + size + ",#" + shortHash + ")";
-            return new FieldValue(fp, disp);
+            return new FieldValue(fp, canonFp, disp);
         } catch (Throwable t) {
             return new FieldValue(
-                    "Collection:" + clsName + "@" + idHex + ":err",
-                    normalizeMutationDetail(simple + "@" + idHex)
+                    "Collection:" + clsName + ":err",
+                    "Collection:" + normalizeMutationDetail(clsName) + ":err",
+                    simple + "@<err>"
             );
         } finally {
             seen.remove(col);
@@ -495,39 +661,44 @@ public final class RewindStaticMutationTracker {
 
     private static FieldValue describeMap(
             Map<?, ?> map,
-            String idHex,
             IdentityHashMap<Object, Boolean> seen,
             int depth
     ) {
         String clsName = map.getClass().getName();
         String simple = simpleClassName(map.getClass());
         if (seen.containsKey(map)) {
-            return new FieldValue("cycle:" + clsName + "@" + idHex, simple + "@<cycle>");
+            return new FieldValue("cycle:" + clsName, simple + "@<cycle>");
         }
         seen.put(map, Boolean.TRUE);
         try {
             int size = map.size();
             List<String> entryFps = new ArrayList<>(Math.min(size, MAX_COLLECTION_ELEMENTS));
+            List<String> entryCanons = new ArrayList<>(Math.min(size, MAX_COLLECTION_ELEMENTS));
             int count = 0;
             for (Map.Entry<?, ?> entry : map.entrySet()) {
                 if (count >= MAX_COLLECTION_ELEMENTS) {
                     break;
                 }
-                String kFp = describeValue(entry.getKey(), seen, depth + 1).fingerprint;
-                String vFp = describeValue(entry.getValue(), seen, depth + 1).fingerprint;
-                entryFps.add(kFp + "=>" + vFp);
+                FieldValue kFv = describeValue(entry.getKey(), seen, depth + 1);
+                FieldValue vFv = describeValue(entry.getValue(), seen, depth + 1);
+                entryFps.add(kFv.fingerprint + "=>" + vFv.fingerprint);
+                entryCanons.add(kFv.canonicalFingerprint + "=>" + vFv.canonicalFingerprint);
                 count++;
             }
             Collections.sort(entryFps);
+            Collections.sort(entryCanons);
             String digest = sha256OfList(entryFps, size);
-            String shortHash = digest.substring(0, 8);
-            String fp = "Map:" + clsName + "@" + idHex + ":size=" + size + ":" + digest;
+            String canonDigest = sha256OfList(entryCanons, size);
+            String shortHash = canonDigest.substring(0, 8);
+            String fp = "Map:" + clsName + ":size=" + size + ":" + digest;
+            String canonFp = "Map:" + normalizeMutationDetail(clsName) + ":size=" + size + ":" + canonDigest;
             String disp = simple + "(size=" + size + ",#" + shortHash + ")";
-            return new FieldValue(fp, disp);
+            return new FieldValue(fp, canonFp, disp);
         } catch (Throwable t) {
             return new FieldValue(
-                    "Map:" + clsName + "@" + idHex + ":err",
-                    normalizeMutationDetail(simple + "@" + idHex)
+                    "Map:" + clsName + ":err",
+                    "Map:" + normalizeMutationDetail(clsName) + ":err",
+                    simple + "@<err>"
             );
         } finally {
             seen.remove(map);
@@ -536,7 +707,6 @@ public final class RewindStaticMutationTracker {
 
     private static FieldValue describeArray(
             Object arr,
-            String idHex,
             IdentityHashMap<Object, Boolean> seen,
             int depth
     ) {
@@ -544,13 +714,14 @@ public final class RewindStaticMutationTracker {
         String clsName = cls.getName();
         String compSimple = simpleClassName(cls.getComponentType());
         if (seen.containsKey(arr)) {
-            return new FieldValue("cycle:" + clsName + "@" + idHex, compSimple + "[]@<cycle>");
+            return new FieldValue("cycle:" + clsName, compSimple + "[]@<cycle>");
         }
         seen.put(arr, Boolean.TRUE);
         try {
             int len = Array.getLength(arr);
             int limit = Math.min(len, MAX_COLLECTION_ELEMENTS);
             List<String> itemFps = new ArrayList<>(limit);
+            List<String> itemCanons = null;
             if (arr instanceof boolean[]) {
                 boolean[] a = (boolean[]) arr;
                 for (int i = 0; i < limit; i++) {
@@ -592,16 +763,21 @@ public final class RewindStaticMutationTracker {
                     itemFps.add(Long.toString(Double.doubleToLongBits(a[i])));
                 }
             } else {
+                itemCanons = new ArrayList<>(limit);
                 Object[] a = (Object[]) arr;
                 for (int i = 0; i < limit; i++) {
-                    itemFps.add(describeValue(a[i], seen, depth + 1).fingerprint);
+                    FieldValue ifv = describeValue(a[i], seen, depth + 1);
+                    itemFps.add(ifv.fingerprint);
+                    itemCanons.add(ifv.canonicalFingerprint);
                 }
             }
             String digest = sha256OfList(itemFps, len);
-            String shortHash = digest.substring(0, 8);
-            String fp = "Array:" + clsName + "@" + idHex + ":len=" + len + ":" + digest;
+            String canonDigest = itemCanons != null ? sha256OfList(itemCanons, len) : digest;
+            String shortHash = canonDigest.substring(0, 8);
+            String fp = "Array:" + clsName + ":len=" + len + ":" + digest;
+            String canonFp = "Array:" + normalizeMutationDetail(clsName) + ":len=" + len + ":" + canonDigest;
             String disp = compSimple + "[" + len + "]#" + shortHash;
-            return new FieldValue(fp, disp);
+            return new FieldValue(fp, canonFp, disp);
         } finally {
             seen.remove(arr);
         }
@@ -703,10 +879,16 @@ public final class RewindStaticMutationTracker {
 
     private static final class FieldValue {
         final String fingerprint;
+        final String canonicalFingerprint;
         final String display;
 
         FieldValue(String fingerprint, String display) {
+            this(fingerprint, fingerprint, display);
+        }
+
+        FieldValue(String fingerprint, String canonicalFingerprint, String display) {
             this.fingerprint = fingerprint;
+            this.canonicalFingerprint = canonicalFingerprint;
             this.display = display;
         }
     }

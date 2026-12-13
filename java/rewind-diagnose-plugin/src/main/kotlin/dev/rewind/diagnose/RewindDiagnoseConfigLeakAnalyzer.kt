@@ -662,7 +662,8 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
     private fun invokeRepoNoArgMethod(target: Any, methodName: String): Any? {
         var cls: Class<*>? = target.javaClass
         while (cls != null && cls != Any::class.java) {
-            val method = reflectSafely { cls.getDeclaredMethod(methodName) }.getOrNull()
+            val current = cls
+            val method = reflectSafely { current.getDeclaredMethod(methodName) }.getOrNull()
             if (method != null && method.parameterCount == 0) {
                 return reflectSafely {
                     method.isAccessible = true

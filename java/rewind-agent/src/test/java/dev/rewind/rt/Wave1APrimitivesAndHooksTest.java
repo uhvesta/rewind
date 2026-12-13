@@ -179,17 +179,56 @@ class Wave1APrimitivesAndHooksTest {
         static final State INSTANCE = new State();
     }
 
+    private static final class Ignorer {
+        final java.util.function.Predicate<Throwable> predicate;
+        Ignorer(java.util.function.Predicate<Throwable> predicate) { this.predicate = predicate; }
+    }
+
+    private static final class ResettableFixture {
+        static Ignorer IGNORER = new Ignorer(e -> false);
+        static java.time.Duration TIMEOUT = java.time.Duration.ofSeconds(10);
+        static java.util.concurrent.atomic.AtomicInteger COUNT = new java.util.concurrent.atomic.AtomicInteger(0);
+        static java.util.Map<String, String> CACHE = new java.util.HashMap<>();
+
+        static void reset() {
+            IGNORER = new Ignorer(e -> false);
+            TIMEOUT = java.time.Duration.ofSeconds(10);
+            COUNT = new java.util.concurrent.atomic.AtomicInteger(0);
+            CACHE = new java.util.HashMap<>();
+        }
+    }
+
     @Test void tracksSingletonWithoutDependencyNoise() {
         assertTrue(RewindStaticMutationTracker.isExcludedLoggingClass("org/slf4j/Logger"));
         assertTrue(RewindStaticMutationTracker.isThirdPartyDependencyClass(Test.class, "org/junit/jupiter/api/Test"));
         RewindStaticMutationTracker.registerUserClass(Fixture.class.getName(), Fixture.class.getClassLoader(), false);
+        RewindStaticMutationTracker.registerUserClass(ResettableFixture.class.getName(), ResettableFixture.class.getClassLoader(), false);
         try {
             RewindStaticMutationTracker.Snapshot before = RewindStaticMutationTracker.captureSnapshot();
             Fixture.INSTANCE.count++;
             assertTrue(RewindStaticMutationTracker.diff(before, RewindStaticMutationTracker.captureSnapshot(), "change")
                     .stream().anyMatch(s -> s.contains("Fixture.INSTANCE")));
+
+            // Re-allocating equal POJOs, stateless lambdas, Duration, AtomicInteger, and Map in reset()
+            // must NOT trigger false-positive static mutation diffs.
+            Fixture.INSTANCE.count = 0;
+            RewindStaticMutationTracker.Snapshot beforeReset = RewindStaticMutationTracker.captureSnapshot();
+            ResettableFixture.reset();
+            assertEquals(java.util.Collections.emptyList(),
+                    RewindStaticMutationTracker.diff(beforeReset, RewindStaticMutationTracker.captureSnapshot(), "resetTest"));
+
+            // Real value mutations (Duration change, AtomicInteger change, capturing lambda change) MUST still trigger.
+            ResettableFixture.TIMEOUT = java.time.Duration.ofSeconds(5);
+            ResettableFixture.COUNT.incrementAndGet();
+            java.util.List<String> realDiffs = RewindStaticMutationTracker.diff(
+                    beforeReset, RewindStaticMutationTracker.captureSnapshot(), "mutateTest");
+            assertTrue(realDiffs.stream().anyMatch(s -> s.contains("ResettableFixture.TIMEOUT")),
+                    "Expected Duration mutation diff: " + realDiffs);
+            assertTrue(realDiffs.stream().anyMatch(s -> s.contains("ResettableFixture.COUNT")),
+                    "Expected AtomicInteger mutation diff: " + realDiffs);
         } finally {
             Fixture.INSTANCE.count = 0;
+            ResettableFixture.reset();
             RewindStaticMutationTracker.clearRegistry();
         }
     }

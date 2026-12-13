@@ -2991,7 +2991,8 @@ internal object RewindHermeticityAuditor {
     private fun readRepoFieldInHierarchy(target: Any, fieldName: String): Any? {
         var cls: Class<*>? = target.javaClass
         while (cls != null && cls != Any::class.java) {
-            val field = runCatching { cls.getDeclaredField(fieldName) }.getOrNull()
+            val current = cls
+            val field = runCatching { current.getDeclaredField(fieldName) }.getOrNull()
             if (field != null) {
                 return runCatching {
                     field.isAccessible = true
@@ -3006,7 +3007,8 @@ internal object RewindHermeticityAuditor {
     private fun invokeRepoNoArgMethod(target: Any, methodName: String): Any? {
         var cls: Class<*>? = target.javaClass
         while (cls != null && cls != Any::class.java) {
-            val method = runCatching { cls.getDeclaredMethod(methodName) }.getOrNull()
+            val current = cls
+            val method = runCatching { current.getDeclaredMethod(methodName) }.getOrNull()
             if (method != null && method.parameterCount == 0) {
                 return runCatching {
                     method.isAccessible = true
