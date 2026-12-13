@@ -6043,7 +6043,24 @@ fn verify_deterministic_proof(
     let mut bd = OutcomeBreakdown::default();
     let mut transient: Vec<String> = Vec::new();
     let mut seeds_passed = 0usize;
-    let mut zero_branch_points = false;
+    // Schedule-independence certificate of a fresh depth-1 run (same as `prove_schedule_causation`
+    // step 4): a complete decision manifest with zero decision points and no asyncio ready-queue
+    // choice. Without it one serial order per seed says nothing about the other orders.
+    let certify = |run_id: &str| -> std::result::Result<(), String> {
+        let dir = store.root().join(run_id);
+        let decisions = recorded_decision_count(&dir)
+            .map_err(|why| format!("decision points unknown: {why}"))?;
+        if decisions > 0 {
+            return Err(format!("{decisions} decision point(s) recorded"));
+        }
+        let events = read_events_or_empty(&dir).map_err(|e| format!("trace unreadable: {e:#}"))?;
+        let ready = events.iter().filter(|e| is_asyncio_ready_choice(e)).count();
+        if ready > 0 {
+            return Err(format!("{ready} asyncio ready-queue choice(s) recorded"));
+        }
+        Ok(())
+    };
+    let mut pass_certificate: Option<std::result::Result<(), String>> = None;
     for offset in 0..3u64 {
         let mut run_req = req.clone();
         run_req.seed = req.seed.wrapping_add(offset);
@@ -6053,34 +6070,37 @@ fn verify_deterministic_proof(
         match classify_fresh_run(&rec, reference.as_ref()) {
             FreshRunClass::Pass => {
                 seeds_passed += 1;
-                transient.push(rec.run_id.clone());
                 if offset == 0 {
-                    let bp_path = store.root().join(&rec.run_id).join("branch_points.json");
-                    zero_branch_points = bp_path.is_file()
-                        && read_branch_points_manifest(&bp_path)
-                            .is_ok_and(|m| m.completeness().is_ok() && m.points.is_empty());
-                    if zero_branch_points {
+                    let cert = certify(&rec.run_id);
+                    let certified = cert.is_ok();
+                    pass_certificate = Some(cert);
+                    transient.push(rec.run_id.clone());
+                    if certified {
                         break;
                     }
+                } else {
+                    transient.push(rec.run_id.clone());
                 }
             }
             FreshRunClass::MatchingFailure if offset == 0 => {
                 delete_transient_runs(store, &transient);
                 let replayed =
                     replay_run_and_verify(store, adapter, &rec, &run_req, &mut probes, None)?;
+                let certificate = if replayed { certify(&rec.run_id) } else { Err(String::new()) };
+                let proven = replayed && certificate.is_ok();
                 let mut out = proof.clone();
-                out.verdict = if replayed {
+                out.verdict = if proven {
                     ProofVerdict::ProvenDeterministic
                 } else {
                     ProofVerdict::Inconclusive
                 };
-                out.cause_kind = if replayed {
+                out.cause_kind = if proven {
                     "deterministic_bug".to_string()
                 } else {
                     "still_failing".to_string()
                 };
-                out.necessity_proven = replayed;
-                out.sufficiency_proven = replayed;
+                out.necessity_proven = proven;
+                out.sufficiency_proven = proven;
                 out.pass_twin = None;
                 out.fail_twin = Some(TwinRunSummary::from_record(&rec));
                 out.verification = ProofVerification {
@@ -6091,9 +6111,15 @@ fn verify_deterministic_proof(
                 out.common_prefix_steps = rec.steps;
                 out.probes_executed = probes;
                 out.outcome_breakdown = bd;
-                out.explanation = if replayed {
+                out.explanation = if proven {
                     format!(
-                        "Not fixed: the failure ({reference_text}) still reproduces with 0 schedule switches (PCT depth=1, seed={}) in fresh run '{}', which replays identically.",
+                        "Not fixed: the failure ({reference_text}) still reproduces with 0 schedule switches (PCT depth=1, seed={}) in fresh run '{}', which replays identically, and its complete decision manifest records zero decision points.",
+                        rec.seed, rec.run_id
+                    )
+                } else if replayed {
+                    let why = certificate.as_ref().err().cloned().unwrap_or_default();
+                    format!(
+                        "Not fixed: the failure ({reference_text}) still reproduces at depth 1 (seed={}) in fresh run '{}' and replays identically, but schedule-independence is not certified ({why}), so the bug is not re-proven deterministic.",
                         rec.seed, rec.run_id
                     )
                 } else {
@@ -6135,6 +6161,22 @@ fn verify_deterministic_proof(
         }
     }
     delete_transient_runs(store, &transient);
+    let why = match pass_certificate {
+        Some(Ok(())) => None,
+        Some(Err(why)) => Some(why),
+        None => Some("no certified depth-1 pass".to_string()),
+    };
+    if let Some(why) = why {
+        return Ok(inconclusive_verification(
+            proof,
+            "not_reproduced",
+            format!(
+                "The failure ({reference_text}) did not reproduce in {seeds_passed} depth-1 run(s), but the fix is not established: the current run with the proof seed has {why}, whose alternative orders were not exercised. Measure with `rewind check --seeds 200`."
+            ),
+            probes,
+            bd,
+        ));
+    }
     let mut out = proof.clone();
     out.verdict = ProofVerdict::Fixed;
     out.cause_kind = "fixed".to_string();
@@ -6143,13 +6185,7 @@ fn verify_deterministic_proof(
     out.verification = ProofVerification::default();
     out.probes_executed = probes;
     out.outcome_breakdown = bd;
-    out.explanation = if zero_branch_points {
-        "Fixed on the current code: the depth-1 run with the proof seed is an evidence-eligible pass and its complete decision manifest has zero branch points, so no schedule can differ.".to_string()
-    } else {
-        format!(
-            "Fixed on the current code: the depth-1 runs for {seeds_passed} seeds (proof seed and two more) are evidence-eligible passes. Confirm statistically with `rewind check --seeds 200`."
-        )
-    };
+    out.explanation = "Fixed on the current code: the depth-1 run with the proof seed is an evidence-eligible pass, its complete decision manifest has zero decision points and its trace has no asyncio ready-queue choice, so no schedule can differ.".to_string();
     Ok(out)
 }
 

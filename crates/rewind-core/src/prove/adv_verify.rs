@@ -94,6 +94,9 @@ for s in range(2, D):
     events.append(ev(s, 0, "STEP", "prep", "race.py:%d" % (6 + s), ""))
 events.append(actor(D, choice))
 events.append(actor(D + 1, second))
+if sc.get("asyncio"):
+    # A Python asyncio ready-queue choice among two callbacks (not a thread decision).
+    events.append(ev(D + 2, 0, "STEP", "asyncio.ready", "base_events.py:1", "idx=0/2"))
 emit(events)
 
 sched = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little")
@@ -506,17 +509,24 @@ fn adv_verify_reverifies_fixed_and_skips_never_proven() {
     }
 }
 
-/// (h) Deterministic proof: the fresh depth-1 run fails with a DIFFERENT failure. Before: PROVEN_DETERMINISTIC kept
-/// (old twin). A matching failure stays PROVEN_DETERMINISTIC with the FRESH run as fail twin.
-#[test]
-fn adv_verify_deterministic_proof_with_different_failure_is_unexpected() {
-    let fx = schedule_fixture();
+/// The fixture's evidence re-labelled as a deterministic proof (no pivot, no pass twin).
+fn deterministic_proof(fx: &Fixture) -> CausalProof {
     let mut det = fx.proof.clone();
     det.verdict = ProofVerdict::ProvenDeterministic;
     det.cause_kind = "deterministic_bug".to_string();
     det.pivot = None;
     det.flipped_order = None;
     det.pass_twin = None;
+    det
+}
+
+/// (h) Deterministic proof: the fresh depth-1 run fails with a DIFFERENT failure. Before: PROVEN_DETERMINISTIC kept
+/// (old twin). A matching failure stays PROVEN_DETERMINISTIC with the FRESH run as fail twin, provided the fresh run
+/// is certified schedule-independent (complete manifest, zero decisions: `enabled: [0]`).
+#[test]
+fn adv_verify_deterministic_proof_with_different_failure_is_unexpected() {
+    let fx = schedule_fixture();
+    let det = deterministic_proof(&fx);
 
     fx.set(with(
         buggy(),
@@ -527,13 +537,63 @@ fn adv_verify_deterministic_proof_with_different_failure_is_unexpected() {
     assert_eq!(out.verdict, ProofVerdict::Inconclusive, "{}", show(&out));
     assert_eq!(out.cause_kind, "verification_unexpected_failure", "{}", show(&out));
 
-    fx.set(buggy());
+    fx.set(with(buggy(), json!({"enabled": [0]})));
     let out = fx.verify(&det);
     assert_eq!(out.verdict, ProofVerdict::ProvenDeterministic, "{}", show(&out));
     let fresh = out.fail_twin.as_ref().unwrap();
     assert_ne!(fresh.run_id, fx.fail_rec.run_id, "{}", show(&out));
     assert!(out.verification.fail_replayed_identical, "{}", show(&out));
     let _ = &fx.req;
+}
+
+/// Deterministic proof, current code still fails at depth 1 but the fresh run records 1 decision point (two threads
+/// enabled at decision 3). Before: PROVEN_DETERMINISTIC re-asserted from one serial order. After: still_failing.
+#[test]
+fn adv_verify_deterministic_still_failing_with_decision_is_not_reproven() {
+    let fx = schedule_fixture();
+    fx.set(buggy());
+    let out = fx.verify(&deterministic_proof(&fx));
+    assert_eq!(out.verdict, ProofVerdict::Inconclusive, "{}", show(&out));
+    assert_eq!(out.cause_kind, "still_failing", "{}", show(&out));
+    assert!(out.explanation.contains("1 decision point(s)"), "{}", show(&out));
+    assert!(!out.necessity_proven && !out.sufficiency_proven, "{}", show(&out));
+    let fresh = out.fail_twin.as_ref().unwrap();
+    assert_ne!(fresh.run_id, fx.fail_rec.run_id, "{}", show(&out));
+}
+
+/// Same failure, zero decision points, but an asyncio ready-queue choice (`idx=0/2`) in the trace. Before:
+/// PROVEN_DETERMINISTIC. After: still_failing (the ready-queue order is a schedule choice).
+#[test]
+fn adv_verify_deterministic_still_failing_with_asyncio_choice_is_not_reproven() {
+    let fx = schedule_fixture();
+    fx.set(with(buggy(), json!({"enabled": [0], "asyncio": true})));
+    let out = fx.verify(&deterministic_proof(&fx));
+    assert_eq!(out.verdict, ProofVerdict::Inconclusive, "{}", show(&out));
+    assert_eq!(out.cause_kind, "still_failing", "{}", show(&out));
+    assert!(out.explanation.contains("asyncio"), "{}", show(&out));
+}
+
+/// Current code passes at depth 1 on 3 seeds but the run has 1 decision point whose other order was never run.
+/// Before: FIXED. After: not_reproduced.
+#[test]
+fn adv_verify_deterministic_passes_with_decision_is_not_fixed() {
+    let fx = schedule_fixture();
+    fx.set(with(buggy(), json!({"bug": false})));
+    let out = fx.verify(&deterministic_proof(&fx));
+    assert_eq!(out.verdict, ProofVerdict::Inconclusive, "{}", show(&out));
+    assert_eq!(out.cause_kind, "not_reproduced", "{}", show(&out));
+    assert_eq!(out.probes_executed, 3, "all 3 seeds run: {}", show(&out));
+    assert!(out.explanation.contains("1 decision point(s)"), "{}", show(&out));
+}
+
+/// Current code passes at depth 1 and the complete manifest has zero decisions -> FIXED (non-regression).
+#[test]
+fn adv_verify_deterministic_passes_with_zero_decision_certificate_is_fixed() {
+    let fx = schedule_fixture();
+    fx.set(with(buggy(), json!({"bug": false, "enabled": [0]})));
+    let out = fx.verify(&deterministic_proof(&fx));
+    assert_eq!(out.verdict, ProofVerdict::Fixed, "{}", show(&out));
+    assert_eq!(out.probes_executed, 1, "{}", show(&out));
 }
 
 /// The exact path is still used when nothing changed: the recorded twins replay identically -> PROVEN_CAUSAL.
