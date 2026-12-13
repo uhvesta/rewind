@@ -414,57 +414,300 @@ pub fn planned_plugin_files(
     files
 }
 
-/// Overwrites only the targeted `rewind` plugin directories cleanly (removing any stale files
-/// inside `rewind/` first, while never touching sibling plugins).
+/// Written into each plugin root: the root-relative paths of the files Rewind installed there,
+/// one per line. Uninstall and reinstall only ever remove these.
+pub const PLUGIN_MANIFEST_NAME: &str = ".rewind-manifest";
+
+/// Points at which `install_plugins_to_home_with` consults its fault hook (tests inject I/O
+/// failures here).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PluginInstallStep {
+    StageFile,
+    Swap,
+}
+
+/// Root-relative path with only normal components (no `..`, no absolute prefix).
+fn safe_rel_path(raw: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(raw.trim());
+    let ok = !p.as_os_str().is_empty()
+        && p.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    ok.then_some(p)
+}
+
+/// Files Rewind owns under `root`: its manifest, or for installs that predate the manifest, every
+/// file any selection of the embedded bundle could have written there.
+fn rewind_owned_files(root: &Path, home_dir: &Path) -> Result<Vec<PathBuf>> {
+    let manifest = root.join(PLUGIN_MANIFEST_NAME);
+    if manifest.is_file() {
+        let raw = fs::read_to_string(&manifest)
+            .with_context(|| format!("failed to read {}", manifest.display()))?;
+        return Ok(raw.lines().filter_map(safe_rel_path).collect());
+    }
+    let every_skill = SkillSelection {
+        include_debug: true,
+        include_gradle_skill: true,
+        include_repro: true,
+        include_boundary: true,
+        include_gradle_bundle: false,
+    };
+    Ok(planned_plugin_files(SkillTarget::All, home_dir, every_skill)
+        .into_iter()
+        .filter_map(|(p, _)| p.strip_prefix(root).ok().map(Path::to_path_buf))
+        .collect())
+}
+
+/// Every non-directory entry under `dir` (symlinks are not followed), relative to `dir`.
+fn list_files_rel(dir: &Path) -> Result<Vec<PathBuf>> {
+    fn walk(base: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        let here = base.join(rel);
+        for entry in fs::read_dir(&here).with_context(|| format!("failed to read {}", here.display()))? {
+            let entry = entry?;
+            let child = rel.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                walk(base, &child, out)?;
+            } else {
+                out.push(child);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    if dir.is_dir() {
+        walk(dir, Path::new(""), &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Removes empty directories below and including `dir`; returns true when `dir` itself was removed.
+fn prune_empty_dirs(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            prune_empty_dirs(&entry.path());
+        }
+    }
+    fs::remove_dir(dir).is_ok()
+}
+
+fn copy_entry(src: &Path, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let meta = fs::symlink_metadata(src)?;
+    #[cfg(unix)]
+    if meta.file_type().is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(src)?, dest)
+            .with_context(|| format!("failed to copy link {}", src.display()))?;
+        return Ok(());
+    }
+    if meta.is_file() {
+        fs::copy(src, dest).with_context(|| format!("failed to copy {}", src.display()))?;
+    }
+    Ok(())
+}
+
+/// Builds the complete new bundle for one plugin root in `staging`: the user's own files carried
+/// over from the current install, the selected Rewind files, and the manifest; then reads every
+/// Rewind file back to validate it.
+fn stage_plugin_root(
+    root: &Path,
+    staging: &Path,
+    files: &[(PathBuf, &'static str)],
+    home_dir: &Path,
+    fault: &mut dyn FnMut(PluginInstallStep, &Path) -> Result<()>,
+) -> Result<()> {
+    if fs::symlink_metadata(staging).is_ok() {
+        fs::remove_dir_all(staging)
+            .with_context(|| format!("failed to clear {}", staging.display()))?;
+    }
+    fs::create_dir_all(staging).with_context(|| format!("failed to create {}", staging.display()))?;
+    if root.is_dir() {
+        let owned = rewind_owned_files(root, home_dir)?;
+        for rel in list_files_rel(root)? {
+            if rel != Path::new(PLUGIN_MANIFEST_NAME) && !owned.contains(&rel) {
+                copy_entry(&root.join(&rel), &staging.join(&rel))?;
+            }
+        }
+    }
+    let mut manifest = String::new();
+    for (path, content) in files {
+        let rel = path.strip_prefix(root).with_context(|| {
+            format!("{} is outside plugin root {}", path.display(), root.display())
+        })?;
+        let dest = staging.join(rel);
+        fault(PluginInstallStep::StageFile, &dest)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+        fs::write(&dest, content).with_context(|| format!("failed to write {}", dest.display()))?;
+        manifest.push_str(&rel.to_string_lossy().replace('\\', "/"));
+        manifest.push('\n');
+    }
+    let manifest_path = staging.join(PLUGIN_MANIFEST_NAME);
+    fs::write(&manifest_path, &manifest)
+        .with_context(|| format!("failed to write {}", manifest_path.display()))?;
+    for (path, content) in files {
+        let dest = staging.join(path.strip_prefix(root)?);
+        let actual = fs::read(&dest).with_context(|| format!("failed to verify {}", dest.display()))?;
+        if actual != content.as_bytes() {
+            bail!("staged file {} does not match the embedded bundle", dest.display());
+        }
+    }
+    Ok(())
+}
+
+/// Moves the current `root` (if any) to `old` and `staging` into `root`, putting `old` back if the
+/// second rename fails. Returns where the previous root now lives.
+fn swap_plugin_root(root: &Path, staging: &Path, old: PathBuf) -> Result<Option<PathBuf>> {
+    let had_old = fs::symlink_metadata(root).is_ok();
+    if had_old {
+        if fs::symlink_metadata(&old).is_ok() {
+            fs::remove_dir_all(&old)
+                .with_context(|| format!("failed to clear {}", old.display()))?;
+        }
+        fs::rename(root, &old)
+            .with_context(|| format!("failed to move {} aside", root.display()))?;
+    }
+    if let Err(err) = fs::rename(staging, root) {
+        if had_old {
+            let _ = fs::rename(&old, root);
+        }
+        return Err(err)
+            .with_context(|| format!("failed to move new bundle into {}", root.display()));
+    }
+    Ok(had_old.then_some(old))
+}
+
+/// Installs the selected bundle into each targeted `rewind` plugin root without ever leaving a
+/// root half-written: every root is staged completely in a sibling directory and validated, then
+/// swapped in (old root renamed aside, new renamed in, old removed). Any failure, including a
+/// failed Gradle bundle, leaves every previous install exactly as it was. Files Rewind did not
+/// install (not in the previous manifest) are carried over; sibling plugins are never touched.
 pub fn install_plugins_to_home(
     target: SkillTarget,
     home_dir: &Path,
     selection: SkillSelection,
 ) -> Result<Vec<PathBuf>> {
+    install_plugins_to_home_with(target, home_dir, selection, &mut |_, _| Ok(()))
+}
+
+pub fn install_plugins_to_home_with(
+    target: SkillTarget,
+    home_dir: &Path,
+    selection: SkillSelection,
+    fault: &mut dyn FnMut(PluginInstallStep, &Path) -> Result<()>,
+) -> Result<Vec<PathBuf>> {
     let roots = target_plugin_roots(target, home_dir);
-    for (_, root) in &roots {
-        if root.exists() {
-            fs::remove_dir_all(root).with_context(|| {
-                format!("failed to clean existing plugin directory {}", root.display())
-            })?;
-        }
-    }
-
     let files = planned_plugin_files(target, home_dir, selection);
-    let mut written = Vec::with_capacity(files.len());
-    for (path, content) in files {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    let pid = std::process::id();
+    let sibling = |root: &Path, tag: &str| {
+        let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        root.with_file_name(format!(".{name}.{tag}-{pid}"))
+    };
+
+    // 1. Stage and validate every root; nothing live is touched yet.
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut result: Result<()> = Ok(());
+    for (_, root) in &roots {
+        let staging = sibling(root.as_path(), "staging");
+        staged.push((root.clone(), staging.clone()));
+        let root_files: Vec<(PathBuf, &'static str)> =
+            files.iter().filter(|(p, _)| p.starts_with(root)).cloned().collect();
+        if let Err(err) = stage_plugin_root(root, &staging, &root_files, home_dir, &mut *fault) {
+            result = Err(err);
+            break;
         }
-        fs::write(&path, content)
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        written.push(path);
+    }
+    let mut written: Vec<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
+    if result.is_ok() && selection.include_gradle_bundle {
+        match install_gradle_to_dir(&home_dir.join(".rewind")) {
+            Ok(gradle_written) => written.extend(gradle_written),
+            Err(err) => result = Err(err),
+        }
+    }
+    if let Err(err) = result {
+        for (_, staging) in &staged {
+            let _ = fs::remove_dir_all(staging);
+        }
+        return Err(err.context("plugin install aborted; previous install left unchanged"));
     }
 
-    if selection.include_gradle_bundle {
-        let gradle_dir = home_dir.join(".rewind");
-        let gradle_written = install_gradle_to_dir(&gradle_dir)?;
-        written.extend(gradle_written);
+    // 2. Swap each root in; roll every swapped root back if any step fails.
+    let mut swapped: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut swap_err = None;
+    for (root, staging) in &staged {
+        let old = sibling(root.as_path(), "old");
+        let step = fault(PluginInstallStep::Swap, root)
+            .and_then(|()| swap_plugin_root(root, staging, old));
+        match step {
+            Ok(old) => swapped.push((root.clone(), old)),
+            Err(err) => {
+                swap_err = Some(err);
+                break;
+            }
+        }
     }
-
+    if let Some(err) = swap_err {
+        for (root, old) in swapped.iter().rev() {
+            let _ = fs::remove_dir_all(root);
+            if let Some(old) = old {
+                let _ = fs::rename(old, root);
+            }
+        }
+        for (_, staging) in &staged {
+            let _ = fs::remove_dir_all(staging);
+        }
+        return Err(err.context("plugin install rolled back; previous install restored"));
+    }
+    for (_, old) in &swapped {
+        if let Some(old) = old {
+            let _ = fs::remove_dir_all(old);
+        }
+    }
     Ok(written)
 }
 
+/// What uninstall did to one plugin root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PluginUninstallOutcome {
+    pub root: PathBuf,
+    pub removed: Vec<PathBuf>,
+    /// Files Rewind did not install, left in place (the root survives when this is non-empty).
+    pub kept: Vec<PathBuf>,
+    pub root_removed: bool,
+}
+
+/// Removes only the files Rewind installed (per the root's manifest, or the embedded bundle's file
+/// list for older installs) and then any directory left empty; everything else stays.
 pub fn uninstall_plugins_from_home(
     target: SkillTarget,
     home_dir: &Path,
-) -> Result<Vec<PathBuf>> {
-    let mut removed = Vec::new();
+) -> Result<Vec<PluginUninstallOutcome>> {
+    let mut outcomes = Vec::new();
     for (_, root) in target_plugin_roots(target, home_dir) {
-        if root.exists() {
-            fs::remove_dir_all(&root).with_context(|| {
-                format!("failed to remove plugin directory {}", root.display())
-            })?;
-            removed.push(root);
+        if !root.is_dir() {
+            continue;
         }
+        let mut owned = rewind_owned_files(&root, home_dir)?;
+        owned.push(PathBuf::from(PLUGIN_MANIFEST_NAME));
+        let mut removed = Vec::new();
+        for rel in &owned {
+            let path = root.join(rel);
+            if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_dir()) {
+                fs::remove_file(&path)
+                    .with_context(|| format!("failed to remove {}", path.display()))?;
+                removed.push(path);
+            }
+        }
+        let root_removed = prune_empty_dirs(&root);
+        let kept = list_files_rel(&root)?.into_iter().map(|rel| root.join(rel)).collect();
+        outcomes.push(PluginUninstallOutcome { root, removed, kept, root_removed });
     }
-    Ok(removed)
+    Ok(outcomes)
 }
 
 fn find_fallback_jar(workspace_rel: &str, lib_name: &str) -> Option<Vec<u8>> {
@@ -896,7 +1139,7 @@ pub fn handle_install_skills(args: &InstallSkillsArgs) -> Result<i32> {
     let planned = planned_plugin_files(args.target, &home_dir, selection);
     let roots = target_plugin_roots(args.target, &home_dir);
 
-    println!("This will cleanly overwrite the following Rewind plugin directories:");
+    println!("This will stage, validate, then swap in the Rewind bundle for these plugin directories (files you added there are kept; on any failure the previous install is restored):");
     for (host, root) in &roots {
         println!("  [{host}] {}", root.display());
     }
@@ -953,7 +1196,7 @@ pub fn handle_uninstall_skills(args: &UninstallSkillsArgs) -> Result<i32> {
     let home_dir = resolve_home_dir()?;
     let roots = target_plugin_roots(args.target, &home_dir);
 
-    println!("This will remove ONLY the following Rewind plugin directories:");
+    println!("This will remove ONLY the files Rewind installed in these plugin directories (other files are kept):");
     for (host, root) in &roots {
         let state = if root.exists() { "exists" } else { "absent" };
         println!("  [{host}] {} ({state})", root.display());
@@ -975,10 +1218,21 @@ pub fn handle_uninstall_skills(args: &UninstallSkillsArgs) -> Result<i32> {
         }
     }
 
-    let removed = uninstall_plugins_from_home(args.target, &home_dir)?;
-    for dir in &removed {
-        println!("Removed {}", dir.display());
-        any_removed = true;
+    for outcome in uninstall_plugins_from_home(args.target, &home_dir)? {
+        if outcome.root_removed {
+            println!("Removed {}", outcome.root.display());
+        } else {
+            println!(
+                "Removed {} Rewind file(s) from {}; kept {} file(s) Rewind did not install:",
+                outcome.removed.len(),
+                outcome.root.display(),
+                outcome.kept.len()
+            );
+            for kept in &outcome.kept {
+                println!("  kept: {}", kept.display());
+            }
+        }
+        any_removed |= !outcome.removed.is_empty();
     }
     if !any_removed {
         println!("No installed Rewind plugin directories found.");
@@ -1249,10 +1503,12 @@ mod tests {
             fs::write(p, "keep-me").unwrap();
         }
 
-        // Plant a stale file inside our plugin dirs to verify clean overwrite.
-        let stale_file = home.join(".claude/plugins/rewind/stale.txt");
+        // A pre-manifest install: a stale Rewind file is replaced, a user's own file is kept.
+        let stale_file = home.join(".claude/plugins/rewind/skills/rewind-debug/SKILL.md");
         fs::create_dir_all(stale_file.parent().unwrap()).unwrap();
         fs::write(&stale_file, "stale").unwrap();
+        let user_file = home.join(".claude/plugins/rewind/notes.txt");
+        fs::write(&user_file, "mine").unwrap();
 
         let sel = SkillSelection {
             include_debug: true,
@@ -1263,8 +1519,9 @@ mod tests {
         };
         install_plugins_to_home(SkillTarget::All, home, sel).unwrap();
 
-        // Stale file was cleaned up.
-        assert!(!stale_file.exists());
+        assert_eq!(fs::read_to_string(&stale_file).unwrap(), SKILL_REWIND_DEBUG);
+        assert_eq!(fs::read_to_string(&user_file).unwrap(), "mine");
+        assert!(home.join(".claude/plugins/rewind").join(PLUGIN_MANIFEST_NAME).is_file());
 
         // Antigravity bundle
         assert_eq!(
@@ -1450,16 +1707,145 @@ mod tests {
             .join(".claude/plugins/rewind/skills/rewind-repro/SKILL.md")
             .exists());
 
-        // Uninstall removes ONLY rewind plugin directories and leaves sibling plugins intact.
-        let removed = uninstall_plugins_from_home(SkillTarget::All, home).unwrap();
-        assert_eq!(removed.len(), 3);
+        // Uninstall removes ONLY Rewind's files: the user's file (and its directory) survives
+        // every reinstall and the uninstall; sibling plugins are untouched.
+        assert_eq!(fs::read_to_string(&user_file).unwrap(), "mine");
+        let outcomes = uninstall_plugins_from_home(SkillTarget::All, home).unwrap();
+        assert_eq!(outcomes.len(), 3);
         assert!(!home.join(".gemini/config/plugins/rewind").exists());
         assert!(!home.join(".copilot/installed-plugins/rewind").exists());
-        assert!(!home.join(".claude/plugins/rewind").exists());
+        let claude = outcomes.iter().find(|o| o.root.ends_with(".claude/plugins/rewind")).unwrap();
+        assert!(!claude.root_removed);
+        assert_eq!(claude.kept, vec![user_file.clone()]);
+        assert_eq!(fs::read_to_string(&user_file).unwrap(), "mine");
+        assert!(!home.join(".claude/plugins/rewind/skills").exists());
+        assert!(!home.join(".claude/plugins/rewind/CLAUDE.md").exists());
 
         for p in [&sibling_antigravity, &sibling_copilot, &sibling_claude] {
             assert_eq!(fs::read_to_string(p).unwrap(), "keep-me");
         }
+    }
+
+    fn full_selection() -> SkillSelection {
+        SkillSelection {
+            include_debug: true,
+            include_gradle_skill: true,
+            include_repro: true,
+            include_boundary: true,
+            include_gradle_bundle: false,
+        }
+    }
+
+    /// Every file under `dir` with its contents, for before/after comparison.
+    fn snapshot_tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files: Vec<(PathBuf, Vec<u8>)> = list_files_rel(dir)
+            .unwrap()
+            .into_iter()
+            .map(|rel| {
+                let bytes = fs::read(dir.join(&rel)).unwrap();
+                (rel, bytes)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn install_skills_failure_mid_install_leaves_previous_install_intact() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+        let only_repro = SkillSelection {
+            include_debug: false,
+            include_gradle_skill: false,
+            include_repro: true,
+            include_boundary: false,
+            include_gradle_bundle: false,
+        };
+        install_plugins_to_home(SkillTarget::All, home, only_repro).unwrap();
+        fs::write(home.join(".claude/plugins/rewind/notes.txt"), "mine").unwrap();
+        let parents = [
+            home.join(".gemini/config/plugins"),
+            home.join(".copilot/installed-plugins"),
+            home.join(".claude/plugins"),
+        ];
+        let before: Vec<_> = parents.iter().map(|p| snapshot_tree(p)).collect();
+
+        // Failure while staging the second root: nothing live was touched.
+        let mut writes = 0;
+        let err = install_plugins_to_home_with(SkillTarget::All, home, full_selection(), &mut |step: PluginInstallStep, path: &Path| -> Result<()> {
+            if step == PluginInstallStep::StageFile && path.to_string_lossy().contains(".copilot") {
+                writes += 1;
+                if writes == 2 {
+                    bail!("simulated disk full");
+                }
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("simulated disk full"));
+        let after: Vec<_> = parents.iter().map(|p| snapshot_tree(p)).collect();
+        assert_eq!(before, after, "staging failure must not change any install");
+
+        // Failure swapping the last root after two roots were already swapped: all rolled back.
+        let claude_root = home.join(".claude/plugins/rewind");
+        let err = install_plugins_to_home_with(SkillTarget::All, home, full_selection(), &mut |step: PluginInstallStep, path: &Path| -> Result<()> {
+            if step == PluginInstallStep::Swap && path == claude_root.as_path() {
+                bail!("simulated rename failure");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("rolled back"));
+        let after: Vec<_> = parents.iter().map(|p| snapshot_tree(p)).collect();
+        assert_eq!(before, after, "swap failure must restore every previous install");
+        assert!(!home.join(".gemini/config/plugins/rewind/skills/rewind-debug").exists());
+
+        // And a successful reinstall still works afterwards, keeping the user's file.
+        install_plugins_to_home(SkillTarget::All, home, full_selection()).unwrap();
+        assert!(home.join(".gemini/config/plugins/rewind/skills/rewind-debug/SKILL.md").is_file());
+        assert_eq!(fs::read_to_string(claude_root.join("notes.txt")).unwrap(), "mine");
+        for parent in &parents {
+            for entry in fs::read_dir(parent).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert_eq!(name, "rewind", "leftover staging/old dir {name} in {}", parent.display());
+            }
+        }
+    }
+
+    #[test]
+    fn uninstall_skills_keeps_unmanaged_files_including_for_pre_manifest_installs() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+        install_plugins_to_home(SkillTarget::All, home, full_selection()).unwrap();
+        let claude_root = home.join(".claude/plugins/rewind");
+        let own_skill = claude_root.join("skills/my-own/SKILL.md");
+        fs::create_dir_all(own_skill.parent().unwrap()).unwrap();
+        fs::write(&own_skill, "user skill").unwrap();
+        // Simulate an install that predates the manifest: fall back to the embedded file list.
+        let ag_root = home.join(".gemini/config/plugins/rewind");
+        fs::remove_file(ag_root.join(PLUGIN_MANIFEST_NAME)).unwrap();
+        let ag_user = ag_root.join("rules/LOCAL.md");
+        fs::write(&ag_user, "local rule").unwrap();
+
+        let outcomes = uninstall_plugins_from_home(SkillTarget::All, home).unwrap();
+        let by_root = |r: &Path| outcomes.iter().find(|o| o.root == r).unwrap().clone();
+        let claude = by_root(&claude_root);
+        assert!(!claude.root_removed);
+        assert_eq!(claude.kept, vec![own_skill.clone()]);
+        assert_eq!(fs::read_to_string(&own_skill).unwrap(), "user skill");
+        assert!(!claude_root.join("skills/rewind-debug").exists(), "emptied dirs are removed");
+        assert!(!claude_root.join(PLUGIN_MANIFEST_NAME).exists());
+        let ag = by_root(&ag_root);
+        assert!(!ag.root_removed);
+        assert_eq!(ag.kept, vec![ag_user.clone()]);
+        assert!(!ag_root.join("rules/AGENTS.md").exists());
+        assert!(!ag_root.join("plugin.json").exists());
+        let copilot = by_root(&home.join(".copilot/installed-plugins/rewind"));
+        assert!(copilot.root_removed && copilot.kept.is_empty());
+        // Second uninstall is a no-op on what is left.
+        let again = uninstall_plugins_from_home(SkillTarget::All, home).unwrap();
+        assert!(again.iter().all(|o| o.removed.is_empty()));
+        assert_eq!(fs::read_to_string(&own_skill).unwrap(), "user skill");
     }
 
     #[test]
