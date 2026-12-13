@@ -7192,10 +7192,9 @@ public final class RewindScheduler {
             maybeAdvanceClockOnPollLocked(me);
             applyWallClockChaosLocked(me);
             nanoReadOffset = satAdd(nanoReadOffset, 1_000L);
-            long baseSec = Math.floorDiv(baseWallEpochMs, 1000L);
-            long baseNano = Math.floorMod(baseWallEpochMs, 1000L) * 1_000_000L;
-            long adjNs = satAdd(baseNano, satAdd(satAdd(virtualTimeNs, nanoReadOffset), wallClockSkewNs));
-            return java.time.Instant.ofEpochSecond(baseSec, adjNs);
+            // F-SYNC-70: same millisecond as currentTimeMillis(); no sub-ms digits on a Java 8 (ms-resolution) clock.
+            return VirtualWallClock.instant(baseWallEpochMs, satAdd(virtualTimeNs, wallClockSkewNs),
+                    nanoReadOffset, VirtualWallClock.MILLIS_RESOLUTION);
         } finally {
             schedLock.unlock();
         }
