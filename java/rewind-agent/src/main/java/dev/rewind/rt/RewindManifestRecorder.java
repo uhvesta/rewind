@@ -417,7 +417,11 @@ public final class RewindManifestRecorder {
     }
 
     private boolean isDeclaredTestInputResolved(Path realPath) {
-        if (isUnderRunDir(realPath) || isTempPath(realPath)) {
+        // Temp paths are scratch, except inside a project that itself lives under a temp root (a CI checkout
+        // in /tmp): its files are real inputs and must still be reported when undeclared (F-RTSOUND-22).
+        boolean inProject = realProjectRoot != null && isSubpath(realPath, realProjectRoot)
+                && !isTempRoot(realProjectRoot);
+        if (isUnderRunDir(realPath) || (isTempPath(realPath) && !inProject)) {
             return true;
         }
         List<Path> declared = getDeclaredInputPaths();
@@ -691,6 +695,10 @@ public final class RewindManifestRecorder {
             }
         }
         return false;
+    }
+
+    private static boolean isTempRoot(Path realPath) {
+        return tempRootPaths().contains(realPath);
     }
 
     private static boolean isTempOrDevPath(Path realPath) {
