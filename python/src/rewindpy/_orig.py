@@ -280,6 +280,9 @@ orig_os_mkdir = _os.mkdir
 orig_os_makedirs = _os.makedirs
 orig_os_rename = _os.rename
 orig_os_replace = _os.replace
+orig_os_open = _os.open
+orig_os_write = _os.write
+orig_os_close = _os.close
 
 orig_selector_selects: dict[type, object] = {}
 for _sel_name in (

@@ -81,16 +81,93 @@ class ScheduleDecision:
     clock_advance_ns: int | None = None
 
 
+def _raw_write_all(fd: int, data: bytes | bytearray | memoryview) -> None:
+    view = memoryview(data)
+    total = len(view)
+    offset = 0
+    while offset < total:
+        written = _orig.orig_os_write(fd, view[offset:])
+        if written <= 0:
+            break
+        offset += written
+
+
+def _open_raw_fd(path: Path, flags: int) -> int:
+    open_flags = flags | getattr(os, "O_BINARY", 0)
+    return _orig.orig_os_open(str(path), open_flags, 0o666)
+
+
+class _RawFdFile:
+    """Minimal buffered raw-fd file handle immune to io.BufferedWriter/TextIOWrapper hooks
+    (such as ``blockbuster`` blocking-I/O detection inside active asyncio event loops).
+    """
+
+    __slots__ = ("_fd", "_buf", "closed")
+
+    def __init__(self, path: Path, *, append: bool = False) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+        self._fd: int = _open_raw_fd(path, flags)
+        self._buf = bytearray()
+        self.closed: bool = False
+
+    def fileno(self) -> int:
+        if self.closed:
+            raise ValueError("I/O operation on closed file")
+        return self._fd
+
+    def write(self, data: bytes | bytearray | memoryview | str) -> int:
+        if self.closed:
+            raise ValueError("I/O operation on closed file")
+        raw = data.encode("utf-8") if isinstance(data, str) else data
+        self._buf.extend(raw)
+        if len(self._buf) >= 8192:
+            _raw_write_all(self._fd, self._buf)
+            self._buf.clear()
+        return len(raw)
+
+    def flush(self) -> None:
+        if not self.closed and self._buf:
+            _raw_write_all(self._fd, self._buf)
+            self._buf.clear()
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                if self._buf:
+                    _raw_write_all(self._fd, self._buf)
+                    self._buf.clear()
+            finally:
+                self.closed = True
+                _orig.orig_os_close(self._fd)
+
+
+def open_raw_fd_file(path: str | Path, *, append: bool = False) -> _RawFdFile:
+    p = Path(path)
+    _orig.orig_os_makedirs(p.parent, exist_ok=True)
+    return _RawFdFile(p, append=append)
+
+
 class ScheduleWriter:
-    """Streaming writer for binary schedule.bin files."""
+    """Streaming writer for binary schedule.bin files.
+
+    Uses raw saved ``os.open``/``os.write``/``os.close`` instead of ``io.BufferedWriter``
+    so async blocking-I/O detectors like ``blockbuster`` never trip on Rewind's own trace writes.
+    """
 
     __slots__ = ("path", "_fp", "count")
 
     def __init__(self, path: str | Path, seed: int, flags: int = 0) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._fp: BinaryIO = open(self.path, "wb")
-        self._fp.write(struct.pack(SCHEDULE_HEADER_FMT, SCHEDULE_MAGIC, SCHEDULE_VERSION, flags, seed & 0xFFFFFFFFFFFFFFFF))
+        self._fp: Any = open_raw_fd_file(self.path, append=False)
+        self._fp.write(
+            struct.pack(
+                SCHEDULE_HEADER_FMT,
+                SCHEDULE_MAGIC,
+                SCHEDULE_VERSION,
+                flags,
+                seed & 0xFFFFFFFFFFFFFFFF,
+            )
+        )
         self._fp.flush()
         self.count = 0
 
@@ -107,7 +184,9 @@ class ScheduleWriter:
         buf = bytearray(encode_uleb128(thread_id))
         buf.append(decision_kind & 0xFF)
         if decision_kind == DECISION_CLOCK_JUMP:
-            buf.extend(encode_uleb128(0 if clock_advance_ns is None else clock_advance_ns))
+            buf.extend(
+                encode_uleb128(0 if clock_advance_ns is None else clock_advance_ns)
+            )
         self._fp.write(buf)
         self.count += 1
 
@@ -173,12 +252,11 @@ class EventWriter:
         self.count: int = 0
         self._closed: bool = False
         self._spool_mem: io.BytesIO | None = io.BytesIO() if self.defer_write else None
-        self._spool_fp: BinaryIO | None = None
+        self._spool_fp: Any = None
         self._spool_path: Path | None = None
-        self._fp: TextIO | None = None
+        self._fp: Any = None
         if not self.defer_write:
-            _orig.orig_os_makedirs(self.path.parent, exist_ok=True)
-            self._fp = _orig.orig_builtins_open(self.path, "w", encoding="utf-8", newline="\n")
+            self._fp = open_raw_fd_file(self.path, append=False)
 
     def emit(
         self,
@@ -214,12 +292,11 @@ class EventWriter:
         if self._closed:
             return
         if self._fp is not None and not self._fp.closed:
-            self._fp.write(line)
+            self._fp.write(line_bytes)
         elif self._spool_mem is not None:
             if self._spool_mem.tell() + len(line_bytes) > _SPOOL_MEM_LIMIT:
-                _orig.orig_os_makedirs(self.path.parent, exist_ok=True)
                 spool_path = self.path.with_name(f".{self.path.name}.spool")
-                sp = _orig.orig_builtins_open(spool_path, "wb")
+                sp = open_raw_fd_file(spool_path, append=False)
                 sp.write(self._spool_mem.getvalue())
                 sp.write(line_bytes)
                 self._spool_mem.close()
@@ -242,15 +319,17 @@ class EventWriter:
             assert self._spool_path is not None
             _orig.orig_os_replace(self._spool_path, self.path)
             self._spool_path = None
-            self._fp = _orig.orig_builtins_open(self.path, "a", encoding="utf-8", newline="\n")
+            self._fp = open_raw_fd_file(self.path, append=True)
             self.defer_write = False
         elif self._spool_mem is not None:
-            _orig.orig_os_makedirs(self.path.parent, exist_ok=True)
-            with _orig.orig_builtins_open(self.path, "wb") as out_fp:
+            out_fp = open_raw_fd_file(self.path, append=False)
+            try:
                 out_fp.write(self._spool_mem.getvalue())
+            finally:
+                out_fp.close()
             self._spool_mem.close()
             self._spool_mem = None
-            self._fp = _orig.orig_builtins_open(self.path, "a", encoding="utf-8", newline="\n")
+            self._fp = open_raw_fd_file(self.path, append=True)
             self.defer_write = False
 
     def flush(self) -> None:

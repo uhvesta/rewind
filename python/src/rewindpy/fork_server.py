@@ -898,6 +898,8 @@ def _execute_checkpoint_mid_exec(
                         _redirect_child_fds(p_cfg.run_dir)
                         os.environ["PYTHONHASHSEED"] = str(python_hash_seed(p_cfg.seed))
 
+                        from .protocol import open_raw_fd_file
+
                         # Rebind schedule & event writers to probe child's own run_dir
                         new_sched_path = p_cfg.run_dir / "schedule.bin"
                         new_sched_path.write_bytes(base_sched_bytes)
@@ -906,7 +908,7 @@ def _execute_checkpoint_mid_exec(
                         except Exception:
                             pass
                         sched.schedule_writer.path = new_sched_path
-                        sched.schedule_writer._fp = _orig.orig_builtins_open(new_sched_path, "ab")
+                        sched.schedule_writer._fp = open_raw_fd_file(new_sched_path, append=True)
 
                         new_events_path = p_cfg.run_dir / "events.jsonl"
                         new_events_path.write_bytes(base_events_bytes)
@@ -917,9 +919,7 @@ def _execute_checkpoint_mid_exec(
                             pass
                         sched.event_writer.path = new_events_path
                         sched.event_writer.defer_write = False
-                        sched.event_writer._fp = _orig.orig_builtins_open(
-                            new_events_path, "a", encoding="utf-8", newline="\n"
-                        )
+                        sched.event_writer._fp = open_raw_fd_file(new_events_path, append=True)
 
                         session.run_dir = p_cfg.run_dir
                         session.seed = p_cfg.seed

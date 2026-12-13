@@ -1604,6 +1604,14 @@ fn detect_broken_dcl(
     dcl_reported: &mut HashSet<(String, String, String, String, String)>,
     out: &mut Vec<ConcurrencyFinding>,
 ) {
+    if am
+        .method
+        .annotations
+        .iter()
+        .any(|a| a.descriptor.ends_with("GuardedBy;"))
+    {
+        return;
+    }
     let cls = s(&am.cv.this_class).to_string();
     let mname = s(&am.method.name).to_string();
     let mdesc = s(&am.method.descriptor).to_string();
@@ -1742,6 +1750,14 @@ fn detect_non_atomic_volatile_rmw(
     {
         return;
     }
+    if am
+        .method
+        .annotations
+        .iter()
+        .any(|a| a.descriptor.ends_with("GuardedBy;"))
+    {
+        return;
+    }
     let cls = s(&am.cv.this_class).to_string();
     let mdesc = s(&am.method.descriptor).to_string();
 
@@ -1874,6 +1890,14 @@ fn detect_unsynchronized_cta(
     if simple_cls.ends_with("Builder")
         || simple_cls.ends_with("Iterator")
         || simple_cls.ends_with("FileVisitor")
+    {
+        return;
+    }
+    if am
+        .method
+        .annotations
+        .iter()
+        .any(|a| a.descriptor.ends_with("GuardedBy;"))
     {
         return;
     }

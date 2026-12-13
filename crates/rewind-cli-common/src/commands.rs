@@ -397,7 +397,7 @@ pub fn execute_check_with_backend(
         if let Some(fail_rec) = batch.failed_runs.first() {
             let skip_schedule_analysis = matches!(
                 fail_rec.failure.as_ref().map(|f| f.kind.as_str()),
-                Some("resource_leak" | "state_leak")
+                Some("resource_leak" | "state_leak" | "port_leak" | "static_mutation")
             );
             if skip_schedule_analysis {
                 None

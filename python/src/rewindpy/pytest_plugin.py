@@ -1014,6 +1014,17 @@ def pytest_runtest_teardown(item: pytest.Item) -> Any:
             pass
     sched = get_active_scheduler()
     if snap is not None:
+        if sched is not None and not getattr(sched, "_abort_requested", False):
+            # Give exiting pool workers (e.g. asyncio's default ThreadPoolExecutor after
+            # loop.close() -> executor.shutdown(wait=False)) a few cooperative turns to exit
+            # before diffing leaked_threads.
+            for _ in range(16):
+                if sched.live_thread_count <= len(snap.live_managed_tids):
+                    break
+                try:
+                    sched.yield_point(op="teardown.drain", loc="", res="")
+                except Exception:
+                    break
         after = capture_state_snapshot(exclude_tz=(sched is not None))
         ignore_roots: list[str] = []
         rootpath = getattr(item.config, "rootpath", None)

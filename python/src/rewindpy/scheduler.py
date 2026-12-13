@@ -1169,6 +1169,7 @@ class RewindScheduler:
         self._tracked_sockets: list[tuple[weakref.ref[Any], str]] = []
         self._tracked_sockets_meta: dict[int, list[Any]] = {}
         self._port_leak_issues: list[tuple[str, str, str]] = []
+        self._ephemeral_bound_ports: set[int] = set()
         self._tracked_finalizers: list[tuple[weakref.ref[Any], Any, str]] = []
         self._in_finalizer_drain: set[int] = set()
         self._tracked_asyncgens: dict[int, tuple[int, weakref.ref[Any]]] = {}
@@ -2907,8 +2908,10 @@ class RewindScheduler:
         return self._clock_rng.next_bound(max(1, (duration_ns * self.sleep_jitter_pct) // 100))
 
     def _compute_scaled_sleep_locked(self, seconds: float, loc: str) -> tuple[bool, int, int]:
+        if math.isinf(seconds) or math.isnan(seconds):
+            return (True, 0, 0)
         scaled_seconds, is_never = self.resolve_sleep_scale(seconds, loc)
-        if is_never:
+        if is_never or math.isinf(scaled_seconds) or math.isnan(scaled_seconds):
             return (True, 0, 0)
         if scaled_seconds <= 0:
             return (False, 0, 0)
@@ -4010,10 +4013,18 @@ class RewindScheduler:
                     loopback_owned_by_tree=True,
                 )
             if (
+                (req_port is None or req_port == 0)
+                and isinstance(actual_port, int)
+                and not isinstance(actual_port, bool)
+                and actual_port > 0
+            ):
+                self._ephemeral_bound_ports.add(actual_port)
+            if (
                 self.detect_port_leaks
                 and isinstance(req_port, int)
                 and not isinstance(req_port, bool)
                 and req_port > 0
+                and req_port not in self._ephemeral_bound_ports
             ):
                 caller = self.get_managed_thread()
                 tid_name = caller.name if caller is not None else "T0"
