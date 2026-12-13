@@ -62,7 +62,8 @@ public class CollectionShuffleSinkAgentTest {
             + "        r.put(\"map.toString\", m.toString());\n"
             + "        Object o = hm();\n"
             + "        r.put(\"object.toString\", o.toString());\n"
-            + "        r.put(\"new ArrayList(set)\", String.valueOf(new ArrayList<>(hs()).get(0)) + new ArrayList<>(hs()));\n"
+            + "        r.put(\"new ArrayList(set)\", new ArrayList<>(hs()).toString());\n"
+            + "        r.put(\"fixed.firstOfCopyIsAMember\", String.valueOf(hs().contains(new ArrayList<>(hs()).get(0))));\n"
             + "        List<String> l = new ArrayList<>(); l.addAll(hs());\n"
             + "        r.put(\"list.addAll\", l.toString());\n"
             + "        List<String> l2 = new ArrayList<>(Arrays.asList(\"first\")); l2.addAll(1, hs());\n"
@@ -70,6 +71,16 @@ public class CollectionShuffleSinkAgentTest {
             + "        r.put(\"new LinkedHashMap(map)\", new ArrayList<>(new LinkedHashMap<>(hm()).keySet()).toString());\n"
             + "        LinkedHashMap<String, Integer> lp = new LinkedHashMap<>(); lp.putAll(hm());\n"
             + "        r.put(\"lhm.putAll\", new ArrayList<>(lp.keySet()).toString());\n"
+            + "        // Every copy/bulk sink must hand over exactly the source's elements (no loss, no duplicates).\n"
+            + "        List<String> c1 = new ArrayList<>(hs());\n"
+            + "        LinkedHashMap<String, Integer> c2 = new LinkedHashMap<>(hm());\n"
+            + "        r.put(\"fixed.contents\", c1.size() + \",\" + new HashSet<>(c1).equals(hs())\n"
+            + "                + \",\" + l.size() + \",\" + new HashSet<>(l).equals(hs())\n"
+            + "                + \",\" + l2.size() + \",\" + l2.get(0) + \",\" + new HashSet<>(l2.subList(1, l2.size())).equals(hs())\n"
+            + "                + \",\" + c2.size() + \",\" + c2.equals(hm()) + \",\" + lp.size() + \",\" + lp.equals(hm())\n"
+            + "                + \",\" + String.join(\",\", hs()).split(\",\").length\n"
+            + "                + \",\" + new HashSet<>(Arrays.asList(String.join(\",\", hs()).split(\",\"))).equals(hs())\n"
+            + "                + \",\" + List.copyOf(hs()).size() + \",\" + new HashSet<>(List.copyOf(hs())).equals(hs()));\n"
             + "        r.put(\"String.join\", String.join(\",\", hs()));\n"
             + "        r.put(\"List.copyOf\", List.copyOf(hs()).toString());\n"
             + "        r.put(\"String.valueOf\", String.valueOf(hm()));\n"
@@ -222,10 +233,16 @@ public class CollectionShuffleSinkAgentTest {
         return captured[0];
     }
 
-    private static String sortedChars(String s) {
-        char[] c = s.toCharArray();
-        Arrays.sort(c);
-        return new String(c);
+    /** Sorted multiset of rendered element tokens ("k=v" or "e"), ignoring brackets and separators. */
+    private static List<String> sortedTokens(String s) {
+        List<String> out = new ArrayList<>();
+        for (String t : s.split("[\\[\\]{},\\s]+")) {
+            if (!t.isEmpty()) {
+                out.add(t);
+            }
+        }
+        out.sort(null);
+        return out;
     }
 
     // -------------------------------------------------------------------------
@@ -249,6 +266,8 @@ public class CollectionShuffleSinkAgentTest {
         assertEquals("null|null|null", plain.get("fixed.valueOfNull"));
         assertEquals("NPENPE", plain.get("fixed.nullReceiver"));
         assertEquals("2", plain.get("fixed.identityPutAll"));
+        assertEquals("true", plain.get("fixed.firstOfCopyIsAMember"));
+        assertEquals("5,true,5,true,6,first,true,5,true,5,true,5,true,5,true", plain.get("fixed.contents"));
         assertTrue(plain.get("selfList.toString").startsWith("[(this Collection), ["), plain.get("selfList.toString"));
 
         try (TransformingDirClassLoader loader = new TransformingDirClassLoader(
@@ -272,9 +291,9 @@ public class CollectionShuffleSinkAgentTest {
                         // (e) ordered containers, (g) user subclasses, (h) null handling, (i) identity semantics.
                         assertEquals(plain.get(key), e.getValue(), key + " must not change, seed=" + seed);
                     } else {
-                        // A permutation of the plain rendering: same characters, possibly different order.
-                        assertEquals(sortedChars(plain.get(key)), sortedChars(e.getValue()),
-                                key + " is not a permutation of " + plain.get(key) + ": " + e.getValue());
+                        // Same elements as the plain rendering (multiset of element tokens), possibly reordered.
+                        assertEquals(sortedTokens(plain.get(key)), sortedTokens(e.getValue()),
+                                key + " is not a reordering of " + plain.get(key) + ": " + e.getValue());
                     }
                     distinct.computeIfAbsent(key, k -> new HashSet<>()).add(e.getValue());
                 }
