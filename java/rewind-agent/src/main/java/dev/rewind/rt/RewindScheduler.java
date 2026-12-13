@@ -8284,6 +8284,18 @@ public final class RewindScheduler {
         }
     }
 
+    /** True when t is a live managed thread inside its outermost (scheduler-started) body frame. */
+    boolean isInOutermostManagedBody(Thread t) {
+        if (!active || t == null) return false;
+        schedLock.lock();
+        try {
+            ThreadState ts = threadMap.get(t);
+            return ts != null && !ts.exited && ts.bodyDepth == 1 && !aborted && !finished;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
     boolean isThreadWaitingInScheduler(Thread t) {
         if (t == null) return false;
         schedLock.lock();

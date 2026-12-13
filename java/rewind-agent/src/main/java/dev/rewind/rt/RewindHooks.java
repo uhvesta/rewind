@@ -3215,6 +3215,29 @@ public final class RewindHooks {
         }
     }
 
+    /**
+     * Called by an instrumented Thread subclass run() with the throwable leaving it. When this is the managed
+     * thread's outermost body frame under an active session, dispatches the uncaught-exception handler while the
+     * thread still holds its turn (as RewindThread.run() does), performs the body exit and returns true: the
+     * caller then returns normally, so the JVM does not dispatch a second time. Otherwise (inactive, nested
+     * super.run(), a direct t.run() call from another thread, Rewind control throwables) returns false and the
+     * caller runs onThreadBodyExit() and rethrows as before.
+     */
+    public static boolean onThreadBodyExitExceptionally(Throwable t) {
+        if (t instanceof RewindAbortError || !RewindScheduler.isActive()) return false;
+        Thread curr = Thread.currentThread();
+        if (!(curr instanceof RewindThread)) return false;
+        RewindThread rt = (RewindThread) curr;
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null || rt.isInternalJvmBypass() || !rt.isOutermostBodyFrame()
+                || !sched.isInOutermostManagedBody(curr)) {
+            return false;
+        }
+        rt.dispatchUncaughtUnderTurn(t);
+        onThreadBodyExit();
+        return true;
+    }
+
     public static void onClinitEnter() {
         if (!RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();

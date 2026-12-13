@@ -2,6 +2,8 @@
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 // Thread subclass bodies under the scheduler (F-JVMSEM-10 / A1:BC-10). All output is schedule-independent.
 public class ThreadSuperRun {
@@ -174,5 +176,37 @@ public class ThreadSuperRun {
         outer.start();
         outer.join();
         System.out.println(P + "case7 inner=" + inner7 + " outerDone=" + outerDone7 + " innerState=" + innerWorker.getState());
+
+        // (8) override throws, no handler of its own: the default handler sees it before join() returns.
+        final AtomicInteger defaultCalls = new AtomicInteger();
+        final AtomicReference<String> defaultSeen = new AtomicReference<String>("none");
+        Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            public void uncaughtException(Thread t, Throwable e) {
+                defaultSeen.set(t.getName() + ":" + e.getMessage());
+                defaultCalls.incrementAndGet();
+            }
+        });
+        try {
+            Thrower viaDefault = new Thrower("default8");
+            viaDefault.start();
+            viaDefault.join();
+            System.out.println(P + "case8 seen=" + defaultSeen.get() + " calls=" + defaultCalls.get());
+
+            // (9) the thread's handler itself throws: called once, its exception ignored (default handler not called).
+            final AtomicInteger handlerCalls = new AtomicInteger();
+            Thrower viaThrowing = new Thrower("throwing9");
+            viaThrowing.setUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+                public void uncaughtException(Thread t, Throwable e) {
+                    handlerCalls.incrementAndGet();
+                    throw new RuntimeException("handler failed");
+                }
+            });
+            viaThrowing.start();
+            viaThrowing.join();
+            System.out.println(P + "case9 handlerCalls=" + handlerCalls.get() + " defaultCalls=" + defaultCalls.get());
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previous);
+        }
     }
 }

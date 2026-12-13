@@ -2380,6 +2380,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     emitDescriptorRunHook("onTaskRunExit");
                 }
                 if (isThreadRun) {
+                    // Outermost managed body: the hook dispatches the uncaught-exception handler under the turn
+                    // and exits the body, then run() returns normally. Otherwise exit and rethrow as before.
+                    Label rethrow = new Label();
+                    mv.visitInsn(Opcodes.DUP);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onThreadBodyExitExceptionally",
+                            "(Ljava/lang/Throwable;)Z", false);
+                    mv.visitJumpInsn(Opcodes.IFEQ, rethrow);
+                    mv.visitInsn(Opcodes.POP);
+                    mv.visitInsn(Opcodes.RETURN);
+                    mv.visitLabel(rethrow);
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onThreadBodyExit", "()V", false);
                 }
                 if (isClinit) {

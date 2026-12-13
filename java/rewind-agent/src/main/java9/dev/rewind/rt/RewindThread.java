@@ -90,6 +90,26 @@ public class RewindThread extends Thread {
         }
     }
 
+    boolean isOutermostBodyFrame() {
+        return bodyFrameDepth == 1;
+    }
+
+    /**
+     * What the JVM does for an exception leaving run(), done while this thread still holds its scheduler turn:
+     * the thread's handler, else its ThreadGroup (which falls back to the default handler). Like the JVM, an
+     * exception thrown by the handler itself is ignored.
+     */
+    void dispatchUncaughtUnderTurn(Throwable t) {
+        Thread.UncaughtExceptionHandler ueh = getUncaughtExceptionHandler();
+        if (ueh != null) {
+            try {
+                ueh.uncaughtException(this, t);
+            } catch (Throwable ignored) {
+                // Ignored like the JVM does (RewindAbortError: unwound cleanly on abort)
+            }
+        }
+    }
+
     @Override
     public void start() {
         if (internalJvmBypass) {
@@ -138,14 +158,7 @@ public class RewindThread extends Thread {
             if (!internalJvmBypass && (active || RewindScheduler.isActive())) {
                 // Dispatch UncaughtExceptionHandler while still holding the scheduler token so
                 // handlers run deterministically before onThreadBodyExit() releases the turn.
-                Thread.UncaughtExceptionHandler ueh = getUncaughtExceptionHandler();
-                if (ueh != null) {
-                    try {
-                        ueh.uncaughtException(this, t);
-                    } catch (RewindAbortError ignored) {
-                        // Unwound cleanly on abort
-                    }
-                }
+                dispatchUncaughtUnderTurn(t);
             } else {
                 throw t;
             }
