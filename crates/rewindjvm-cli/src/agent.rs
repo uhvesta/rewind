@@ -488,12 +488,14 @@ pub fn resolve_classpath_with_gradle_task(
 
 /// How `resolve_launch` runs the Gradle classpath probe.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ProbeContext {
+pub struct ProbeContext {
     /// The task came from the user's `--gradle-task`: a failed probe is an error instead of a
     /// heuristic fallback (a recorded task on replay is not required).
     pub task_required: bool,
     /// `JAVA_HOME` for the probe (the JDK chosen with `--jdk-vendor/--jdk-version`).
     pub java_home: Option<PathBuf>,
+    /// Ignore the cached probe result (`rewind check --no-cache`).
+    pub no_cache: bool,
 }
 
 /// `JAVA_HOME` for a `<home>/bin/java` executable.
@@ -530,6 +532,7 @@ pub(crate) fn resolve_launch(
         let props = extract_forwarded_gradle_properties(args);
         let env = GradleProbeEnv {
             java_home: ctx.java_home.clone(),
+            no_cache: ctx.no_cache,
         };
         match probe_gradle_tasks_with(root, &info, &props, &env) {
             Ok(probes) => {
@@ -718,6 +721,7 @@ pub fn resolve_cached_java_executable(
     resolve_cached_java_in_root(&root, jdk_vendor, jdk_version)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_launch(
     cli_cp: Option<&str>,
     cli_agent_jar: Option<&Path>,
@@ -726,13 +730,25 @@ pub(crate) fn discover_launch(
     gradle_task: Option<&str>,
     args: &[String],
     target: Option<&str>,
+    probe: ProbeContext,
 ) -> Result<DiscoveredJvmEnv> {
     let root = env::current_dir().context("failed to determine current working directory")?;
-    discover_launch_at(&root, cli_cp, cli_agent_jar, jdk_vendor, jdk_version, gradle_task, args, target)
+    discover_launch_at(
+        &root,
+        cli_cp,
+        cli_agent_jar,
+        jdk_vendor,
+        jdk_version,
+        gradle_task,
+        args,
+        target,
+        probe,
+    )
 }
 
 /// The launch resolution `rewind check` performs from the current directory (Gradle/Maven probe,
-/// classpath heuristics, local JDK), rooted at `root` instead.
+/// classpath heuristics, local JDK), rooted at `root` instead. `probe` carries the caller's probe
+/// options (`no_cache`); the required-task flag and `JAVA_HOME` are filled in here.
 #[allow(clippy::too_many_arguments)]
 pub fn discover_launch_at(
     root: &Path,
@@ -743,6 +759,7 @@ pub fn discover_launch_at(
     gradle_task: Option<&str>,
     args: &[String],
     target: Option<&str>,
+    probe: ProbeContext,
 ) -> Result<DiscoveredJvmEnv> {
     let root = root.to_path_buf();
     let agent_jar = find_agent_jar(cli_agent_jar, &root)?;
@@ -755,6 +772,7 @@ pub fn discover_launch_at(
     let ctx = ProbeContext {
         task_required: gradle_task.is_some_and(|t| !t.trim().is_empty()),
         java_home: requested_java.as_deref().and_then(java_home_of),
+        ..probe
     };
     let (classpath_entries, classpath_string, meta) =
         resolve_launch(cli_cp, &agent_jar, &root, gradle_task, args, target, &ctx)?;
@@ -784,7 +802,16 @@ pub fn discover_jvm_env(
     cli_cp: Option<&str>,
     cli_agent_jar: Option<&Path>,
 ) -> Result<DiscoveredJvmEnv> {
-    discover_launch(cli_cp, cli_agent_jar, None, None, None, &[], None)
+    discover_launch(
+        cli_cp,
+        cli_agent_jar,
+        None,
+        None,
+        None,
+        &[],
+        None,
+        ProbeContext::default(),
+    )
 }
 
 /// Discover the JVM environment, optionally selecting a cached hermetic JDK toolchain.
@@ -822,6 +849,7 @@ pub fn discover_jvm_env_with_toolchain_and_gradle_task(
         gradle_task,
         &[],
         None,
+        ProbeContext::default(),
     )
 }
 
@@ -1329,16 +1357,20 @@ pub(crate) mod tests {
     #[test]
     fn gradle_probe_caches_by_build_and_properties() {
         use std::os::unix::fs::PermissionsExt;
+        let _env_guard = EnvVarGuard::acquire(&["JAVA_HOME"]);
         let dir = TestTempDir::new("probe");
         let root = dir.path();
         fs::create_dir(root.join("sub")).unwrap();
         let wrapper = root.join("gradlew");
+        // The jar must exist: a cached probe listing a vanished jar is re-probed.
+        let lib_jar = root.join("lib.jar");
+        fs::write(&lib_jar, b"").unwrap();
         fs::write(
             &wrapper,
             r#"#!/bin/sh
 echo invoked >> count
 echo 'REWIND_TEST_CLASSES_DIRS=/classes'
-echo 'REWIND_TEST_CLASSPATH=/classes:/lib.jar'
+echo "REWIND_TEST_CLASSPATH=/classes:$(pwd -P)/lib.jar"
 echo 'REWIND_TEST_JVM_ARGS_JSON=["-ea"]'
 echo 'REWIND_TEST_SYSPROPS_JSON={"foo":"a=b"}'
 echo 'REWIND_TEST_ENV_JSON={"X":"value"}'
@@ -1361,7 +1393,7 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
             .unwrap()
         };
         let (entries, _, meta) = run("-Px=1");
-        assert!(entries.contains(&PathBuf::from("/lib.jar")));
+        assert!(entries.contains(&fs_canon(&lib_jar)), "{entries:?}");
         assert_eq!(meta.environment["X"], "value");
         assert!(meta.jvm_args.contains(&"-Dfoo=a=b".into()));
         assert_eq!(meta.java_executable.unwrap(), Path::new("/jdk/bin/java"));
@@ -1389,6 +1421,7 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
     #[test]
     fn gradle_probe_multiproject_selects_module_owning_target_class() {
         use std::os::unix::fs::PermissionsExt;
+        let _env_guard = EnvVarGuard::acquire(&["JAVA_HOME"]);
         let dir = TestTempDir::new("probe-multi");
         let root = fs_canon(dir.path());
         let r = root.display();
@@ -1446,6 +1479,7 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
     #[test]
     fn gradle_probe_failure_errors_for_explicit_task_and_warns_otherwise() {
         use std::os::unix::fs::PermissionsExt;
+        let _env_guard = EnvVarGuard::acquire(&["JAVA_HOME"]);
         let dir = TestTempDir::new("probe-fail");
         let root = fs_canon(dir.path());
         let wrapper = root.join("gradlew");
@@ -1468,6 +1502,7 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
         let required = ProbeContext {
             task_required: true,
             java_home: Some(PathBuf::from("/jdks/temurin-21")),
+            ..Default::default()
         };
         let err = launch(Some(":x:integrationTest"), &required)
             .unwrap_err()

@@ -648,6 +648,7 @@ public final class RewindScheduler {
         int recentClockDeltaCursor = 0;
         int consecutiveSpuriousWakeups = 0;
         int tinyPollCount = 0;
+        long tinyPollStartNs = 0L; int clockReadsSinceTinyPoll = 0; // A2:TIME-07
         long pctBand = 0L;
         long pctSubprio = 0L;
         int clinitDepth = 0;
@@ -988,6 +989,8 @@ public final class RewindScheduler {
     private final ZoneId virtualZoneId;
     private final Locale virtualLocale;
     private final long baseWallEpochMs;
+    /** F-PREEMPT-15: the active clock-epoch preset's boundary instant (epoch ms), or {@link Long#MIN_VALUE}. */
+    private final long wallEdgeMs;
     private final ReentrantLock schedLock = new ReentrantLock();
 
     static long satAdd(long a, long b) {
@@ -1176,6 +1179,8 @@ public final class RewindScheduler {
     private int starveStepsRemaining = 0;
     private long wallClockSkewNs = 0L;
     private long wallClockReads = 0L;
+    /** F-PREEMPT-15: wall-clock reads so far, counted for the forced clock-epoch edge crossing. */
+    private long wallEdgeReads = 0L;
     private int gcChaosCount = 0;
     private static final int MAX_GC_TRIGGERS = 16;
     private static final ThreadLocal<Boolean> IN_GC_CHAOS = new ThreadLocal<>();
@@ -1542,6 +1547,7 @@ public final class RewindScheduler {
         this.virtualZoneId = parseZoneId(config.timezone);
         this.virtualLocale = parseLocale(config.locale);
         this.baseWallEpochMs = resolveBaseEpochMs(config);
+        this.wallEdgeMs = resolveWallEdgeMs(config);
     }
 
     private static long resolveBaseEpochMs(SessionConfig config) {
@@ -1576,21 +1582,51 @@ public final class RewindScheduler {
         if (RewindCompat.isBlank(preset)) {
             return BASE_EPOCH_MS;
         }
+        return clockEpochPresetBaseAndEdgeMs(preset)[0];
+    }
+
+    /**
+     * A clock-epoch preset as {@code {base, edge}} epoch ms: the session wall clock starts at {@code base}, shortly
+     * before the boundary instant {@code edge} the preset exists to test.
+     */
+    private static long[] clockEpochPresetBaseAndEdgeMs(String preset) {
         String norm = preset.trim().toLowerCase(Locale.ROOT);
         switch (norm) {
             case "midnight":
-                return Instant.parse("2026-06-15T23:59:59.500Z").toEpochMilli();
+                return new long[]{Instant.parse("2026-06-15T23:59:59.500Z").toEpochMilli(),
+                        Instant.parse("2026-06-16T00:00:00Z").toEpochMilli()};
             case "leap_day":
             case "leap-day":
-                return Instant.parse("2024-02-29T23:59:59.500Z").toEpochMilli();
+                return new long[]{Instant.parse("2024-02-29T23:59:59.500Z").toEpochMilli(),
+                        Instant.parse("2024-03-01T00:00:00Z").toEpochMilli()};
             case "y2038":
-                return Instant.parse("2038-01-19T03:14:06.500Z").toEpochMilli();
+                // Edge: the first second that no longer fits a signed 32-bit time_t (2^31 s).
+                return new long[]{Instant.parse("2038-01-19T03:14:06.500Z").toEpochMilli(),
+                        Instant.parse("2038-01-19T03:14:08Z").toEpochMilli()};
             case "dst":
-                return Instant.parse("2025-11-02T05:59:59.500Z").toEpochMilli();
+                // Edge: US fall-back, 2025-11-02 02:00 EDT -> 01:00 EST.
+                return new long[]{Instant.parse("2025-11-02T05:59:59.500Z").toEpochMilli(),
+                        Instant.parse("2025-11-02T06:00:00Z").toEpochMilli()};
             default:
                 throw new IllegalArgumentException(
                         "Invalid clockEpochPreset '" + preset + "' (expected midnight, leap_day, y2038, or dst)");
         }
+    }
+
+    /** The edge of the preset that {@link #resolveBaseEpochMs(SessionConfig)} uses, else {@link Long#MIN_VALUE}. */
+    private static long resolveWallEdgeMs(SessionConfig config) {
+        String preset = null;
+        if (config != null && config.clockEpochMs != null) {
+            return Long.MIN_VALUE;
+        }
+        if (config != null && !RewindCompat.isBlank(config.clockEpochPreset)) {
+            preset = config.clockEpochPreset;
+        } else if (propOrEnv("rewind.clockEpochMs", "REWIND_CLOCK_EPOCH_MS") == null
+                && propOrEnv("rewind.virtualEpochMs", "REWIND_VIRTUAL_EPOCH_MS") == null
+                && propOrEnv("rewind.clockEpochNs", "REWIND_CLOCK_EPOCH_NS") == null) {
+            preset = propOrEnv("rewind.clockEpochPreset", "REWIND_CLOCK_EPOCH_PRESET");
+        }
+        return RewindCompat.isBlank(preset) ? Long.MIN_VALUE : clockEpochPresetBaseAndEdgeMs(preset)[1];
     }
 
     public SessionConfig getConfig() {
@@ -7152,6 +7188,7 @@ public final class RewindScheduler {
         if (me == null || me.clinitDepth > 0 || aborted || finished) {
             return;
         }
+        me.clockReadsSinceTinyPoll++;
         me.nonSpinSteps = 0;
         me.spinStepCount++;
         consecutiveClockPolls++;
@@ -7196,7 +7233,35 @@ public final class RewindScheduler {
         }
     }
 
+    /**
+     * F-PREEMPT-15: with a clock-epoch preset, force one crossing of the preset's edge per run, on the wall clock only
+     * ({@code nanoTime} is untouched). With {@code k = seed mod 5}, k == 0 never forces it; otherwise, right before the
+     * (k+1)-th wall-clock read of the run, the wall skew moves wall time forward onto the edge if it is still before
+     * it, so two reads with no virtual time between them can straddle midnight. A pure function of seed and preset.
+     */
+    private void applyWallEdgeCrossingLocked(ThreadState me) {
+        if (wallEdgeMs == Long.MIN_VALUE) {
+            return;
+        }
+        long readIndex = wallEdgeReads++;
+        long k = Long.remainderUnsigned(config.seed, 5L);
+        if (k == 0L || readIndex != k) {
+            return;
+        }
+        long nowNs = satAdd(virtualTimeNs, wallClockSkewNs);
+        long deltaNs = satAdd(satMul(wallEdgeMs - baseWallEpochMs, 1_000_000L), -nowNs);
+        if (deltaNs <= 0L) {
+            return;
+        }
+        wallClockSkewNs = satAdd(wallClockSkewNs, deltaNs);
+        virtualClockJumped = true;
+        String tid = me != null ? me.tid : "T" + activeTid;
+        emitEventLocked(step, tid, EventKind.CLOCK_JUMP, "wall.edge", "",
+                "delta_ns=" + deltaNs, "skew_ns=" + wallClockSkewNs + " edge_ms=" + wallEdgeMs);
+    }
+
     private void applyWallClockChaosLocked(ThreadState me) {
+        applyWallEdgeCrossingLocked(me);
         if (!config.clockChaos) {
             return;
         }
@@ -11417,11 +11482,34 @@ public final class RewindScheduler {
     }
 
     private long computeTinyPollWakeTimeLocked(ThreadState me, long waitNs, long outerDeadlineNs) {
+        // A2:TIME-07: acceleration may replace a tiny wait's deadline only (a) never past the virtual-timeout horizon
+        // (it must not fabricate a timeout), and (b) when the poller read the clock since its previous tiny wait (so it
+        // is checking its own deadline), only by a bounded stretch: at most 1/4 of the time it has already spent
+        // polling and at most 10ms, so its own deadline is overshot by no more than that. Polls that never read the
+        // clock keep the coalescing jump to the next other deadline (unobservable through the clock).
+        boolean clockObserved = me.clockReadsSinceTinyPoll > 0;
+        me.clockReadsSinceTinyPoll = 0;
+        long plainWake = Math.min(satAdd(virtualTimeNs, waitNs), outerDeadlineNs);
         if (waitNs > 0L && waitNs <= 100_000L) {
             me.tinyPollCount++;
+            if (me.tinyPollCount == 1) {
+                me.tinyPollStartNs = virtualTimeNs;
+            }
             if (me.tinyPollCount >= 8) {
                 long nextOther = findMinOtherTimedWakeTimeLocked(me);
-                if (nextOther < Long.MAX_VALUE && nextOther > virtualTimeNs) {
+                if (clockObserved) {
+                    long polledNs = Math.max(0L, virtualTimeNs - me.tinyPollStartNs);
+                    long stretchNs = Math.max(waitNs, Math.min(polledNs / 4L, 10_000_000L));
+                    long targetWake = Math.min(satAdd(virtualTimeNs, stretchNs), outerDeadlineNs);
+                    if (nextOther < Long.MAX_VALUE && nextOther > virtualTimeNs) {
+                        targetWake = Math.min(targetWake, nextOther);
+                    }
+                    targetWake = Math.min(targetWake, Math.max(plainWake, config.timeoutVirtualNs));
+                    if (targetWake > plainWake) {
+                        return targetWake;
+                    }
+                } else if (nextOther < Long.MAX_VALUE && nextOther > virtualTimeNs
+                        && nextOther <= config.timeoutVirtualNs) {
                     long targetWake = Math.min(nextOther, outerDeadlineNs);
                     if (targetWake > satAdd(virtualTimeNs, waitNs)) {
                         me.tinyPollCount = 0;
@@ -11429,10 +11517,10 @@ public final class RewindScheduler {
                     }
                 }
             }
-            return Math.min(satAdd(virtualTimeNs, waitNs), outerDeadlineNs);
+            return plainWake;
         } else {
             me.tinyPollCount = 0;
-            return Math.min(satAdd(virtualTimeNs, waitNs), outerDeadlineNs);
+            return plainWake;
         }
     }
 

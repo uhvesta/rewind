@@ -257,14 +257,14 @@ cli_tool!(AuditClasspathParams, "rewind_audit_classpath", "audit-classpath",
 );
 
 cli_tool!(VerifyCacheParams, "rewind_verify_cache", "verify-cache",
-    "Prove whether Gradle task outputs are relocatable through the build cache: fills a cache from one workspace, rebuilds in a differently named copy, checks FROM-CACHE hits and byte-diffs outputs.\nWhen to call: When cache misses or differing artifacts appear across checkouts or CI agents.\nReturns: per-task cache outcome, `relocatable`, differing output entries, and `next` pointers.\nWhat to do next: Apply the suggested `@PathSensitive(RELATIVE)`/normalization fix and re-run this tool.",
+    "Prove whether Gradle task outputs are relocatable through the build cache: fills a cache from one workspace, rebuilds in a differently named copy, checks FROM-CACHE hits and byte-diffs outputs.\nWhen to call: When cache misses or differing artifacts appear across checkouts or CI agents.\nReturns: `verdict` (relocatable | not_relocatable | not_reproducible | inconclusive; `relocatable` is true only for relocatable), `verdictReason`, `cacheEntriesStored`, `comparedOutputs`/`identicalOutputs`, only the differing output entries, and `next` pointers. Inconclusive means nothing was proven (no FROM-CACHE hit and nothing stored, or no outputs compared).\nWhat to do next: Apply the suggested `@PathSensitive(RELATIVE)`/normalization fix and re-run this tool.",
     required []
     options {
         #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir", "Gradle project directory (default `.` = working_dir).";
         max_entries: u64 => "--max-entries", "Max entry diffs per artifact comparison (default 64).";
-        criu_vm: String => "--criu-vm", "Lima/VM instance name for `vm_matrix`.";
+        criu_vm: String => "--criu-vm", "NOT supported by this tool (refused with an error): verify-cache has no VM path. Use `rewind audit-relocatability --vm-matrix --criu-vm <NAME>`.";
     }
-    switches { vm_matrix: "Also run a cross-OS/TZ/locale/umask/path-depth VM matrix." }
+    switches { vm_matrix: "NOT supported by this tool (refused with an error): verify-cache has no VM path. Use `rewind audit-relocatability --vm-matrix`." }
     repeated {
         #[serde(alias = "output_paths")] output_path => "--output-path" : "Output path(s), relative to the project, to byte-compare.",
         #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg" : "",
@@ -621,7 +621,7 @@ pub fn tool_definitions() -> Value {
     let defs = Value::Array(vec![
         json!({
             "name": "rewind_check",
-            "description": "Run deterministic concurrency schedules (PCT depth=3 or random) on a Python (rewindpy) or JVM (rewindjvm) target to reproduce races, deadlocks, virtual-clock timeouts, unseeded randomness, or opt-in external-boundary I/O flakiness (`detect_external_io`, `fail_on_external_io`, `fault_inject`).\nWhen to call: First to capture a failing `runId` and `decidingStep`, and always after editing code with `seeds >= 200` to verify the fix holds across schedules. (For Gradle build task-order flakiness, use `rewind_gradle_check_build`.)\nReturns: `totalSchedules`, `passed`, `failed`, `validRuns`, `outcomeBreakdown` (`outcomeBreakdown.stepBudgetExhausted` counts runs that hit `max_steps`: censored, neither a pass nor a product failure; raise `max_steps` or inspect a livelock with `rewind_where`; see `stepBudgetExhaustedNote`), `confidenceBound95`, `whyNoRepro` (when no failure reproduces or `validRuns == 0`), `firstFailure` (`runId`, `seed`, `status`, `failure`), and root-cause analysis (`decidingStep`, `decidingRange`, `decidingEvent`, `firstDivergence`, `passingForkRunId`, `passingForkStep`).\nWhat to do next: If any seed fails, immediately call `rewind_where(run_id=firstFailure.runId, step=decidingStep)` before reading full files or editing code. Never edit code blind without inspecting `decidingStep`. If all runs pass without reproducing or `validRuns == 0`, inspect `whyNoRepro` or call `rewind_why_no_repro`.",
+            "description": "Run deterministic concurrency schedules (PCT depth=3 or random) on a Python (rewindpy) or JVM (rewindjvm) target to reproduce races, deadlocks, virtual-clock timeouts, unseeded randomness, or opt-in external-boundary I/O flakiness (`detect_external_io`, `fail_on_external_io`, `fault_inject`).\nWhen to call: First to capture a failing `runId` and `decidingStep`, and always after editing code with `seeds >= 200` to verify the fix holds across schedules. (For Gradle build task-order flakiness, use `rewind_gradle_check_build`.)\nReturns: `totalSchedules`, `passed`, `failed`, `validRuns`, `outcomeBreakdown` (`outcomeBreakdown.stepBudgetExhausted` counts runs that hit `max_steps`: censored, neither a pass nor a product failure; raise `max_steps` or inspect a livelock with `rewind_where`; see `stepBudgetExhaustedNote`), `confidenceBound95`, `whyNoRepro` (when no failure reproduces or `validRuns == 0`), `firstFailure` (`runId`, `seed`, `status`, `failure`), `failedRuns`/`harnessErrorRuns` (first 5; `failedRunsCount`/`harnessErrorRunsCount` give `total`/`returned`/`truncated`), `retainedPassingRunIds`, and root-cause analysis (`decidingStep`, `decidingRange`, `decidingEvent`, `firstDivergence`, `passingForkRunId`, `passingForkStep`).\nWhat to do next: If any seed fails, immediately call `rewind_where(run_id=firstFailure.runId, step=decidingStep)` before reading full files or editing code. Never edit code blind without inspecting `decidingStep`. If all runs pass without reproducing or `validRuns == 0`, inspect `whyNoRepro` or call `rewind_why_no_repro`.",
             "inputSchema": {
                 "type": "object",
                 "properties": Value::Object(check_props),
@@ -2137,13 +2137,28 @@ fn compact_check_json(val: &mut Value) {
                 }
             }
         }
-        obj.remove("retainedPassing");
+        // Full passing records are dropped for size, but their ids stay so a caller
+        // can still diff against or fork from a retained passing run.
+        if let Some(Value::Array(passing)) = obj.remove("retainedPassing") {
+            let ids: Vec<Value> = passing
+                .iter()
+                .filter_map(|r| r.get("runId").cloned())
+                .collect();
+            obj.insert("retainedPassingRunIds".into(), Value::Array(ids));
+        }
         if let Some(ff) = obj.get_mut("firstFailure").and_then(|v| v.as_object_mut()) {
             ff.remove("command");
         }
         for array_key in ["failedRuns", "harnessErrorRuns"] {
+            let mut counts = None;
             if let Some(runs) = obj.get_mut(array_key).and_then(|v| v.as_array_mut()) {
-                runs.truncate(5);
+                let total = runs.len();
+                runs.truncate(CHECK_RUNS_SHOWN);
+                counts = Some(json!({
+                    "total": total,
+                    "returned": runs.len(),
+                    "truncated": total > runs.len(),
+                }));
                 for item in runs.iter_mut() {
                     if let Some(run_obj) = item.as_object() {
                         let mut compact = Map::new();
@@ -2170,9 +2185,15 @@ fn compact_check_json(val: &mut Value) {
                     }
                 }
             }
+            if let Some(counts) = counts {
+                obj.insert(format!("{array_key}Count"), counts);
+            }
         }
     }
 }
+
+/// How many `failedRuns` / `harnessErrorRuns` entries `rewind_check` returns.
+const CHECK_RUNS_SHOWN: usize = 5;
 
 fn run_rewind_check(p: CheckParams) -> Result<Value> {
     let runtime = infer_check_runtime(p.runtime, &p.target, p.working_dir.as_deref())?;
@@ -3578,6 +3599,12 @@ fi
         assert_eq!(he_runs.len(), 5);
         assert_eq!(he_runs[0]["runId"], "he0");
         assert!(he_runs[0].get("command").is_none());
+        // M05: what was dropped stays countable and addressable.
+        assert_eq!(raw["retainedPassingRunIds"], json!(["p1"]));
+        assert_eq!(
+            raw["harnessErrorRunsCount"],
+            json!({"total": 7, "returned": 5, "truncated": true})
+        );
     }
 
     #[test]

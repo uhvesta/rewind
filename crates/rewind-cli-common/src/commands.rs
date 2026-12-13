@@ -1755,7 +1755,16 @@ fn write_audit_bytecode_output(
                 )?;
             }
         }
-        if keep && report.incomplete {
+        for note in &report.analysis_notes {
+            if !keep {
+                break;
+            }
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("incomplete: analysis note: {note}"),
+            )?;
+        }
+        if keep && !report.parse_failures.is_empty() {
             keep = write_line_ignoring_broken_pipe(
                 out,
                 format_args!(
@@ -5034,6 +5043,39 @@ EOF
         );
         assert_eq!(audit_bytecode_exit_code(2, true), 1);
         assert_eq!(audit_bytecode_exit_code(0, false), 0);
+    }
+
+    #[test]
+    fn audit_bytecode_output_surfaces_analysis_notes_in_text_and_json() {
+        let report = rewind_core::classfile::BytecodeAuditReport {
+            classes_scanned: 1,
+            classpath_sha256: "sha256:00".to_string(),
+            summary_methods: 0,
+            effectively_final_fields: 0,
+            summary_written_to: None,
+            concurrency_findings: Vec::new(),
+            gradle_report: None,
+            parse_failures: Vec::new(),
+            analysis_notes: vec!["lock-order analysis budget exhausted".to_string()],
+            incomplete: true,
+        };
+        let mut text = Vec::new();
+        write_audit_bytecode_output(&report, false, &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("incomplete: analysis note: lock-order analysis budget exhausted"),
+            "{text}"
+        );
+        assert!(!text.contains("could not be parsed"), "{text}");
+
+        let mut json = Vec::new();
+        write_audit_bytecode_output(&report, true, &mut json).unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(val["incomplete"], serde_json::json!(true));
+        assert_eq!(
+            val["analysisNotes"],
+            serde_json::json!(["lock-order analysis budget exhausted"])
+        );
     }
 
     #[test]

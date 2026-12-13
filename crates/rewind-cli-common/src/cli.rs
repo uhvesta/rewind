@@ -250,6 +250,9 @@ pub struct PerturbationArgs {
     pub clock_chaos: bool,
 
     /// Start virtual clock near an edge-case epoch (`midnight`, `leap_day`, `y2038`, `dst`).
+    /// On the JVM each run also forces one wall-clock crossing of that edge (monotonic time is
+    /// unaffected); seeds vary which wall-clock read crosses (with k = seed % 5, read k+1 is the
+    /// first one past the edge), and seeds with seed % 5 == 0 do not cross.
     #[arg(long, value_enum, value_name = "EPOCH")]
     pub clock_epoch: Option<CliClockEpoch>,
 
@@ -501,6 +504,9 @@ pub struct CommonPerturbationArgs {
     pub clock_chaos: bool,
 
     /// Start virtual clock near an edge-case epoch (`midnight`, `leap_day`, `y2038`, `dst`).
+    /// On the JVM each run also forces one wall-clock crossing of that edge (monotonic time is
+    /// unaffected); seeds vary which wall-clock read crosses (with k = seed % 5, read k+1 is the
+    /// first one past the edge), and seeds with seed % 5 == 0 do not cross.
     #[arg(long, value_enum, value_name = "EPOCH")]
     pub clock_epoch: Option<CliClockEpoch>,
 

@@ -294,4 +294,63 @@ class VirtualClockHorizonRtTest {
         assertTrue(res.failure.message.contains("livelock"), describe(res));
         assertTrue(res.failure.message.contains("VirtualClockHorizonRtTest.java"), describe(res));
     }
+
+    // ---- A2:TIME-07: tiny-wait acceleration keeps the poller's own deadline and never crosses the horizon ----
+
+    /** Polls parkNanos(10us) until its own nanoTime deadline of 1s (or until flag is set); returns elapsed ns. */
+    private static long pollWithOwnDeadline(Flag flag) {
+        long start = RewindHooks.nanoTime();
+        long deadline = start + 1_000_000_000L;
+        while (RewindHooks.nanoTime() < deadline) {
+            RewindHooks.onFieldAccess(flag, "vt/Flag", "ready", false, true, "VirtualClockHorizonRtTest.java", 70);
+            if (flag.ready) {
+                break;
+            }
+            RewindHooks.parkNanos(10_000L, "VirtualClockHorizonRtTest.java", 71);
+        }
+        return RewindHooks.nanoTime() - start;
+    }
+
+    @Test
+    void tinyPollWithOwnDeadlineIsNotStretchedToFarTimersOrTheHorizon(@TempDir Path dir) throws Exception {
+        for (long farMs : new long[] {20_000L, 40_000L}) {
+            SessionConfig cfg = baseConfig(dir.resolve("far-" + farMs), 31L);
+            long[] elapsed = new long[1];
+            SessionBody body = sched -> {
+                RewindThread far = new RewindThread(() -> sleepQuietly(farMs, 72));
+                far.setDaemon(true);
+                far.start();
+                RewindHooks.threadYield("VirtualClockHorizonRtTest.java", 73);
+                elapsed[0] = pollWithOwnDeadline(new Flag());
+                far.interrupt();
+                RewindHooks.threadJoin(far, "VirtualClockHorizonRtTest.java", 76);
+            };
+            SessionResult res = runAndReplayTwice(dir.resolve("far-" + farMs + "-rep"), cfg, body);
+            assertEquals("pass", res.status, "far=" + farMs + ": " + describe(res));
+            assertTrue(elapsed[0] >= 1_000_000_000L && elapsed[0] <= 1_011_000_000L,
+                    "own 1s deadline must be honoured within one 10ms stretch, far=" + farMs + " elapsed=" + elapsed[0]);
+            assertTrue(res.steps < 5_000L, describe(res));
+        }
+    }
+
+    @Test
+    void tinyPollObservesConditionSetAfterShortSleepDespiteFarTimer(@TempDir Path dir) throws Exception {
+        SessionConfig cfg = baseConfig(dir.resolve("run"), 32L);
+        long[] elapsed = new long[1];
+        SessionResult res = runSession(cfg, sched -> {
+            Flag flag = new Flag();
+            RewindThread far = new RewindThread(() -> sleepQuietly(30_000L, 74));
+            far.setDaemon(true);
+            far.start();
+            RewindThread setter = sleeperSetting(flag, 5L, 75);
+            setter.start();
+            elapsed[0] = pollWithOwnDeadline(flag);
+            assertTrue(flag.ready, "condition must be observed before the poller's own deadline");
+            RewindHooks.threadJoin(setter, "VirtualClockHorizonRtTest.java", 77);
+            far.interrupt();
+            RewindHooks.threadJoin(far, "VirtualClockHorizonRtTest.java", 78);
+        });
+        assertEquals("pass", res.status, describe(res));
+        assertTrue(elapsed[0] >= 5_000_000L && elapsed[0] < 10_000_000L, "observed at " + elapsed[0]);
+    }
 }

@@ -6246,6 +6246,9 @@ pub fn probe_gradle_task(
 pub struct GradleProbeEnv {
     /// JDK the wrapper runs under (`JAVA_HOME`), e.g. from `--jdk-vendor/--jdk-version`.
     pub java_home: Option<PathBuf>,
+    /// Ignore a cached probe (`rewind check --no-cache`); the fresh result is still cached.
+    #[serde(skip)]
+    pub no_cache: bool,
 }
 
 /// One line saying why a Gradle invocation failed: the text under `* What went wrong:`, else the
@@ -6270,6 +6273,93 @@ pub fn probe_gradle_tasks(
     probe_gradle_tasks_with(root, task, props, &GradleProbeEnv::default())
 }
 
+/// Cache key of a classpath probe: task, forwarded properties, init script, probe environment,
+/// the JDK the wrapper will run on, and the size+mtime of every build input Gradle reads at
+/// configuration time: `settings.gradle*`, `build.gradle*`, `gradle.properties`,
+/// `gradle/libs.versions.toml`, the wrapper script and `gradle/wrapper/gradle-wrapper.properties`,
+/// and every file under `buildSrc/` and `build-logic/` (their `src` included; `build`, `.gradle`
+/// and the like skipped everywhere). Other included builds are not fingerprinted.
+fn gradle_probe_cache_key(
+    root: &Path,
+    wrapper: &Path,
+    task: &GradleTestTaskInfo,
+    props: &GradleForwardedProperties,
+    script: &str,
+    env: &GradleProbeEnv,
+) -> Result<String> {
+    let build_logic = |p: &Path| {
+        p.strip_prefix(root).ok().is_some_and(|rel| {
+            rel.starts_with("buildSrc") || rel.starts_with("build-logic")
+        })
+    };
+    let mut files = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(root).into_iter().filter_entry(|e| {
+        e.depth() == 0
+            || match e.file_name().to_str() {
+                Some("build" | "target" | ".git" | ".gradle" | ".rewind-rt" | "node_modules") => {
+                    false
+                }
+                Some("src") => build_logic(e.path()),
+                _ => true,
+            }
+    }) {
+        let entry = entry?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy();
+        if name.starts_with("settings.gradle")
+            || name.starts_with("build.gradle")
+            || name == "gradle.properties"
+            || entry.path().ends_with("gradle/libs.versions.toml")
+            || entry.path().ends_with("gradle/wrapper/gradle-wrapper.properties")
+            || entry.path() == wrapper
+            || build_logic(entry.path())
+        {
+            let meta = entry.metadata()?;
+            files.insert(entry.path().to_owned(), (meta.len(), meta.modified()?));
+        }
+    }
+    // The wrapper runs on JAVA_HOME, else on the first `java` on PATH.
+    let probe_java = env
+        .java_home
+        .clone()
+        .or_else(|| std::env::var_os("JAVA_HOME").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("PATH").and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|d| d.join("java"))
+                    .find(|j| j.is_file())
+                    .map(|j| j.canonicalize().unwrap_or(j))
+            })
+        });
+    Ok(crate::hash::sha256_hex(&serde_json::to_vec(&(
+        &task.task_path,
+        props,
+        files,
+        script,
+        env,
+        probe_java,
+    ))?))
+}
+
+/// A cached probe is reused only while every jar it lists still exists (a vanished jar, e.g. a
+/// pruned `~/.gradle/caches` entry or a deleted local artifact, forces a re-probe). Class and
+/// resource directories are not checked: they are legitimately absent before compilation or after
+/// `clean`, and re-probing would print the same paths.
+fn cached_gradle_probes_valid(data: &[GradleTaskProbeMetadata]) -> bool {
+    !data.is_empty()
+        && data.iter().all(|d| {
+            !d.classpath.is_empty()
+                && d.classpath.iter().all(|p| {
+                    let archive = p
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("jar") || e.eq_ignore_ascii_case("zip"));
+                    !archive || p.is_file()
+                })
+        })
+}
+
 /// [`probe_gradle_tasks`] with Gradle launched under `env`.
 /// Cache only task-specific environment overrides, never the inherited process environment.
 pub fn probe_gradle_tasks_with(
@@ -6281,45 +6371,17 @@ pub fn probe_gradle_tasks_with(
     use std::io::Write;
     let root = root.canonicalize()?;
     let wrapper = resolve_gradlew(&root)?;
-    let mut files = BTreeMap::new();
-    for entry in walkdir::WalkDir::new(&root).into_iter().filter_entry(|e| {
-        e.depth() == 0
-            || !matches!(
-                e.file_name().to_str(),
-                Some(
-                    "build" | "target" | ".git" | ".gradle" | ".rewind-rt" | "node_modules" | "src"
-                )
-            )
-    }) {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy();
-        if name.starts_with("settings.gradle")
-            || name.starts_with("build.gradle")
-            || name == "gradle.properties"
-            || entry.path().ends_with("gradle/libs.versions.toml")
-            || entry.path() == wrapper
-        {
-            let meta = entry.metadata()?;
-            files.insert(entry.path().to_owned(), (meta.len(), meta.modified()?));
-        }
-    }
     let script = build_gradle_classpath_probe_init_script(task, props);
-    let key = crate::hash::sha256_hex(&serde_json::to_vec(&(
-        &task.task_path,
-        props,
-        files,
-        &script,
-        env,
-    ))?);
+    let key = gradle_probe_cache_key(&root, &wrapper, task, props, &script, env)?;
     let cache = root.join(".rewind-rt/cache/classpath");
     let dest = cache.join(format!("{key}.json"));
-    if let Ok(bytes) = fs::read(&dest) {
-        // An older single-object cache entry fails to parse as a list: treat it as a miss.
-        if let Ok(data) = serde_json::from_slice::<Vec<GradleTaskProbeMetadata>>(&bytes) {
-            if !data.is_empty() && data.iter().all(|d| !d.classpath.is_empty()) {
-                return Ok(data);
-            }
-        }
+    if let Some(data) = fs::read(&dest)
+        .ok()
+        .filter(|_| !env.no_cache)
+        .and_then(|bytes| serde_json::from_slice::<Vec<GradleTaskProbeMetadata>>(&bytes).ok())
+        .filter(|data| cached_gradle_probes_valid(data))
+    {
+        return Ok(data);
     }
     fs::create_dir_all(&cache)?;
     let id = CLONE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -9449,6 +9511,76 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
             Some("ERROR: JAVA_HOME is set to an invalid directory")
         );
         assert_eq!(gradle_failure_summary(" \n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gradle_task_probe_cache_tracks_build_logic_wrapper_jdk_and_missing_jars() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        let jar = root.join("libs/dep.jar");
+        write("libs/dep.jar", "jar");
+        let wrapper = root.join("gradlew");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho x >> count\necho 'REWIND_TEST_CLASSPATH={}:{}/never-compiled'\n",
+                jar.display(),
+                root.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let task = make_gradle_test_task_info("test");
+        let props = GradleForwardedProperties::default();
+        let env = GradleProbeEnv::default();
+        let key = |env: &GradleProbeEnv| {
+            gradle_probe_cache_key(&root, &wrapper, &task, &props, "script", env).unwrap()
+        };
+        // Build logic sources and the wrapper distribution change the key...
+        let mut seen = vec![key(&env)];
+        for rel in [
+            "buildSrc/src/main/kotlin/Conventions.kt",
+            "build-logic/src/main/groovy/conv.gradle",
+            "gradle/wrapper/gradle-wrapper.properties",
+        ] {
+            write(rel, "v1");
+            let k = key(&env);
+            assert!(!seen.contains(&k), "{rel} must change the probe cache key");
+            seen.push(k);
+        }
+        // ...and so does the JDK the probe runs on.
+        let jdk = GradleProbeEnv {
+            java_home: Some(PathBuf::from("/jdks/21")),
+            ..Default::default()
+        };
+        assert!(!seen.contains(&key(&jdk)));
+        // Project sources and build outputs do not.
+        let last = seen.last().unwrap().clone();
+        write("src/main/java/App.java", "class App {}");
+        write("buildSrc/build/tmp/out.txt", "x");
+        assert_eq!(key(&env), last);
+        // A hit is reused even though a class dir is missing; --no-cache and a vanished jar re-probe.
+        let count = || fs::read_to_string(root.join("count")).unwrap().lines().count();
+        let probe = |env: &GradleProbeEnv| probe_gradle_tasks_with(&root, &task, &props, env);
+        probe(&env).unwrap();
+        probe(&env).unwrap();
+        assert_eq!(count(), 1);
+        let no_cache = GradleProbeEnv {
+            no_cache: true,
+            ..Default::default()
+        };
+        probe(&no_cache).unwrap();
+        assert_eq!(count(), 2);
+        fs::remove_file(&jar).unwrap();
+        probe(&env).unwrap();
+        assert_eq!(count(), 3);
     }
 
     #[test]

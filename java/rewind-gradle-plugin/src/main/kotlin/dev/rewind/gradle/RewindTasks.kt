@@ -1201,7 +1201,7 @@ abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
             configLeaks.size +
             (if (failingRuns.isNotEmpty() && harnessError == null) maxOf(1, conflictingPairs.size) else 0)
 
-        if (harnessError != null) {
+        if (harnessError != null && totalFindings == 0) {
             logger.lifecycle("[rewind] Hermeticity report: file://${reportFile.absolutePath}")
             throw GradleException(
                 "rewindAuditBuild: harness_error: all $numSeeds nested build(s) failed with the same error, so this " +

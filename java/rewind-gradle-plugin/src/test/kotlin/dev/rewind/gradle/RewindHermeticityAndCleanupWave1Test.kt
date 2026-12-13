@@ -179,9 +179,13 @@ class RewindHermeticityAndCleanupWave1Test {
         val manifests = temp.resolve("task-io")
         val files = listOf(write("a"), write("b"))
         val forks = files.map { file ->
+            // The provider must be on the boot class path, as RewindPlugin injects it: on `-cp`
+            // the app loader opens the jar via ZipFile -> File.toPath() -> FileSystems.getDefault(),
+            // which needs the provider from that same unopened jar (ClassNotFoundException, JDK 9+).
             ProcessBuilder(
                 File(System.getProperty("java.home"), "bin/java").path,
-                "-cp", jar.path + File.pathSeparator + root.path,
+                "-Xbootclasspath/a:" + jar.path,
+                "-cp", root.path,
                 "-Djava.nio.file.spi.DefaultFileSystemProvider=$provider",
                 "-Drewind.taskIoManifest=$manifests/reader.json", "-Drewind.taskIoTaskPath=:reader",
                 "Probe", file.name

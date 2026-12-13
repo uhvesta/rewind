@@ -1481,11 +1481,9 @@ def _execute_fork_at_step(
 
     fallback_results: list[dict[str, Any]] = []
     for p_cfg in probe_configs:
-        same_sched = (
-            fallback_sched is not None
-            and (p_cfg.run_dir / "schedule.bin").resolve() == fallback_sched.resolve()
-        )
-        if checkpoint_step > 0 and fallback_sched is not None and not same_sched:
+        # The parent schedule may be this probe's own output schedule.bin: RewindSession reads the
+        # parent into memory before opening its writers, so the requested fork mode is honoured.
+        if checkpoint_step > 0 and fallback_sched is not None:
             eff_p_cfg = replace(
                 p_cfg,
                 mode="fork",

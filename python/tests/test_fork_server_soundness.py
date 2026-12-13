@@ -17,6 +17,7 @@ import pytest
 
 from rewindpy import fork_server, patch, stacklet
 from rewindpy.protocol import read_probe_outcome
+from rewindpy.runtime import RewindSession
 from rewindpy.scheduler import get_active_scheduler
 
 posix_fork = pytest.mark.skipif(os.name != "posix" or not hasattr(os, "fork"), reason="requires POSIX os.fork")
@@ -319,3 +320,65 @@ def test_f04_checkpoint_forks_probes_without_gc_under_scheduler_lock(proj, monke
     assert [r["status"] for r in results] == ["pass", "pass"]
     calls = marker.read_text(encoding="utf-8").split() if marker.exists() else []
     assert "LOCKED" not in calls
+
+
+# F05: a parent schedule that aliases the output schedule is read before it is truncated.
+
+
+def _threaded_target():
+    box = [0]
+    lk = threading.Lock()
+
+    def inc():
+        for _ in range(3):
+            with lk:
+                box[0] += 1
+
+    ts = [threading.Thread(target=inc) for _ in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+
+
+def _session(run_dir, **kw):
+    here = Path(__file__).parent
+    return RewindSession(run_dir=run_dir, strategy="pct", seed=7, include_paths=[here], project_root=here, **kw).run(
+        _threaded_target
+    )
+
+
+@pytest.mark.parametrize("alias", ["same_path", "hard_link", "symlink"])
+def test_f05_replay_with_parent_aliasing_output_replays_full_schedule(tmp_path, alias):
+    run_dir = tmp_path / "run"
+    orig = _session(run_dir, mode="run")
+    assert orig.status == "pass" and orig.steps > 0
+    parent = run_dir / "schedule.bin"
+    if alias != "same_path":
+        other = tmp_path / "other"
+        other.mkdir()
+        if alias == "hard_link":
+            os.link(parent, other / "schedule.bin")
+        else:
+            os.symlink(parent, other / "schedule.bin")
+        parent = other / "schedule.bin"
+    rep = _session(run_dir, mode="replay", parent_schedule_path=parent)
+    assert rep.status == "pass", rep.failure
+    assert (rep.steps, rep.event_hash) == (orig.steps, orig.event_hash)
+    # And the replay re-recorded the full schedule, so it can be replayed again.
+    again = _session(tmp_path / "again", mode="replay", parent_schedule_path=run_dir / "schedule.bin")
+    assert (again.status, again.steps, again.event_hash) == ("pass", orig.steps, orig.event_hash)
+
+
+def test_f05_checkpoint_fallback_honours_fork_mode_when_parent_is_own_output(proj):
+    run_dir = proj / "fb"
+    (resp,) = _serve(
+        proj,
+        [{"op": "fork_at_step", "config": _cfg(proj, run_dir, "test_locks_then_ok"), "checkpointStep": 3}],
+        allow_fork=False,
+    )
+    assert resp["usedMidExecFork"] is False
+    assert resp["probes"][0]["status"] == "pass", resp["probes"][0].get("failure")
+    written = json.loads((run_dir / ".worker_config.json").read_text(encoding="utf-8"))
+    assert written["mode"] == "fork" and written["forkFromStep"] == 3
+    assert Path(written["parentSchedulePath"]) == run_dir / "schedule.bin"

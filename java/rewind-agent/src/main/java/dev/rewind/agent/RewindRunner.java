@@ -64,6 +64,8 @@ public final class RewindRunner {
     static final long DEFAULT_WARM_TEARDOWN_TIMEOUT_MS = 10_000L;
     static final int TEARDOWN_HALT_EXIT_CODE = 137;
     private static ParentLastUserClassLoader sharedUndoLoader = null;
+    /** {@link #sharedUndoLoaderKey()} at the time {@link #sharedUndoLoader} was created. */
+    private static String sharedUndoLoaderKey = null;
 
     private static final class TrackCCliDefaults {
         Boolean portIsolation;
@@ -946,10 +948,21 @@ public final class RewindRunner {
                 boolean shuffleCp = Boolean.TRUE.equals(boolVal(configMap.get("shuffleClasspath")));
                 useStaticUndoLog = Boolean.getBoolean("rewind.staticUndoLog") && !shuffleCp;
                 if (useStaticUndoLog) {
+                    // A1:WW-01: classes the shared loader already defined keep the bytecode of their first
+                    // transformation; a request with another transform configuration or classpath needs a new loader.
+                    String undoLoaderKey = sharedUndoLoaderKey();
+                    if (sharedUndoLoader != null && !undoLoaderKey.equals(sharedUndoLoaderKey)) {
+                        try {
+                            sharedUndoLoader.close();
+                        } catch (IOException ignored) {
+                        }
+                        sharedUndoLoader = null;
+                    }
                     if (sharedUndoLoader == null) {
                         sharedUndoLoader = new ParentLastUserClassLoader(
                                 RewindRunner.class.getClassLoader(),
                                 null);
+                        sharedUndoLoaderKey = undoLoaderKey;
                     }
                     runLoader = sharedUndoLoader;
                 } else {
@@ -1253,6 +1266,16 @@ public final class RewindRunner {
      */
     static boolean shouldClearStaticMutationRegistry(boolean useStaticUndoLog, boolean sharedUndoLoaderAlive) {
         return !useStaticUndoLog || !sharedUndoLoaderAlive;
+    }
+
+    /**
+     * A1:WW-01: everything that decides how the shared undo loader's classes were transformed and found: the
+     * transformer's own configuration fingerprint (granularity, line steps, stale reads, executors, summaries,
+     * surgical BCIs, invalidated fields) plus the classpath.
+     */
+    static String sharedUndoLoaderKey() {
+        return RewindClassTransformer.currentJarTransformFlags()
+                + "|cp=" + System.getProperty("java.class.path", "");
     }
 
     private static final class ParentLastUserClassLoader extends URLClassLoader {

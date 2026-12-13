@@ -28,8 +28,13 @@ pub struct BytecodeAuditReport {
     /// unsupported major version). They were not analysed.
     #[serde(default)]
     pub parse_failures: Vec<zip_scan::InvalidClassFile>,
-    /// `true` when some class files could not be analysed (`parse_failures` non-empty): a
-    /// finding-free report is then not a clean verdict for the whole classpath.
+    /// Notes from the concurrency detectors about work they could not finish (a lock-order
+    /// analysis budget exhausted, methods whose bytecode could not be decoded and were skipped).
+    #[serde(default)]
+    pub analysis_notes: Vec<String>,
+    /// `true` when some class files could not be analysed (`parse_failures` non-empty) or the
+    /// detectors left work unfinished (`analysis_notes` non-empty): a finding-free report is
+    /// then not a clean verdict for the whole classpath.
     #[serde(default)]
     pub incomplete: bool,
 }
@@ -99,7 +104,8 @@ pub fn audit_classpath(
         None
     };
 
-    let concurrency_findings = detectors::run_concurrency_detectors(&classes)?;
+    let (concurrency_findings, analysis_notes) =
+        detectors::run_concurrency_detectors_with_notes(&classes)?;
 
     let gradle_report = if gradle_mode {
         let mut report = gradle_static::audit_gradle_classes(&classes, &origins)?;
@@ -117,8 +123,9 @@ pub fn audit_classpath(
         summary_written_to,
         concurrency_findings,
         gradle_report,
-        incomplete: !parse_failures.is_empty(),
+        incomplete: !parse_failures.is_empty() || !analysis_notes.is_empty(),
         parse_failures,
+        analysis_notes,
     })
 }
 

@@ -1,9 +1,10 @@
-//! Sleep-site discovery and fork-based sleep scaling sweep (`0x`, `2x`, `never`).
+//! Sleep-site discovery and sleep scaling sweep: fork-based `0x`, `2x`, `never`, and
+//! full-run `starve` (sleep as synchronization).
 
 use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter, WorkerCommand};
 use crate::schema::{
-    tag_perturbation_and_signature, CanonicalEvent, EventKind, ExpectedSignature, RunStatus,
-    StrategyKind,
+    tag_perturbation_and_signature, CanonicalEvent, EventKind, ExpectedSignature, RunRecord,
+    RunStatus, RuntimeKind, StrategyKind,
 };
 use crate::store::RunStore;
 use anyhow::Result;
@@ -74,18 +75,27 @@ pub enum SleepScaleMode {
     #[serde(rename = "2x", alias = "two_x")]
     TwoX,
     Never,
+    /// JVM only: the first sleep at the site that runs while another thread is runnable gives that
+    /// thread no progress (the clock advances by the sleep, the sleeper keeps running). A failure is
+    /// marked `timing_margin` with the sleep duration as the margin. Probed as full runs, not forks.
+    Starve,
 }
 
 impl SleepScaleMode {
-    /// Wire value passed via `REWIND_SLEEP_SCALE`.
+    /// Wire value passed via `REWIND_SLEEP_SCALE` and recorded as `perturbations.sleepScaleFactor`.
     pub fn as_str(self) -> &'static str {
         match self {
             SleepScaleMode::ZeroX => "0x",
             SleepScaleMode::TwoX => "2x",
             SleepScaleMode::Never => "never",
+            SleepScaleMode::Starve => "starve",
         }
     }
 }
+
+/// Seeds tried by the `starve` probe of each sleep site: full runs from the start, because the
+/// baseline's schedule may already have run the other thread to completion before the sleep.
+pub const STARVE_PROBE_SEEDS: u64 = 4;
 
 impl fmt::Display for SleepScaleMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -114,6 +124,13 @@ pub struct SleepSweepProbeResult {
     pub perturbation_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_matched: Option<bool>,
+    /// `starve` probes: the seed of the reported full run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    /// `starve` probes: the starved sleep's duration when the run failed with the `timing_margin`
+    /// marking (the margin the test relied on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_margin_ns: Option<u64>,
 }
 
 /// Summary report returned by [`execute_sleep_sweep`].
@@ -187,15 +204,35 @@ pub fn discover_sleep_sites(events: &[CanonicalEvent]) -> Vec<SleepSite> {
             loc: ev.loc.clone(),
             op: ev.op.clone(),
             tid: ev.tid.clone(),
-            delta_ns: extract_delta_ns(&ev.detail),
+            // The JVM agent puts `delta_ns=` in `res`, the Python runtime in `detail`.
+            delta_ns: extract_delta_ns(&ev.detail).or_else(|| extract_delta_ns(&ev.res)),
             detail: ev.detail.clone(),
         });
     }
     sites
 }
 
-/// Run a seed-0 baseline, discover sleep sites, and fork each site under `0x`, `2x`, and `never`
-/// sleep scaling to detect timing-dependent races and timeouts.
+fn extract_margin_ns(detail: &str) -> Option<u64> {
+    let idx = detail.find("margin_ns=")?;
+    let digits: String = detail[idx + "margin_ns=".len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// The margin of a run that failed after a starved sleep: the agent's `diag.timing_margin` event
+/// with `sleep_starved=true` (emitted only for failing runs), else `None`.
+pub fn starved_sleep_margin_ns(events: &[CanonicalEvent]) -> Option<u64> {
+    events
+        .iter()
+        .find(|ev| ev.op == "diag.timing_margin" && ev.detail.contains("sleep_starved=true"))
+        .map(|ev| extract_margin_ns(&ev.detail).unwrap_or(0))
+}
+
+/// Run a seed-0 baseline, discover sleep sites, fork each site under `0x`, `2x`, and `never`
+/// sleep scaling, and (JVM, plain sleeps) probe `starve` as full runs over
+/// [`STARVE_PROBE_SEEDS`] seeds, to detect timing-dependent races and timeouts.
 pub fn execute_sleep_sweep(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
@@ -265,6 +302,7 @@ pub fn execute_sleep_sweep_with_signature(
                     fork_req.seed = template_req.seed.wrapping_add(1);
                     fork_req.perturbations.timeout_chaos = true;
                 }
+                SleepScaleMode::Starve => unreachable!("starve probes are full runs"),
             }
             // Recorded in run.json (and exported to the worker from there), so `rewind replay` of a
             // probe re-applies the scaling instead of replaying it unscaled (F-PREEMPT-80).
@@ -333,8 +371,108 @@ pub fn execute_sleep_sweep_with_signature(
                 perturbation_induced: probe_rec.perturbation_induced,
                 perturbation_kind: probe_rec.perturbation_kind,
                 signature_matched: probe_rec.signature_matched,
+                seed: None,
+                timing_margin_ns: None,
             });
         }
+
+        // `starve`: full runs from the start (the fork point above lies after the other thread may
+        // already have finished), over a few seeds so some schedule reaches the sleep first.
+        // Only the JVM agent implements it, and only for plain sleeps.
+        if template_req.runtime != RuntimeKind::Jvm
+            || !is_unconditional_sleep(site)
+            || !baseline_rec.status.is_pass()
+        {
+            continue;
+        }
+        let mode = SleepScaleMode::Starve;
+        let mut reported: Option<(u64, RunRecord, Option<u64>)> = None;
+        for seed in 0..STARVE_PROBE_SEEDS {
+            let mut req = template_req.clone();
+            req.mode = RunMode::Check;
+            req.seed = seed;
+            req.pass_fast = false;
+            req.no_cache = true;
+            req.perturbations.sleep_scale_factor = Some(mode.as_str().to_string());
+            req.perturbations.sleep_scale_site = Some(site.loc.clone());
+            let overlay = EnvOverlayAdapter {
+                inner: adapter,
+                env_overrides: vec![
+                    ("REWIND_SLEEP_SCALE".to_string(), mode.as_str().to_string()),
+                    ("REWIND_SLEEP_SITE".to_string(), site.loc.clone()),
+                ],
+            };
+            let mut rec = execute_single_run(store, &overlay, &req)?;
+            tag_perturbation_and_signature(
+                &mut rec,
+                expected_signature,
+                Some(&format!("sleep_sweep:{}", mode.as_str())),
+            );
+            let margin = if rec.status.is_pass() {
+                None
+            } else {
+                let dir = store.root().join(&rec.run_id);
+                if dir.join("events.jsonl").is_file() {
+                    starved_sleep_margin_ns(&store.read_run_events(&dir)?.0)
+                } else {
+                    None
+                }
+            };
+            if let Some((_, prev, _)) = reported.take() {
+                if prev.status.is_pass() {
+                    let _ = store.delete_run(&prev.run_id);
+                } else {
+                    store.write_run_record(&store.root().join(&prev.run_id), &prev)?;
+                    retained_run_ids.push(prev.run_id);
+                }
+            }
+            let done = margin.is_some();
+            reported = Some((seed, rec, margin));
+            if done {
+                break;
+            }
+        }
+        let Some((seed, rec, margin)) = reported else {
+            continue;
+        };
+        // Only a failure that followed a starved sleep is this site's flip; any other failure is
+        // retained and reported but not attributed to the sleep.
+        let flipped = margin.is_some();
+        if flipped {
+            if rec.perturbation_induced == Some(true) {
+                perturbation_induced_flips += 1;
+            } else {
+                original_race_flips += 1;
+            }
+        }
+        if rec.signature_matched == Some(true) {
+            signature_matched_runs += 1;
+        } else if !rec.status.is_pass() && rec.signature_matched == Some(false) {
+            unmatched_failures += 1;
+        }
+        if !rec.status.is_pass() {
+            store.write_run_record(&store.root().join(&rec.run_id), &rec)?;
+            retained_run_ids.push(rec.run_id.clone());
+        } else {
+            let _ = store.delete_run(&rec.run_id);
+        }
+        if flipped && flipping_locs.insert(site.loc.clone()) {
+            flipping_sites.push(site.clone());
+        }
+        probes.push(SleepSweepProbeResult {
+            site: site.clone(),
+            mode,
+            fork_from_step: 0,
+            run_id: rec.run_id,
+            status: rec.status,
+            flipped,
+            failure_message: rec.failure.as_ref().map(|f| f.message.clone()),
+            perturbation_induced: rec.perturbation_induced,
+            perturbation_kind: rec.perturbation_kind,
+            signature_matched: rec.signature_matched,
+            seed: Some(seed),
+            timing_margin_ns: margin,
+        });
     }
 
     Ok(SleepSweepReport {
@@ -428,6 +566,60 @@ fi
 
 cat > "$run_dir/.worker_result.json" <<EOF
 {"status":"pass","exitCode":0,"steps":3,"virtualTimeNs":5000100,"failure":null}
+EOF
+exit 0
+"#;
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script.to_string()],
+                env: Vec::new(),
+                cwd: None,
+            })
+        }
+    }
+
+    /// Baseline passes with the worker already finished before the sleep (no fork can flip it);
+    /// full `starve` runs fail on seed 1 for an unrelated reason and on seed 2 after a starved sleep.
+    struct StarveMockAdapter;
+
+    impl WorkerAdapter for StarveMockAdapter {
+        fn build_command(
+            &self,
+            _req: &RunRequest,
+            _run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+mode=$(sed -n 's/.*"mode": *"\([^"]*\)".*/\1/p' "$cfg")
+seed=$(sed -n 's/.*"seed": *\([0-9]*\).*/\1/p' "$cfg")
+
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":0,"tid":"T1","kind":"STEP","op":"line","loc":"SleepSync.java:9","res":"","detail":"worker"}
+{"step":2,"t":0,"tid":"T0","kind":"SLEEP","op":"sleep","loc":"SleepSync.java:20","res":"delta_ns=50000000","detail":"jitter_ns=0"}
+EOF
+
+if [ "$mode" = "run" ] && [ "$REWIND_SLEEP_SCALE" = "starve" ] && [ "$seed" = "1" ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":2,"virtualTimeNs":0,"failure":{"kind":"exception","message":"unrelated","step":2,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+fi
+
+if [ "$mode" = "run" ] && [ "$REWIND_SLEEP_SCALE" = "starve" ] && [ "$REWIND_SLEEP_SITE" = "SleepSync.java:20" ] && [ "$seed" = "2" ]; then
+  cat >> "$run_dir/events.jsonl" <<EOF
+{"step":3,"t":50000000,"tid":"T0","kind":"STEP","op":"diag.timing_margin","loc":"SleepSync.java:20","res":"timing_margin","detail":"timing_margin sleep_starved=true margin_ns=50000000 sleep_site=SleepSync.java:20 vtime_ns=50000000"}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":3,"virtualTimeNs":50000000,"failure":{"kind":"assertion","message":"expected 42 but was 0","step":3,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+fi
+
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":2,"virtualTimeNs":50000000,"failure":null}
 EOF
 exit 0
 "#;
@@ -584,10 +776,19 @@ exit 0
         let report = execute_sleep_sweep(&store, &SleepMockAdapter, &req).unwrap();
         assert_eq!(report.baseline_status, RunStatus::Pass);
         assert_eq!(report.discovered_sites.len(), 2);
-        assert_eq!(report.probes.len(), 6);
+        // 3 fork probes per site + 1 starve probe for the plain `Thread.sleep` site only.
+        assert_eq!(report.probes.len(), 7);
         let probe_run_ids: std::collections::HashSet<&str> =
             report.probes.iter().map(|p| p.run_id.as_str()).collect();
-        assert_eq!(probe_run_ids.len(), 6, "all 6 probes must have distinct run_ids");
+        assert_eq!(probe_run_ids.len(), 7, "all 7 probes must have distinct run_ids");
+        let starve = report
+            .probes
+            .iter()
+            .find(|p| p.mode == SleepScaleMode::Starve)
+            .unwrap();
+        assert_eq!(starve.site.loc, "WorkerTest.java:20");
+        assert!(!starve.flipped);
+        assert_eq!(starve.seed, Some(STARVE_PROBE_SEEDS - 1));
         assert_eq!(report.flipping_sites.len(), 2);
         assert_eq!(report.flipping_sites[0].loc, "WorkerTest.java:20");
         assert_eq!(report.flipping_sites[1].loc, "WorkerTest.java:35");
@@ -623,6 +824,59 @@ exit 0
         assert!(never_probe.flipped);
         assert_eq!(never_probe.status, RunStatus::Timeout);
         assert_eq!(never_probe.fork_from_step, 2);
+    }
+
+    #[test]
+    fn starve_probe_runs_full_seeds_and_flips_only_on_starved_timing_margin() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let req = base_req("SleepSync");
+
+        let report = execute_sleep_sweep(&store, &StarveMockAdapter, &req).unwrap();
+        assert_eq!(report.baseline_status, RunStatus::Pass);
+        assert_eq!(report.discovered_sites.len(), 1);
+        assert_eq!(report.discovered_sites[0].delta_ns, Some(50_000_000));
+        // No fork flips (the baseline's worker finished before the sleep); the starve probe flips.
+        assert_eq!(report.probes.len(), 4);
+        assert!(report
+            .probes
+            .iter()
+            .filter(|p| p.mode != SleepScaleMode::Starve)
+            .all(|p| !p.flipped));
+        let starve = report
+            .probes
+            .iter()
+            .find(|p| p.mode == SleepScaleMode::Starve)
+            .unwrap();
+        assert!(starve.flipped);
+        assert_eq!(starve.status, RunStatus::Fail);
+        assert_eq!(starve.seed, Some(2));
+        assert_eq!(starve.timing_margin_ns, Some(50_000_000));
+        assert_eq!(starve.fork_from_step, 0);
+        assert_eq!(report.flipping_sites.len(), 1);
+        assert_eq!(report.flipping_sites[0].loc, "SleepSync.java:20");
+        assert_eq!(report.original_race_flips, 1);
+
+        // Baseline + the unrelated seed-1 failure + the flipping seed-2 run are retained.
+        assert_eq!(report.retained_run_ids.len(), 3);
+        let (rec, _) = store.read_run_record(&starve.run_id).unwrap();
+        assert_eq!(rec.seed, 2);
+        assert_eq!(rec.perturbations.sleep_scale_factor.as_deref(), Some("starve"));
+        assert_eq!(
+            rec.perturbations.sleep_scale_site.as_deref(),
+            Some("SleepSync.java:20")
+        );
+    }
+
+    #[test]
+    fn starve_probe_is_jvm_only() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let mut req = base_req("SleepSync");
+        req.runtime = RuntimeKind::Python;
+        let report = execute_sleep_sweep(&store, &StarveMockAdapter, &req).unwrap();
+        assert!(report.probes.iter().all(|p| p.mode != SleepScaleMode::Starve));
+        assert!(report.flipping_sites.is_empty());
     }
 
     #[test]

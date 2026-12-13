@@ -2828,7 +2828,10 @@ class RewindScheduler:
             if loc:
                 caller.loc = loc
             caller.in_selector_yield = True
-            runnable = [t for t in self._threads.values() if t.state == "runnable"]
+            runnable = [
+                t for t in self._threads.values()
+                if t.state == "runnable" and not t.yielded_by_watchdog
+            ]
             other_runnable = any(t.tid != caller.tid for t in runnable)
             if other_runnable or step_ns <= 0:
                 if other_runnable and step_ns > 0 and all(t.in_selector_yield for t in runnable):

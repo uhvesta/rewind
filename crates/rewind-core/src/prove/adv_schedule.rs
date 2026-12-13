@@ -260,8 +260,10 @@ fn adv_absent_forced_thread_is_forced_choice_not_observed() {
     assert!(proof.pivot.is_none());
 }
 
-/// F-PROOF-02 (b): twins without events cannot establish prefix identity. Before: two empty
-/// prefixes compared equal and the empty-trace replays "matched" -> PROVEN_CAUSAL.
+/// F-PROOF-02 (b): twins without events cannot establish prefix identity. The runner already
+/// turns a fork with an empty trace into a divergence, so no candidate is a PASS; the proof must
+/// say the probes were invalid instead of "no flip passed" (it used to credit the depth-1 pass as
+/// "1 single-flip probe(s) turned 'orig' into PASS").
 #[test]
 fn adv_twins_without_events_are_rejected() {
     let tmp = tempdir().unwrap();
@@ -269,8 +271,11 @@ fn adv_twins_without_events_are_rejected() {
     seed_original(&store, &[1]);
     let proof = prove(&store, NO_TWIN_EVENTS, 64, None);
     assert_eq!(proof.verdict, ProofVerdict::Inconclusive, "{}", proof.explanation);
-    assert_eq!(proof.cause_kind, "passing_candidates_unverified", "{}", proof.explanation);
-    assert!(proof.explanation.contains("twin_events_missing"), "{}", proof.explanation);
+    assert!(proof.pivot.is_none() && proof.pass_twin.is_none());
+    assert_eq!(proof.cause_kind, "candidate_probes_invalid", "{}", proof.explanation);
+    assert!(proof.explanation.contains("non-target outcome"), "{}", proof.explanation);
+    assert!(!proof.explanation.contains("into PASS"), "{}", proof.explanation);
+    assert!(proof.outcome_breakdown.invalid_runs() >= 1, "{:?}", proof.outcome_breakdown);
 }
 
 /// F-PROOF-02 (c): pivot labels come from the scheduled thread's own first event at/after the

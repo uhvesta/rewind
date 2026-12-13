@@ -832,16 +832,23 @@ fn write_sleep_sweep_output(
                     if matched { "matched" } else { "unmatched" }
                 ));
             }
+            if let Some(margin_ns) = probe.timing_margin_ns {
+                annotations.push(format!("[timing_margin margin_ns={margin_ns}]"));
+            }
             let suffix = if annotations.is_empty() {
                 String::new()
             } else {
                 format!(" {}", annotations.join(" "))
             };
+            let origin = match probe.seed {
+                Some(seed) => format!("full run, seed={seed}"),
+                None => format!("fork_step={}", probe.fork_from_step),
+            };
             keep = write_line_ignoring_broken_pipe(
                 out,
                 format_args!(
-                    "  probe [{}] @ {loc} (fork_step={}): run={} status={} flipped={}{suffix}",
-                    probe.mode, probe.fork_from_step, probe.run_id, probe.status, probe.flipped
+                    "  probe [{}] @ {loc} ({origin}): run={} status={} flipped={}{suffix}",
+                    probe.mode, probe.run_id, probe.status, probe.flipped
                 ),
             )?;
         }
@@ -2928,6 +2935,8 @@ public class TimerTest {
                     perturbation_induced: Some(false),
                     perturbation_kind: None,
                     signature_matched: Some(true),
+                    seed: None,
+                    timing_margin_ns: None,
                 },
                 SleepSweepProbeResult {
                     site: site_never.clone(),
@@ -2940,6 +2949,22 @@ public class TimerTest {
                     perturbation_induced: Some(true),
                     perturbation_kind: Some("sleep_never".to_string()),
                     signature_matched: Some(false),
+                    seed: None,
+                    timing_margin_ns: None,
+                },
+                SleepSweepProbeResult {
+                    site: site_orig.clone(),
+                    mode: SleepScaleMode::Starve,
+                    fork_from_step: 0,
+                    run_id: "probe_starve".to_string(),
+                    status: RunStatus::Fail,
+                    flipped: true,
+                    failure_message: Some("expected 42".to_string()),
+                    perturbation_induced: None,
+                    perturbation_kind: None,
+                    signature_matched: None,
+                    seed: Some(2),
+                    timing_margin_ns: Some(1_000_000),
                 },
             ],
             flipping_sites: vec![site_orig, site_never],
@@ -2973,6 +2998,10 @@ public class TimerTest {
         );
         assert!(
             txt.contains("probe [never] @ App.java:45 (fork_step=6): run=probe_pert status=timeout flipped=true [perturbation:sleep_never] [signature:unmatched]"),
+            "txt={txt}"
+        );
+        assert!(
+            txt.contains("probe [starve] @ App.java:20 (full run, seed=2): run=probe_starve status=fail flipped=true [timing_margin margin_ns=1000000]"),
             "txt={txt}"
         );
     }

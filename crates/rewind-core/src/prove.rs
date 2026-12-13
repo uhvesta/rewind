@@ -2079,6 +2079,10 @@ fn search_linear_phase_parallel(
                 &cand_pass,
                 crate::evidence::EvidenceRole::PassingTwin,
             ) {
+                if cand_pass.status.is_pass() {
+                    // A PASS that is not evidence is reported, never dropped silently.
+                    rejections.reject("pass_not_evidence_eligible");
+                }
                 guard.discard(&cand_pass.run_id);
                 if cand.is_last_for_bp {
                     probed_cache.insert(cand.bp_idx, false);
@@ -2351,6 +2355,10 @@ pub fn prove_schedule_causation(
                     &cand_pass,
                     crate::evidence::EvidenceRole::PassingTwin,
                 ) {
+                    if cand_pass.status.is_pass() {
+                        // A PASS that is not evidence is reported, never dropped silently.
+                        rejections.reject("pass_not_evidence_eligible");
+                    }
                     guard.discard(&cand_pass.run_id);
                     continue;
                 }
@@ -2660,6 +2668,16 @@ pub fn prove_schedule_causation(
         guard.discard(&det_rec.run_id);
     }
 
+    // Probes that ended as neither PASS nor a product failure (divergence, harness error, target
+    // not reached, step budget) exercised nothing: say so instead of "no flip passed".
+    let invalid_probes = outcome_breakdown.invalid_runs();
+    let invalid_note = if invalid_probes > 0 {
+        format!(
+            " {invalid_probes} probe(s) ended in a non-target outcome (divergence, harness error, target not reached or step budget; see outcomeBreakdown) and count as neither PASS nor the original failure, so the decisions they forced were not exercised."
+        )
+    } else {
+        String::new()
+    };
     let (cause_kind, explanation) = if let Some(cause) = rejections.inconclusive_cause() {
         let reason = match cause {
             "probe_budget_exhausted" => format!(
@@ -2670,23 +2688,22 @@ pub fn prove_schedule_causation(
             "incidental_failure" => "the negative control failed with a different failure identity than the original run".to_string(),
             "forced_choice_not_observed" => "the worker did not actually schedule the forced thread (decision receipt from schedule.bin)".to_string(),
             "control_invalid" => "the negative control was not an eligible failing run".to_string(),
-            _ => "no passing candidate satisfied control, decision-receipt, prefix-identity and cold-replay verification".to_string(),
+            _ => "no passing candidate satisfied evidence-eligibility, control, decision-receipt, prefix-identity and cold-replay verification".to_string(),
         };
         (
             cause,
             format!(
-                "No verified single-switch witness for '{}' within {} probes (candidate branch points: {}): {reason}.{rejection_summary}",
+                "No verified single-switch witness for '{}' within {} probes (candidate branch points: {}): {reason}.{rejection_summary}{invalid_note}",
                 fail_rec.run_id,
                 probes_executed,
                 branch_points.len()
             ),
         )
-    } else if outcome_breakdown.target_pass > 0 {
+    } else if invalid_probes > 0 {
         (
-            "passing_candidates_unverified",
+            "candidate_probes_invalid",
             format!(
-                "{} single-flip probe(s) turned '{}' into PASS within {} probes (candidate branch points: {}), but none satisfied strict prefix-identity and bit-identical cold-replay verification.",
-                outcome_breakdown.target_pass,
+                "The single-flip search for '{}' is incomplete after {} probes (candidate branch points: {}): no probe produced an evidence-eligible PASS.{invalid_note}",
                 fail_rec.run_id,
                 probes_executed,
                 branch_points.len()

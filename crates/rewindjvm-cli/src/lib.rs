@@ -263,6 +263,10 @@ impl CliBackend for JvmBackend {
             self.extra.gradle_task.as_deref(),
             &self.extra.jvm_args,
             args.target.first().map(String::as_str),
+            agent::ProbeContext {
+                no_cache: args.no_cache,
+                ..Default::default()
+            },
         )?;
         let jdk_major = self
             .extra
@@ -391,6 +395,7 @@ impl CliBackend for JvmBackend {
         let ctx = agent::ProbeContext {
             task_required: self.extra.gradle_task.is_some(),
             java_home: requested_java.as_deref().and_then(agent::java_home_of),
+            ..Default::default()
         };
         let (_, mut classpath, meta) = agent::resolve_launch(
             cp,

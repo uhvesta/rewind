@@ -243,6 +243,17 @@ _AGENT_TEST_CLASSES = [
     ("shared_undo_loader_registry_test", "dev.rewind.agent.SharedUndoLoaderRegistryTest"),
     ("shared_undo_loader_key_test", "dev.rewind.agent.SharedUndoLoaderKeyTest"),
     ("wave34_runtime_and_runners_test", "dev.rewind.rt.Wave34RuntimeAndRunnersTest"),
+    ("aqs_call_site_rewrite_test", "dev.rewind.agent.AqsCallSiteRewriteTest"),
+    ("collection_shuffle_sink_agent_test", "dev.rewind.agent.CollectionShuffleSinkAgentTest"),
+    ("future_subtype_get_rewrite_test", "dev.rewind.agent.FutureSubtypeGetRewriteTest"),
+    ("shuffle_sink_rewrites_test", "dev.rewind.agent.ShuffleSinkRewritesTest"),
+    ("wall_timeout_watchdog_test", "dev.rewind.agent.WallTimeoutWatchdogTest"),
+    ("zero_test_target_and_framework_flag_test", "dev.rewind.agent.ZeroTestTargetAndFrameworkFlagTest"),
+    ("aqs_subclass_hooks_rt_test", "dev.rewind.rt.AqsSubclassHooksRtTest"),
+    ("clock_epoch_edge_rt_test", "dev.rewind.rt.ClockEpochEdgeRtTest"),
+    ("rewind_shuffle_sinks_test", "dev.rewind.rt.RewindShuffleSinksTest"),
+    ("sleep_starve_rt_test", "dev.rewind.rt.SleepStarveRtTest"),
+    ("uncaught_handler_body_exit_rt_test", "dev.rewind.rt.UncaughtHandlerBodyExitRtTest"),
 ]
 
 [

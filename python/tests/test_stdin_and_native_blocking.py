@@ -96,6 +96,7 @@ def _write_project(tmp_path, body):
     cfg_path.write_text(json.dumps(cfg))
     env = dict(os.environ)
     env.pop("REWIND_STDIN_SENTINEL", None)
+    env.pop("PYTEST_ADDOPTS", None)
     env.update(
         REWIND_CONFIG=str(cfg_path),
         REWIND_PARENT_PID=str(os.getpid()),
@@ -311,15 +312,15 @@ def test_tls_handshake_timeout_expires_in_virtual_time(tmp_path):
     _, client_ctx = _tls_contexts(tmp_path)
     a, b = socket.socketpair()
     b.settimeout(2.0)  # a regression waits these 2 s natively and fails the wall-time bound
-    release = threading.Event()
-    seen = {}
-
-    def silent_peer():
-        release.wait()
-        a.close()
-
     start = time.monotonic()
     with _rewind(tmp_path / "run") as run:
+        release = threading.Event()
+        seen = {}
+
+        def silent_peer():
+            release.wait()
+            a.close()
+
         t = threading.Thread(target=silent_peer)
         t.start()
         t0 = run.scheduler.virtual_time_ns
@@ -434,20 +435,20 @@ def test_sqlite_lock_never_released_times_out_in_virtual_time(tmp_path):
     init.execute("CREATE TABLE t(v TEXT)")
     init.commit()
     init.close()
-    locked, release = threading.Event(), threading.Event()
-    seen = {}
-
-    def holder():
-        c = sqlite3.connect(db_path, isolation_level=None)
-        c.execute("BEGIN IMMEDIATE")
-        c.execute("INSERT INTO t VALUES ('a')")
-        locked.set()
-        release.wait()
-        c.execute("ROLLBACK")
-        c.close()
-
     start = time.monotonic()
     with _rewind(tmp_path / "run") as run:
+        locked, release = threading.Event(), threading.Event()
+        seen = {}
+
+        def holder():
+            c = sqlite3.connect(db_path, isolation_level=None)
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("INSERT INTO t VALUES ('a')")
+            locked.set()
+            release.wait()
+            c.execute("ROLLBACK")
+            c.close()
+
         t = threading.Thread(target=holder)
         t.start()
         locked.wait()

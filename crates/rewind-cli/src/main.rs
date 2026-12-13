@@ -804,7 +804,14 @@ Intent & Outcome:
 How It Works:
   Records a baseline run, extracts sleep/timed-wait sites from `events.jsonl`, and
   forks each site under `0x` (zero sleep), `2x` (doubled virtual delay), and
-  `never` (`--timeout-chaos`) scaling.",
+  `never` (`--timeout-chaos`) scaling. On the JVM, each plain `Thread.sleep` site
+  also gets a `starve` probe: full runs over seeds 0-3 in which the first sleep at
+  the site, taken while another thread is runnable, gives that thread no progress
+  (virtual time still advances by the sleep). A failure there means the test uses
+  the sleep as synchronization; it is marked `timing_margin` with the sleep
+  duration as the margin. Probe runs record their scaling in `run.json`
+  (`perturbations.sleepScaleFactor` / `sleepScaleSite`), so `rewind replay`
+  reproduces them.",
         after_help = "\
 Examples:
   rewind sleep-sweep -- tests/test_timing.py::test_wait
@@ -1729,8 +1736,9 @@ How It Works:
 Exit Codes:
   0  every class file was analysed and nothing was found
   1  findings (also used for errors)
-  3  no findings, but some class files could not be parsed (incomplete; listed
-     as `parse failure:` lines / `parseFailures` in --json)",
+  3  no findings, but the analysis is incomplete: some class files could not be
+     parsed (`parse failure:` lines / `parseFailures` in --json) or a detector
+     left work unfinished (`incomplete: analysis note:` lines / `analysisNotes`)",
         after_help = "\
 Examples:
   rewind audit-bytecode --project-dir . --gradle --json

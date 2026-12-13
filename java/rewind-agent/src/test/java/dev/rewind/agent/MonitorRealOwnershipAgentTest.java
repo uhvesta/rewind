@@ -268,7 +268,21 @@ class MonitorRealOwnershipAgentTest {
                 thrown = e;
             }
             RewindScheduler.SessionResult res = sched.endSession(thrown instanceof RewindAbortError ? null : thrown);
+            // Exactly one REAL release per acquisition: a second MONITOREXIT on the same reference would throw
+            // IllegalMonitorStateException, which would replace the abort error.
             assertInstanceOf(RewindAbortError.class, thrown, "maxSteps=" + maxSteps);
+            // Exactly one VIRTUAL release per acquisition, also when the release hook itself threw and the
+            // self-covering handler ran monitorExit again: per monitor, exit events never exceed enter events.
+            java.util.Map<String, Integer> balance = new java.util.HashMap<>();
+            for (String line : java.nio.file.Files.readAllLines(cfg.runDir.resolve("events.jsonl"))) {
+                int sign = line.contains("\"op\":\"monitor.enter\"") ? 1 : line.contains("\"op\":\"monitor.exit\"") ? -1 : 0;
+                if (sign == 0) continue;
+                int r = line.indexOf("\"res\":\"");
+                String res0 = line.substring(r + 7, line.indexOf('"', r + 7));
+                int v = balance.merge(res0, sign, Integer::sum);
+                assertTrue(v >= 0, "maxSteps=" + maxSteps + ": monitor " + res0 + " released more often than acquired");
+            }
+            assertFalse(balance.isEmpty(), "maxSteps=" + maxSteps + ": monitor events expected");
             abortedIn.add(Long.toString(maxSteps));
             assertNotEquals("pass", res.status, "maxSteps=" + maxSteps);
             assertFalse(Thread.holdsLock(s), "maxSteps=" + maxSteps);
