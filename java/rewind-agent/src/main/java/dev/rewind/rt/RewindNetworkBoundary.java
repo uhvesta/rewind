@@ -642,47 +642,53 @@ public final class RewindNetworkBoundary {
         boundaryLock.lock();
         try {
             if (logicalPort > 0) {
-                List<Integer> candidates = new ArrayList<>(rangeSize + 1);
                 Integer existing = logicalToPhysical.get(logicalPort);
-                if (existing != null && !activeBoundPhysicalPorts.contains(existing)) {
+                if (existing != null && activeBoundPhysicalPorts.contains(existing)) {
+                    // A2:NET-11: the logical port is still bound in this JVM. Offer only its physical port so the
+                    // real bind fails with BindException, as it would without isolation.
+                    return Collections.singletonList(existing);
+                }
+                List<Integer> candidates = new ArrayList<>(rangeSize + 1);
+                if (existing != null) {
                     candidates.add(existing);
                 }
                 int base = Math.floorMod(logicalPort, rangeSize);
+                List<Integer> tombstones = new ArrayList<>();
                 List<Integer> activeFallback = new ArrayList<>();
                 for (int i = 0; i < rangeSize; i++) {
                     int p = start + Math.floorMod(base + i, rangeSize);
-                    if (existing != null && p == existing.intValue() && !activeBoundPhysicalPorts.contains(existing)) {
+                    if (existing != null && p == existing.intValue()) {
                         continue;
                     }
-                    if (!activeBoundPhysicalPorts.contains(p)) {
-                        candidates.add(p);
-                    } else {
+                    if (activeBoundPhysicalPorts.contains(p)) {
                         activeFallback.add(p);
+                    } else if (isTombstoneForOtherLogicalLocked(p, logicalPort)) {
+                        tombstones.add(p);
+                    } else {
+                        candidates.add(p);
                     }
                 }
-                if (existing != null && activeBoundPhysicalPorts.contains(existing)) {
-                    candidates.add(existing);
-                    for (int i = 0; i < activeFallback.size(); i++) {
-                        int p = activeFallback.get(i).intValue();
-                        if (p != existing.intValue()) {
-                            candidates.add(p);
-                        }
-                    }
-                } else {
-                    candidates.addAll(activeFallback);
-                }
+                candidates.addAll(tombstones);
+                candidates.addAll(activeFallback);
                 return candidates;
             }
 
             // Ephemeral bind (logicalPort == 0)
             List<Integer> candidates = new ArrayList<>(rangeSize + 1);
+            List<Integer> tombstones = new ArrayList<>();
             int startIdx = Math.floorMod((int) (seed ^ (ephemeralCursor++ * 0x9e3779b9L)), rangeSize);
             for (int i = 0; i < rangeSize; i++) {
                 int p = start + Math.floorMod(startIdx + i, rangeSize);
-                if (!activeBoundPhysicalPorts.contains(p)) {
+                if (activeBoundPhysicalPorts.contains(p)) {
+                    continue;
+                }
+                if (isTombstoneForOtherLogicalLocked(p, 0)) {
+                    tombstones.add(p);
+                } else {
                     candidates.add(p);
                 }
             }
+            candidates.addAll(tombstones);
             candidates.add(0);
             return candidates;
         } finally {
@@ -696,7 +702,17 @@ public final class RewindNetworkBoundary {
         }
         boundaryLock.lock();
         try {
-            activeBoundPhysicalPorts.add(physicalPort);
+            boolean wasActive = !activeBoundPhysicalPorts.add(physicalPort);
+            Integer staleOwner = physicalToLogical.get(physicalPort);
+            if (!wasActive && staleOwner != null && staleOwner.intValue() != logicalPort) {
+                // A2:NET-11: this physical port was the closed translation of another logical port. Drop that
+                // translation so connects to the closed logical port no longer reach the new listener.
+                Integer ownerPhys = logicalToPhysical.get(staleOwner);
+                if (ownerPhys != null && ownerPhys.intValue() == physicalPort) {
+                    logicalToPhysical.remove(staleOwner);
+                }
+                physicalToLogical.remove(physicalPort);
+            }
             if (logicalPort > 0) {
                 ephemeralPhysicalToLogical.remove(physicalPort);
                 Integer prevPhys = logicalToPhysical.put(logicalPort, physicalPort);
@@ -716,6 +732,12 @@ public final class RewindNetworkBoundary {
         } finally {
             boundaryLock.unlock();
         }
+    }
+
+    /** A closed physical port whose translation still belongs to a different logical port (guarded by boundaryLock). */
+    private boolean isTombstoneForOtherLogicalLocked(int physicalPort, int logicalPort) {
+        Integer owner = physicalToLogical.get(physicalPort);
+        return owner != null && owner.intValue() != logicalPort && !activeBoundPhysicalPorts.contains(physicalPort);
     }
 
     public void releaseBoundPort(int physicalPort) {

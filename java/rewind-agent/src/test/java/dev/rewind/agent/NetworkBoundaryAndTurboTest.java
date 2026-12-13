@@ -1474,6 +1474,52 @@ public class NetworkBoundaryAndTurboTest {
                 () -> boundary.tryReplayHttpRequest(req, aborting, "Test.java:42"));
     }
 
+    private static int connectTarget(RewindNetworkBoundary b, int logicalPort) {
+        return ((InetSocketAddress) b.translateConnectEndpoint(
+                new InetSocketAddress("127.0.0.1", logicalPort))).getPort();
+    }
+
+    /** A2:NET-11: a still-bound logical port must collide, and closed translations must not reach new listeners. */
+    @Test
+    void portIsolationRejectsDoubleLogicalBindAndNeverRoutesClosedPortToNewListener() {
+        // Double bind: only the occupied physical port is offered, so the real bind fails with BindException.
+        RewindNetworkBoundary b = new RewindNetworkBoundary(
+                true, 20000, 20003, RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS, null, null);
+        int p1 = b.candidateBindPorts(8080).get(0);
+        b.recordBindSuccess(8080, p1);
+        assertEquals(List.of(p1), b.candidateBindPorts(8080));
+        assertEquals(p1, connectTarget(b, 8080));
+        // After close, the same logical port deterministically reuses its physical port first.
+        b.releaseBoundPort(p1);
+        assertEquals(p1, b.candidateBindPorts(8080).get(0).intValue());
+
+        // Closed translation is not handed to another logical port while free ports remain.
+        RewindNetworkBoundary c = new RewindNetworkBoundary(
+                true, 20000, 20001, RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS, null, null);
+        int q1 = c.candidateBindPorts(8080).get(0);
+        c.recordBindSuccess(8080, q1);
+        c.releaseBoundPort(q1);
+        List<Integer> for9090 = c.candidateBindPorts(9090);
+        assertNotEquals(q1, for9090.get(0).intValue(), () -> "tombstone offered first: " + for9090);
+        assertEquals(q1, for9090.get(for9090.size() - 1).intValue());
+
+        // When the tombstone is the only free port, reusing it drops the closed port's translation.
+        RewindNetworkBoundary d = new RewindNetworkBoundary(
+                true, 20000, 20001, RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS, null, null);
+        int r1 = d.candidateBindPorts(8080).get(0);
+        d.recordBindSuccess(8080, r1);
+        int other = d.candidateBindPorts(7001).get(0);
+        assertNotEquals(r1, other);
+        d.recordBindSuccess(7001, other);
+        d.releaseBoundPort(r1);
+        int r2 = d.candidateBindPorts(9090).get(0);
+        assertEquals(r1, r2);
+        d.recordBindSuccess(9090, r2);
+        assertEquals(r2, connectTarget(d, 9090));
+        assertEquals(8080, connectTarget(d, 8080), "closed logical 8080 still routes to 9090's listener");
+        assertEquals(9090, d.toLogicalPort(r2));
+    }
+
     @Test
     void replayResponseGrpcWithoutLiveServer(@TempDir Path tempDir) throws Throwable {
         Map<String, String> sources = new LinkedHashMap<>();
