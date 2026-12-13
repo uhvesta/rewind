@@ -1146,6 +1146,8 @@ public final class RewindScheduler {
     private String stepCostExpiredDetail = "";
     private String resolvedSleepScaleSite = null;
     private String resolvedSleepScaleFactor = null;
+    /** F-PREEMPT-14: sleep sites already starved in this run (sleep scale {@code starve}: at most once per site). */
+    private final Set<String> starvedSleepSites = new HashSet<>();
     private static final long SCALE_NEVER = -1L;
     private long virtualTimeNs = 0L;
     private long nanoReadOffset = 0L;
@@ -6471,6 +6473,55 @@ public final class RewindScheduler {
         }
     }
 
+    /**
+     * F-PREEMPT-14: sleep scale {@code starve}. Claims the first sleep at each eligible site (the
+     * {@code sleepScaleSite} filter when set, every site otherwise) that runs while another managed thread is
+     * RUNNABLE. A pure function of the run config and the deterministic thread states, so replay repeats it.
+     * Later sleeps at a claimed site sleep normally, so polling loops still make progress.
+     */
+    private boolean claimStarvedSleepLocked(ThreadState me, String loc) {
+        if (RewindCompat.isBlank(resolvedSleepScaleFactor)
+                || !"starve".equals(resolvedSleepScaleFactor.trim().toLowerCase(Locale.ROOT))
+                || !matchesSleepScaleSite(loc)) {
+            return false;
+        }
+        String key = loc == null ? "" : loc;
+        if (starvedSleepSites.contains(key)) {
+            return false;
+        }
+        boolean otherRunnable = false;
+        for (ThreadState cand : threadsById.values()) {
+            if (cand != me && !cand.exited && cand.status == ThreadStatus.RUNNABLE) {
+                otherRunnable = true;
+                break;
+            }
+        }
+        if (!otherRunnable) {
+            return false;
+        }
+        starvedSleepSites.add(key);
+        return true;
+    }
+
+    /**
+     * The sleep gives other threads no progress (a legal schedule: the OS owes them no CPU time): the virtual
+     * clock advances by the full duration through the ordinary clock path (expired timed waiters become
+     * RUNNABLE, the horizon applies) and the sleeper keeps the turn. A failing run is marked timing_margin with
+     * the site and the sleep duration as the margin.
+     */
+    private void starveSleepLocked(ThreadState me, String loc, long durationNs) {
+        me.tinyPollCount = 0;
+        me.waitingForResource = null;
+        emitEventLocked(step, me.tid, EventKind.SLEEP, "sleep", loc,
+                "delta_ns=" + durationNs, "starved=true");
+        advanceVirtualClockLocked(durationNs);
+        stepCostExpiredWhileRunnable = true;
+        stepCostExpiredTid = me.tid;
+        stepCostExpiredLoc = loc != null ? loc : "";
+        stepCostExpiredDetail = "timing_margin sleep_starved=true margin_ns=" + durationNs
+                + " sleep_site=" + stepCostExpiredLoc + " vtime_ns=" + virtualTimeNs;
+    }
+
     private long computeSleepJitterNs(long durationNs) {
         if (config.sleepJitterPct <= 0 || durationNs <= 0L) {
             return 0L;
@@ -6517,6 +6568,14 @@ public final class RewindScheduler {
                     me.tinyPollCount = 0;
                     yieldPointLocked(me, EventKind.SLEEP, "sleep", loc, "delta_ns=0", "scale=0x", ScheduleCodec.KIND_YIELD);
                     if (Thread.interrupted()) {
+                        throw new InterruptedException();
+                    }
+                    return;
+                }
+                if (scaledNs > 100_000L && claimStarvedSleepLocked(me, loc)) {
+                    starveSleepLocked(me, loc, scaledNs);
+                    if (Thread.interrupted()) {
+                        consumeInterruptHbLocked(me);
                         throw new InterruptedException();
                     }
                     return;
@@ -12930,10 +12989,13 @@ public final class RewindScheduler {
         }
         r.firstBlocker = this.firstBlocker;
         if (r.failure != null && stepCostExpiredWhileRunnable) {
+            String marker = stepCostExpiredDetail.startsWith("timing_margin sleep_starved")
+                    ? stepCostExpiredDetail
+                    : "timing_margin";
             if (r.failure.detail == null || r.failure.detail.isEmpty()) {
-                r.failure.detail = "timing_margin";
+                r.failure.detail = marker;
             } else if (!r.failure.detail.contains("timing_margin")) {
-                r.failure.detail = r.failure.detail + "; timing_margin";
+                r.failure.detail = r.failure.detail + "; " + marker;
             }
         }
         applyInstrumentationCoverage(r);
