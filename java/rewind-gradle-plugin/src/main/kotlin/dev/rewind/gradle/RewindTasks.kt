@@ -393,7 +393,7 @@ abstract class RewindForkTask : DefaultTask() {
  * Runs a list of Gradle build tasks across multiple task-order seeds to detect missing task
  * dependencies and flaky build failures, emitting `build-flakiness.json`.
  */
-abstract class RewindCheckBuildTask : DefaultTask() {
+abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
     @get:Input
     @get:Optional
     abstract val buildTasks: Property<String>
@@ -494,6 +494,8 @@ abstract class RewindCheckBuildTask : DefaultTask() {
         }
 
         val runs = mutableListOf<SeedRun>()
+        val forwardedArgs = RewindNestedBuildSupport.forwardedArgs(this)
+        var lastNestedCommand: List<String> = emptyList()
         for (i in 0 until numSeeds) {
             val seed = startSeed + i
             if (orderFile.exists()) {
@@ -501,6 +503,7 @@ abstract class RewindCheckBuildTask : DefaultTask() {
             }
 
             val extraArgs = buildList {
+                addAll(forwardedArgs)
                 if (shouldAuditOutputs) {
                     val seedCaptureDir = File(captureBaseDir, "seed-$seed")
                     add("--no-configuration-cache")
@@ -519,6 +522,7 @@ abstract class RewindCheckBuildTask : DefaultTask() {
                 maxWorkers = maxWorkers.orNull,
                 extraArgs = extraArgs
             )
+            lastNestedCommand = cmd
 
             val pb = ProcessBuilder(cmd)
                 .directory(rootDir)
@@ -539,6 +543,30 @@ abstract class RewindCheckBuildTask : DefaultTask() {
         val passingRuns = runs.filter { it.passed }
         val failingRuns = runs.filter { !it.passed }
         val flaky = passingRuns.isNotEmpty() && failingRuns.isNotEmpty()
+
+        // Every seed failed with the same error: the build does not run under the harness at all, which says
+        // nothing about task order (F-BUILD-22). Report harness_error instead of an order finding.
+        val harnessError = RewindNestedBuildSupport.uniformFailure(runs)
+        if (harnessError != null) {
+            val nestedCommand = RewindNestedBuildSupport.formatCommand(lastNestedCommand)
+            reportFile.parentFile.mkdirs()
+            reportFile.writeText(
+                formatFlakinessJson(
+                    buildTasks = tasks,
+                    baseSeed = startSeed,
+                    runs = runs,
+                    flaky = false,
+                    conflictingPairs = emptyList(),
+                    harnessError = harnessError,
+                    nestedCommand = nestedCommand
+                )
+            )
+            throw GradleException(
+                "rewindCheckBuild: harness_error: all $numSeeds nested build(s) failed with the same error, so this " +
+                    "is not a task-order finding; the build does not run under the harness. Nested error: " +
+                    "$harnessError. Nested command: $nestedCommand. Report: file://${reportFile.absolutePath}"
+            )
+        }
 
         val outputVariants = if (shouldAuditOutputs) {
             collectOutputVariants(captureBaseDir, runs, explicitPatterns)
@@ -724,19 +752,7 @@ abstract class RewindCheckBuildTask : DefaultTask() {
             .toList()
     }
 
-    private fun extractFailureLine(output: String): String? {
-        val lines = output.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        val whatWentWrongIdx = lines.indexOfFirst { it.startsWith("* What went wrong:") }
-        if (whatWentWrongIdx >= 0) {
-            val section = lines.drop(whatWentWrongIdx + 1)
-            return section.firstOrNull { it.startsWith("> ") }
-                ?: section.firstOrNull { it.startsWith("Execution failed") }
-                ?: section.firstOrNull()
-        }
-        return lines.firstOrNull { it.startsWith("> ") && !it.startsWith("> Task ") }
-            ?: lines.lastOrNull { it.contains("FAILED") || it.contains("Exception") }
-            ?: lines.lastOrNull()
-    }
+    private fun extractFailureLine(output: String): String? = RewindNestedBuildSupport.extractFailureSummary(output)
 
     internal fun formatFlakinessJson(
         buildTasks: List<String>,
@@ -745,7 +761,9 @@ abstract class RewindCheckBuildTask : DefaultTask() {
         flaky: Boolean,
         conflictingPairs: List<ConflictingTaskPair>,
         outputVariants: List<OutputVariant> = emptyList(),
-        artifactDiffs: List<RewindArtifactAuditor.NonReproducibleArtifactReport> = emptyList()
+        artifactDiffs: List<RewindArtifactAuditor.NonReproducibleArtifactReport> = emptyList(),
+        harnessError: String? = null,
+        nestedCommand: String? = null
     ): String {
         val passedCount = runs.count { it.passed }
         val failedCount = runs.size - passedCount
@@ -774,6 +792,11 @@ abstract class RewindCheckBuildTask : DefaultTask() {
         )
         if (artifactDiffs.isNotEmpty()) {
             root["artifact_diffs"] = RewindHermeticityAuditor.serializeArtifactReports(artifactDiffs)
+        }
+        if (harnessError != null) {
+            root["status"] = "harness_error"
+            root["harness_error"] = harnessError
+            root["nested_command"] = nestedCommand
         }
         root["runs"] = runs.map { r ->
             linkedMapOf(
@@ -882,7 +905,7 @@ abstract class RewindCheckBuildTask : DefaultTask() {
 /**
  * Full build hermeticity, cache-poisoning, and output reproducibility auditor (`rewindAuditBuild`).
  */
-abstract class RewindAuditBuildTask : DefaultTask() {
+abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
     @get:Input
     @get:Optional
     abstract val buildTasks: Property<String>
@@ -1107,6 +1130,8 @@ abstract class RewindAuditBuildTask : DefaultTask() {
         val failingRuns = runs.filter { !it.passed }
         val flaky = passingRuns.isNotEmpty() && failingRuns.isNotEmpty()
         val conflictingPairs = RewindCheckBuildTask.computeConflictingPairs(passingRuns, failingRuns)
+        // All seeds failed identically: the build does not run under the harness (F-BUILD-22).
+        val harnessError = RewindNestedBuildSupport.uniformFailure(runs)
         val orderSummary = RewindHermeticityAuditor.OrderDependentSummary(
             passedSeeds = passingRuns.map { it.seed },
             failedSeeds = failingRuns.map { it.seed },
@@ -1128,7 +1153,8 @@ abstract class RewindAuditBuildTask : DefaultTask() {
             cacheAudit = cacheAudit,
             nonReproducibleArtifacts = nonReproArtifacts,
             orderDependentFailures = orderSummary,
-            configLeaks = configLeaks
+            configLeaks = configLeaks,
+            harnessError = harnessError
         )
         reportFile.parentFile.mkdirs()
         reportFile.writeText(reportText)
@@ -1139,7 +1165,17 @@ abstract class RewindAuditBuildTask : DefaultTask() {
             cacheAudit.notUpToDateOnRerun.size +
             nonReproArtifacts.size +
             configLeaks.size +
-            (if (failingRuns.isNotEmpty()) maxOf(1, conflictingPairs.size) else 0)
+            (if (failingRuns.isNotEmpty() && harnessError == null) maxOf(1, conflictingPairs.size) else 0)
+
+        if (harnessError != null) {
+            logger.lifecycle("[rewind] Hermeticity report: file://${reportFile.absolutePath}")
+            throw GradleException(
+                "rewindAuditBuild: harness_error: all $numSeeds nested build(s) failed with the same error, so this " +
+                    "is not a hermeticity finding; the audited build does not run under the harness. Nested error: " +
+                    "$harnessError. Nested command: ${RewindNestedBuildSupport.formatCommand(lastNestedCommand)}. " +
+                    "Report: file://${reportFile.absolutePath}"
+            )
+        }
 
         logger.lifecycle(
             "[rewind] rewindAuditBuild summary: totalFindings=$totalFindings, " +
@@ -1181,8 +1217,12 @@ abstract class RewindAuditBuildTask : DefaultTask() {
         if (maxWorkers != null && maxWorkers > 0) {
             cmd.add("--max-workers=$maxWorkers")
         }
+        cmd.addAll(RewindNestedBuildSupport.forwardedArgs(this))
         return cmd
     }
+
+    /** Last nested seed command line, quoted in the harness_error message. */
+    private var lastNestedCommand: List<String> = emptyList()
 
     private fun executeSeedBuild(
         gradleCmd: String,
@@ -1204,8 +1244,9 @@ abstract class RewindAuditBuildTask : DefaultTask() {
             seed = seed,
             noDaemon = noDaemon.getOrElse(false),
             maxWorkers = maxWorkersOverride,
-            extraArgs = extraArgs
+            extraArgs = RewindNestedBuildSupport.forwardedArgs(this) + extraArgs
         )
+        lastNestedCommand = cmd
         val proc = ProcessBuilder(cmd)
             .directory(rootDir)
             .redirectErrorStream(true)
@@ -1228,19 +1269,7 @@ abstract class RewindAuditBuildTask : DefaultTask() {
         return RewindCheckBuildTask.SeedRun(seed, passed, exitCode, taskOrder, errorSummary)
     }
 
-    private fun extractFailureLine(output: String): String? {
-        val lines = output.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        val idx = lines.indexOfFirst { it.startsWith("* What went wrong:") }
-        if (idx >= 0) {
-            val section = lines.drop(idx + 1)
-            return section.firstOrNull { it.startsWith("> ") }
-                ?: section.firstOrNull { it.startsWith("Execution failed") }
-                ?: section.firstOrNull()
-        }
-        return lines.firstOrNull { it.startsWith("> ") && !it.startsWith("> Task ") }
-            ?: lines.lastOrNull { it.contains("FAILED") || it.contains("Exception") }
-            ?: lines.lastOrNull()
-    }
+    private fun extractFailureLine(output: String): String? = RewindNestedBuildSupport.extractFailureSummary(output)
 
     private fun readManifest(file: File): List<RewindHermeticityAuditor.TaskIoManifestEntry> {
         if (!file.isFile) return emptyList()
@@ -1564,7 +1593,7 @@ abstract class RewindDiffArtifactsTask : DefaultTask() {
 /**
  * Explains incremental/build-cache misses by snapshotting and diffing task input fingerprints (`rewindExplainCache`).
  */
-abstract class RewindExplainCacheTask : DefaultTask() {
+abstract class RewindExplainCacheTask : DefaultTask(), RewindNestedBuildTask {
     @get:Input
     @get:Optional
     abstract val buildTasks: Property<String>
@@ -1666,7 +1695,8 @@ abstract class RewindExplainCacheTask : DefaultTask() {
             pluginJar = pluginJarProp.orNull,
             noDaemon = noDaemon.getOrElse(false),
             maxWorkers = maxWorkers.orNull,
-            workerSeed = workerSeed.orNull
+            workerSeed = workerSeed.orNull,
+            forwardedArgs = RewindNestedBuildSupport.forwardedArgs(this@RewindExplainCacheTask)
         ) + listOf(
             "--no-configuration-cache",
             "-Prewind.explainCache=true",
@@ -1733,7 +1763,7 @@ abstract class RewindExplainCacheTask : DefaultTask() {
 /**
  * Audits code generation and compilation determinism across clean seeded runs (`rewindAuditCodegen`).
  */
-abstract class RewindAuditCodegenTask : DefaultTask() {
+abstract class RewindAuditCodegenTask : DefaultTask(), RewindNestedBuildTask {
     @get:Input
     @get:Optional
     abstract val codegenTasks: Property<String>
@@ -1828,7 +1858,8 @@ abstract class RewindAuditCodegenTask : DefaultTask() {
                 pluginJar = pluginJarProp.orNull,
                 noDaemon = noDaemon.getOrElse(false),
                 maxWorkers = maxWorkers.orNull,
-                workerSeed = workerSeed.orNull
+                workerSeed = workerSeed.orNull,
+                forwardedArgs = RewindNestedBuildSupport.forwardedArgs(this@RewindAuditCodegenTask)
             ) + listOf(
                 "--rerun-tasks",
                 "--no-build-cache",
@@ -1992,7 +2023,8 @@ internal object RewindTaskSupport {
         pluginJar: String?,
         noDaemon: Boolean,
         maxWorkers: Int?,
-        workerSeed: Long? = null
+        workerSeed: Long? = null,
+        forwardedArgs: List<String> = emptyList()
     ): MutableList<String> {
         val cmd = mutableListOf(gradleCmd)
         cmd.addAll(tasks)
@@ -2012,22 +2044,11 @@ internal object RewindTaskSupport {
         if (workerSeed != null) {
             cmd.add("-Prewind.workerSeed=$workerSeed")
         }
+        cmd.addAll(forwardedArgs)
         return cmd
     }
 
-    fun extractFailureLine(output: String): String? {
-        val lines = output.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        val idx = lines.indexOfFirst { it.startsWith("* What went wrong:") }
-        if (idx >= 0) {
-            val section = lines.drop(idx + 1)
-            return section.firstOrNull { it.startsWith("> ") }
-                ?: section.firstOrNull { it.startsWith("Execution failed") }
-                ?: section.firstOrNull()
-        }
-        return lines.firstOrNull { it.startsWith("> ") && !it.startsWith("> Task ") }
-            ?: lines.lastOrNull { it.contains("FAILED") || it.contains("Exception") }
-            ?: lines.lastOrNull()
-    }
+    fun extractFailureLine(output: String): String? = RewindNestedBuildSupport.extractFailureSummary(output)
 
     internal data class TargetCheckResult(
         val target: String,

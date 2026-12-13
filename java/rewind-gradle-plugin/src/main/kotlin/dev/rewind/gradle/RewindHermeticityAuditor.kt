@@ -1635,9 +1635,11 @@ internal object RewindHermeticityAuditor {
         configLeaks: List<ConfigLeakFinding> = emptyList(),
         undeclaredInputs: List<UndeclaredInputFinding> = emptyList(),
         configIoFindings: List<ConfigIoFinding> = emptyList(),
-        ioTraceSkippedReason: String? = null
+        ioTraceSkippedReason: String? = null,
+        harnessError: String? = null
     ): String {
-        val failureCount = if (orderDependentFailures.failedSeeds.isNotEmpty()) {
+        // harnessError: every nested seed failed identically, so the failures are not order findings (F-BUILD-22).
+        val failureCount = if (orderDependentFailures.failedSeeds.isNotEmpty() && harnessError == null) {
             maxOf(1, orderDependentFailures.conflictingTaskPairs.size)
         } else {
             0
@@ -1652,7 +1654,11 @@ internal object RewindHermeticityAuditor {
             configLeaks.size +
             configIoFindings.size
 
-        val status = if (totalFindings == 0) "clean" else "violations_found"
+        val status = when {
+            harnessError != null -> "harness_error"
+            totalFindings == 0 -> "clean"
+            else -> "violations_found"
+        }
 
         val rootObj = linkedMapOf<String, Any?>(
             "schemaVersion" to SCHEMA_VERSION,
@@ -1721,6 +1727,7 @@ internal object RewindHermeticityAuditor {
             )
         )
         if (ioTraceSkippedReason != null) rootObj["ioTraceSkippedReason"] = ioTraceSkippedReason
+        if (harnessError != null) rootObj["harnessError"] = harnessError
         return RewindJson.write(rootObj)
     }
 

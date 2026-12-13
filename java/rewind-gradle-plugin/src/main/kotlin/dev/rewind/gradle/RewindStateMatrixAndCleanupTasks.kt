@@ -26,7 +26,7 @@ import java.security.MessageDigest
  * 1) clean vs incremental, 2) build cache off vs store vs hit,
  * 3) no-daemon vs daemon, 4) configuration cache off vs store vs reuse.
  */
-abstract class RewindStateMatrixTask : DefaultTask() {
+abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
     @get:Internal
     abstract val projectBuildDirs: ListProperty<File>
 
@@ -231,7 +231,8 @@ abstract class RewindStateMatrixTask : DefaultTask() {
                     pluginJar = pluginJarProp.orNull,
                     noDaemon = !spec.daemon,
                     maxWorkers = maxWorkers.orNull,
-                    workerSeed = ws
+                    workerSeed = ws,
+                    forwardedArgs = RewindNestedBuildSupport.forwardedArgs(this@RewindStateMatrixTask)
                 ) + listOf(
                     if (spec.buildCache) "--build-cache" else "--no-build-cache",
                     if (spec.daemon) "--daemon" else "--no-daemon",
@@ -462,7 +463,7 @@ abstract class RewindStateMatrixTask : DefaultTask() {
  * Checks whether deleting or renaming declared task inputs causes stale leftover files in
  * incremental `build/` outputs compared to a fresh clean build (`rewindCheckIncrementalCleanup`).
  */
-abstract class RewindCheckIncrementalCleanupTask : DefaultTask() {
+abstract class RewindCheckIncrementalCleanupTask : DefaultTask(), RewindNestedBuildTask {
     @get:Internal
     abstract val projectBuildDirs: ListProperty<File>
 
@@ -863,7 +864,8 @@ abstract class RewindCheckIncrementalCleanupTask : DefaultTask() {
             // Force --no-daemon so .gradle/executionHistory locks flush cleanly before workspace copying.
             noDaemon = true,
             maxWorkers = maxWorkers.orNull,
-            workerSeed = workerSeed.orNull
+            workerSeed = workerSeed.orNull,
+            forwardedArgs = RewindNestedBuildSupport.forwardedArgs(this@RewindCheckIncrementalCleanupTask)
         ) + listOf(
             "--no-build-cache",
             "--no-configuration-cache",

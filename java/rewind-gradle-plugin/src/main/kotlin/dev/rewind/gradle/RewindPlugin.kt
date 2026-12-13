@@ -835,6 +835,7 @@ abstract class RewindPlugin @Inject constructor(
             reportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/build-flakiness.json"))
             hermeticityReportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/hermeticity-report.json"))
             initScripts.set(rootProject.gradle.startParameter.initScripts.map { it.absolutePath })
+            RewindNestedBuildSupport.configure(this, rootProject.gradle.startParameter)
             rootProject.gradle.gradleHomeDir?.let { gradleHomeDir.set(it) }
             if (detectedNoDaemon) {
                 noDaemon.set(true)
@@ -873,6 +874,7 @@ abstract class RewindPlugin @Inject constructor(
             taskOrderFile.set(rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt"))
             reportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/hermeticity-report.json"))
             initScripts.set(rootProject.gradle.startParameter.initScripts.map { it.absolutePath })
+            RewindNestedBuildSupport.configure(this, rootProject.gradle.startParameter)
             rootProject.gradle.gradleHomeDir?.let { gradleHomeDir.set(it) }
             if (detectedNoDaemon) {
                 noDaemon.set(true)
@@ -928,6 +930,7 @@ abstract class RewindPlugin @Inject constructor(
             prevFingerprintsJson.set(rootProject.layout.buildDirectory.file("reports/rewind/cache-fingerprints.prev.json"))
             reportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/cache-explain.json"))
             initScripts.set(rootProject.gradle.startParameter.initScripts.map { it.absolutePath })
+            RewindNestedBuildSupport.configure(this, rootProject.gradle.startParameter)
             rootProject.gradle.gradleHomeDir?.let { gradleHomeDir.set(it) }
             if (detectedNoDaemon) {
                 noDaemon.set(true)
@@ -964,6 +967,7 @@ abstract class RewindPlugin @Inject constructor(
             )
             reportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/codegen-audit.json"))
             initScripts.set(rootProject.gradle.startParameter.initScripts.map { it.absolutePath })
+            RewindNestedBuildSupport.configure(this, rootProject.gradle.startParameter)
             rootProject.gradle.gradleHomeDir?.let { gradleHomeDir.set(it) }
             if (detectedNoDaemon) {
                 noDaemon.set(true)
@@ -1011,6 +1015,7 @@ abstract class RewindPlugin @Inject constructor(
             projectRootDir.set(rootProject.layout.projectDirectory)
             reportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/state-matrix.json"))
             initScripts.set(rootProject.gradle.startParameter.initScripts.map { it.absolutePath })
+            RewindNestedBuildSupport.configure(this, rootProject.gradle.startParameter)
             rootProject.gradle.gradleHomeDir?.let { gradleHomeDir.set(it) }
             if (detectedMaxWorkers != null) {
                 maxWorkers.set(detectedMaxWorkers)
@@ -1037,6 +1042,7 @@ abstract class RewindPlugin @Inject constructor(
             projectRootDir.set(rootProject.layout.projectDirectory)
             reportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/incremental-cleanup.json"))
             initScripts.set(rootProject.gradle.startParameter.initScripts.map { it.absolutePath })
+            RewindNestedBuildSupport.configure(this, rootProject.gradle.startParameter)
             rootProject.gradle.gradleHomeDir?.let { gradleHomeDir.set(it) }
             if (detectedNoDaemon) {
                 noDaemon.set(true)
@@ -1639,6 +1645,12 @@ abstract class RewindPlugin @Inject constructor(
             if (NON_FORWARDABLE_USER_PROPERTY_PREFIXES.any { key.startsWith(it) }) return false
             val lower = key.lowercase(Locale.ROOT)
             return SENSITIVE_USER_PROPERTY_SUBSTRINGS.none { lower.contains(it) }
+        }
+
+        /** Keys never copied onto a nested Gradle command line (password/secret/token/key/auth). */
+        internal fun isSensitiveUserPropertyKey(key: String): Boolean {
+            val lower = key.lowercase(Locale.ROOT)
+            return SENSITIVE_USER_PROPERTY_SUBSTRINGS.any { lower.contains(it) }
         }
 
         internal fun collectForwardableUserProperties(project: Project): List<Pair<String, String>> {
