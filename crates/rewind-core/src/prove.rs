@@ -2125,6 +2125,33 @@ fn search_linear_phase_parallel(
     Ok(false)
 }
 
+/// Decision points with two or more runnable threads listed in `run_dir`'s `branch_points.json`,
+/// or why that number is unknown (manifest missing, unreadable or incomplete).
+fn recorded_decision_count(run_dir: &Path) -> std::result::Result<u64, String> {
+    let path = run_dir.join("branch_points.json");
+    if !path.is_file() {
+        return Err("no decision manifest was written".to_string());
+    }
+    let manifest = read_branch_points_manifest(&path)
+        .map_err(|e| format!("unreadable decision manifest: {e:#}"))?;
+    manifest.completeness()?;
+    Ok(manifest.points.len() as u64)
+}
+
+/// An asyncio ready-queue choice among two or more callbacks. The Python worker records one as
+/// `op == "asyncio.ready"` with `res == "idx=<i>/<n>"` (`pick_asyncio_ready_index`); a `res`
+/// that does not parse counts as a choice.
+fn is_asyncio_ready_choice(ev: &CanonicalEvent) -> bool {
+    if ev.op != "asyncio.ready" {
+        return false;
+    }
+    ev.res
+        .strip_prefix("idx=")
+        .and_then(|r| r.split_once('/'))
+        .and_then(|(_, n)| n.trim().parse::<u64>().ok())
+        .is_none_or(|n| n > 1)
+}
+
 /// Prove whether a failing run's bug is caused by a single counterfactual scheduling
 /// decision (`PROVEN_CAUSAL`), is deterministic even with zero preemptions (`PROVEN_DETERMINISTIC`),
 /// or cannot be proven (`INCONCLUSIVE`).
@@ -2505,15 +2532,26 @@ pub fn prove_schedule_causation(
         return Ok(proof);
     }
 
-    // Step 4: Check whether the failure is deterministic with zero preemptions (depth=1).
+    let rejection_summary = if rejections.counts.is_empty() {
+        String::new()
+    } else {
+        format!(" Rejected passing candidates: {}.", rejections.summary())
+    };
+
+    // Step 4: Is the failure schedule-independent? One run with zero preemptions (PCT depth 1,
+    // same seed) that records its decision manifest. Depth 1 removes preemptions only: which
+    // runnable thread goes next after a thread start or a block still varies, so a reproduction
+    // certifies determinism only when that run had no decision with two or more runnable threads.
     let budget_exhausted = probes_executed >= config.max_probes;
-    if !budget_exhausted {
+    // Launched only when its cold replay fits too (never on credit).
+    if probes_executed + 2 <= config.max_probes {
         let mut det_req = base_req.clone();
         det_req.mode = RunMode::Check;
         det_req.strategy = StrategyKind::Pct;
         det_req.depth = 1;
         det_req.seed = fail_rec.seed;
         det_req.no_cache = true;
+        det_req.record_branch_points = true;
         probes_executed += 1;
 
         let det_rec = execute_run_with_optional_warm_pool(
@@ -2525,21 +2563,28 @@ pub fn prove_schedule_causation(
         )?;
         guard.track(det_rec.run_id.clone());
         outcome_breakdown.add_outcome(classify_outcome(&det_rec));
-        if classify_outcome(&det_rec) == OutcomeClass::TargetFailure
-            && is_same_failure(config.expected_signature.as_ref(), &fail_rec, &det_rec)
-        {
-            let det_replayed = replay_run_and_verify(
+        if crate::evidence::is_evidence_eligible(
+            &det_rec,
+            crate::evidence::EvidenceRole::FailingTwin,
+        ) && is_same_failure(config.expected_signature.as_ref(), &fail_rec, &det_rec)
+            && replay_run_and_verify_counted(
                 store,
                 adapter,
                 &det_rec,
                 &det_req,
                 &mut probes_executed,
                 Some(&guard),
-            )?;
-            if det_replayed {
-                guard.protect(&det_rec.run_id);
+                &mut outcome_breakdown,
+            )?
+        {
+            guard.protect(&det_rec.run_id);
+            let det_dir = store.root().join(&det_rec.run_id);
+            let decisions = recorded_decision_count(&det_dir);
+            let det_events = read_events_or_empty(&det_dir)?;
+            let asyncio_choices = det_events.iter().filter(|e| is_asyncio_ready_choice(e)).count();
+            if matches!(decisions, Ok(0)) && asyncio_choices == 0 {
                 let explanation = format!(
-                    "Failure reproduces deterministically with 0 schedule switches (PCT depth=1, seed={}) and replays identically ({}), establishing a deterministic non-scheduling bug.",
+                    "The failure reproduces with 0 preemptions (PCT depth 1, seed {}) and replays identically ({}); that run's complete decision manifest shows no decision with two or more runnable threads and its trace no asyncio ready-queue choice, so exactly one schedule exists: a deterministic, non-scheduling bug.",
                     det_rec.seed, det_rec.status
                 );
                 let proof = CausalProof {
@@ -2578,15 +2623,43 @@ pub fn prove_schedule_causation(
                 proof.write_proof_file(&proof_path)?;
                 return Ok(proof);
             }
+            let det_sched = Schedule::read_from_file(&det_dir.join("schedule.bin")).ok();
+            let switches = crate::exhaustive::count_preemptions(&det_events, det_sched.as_ref());
+            let decisions_text = match &decisions {
+                Ok(n) => n.to_string(),
+                Err(why) => format!("unknown: {why}"),
+            };
+            let asyncio_text = if asyncio_choices > 0 {
+                format!("; asyncio ready-queue choices among two or more callbacks: {asyncio_choices}")
+            } else {
+                String::new()
+            };
+            let explanation = format!(
+                "The failure reproduces with 0 preemptions (PCT depth 1, seed {}) in run '{}', which replays identically, but schedule-independence is not certified. Measured in that run: decision points with two or more runnable threads: {decisions_text}{asyncio_text}; preemptive context switches: {switches}. Another order at those decisions may pass. No verified single-switch witness was found within {} probes (candidate branch points: {}).{rejection_summary}{coverage_note}",
+                det_rec.seed,
+                det_rec.run_id,
+                probes_executed,
+                branch_points.len()
+            );
+            let mut proof = build_inconclusive_proof(
+                "reproduced_at_depth_1",
+                explanation,
+                Some(fail_rec.run_id.clone()),
+                Some(fail_rec.target.clone()),
+                Some(fail_rec.seed),
+                probes_executed,
+            )
+            .with_replay_metadata(&base_req, Some(&fail_rec))
+            .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
+            proof.fail_twin = Some(TwinRunSummary::from_record(&det_rec));
+            proof.verification.fail_replayed_identical = true;
+            proof.outcome_breakdown = outcome_breakdown;
+            proof.write_proof_file(&proof_path)?;
+            return Ok(proof);
         }
         guard.discard(&det_rec.run_id);
     }
 
-    let rejection_summary = if rejections.counts.is_empty() {
-        String::new()
-    } else {
-        format!(" Rejected passing candidates: {}.", rejections.summary())
-    };
     let (cause_kind, explanation) = if let Some(cause) = rejections.inconclusive_cause() {
         let reason = match cause {
             "probe_budget_exhausted" => format!(
@@ -5948,6 +6021,9 @@ pub fn verify_proof(
 }
 
 #[cfg(test)]
+mod adv_depth1;
+
+#[cfg(test)]
 mod adv_flip;
 
 #[cfg(test)]
@@ -6346,13 +6422,18 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
     fn prove_schedule_causation_falls_back_when_branch_points_absent_and_handles_non_replayable() {
         let tmp = tempdir().unwrap();
         let store = RunStore::new(tmp.path().join("runs"));
-        let events = vec![
+        // Exactly what ScheduleMockAdapter's unforced failing run emits (detail "wrong"), so the
+        // recording replay reproduces the failure and may supply branch points.
+        let mut events = vec![
             make_event(0, "T0", EventKind::RunStart, "start", "", ""),
             make_event(1, "T0", EventKind::ThreadCreate, "thread.start", "race.py:5", "T1"),
             make_event(2, "T0", EventKind::Step, "prep", "race.py:8", ""),
             make_event(3, "T0", EventKind::MemRead, "read", "race.py:12", "shared_x"),
             make_event(4, "T1", EventKind::MemWrite, "write", "race.py:21", "shared_x"),
         ];
+        events[0].detail = "seed=7".to_string();
+        events[3].detail = "wrong".to_string();
+        events[4].detail = "wrong".to_string();
         let sched = Schedule::new(
             7,
             vec![
@@ -6369,8 +6450,11 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
             pivot_step: 3,
         };
         let proof = prove_schedule_causation(&store, &adapter, "fail_nobp", &ProveConfig::default()).unwrap();
-        assert_eq!(proof.verdict, ProofVerdict::ProvenCausal);
+        assert_eq!(proof.verdict, ProofVerdict::ProvenCausal, "{}", proof.explanation);
         assert_eq!(proof.pivot.as_ref().unwrap().step, 3);
+        // Every executed run (recording replay, candidates, control, both cold replays) is in the
+        // outcome ledger exactly once, next to the original.
+        assert_eq!(proof.outcome_breakdown.total_runs(), 1 + proof.probes_executed);
 
         // Non-replayable -> INCONCLUSIVE
         write_mock_run(&store, "fail_unmanaged", RunStatus::Fail, 4, &events, Some(&sched), Some(false));
@@ -6425,6 +6509,11 @@ with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
 with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
     json.dump({{"status": "pass" if fixed else "fail", "exitCode": 0 if fixed else 1, "steps": 1, "virtualTimeNs": 1000,
                "failure": None if fixed else {{"kind": "assertion", "message": "always fails", "step": 1}}}}, out)
+# Like a real worker: one thread, so a complete decision manifest with no decision points.
+if cfg.get("recordBranchPoints") or not fixed:
+    with open(os.path.join(run_dir, "branch_points.json"), "w") as out:
+        json.dump({{"schemaVersion": "rewind-branch-points/v1", "runId": cfg.get("runId"),
+                   "totalBranchPoints": 0, "truncated": False, "branchPoints": []}}, out)
 "#
                 );
                 Ok(WorkerCommand {
