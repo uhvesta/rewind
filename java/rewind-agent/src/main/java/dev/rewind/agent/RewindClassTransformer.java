@@ -3981,6 +3981,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadJoin", hookDesc, false);
                     return;
                 }
+                if ("join".equals(name) && "(Ljava/time/Duration;)Z".equals(descriptor)) {
+                    // JDK 19+ overload (A1:BC-16).
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "dev/rewind/rt/RewindDurationHooks", "threadJoin",
+                            "(Ljava/lang/Thread;Ljava/time/Duration;Ljava/lang/String;I)Z", false);
+                    return;
+                }
                 if ("isAlive".equals(name) && "()Z".equals(descriptor)) {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadIsAlive", "(Ljava/lang/Thread;)Z", false);
                     return;
@@ -4062,6 +4069,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("sleep".equals(name) && "(JI)V".equals(descriptor)) {
                     pushFileLine();
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadSleep", "(JILjava/lang/String;I)V", false);
+                    return;
+                }
+                if ("sleep".equals(name) && "(Ljava/time/Duration;)V".equals(descriptor)) {
+                    // JDK 19+ overload (A1:BC-16).
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "dev/rewind/rt/RewindDurationHooks", "threadSleep",
+                            "(Ljava/time/Duration;Ljava/lang/String;I)V", false);
                     return;
                 }
                 if ("yield".equals(name) && "()V".equals(descriptor)) {
