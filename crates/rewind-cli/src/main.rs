@@ -278,7 +278,7 @@ See Also:
     )]
     Triage(TriageArgs),
 
-    /// Search deterministic schedules (`pct`/`pct-sync`/`wakeup`/`conflict`/`surgical`/`pos`/`starve`/`exhaustive`/`trust`/`guided`/`random`/`all`) and localize decidingStep.
+    /// Search deterministic schedules (`pct`/`pct-sync`/`wakeup`/`conflict`/`surgical`/`starve`/`exhaustive`/`guided`/`random`/`all`) and localize decidingStep.
     #[command(
         long_about = "\
 Intent & Outcome:
