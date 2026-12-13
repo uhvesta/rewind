@@ -1883,6 +1883,18 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             super.visitSource(source, debug);
         }
 
+        @Override
+        public org.objectweb.asm.FieldVisitor visitField(
+                int access, String name, String descriptor, String signature, Object value) {
+            // F-RTSOUND-06: the undo barrier only sees PUTSTATIC outside <clinit>. A static set up in <clinit>
+            // (static final Map, array, singleton) keeps its contents across runs, so classify every static here.
+            if (staticUndoLogEnabled && (access & Opcodes.ACC_STATIC) != 0 && className != null
+                    && !className.isEmpty()) {
+                dev.rewind.rt.RewindStaticUndoLog.classifyStaticField(className, name, descriptor);
+            }
+            return super.visitField(access, name, descriptor, signature, value);
+        }
+
         private static Set<String> declaredMethodNames(ClassReader cr) {
             final Set<String> names = new HashSet<>();
             if (cr != null) {
