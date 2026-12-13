@@ -221,6 +221,8 @@ orig_asyncio_Event_set = _asyncio_locks.Event.set
 orig_asyncio_Condition_notify = getattr(_asyncio_locks.Condition, "_notify", None) or getattr(
     _asyncio_locks.Condition, "notify", None
 )
+# The member that actually wakes waiters: private ``_notify`` on 3.13+, public ``notify`` on 3.10-3.12.
+orig_asyncio_Condition_notify_attr = "_notify" if hasattr(_asyncio_locks.Condition, "_notify") else "notify"
 orig_asyncio_Condition_wait = _asyncio_locks.Condition.wait
 orig_asyncio_Semaphore_wake_up_next = _asyncio_locks.Semaphore._wake_up_next
 orig_asyncio_Barrier_cls = getattr(_asyncio_locks, "Barrier", None)

@@ -6,6 +6,7 @@ import atexit
 import ctypes
 import fcntl
 import gc
+import io
 import json
 import math
 import os
@@ -83,6 +84,10 @@ VALID_FAULT_INJECT = frozenset(
         "subprocess_fail",
         "tcp-partial-read",
         "tcp_partial_read",
+        # Opt-in legacy asyncio exploration: picks one ready callback at a random
+        # index per loop turn and shuffles coalesced timers. It explores callback
+        # orders CPython never produces, so it is NOT implied by "all".
+        "asyncio-order-chaos",
         "all",
     }
 )
@@ -158,6 +163,13 @@ def get_active_scheduler() -> RewindScheduler | None:
     sched = _active_scheduler
     if sched is not None and getattr(sched, "_owner_pid", None) != os.getpid():
         return None
+    if sched is not None and sched._cleanup_only_ident is not None:
+        # Cleanup-only after an abort (F-PY-03): the cleanup thread and threads that are not
+        # managed (e.g. started natively during teardown) use native primitives; other managed
+        # threads still see the aborted scheduler and stay parked/terminated.
+        ident = _orig.orig_get_ident()
+        if ident == sched._cleanup_only_ident or ident not in sched._os_to_managed:
+            return None
     return sched
 
 
@@ -417,6 +429,34 @@ def should_watch_stdin_eof(*, default_piped: bool = False) -> bool:
     return False
 
 
+def detach_stdin_sentinel() -> int | None:
+    """Move the parent's stdin liveness pipe off fd 0 and give the process EOF on stdin instead.
+
+    Returns a private close-on-exec descriptor (>= 3) for the pipe, to be handed to
+    ``ProcessWatchdog(control_fd=...)``, after pointing fd 0 at /dev/null. ``sys.stdin`` and
+    ``sys.__stdin__`` keep wrapping fd 0 (nothing was ever read into their buffers), so target code
+    sees immediate EOF and can neither block on nor consume sentinel traffic. Returns None and leaves
+    fd 0 untouched when this cannot be done (non-POSIX, fd 0 closed).
+    """
+    if os.name != "posix":
+        return None
+    try:
+        ctl = fcntl.fcntl(0, fcntl.F_DUPFD_CLOEXEC, 3)
+    except (OSError, AttributeError, ValueError):
+        return None
+    try:
+        null = os.open(os.devnull, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        try:
+            os.dup2(null, 0)
+        finally:
+            if null != 0:
+                os.close(null)
+    except OSError:
+        os.close(ctl)
+        return None
+    return ctl
+
+
 class ProcessWatchdog:
     """Daemon-free internal OS watchdog that enforces parent liveness, stdin EOF, and wall-clock ceiling."""
 
@@ -439,7 +479,10 @@ class ProcessWatchdog:
         wall_timeout_ms: int = 0,
         watch_stdin: bool = False,
         wall_grace_ms: int = 2000,
+        control_fd: int | None = None,
     ) -> None:
+        # control_fd: a private pipe read end (see detach_stdin_sentinel) whose writer is the parent;
+        # the watchdog takes ownership and only polls it for hang-up, it never reads from it.
         self._parent_pids: tuple[int, ...] = tuple(
             dict.fromkeys(int(p) for p in parent_pids if p and int(p) > 0)
         )
@@ -452,7 +495,10 @@ class ProcessWatchdog:
         )
         stdin_fd: int | None = None
         self._owns_stdin_fd = False
-        if watch_stdin:
+        if control_fd is not None and control_fd >= 0:
+            stdin_fd = control_fd
+            self._owns_stdin_fd = True
+        elif watch_stdin:
             try:
                 fd = sys.stdin.fileno()
                 if fd >= 0 and (os.name != "posix" or stat.S_ISFIFO(_orig.orig_os_fstat(fd).st_mode)):
@@ -493,22 +539,31 @@ class ProcessWatchdog:
         return False
 
     def _is_stdin_eof(self) -> bool:
-        if self._stdin_fd is None:
+        """True once every writer of the watched pipe has closed. Never reads: unread bytes stay put.
+
+        poll() reports POLLHUP on a pipe read end whose writers are all gone (Linux and macOS, with or
+        without buffered data) without consuming anything. Without poll() only parent-pid polling applies.
+        """
+        fd = self._stdin_fd
+        if fd is None:
+            return False
+        poll_factory = getattr(_orig._select, "poll", None)
+        if poll_factory is None:
             return False
         try:
-            readable, _, _ = _orig.orig_select_select([self._stdin_fd], [], [], 0)
-            if readable:
-                data = _orig.orig_os_read(self._stdin_fd, 1)
-                if data == b"":
-                    return True
-                if not self._explicit_stdin_sentinel:
-                    # Non-sentinel shell/input pipe with real bytes: stop watching stdin instead of killing on EOF.
-                    self._close_stdin_fd()
-                return False
-        except (BlockingIOError, InterruptedError):
-            return False
+            poller = poll_factory()
+            poller.register(fd, _orig._select.POLLIN)
+            events = poller.poll(0)
         except (OSError, ValueError):
             return False
+        for _, mask in events:
+            if mask & _orig._select.POLLNVAL:
+                # The descriptor was closed behind our back; its number may be reused, so never touch it again.
+                self._stdin_fd = None
+                self._owns_stdin_fd = False
+                return False
+            if mask & _orig._select.POLLHUP:
+                return True
         return False
 
     def _trigger_exit_if_active(self) -> None:
@@ -805,6 +860,8 @@ class RewindScheduler:
         use_stacklets: bool = False,
         checkpoint_step: int | None = None,
         checkpoint_callback: Callable[[int, Any], None] | None = None,
+        parent_schedule: tuple[Any, list[ScheduleDecision]] | None = None,
+        parent_events_text: str | None = None,
     ) -> None:
         self.mode = "run" if mode == "check" else mode
         norm_strategy = str(strategy or "pct").strip().lower() or "pct"
@@ -841,8 +898,17 @@ class RewindScheduler:
                     f"Unsupported fault_inject mode {item!r}; expected one of {sorted(VALID_FAULT_INJECT)}"
                 )
         self.fault_inject: tuple[str, ...] = normalized_faults
+        # Explicit only (never via "all"): legacy random ready-index dispatch and
+        # timer shuffling, which produce asyncio orders CPython cannot.
+        self.asyncio_order_chaos: bool = "asyncio-order-chaos" in self.fault_inject
+        # Asyncio liveness (note_asyncio_loop_turn): session-wide loop-turn budget and
+        # per-loop zero-progress spin state ([spin_turns, last_virtual_ns]).
+        self._asyncio_loop_turns: int = 0
+        self._asyncio_spin_state: weakref.WeakKeyDictionary[Any, list[Any]] = weakref.WeakKeyDictionary()
         self.external_io_enabled: bool = bool(
-            self.detect_external_io or self.fail_on_external_io or self.fault_inject
+            self.detect_external_io
+            or self.fail_on_external_io
+            or any(item != "asyncio-order-chaos" for item in self.fault_inject)
         )
         self._inject_net_latency: bool = "all" in self.fault_inject or "net-latency" in self.fault_inject
         self._inject_net_error: bool = "all" in self.fault_inject or "net-error" in self.fault_inject
@@ -1066,9 +1132,13 @@ class RewindScheduler:
         self._parent_seed: int = seed
         self._in_prefix: bool = False
         if self.mode in ("replay", "fork"):
-            if parent_schedule_path is None:
+            if parent_schedule is not None:
+                # Pre-decoded by RewindSession before the output schedule.bin was opened (it may alias).
+                header, self._parent_decisions = parent_schedule[0], list(parent_schedule[1])
+            elif parent_schedule_path is None:
                 raise ValueError(f"mode={self.mode} requires parent_schedule_path")
-            header, self._parent_decisions = read_schedule_bin(parent_schedule_path)
+            else:
+                header, self._parent_decisions = read_schedule_bin(parent_schedule_path)
             self._parent_seed = header.seed
             if self.mode == "replay":
                 self._in_prefix = True
@@ -1100,12 +1170,16 @@ class RewindScheduler:
                 cand = Path(parent_schedule_path).with_name("events.jsonl")
                 if cand.is_file():
                     eff_parent_events = cand
-            if eff_parent_events is not None:
+            if eff_parent_events is not None or parent_events_text is not None:
                 try:
                     json_loads = json.loads
                     append_turbo = self._turbo_parent_events.append
                     turbo_until = self.turbo_prefix_until_step
-                    with _orig.orig_builtins_open(eff_parent_events, "r", encoding="utf-8") as fp:
+                    with (
+                        io.StringIO(parent_events_text)
+                        if parent_events_text is not None
+                        else _orig.orig_builtins_open(eff_parent_events, "r", encoding="utf-8")
+                    ) as fp:
                         for raw_line in fp:
                             line = raw_line.strip()
                             if not line:
@@ -2285,7 +2359,28 @@ class RewindScheduler:
         self._monitor = monitor
 
     def set_active_asyncio_tasks(self, count: int) -> None:
-        self._active_asyncio_tasks = count
+        # Attributed to the calling thread's running loop (loop-less callers keep a slot of their own),
+        # so one loop's count can no longer overwrite or zero another live loop's tasks.
+        events = sys.modules.get("asyncio.events")
+        get_running = getattr(events, "_get_running_loop", None)
+        self.set_asyncio_loop_task_count(get_running() if get_running is not None else None, count)
+
+    def set_asyncio_loop_task_count(self, loop: Any, count: int, *, delta: bool = False) -> None:
+        """Record ``loop``'s active-task count (or add ``delta``) and publish the sum over all loops."""
+        with self._sched_lock:
+            counts = self.__dict__.get("_asyncio_loop_task_counts")
+            if counts is None:
+                counts = self._asyncio_loop_task_counts = weakref.WeakKeyDictionary()
+            key: Any = loop if loop is not None else self
+            try:
+                new = max(0, (counts.get(key, 0) if delta else 0) + count)
+                if new:
+                    counts[key] = new
+                else:
+                    counts.pop(key, None)
+            except TypeError:
+                counts[self] = max(0, count)
+            self._active_asyncio_tasks = sum(counts.values())
         self._update_concurrency_epoch()
 
     def _update_concurrency_epoch(self) -> None:
@@ -2614,6 +2709,8 @@ class RewindScheduler:
     ) -> None:
         if is_sync is None:
             is_sync = not (kind == "STEP" and op in ("line", "instr", "shared_op", "shared-op"))
+        if self._cleanup_only_ident is not None and self._cleanup_only_ident == _orig.orig_get_ident():
+            return  # cleanup-only after abort: no further scheduling for this thread
         with self._sched_lock:
             caller = self._require_caller_locked()
             if loc:
@@ -2652,7 +2749,7 @@ class RewindScheduler:
                 if (
                     not self._abort_requested
                     and not self._finished
-                    and self.virtual_time_ns > self.timeout_virtual_ns
+                    and self._virtual_budget_exhausted_locked()
                 ):
                     caller = self.get_managed_thread()
                     if caller is not None:
@@ -2695,7 +2792,7 @@ class RewindScheduler:
             self._advance_clock_locked(delta_ns)
             self._clock_jumped = True
             self._last_step_wall_ns = _orig.orig_monotonic_ns()
-            if self.virtual_time_ns > self.timeout_virtual_ns:
+            if self._virtual_budget_exhausted_locked():
                 caller = self.get_managed_thread()
                 if caller is not None:
                     self._abort_virtual_timeout_locked(self.current_step, caller, caller.loc)
@@ -2718,7 +2815,7 @@ class RewindScheduler:
                     if (
                         not self._abort_requested
                         and not self._finished
-                        and self.virtual_time_ns > self.timeout_virtual_ns
+                        and self._virtual_budget_exhausted_locked()
                     ):
                         self._abort_virtual_timeout_locked(self.current_step, caller, caller.loc)
                     self._wake_expired_timers_locked()
@@ -2801,7 +2898,7 @@ class RewindScheduler:
             if self._abort_requested or self._finished:
                 raise RewindAbortError()
 
-            if self.current_step >= self.max_steps:
+            if self._step_budget_exhausted_locked():
                 self._abort_max_steps_locked(caller, caller.loc)
 
             self.current_step += 1
@@ -2925,21 +3022,134 @@ class RewindScheduler:
             if wt.name not in self._timing_margin_threads:
                 self._timing_margin_threads.append(wt.name)
 
-    def advance_step_cost_for_asyncio(self, had_ready: bool = False) -> None:
-        """Advance virtual time by step_cost_ns for an asyncio event-loop step."""
+    def advance_step_cost_for_asyncio(self, had_ready: bool = False) -> int:
+        """Advance virtual time by step_cost_ns for an asyncio event-loop step; return ns charged."""
         if self.step_cost_ns <= 0 or self._should_bypass_sync():
-            return
+            return 0
         with self._sched_lock:
             if self._abort_requested or self._finished:
-                return
+                return 0
             self._advance_clock_locked(self.step_cost_ns)
-            if self.virtual_time_ns > self.timeout_virtual_ns:
+            if self._virtual_budget_exhausted_locked():
                 caller = self.get_managed_thread()
                 if caller is not None:
                     self._abort_virtual_timeout_locked(self.current_step, caller, caller.loc)
             woken_sleep, woken_timed = self._wake_expired_timers_locked()
             if had_ready and (woken_sleep or woken_timed):
                 self._record_timing_margin_threads_locked(*woken_sleep, *woken_timed)
+            return self.step_cost_ns
+
+    # A03 liveness: after this many consecutive ready-spin loop turns without the
+    # virtual clock moving, advance it by at most one quantum toward the earliest
+    # pending deadline. The session's loop turns are capped at max_steps * factor.
+    ASYNCIO_SPIN_TURNS = 64
+    ASYNCIO_SPIN_QUANTUM_NS = 1_000_000
+    ASYNCIO_TURN_BUDGET_FACTOR = 10
+
+    def earliest_thread_deadline_ns_locked(self) -> int | None:
+        """Earliest virtual deadline of a managed thread sleeping or blocked with a timeout."""
+        best: int | None = None
+        for t in self._threads_ordered:
+            if t.state == "sleeping" and t.wake_time_ns is not None:
+                d = t.wake_time_ns
+            elif t.state == "blocked" and t.deadline_ns is not None:
+                d = t.deadline_ns
+            else:
+                continue
+            if best is None or d < best:
+                best = d
+        return best
+
+    def note_asyncio_loop_turn(
+        self,
+        loop: Any,
+        *,
+        ready_spin: bool,
+        step_cost_charged_ns: int = 0,
+        loop_deadline_ns: int | None = None,
+    ) -> int:
+        """Account one patched asyncio loop turn; return the spin advance in ns (0 if none).
+
+        ``ready_spin`` means the loop is about to poll with timeout 0 because ``_ready`` is
+        non-empty. Counting and advancing depend only on the execution (turn sequence,
+        virtual time, deadlines), so replay of the same schedule reproduces them exactly.
+        """
+        if self._should_bypass_sync():
+            return 0
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return 0
+            self._asyncio_loop_turns += 1
+            budget = self.max_steps * self.ASYNCIO_TURN_BUDGET_FACTOR
+            if self._asyncio_loop_turns > budget:
+                caller = self._require_caller_locked()
+                self._abort_max_steps_locked(
+                    caller, caller.loc, detail=f"asyncio loop turn budget exhausted ({budget} turns)"
+                )
+            state = self._asyncio_spin_state.get(loop)
+            if state is None:
+                state = [0, None]
+                self._asyncio_spin_state[loop] = state
+            now = self.virtual_time_ns
+            if not ready_spin:
+                state[0] = 0
+                state[1] = None
+                return 0
+            # Step-cost charges made by this turn do not count as progress.
+            if state[1] is not None and now == state[1] + step_cost_charged_ns:
+                state[0] += 1
+            else:
+                state[0] = 1
+            state[1] = now
+            if state[0] < self.ASYNCIO_SPIN_TURNS:
+                return 0
+            state[0] = 0
+            caller = self._require_caller_locked()
+            if any(t.state == "runnable" and t.tid != caller.tid for t in self._threads.values()):
+                # Runnable work exists: hand it a turn before letting time pass.
+                self._asyncio_spin_yield_locked(caller)
+                return 0
+            target: int | None = None
+            if loop_deadline_ns is not None and loop_deadline_ns > now:
+                target = loop_deadline_ns
+            thread_deadline = self.earliest_thread_deadline_ns_locked()
+            if thread_deadline is not None and thread_deadline > now and (target is None or thread_deadline < target):
+                target = thread_deadline
+            if target is None:
+                return 0
+            delta = max(1, min(target - now, self.ASYNCIO_SPIN_QUANTUM_NS))
+            self._emit_event_locked(
+                step=self.current_step,
+                t=now,
+                tid=caller.name,
+                kind="CLOCK_JUMP",
+                op="asyncio.spin_advance",
+                loc=self._turbo_eff_loc_locked("", caller.loc),
+                res=f"delta_ns={delta}",
+                detail=f"spin_turns={self.ASYNCIO_SPIN_TURNS}",
+            )
+            self._consecutive_time_polls = 0
+            self._advance_clock_locked(delta)
+            self._clock_jumped = True
+            self._last_step_wall_ns = _orig.orig_monotonic_ns()
+            state[1] = self.virtual_time_ns
+            if self._virtual_budget_exhausted_locked():
+                self._abort_virtual_timeout_locked(self.current_step, caller, caller.loc)
+            woken_sleep, woken_timed = self._wake_expired_timers_locked()
+            if woken_sleep or woken_timed:
+                self._asyncio_spin_yield_locked(caller)
+            return delta
+
+    def _asyncio_spin_yield_locked(self, caller: ManagedThread) -> None:
+        """A spinning loop is a busy-wait: demote it (PCT) and offer other threads a turn."""
+        if not self._in_prefix:
+            self._demote_pct_priority_locked(caller)
+        self._schedule_decision_locked(
+            caller=caller,
+            decision_kind=DECISION_YIELD,
+            op="asyncio.spin_yield",
+            loc=caller.loc,
+        )
 
     def note_timing_margin_asyncio(self, label: str = "asyncio") -> None:
         """Record that step-cost advancement woke an asyncio timer while other tasks were ready."""
@@ -2977,7 +3187,7 @@ class RewindScheduler:
                     res="duration_ns=never",
                     detail="scale=never",
                 )
-                return (max(self.timeout_virtual_ns, self.virtual_time_ns) + 1_000_000_000) / 1_000_000_000.0
+                return (max(self._virtual_deadline_ns_locked(), self.virtual_time_ns) + 1_000_000_000) / 1_000_000_000.0
             self._emit_event_locked(
                 step=self.current_step,
                 t=self.virtual_time_ns,
@@ -3045,7 +3255,7 @@ class RewindScheduler:
         if is_never:
             self._consecutive_time_polls = 0
             caller.state = "sleeping"
-            caller.wake_time_ns = max(self.timeout_virtual_ns, self.virtual_time_ns) + 1_000_000_000
+            caller.wake_time_ns = max(self._virtual_deadline_ns_locked(), self.virtual_time_ns) + 1_000_000_000
             eff_loc = self._emit_event_locked(
                 step=self.current_step,
                 t=self.virtual_time_ns,
@@ -4539,6 +4749,11 @@ class RewindScheduler:
                 pass
         return res_id
 
+    def get_asyncio_sync_label(self, obj: Any, prefix: str) -> str:
+        """Stable resource label for an asyncio primitive or a bare waiter future."""
+        with self._sched_lock:
+            return self._get_asyncio_sync_res_id_locked(obj, prefix)
+
     def pick_asyncio_waiter_index(
         self,
         count: int,
@@ -4661,6 +4876,27 @@ class RewindScheduler:
                 )
                 return True
             return False
+
+    def emit_futures_event(self, *, op: str, res_id: str, detail: str = "", loc: str = "") -> None:
+        """Trace a concurrent.futures operation whose order is left to the stdlib (no RNG draw)."""
+        if self._should_bypass_sync():
+            return
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return
+            caller = self.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = self._turbo_eff_loc_locked(loc, caller.loc if caller is not None else "")
+            self._emit_event_locked(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=tid_name,
+                kind="STEP",
+                op=op,
+                loc=eff_loc,
+                res=res_id,
+                detail=detail,
+            )
 
     def permute_futures(
         self,
@@ -6769,7 +7005,7 @@ class RewindScheduler:
         if self._abort_requested or self._finished:
             raise RewindAbortError()
 
-        if self.current_step >= self.max_steps:
+        if self._step_budget_exhausted_locked():
             self._abort_max_steps_locked(caller, loc)
 
         self.current_step += 1
@@ -6841,7 +7077,7 @@ class RewindScheduler:
             if self.step_cost_ns > 0:
                 had_other_runnable = bool(runnable)
                 self._advance_clock_locked(self.step_cost_ns)
-                if self.virtual_time_ns > self.timeout_virtual_ns:
+                if self._virtual_budget_exhausted_locked():
                     self._abort_virtual_timeout_locked(step, caller, loc)
                 woken_sleep, woken_timed = self._wake_expired_timers_locked()
                 if had_other_runnable and (woken_sleep or woken_timed):
@@ -6875,7 +7111,7 @@ class RewindScheduler:
                     actual_kind = DECISION_CLOCK_JUMP
                     self._clock_jumped = True
 
-                    if self.virtual_time_ns > self.timeout_virtual_ns:
+                    if self._virtual_budget_exhausted_locked():
                         self._abort_virtual_timeout_locked(step, caller, loc)
 
                     self._wake_expired_timers_locked()
@@ -7078,7 +7314,77 @@ class RewindScheduler:
         self._last_step_wall_ns = _orig.orig_monotonic_ns()
         return emitted_loc
 
-    def _abort_max_steps_locked(self, caller: ManagedThread, loc: str) -> None:
+    # Budget scopes (F-PY-03/T01). max_steps and timeout_virtual_ns apply per scope; a scope
+    # rebases the limits, never current_step/virtual_time_ns (replay indexes decisions by step).
+    # Defaults keep single-scope runs exactly as before: limits are max_steps/timeout_virtual_ns.
+    _budget_scope_name: str = ""
+    _budget_scope_count: int = 0
+    _budget_step_limit: int | None = None
+    _budget_vt_limit_ns: int | None = None
+    # Thread ident running in cleanup-only mode after an abort (F-PY-03/T02).
+    _cleanup_only_ident: int | None = None
+
+    def _step_limit_locked(self) -> int:
+        lim = self._budget_step_limit
+        return self.max_steps if lim is None else lim
+
+    def _virtual_deadline_ns_locked(self) -> int:
+        lim = self._budget_vt_limit_ns
+        return self.timeout_virtual_ns if lim is None else lim
+
+    def _step_budget_exhausted_locked(self) -> bool:
+        return self.current_step >= self._step_limit_locked()
+
+    def _virtual_budget_exhausted_locked(self) -> bool:
+        return self.virtual_time_ns > self._virtual_deadline_ns_locked()
+
+    def _budget_scope_suffix(self) -> str:
+        return f" in {self._budget_scope_name} (per-item budget)" if self._budget_scope_name else ""
+
+    def begin_budget_scope(self, name: str) -> bool:
+        """Start a fresh step/virtual-time budget (one pytest item); record the boundary as an event.
+
+        The first scope is implicit (collection and session setup). Suite ceiling: the limits never
+        exceed ``budget * scopes`` (collection plus items started) so a runaway session still ends.
+        """
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return False
+            self._budget_scope_count += 1
+            scopes = self._budget_scope_count + 1
+            self._budget_scope_name = name
+            self._budget_step_limit = min(self.current_step + self.max_steps, self.max_steps * scopes)
+            self._budget_vt_limit_ns = min(
+                self.virtual_time_ns + self.timeout_virtual_ns, self.timeout_virtual_ns * scopes
+            )
+            self._asyncio_loop_turns = 0
+            caller = self.get_managed_thread()
+            self._emit_event_locked(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name if caller is not None else "T0",
+                kind="STEP",
+                op="pytest.item",
+                loc="",
+                res=name,
+                detail=f"scope={scopes} step_limit={self._budget_step_limit} vt_limit_ns={self._budget_vt_limit_ns}",
+            )
+            return True
+
+    def enter_cleanup_only(self) -> bool:
+        """After an abort, let the calling thread finish teardown with native primitives.
+
+        The abort result is already latched. From now on get_active_scheduler() returns None for
+        this thread only, so patched primitives take their no-scheduler (native) path and
+        yield_point() is a no-op for it; other managed threads stay parked/terminated.
+        """
+        with self._sched_lock:
+            if not self._abort_requested:
+                return False
+            self._cleanup_only_ident = _orig.orig_get_ident()
+            return True
+
+    def _abort_max_steps_locked(self, caller: ManagedThread, loc: str, detail: str = "") -> None:
         self._in_turbo_prefix = False
         self._emit_event_locked(
             step=self.current_step,
@@ -7088,12 +7394,13 @@ class RewindScheduler:
             op="max_steps",
             loc=loc,
             res="",
-            detail=f"max_steps={self.max_steps}",
+            detail=f"max_steps={self.max_steps}" + (f" {detail}" if detail else ""),
         )
         self.result_status = "timeout"
         self.failure_info = FailureInfo(
-            kind="timeout",
-            message=f"Exceeded maxSteps ({self.max_steps})",
+            kind="step_budget_exhausted",
+            message=f"Exceeded maxSteps ({self.max_steps})" + (f": {detail}" if detail else "")
+            + self._budget_scope_suffix(),
             step=self.current_step,
             thread=caller.name,
         )
@@ -7131,12 +7438,13 @@ class RewindScheduler:
             op="virtual_timeout",
             loc=loc,
             res="",
-            detail=f"vtime_ns={self.virtual_time_ns} limit_ns={self.timeout_virtual_ns}",
+            detail=f"vtime_ns={self.virtual_time_ns} limit_ns={self._virtual_deadline_ns_locked()}",
         )
         self.result_status = "timeout"
         self.failure_info = FailureInfo(
             kind="timeout",
-            message=f"Virtual timeout exceeded ({self.virtual_time_ns}ns > {self.timeout_virtual_ns}ns)",
+            message=f"Virtual timeout exceeded ({self.virtual_time_ns}ns > {self._virtual_deadline_ns_locked()}ns)"
+            + self._budget_scope_suffix(),
             step=step,
             thread=caller.name,
         )

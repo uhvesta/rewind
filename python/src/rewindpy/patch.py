@@ -2283,6 +2283,111 @@ def _external_call(fn: Any) -> Any:
     return wrapped
 
 
+# Virtual back-off between cooperative retries (SQLite's own busy-handler delays, in ns). It only
+# advances the clock when no other managed thread could run; otherwise the turn simply moves on.
+_COOP_RETRY_BACKOFF_NS = (
+    1_000_000, 2_000_000, 5_000_000, 10_000_000, 15_000_000, 20_000_000,
+    25_000_000, 25_000_000, 25_000_000, 50_000_000, 50_000_000, 100_000_000,
+)
+
+
+def _coop_retry_yield(sched: Any, loc: str, attempt: int, deadline_ns: int | None) -> bool:
+    """Hand the turn away before retrying a non-blocking native attempt.
+
+    Returns True when virtual time advanced across the yield, i.e. no other managed thread was
+    runnable and only something outside the process can still unblock the caller.
+    """
+    step_ns = _COOP_RETRY_BACKOFF_NS[min(attempt, len(_COOP_RETRY_BACKOFF_NS) - 1)]
+    if deadline_ns is not None:
+        step_ns = max(1, min(step_ns, deadline_ns - sched.virtual_time_ns))
+    before_ns = sched.virtual_time_ns
+    sched.selector_yield(loc=loc, step_ns=step_ns)
+    return sched.virtual_time_ns > before_ns
+
+
+_SSL_TIMEOUT_MESSAGES = {
+    "do_handshake": "The handshake operation timed out",
+    "write": "The write operation timed out",
+    "send": "The write operation timed out",
+}
+
+
+def _cooperative_ssl_method(method: Any) -> Any:
+    """Wrap a blocking ssl.SSLSocket method so it never blocks natively while holding the turn.
+
+    With other managed threads alive (one of them may be the TLS peer), the call runs non-blocking;
+    on SSLWantRead/SSLWantWrite the turn is handed away and the same call (same bytes for writes) is
+    retried until it completes or the socket's own timeout expires in virtual time. Sockets the user
+    made non-blocking, unwrapped sockets and single-thread sessions keep the native call.
+    """
+    external = _external_call(method)
+    timeout_msg = _SSL_TIMEOUT_MESSAGES.get(method.__name__, "The read operation timed out")
+
+    @functools.wraps(method)
+    def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        sched = get_active_scheduler()
+        if (
+            sched is None
+            or sched._should_bypass_sync()
+            or sched.live_thread_count <= 1
+            or getattr(self, "_sslobj", None) is None
+            or sched.get_managed_thread() is None
+        ):
+            return external(self, *args, **kwargs)
+        orig_timeout = self.gettimeout()
+        if orig_timeout is not None and orig_timeout <= 0:
+            return external(self, *args, **kwargs)
+        deadline_ns: int | None = None
+        if orig_timeout is not None and math.isfinite(orig_timeout):
+            deadline_ns = sched.virtual_time_ns + max(1, math.ceil(orig_timeout * 1_000_000_000))
+        loc = _caller_loc(sched)
+        attempt = 0
+        try:
+            self.settimeout(0.0)
+            while True:
+                want_write = False
+                sched.enter_external_wait()
+                try:
+                    return method(self, *args, **kwargs)
+                except ssl.SSLWantReadError:
+                    pass
+                except ssl.SSLWantWriteError:
+                    want_write = True
+                finally:
+                    sched.exit_external_wait()
+                if sched.live_thread_count <= 1:
+                    # Nothing in-process is left to unblock us: wait natively for the remaining budget.
+                    if deadline_ns is None:
+                        self.settimeout(None)
+                    else:
+                        remaining_s = (deadline_ns - sched.virtual_time_ns) / 1_000_000_000.0
+                        if remaining_s <= 0:
+                            raise TimeoutError(timeout_msg)
+                        self.settimeout(remaining_s)
+                    return external(self, *args, **kwargs)
+                if deadline_ns is not None and sched.virtual_time_ns >= deadline_ns:
+                    raise TimeoutError(timeout_msg)
+                if _coop_retry_yield(sched, loc, attempt, deadline_ns):
+                    attempt += 1
+                    # Only an out-of-process peer can make progress: give it a short real window.
+                    try:
+                        if want_write:
+                            _orig.orig_select_select([], [self], [], 0.001)
+                        else:
+                            _orig.orig_select_select([self], [], [], 0.001)
+                    except (OSError, ValueError):
+                        pass
+                else:
+                    attempt = 0
+        finally:
+            try:
+                self.settimeout(orig_timeout)
+            except OSError:
+                pass
+
+    return wrapped
+
+
 class _ProcessManager(_orig.orig_ExecutorManagerThread):
     _is_rewind_internal = True
 
@@ -2313,19 +2418,124 @@ _COOP_SQLITE_CONN_CLASSES: dict[type, type] = {}
 _COOP_SQLITE_CURSOR_CLASSES: dict[type, type] = {}
 
 
+# Calls that fail with SQLITE_BUSY before changing anything, so re-issuing the same call is exactly
+# what SQLite's own busy handler would have done. executescript (earlier statements already ran) and
+# backup (retries natively itself) are not in this set; executemany is decided per connection below.
+_SQLITE_RETRY_SAFE_CALLS = frozenset(("execute", "commit", "rollback"))
+
+
+def _sqlite_busy_ms(timeout_s: float) -> int:
+    if not math.isfinite(timeout_s):
+        return 2**31 - 1 if timeout_s > 0 else 0
+    return max(0, min(2**31 - 1, int(timeout_s * 1000)))
+
+
+def _sqlite_owner_conn(fn: Any) -> Any:
+    """The cooperative connection behind a bound Connection/Cursor method, or None."""
+    obj = getattr(fn, "__self__", None)
+    if obj is not None and _orig._sqlite3 is not None and isinstance(obj, _orig._sqlite3.Cursor):
+        obj = getattr(obj, "connection", None)
+    if obj is None or getattr(obj, "_rewind_busy_timeout_s", None) is None:
+        return None
+    return obj
+
+
+def _sqlite_set_native_busy_ms(conn: Any, ms: int) -> None:
+    if getattr(conn, "_rewind_native_busy_ms", None) == ms:
+        return
+    try:
+        cur = _orig._sqlite3.Connection.cursor(conn, _orig._sqlite3.Cursor)
+        try:
+            _orig._sqlite3.Cursor.execute(cur, f"PRAGMA busy_timeout = {int(ms)}")
+        finally:
+            cur.close()
+        conn._rewind_native_busy_ms = ms
+    except Exception:
+        pass  # closed connection or wrong thread: the real call reports it
+
+
+def _sqlite_is_busy(exc: BaseException) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)  # 3.11+
+    if isinstance(code, int):
+        return (code & 0xFF) in (5, 6)  # SQLITE_BUSY, SQLITE_LOCKED
+    msg = str(exc)
+    return "database is locked" in msg or "database table is locked" in msg
+
+
+def _sqlite_retry_safe(conn: Any, name: str) -> bool:
+    if name in _SQLITE_RETRY_SAFE_CALLS:
+        return True
+    if name != "executemany":
+        return False
+    # Inside one transaction the first row takes the write lock, so BUSY means nothing was applied.
+    # In autocommit mode each row commits on its own and a retry would duplicate rows.
+    try:
+        if conn.in_transaction:
+            return True
+        autocommit = getattr(conn, "autocommit", None)  # 3.12+; -1 means legacy control
+        if autocommit is True:
+            return False
+        if autocommit is False:
+            return True
+        return conn.isolation_level is not None
+    except Exception:
+        return False
+
+
 def _sqlite_cooperative_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
     sched = get_active_scheduler()
-    if (
-        sched is None
-        or sched._should_bypass_sync()
-        or getattr(sched, "live_thread_count", 0) <= 1
-    ):
+    if sched is None or sched._should_bypass_sync():
+        return fn(*args, **kwargs)
+    conn = _sqlite_owner_conn(fn)
+    if conn is not None:
+        timeout_s = conn._rewind_busy_timeout_s
+        coop = (
+            sched.live_thread_count > 1
+            and sched.get_managed_thread() is not None
+            and _sqlite_retry_safe(conn, getattr(fn, "__name__", ""))
+        )
+        # Never wait natively on a lock another managed thread may hold: busy timeout 0 while cooperating.
+        _sqlite_set_native_busy_ms(conn, 0 if coop else _sqlite_busy_ms(timeout_s))
+        if coop:
+            return _sqlite_retry_until_deadline(sched, conn, timeout_s, fn, args, kwargs)
+    if getattr(sched, "live_thread_count", 0) <= 1:
         return fn(*args, **kwargs)
     sched.enter_external_wait()
     try:
         return fn(*args, **kwargs)
     finally:
         sched.exit_external_wait()
+
+
+def _sqlite_retry_until_deadline(
+    sched: Any, conn: Any, timeout_s: float, fn: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> Any:
+    """Retry a BUSY SQLite call, handing the turn away between attempts, until the connection's
+    timeout expires in virtual time; then raise SQLite's own "database is locked" error."""
+    deadline_ns: int | None = None
+    if math.isfinite(timeout_s):
+        deadline_ns = sched.virtual_time_ns + max(0, math.ceil(timeout_s * 1_000_000_000))
+    loc = _caller_loc(sched)
+    attempt = 0
+    while True:
+        sched.enter_external_wait()
+        try:
+            return fn(*args, **kwargs)
+        except _orig._sqlite3.OperationalError as exc:
+            if not _sqlite_is_busy(exc) or (deadline_ns is not None and sched.virtual_time_ns >= deadline_ns):
+                raise
+        finally:
+            sched.exit_external_wait()
+        if sched.live_thread_count <= 1:
+            # Nobody in-process is left to release the lock: wait natively for the remaining budget.
+            remaining_s = math.inf if deadline_ns is None else (deadline_ns - sched.virtual_time_ns) / 1e9
+            _sqlite_set_native_busy_ms(conn, _sqlite_busy_ms(remaining_s))
+            return fn(*args, **kwargs)
+        if _coop_retry_yield(sched, loc, attempt, deadline_ns):
+            attempt += 1
+            _orig.orig_sleep(0.001)  # only an out-of-process lock holder can progress: give it real time
+        else:
+            attempt = 0
 
 
 def _get_coop_sqlite_cursor_cls(base_cls: type) -> type:
@@ -2423,20 +2633,19 @@ def _patched_sqlite3_connect(*args: Any, **kwargs: Any) -> Any:
         if isinstance(base_factory, type) and issubclass(base_factory, _orig._sqlite3.Connection):
             connect_kwargs["factory"] = _get_coop_sqlite_conn_cls(base_factory)
     conn = _sqlite_cooperative_call(_orig.orig_sqlite3_connect, *args, **connect_kwargs)
-    if hasattr(conn, "set_busy_handler"):
-        timeout = float(args[1] if len(args) > 1 else kwargs.get("timeout", 5.0))
-
-        def busy(attempt: int) -> bool:
-            if attempt >= timeout * 1000:
-                return False
-            sched = get_active_scheduler()
-            if sched is None or sched._should_bypass_sync():
-                _orig.orig_sleep(0.001)
-            else:
-                sched.sleep(0.001)
-            return True
-
-        conn.set_busy_handler(busy)
+    coop_cls = connect_kwargs.get("factory")
+    if coop_cls in _COOP_SQLITE_CONN_CLASSES.values() and isinstance(conn, coop_cls):
+        # Remember the user's busy timeout: _sqlite_cooperative_call enforces it in virtual time while
+        # other managed threads may hold the lock, and natively (unchanged) in single-thread sections.
+        try:
+            timeout_s = float(args[1] if len(args) > 1 else kwargs.get("timeout", 5.0))
+        except (TypeError, ValueError):
+            timeout_s = 5.0
+        try:
+            conn._rewind_busy_timeout_s = timeout_s
+            conn._rewind_native_busy_ms = _sqlite_busy_ms(timeout_s)
+        except AttributeError:
+            pass
     if is_sota_enabled():
         cfg = get_sota_config()
         if cfg.sql_row_shuffle or cfg.detect_wal_residue:
@@ -2488,6 +2697,16 @@ def _patched_Future_invoke_callbacks(self: Any) -> None:
         return
     rid = getattr(self, "_rewind_id", None)
     res_id = f"fut:{rid}" if rid is not None else "fut"
+    if not getattr(sched, "asyncio_order_chaos", False):
+        # Future.add_done_callback documents registration order; only the opt-in chaos mode permutes.
+        sched.emit_futures_event(
+            op="futures.callbacks",
+            res_id=res_id,
+            detail=f"count={len(self._done_callbacks)}",
+            loc=_external_caller_loc(sched),
+        )
+        _orig.orig_Future_invoke_callbacks(self)
+        return
     ordered = sched.permute_futures(
         list(self._done_callbacks),
         op="futures.callbacks",
@@ -4757,7 +4976,8 @@ def _patched_BaseEventLoop_create_task(
     task = _orig.orig_BaseEventLoop_create_task(self, coro, name=name, **kwargs)
     sched = get_active_scheduler()
     if sched is not None and not sched._should_bypass_sync():
-        sched.set_active_asyncio_tasks(len(asyncio.all_tasks(self)))
+        # O(1) per-loop bump; each loop turn re-counts its own tasks (completions) via set_active_asyncio_tasks.
+        sched.set_asyncio_loop_task_count(self, 1, delta=True)
         sched.on_asyncio_task_created(
             task,
             explicit_context=context,
@@ -4766,10 +4986,60 @@ def _patched_BaseEventLoop_create_task(
     return task
 
 
+def _asyncio_waiter_label(sched: Any, fut: Any) -> str:
+    """Stable label of the task blocked on ``fut`` (owner of its wakeup callback), else of ``fut`` itself."""
+    try:
+        callbacks = fut._callbacks or ()
+    except Exception:
+        callbacks = ()
+    for entry in callbacks:
+        owner = getattr(entry[0] if isinstance(entry, tuple) else entry, "__self__", None)
+        if isinstance(owner, asyncio.Task):
+            return sched.get_asyncio_task_label(owner)
+    return sched.get_asyncio_sync_label(fut, "awaiter")
+
+
+def _first_pending_waiters(waiters: Any, n: int) -> list[Any]:
+    out: list[Any] = []
+    for w in waiters or ():
+        if len(out) >= n:
+            break
+        if not w.done():
+            out.append(w)
+    return out
+
+
+def _asyncio_stdlib_wake(
+    sched: Any, prim: Any, candidates: list[Any], wake: Callable[[], Any], *, op: str, prefix: str, always: bool = False
+) -> Any:
+    """Run the saved stdlib wake-up (CPython's FIFO order) and trace exactly the waiters it resolved.
+
+    ``candidates`` are the waiters the stdlib may resolve, in deque order; labels are taken before the
+    wake-up because resolving a future hands its callbacks to the loop.
+    """
+    labels = [_asyncio_waiter_label(sched, w) for w in candidates]
+    result = wake()
+    woken = [label for w, label in zip(candidates, labels) if w.done()]
+    if woken or always:
+        sched.emit_asyncio_sync_event(
+            op=op, res_obj=prim, prefix=prefix, loc=_external_caller_loc(sched), detail=f"woke={','.join(woken)}"
+        )
+    return result
+
+
 def _patched_asyncio_Lock_wake_up_first(self: Any) -> None:
     sched = get_active_scheduler()
     if sched is None or sched._should_bypass_sync():
         _orig.orig_asyncio_Lock_wake_up_first(self)
+        return
+    if not getattr(sched, "asyncio_order_chaos", False):
+        # asyncio.Lock is fair: the stdlib wakes only the head waiter (nothing if the head is already done).
+        head = next(iter(self._waiters), None) if self._waiters else None
+        candidates = [head] if head is not None and not head.done() else []
+        _asyncio_stdlib_wake(
+            sched, self, candidates, lambda: _orig.orig_asyncio_Lock_wake_up_first(self),
+            op="asyncio.lock_wakeup", prefix="alock",
+        )
         return
     if not self._waiters:
         return
@@ -4795,6 +5065,13 @@ def _patched_asyncio_Event_set(self: Any) -> None:
     if sched is None or sched._should_bypass_sync():
         _orig.orig_asyncio_Event_set(self)
         return
+    if not getattr(sched, "asyncio_order_chaos", False):
+        if not self._value:
+            _asyncio_stdlib_wake(
+                sched, self, _first_pending_waiters(self._waiters, len(self._waiters)),
+                lambda: _orig.orig_asyncio_Event_set(self), op="asyncio.event_set", prefix="aevent", always=True,
+            )
+        return
     if not self._value:
         self._value = True
         pending = [fut for fut in self._waiters if not fut.done()]
@@ -4805,6 +5082,7 @@ def _patched_asyncio_Event_set(self: Any) -> None:
                 res_obj=self,
                 prefix="aevent",
                 loc=_external_caller_loc(sched),
+                labels=[_asyncio_waiter_label(sched, fut) for fut in pending],
             )
             for fut in ordered:
                 if not fut.done():
@@ -4823,6 +5101,12 @@ def _patched_asyncio_Condition_notify(self: Any, n: int) -> None:
     if sched is None or sched._should_bypass_sync():
         _orig.orig_asyncio_Condition_notify(self, n)
         return
+    if not getattr(sched, "asyncio_order_chaos", False):
+        _asyncio_stdlib_wake(
+            sched, self, _first_pending_waiters(self._waiters, n),
+            lambda: _orig.orig_asyncio_Condition_notify(self, n), op="asyncio.cond_notify", prefix="acond",
+        )
+        return
     if n <= 0:
         return
     pending = [fut for fut in self._waiters if not fut.done()]
@@ -4834,6 +5118,7 @@ def _patched_asyncio_Condition_notify(self: Any, n: int) -> None:
         res_obj=self,
         prefix="acond",
         loc=_external_caller_loc(sched),
+        labels=[_asyncio_waiter_label(sched, fut) for fut in pending],
     )
     woken = 0
     for fut in ordered:
@@ -4842,6 +5127,13 @@ def _patched_asyncio_Condition_notify(self: Any, n: int) -> None:
         if not fut.done():
             woken += 1
             fut.set_result(False)
+
+
+def _patched_asyncio_Condition_notify_public(self: Any, n: int = 1) -> None:
+    """3.10-3.12 entry point: there public ``notify`` does the waking itself (no ``_notify``)."""
+    if not self.locked():
+        raise RuntimeError("cannot notify on un-acquired lock")
+    _patched_asyncio_Condition_notify(self, n)
 
 
 async def _patched_asyncio_Condition_wait(self: Any) -> bool:
@@ -4874,6 +5166,11 @@ def _patched_asyncio_Semaphore_wake_up_next(self: Any) -> bool:
     sched = get_active_scheduler()
     if sched is None or sched._should_bypass_sync():
         return _orig.orig_asyncio_Semaphore_wake_up_next(self)
+    if not getattr(sched, "asyncio_order_chaos", False):
+        return _asyncio_stdlib_wake(  # type: ignore[no-any-return]
+            sched, self, _first_pending_waiters(self._waiters, 1),
+            lambda: _orig.orig_asyncio_Semaphore_wake_up_next(self), op="asyncio.sem_wakeup", prefix="asem",
+        )
     if not self._waiters:
         return False
     pending = [fut for fut in self._waiters if not fut.done()]
@@ -4911,6 +5208,12 @@ def _patched_asyncio_Queue_wakeup_next(self: Any, waiters: Any) -> None:
     sched = get_active_scheduler()
     if sched is None or sched._should_bypass_sync():
         _orig.orig_asyncio_Queue_wakeup_next(self, waiters)
+        return
+    if not getattr(sched, "asyncio_order_chaos", False):
+        _asyncio_stdlib_wake(
+            sched, self, _first_pending_waiters(waiters, 1),
+            lambda: _orig.orig_asyncio_Queue_wakeup_next(self, waiters), op="asyncio.queue_wakeup", prefix="aqueue",
+        )
         return
     pending: list[Any] = []
     while waiters:
@@ -5003,7 +5306,7 @@ def _patched_BaseEventLoop_run_until_complete(self: Any, future: Any) -> Any:
         return _orig.orig_BaseEventLoop_run_until_complete(self, future)
     finally:
         if sched is not None and not sched._should_bypass_sync():
-            sched.set_active_asyncio_tasks(0)
+            sched.set_asyncio_loop_task_count(self, 0)
         if set_main_task:
             self._rewind_main_task = prev_main_task
 
@@ -5233,7 +5536,7 @@ def _patched_BaseEventLoop_close(self: Any) -> Any:
     if sched is not None and sched.cancel_chaos and not sched._should_bypass_sync():
         sched.check_orphan_asyncio_tasks(self, loc=_external_caller_loc(sched))
     if sched is not None and not sched._should_bypass_sync():
-        sched.set_active_asyncio_tasks(0)
+        sched.set_asyncio_loop_task_count(self, 0)
     return _orig.orig_BaseEventLoop_close(self)
 
 
@@ -5281,6 +5584,44 @@ async def _patched_BaseEventLoop_shutdown_asyncgens(self: Any) -> None:
             )
 
 
+def _asyncio_when_to_ns(when: float) -> int:
+    """Smallest integer ns whose float seconds value is >= `when`."""
+    target_ns = math.ceil(when * 1_000_000_000)
+    while (target_ns / 1_000_000_000.0) < when:
+        target_ns += 1
+    return target_ns
+
+
+def _pop_scheduled_head(loop: Any) -> Any:
+    """heappop the timer heap head; a cancelled handle decrements the cancelled count once (A05)."""
+    handle = heapq.heappop(loop._scheduled)
+    handle._scheduled = False
+    if handle._cancelled:
+        loop._timer_cancelled_count -= 1
+    return handle
+
+
+def _permute_timer_ties(sched: Any, handles: list[Any]) -> list[Any]:
+    """Keep `when` order; seeded-permute only runs of exactly equal deadlines (order undefined in CPython)."""
+    out: list[Any] = []
+    n = len(handles)
+    i = 0
+    loc: str | None = None
+    while i < n:
+        j = i + 1
+        when = handles[i]._when
+        while j < n and handles[j]._when == when:
+            j += 1
+        if j - i > 1:
+            if loc is None:
+                loc = _external_caller_loc(sched)
+            out.extend(sched.permute_asyncio_timers(handles[i:j], loc=loc))
+        else:
+            out.append(handles[i])
+        i = j
+    return out
+
+
 def _patched_BaseEventLoop_run_once(self: Any) -> None:
     sched = get_active_scheduler()
     if sched is None or sched._should_bypass_sync():
@@ -5299,8 +5640,9 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
     min_frac = getattr(asyncio.base_events, "_MIN_CANCELLED_TIMER_HANDLES_FRACTION", 0.5)
     max_sel_timeout = getattr(asyncio.base_events, "MAXIMUM_SELECT_TIMEOUT", 86400)
 
+    step_cost_charged = 0
     if getattr(sched, "step_cost_ns", 0) > 0 and self._ready:
-        sched.advance_step_cost_for_asyncio(had_ready=True)
+        step_cost_charged = sched.advance_step_cost_for_asyncio(had_ready=True) or 0
 
     sched_count = len(self._scheduled)
     if sched_count > min_sched and self._timer_cancelled_count / sched_count > min_frac:
@@ -5315,9 +5657,19 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
         self._timer_cancelled_count = 0
     else:
         while self._scheduled and self._scheduled[0]._cancelled:
-            self._timer_cancelled_count -= 1
-            handle = heapq.heappop(self._scheduled)
-            handle._scheduled = False
+            _pop_scheduled_head(self)
+
+    # A03 liveness: turn budget plus a deterministic clock advance when the loop
+    # keeps spinning on ready callbacks while something waits on virtual time.
+    ready_spin = bool(self._ready)
+    sched.note_asyncio_loop_turn(
+        self,
+        ready_spin=ready_spin,
+        step_cost_charged_ns=step_cost_charged,
+        loop_deadline_ns=(
+            _asyncio_when_to_ns(self._scheduled[0]._when) if ready_spin and self._scheduled else None
+        ),
+    )
 
     timeout: float | None = None
     if self._ready or self._stopping:
@@ -5333,53 +5685,74 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
     self._process_events(event_list)
     event_list = None
 
+    order_chaos = getattr(sched, "asyncio_order_chaos", False)
     had_ready_before_timers = bool(self._ready)
     end_time = self.time()
     if self._scheduled and self._scheduled[0]._when <= end_time:
         earliest_when = self._scheduled[0]._when
         window_limit = min(earliest_when + 0.002, sched.timeout_virtual_ns / 1_000_000_000.0)
         fired_handles: list[Any] = []
+        # Heap pops come out in `when` order; ties keep heap order (CPython's).
         while self._scheduled and self._scheduled[0]._when <= end_time:
-            handle = heapq.heappop(self._scheduled)
-            handle._scheduled = False
+            handle = _pop_scheduled_head(self)
             if not handle._cancelled:
                 fired_handles.append(handle)
-        coalesce = getattr(sched, "sleep_jitter_pct", 0) > 0 or sched.clock_chaos or sched.seed > 0
+        # The 2 ms window models a stalled loop finding several timers due at once.
+        # It changes which deadlines share a turn, so it runs only under explicit
+        # timing perturbation (jitter, clock chaos) or asyncio-order-chaos, not for
+        # every seed > 0 (a 1 ms completion must not lose to a 2 ms timeout).
+        perturb = getattr(sched, "sleep_jitter_pct", 0) > 0 or sched.clock_chaos
+        legacy_coalesce = perturb or sched.seed > 0
+        coalesce = legacy_coalesce if order_chaos else perturb
         if coalesce and fired_handles and not any(_is_zero_delay_timer(h) for h in fired_handles):
             while (
                 self._scheduled
                 and self._scheduled[0]._when <= window_limit
                 and not _is_zero_delay_timer(self._scheduled[0])
             ):
-                handle = heapq.heappop(self._scheduled)
-                handle._scheduled = False
+                handle = _pop_scheduled_head(self)
                 if not handle._cancelled:
                     fired_handles.append(handle)
         if fired_handles:
             max_when = max(h._when for h in fired_handles)
             cur_ns = sched.virtual_time_ns
-            target_ns = math.ceil(max_when * 1_000_000_000)
-            while (target_ns / 1_000_000_000.0) < max_when:
-                target_ns += 1
+            target_ns = _asyncio_when_to_ns(max_when)
             if target_ns > cur_ns:
                 sched.advance_virtual_time_ns(target_ns - cur_ns)
             if had_ready_before_timers and getattr(sched, "step_cost_ns", 0) > 0:
                 sched.note_timing_margin_asyncio("asyncio.timer")
             if len(fired_handles) > 1:
-                fired_handles = sched.permute_asyncio_timers(
-                    fired_handles, loc=_external_caller_loc(sched)
-                )
-                if not coalesce:
-                    fired_handles.sort(key=lambda h: h._when)
+                if order_chaos:
+                    # Legacy exploration: shuffle the whole due batch.
+                    fired_handles = sched.permute_asyncio_timers(
+                        fired_handles, loc=_external_caller_loc(sched)
+                    )
+                    if not legacy_coalesce:
+                        fired_handles.sort(key=lambda h: h._when)
+                elif sched.seed > 0:
+                    fired_handles = _permute_timer_ties(sched, fired_handles)
             self._ready.extend(fired_handles)
 
-    ready_count = len(self._ready)
-    if ready_count > 1:
-        for _ in range(ready_count):
-            h = self._ready.popleft()
-            if not h._cancelled:
-                self._ready.append(h)
+    if order_chaos:
+        _run_once_dispatch_order_chaos(self, sched)
+        return
 
+    _maybe_asyncio_cancel_chaos(self, sched)
+
+    # CPython semantics: run exactly the batch that is ready now, FIFO. Callbacks
+    # scheduled by this batch run next turn; stop() still lets siblings run.
+    ntodo = len(self._ready)
+    ready = self._ready
+    for _ in range(ntodo):
+        handle = ready.popleft()
+        if handle._cancelled:
+            continue
+        _run_asyncio_handle(self, handle)
+    handle = None
+    _register_loop_asyncgens(sched, self)
+
+
+def _maybe_asyncio_cancel_chaos(self: Any, sched: Any) -> None:
     if sched.cancel_chaos and len(self._ready) > 0:
         main_task = getattr(self, "_rewind_main_task", None)
         try:
@@ -5398,6 +5771,21 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
         if candidates:
             candidates.sort(key=lambda t: sched.get_asyncio_task_label(t))
             sched.maybe_asyncio_cancel_chaos(self, candidates, loc=_external_caller_loc(sched))
+
+
+def _run_once_dispatch_order_chaos(self: Any, sched: Any) -> None:
+    """Opt-in `asyncio-order-chaos`: run ONE ready handle chosen at a recorded random index.
+
+    This explores callback orders CPython never produces (call_soon FIFO is documented).
+    """
+    ready_count = len(self._ready)
+    if ready_count > 1:
+        for _ in range(ready_count):
+            h = self._ready.popleft()
+            if not h._cancelled:
+                self._ready.append(h)
+
+    _maybe_asyncio_cancel_chaos(self, sched)
 
     ready_len = len(self._ready)
     if ready_len == 0:
@@ -5453,7 +5841,7 @@ def install_patches(
     if _orig.orig_sqlite3_connect is not None:
         _orig._sqlite3.connect = _patched_sqlite3_connect
     for name, method in _orig.orig_ssl_methods.items():
-        setattr(ssl.SSLSocket, name, _external_call(method))
+        setattr(ssl.SSLSocket, name, _cooperative_ssl_method(method))
     concurrent.futures.ProcessPoolExecutor = RewindProcessPoolExecutor
     concurrent.futures.process.ProcessPoolExecutor = RewindProcessPoolExecutor
     concurrent.futures.process._ExecutorManagerThread = _ProcessManager
@@ -5635,7 +6023,13 @@ def install_patches(
     asyncio.tasks.wait_for = _patched_asyncio_wait_for  # type: ignore[assignment]
     asyncio.locks.Lock._wake_up_first = _patched_asyncio_Lock_wake_up_first  # type: ignore[method-assign]
     asyncio.locks.Event.set = _patched_asyncio_Event_set  # type: ignore[method-assign]
-    asyncio.locks.Condition._notify = _patched_asyncio_Condition_notify  # type: ignore[method-assign]
+    setattr(
+        asyncio.locks.Condition,
+        _orig.orig_asyncio_Condition_notify_attr,
+        _patched_asyncio_Condition_notify
+        if _orig.orig_asyncio_Condition_notify_attr == "_notify"
+        else _patched_asyncio_Condition_notify_public,
+    )
     asyncio.locks.Condition.wait = _patched_asyncio_Condition_wait  # type: ignore[method-assign]
     asyncio.locks.Semaphore._wake_up_next = _patched_asyncio_Semaphore_wake_up_next  # type: ignore[method-assign]
     if _orig.orig_asyncio_Barrier_cls is not None and _orig.orig_asyncio_Barrier_release is not None:
@@ -5838,7 +6232,7 @@ def uninstall_patches() -> None:
     asyncio.tasks.wait_for = _orig.orig_asyncio_tasks_wait_for  # type: ignore[assignment]
     asyncio.locks.Lock._wake_up_first = _orig.orig_asyncio_Lock_wake_up_first  # type: ignore[method-assign]
     asyncio.locks.Event.set = _orig.orig_asyncio_Event_set  # type: ignore[method-assign]
-    asyncio.locks.Condition._notify = _orig.orig_asyncio_Condition_notify  # type: ignore[method-assign]
+    setattr(asyncio.locks.Condition, _orig.orig_asyncio_Condition_notify_attr, _orig.orig_asyncio_Condition_notify)
     asyncio.locks.Condition.wait = _orig.orig_asyncio_Condition_wait  # type: ignore[method-assign]
     asyncio.locks.Semaphore._wake_up_next = _orig.orig_asyncio_Semaphore_wake_up_next  # type: ignore[method-assign]
     if _orig.orig_asyncio_Barrier_cls is not None and _orig.orig_asyncio_Barrier_release is not None:

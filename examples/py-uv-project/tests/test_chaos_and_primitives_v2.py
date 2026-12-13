@@ -55,11 +55,14 @@ def _run_session(
     timeout_chaos: bool = False,
     interrupt_chaos: bool = False,
     check_resource_leaks: bool = False,
+    fault_inject: list[str] | None = None,
 ) -> WorkerResult:
     root = _project_root()
     extra_kwargs: dict[str, Any] = {}
     if preempt_on is not None:
         extra_kwargs["preempt_on"] = preempt_on
+    if fault_inject:
+        extra_kwargs["fault_inject"] = fault_inject
     return RewindSession(
         run_dir=run_dir,
         mode=mode,
@@ -797,7 +800,8 @@ def test_asyncio_primitives_interleaving_taskgroup_and_replay(tmp_path: Path) ->
     first_res: WorkerResult | None = None
     for seed in range(8):
         rdir = tmp_path / f"asyncio-prims-{seed}"
-        res = _run_session(rdir, run_prims, seed=seed)
+        # CPython wakes these waiters FIFO; permuted wake orders exist only under the opt-in fault mode.
+        res = _run_session(rdir, run_prims, seed=seed, fault_inject=["asyncio-order-chaos"])
         assert res.status == "pass", f"seed={seed}: {res.failure}"
         if seed == 0:
             first_res = res
@@ -827,6 +831,7 @@ def test_asyncio_primitives_interleaving_taskgroup_and_replay(tmp_path: Path) ->
         run_prims,
         tmp_path / "asyncio-prims-replay",
         seed=0,
+        fault_inject=["asyncio-order-chaos"],
     )
 
     # 2. TaskGroup sibling cancellation ordering (Python 3.11+)
@@ -1094,10 +1099,18 @@ def test_concurrent_futures_interleaving_and_replay(tmp_path: Path) -> None:
         if seed == 0:
             first_res = res
         as_comp_orders.add(tuple(captured_futures["as_completed"]))
+        # Future.add_done_callback documents registration order: kept by default.
+        assert captured_futures["callbacks"] == [0, 1, 2, 3], f"seed={seed}"
+
+    for seed in range(8):
+        res = _run_session(
+            tmp_path / f"futures-chaos-{seed}", futures_workload, seed=seed, fault_inject=["asyncio-order-chaos"]
+        )
+        assert res.status == "pass", res.failure
         cb_orders.add(tuple(captured_futures["callbacks"]))
 
     assert len(as_comp_orders) > 1, f"Expected distinct as_completed orders, got {as_comp_orders}"
-    assert len(cb_orders) > 1, f"Expected distinct callback orders, got {cb_orders}"
+    assert len(cb_orders) > 1, f"Expected distinct callback orders under asyncio-order-chaos, got {cb_orders}"
 
     ops = {ev["op"] for ev in _read_events(first_dir)}
     assert {"futures.as_completed", "futures.callbacks", "futures.wait"}.issubset(ops)
@@ -1131,7 +1144,8 @@ def test_uninstall_patches_restores_all_v2_hooks() -> None:
         assert asyncio.tasks.wait_for is not _orig.orig_asyncio_tasks_wait_for
         assert asyncio.locks.Lock._wake_up_first is not _orig.orig_asyncio_Lock_wake_up_first
         assert asyncio.locks.Event.set is not _orig.orig_asyncio_Event_set
-        assert asyncio.locks.Condition._notify is not _orig.orig_asyncio_Condition_notify
+        notify_attr = _orig.orig_asyncio_Condition_notify_attr
+        assert getattr(asyncio.locks.Condition, notify_attr) is not _orig.orig_asyncio_Condition_notify
         assert asyncio.locks.Condition.wait is not _orig.orig_asyncio_Condition_wait
         assert asyncio.locks.Semaphore._wake_up_next is not _orig.orig_asyncio_Semaphore_wake_up_next
         if _orig.orig_asyncio_Barrier_cls is not None and _orig.orig_asyncio_Barrier_release is not None:
@@ -1167,7 +1181,7 @@ def test_uninstall_patches_restores_all_v2_hooks() -> None:
         assert asyncio.tasks.wait_for is _orig.orig_asyncio_tasks_wait_for
         assert asyncio.locks.Lock._wake_up_first is _orig.orig_asyncio_Lock_wake_up_first
         assert asyncio.locks.Event.set is _orig.orig_asyncio_Event_set
-        assert asyncio.locks.Condition._notify is _orig.orig_asyncio_Condition_notify
+        assert getattr(asyncio.locks.Condition, notify_attr) is _orig.orig_asyncio_Condition_notify
         assert asyncio.locks.Condition.wait is _orig.orig_asyncio_Condition_wait
         assert asyncio.locks.Semaphore._wake_up_next is _orig.orig_asyncio_Semaphore_wake_up_next
         if _orig.orig_asyncio_Barrier_cls is not None and _orig.orig_asyncio_Barrier_release is not None:
