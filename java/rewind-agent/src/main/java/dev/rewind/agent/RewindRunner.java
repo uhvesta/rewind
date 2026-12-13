@@ -3236,6 +3236,8 @@ public final class RewindRunner {
 
     /** Writes the wall_timeout result; returns the diagnostic, or null when a result already exists. */
     static String recordWallTimeoutVerdict(long wallTimeoutMs, Thread runnerThread, long lockWaitMs) {
+        // F-RTSOUND-16: a session that is finishing is no longer current() but may not have written its result yet.
+        RewindScheduler.awaitFinishingSessionResult(lockWaitMs);
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             return sched.recordWallTimeout(wallTimeoutMs, runnerThread, lockWaitMs);

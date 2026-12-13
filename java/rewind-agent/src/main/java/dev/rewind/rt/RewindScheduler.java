@@ -2486,18 +2486,32 @@ public final class RewindScheduler {
             } catch (InterruptedException ignored) {
             }
             if (!sessionEnded) {
-                if (schedLock.tryLock()) {
+                SessionResult partial = null;
+                if (!finished && schedLock.tryLock()) {
                     try {
-                        flushLogsQuietly();
-                        if (config.workerResultPath != null) {
-                            SessionResult partial = buildResultLocked(null);
-                            writeWorkerResultQuietly(config.workerResultPath, partial);
+                        // F-RTSOUND-16 (R9): once endSession has started finishing, the result is its to write.
+                        if (!finished) {
+                            flushLogsQuietly();
+                            if (config.workerResultPath != null) {
+                                partial = buildResultLocked(null);
+                            }
+                            closeLogsQuietly();
                         }
-                        closeLogsQuietly();
                     } finally {
                         schedLock.unlock();
                     }
                 }
+                if (partial != null) {
+                    synchronized (workerResultLock) {
+                        if (!workerResultWritten) {
+                            writeWorkerResultQuietly(config.workerResultPath, partial);
+                            workerResultWritten = true;
+                            resultPublishedLatch.countDown();
+                        }
+                    }
+                }
+                awaitFinishingResultQuietly(ABORT_FINALIZE_WAIT_MS);
+                testSeam("unwind_halt");
                 Runtime.getRuntime().halt(1);
             }
         }
@@ -11329,6 +11343,50 @@ public final class RewindScheduler {
     private volatile SessionResult abortFinalizedResult = null;
     private final java.util.concurrent.CountDownLatch abortFinalizedLatch = new java.util.concurrent.CountDownLatch(1);
 
+    /** Test seam, null in production: named points of the abort/teardown races; throwing from it skips a halt. */
+    static volatile java.util.function.Consumer<String> testSeam = null;
+
+    private static void testSeam(String point) {
+        java.util.function.Consumer<String> seam = testSeam;
+        if (seam != null) {
+            seam.accept(point);
+        }
+    }
+
+    // F-RTSOUND-16: endSession sets `finished` long before it writes the worker result (logs, branch points and
+    // the network boundary come first, outside schedLock), so `finished` does not mean "the result is on disk".
+    // A path that would halt the worker after seeing `finished` waits (bounded) on this latch first. Counted down
+    // after each result write and when endSession ends; never awaited while holding schedLock or workerResultLock.
+    private final java.util.concurrent.CountDownLatch resultPublishedLatch = new java.util.concurrent.CountDownLatch(1);
+    /** The scheduler whose endSession set `finished` and has not returned yet (it is no longer current()). */
+    private static volatile RewindScheduler finishingInstance = null;
+
+    /** Waits at most {@code maxMs} while endSession is between {@code finished = true} and its result write. */
+    private void awaitFinishingResultQuietly(long maxMs) {
+        if (!finished || workerResultWritten || maxMs <= 0L) {
+            return;
+        }
+        testSeam("finishing_wait");
+        try {
+            resultPublishedLatch.await(maxMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** For halt paths that find no current session: lets a finishing session publish its own result first. */
+    public static void awaitFinishingSessionResult(long maxMs) {
+        RewindScheduler s = finishingInstance;
+        if (s != null) {
+            s.awaitFinishingResultQuietly(maxMs);
+        }
+    }
+
+    /** The finalizer's endSession joins leftover threads for the whole teardown budget: wait longer than that. */
+    private static long abortFinalizeWaitMs() {
+        return teardownJoinBudgetMs() + ABORT_FINALIZE_WAIT_MS;
+    }
+
     /** Called by the rewind runner's own JVM entry point: an abort that cannot unwind may halt this process. */
     public static void markRunnerOwnedProcess() {
         runnerOwnedProcess = true;
@@ -11415,17 +11473,20 @@ public final class RewindScheduler {
         abortFinalizerThread = finalizer;
         finalizer.start();
         try {
-            abortFinalizedLatch.await(ABORT_FINALIZE_WAIT_MS, TimeUnit.MILLISECONDS);
+            abortFinalizedLatch.await(abortFinalizeWaitMs(), TimeUnit.MILLISECONDS);
         } catch (InterruptedException ignored) {
         }
+        awaitFinishingResultQuietly(ABORT_FINALIZE_WAIT_MS);
         if (!workerResultWritten) {
             emergencyShutdownFlush(null);
         }
+        SessionResult r = abortFinalizedResult;
+        int haltCode = r != null && r.exitCode != 0 ? r.exitCode : 1;
+        testSeam("abort_halt:" + haltCode);
         if (runnerOwnedProcess) {
-            SessionResult r = abortFinalizedResult;
             System.out.flush();
             System.err.flush();
-            Runtime.getRuntime().halt(r != null && r.exitCode != 0 ? r.exitCode : 1);
+            Runtime.getRuntime().halt(haltCode);
         }
     }
 
@@ -11435,8 +11496,9 @@ public final class RewindScheduler {
         if (finalizer == null || finalizer == Thread.currentThread()) {
             return null;
         }
+        testSeam("await_finalized_result");
         try {
-            abortFinalizedLatch.await(ABORT_FINALIZE_WAIT_MS, TimeUnit.MILLISECONDS);
+            abortFinalizedLatch.await(abortFinalizeWaitMs(), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
@@ -11703,6 +11765,7 @@ public final class RewindScheduler {
                 scanUnmanagedThreadsAtSessionEndLocked();
                 FAST_SINGLE_THREAD = null;
                 finished = true;
+                finishingInstance = this;
                 if (aborted || testFailure instanceof RewindAbortError) {
                     // Threads were force-unwound mid-operation; JVM-global state may be inconsistent.
                     String kind = abortFailure != null ? abortFailure.kind
@@ -12066,6 +12129,7 @@ public final class RewindScheduler {
         }
 
         try {
+            testSeam("before_result_write");
             if (branchPointsToWrite != null && config.runDir != null) {
                 writeBranchPointsQuietly(
                         config.runDir.resolve("branch_points.json"),
@@ -12085,6 +12149,7 @@ public final class RewindScheduler {
                     workerResultWritten = true;
                 }
             }
+            resultPublishedLatch.countDown();
 
             if (poolToShutdown != null) {
                 try {
@@ -12186,6 +12251,10 @@ public final class RewindScheduler {
             RewindHooks.clearSession();
             RewindCollectionHooks.clearSession();
             sessionEnded = true;
+            resultPublishedLatch.countDown();
+            if (finishingInstance == this) {
+                finishingInstance = null;
+            }
             sessionEndedLatch.countDown();
         }
         RewindAutoSession.onSessionEnded(result != null ? result.status : null);
@@ -12368,8 +12437,10 @@ public final class RewindScheduler {
             }
             result = new SessionResult();
             result.runDir = config.runDir;
-            result.status = "fail";
-            result.exitCode = 1;
+            FailureInfo priorAbort = this.abortFailure; // F-RTSOUND-16 (R8): an abort keeps its own verdict
+            result.status = priorAbort != null ? abortStatus : "fail";
+            result.failure = priorAbort;
+            result.exitCode = "divergence".equals(result.status) ? 2 : 1;
             result.steps = step;
             result.virtualTimeNs = virtualTimeNs;
             result.eventCount = eventLog != null ? eventLog.getEventCount() : 0L;
@@ -12405,6 +12476,7 @@ public final class RewindScheduler {
                 writeWorkerResultQuietly(config.workerResultPath, result);
             }
             workerResultWritten = true;
+            resultPublishedLatch.countDown();
         }
     }
 
@@ -12416,6 +12488,14 @@ public final class RewindScheduler {
      * null when the session already finished and wrote its own result.
      */
     public String recordWallTimeout(long wallTimeoutMs, Thread fallbackThread, long lockWaitMs) {
+        String line = recordWallTimeoutUnlessFinished(wallTimeoutMs, fallbackThread, lockWaitMs);
+        if (line == null) {
+            awaitFinishingResultQuietly(lockWaitMs); // F-RTSOUND-16: "finished" is not yet "written"
+        }
+        return line;
+    }
+
+    private String recordWallTimeoutUnlessFinished(long wallTimeoutMs, Thread fallbackThread, long lockWaitMs) {
         if (finished || workerResultWritten) {
             return null;
         }
@@ -12495,6 +12575,7 @@ public final class RewindScheduler {
                 writeWorkerResultQuietly(config.workerResultPath, result);
             }
             workerResultWritten = true;
+            resultPublishedLatch.countDown();
         }
         return message;
     }
@@ -12728,13 +12809,15 @@ public final class RewindScheduler {
         if (path == null || result == null) {
             return;
         }
+        Path tmp = null;
         try {
             String json = formatWorkerResultJson(result);
             Path parent = path.getParent();
             if (parent != null) Files.createDirectories(parent);
             // Atomic publish: the CLI may read this file after the worker died mid-teardown (warm pool
-            // recovery), so it must never see a half-written result.
-            Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
+            // recovery), so it must never see a half-written result. One temp file per writer (F-RTSOUND-16).
+            tmp = path.resolveSibling(path.getFileName() + ".tmp." + Thread.currentThread().getId()
+                    + "." + System.nanoTime());
             RewindCompat.writeUtf8(tmp, json);
             try {
                 Files.move(tmp, path, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
@@ -12743,6 +12826,10 @@ public final class RewindScheduler {
                 Files.move(tmp, path, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (IOException ignored) {
+            try {
+                if (tmp != null) Files.deleteIfExists(tmp);
+            } catch (IOException ignoredToo) {
+            }
         }
     }
 
