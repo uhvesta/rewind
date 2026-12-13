@@ -1,9 +1,10 @@
 //! `rewind repro` input preparation for every capsule format (F-TRUST-04).
 //!
-//! `rewind-capsule/v1` and `rewind-bazel-capsule/v1` capsules go straight to the 6-stage
-//! pipeline. A binary `capsule-v2.bin` from `rewind import-failure` is only a failure anchor
-//! (target id, exception, message, frames): it records no launch inputs. For a JVM test target
-//! whose launch resolves locally (`--cp`, or the same Gradle/Maven/heuristic resolution
+//! `rewind-capsule/v1` capsules go straight to the 6-stage pipeline; `rewind-bazel-capsule/v1`
+//! capsules are replayed through the local Bazel (`super::bazel`, F-TRUST-05). A binary
+//! `capsule-v2.bin` from `rewind import-failure` is only a failure anchor (target id,
+//! exception, message, frames): it records no launch inputs. For a JVM test target whose
+//! launch resolves locally (`--cp`, or the same Gradle/Maven/heuristic resolution
 //! `rewind check` uses under `--dir`, plus the local JDK) it is converted into a local
 //! `CapsuleV1` that then flows through the common pipeline. Nothing recorded in the capsule is
 //! executed: only its target string (validated) and its failure text are used. Anything else
@@ -37,6 +38,8 @@ pub enum PreparedCapsule {
     Run(Box<CapsuleV1>),
     /// Imported anchor whose launch cannot be built locally: emit this report and stop.
     DiagnosisOnly(Box<ReproReport>),
+    /// `rewind-bazel-capsule/v1`: replay through the local Bazel (`super::bazel`).
+    BazelReplay(Box<rewind_core::bazel_wrap::BazelCapsuleV1>),
 }
 
 /// Launch inputs resolved on this machine for an imported JVM target.
@@ -101,10 +104,8 @@ fn prepare_with_resolver(
     }
     match loaded {
         LoadedCapsule::V1(capsule) => Ok(PreparedCapsule::Run(Box::new(capsule))),
-        // The Bazel adapter lives in `CapsuleV1::from_json_str`.
-        LoadedCapsule::Bazel(_) => Ok(PreparedCapsule::Run(Box::new(CapsuleV1::read_from_file(
-            capsule_path,
-        )?))),
+        // Never through the `CapsuleV1` adapter: it has no launch and fabricates a JVM target.
+        LoadedCapsule::Bazel(cap) => Ok(PreparedCapsule::BazelReplay(Box::new(cap))),
         LoadedCapsule::V2(cap) => prepare_v2(args, capsule_path, &cap, resolver),
     }
 }
@@ -622,7 +623,7 @@ mod tests {
     fn diagnosis(p: PreparedCapsule) -> ReproReport {
         match p {
             PreparedCapsule::DiagnosisOnly(r) => *r,
-            PreparedCapsule::Run(_) => panic!("expected a diagnosis-only report"),
+            other => panic!("expected a diagnosis-only report, got {other:?}"),
         }
     }
 

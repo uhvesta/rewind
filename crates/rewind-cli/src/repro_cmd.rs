@@ -1,5 +1,6 @@
 //! End-to-end failure capsule reproduction (`rewind repro`) CLI handler and JVM executor.
 
+pub(crate) mod bazel;
 pub(crate) mod v2;
 
 use crate::pointers::{attach_next_json, print_next_pointers};
@@ -150,6 +151,9 @@ pub struct ReproArgs {
     /// `com.acme.FooTest#bar`; overrides the anchor's target. Rejected for capsules that record their own test.
     #[arg(long, value_name = "TEST")]
     pub target: Option<String>,
+
+    #[command(flatten)]
+    pub bazel_replay: bazel::BazelReplayArgs,
 
     /// Capsule file: `capsule-v1.json`, `rewind-bazel-capsule.json`, or `capsule-v2.bin` from
     /// `rewind import-failure` (optional when `--last` is specified).
@@ -782,6 +786,10 @@ pub fn handle_repro(args: &ReproArgs) -> Result<i32> {
             emit_repro_output(&report, args.json, &mut std::io::stdout().lock())?;
             return Ok(0);
         }
+        // F-TRUST-05: replayed through the local Bazel, never through the JVM pipeline.
+        v2::PreparedCapsule::BazelReplay(cap) => {
+            return bazel::run_bazel_replay(args, &capsule_path, &cap);
+        }
     };
     // F-TRUST-01: a capsule is data. Sanitize it before anything reads paths from it or runs
     // anything; only the sanitized capsule goes further.
@@ -994,6 +1002,7 @@ mod tests {
             java_home: None,
             trust_capsule: false,
             target: None,
+            bazel_replay: Default::default(),
             capsule_path: None,
         }
     }
