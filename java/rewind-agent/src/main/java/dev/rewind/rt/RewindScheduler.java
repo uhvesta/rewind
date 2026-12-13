@@ -2042,6 +2042,89 @@ public final class RewindScheduler {
         }
     }
 
+    private static boolean isJdkPoolOrConcurrentPark(StackTraceElement[] stack) {
+        if (stack == null || stack.length == 0) {
+            return false;
+        }
+        boolean sawPark = false;
+        boolean sawJdkPool = false;
+        for (StackTraceElement el : stack) {
+            String cls = el.getClassName();
+            if (cls == null) continue;
+            String m = el.getMethodName();
+            if ((cls.endsWith("Unsafe") && "park".equals(m))
+                    || ("java.util.concurrent.locks.LockSupport".equals(cls) && m != null && m.startsWith("park"))
+                    || ("java.lang.Object".equals(cls) && "wait".equals(m))) {
+                sawPark = true;
+            }
+            if (cls.startsWith("java.util.concurrent.ForkJoin")
+                    || cls.startsWith("java.util.concurrent.ThreadPoolExecutor")
+                    || cls.startsWith("java.util.concurrent.ScheduledThreadPoolExecutor")
+                    || cls.startsWith("java.util.concurrent.CompletableFuture")
+                    || cls.startsWith("org.junit.platform.engine.support.hierarchical.ForkJoinPool")) {
+                sawJdkPool = true;
+            }
+        }
+        return sawPark && sawJdkPool;
+    }
+
+    private boolean tryHandTurnFromUnmanagedPark(
+            ThreadState activeSt, Thread parkedTarget, StackTraceElement[] stack) {
+        if (getEffectiveUnmanagedPolicy() == UnmanagedThreadPolicy.FAIL) {
+            return false;
+        }
+        boolean jdkPoolPark = isJdkPoolOrConcurrentPark(stack);
+        if (!jdkPoolPark && !activeSt.adopted) {
+            return false;
+        }
+        schedLock.lock();
+        try {
+            commitPendingLeaseLocked(activeThreadState);
+            if (!active || finished || aborted || activeJavaThread != parkedTarget || activeSt.waitingInScheduler) {
+                return false;
+            }
+            ThreadState next = null;
+            for (ThreadState cand : threadsById.values()) {
+                if (!cand.exited && cand.id != activeTid && cand.waitingInScheduler
+                        && cand.status == ThreadStatus.RUNNABLE) {
+                    next = cand;
+                    break;
+                }
+            }
+            if (next == null) {
+                return false;
+            }
+            String loc = "";
+            String fn = "";
+            if (stack != null) {
+                for (StackTraceElement el : stack) {
+                    String cls = el.getClassName();
+                    if (cls != null && !cls.startsWith("dev.rewind.rt.")) {
+                        loc = cls.replace('.', '/') + ":" + el.getLineNumber();
+                        fn = cls + "." + el.getMethodName();
+                        break;
+                    }
+                }
+            }
+            partiallyControlled = true;
+            hadUnmanaged = true;
+            replayable = false;
+            String detail = "watchdog yielded parked thread " + activeSt.tid
+                    + " to runnable " + next.tid
+                    + (fn.isEmpty() ? "" : (" at " + fn));
+            emitEventLocked(step, activeSt.tid, EventKind.UNMANAGED, "park_handoff", loc, next.tid, detail);
+            activeSt.yieldedByWatchdog = true;
+            activeTid = next.id;
+            activeJavaThread = next.javaThread;
+            activeThreadState = next;
+            lastStepWallNs = System.nanoTime();
+            next.turnCond.signal();
+            return true;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
     static boolean isKnownNativeBlocking(StackTraceElement[] stack) {
         if (stack == null || stack.length == 0) {
             return false;
@@ -2176,12 +2259,26 @@ public final class RewindScheduler {
                     || state == Thread.State.TIMED_WAITING
                     || state == Thread.State.BLOCKED) {
                 prevRunnableStack = null;
+                long fastParkThresholdNs = Math.min(thresholdNs, 100_000_000L);
+                if ((state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING)
+                        && elapsed > fastParkThresholdNs) {
+                    StackTraceElement[] fastStack = target.getStackTrace();
+                    if (active && !finished && !aborted && activeJavaThread == target && !activeSt.waitingInScheduler
+                            && isJdkPoolOrConcurrentPark(fastStack)
+                            && tryHandTurnFromUnmanagedPark(activeSt, target, fastStack)) {
+                        continue;
+                    }
+                }
                 if (elapsed > thresholdNs) {
                     StackTraceElement[] stack = target.getStackTrace();
                     if (!active || finished || aborted || activeJavaThread != target || activeSt.waitingInScheduler) {
                         continue;
                     }
                     if (state == Thread.State.BLOCKED && tryHandTurnToMonitorOwner(activeSt, target)) {
+                        continue;
+                    }
+                    if ((state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING)
+                            && tryHandTurnFromUnmanagedPark(activeSt, target, stack)) {
                         continue;
                     }
                     long graceThresholdNs = Math.max(thresholdNs, CLASSLOADING_GRACE_NS);
@@ -6329,6 +6426,22 @@ public final class RewindScheduler {
             ThreadState st = threadMap.get(target);
             if (st == null) {
                 return target.getState();
+            }
+            if (target != Thread.currentThread() && !st.exited && st.status != ThreadStatus.EXITED) {
+                ThreadState me = threadMap.get(Thread.currentThread());
+                if (me != null && me.clinitDepth == 0 && !aborted && !finished) {
+                    me.nonSpinSteps = 0;
+                    me.spinStepCount++;
+                    spinSinceProgress++;
+                    if (countRunnableLocked() > 1) {
+                        demoteThreadOnSpinLocked(me);
+                    }
+                    yieldPointLocked(me, EventKind.STEP, OP_CUSTOM, "thread.getState", "", st.tid, "",
+                            ScheduleCodec.KIND_YIELD, false);
+                    if (aborted || finished) {
+                        return target.getState();
+                    }
+                }
             }
             if (st.exited || st.status == ThreadStatus.EXITED) {
                 return Thread.State.TERMINATED;

@@ -5352,6 +5352,40 @@ public final class RewindHooks {
         PARENT_RUNNER_RUN_LEAF_HOOK_COUNT.incrementAndGet();
     }
 
+    public static Object wrapJUnit4StatementIfActive(Object statement, Object description) {
+        if (statement == null || RewindScheduler.current() != null) {
+            return statement;
+        }
+        boolean active = Boolean.getBoolean("rewind.active");
+        if (!active) {
+            String env = System.getenv("REWIND_ACTIVE");
+            active = "true".equalsIgnoreCase(env) || "1".equals(env);
+        }
+        if (!active) {
+            return statement;
+        }
+        try {
+            ClassLoader cl = statement.getClass().getClassLoader();
+            if (cl == null) {
+                cl = ClassLoader.getSystemClassLoader();
+            }
+            Class<?> ruleCls;
+            try {
+                ruleCls = Class.forName("dev.rewind.junit4.RewindJUnit4Rule", true, cl);
+            } catch (ClassNotFoundException e) {
+                ruleCls = Class.forName(
+                        "dev.rewind.junit4.RewindJUnit4Rule",
+                        true,
+                        ClassLoader.getSystemClassLoader());
+            }
+            Method wrap = ruleCls.getMethod("wrapStatement", Object.class, Object.class);
+            Object wrapped = wrap.invoke(null, statement, description);
+            return wrapped != null ? wrapped : statement;
+        } catch (Throwable ignored) {
+            return statement;
+        }
+    }
+
     public static void onParentRunnerRunLeafExit(Object runner, Object description, Throwable error) {
         if (!RewindCapsuleV2Recorder.isEnabled()) {
             return;

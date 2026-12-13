@@ -2859,7 +2859,10 @@ pub fn find_prior_failing_seed_strategies(
         if classify_outcome(&rec) != OutcomeClass::TargetFailure {
             continue;
         }
-        if matches!(rec.strategy, StrategyKind::Replay | StrategyKind::Fork) {
+        if matches!(rec.strategy, StrategyKind::Replay | StrategyKind::Fork)
+            || rec.parent_run_id.is_some()
+            || rec.fork_from_step.is_some()
+        {
             continue;
         }
         if seen.insert((rec.seed, rec.strategy)) {

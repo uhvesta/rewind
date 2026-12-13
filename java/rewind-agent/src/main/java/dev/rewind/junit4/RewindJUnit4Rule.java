@@ -23,6 +23,19 @@ public final class RewindJUnit4Rule implements TestRule {
     public RewindJUnit4Rule() {
     }
 
+    /**
+     * Reflective entry point used by {@code RewindHooks.wrapJUnit4StatementIfActive} so JUnit 4
+     * tests run under {@code rewind bazel-wrap} or {@code -Drewind.active=true} automatically
+     * execute inside deterministic {@link RewindScheduler} sessions without manual {@code @Rule}.
+     */
+    public static Object wrapStatement(Object base, Object description) {
+        if (!(base instanceof Statement)) {
+            return base;
+        }
+        Description desc = (description instanceof Description) ? (Description) description : null;
+        return new RewindJUnit4Rule().apply((Statement) base, desc);
+    }
+
     private static boolean isRewindEnabled() {
         if (Boolean.parseBoolean(System.getProperty("rewind.active", "false"))) {
             return true;

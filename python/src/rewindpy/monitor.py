@@ -296,6 +296,48 @@ def _is_race_key_primitive(val: Any) -> bool:
     return False
 
 
+_PURE_GETTER_ALLOWED_OPS = frozenset(
+    {
+        "RESUME",
+        "CACHE",
+        "NOP",
+        "COPY_FREE_VARS",
+        "LOAD_FAST",
+        "LOAD_FAST_BORROW",
+        "LOAD_FAST_CHECK",
+        "LOAD_ATTR",
+        "LOAD_DEREF",
+        "LOAD_GLOBAL",
+        "LOAD_CONST",
+        "RETURN_VALUE",
+    }
+)
+_PURE_GETTER_CACHE: weakref.WeakKeyDictionary[types.CodeType, bool] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _is_pure_property_getter(fget: Any) -> bool:
+    code = getattr(fget, "__code__", None)
+    if not isinstance(code, types.CodeType):
+        return False
+    cached = _PURE_GETTER_CACHE.get(code)
+    if cached is not None:
+        return cached
+    try:
+        pure = True
+        count = 0
+        for instr in dis.get_instructions(code):
+            count += 1
+            if count > 16 or instr.opname not in _PURE_GETTER_ALLOWED_OPS:
+                pure = False
+                break
+        _PURE_GETTER_CACHE[code] = pure
+        return pure
+    except Exception:
+        return False
+
+
 def _eval_mem_expr(expr: Any, frame: Any) -> Any:
     if expr is None or not isinstance(expr, tuple):
         return _MISSING
@@ -327,6 +369,13 @@ def _eval_mem_expr(expr: Any, frame: Any) -> Any:
                 return dict.__getitem__(inst_dict, attr_name)
         except Exception:
             pass
+        if isinstance(base_val, _orig.orig_local):
+            try:
+                tl_dict = base_val.__dict__
+                if isinstance(tl_dict, dict) and attr_name in tl_dict:
+                    return dict.__getitem__(tl_dict, attr_name)
+            except Exception:
+                pass
         try:
             static_val = inspect.getattr_static(base_val, attr_name, _MISSING)
         except Exception:
@@ -338,6 +387,13 @@ def _eval_mem_expr(expr: Any, frame: Any) -> Any:
                 return static_val.__get__(base_val, type(base_val))
             except Exception:
                 return _MISSING
+        if isinstance(static_val, property) and static_val.fget is not None:
+            if _is_pure_property_getter(static_val.fget):
+                try:
+                    return static_val.fget(base_val)
+                except Exception:
+                    return _MISSING
+            return _MISSING
         if hasattr(type(static_val), "__get__"):
             return _MISSING
         return static_val

@@ -4956,8 +4956,11 @@ class RewindScheduler:
             self._race_obj_counter[prefix] = n
             logical_id = f"{prefix}:{n}"
             self._race_obj_ids[raw_id] = logical_id
-            if len(self._race_obj_keepalive) < 50_000:
-                self._race_obj_keepalive.append(obj)
+            try:
+                _orig.orig_weakref_finalize(obj, self._race_obj_ids.pop, raw_id, None)
+            except TypeError:
+                if len(self._race_obj_keepalive) < 50_000:
+                    self._race_obj_keepalive.append(obj)
             return logical_id
 
     def _emit_data_race_locked(

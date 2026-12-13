@@ -1518,9 +1518,13 @@ fn write_unified_check_output_with_signature(
                 }
             }
         }
+        let mut printed_footer_next: HashSet<String> = HashSet::new();
         if keep && breakdown.target_failure == 0 {
             if let Some(why) = &outcome.why_no_repro {
                 for line in why.render_control_footer() {
+                    if let Some(cmd) = line.strip_prefix("next: ") {
+                        printed_footer_next.insert(cmd.trim().to_string());
+                    }
                     if !write_line_ignoring_broken_pipe(out, format_args!("{line}"))? {
                         keep = false;
                         break;
@@ -1529,7 +1533,12 @@ fn write_unified_check_output_with_signature(
             }
         }
         if keep {
-            print_next_pointers(out, next)?;
+            let deduped_next: Vec<String> = next
+                .iter()
+                .filter(|cmd| !printed_footer_next.contains(cmd.trim()))
+                .cloned()
+                .collect();
+            print_next_pointers(out, &deduped_next)?;
         }
     }
 

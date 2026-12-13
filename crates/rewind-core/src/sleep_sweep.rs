@@ -146,6 +146,18 @@ fn is_sleep_or_timed_event(ev: &CanonicalEvent) -> bool {
     op_lower.contains("sleep") || op_lower.contains("timed")
 }
 
+fn is_unconditional_sleep(site: &SleepSite) -> bool {
+    let op = site.op.to_ascii_lowercase();
+    (op == "sleep"
+        || op.ends_with(".sleep")
+        || op == "time.sleep"
+        || op == "asyncio.sleep"
+        || op == "thread.sleep")
+        && !op.contains("wait")
+        && !op.contains("timed")
+        && !op.contains("timeout")
+}
+
 /// Extract unique sleep/timed-wait sites (by `loc`) in trace order.
 pub fn discover_sleep_sites(events: &[CanonicalEvent]) -> Vec<SleepSite> {
     let mut seen_locs = BTreeSet::new();
@@ -259,7 +271,14 @@ pub fn execute_sleep_sweep_with_signature(
                 expected_signature,
                 Some(&format!("sleep_sweep:{}", mode.as_str())),
             );
-            let flipped = probe_rec.status.is_pass() != baseline_rec.status.is_pass();
+            let raw_flipped = probe_rec.status.is_pass() != baseline_rec.status.is_pass();
+            // Making an unconditional sleep (`time.sleep` / `Thread.sleep`) never return always
+            // causes a synthetic timeout/deadlock even when there is no race; do not report that
+            // as a real flipping site unless a 0x/2x or non-perturbation probe also flipped.
+            let unconditional_never_fp = mode == SleepScaleMode::Never
+                && is_unconditional_sleep(site)
+                && probe_rec.perturbation_induced == Some(true);
+            let flipped = raw_flipped && !unconditional_never_fp;
             let failure_message = probe_rec.failure.as_ref().map(|f| f.message.clone());
 
             if flipped {

@@ -443,7 +443,15 @@ fn build_bazel_wrap_next(report: &BazelWrapReport) -> Vec<String> {
     if !report.reproduce_command.trim().is_empty() {
         push_unique_next(&mut next, report.reproduce_command.clone());
     }
-    if let Some(ref cap) = report.capsule_path {
+    if let Some(ref durable_cap) = report.testlogs_capsule_path {
+        push_unique_next(
+            &mut next,
+            format!(
+                "rewind repro {}",
+                shell_quote_arg(&durable_cap.to_string_lossy())
+            ),
+        );
+    } else if let Some(ref cap) = report.capsule_path {
         push_unique_next(
             &mut next,
             format!("rewind repro {}", shell_quote_arg(&cap.to_string_lossy())),
@@ -485,6 +493,9 @@ pub fn handle_bazel_wrap(args: &BazelWrapArgs) -> Result<i32> {
         )];
         if let Some(ref cap) = report.capsule_path {
             lines.push(format!("capsule: {}", cap.display()));
+        }
+        if let Some(ref durable_cap) = report.testlogs_capsule_path {
+            lines.push(format!("testlogs_capsule: {}", durable_cap.display()));
         }
         emit_text_with_next(&lines, &next)?;
     }

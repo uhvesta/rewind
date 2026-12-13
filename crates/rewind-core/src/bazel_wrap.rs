@@ -163,9 +163,30 @@ pub struct BazelWrapReport {
     pub exit_code: i32,
     pub passed: bool,
     pub capsule_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testlogs_capsule_path: Option<PathBuf>,
     pub cache_polluted: bool,
     pub reproduce_command: String,
     pub invocation: BazelWrappedInvocation,
+}
+
+/// Derive the durable `bazel-testlogs/.../test.outputs/rewind-bazel-capsule.json` path
+/// corresponding to a Bazel `TEST_TARGET` label (e.g. `//pkg/sub:target`).
+pub fn derive_bazel_testlogs_capsule_path(test_target: Option<&str>) -> Option<PathBuf> {
+    let raw = test_target?.trim();
+    let stripped = raw.strip_prefix("//").or_else(|| raw.split_once("//").map(|(_, r)| r))?;
+    let (pkg, name) = match stripped.split_once(':') {
+        Some((p, n)) if !n.trim().is_empty() => (p.trim(), n.trim()),
+        _ => return None,
+    };
+    let mut path = PathBuf::from("bazel-testlogs");
+    if !pkg.is_empty() {
+        path.push(pkg);
+    }
+    path.push(name);
+    path.push("test.outputs");
+    path.push(BAZEL_CAPSULE_FILENAME);
+    Some(path)
 }
 
 /// Detect whether a Bazel test command runs on the JVM, Python, or an unknown runtime.
@@ -391,11 +412,18 @@ where
         capsule_path = Some(path);
     }
 
+    let testlogs_capsule_path = if capsule_path.is_some() {
+        derive_bazel_testlogs_capsule_path(bazel_env.test_target.as_deref())
+    } else {
+        None
+    };
+
     Ok(BazelWrapReport {
         target_kind: invocation.target_kind,
         exit_code: output.exit_code,
         passed,
         capsule_path,
+        testlogs_capsule_path,
         cache_polluted: false,
         reproduce_command: invocation.reproduce_command.clone(),
         invocation,

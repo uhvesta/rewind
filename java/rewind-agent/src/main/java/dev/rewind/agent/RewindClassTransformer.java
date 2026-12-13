@@ -842,7 +842,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             RewindSurgicalStrategy.TargetSpec surgicalSpec
     ) {
         boolean surgicalMode = surgicalSpec != null && !surgicalSpec.isEmpty();
-        return "v7|gran=" + (granProp != null ? granProp : "field")
+        return "v8|gran=" + (granProp != null ? granProp : "field")
                 + "|ls=" + lineStepsEnabled
                 + "|sr=" + staleReadsProp
                 + "|undo=" + staticUndoLogEnabled
@@ -1018,6 +1018,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             boolean lineStepsEnabled = (lineStepsProp != null && !lineStepsProp.trim().isEmpty())
                     ? Boolean.parseBoolean(lineStepsProp.trim())
                     : "full".equalsIgnoreCase(granProp);
+            if (isHighVolumeUtilityLibrary(className)) {
+                lineStepsEnabled = false;
+                syncGranularity = true;
+            }
             boolean staleReadsProp = Boolean.getBoolean("rewind.staleReads");
             boolean staticUndoLogEnabled = Boolean.getBoolean("rewind.staticUndoLog");
             ClassSummaryIndex summaryIndex = ClassSummaryIndex.loadCurrent();
@@ -1138,6 +1142,20 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             dev.rewind.rt.RewindScheduler.touchHeartbeat();
             IN_TRANSFORM.set(Boolean.FALSE);
         }
+    }
+
+    private static boolean isHighVolumeUtilityLibrary(String internalName) {
+        if (internalName == null) {
+            return false;
+        }
+        return internalName.startsWith("com/google/common/base/")
+                || internalName.startsWith("com/google/common/collect/")
+                || internalName.startsWith("com/google/common/primitives/")
+                || internalName.startsWith("com/google/common/jimfs/")
+                || internalName.startsWith("com/google/protobuf/")
+                || internalName.startsWith("com/google/truth/")
+                || internalName.startsWith("com/fasterxml/jackson/")
+                || internalName.startsWith("com/google/gson/");
     }
 
     private static boolean isTestEngineImplementation(
@@ -1266,6 +1284,17 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
                         false
                 );
+                mv.visitVarInsn(Opcodes.ALOAD, 1);
+                mv.visitVarInsn(Opcodes.ALOAD, 2);
+                mv.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        HOOKS,
+                        "wrapJUnit4StatementIfActive",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                        false
+                );
+                mv.visitTypeInsn(Opcodes.CHECKCAST, "org/junit/runners/model/Statement");
+                mv.visitVarInsn(Opcodes.ASTORE, 1);
                 trackedArgLocal = newLocal(Type.getType(Object.class));
                 mv.visitVarInsn(Opcodes.ALOAD, 2);
                 mv.visitVarInsn(Opcodes.ASTORE, trackedArgLocal);

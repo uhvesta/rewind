@@ -325,12 +325,112 @@ pub fn resolve_classpath(cli_cp: Option<&str>, agent_jar: &Path, work_dir: &Path
         ] {
             push_unique_existing(&mut entries, work_dir.join(default_rel));
         }
+        if work_dir.join("pom.xml").is_file() {
+            for mod_dir in discover_maven_module_dirs(work_dir) {
+                push_unique_existing(&mut entries, mod_dir.join("target/test-classes"));
+                push_unique_existing(&mut entries, mod_dir.join("target/classes"));
+            }
+        }
         if entries.is_empty() {
             entries.push(work_dir.to_path_buf());
         }
     }
 
     finalize_classpath_entries(entries, agent_jar)
+}
+
+fn discover_maven_module_dirs(root: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut mods: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_dir() && p.join("pom.xml").is_file() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !name.starts_with('.') && name != "target" {
+                    return Some((name, p));
+                }
+            }
+            None
+        })
+        .collect();
+    mods.sort_by(|a, b| a.0.cmp(&b.0));
+    mods.into_iter().map(|(_, p)| p).collect()
+}
+
+fn probe_maven_classpath(root: &Path) -> Vec<PathBuf> {
+    if env::var("REWIND_SKIP_MAVEN_PROBE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return Vec::new();
+    }
+    let mut dirs_to_probe = Vec::new();
+    if root.join("target/test-classes").is_dir() || root.join("target/classes").is_dir() {
+        dirs_to_probe.push(root.to_path_buf());
+    }
+    for sub in discover_maven_module_dirs(root) {
+        if sub.join("target/test-classes").is_dir() || sub.join("target/classes").is_dir() {
+            dirs_to_probe.push(sub);
+        }
+    }
+    if dirs_to_probe.is_empty() {
+        return Vec::new();
+    }
+    let mvn_bin = if root.join("mvnw").is_file() {
+        root.join("mvnw").to_string_lossy().into_owned()
+    } else {
+        "mvn".to_string()
+    };
+    let mut entries = Vec::new();
+    for dir in &dirs_to_probe {
+        push_unique_existing(&mut entries, dir.join("target/test-classes"));
+        push_unique_existing(&mut entries, dir.join("target/classes"));
+    }
+    for dir in &dirs_to_probe {
+        let out_file = dir.join("target").join(".rewind-mvn-test.cp");
+        let pom_mtime = fs::metadata(dir.join("pom.xml"))
+            .and_then(|m| m.modified())
+            .ok();
+        let cache_fresh = out_file.is_file()
+            && match (
+                pom_mtime,
+                fs::metadata(&out_file).and_then(|m| m.modified()).ok(),
+            ) {
+                (Some(pm), Some(cm)) => cm >= pm,
+                _ => false,
+            };
+        if !cache_fresh {
+            let mut cmd = Command::new(&mvn_bin);
+            cmd.current_dir(root);
+            cmd.args(["-q", "-o"]);
+            if dir != root {
+                if let Ok(rel) = dir.strip_prefix(root) {
+                    cmd.args(["-pl", &rel.to_string_lossy()]);
+                }
+            }
+            let status = cmd
+                .args([
+                    "-DincludeScope=test",
+                    &format!("-Dmdep.outputFile={}", out_file.display()),
+                    "dependency:build-classpath",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if !status.is_ok_and(|s| s.success()) {
+                continue;
+            }
+        }
+        if let Ok(raw) = fs::read_to_string(&out_file) {
+            for part in env::split_paths(raw.trim()) {
+                if !part.as_os_str().is_empty() {
+                    push_unique_existing(&mut entries, part);
+                }
+            }
+        }
+    }
+    entries
 }
 
 /// Resolve the JVM classpath, prioritizing `gradle_task`'s subproject/source-set classes
@@ -356,17 +456,20 @@ pub(crate) fn resolve_launch(
     let task = task.map(str::trim).filter(|t| !t.is_empty());
     let mut meta = GradleTaskProbeMetadata::default();
     let mut selected = task.map(str::to_owned);
-    if task.is_some()
-        || (!explicit_cp
-            && ["gradlew", "gradlew.bat", "build.gradle", "build.gradle.kts"]
-                .iter()
-                .any(|f| root.join(f).is_file()))
-    {
+    let is_gradle = ["gradlew", "gradlew.bat", "build.gradle", "build.gradle.kts"]
+        .iter()
+        .any(|f| root.join(f).is_file());
+    if task.is_some() || (!explicit_cp && is_gradle) {
         let info = resolve_gradle_test_task(root, task);
         let props = extract_forwarded_gradle_properties(args);
         if let Ok(probe) = probe_gradle_task(root, &info, &props) {
             selected = Some(info.task_path);
             meta = probe;
+        }
+    } else if !explicit_cp && root.join("pom.xml").is_file() {
+        let mvn_cp = probe_maven_classpath(root);
+        if !mvn_cp.is_empty() {
+            meta.classpath = mvn_cp;
         }
     }
     let (entries, cp) = if meta.classpath.is_empty() || cli_cp.is_some() {

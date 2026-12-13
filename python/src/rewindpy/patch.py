@@ -2309,8 +2309,120 @@ class RewindProcessPoolExecutor(_orig.orig_ProcessPoolExecutor):
     shutdown = _external_call(_orig.orig_ProcessPoolExecutor.shutdown)
 
 
+_COOP_SQLITE_CONN_CLASSES: dict[type, type] = {}
+_COOP_SQLITE_CURSOR_CLASSES: dict[type, type] = {}
+
+
+def _sqlite_cooperative_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    sched = get_active_scheduler()
+    if (
+        sched is None
+        or sched._should_bypass_sync()
+        or getattr(sched, "live_thread_count", 0) <= 1
+    ):
+        return fn(*args, **kwargs)
+    sched.enter_external_wait()
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        sched.exit_external_wait()
+
+
+def _get_coop_sqlite_cursor_cls(base_cls: type) -> type:
+    cached = _COOP_SQLITE_CURSOR_CLASSES.get(base_cls)
+    if cached is not None:
+        return cached
+
+    class _CoopSqliteCursor(base_cls):  # type: ignore[valid-type, misc]
+        def execute(self, *args: Any, **kwargs: Any) -> Any:
+            return _sqlite_cooperative_call(super().execute, *args, **kwargs)
+
+        def executemany(self, *args: Any, **kwargs: Any) -> Any:
+            return _sqlite_cooperative_call(super().executemany, *args, **kwargs)
+
+        def executescript(self, *args: Any, **kwargs: Any) -> Any:
+            return _sqlite_cooperative_call(super().executescript, *args, **kwargs)
+
+    _CoopSqliteCursor.__name__ = f"_RewindCoop{base_cls.__name__}"
+    _COOP_SQLITE_CURSOR_CLASSES[base_cls] = _CoopSqliteCursor
+    return _CoopSqliteCursor
+
+
+def _get_coop_sqlite_conn_cls(base_cls: type) -> type:
+    cached = _COOP_SQLITE_CONN_CLASSES.get(base_cls)
+    if cached is not None:
+        return cached
+    default_cursor_cls = _get_coop_sqlite_cursor_cls(_orig._sqlite3.Cursor)
+
+    class _CoopSqliteConnection(base_cls):  # type: ignore[valid-type, misc]
+        def cursor(self, factory: Any = None) -> Any:
+            if factory is None:
+                return super().cursor(default_cursor_cls)
+            if isinstance(factory, type) and issubclass(factory, _orig._sqlite3.Cursor):
+                return super().cursor(_get_coop_sqlite_cursor_cls(factory))
+            return super().cursor(factory)
+
+        def execute(self, *args: Any, **kwargs: Any) -> Any:
+            return _sqlite_cooperative_call(super().execute, *args, **kwargs)
+
+        def executemany(self, *args: Any, **kwargs: Any) -> Any:
+            return _sqlite_cooperative_call(super().executemany, *args, **kwargs)
+
+        def executescript(self, *args: Any, **kwargs: Any) -> Any:
+            return _sqlite_cooperative_call(super().executescript, *args, **kwargs)
+
+        def commit(self) -> Any:
+            return _sqlite_cooperative_call(super().commit)
+
+        def rollback(self) -> Any:
+            return _sqlite_cooperative_call(super().rollback)
+
+        def backup(self, target: Any, *args: Any, **kwargs: Any) -> Any:
+            sched = get_active_scheduler()
+            if (
+                sched is None
+                or sched._should_bypass_sync()
+                or getattr(sched, "live_thread_count", 0) <= 1
+            ):
+                return super().backup(target, *args, **kwargs)
+            progress = kwargs.get("progress")
+            progress_pos = False
+            if progress is None and len(args) >= 2:
+                progress = args[1]
+                progress_pos = True
+            if callable(progress):
+                orig_progress = progress
+
+                def _wrapped_progress(*pargs: Any, **pkwargs: Any) -> Any:
+                    sched.exit_external_wait()
+                    try:
+                        return orig_progress(*pargs, **pkwargs)
+                    finally:
+                        sched.enter_external_wait()
+
+                if progress_pos:
+                    args = (args[0], _wrapped_progress, *args[2:])
+                else:
+                    kwargs = dict(kwargs)
+                    kwargs["progress"] = _wrapped_progress
+            return _sqlite_cooperative_call(super().backup, target, *args, **kwargs)
+
+    _CoopSqliteConnection.__name__ = f"_RewindCoop{base_cls.__name__}"
+    _COOP_SQLITE_CONN_CLASSES[base_cls] = _CoopSqliteConnection
+    return _CoopSqliteConnection
+
+
 def _patched_sqlite3_connect(*args: Any, **kwargs: Any) -> Any:
-    conn = _orig.orig_sqlite3_connect(*args, **kwargs)
+    connect_kwargs = dict(kwargs)
+    if (
+        get_active_scheduler() is not None
+        and _orig._sqlite3 is not None
+        and len(args) < 5
+    ):
+        base_factory = connect_kwargs.get("factory", _orig._sqlite3.Connection)
+        if isinstance(base_factory, type) and issubclass(base_factory, _orig._sqlite3.Connection):
+            connect_kwargs["factory"] = _get_coop_sqlite_conn_cls(base_factory)
+    conn = _sqlite_cooperative_call(_orig.orig_sqlite3_connect, *args, **connect_kwargs)
     if hasattr(conn, "set_busy_handler"):
         timeout = float(args[1] if len(args) > 1 else kwargs.get("timeout", 5.0))
 
