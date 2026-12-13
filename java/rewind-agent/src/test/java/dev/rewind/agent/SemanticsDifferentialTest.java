@@ -46,7 +46,10 @@ import static org.junit.jupiter.api.Assertions.fail;
  * Differential semantics harness: every fixture in {@code semdiff/*.java} (test resources) is compiled with each
  * available JDK's own {@code javac} and run without the agent ({@code none}), with {@code -javaagent} only
  * ({@code inactive}), and under {@link RewindRunner} with the scheduler active ({@code active}, {@code active-stale},
- * {@code active-race}). The {@code SEMDIFF } stdout lines of every agent mode must equal the {@code none} run's.
+ * {@code active-race}), or with the tier2 sync-sketch profile agent attached as RewindProfilePlugin does
+ * ({@code profile}: observation only). The {@code SEMDIFF } stdout lines of every agent mode must equal the
+ * {@code none} run's; {@code inactive} and {@code profile} must also keep its exit code, active modes must end with
+ * worker status {@code pass}.
  *
  * <p>Fixture convention: default-package {@code public class <Name>} with {@code main}; optional comment directives
  * {@code // semdiff-min-jdk: N} (default 8), {@code // semdiff-modes: a,b} (default {@code inactive,active}),
@@ -70,7 +73,7 @@ public class SemanticsDifferentialTest {
      */
     private static final int MAX_SCANNED_MAJOR = 25;
     private static final List<String> ALL_AGENT_MODES =
-            List.of("inactive", "active", "active-stale", "active-race");
+            List.of("inactive", "active", "active-stale", "active-race", "profile");
     private static final List<String> DEFAULT_AGENT_MODES = List.of("inactive", "active");
     private static final List<String> FORBIDDEN_IN_AGENT_MODES = List.of(
             "VerifyError",
@@ -393,7 +396,7 @@ public class SemanticsDifferentialTest {
             if (!lines.equals(refLines)) {
                 problems.add("SEMDIFF lines differ\n" + diff(refLines, lines));
             }
-            if (mode.equals("inactive") && res.exitCode != ref.exitCode) {
+            if ((mode.equals("inactive") || mode.equals("profile")) && res.exitCode != ref.exitCode) {
                 problems.add("exit code " + res.exitCode + " != no-agent exit code " + ref.exitCode);
             }
             if (mode.startsWith("active")) {
@@ -437,7 +440,16 @@ public class SemanticsDifferentialTest {
                                         Path rewindHome, Path agentJar) throws Exception {
         List<String> cmd = new ArrayList<>();
         cmd.add(jdk.java().toString());
-        if (!mode.equals("none")) {
+        if (mode.equals("profile")) {
+            // Exactly how RewindProfileBuildService.buildProfileJvmArgs attaches the tier2 sync-sketch agent
+            // (sample rate left at its default of 1 = every event).
+            Path profileDir = work.resolve("profile-out");
+            Files.createDirectories(profileDir);
+            cmd.add("-javaagent:" + agentJar + "=mode=profile,tier=tier2");
+            cmd.add("-Drewind.sketchOut=" + profileDir.resolve("tier2-sketch.json").toAbsolutePath());
+            cmd.add("-Drewind.profile=tier2");
+            cmd.add("-Drewind.eventsOut=" + profileDir.resolve("events.jsonl").toAbsolutePath());
+        } else if (!mode.equals("none")) {
             cmd.add("-javaagent:" + agentJar);
         }
         cmd.add("-Dsemdiff.hidden=" + hidden.toAbsolutePath());

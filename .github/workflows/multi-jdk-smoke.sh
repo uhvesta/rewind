@@ -970,6 +970,15 @@ else
             "$JAVA_BIN" -javaagent:"$AGENT_JAR" -Dsemdiff.hidden="$fx_dir/hidden" -cp "$fx_dir/classes" "$fx_name" \
             || MODE_RC=$?
           ;;
+        profile)
+          # Tier2 sync-sketch agent attached as RewindProfileBuildService.buildProfileJvmArgs does (observation only).
+          mkdir -p "$fx_dir/profile-out"
+          REWIND_HOME="$REWIND_HOME_DIR" semdiff_exec "$out" "$err" \
+            "$JAVA_BIN" -javaagent:"$AGENT_JAR"=mode=profile,tier=tier2 \
+            -Drewind.sketchOut="$fx_dir/profile-out/tier2-sketch.json" -Drewind.profile=tier2 \
+            -Drewind.eventsOut="$fx_dir/profile-out/events.jsonl" \
+            -Dsemdiff.hidden="$fx_dir/hidden" -cp "$fx_dir/classes" "$fx_name" || MODE_RC=$?
+          ;;
         active|active-stale|active-race)
           run_dir="$fx_dir/run-$mode"
           mkdir -p "$run_dir"
@@ -991,7 +1000,7 @@ PY
             dev.rewind.agent.RewindRunner --config "$fx_dir/$mode.json" || MODE_RC=$?
           ;;
         *)
-          fail "semdiff $fx_name: unknown mode '$mode' (allowed: inactive active active-stale active-race)"
+          fail "semdiff $fx_name: unknown mode '$mode' (allowed: inactive active active-stale active-race profile)"
           ;;
       esac
       [[ "$MODE_RC" -ne 124 ]] || { semdiff_fail "$fx_name $mode" "$out" "$err"; fail "semdiff $fx_name $mode timed out"; }
@@ -1002,11 +1011,11 @@ PY
         semdiff_fail "$fx_name $mode" "$out" "$err"
         fail "semdiff $fx_name ($mode, JDK $MAJOR): SEMDIFF lines differ from the no-agent run"
       fi
-      if [[ "$mode" == "inactive" && "$MODE_RC" -ne "$NONE_RC" ]]; then
+      if [[ ( "$mode" == "inactive" || "$mode" == "profile" ) && "$MODE_RC" -ne "$NONE_RC" ]]; then
         semdiff_fail "$fx_name $mode" "$out" "$err"
-        fail "semdiff $fx_name (inactive, JDK $MAJOR): exit code $MODE_RC != no-agent exit code $NONE_RC"
+        fail "semdiff $fx_name ($mode, JDK $MAJOR): exit code $MODE_RC != no-agent exit code $NONE_RC"
       fi
-      if [[ "$mode" != "inactive" ]]; then
+      if [[ "$mode" != "inactive" && "$mode" != "profile" ]]; then
         [[ -f "$run_dir/.worker_result.json" ]] || { semdiff_fail "$fx_name $mode" "$out" "$err"; fail "semdiff $fx_name $mode: missing $run_dir/.worker_result.json"; }
         SD_STATUS="$(parse_worker_result "$run_dir/.worker_result.json" status)"
         if [[ "$SD_STATUS" != "pass" ]]; then
