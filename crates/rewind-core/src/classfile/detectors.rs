@@ -330,12 +330,35 @@ fn is_lock_owner(owner: &str) -> bool {
         || owner.ends_with("$WriteLock")
 }
 
-fn is_lock_acquire(owner: &str, name: &str) -> bool {
-    is_lock_owner(owner) && matches!(name, "lock" | "lockInterruptibly" | "tryLock")
-}
-
-fn is_lock_release(owner: &str, name: &str) -> bool {
-    is_lock_owner(owner) && name == "unlock"
+/// Memoized walk up the superclass / interface chain of program classes to a JDK lock type.
+fn is_lock_subtype(
+    class_map: &HashMap<String, &ClassView<'_>>,
+    name: &str,
+    memo: &mut HashMap<String, bool>,
+    depth: usize,
+) -> bool {
+    if is_lock_owner(name) || name == "java/util/concurrent/locks/StampedLock" {
+        return true;
+    }
+    if let Some(&known) = memo.get(name) {
+        return known;
+    }
+    let Some(cv) = class_map.get(name) else {
+        return false;
+    };
+    if depth > 64 {
+        return false;
+    }
+    memo.insert(name.to_string(), false); // cycle guard
+    let mut supers: Vec<String> = cv.interfaces.iter().map(|i| s(i).to_string()).collect();
+    if let Some(sup) = cv.super_class.as_deref() {
+        supers.push(sup.to_string());
+    }
+    let is_lock = supers
+        .iter()
+        .any(|sup| is_lock_subtype(class_map, sup, memo, depth + 1));
+    memo.insert(name.to_string(), is_lock);
+    is_lock
 }
 
 fn is_fence_or_atomic_call(owner: &str, name: &str) -> bool {
@@ -412,6 +435,9 @@ struct ProgramIndex<'a> {
     field_init_types: HashMap<(String, String), Vec<String>>,
     /// Fields annotated `@GuardedBy` (any package).
     guarded_by_fields: HashSet<(String, String)>,
+    /// Program classes that are `java.util.concurrent.locks.Lock`s through their superclass /
+    /// interface chain (e.g. Guava `LocalCache$Segment extends ReentrantLock`).
+    lock_types: HashSet<String>,
 }
 
 impl<'a> ProgramIndex<'a> {
@@ -486,6 +512,17 @@ impl<'a> ProgramIndex<'a> {
             }
         }
 
+        let mut lock_memo: HashMap<String, bool> = HashMap::new();
+        let names: Vec<String> = class_map.keys().cloned().collect();
+        for name in &names {
+            is_lock_subtype(&class_map, name, &mut lock_memo, 0);
+        }
+        let lock_types = lock_memo
+            .into_iter()
+            .filter(|(name, is_lock)| *is_lock && class_map.contains_key(name))
+            .map(|(name, _)| name)
+            .collect();
+
         Self {
             class_map,
             subclasses,
@@ -493,7 +530,22 @@ impl<'a> ProgramIndex<'a> {
             fields_written_outside_init,
             field_init_types,
             guarded_by_fields,
+            lock_types,
         }
+    }
+
+    fn is_lock_type(&self, owner: &str) -> bool {
+        is_lock_owner(owner) || self.lock_types.contains(owner)
+    }
+
+    /// `lock`/`lockInterruptibly`/`tryLock` on a `Lock` (including program subclasses that
+    /// inherit them, invoked through the subclass as owner).
+    fn is_lock_acquire(&self, owner: &str, name: &str) -> bool {
+        matches!(name, "lock" | "lockInterruptibly" | "tryLock") && self.is_lock_type(owner)
+    }
+
+    fn is_lock_release(&self, owner: &str, name: &str) -> bool {
+        name == "unlock" && self.is_lock_type(owner)
     }
 
     /// Declaring class, access flags and descriptor of a field, resolved through superclasses.
@@ -872,6 +924,7 @@ struct AnalyzedMethod<'a> {
 }
 
 fn analyze_method_for_detectors<'a>(
+    prog: &ProgramIndex<'_>,
     cv: &'a ClassView<'a>,
     method: &'a MethodView<'a>,
     code: &'a CodeView<'a>,
@@ -1286,7 +1339,7 @@ fn analyze_method_for_detectors<'a>(
                                 held_locks: st.held_locks.clone(),
                             });
 
-                            if is_lock_acquire(&owner, &name) {
+                            if prog.is_lock_acquire(&owner, &name) {
                                 let lock = recv_origin
                                     .as_ref()
                                     .map(|o| origin_to_lock(o, bci))
@@ -1304,7 +1357,7 @@ fn analyze_method_for_detectors<'a>(
                                     });
                                 }
                                 st.held_locks.push(lock);
-                            } else if is_lock_release(&owner, &name) {
+                            } else if prog.is_lock_release(&owner, &name) {
                                 let lock = recv_origin
                                     .as_ref()
                                     .map(|o| origin_to_lock(o, bci))
@@ -1567,7 +1620,7 @@ fn value_depends_on(am: &AnalyzedMethod<'_>, idx: usize, src_bci: u32) -> bool {
 
 /// True when every path from method entry to `r_idx` passes an atomic CAS (or `tryLock`) whose
 /// result feeds a branch: only the thread that won the CAS reaches the window.
-fn cas_guard_dominates(am: &AnalyzedMethod<'_>, r_idx: usize) -> bool {
+fn cas_guard_dominates(am: &AnalyzedMethod<'_>, prog: &ProgramIndex<'_>, r_idx: usize) -> bool {
     for (i, insn) in am.insns.iter().enumerate().take(r_idx) {
         if !is_invoke(insn.opcode) {
             continue;
@@ -1575,7 +1628,7 @@ fn cas_guard_dominates(am: &AnalyzedMethod<'_>, r_idx: usize) -> bool {
         let Some((owner, name, _)) = invoke_target(am.cv, insn) else {
             continue;
         };
-        if !(is_cas_call(&owner, &name) || (name == "tryLock" && is_lock_owner(&owner))) {
+        if !(is_cas_call(&owner, &name) || (name == "tryLock" && prog.is_lock_type(&owner))) {
             continue;
         }
         let feeds_branch = am.insns.iter().enumerate().any(|(c, ci)| {
@@ -1684,8 +1737,8 @@ fn detect_missing_volatile_spin_loops(
             }
             if is_invoke(l_insn.opcode) {
                 if let Some((owner, cname, _)) = invoke_target(am.cv, l_insn) {
-                    if is_lock_acquire(&owner, &cname)
-                        || is_lock_release(&owner, &cname)
+                    if prog.is_lock_acquire(&owner, &cname)
+                        || prog.is_lock_release(&owner, &cname)
                         || is_fence_or_atomic_call(&owner, &cname)
                     {
                         has_barrier = true;
@@ -1918,6 +1971,11 @@ fn detect_non_atomic_volatile_rmw(
 ) {
     let mname = s(&am.method.name);
     if mname == "<init>" || mname == "<clinit>" || (am.method.access_flags & ACC_SYNCHRONIZED) != 0 {
+        return;
+    }
+    // Synthetic `access$NNN` accessors (pre-nestmate inner-class access) perform the update on
+    // behalf of their callers, which hold whatever lock applies; the accessor is not the site.
+    if (am.method.access_flags & ACC_SYNTHETIC) != 0 && mname.starts_with("access$") {
         return;
     }
     if let Some(super_cls) = am.cv.super_class.as_deref() {
@@ -2242,7 +2300,7 @@ fn detect_unsynchronized_cta(
         let Some((c_idx, w_idx)) = hit else {
             continue;
         };
-        if cas_guard_dominates(am, r_idx) {
+        if cas_guard_dominates(am, prog, r_idx) {
             continue;
         }
         reported_fields.insert(fkey);
@@ -3226,7 +3284,7 @@ fn run_detectors_with_budgets(
     for cv in classes {
         for method in &cv.methods {
             if let Some(code) = method.code.as_ref() {
-                analyzed.push(analyze_method_for_detectors(cv, method, code)?);
+                analyzed.push(analyze_method_for_detectors(&prog, cv, method, code)?);
             }
         }
     }
