@@ -1214,6 +1214,167 @@ impl McpSession {
     fn call(&mut self, tool: &str, args: Value) -> Value {
         self.request("tools/call", json!({"name": tool, "arguments": args}))
     }
+
+    /// Send a raw line without waiting for a response.
+    fn send_line(&mut self, line: &str) {
+        writeln!(self.stdin, "{line}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn recv(&mut self) -> Value {
+        let mut line = String::new();
+        assert!(self.stdout.read_line(&mut line).unwrap() > 0, "EOF from rewind-mcp");
+        serde_json::from_str(line.trim()).unwrap()
+    }
+}
+
+/// Parse the structured `isError` body of a tool result.
+fn tool_error_body(resp: &Value) -> Value {
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: i32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .map_or(false, |s| s.success())
+}
+
+/// Mock `rewind` that records the pid of a grandchild in its own process
+/// group (like rewind's worker JVMs), then waits on it; or, with FAIL set,
+/// prints a large stderr and exits 3.
+#[cfg(unix)]
+fn write_slow_mock(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join("rewind");
+    std::fs::write(
+        &p,
+        "#!/bin/sh\nif [ -n \"$FAIL\" ]; then i=0; while [ $i -lt 300 ]; do echo \"stderr line $i ........................\" >&2; i=$((i+1)); done; echo 'not json'; exit 3; fi\nperl -e 'setpgrp(0,0); exec \"sleep\", \"60\"' & echo $! > \"$PIDFILE.tmp\"; mv \"$PIDFILE.tmp\" \"$PIDFILE\"; wait\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[cfg(unix)]
+fn wait_for_pid(pidfile: &Path) -> i32 {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Ok(s) = std::fs::read_to_string(pidfile) {
+            if let Ok(pid) = s.trim().parse() {
+                return pid;
+            }
+        }
+        assert!(std::time::Instant::now() < until, "mock never started");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn wait_dead(pid: i32) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while pid_alive(pid) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!pid_alive(pid), "grandchild {pid} survived");
+}
+
+/// While a tool call runs the server answers `ping`; `notifications/cancelled`
+/// kills the call's whole process tree (including a grandchild in another
+/// process group) and the call gets a structured `cancelled` error (A6:M06).
+#[cfg(unix)]
+#[test]
+fn mcp_stdio_ping_during_call_and_cancel_kills_process_tree() {
+    let tmp = tempdir().unwrap();
+    let mock = write_slow_mock(tmp.path());
+    let pidfile = tmp.path().join("pid");
+    let mut s = McpSession::start(
+        &[("REWIND_BIN", mock.as_path()), ("PIDFILE", pidfile.as_path()),
+          ("REWIND_MCP_KILL_GRACE_MS", Path::new("200"))],
+        None,
+    );
+    s.send_line(&json!({"jsonrpc": "2.0", "id": 50, "method": "tools/call",
+        "params": {"name": "rewind_why_failed", "arguments": {}}}).to_string());
+    let grandchild = wait_for_pid(&pidfile);
+    let ping = s.request("ping", json!({}));
+    assert_eq!(ping["result"], json!({}), "{ping}");
+    let list = s.request("tools/list", json!({}));
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 24);
+
+    s.send_line(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 50, "reason": "user"}}).to_string());
+    let resp = s.recv();
+    assert_eq!(resp["id"], 50, "{resp}");
+    let body = tool_error_body(&resp);
+    assert_eq!(body["error"]["kind"], "cancelled", "{body}");
+    assert!(body["error"]["command"][1] == "why-failed", "{body}");
+    wait_dead(grandchild);
+
+    // The server keeps serving afterwards.
+    let ping = s.request("ping", json!({}));
+    assert_eq!(ping["result"], json!({}));
+}
+
+/// `timeout_s` bounds a call: the tree is killed and a `timeout` error returned.
+#[cfg(unix)]
+#[test]
+fn mcp_stdio_timeout_s_kills_the_call_and_reports_timeout() {
+    let tmp = tempdir().unwrap();
+    let mock = write_slow_mock(tmp.path());
+    let pidfile = tmp.path().join("pid");
+    let mut s = McpSession::start(
+        &[("REWIND_BIN", mock.as_path()), ("PIDFILE", pidfile.as_path()),
+          ("REWIND_MCP_KILL_GRACE_MS", Path::new("200"))],
+        None,
+    );
+    // Long enough for the mock to start its grandchild on a loaded machine.
+    s.send_line(&json!({"jsonrpc": "2.0", "id": 60, "method": "tools/call",
+        "params": {"name": "rewind_why_failed", "arguments": {"timeout_s": 5}}}).to_string());
+    let grandchild = wait_for_pid(&pidfile);
+    let resp = s.recv();
+    assert_eq!(resp["id"], 60, "{resp}");
+    let body = tool_error_body(&resp);
+    assert_eq!(body["error"]["kind"], "timeout", "{body}");
+    assert!(body["next"][0].as_str().unwrap().contains("timeout_s"), "{body}");
+    wait_dead(grandchild);
+}
+
+/// A failing CLI yields a structured `cli_exit` body with bounded tails.
+#[cfg(unix)]
+#[test]
+fn mcp_stdio_cli_failure_is_structured_and_bounded() {
+    let tmp = tempdir().unwrap();
+    let mock = write_slow_mock(tmp.path());
+    let mut s = McpSession::start(
+        &[("REWIND_BIN", mock.as_path()), ("FAIL", Path::new("1"))],
+        None,
+    );
+    let resp = s.call("rewind_why_failed", json!({}));
+    let body = tool_error_body(&resp);
+    let e = &body["error"];
+    assert_eq!(e["kind"], "cli_exit", "{body}");
+    assert_eq!(e["exitCode"], 3, "{body}");
+    assert_eq!(e["stderrTruncated"], true, "{body}");
+    assert!(e["stderrTail"].as_str().unwrap().len() <= 4096);
+    assert!(e["stderrTail"].as_str().unwrap().contains("stderr line 299"));
+    assert_eq!(e["stdoutTail"], "not json\n");
+    assert_eq!(e["command"][1], "why-failed");
+}
+
+/// An over-long request line gets a JSON-RPC error and the server goes on.
+#[test]
+fn mcp_stdio_rejects_oversized_request_lines() {
+    let mut s = McpSession::start(&[("REWIND_MCP_MAX_REQUEST_BYTES", Path::new("1024"))], None);
+    let big = "x".repeat(4000);
+    s.send_line(&json!({"jsonrpc": "2.0", "id": 9, "method": "ping", "params": {"pad": big}}).to_string());
+    let resp = s.recv();
+    assert_eq!(resp["error"]["code"], -32600, "{resp}");
+    assert!(resp["error"]["message"].as_str().unwrap().contains("1024-byte limit"));
+    let ping = s.request("ping", json!({}));
+    assert_eq!(ping["result"], json!({}));
 }
 
 impl Drop for McpSession {

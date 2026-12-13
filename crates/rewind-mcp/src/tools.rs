@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use rewind_core::gradle::{
     run_gradle_check_build_with_options, CheckBuildOptions, GradleCheckBuildParams,
     GradleDiagnoseParams,
@@ -783,7 +783,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "rewind_ls",
-            "description": "List recorded Rewind runs in `.rewind-rt/runs` or `.rewind/runs` sorted newest-first, optionally filtered by `status` or `target` substring.\nWhen to call: At the start of a session to find existing failing `runId`s (from CLI or `./gradlew rewindCheck`) or locate retained passing runs for comparison.\nReturns: `storeDir`, `count`, and compact `runs` summaries (`runId`, `runtime`, `status`, `strategy`, `seed`, `steps`, `virtualTimeNs`, `target`, `failure`, `startedAtUtc`).\nWhat to do next: Pass a failing `runId` to `rewind_where`, or call `rewind_check` if no failing runs are recorded yet.",
+            "description": "List recorded Rewind runs in `.rewind-rt/runs` or `.rewind/runs` sorted newest-first, optionally filtered by `status` or `target` substring.\nWhen to call: At the start of a session to find existing failing `runId`s (from CLI or `./gradlew rewindCheck`) or locate retained passing runs for comparison.\nReturns: `storeDir`, `total` (matching runs), `returned`, `truncated`, and compact `runs` rows (`runId`, `runtime`, `status`, `strategy`, `seed`, `steps`, `target`, `startedAtUtc`, one-line `failure`); `verbose=true` returns full run records.\nWhat to do next: Pass a failing `runId` to `rewind_where`, or call `rewind_check` if no failing runs are recorded yet.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -807,13 +807,13 @@ pub fn tool_definitions() -> Value {
                     "limit": {
                         "type": "integer",
                         "minimum": 0,
-                        "default": 50,
-                        "description": "Maximum number of runs to return (0 for unlimited, default: 50)."
+                        "default": 20,
+                        "description": "Maximum number of runs to return (0 for unlimited, default: 20)."
                     },
                     "verbose": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Include full child `command` array per run (default: false)."
+                        "description": "Return full run records (hashes, flags, child `command`) instead of compact rows (default: false)."
                     }
                 },
                 "additionalProperties": false
@@ -1102,6 +1102,14 @@ pub fn tool_definitions() -> Value {
 /// Fill shared property descriptions/enums from `common_prop`.
 fn finish_definitions(mut defs: Value) -> Value {
     for tool in defs.as_array_mut().into_iter().flatten() {
+        let default = default_timeout_s(tool["name"].as_str().unwrap_or(""));
+        if let Some(props) = tool["inputSchema"]["properties"].as_object_mut() {
+            props.insert(
+                "timeout_s".into(),
+                json!({"type":"integer","minimum":1,"description":format!(
+                    "Deadline in seconds (default {default}; env REWIND_MCP_TOOL_TIMEOUT_S). On expiry the call's processes are killed and a `timeout` error is returned.")}),
+            );
+        }
         let props = tool["inputSchema"]["properties"].as_object_mut();
         for (name, schema) in props.into_iter().flatten() {
             if let Some(common) = common_prop(name) {
@@ -1165,13 +1173,52 @@ fn tool_input_schema(name: &str) -> Option<&'static Value> {
         .map(|t| &t["inputSchema"])
 }
 
-pub fn call_tool(name: &str, raw_args: Value) -> std::result::Result<Value, ToolDispatchError> {
+/// Tools that run builds, test schedules or searches get a long deadline;
+/// everything else (store reads, static analysis, report parsing) a short one.
+pub fn default_timeout_s(name: &str) -> u64 {
+    if let Some(v) = std::env::var("REWIND_MCP_TOOL_TIMEOUT_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+    {
+        return v;
+    }
+    match name {
+        "rewind_check" | "rewind_repro" | "rewind_prove" | "rewind_gradle_check_build"
+        | "rewind_verify_cache" | "rewind_verify_inputs" | "rewind_verify_config_cache"
+        | "rewind_verify_ic" | "rewind_unleash" | "rewind_bisect_order" | "rewind_triage" => 1800,
+        "rewind_replay" | "rewind_fork" => 600,
+        _ => 120,
+    }
+}
+
+/// Validate and normalize a call; returns the dispatch arguments and the
+/// call's deadline in seconds (`timeout_s`, consumed here).
+pub fn prepare_call(
+    name: &str,
+    raw_args: Value,
+) -> std::result::Result<(Value, u64), ToolDispatchError> {
     let schema =
         tool_input_schema(name).ok_or_else(|| ToolDispatchError::UnknownTool(name.to_string()))?;
-    let args = crate::validate::validate_args(name, schema, raw_args)
+    let mut args = crate::validate::validate_args(name, schema, raw_args)
         .map_err(ToolDispatchError::InvalidParams)?;
-    let args = absolutize_dirs(args)?;
+    let timeout = args
+        .as_object_mut()
+        .and_then(|o| o.remove("timeout_s"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| default_timeout_s(name));
+    Ok((absolutize_dirs(args)?, timeout))
+}
 
+/// Validate and run a call synchronously (no deadline).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn call_tool(name: &str, raw_args: Value) -> std::result::Result<Value, ToolDispatchError> {
+    let (args, _) = prepare_call(name, raw_args)?;
+    execute_tool(name, args)
+}
+
+/// Dispatch already prepared arguments.
+pub fn execute_tool(name: &str, args: Value) -> std::result::Result<Value, ToolDispatchError> {
     match name {
         "rewind_check" => {
             let p: CheckParams = parse_params(args)?;
@@ -1473,7 +1520,7 @@ struct LsParams {
 }
 
 fn default_ls_limit() -> usize {
-    50
+    20
 }
 
 #[derive(Deserialize)]
@@ -1790,29 +1837,99 @@ fn run_cli_json(bin: &Path, args: &[String], working_dir: Option<&str>) -> Resul
         cmd.current_dir(wd_path);
     }
 
-    let output = cmd
-        .output()
-        .with_context(|| format!("failed to spawn {}", bin.display()))?;
+    let command: Vec<String> = std::iter::once(bin.display().to_string())
+        .chain(args.iter().cloned())
+        .collect();
+    let finished = match crate::supervise::run(cmd) {
+        Ok(f) => f,
+        Err(crate::supervise::RunError::Spawn(e)) => {
+            return Err(cli_failure("spawn", format!("failed to spawn {}: {e}", bin.display()),
+                None, b"", b"", &command));
+        }
+        Err(crate::supervise::RunError::Stopped { stop, stdout, stderr_tail }) => {
+            let message = match stop {
+                crate::supervise::Stop::Timeout => "tool call exceeded its deadline (timeout_s); its process tree was killed",
+                crate::supervise::Stop::Cancelled => "tool call was cancelled; its process tree was killed",
+            };
+            return Err(cli_failure(stop.kind(), message.to_string(), None, &stdout,
+                &stderr_tail, &command));
+        }
+    };
 
-    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let stdout_str = String::from_utf8_lossy(&finished.stdout);
     let trimmed = stdout_str.trim();
 
     // `check --json`, `replay --json`, and `fork --json` exit non-zero on detected bugs/divergences
     // while emitting valid structured JSON to stdout.
-    if !trimmed.is_empty() {
+    if !trimmed.is_empty() && !finished.stdout_overflow {
         if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
             return Ok(parsed);
         }
     }
 
-    let stderr_str = String::from_utf8_lossy(&output.stderr);
-    bail!(
-        "{} exited with code {} without valid JSON output.\nstderr: {}\nstdout: {}",
-        bin.display(),
-        output.status.code().unwrap_or(-1),
-        stderr_str.trim(),
-        trimmed
-    );
+    let code = finished.status.code();
+    let (kind, message) = if finished.status.success() {
+        ("invalid_output", format!("{} exited 0 without a valid JSON document on stdout", bin.display()))
+    } else {
+        ("cli_exit", format!("{} exited with code {} without valid JSON output", bin.display(),
+            code.map_or("none (killed by a signal)".to_string(), |c| c.to_string())))
+    };
+    Err(cli_failure(kind, message, code, &finished.stdout, &finished.stderr_tail, &command))
+}
+
+/// Bytes kept from each end of a failed child's output in error results.
+const TAIL_BYTES: usize = 4096;
+
+fn tail(bytes: &[u8]) -> (String, bool) {
+    if bytes.len() <= TAIL_BYTES {
+        return (String::from_utf8_lossy(bytes).into_owned(), false);
+    }
+    let s = String::from_utf8_lossy(&bytes[bytes.len() - TAIL_BYTES..]);
+    // Drop a possibly split first character.
+    (s.trim_start_matches('\u{FFFD}').to_string(), true)
+}
+
+/// A failed CLI call, rendered as the structured `isError` JSON body.
+#[derive(Debug)]
+struct CliFailure(Value);
+
+impl std::fmt::Display for CliFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for CliFailure {}
+
+fn cli_failure(
+    kind: &str,
+    message: String,
+    exit_code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+    command: &[String],
+) -> anyhow::Error {
+    let (stdout_tail, stdout_truncated) = tail(stdout);
+    let (stderr_tail, stderr_truncated) = tail(stderr);
+    let next: Vec<&str> = match kind {
+        "timeout" => vec!["Raise `timeout_s` (or REWIND_MCP_TOOL_TIMEOUT_S), or narrow the call (fewer seeds, tasks or tests)."],
+        "spawn" => vec!["Install the rewind binaries or point REWIND_BIN / REWIND_JVM_BIN / REWIND_PY_BIN at them."],
+        "cli_exit" | "invalid_output" => vec!["Read `stderrTail`; run `command` in a terminal from working_dir to reproduce."],
+        _ => vec![],
+    };
+    anyhow::Error::new(CliFailure(json!({
+        "error": {
+            "kind": kind,
+            "message": message,
+            "exitCode": exit_code,
+            "stderrTail": stderr_tail,
+            "stderrTruncated": stderr_truncated,
+            "stdoutTail": stdout_tail,
+            "stdoutTruncated": stdout_truncated,
+            "command": command,
+        },
+        "next": next,
+    })))
 }
 
 fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>> {
@@ -2252,16 +2369,36 @@ fn run_rewind_where(p: WhereParams) -> Result<Value> {
     Ok(val)
 }
 
+/// Characters kept from a failure message in compact `rewind_ls` rows.
+const LS_FAILURE_CHARS: usize = 200;
+
 fn format_ls_runs(runs: &[RunRecord], verbose: bool) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(runs.len());
     for rec in runs {
-        let mut val = serde_json::to_value(rec)?;
-        if !verbose {
-            if let Some(obj) = val.as_object_mut() {
-                obj.remove("command");
-            }
+        if verbose {
+            out.push(serde_json::to_value(rec)?);
+            continue;
         }
-        out.push(val);
+        let failure = rec.failure.as_ref().map(|f| {
+            let line = format!("{}: {}", f.kind, f.message.replace('\n', " "));
+            if line.chars().count() > LS_FAILURE_CHARS {
+                let cut: String = line.chars().take(LS_FAILURE_CHARS).collect();
+                format!("{cut}…")
+            } else {
+                line
+            }
+        });
+        out.push(json!({
+            "runId": rec.run_id,
+            "runtime": rec.runtime,
+            "status": rec.status,
+            "strategy": rec.strategy,
+            "seed": rec.seed,
+            "steps": rec.steps,
+            "target": rec.target,
+            "startedAtUtc": rec.started_at_utc,
+            "failure": failure,
+        }));
     }
     Ok(out)
 }
@@ -2280,13 +2417,18 @@ fn run_rewind_ls(p: LsParams) -> Result<Value> {
         p.working_dir.as_deref().map(Path::new),
         status_filter,
         p.target.as_deref(),
-        p.limit,
+        0,
     )?;
-    let formatted = format_ls_runs(&res.runs, p.verbose)?;
+    let total = res.runs.len();
+    let shown = if p.limit == 0 { total } else { p.limit.min(total) };
+    let formatted = format_ls_runs(&res.runs[..shown], p.verbose)?;
 
     let mut payload = json!({
         "storeDir": res.primary_store_dir.to_string_lossy(),
         "count": formatted.len(),
+        "total": total,
+        "returned": formatted.len(),
+        "truncated": shown < total,
         "runs": formatted,
     });
     if res.searched_stores.len() > 1 {
@@ -4940,5 +5082,41 @@ echo '{{"ok":true}}'
         assert_eq!(out["count"], 0);
         let triage = TriageParams::definition();
         assert!(triage["inputSchema"]["properties"].get("seeds").is_none());
+    }
+
+    #[test]
+    fn ls_default_rows_are_compact_and_report_total_and_truncation() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join(".rewind-rt/runs"));
+        for id in ["aaaa0001", "aaaa0002", "aaaa0003"] {
+            let (_, run_dir) = store.allocate_run_dir(id).unwrap();
+            let mut rec = sample_record(id, RuntimeKind::Jvm, "pkg.FooTest#bar");
+            rec.failure.as_mut().unwrap().message = "x".repeat(500);
+            store.write_run_record(&run_dir, &rec).unwrap();
+        }
+        let wd = dir.path().to_string_lossy().into_owned();
+        let out = call_tool("rewind_ls", json!({"working_dir": wd, "limit": 2})).unwrap();
+        assert_eq!(out["total"], 3);
+        assert_eq!(out["returned"], 2);
+        assert_eq!(out["truncated"], true);
+        let row = out["runs"][0].as_object().unwrap();
+        let mut keys: Vec<&str> = row.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["failure", "runId", "runtime", "seed", "startedAtUtc", "status", "steps", "strategy", "target"]
+        );
+        let failure = row["failure"].as_str().unwrap();
+        assert!(failure.starts_with("assertion: xxx"), "{failure}");
+        assert_eq!(failure.chars().count(), LS_FAILURE_CHARS + 1);
+
+        let all = call_tool("rewind_ls", json!({"working_dir": wd, "limit": 0, "verbose": true})).unwrap();
+        assert_eq!(all["returned"], 3);
+        assert_eq!(all["truncated"], false);
+        assert!(all["runs"][0]["eventHash"].is_string());
+        assert!(all["runs"][0]["command"].is_array());
+        // timeout_s is published on every tool and consumed before dispatch.
+        call_tool("rewind_ls", json!({"working_dir": wd, "timeout_s": 5})).unwrap();
+        assert!(call_tool("rewind_ls", json!({"timeout_s": 0})).is_err());
     }
 }

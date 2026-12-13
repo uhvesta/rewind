@@ -1,4 +1,4 @@
-use crate::tools::{call_tool, tool_definitions, ToolDispatchError};
+use crate::tools::{execute_tool, prepare_call, tool_definitions, ToolDispatchError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -34,16 +34,33 @@ struct JsonRpcErrorResponse {
     error: JsonRpcErrorBody,
 }
 
-pub fn handle_line(line: &str) -> Option<String> {
+/// What the server loop must do with one input line.
+pub enum Incoming {
+    /// Answer immediately with this line.
+    Respond(String),
+    /// Nothing to answer (blank line or an ignored notification).
+    Nothing,
+    /// `notifications/cancelled` for this request id.
+    Cancel(Value),
+    /// A validated `tools/call`, to be executed under a deadline.
+    Call {
+        id: Value,
+        name: String,
+        args: Value,
+        timeout_s: u64,
+    },
+}
+
+pub fn classify(line: &str) -> Incoming {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return None;
+        return Incoming::Nothing;
     }
 
     let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
         Ok(r) => r,
         Err(e) => {
-            return Some(serialize_error(
+            return Incoming::Respond(serialize_error(
                 Value::Null,
                 -32700,
                 format!("Parse error: {e}"),
@@ -53,7 +70,7 @@ pub fn handle_line(line: &str) -> Option<String> {
 
     if req.jsonrpc.as_deref() != Some("2.0") {
         let id = req.id.unwrap_or(Value::Null);
-        return Some(serialize_error(
+        return Incoming::Respond(serialize_error(
             id,
             -32600,
             "Invalid Request: jsonrpc must be \"2.0\"".to_string(),
@@ -61,12 +78,14 @@ pub fn handle_line(line: &str) -> Option<String> {
     }
 
     let Some(id) = req.id else {
-        // Notification (e.g. `notifications/initialized`, `notifications/cancelled`): no response.
-        handle_notification(&req.method);
-        return None;
+        // Notifications get no response; a cancellation stops its in-flight call.
+        return match (req.method.as_str(), req.params.get("requestId")) {
+            ("notifications/cancelled", Some(rid)) => Incoming::Cancel(rid.clone()),
+            _ => Incoming::Nothing,
+        };
     };
 
-    let response = match req.method.as_str() {
+    Incoming::Respond(match req.method.as_str() {
         "initialize" => handle_initialize(id, &req.params),
         "ping" => serialize_success(id, json!({})),
         "tools/list" => serialize_success(
@@ -75,17 +94,119 @@ pub fn handle_line(line: &str) -> Option<String> {
                 "tools": tool_definitions()
             }),
         ),
-        "tools/call" => handle_tools_call(id, req.params),
+        "tools/call" => {
+            let call: ToolCallParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Incoming::Respond(serialize_error(
+                        id,
+                        -32602,
+                        format!("Invalid params: {e}"),
+                    ))
+                }
+            };
+            match prepare_call(&call.name, call.arguments) {
+                Ok((args, timeout_s)) => {
+                    return Incoming::Call {
+                        id,
+                        name: call.name,
+                        args,
+                        timeout_s,
+                    }
+                }
+                Err(e) => dispatch_error(id, e),
+            }
+        }
         other => serialize_error(id, -32601, format!("Method not found: {other}")),
-    };
-
-    Some(response)
+    })
 }
 
-fn handle_notification(method: &str) {
-    match method {
-        "notifications/initialized" | "notifications/cancelled" => {}
-        _ => {}
+/// Handle one line synchronously (tool calls run inline, without a deadline).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn handle_line(line: &str) -> Option<String> {
+    match classify(line) {
+        Incoming::Respond(s) => Some(s),
+        Incoming::Nothing | Incoming::Cancel(_) => None,
+        Incoming::Call { id, name, args, .. } => Some(execute_call(id, &name, args)),
+    }
+}
+
+/// Run a prepared call and render its JSON-RPC response.
+pub fn execute_call(id: Value, name: &str, args: Value) -> String {
+    match execute_tool(name, args) {
+        Ok(val) => {
+            let text = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+            serialize_success(
+                id,
+                json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }),
+            )
+        }
+        Err(e) => dispatch_error(id, e),
+    }
+}
+
+/// `isError` result whose text is a JSON object `{"error": {...}, "next": [...]}`.
+fn tool_error_result(id: Value, body: Value) -> String {
+    let text = serde_json::to_string(&body).unwrap_or_else(|_| body.to_string());
+    serialize_success(
+        id,
+        json!({
+            "content": [{"type": "text", "text": text}],
+            "isError": true
+        }),
+    )
+}
+
+/// Reply for a call the server stopped itself (deadline or cancellation)
+/// because its in-process work could not be interrupted in time.
+pub fn stopped_response(id: Value, kind: &str, timeout_s: u64) -> String {
+    let message = if kind == "timeout" {
+        format!("tool call exceeded its {timeout_s}s deadline; it could not be interrupted and was abandoned")
+    } else {
+        "tool call was cancelled; it could not be interrupted and was abandoned".to_string()
+    };
+    let next: Vec<&str> = if kind == "timeout" {
+        vec!["Raise `timeout_s` (or REWIND_MCP_TOOL_TIMEOUT_S), or narrow the call."]
+    } else {
+        vec![]
+    };
+    tool_error_result(
+        id,
+        json!({"error": {"kind": kind, "message": message}, "next": next}),
+    )
+}
+
+/// JSON-RPC error for an input line longer than the request cap.
+pub fn too_large_response(len: usize, cap: usize) -> String {
+    serialize_error(
+        Value::Null,
+        -32600,
+        format!(
+            "Invalid Request: request line of {len} bytes exceeds the {cap}-byte limit (REWIND_MCP_MAX_REQUEST_BYTES)"
+        ),
+    )
+}
+
+fn dispatch_error(id: Value, e: ToolDispatchError) -> String {
+    match e {
+        ToolDispatchError::UnknownTool(name) => {
+            serialize_error(id, -32602, format!("Unknown tool: {name}"))
+        }
+        ToolDispatchError::InvalidParams(msg) => {
+            serialize_error(id, -32602, format!("Invalid params: {msg}"))
+        }
+        ToolDispatchError::ExecutionError(msg) => {
+            // CLI failures already carry the structured body; anything else
+            // (an in-process failure) is wrapped as kind `tool_error`.
+            let body = match serde_json::from_str::<Value>(&msg) {
+                Ok(v) if v.get("error").map_or(false, Value::is_object) => v,
+                _ => json!({"error": {"kind": "tool_error", "message": msg}, "next": []}),
+            };
+            tool_error_result(id, body)
+        }
     }
 }
 
@@ -123,51 +244,6 @@ struct ToolCallParams {
     name: String,
     #[serde(default)]
     arguments: Value,
-}
-
-fn handle_tools_call(id: Value, params: Value) -> String {
-    let call: ToolCallParams = match serde_json::from_value(params) {
-        Ok(p) => p,
-        Err(e) => {
-            return serialize_error(id, -32602, format!("Invalid params: {e}"));
-        }
-    };
-
-    match call_tool(&call.name, call.arguments) {
-        Ok(val) => {
-            let text = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
-            serialize_success(
-                id,
-                json!({
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": text
-                        }
-                    ],
-                    "isError": false
-                }),
-            )
-        }
-        Err(ToolDispatchError::UnknownTool(name)) => {
-            serialize_error(id, -32602, format!("Unknown tool: {name}"))
-        }
-        Err(ToolDispatchError::InvalidParams(msg)) => {
-            serialize_error(id, -32602, format!("Invalid params: {msg}"))
-        }
-        Err(ToolDispatchError::ExecutionError(msg)) => serialize_success(
-            id,
-            json!({
-                "content": [
-                    {
-                        "type": "text",
-                        "text": msg
-                    }
-                ],
-                "isError": true
-            }),
-        ),
-    }
 }
 
 fn serialize_success(id: Value, result: Value) -> String {
