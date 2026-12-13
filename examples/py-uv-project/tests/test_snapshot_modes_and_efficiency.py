@@ -1154,11 +1154,15 @@ def test_fork_server_multi_seed_sweep_no_zombies_or_fd_leaks(tmp_path: Path) -> 
                         mode="check",
                         passFast=True,
                     ),
+                    # The 1 s REWIND_WALL_TIMEOUT_MS above is for the server process (which must
+                    # ignore it); each forked run gets a realistic wall clock so a loaded machine
+                    # does not kill a child mid-run (a 137 kill is correctly reported as an error).
+                    "env": {"REWIND_WALL_TIMEOUT_MS": "60000"},
                 }
             )
             assert resp["ok"] is True
             assert resp["mode"] == "fork"
-            assert resp["status"] == "pass"
+            assert resp["status"] == "pass", resp.get("failure")
             assert not (rdir / "events.jsonl").exists()
             child_pids.add(int(resp["pid"]))
 
