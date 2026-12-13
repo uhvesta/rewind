@@ -518,6 +518,9 @@ struct WorkUnit {
     module: String,
     label: String,
     priority: f64,
+    /// Specs of this unit already executed (a unit that stopped at a lead resumes here, so
+    /// one hit does not hide other variants, e.g. a locale failure behind a time-zone one).
+    skip: usize,
 }
 
 /// A planned unit, for `--plan-only` output.
@@ -639,6 +642,7 @@ fn build_units(
                     module: c.module.clone(),
                     label: c.class_name.clone(),
                     priority: score + bonus,
+                    skip: 0,
                 });
             }
         };
@@ -691,6 +695,7 @@ fn build_units(
                     module: module.clone(),
                     label: format!("module {module} ({} classes)", idxs.len()),
                     priority: 50.0,
+                    skip: 0,
                 });
             }
         }
@@ -1708,7 +1713,11 @@ pub fn run_hunt(
         let Some(unit) = queues.get_mut(&arm).and_then(Vec::pop) else {
             break;
         };
-        let mut specs = unit_specs(&unit, classes, &hunt.green, cfg);
+        let mut specs: Vec<ProbeSpec> = unit_specs(&unit, classes, &hunt.green, cfg)
+            .into_iter()
+            .skip(unit.skip)
+            .collect();
+        let remaining_specs = specs.len();
         if cfg.budget > 0 {
             specs.truncate(cfg.budget - execution.probe_executions);
         }
@@ -1744,6 +1753,14 @@ pub fn run_hunt(
             }
         }
         execution.probe_executions += ran;
+        // A unit that stopped at a lead resumes with its remaining specs (next in its arm's
+        // queue): other variants can expose other tests or categories. Order units are not
+        // resumed: their lead is followed up by the pair search in `investigate_order`.
+        if lead.is_some() && arm != ProbeArm::TuscanOrder && ran < remaining_specs {
+            let mut rest = unit.clone();
+            rest.skip += ran;
+            queues.entry(arm).or_default().push(rest);
+        }
         if unit.kind == UnitKind::OrderWithin
             && lead.is_none()
             && sequences.len() >= 2
@@ -2070,6 +2087,58 @@ mod tests {
         assert_eq!(r.candidates[0].category, Some(FlakeCategory::TimingMargin));
         assert!(r.unconfirmed.iter().all(|u| u.test_id != "p.Joins#work"));
         assert!(r.execution.probes["clock_deadline_margin"].invalid > 0);
+    }
+
+    /// Field regression (seeded corpus): the clock unit stopped at its first time-zone hit and
+    /// never ran the locale variants, so the locale-dependent tests of the same class were
+    /// missed. A unit that stopped at a lead now resumes with its remaining variants.
+    #[test]
+    fn unit_resumes_after_a_hit_so_locale_failure_behind_timezone_hit_is_found() {
+        let classes = vec![class(
+            "p.Env",
+            &["zone", "loc"],
+            RiskVector {
+                timers_clocks: 1,
+                ..RiskVector::default()
+            },
+        )];
+        let mut fake = Fake::new(
+            &classes,
+            Box::new(|s: &ProbeSpec, order: &[String], _: usize| {
+                let mut failed = Vec::new();
+                // Fails in every non-UTC zone, so the chunk holding Asia/Kolkata and tr_TR
+                // stops at Kolkata before reaching tr_TR.
+                if s.timezone.as_deref().is_some_and(|t| t != "UTC")
+                    && order.iter().any(|t| t == "p.Env#zone")
+                {
+                    failed.push("p.Env#zone".to_string());
+                }
+                if s.locale.as_deref() == Some("tr_TR") && order.iter().any(|t| t == "p.Env#loc") {
+                    failed.push("p.Env#loc".to_string());
+                }
+                if failed.is_empty() {
+                    FakeResult::Pass
+                } else {
+                    FakeResult::Fail(failed)
+                }
+            }),
+        );
+        let r = run_hunt(&classes, &cfg_with(&[ProbeArm::ClockDeadlineMargin]), &mut fake);
+        let found: Vec<(String, Option<FlakeCategory>)> = r
+            .candidates
+            .iter()
+            .map(|c| (c.test_id.clone(), c.category))
+            .collect();
+        assert!(
+            found.contains(&("p.Env#zone".to_string(), Some(FlakeCategory::TimezoneDependent))),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&("p.Env#loc".to_string(), Some(FlakeCategory::LocaleDependent))),
+            "{found:?} {:?}",
+            r.unconfirmed
+        );
+        assert_eq!(r.execution.probes["clock_deadline_margin"].hits, 2);
     }
 
     #[test]
