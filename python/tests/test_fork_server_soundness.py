@@ -3,7 +3,9 @@
 import io
 import json
 import os
+import random
 import signal
+import subprocess
 import sys
 from pathlib import Path
 
@@ -25,6 +27,15 @@ def test_exit3():
 
 def test_sigkill():
     os.kill(os.getpid(), signal.SIGKILL)
+
+def test_pollute():
+    import fork_marker_mod  # noqa: F401
+    os.environ["REWIND_F02_POLLUTED"] = "1"
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    random.seed(999)
+    print("TARGET-PRINT", flush=True)
+    os.write(1, b"RAW-STDOUT\\n")
+    assert sys.stdin.read() == ""
 """
 
 
@@ -57,6 +68,7 @@ def _assert_no_children() -> None:
 @pytest.fixture
 def proj(tmp_path):
     (tmp_path / "tgt_fork_soundness.py").write_text(TARGETS, encoding="utf-8")
+    (tmp_path / "fork_marker_mod.py").write_text("MARK = 1\n", encoding="utf-8")
     return tmp_path
 
 
@@ -150,3 +162,37 @@ def test_f01_published_pass_then_signal_death_is_an_error(proj, monkeypatch):
     msg = resp["failure"]["message"]
     assert "status='pass'" in msg and "SIGKILL" in msg
     assert json.loads((run_dir / ".worker_result.json").read_text(encoding="utf-8"))["status"] == "error"
+
+
+# F02: the server never executes a target inside its own process.
+
+
+def test_f02_no_fork_request_does_not_touch_server_state(proj):
+    env0, cwd0, rnd0 = dict(os.environ), os.getcwd(), random.getstate()
+    assert "fork_marker_mod" not in sys.modules
+    (resp,) = _serve(proj, [{"type": "run", "config": _cfg(proj, proj / "nofork", "test_pollute")}], allow_fork=False)
+    assert resp["mode"] == "subprocess_fallback"
+    assert resp["status"] == "pass", resp.get("failure")
+    assert resp["pid"] != os.getpid()
+    assert dict(os.environ) == env0
+    assert os.getcwd() == cwd0
+    assert "fork_marker_mod" not in sys.modules
+    assert random.getstate() == rnd0
+    log = (proj / "nofork" / "worker.stdout.log").read_text(encoding="utf-8")
+    assert "TARGET-PRINT" in log and "RAW-STDOUT" in log
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX pipes")
+def test_f02_target_cannot_touch_rpc_streams(proj):
+    req = {"type": "run", "config": _cfg(proj, proj / "streams", "test_pollute")}
+    proc = subprocess.run(
+        [sys.executable, "-m", "rewindpy.fork_server", "--no-fork", "--project-root", str(proj)],
+        input=json.dumps(req) + '\n{"op":"ping"}\n{"op":"shutdown"}\n',
+        capture_output=True, text=True, timeout=120, cwd=proj,
+    )
+    assert proc.returncode == 0, proc.stderr
+    run, pong, shutdown = map(json.loads, proc.stdout.splitlines())
+    assert run["status"] == "pass", run.get("failure")
+    assert pong["type"] == "pong" and shutdown["type"] == "shutdown"
+    log = (proj / "streams" / "worker.stdout.log").read_text(encoding="utf-8")
+    assert "TARGET-PRINT" in log and "RAW-STDOUT" in log

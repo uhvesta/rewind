@@ -537,53 +537,14 @@ def _execute_forked(
     return _build_run_response("fork", eff_cfg, pid, result_dict)
 
 
-def _execute_in_process(
-    cfg: WorkerConfig,
-    extra_env: dict[str, str],
-    *,
-    cfg_path: Path | None = None,
-) -> dict[str, Any]:
-    """Execute cfg in-process when os.fork is unavailable and no background threads exist."""
-    _orig.orig_os_makedirs(cfg.run_dir, exist_ok=True)
-    updates = dict(extra_env)
-    updates["PYTHONHASHSEED"] = str(python_hash_seed(cfg.seed))
-    saved_env: dict[str, str | None] = {k: os.environ.get(k) for k in updates}
-    for key, val in updates.items():
-        os.environ[key] = val
-
-    eff_cfg = _apply_extra_env_to_cfg(cfg, cfg_path, extra_env)
-    _orig.orig_random_inst.seed(eff_cfg.seed)
-    orig_stdout = sys.stdout
-    orig_stderr = sys.stderr
-    try:
-        with (
-            _orig.orig_builtins_open(eff_cfg.run_dir / "worker.stdout.log", "w", encoding="utf-8") as log_out,
-            _orig.orig_builtins_open(eff_cfg.run_dir / "worker.stderr.log", "w", encoding="utf-8") as log_err,
-        ):
-            sys.stdout = log_out
-            sys.stderr = log_err
-            try:
-                res = execute_worker_config(eff_cfg, write_result=True)
-            finally:
-                sys.stdout = orig_stdout
-                sys.stderr = orig_stderr
-    finally:
-        for key, prev in saved_env.items():
-            if prev is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = prev
-
-    return _build_run_response("in_process_fallback", eff_cfg, os.getpid(), res.to_dict())
-
-
 def _execute_subprocess(
     cfg_path: Path,
     cfg: WorkerConfig,
     extra_env: dict[str, str],
     default_root: Path,
 ) -> dict[str, Any]:
-    """Spawn a fresh python -m rewindpy.worker subprocess when background threads are active."""
+    """Run cfg in a fresh `python -m rewindpy.worker` (stdin /dev/null, stdout/stderr to run-dir logs,
+    own environment and cwd) whenever fork is unavailable, disallowed or unsafe."""
     _orig.orig_os_makedirs(cfg.run_dir, exist_ok=True)
     sub_env = dict(os.environ)
     sub_env.update(extra_env)
@@ -882,48 +843,47 @@ def _run_probe_fallback(
 ) -> dict[str, Any]:
     if _can_fork(allow_fork=allow_fork):
         return _execute_forked(p_cfg, extra_env, out_stream)
-    if _has_background_threads():
-        cfg_file = p_cfg.run_dir / ".worker_config.json"
-        _orig.orig_os_makedirs(p_cfg.run_dir, exist_ok=True)
-        payload: dict[str, Any] = {}
-        if base_cfg_path is not None and base_cfg_path.is_file():
-            try:
-                loaded = json.loads(base_cfg_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    payload = loaded
-            except Exception:
-                payload = {}
-        payload.update(
-            {
-                "runId": p_cfg.run_id,
-                "runDir": str(p_cfg.run_dir),
-                "mode": p_cfg.mode,
-                "strategy": p_cfg.strategy,
-                "seed": p_cfg.seed,
-                "depth": p_cfg.depth,
-                "maxSteps": p_cfg.max_steps,
-                "timeoutVirtualNs": p_cfg.timeout_virtual_ns,
-                "forkFromStep": p_cfg.fork_from_step,
-                "parentSchedulePath": str(p_cfg.parent_schedule_path) if p_cfg.parent_schedule_path else None,
-                "parentEventsPath": str(p_cfg.parent_events_path) if p_cfg.parent_events_path else None,
-                "target": p_cfg.target,
-                "targetKind": p_cfg.target_kind,
-                "preemptOn": p_cfg.preempt_on,
-                "debug": p_cfg.debug,
-                "unmanagedBlockMs": p_cfg.unmanaged_block_ms,
-                "projectRoot": str(p_cfg.project_root) if p_cfg.project_root else None,
-                "forcedStep": p_cfg.forced_step,
-                "forcedTid": p_cfg.forced_tid,
-                "turboPrefixUntilStep": p_cfg.turbo_prefix_until_step,
-                "targetBciSet": list(p_cfg.target_bci_set),
-                "useStacklets": p_cfg.use_stacklets,
-                "probeOutcomePath": str(p_cfg.probe_outcome_path) if p_cfg.probe_outcome_path else None,
-                "probeOutcomeSlot": p_cfg.probe_outcome_slot,
-            }
-        )
-        _write_worker_config_atomic(cfg_file, payload)
-        return _execute_subprocess(cfg_file, p_cfg, extra_env, resolved_root)
-    return _execute_in_process(p_cfg, extra_env)
+    # Without fork the probe always runs in a fresh exec, never inside the server process.
+    cfg_file = p_cfg.run_dir / ".worker_config.json"
+    _orig.orig_os_makedirs(p_cfg.run_dir, exist_ok=True)
+    payload: dict[str, Any] = {}
+    if base_cfg_path is not None and base_cfg_path.is_file():
+        try:
+            loaded = json.loads(base_cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                payload = loaded
+        except Exception:
+            payload = {}
+    payload.update(
+        {
+            "runId": p_cfg.run_id,
+            "runDir": str(p_cfg.run_dir),
+            "mode": p_cfg.mode,
+            "strategy": p_cfg.strategy,
+            "seed": p_cfg.seed,
+            "depth": p_cfg.depth,
+            "maxSteps": p_cfg.max_steps,
+            "timeoutVirtualNs": p_cfg.timeout_virtual_ns,
+            "forkFromStep": p_cfg.fork_from_step,
+            "parentSchedulePath": str(p_cfg.parent_schedule_path) if p_cfg.parent_schedule_path else None,
+            "parentEventsPath": str(p_cfg.parent_events_path) if p_cfg.parent_events_path else None,
+            "target": p_cfg.target,
+            "targetKind": p_cfg.target_kind,
+            "preemptOn": p_cfg.preempt_on,
+            "debug": p_cfg.debug,
+            "unmanagedBlockMs": p_cfg.unmanaged_block_ms,
+            "projectRoot": str(p_cfg.project_root) if p_cfg.project_root else None,
+            "forcedStep": p_cfg.forced_step,
+            "forcedTid": p_cfg.forced_tid,
+            "turboPrefixUntilStep": p_cfg.turbo_prefix_until_step,
+            "targetBciSet": list(p_cfg.target_bci_set),
+            "useStacklets": p_cfg.use_stacklets,
+            "probeOutcomePath": str(p_cfg.probe_outcome_path) if p_cfg.probe_outcome_path else None,
+            "probeOutcomeSlot": p_cfg.probe_outcome_slot,
+        }
+    )
+    _write_worker_config_atomic(cfg_file, payload)
+    return _execute_subprocess(cfg_file, p_cfg, extra_env, resolved_root)
 
 
 def _execute_checkpoint_mid_exec(
@@ -1507,10 +1467,9 @@ def serve(
             try:
                 if _can_fork(allow_fork=allow_fork):
                     resp = _execute_forked(cfg, extra_env, out_stream, cfg_path=cfg_path)
-                elif _has_background_threads():
-                    resp = _execute_subprocess(cfg_path, cfg, extra_env, resolved_root)
                 else:
-                    resp = _execute_in_process(cfg, extra_env, cfg_path=cfg_path)
+                    # Never run a target inside the server: fresh exec with isolated stdio, env and cwd.
+                    resp = _execute_subprocess(cfg_path, cfg, extra_env, resolved_root)
             except Exception as exc:
                 _write_json_line(
                     out_stream,
