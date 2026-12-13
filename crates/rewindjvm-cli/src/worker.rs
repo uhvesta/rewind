@@ -2,8 +2,10 @@ use anyhow::Result;
 use rewind_core::prng::SplitMix64;
 use rewind_core::runner::{RunRequest, WorkerAdapter, WorkerCommand};
 use rewind_core::schema::{DEFAULT_LOCALE, DEFAULT_TIMEZONE};
+use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Salt for deterministic classpath entry shuffling (`"REWINDCP"`).
 pub const CLASSPATH_SHUFFLE_SALT: u64 = 0x5245_5749_4E44_4350;
@@ -156,17 +158,62 @@ pub fn parse_java_major_version(version_str: &str) -> Option<u16> {
     Some(first)
 }
 
-fn read_jdk_release_major_version(java_exe: &Path) -> Option<u16> {
-    let release_path = java_exe.parent()?.parent()?.join("release");
-    let contents = std::fs::read_to_string(release_path).ok()?;
+/// Read `JAVA_VERSION=` (unquoted) directly from `<jdkHome>/release` without spawning `java`.
+pub fn read_jdk_release_version_string(java_exe: &Path) -> Option<String> {
+    let direct_release = java_exe
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|home| home.join("release"));
+    let contents = direct_release
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .or_else(|| {
+            let canon = std::fs::canonicalize(java_exe).ok()?;
+            let release = canon.parent()?.parent()?.join("release");
+            std::fs::read_to_string(release).ok()
+        })?;
     for line in contents.lines() {
         if let Some(val) = line.trim().strip_prefix("JAVA_VERSION=") {
-            if let Some(ver) = parse_java_major_version(val) {
-                return Some(ver);
+            let unquoted = val.trim().trim_matches('"').trim_matches('\'').trim();
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_string());
             }
         }
     }
     None
+}
+
+/// Detect the JDK version string by reading `<jdkHome>/release` first (0 subprocesses),
+/// falling back to `java -version` only when the `release` file is absent or lacks `JAVA_VERSION=`.
+pub fn detect_jdk_version_fast(java_exe: &Path) -> Option<String> {
+    if let Some(ver) = read_jdk_release_version_string(java_exe) {
+        return Some(ver);
+    }
+    let out = std::process::Command::new(java_exe)
+        .arg("-version")
+        .output()
+        .ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    for line in combined.lines() {
+        if let Some(start) = line.find('"') {
+            if let Some(end) = line[start + 1..].find('"') {
+                let ver = line[start + 1..start + 1 + end].trim();
+                if !ver.is_empty() {
+                    return Some(ver.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_jdk_release_major_version(java_exe: &Path) -> Option<u16> {
+    read_jdk_release_version_string(java_exe)
+        .as_deref()
+        .and_then(parse_java_major_version)
 }
 
 fn resolve_jdk_major_version(java_exe: &Path, req: &RunRequest) -> Option<u16> {
@@ -179,6 +226,199 @@ fn resolve_jdk_major_version(java_exe: &Path, req: &RunRequest) -> Option<u16> {
         }
     }
     read_jdk_release_major_version(java_exe)
+}
+
+fn mtime_nanos(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
+fn collect_dir_files_sorted(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            let path = entry.path();
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                files.push((rel, path));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+/// Compute a deterministic SHA-256 hex digest over classpath entries, using a process-global
+/// stat cache (`(canonical_or_raw_path, len, mtime_nanos)`) when all entries are regular files.
+pub fn stat_cached_classpath_sha256(cp_entries: &[PathBuf]) -> Result<String> {
+    const MAX_CACHE_ENTRIES: usize = 128;
+    static CP_HASH_CACHE: OnceLock<Mutex<HashMap<Vec<(PathBuf, u64, u128)>, String>>> =
+        OnceLock::new();
+
+    let mut all_regular_files = true;
+    let mut stat_key = Vec::with_capacity(cp_entries.len());
+    let mut resolved_entries = Vec::with_capacity(cp_entries.len());
+
+    for entry in cp_entries {
+        let canon = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.clone());
+        match std::fs::metadata(entry) {
+            Ok(meta) if meta.is_file() => {
+                stat_key.push((canon.clone(), meta.len(), mtime_nanos(&meta)));
+            }
+            _ => {
+                all_regular_files = false;
+            }
+        }
+        resolved_entries.push(canon);
+    }
+
+    if all_regular_files {
+        let cache = CP_HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(hit) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&stat_key)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+    }
+
+    let mut manifest = Vec::new();
+    for (idx, (entry, canon)) in cp_entries.iter().zip(resolved_entries.iter()).enumerate() {
+        manifest.extend_from_slice(&idx.to_le_bytes());
+        manifest.extend_from_slice(canon.to_string_lossy().as_bytes());
+        manifest.push(0);
+        if entry.is_file() {
+            let bytes = std::fs::read(entry)?;
+            let file_hash = rewind_core::hash::sha256_hex(&bytes);
+            manifest.extend_from_slice(b"file\0");
+            manifest.extend_from_slice(file_hash.as_bytes());
+            manifest.push(0);
+        } else if entry.is_dir() {
+            manifest.extend_from_slice(b"dir\0");
+            for (rel, full) in collect_dir_files_sorted(entry)? {
+                let bytes = std::fs::read(&full)?;
+                let file_hash = rewind_core::hash::sha256_hex(&bytes);
+                manifest.extend_from_slice(rel.as_bytes());
+                manifest.push(0);
+                manifest.extend_from_slice(file_hash.as_bytes());
+                manifest.push(0);
+            }
+        } else {
+            manifest.extend_from_slice(b"missing\0");
+        }
+    }
+
+    let digest = rewind_core::hash::sha256_hex(&manifest);
+
+    if all_regular_files {
+        let cache = CP_HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_CACHE_ENTRIES && !map.contains_key(&stat_key) {
+            if let Some(evict_key) = map.keys().next().cloned() {
+                map.remove(&evict_key);
+            }
+        }
+        map.insert(stat_key, digest.clone());
+    }
+
+    Ok(digest)
+}
+
+/// Resolve the appropriate JVM AOT/CDS cache flag for `cache_path` and `jdk_major`:
+/// `-XX:AOTCache=` on JDK 24+, `-XX:SharedArchiveFile=` on JDK 21..23, and `None` on older/unknown JDKs.
+pub fn resolve_aot_cache_flag(cache_path: &Path, jdk_major: Option<u16>) -> Option<String> {
+    if cache_path.as_os_str().is_empty() {
+        return None;
+    }
+    let display = cache_path.display().to_string();
+    if display.trim().is_empty() {
+        return None;
+    }
+    match jdk_major {
+        Some(v) if v >= 24 => Some(format!("-XX:AOTCache={display}")),
+        Some(v) if v >= 21 => Some(format!("-XX:SharedArchiveFile={display}")),
+        _ => None,
+    }
+}
+
+fn append_aot_or_cds_cache_arg(
+    args: &mut Vec<String>,
+    jvm_args: &[String],
+    jdk_major: Option<u16>,
+) {
+    if jvm_args
+        .iter()
+        .any(|a| a.starts_with("-XX:AOTCache=") || a.starts_with("-XX:SharedArchiveFile="))
+    {
+        return;
+    }
+    let cache_env = env::var("REWIND_AOT_CACHE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env::var("REWIND_CDS_ARCHIVE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(path) = cache_env {
+        if let Some(flag) = resolve_aot_cache_flag(Path::new(&path), jdk_major) {
+            args.push(flag);
+        }
+    }
+}
+
+fn has_user_tiered_flag(jvm_args: &[String]) -> bool {
+    jvm_args.iter().any(|arg| {
+        arg.starts_with("-XX:Tiered")
+            || arg.starts_with("-XX:+Tiered")
+            || arg.starts_with("-XX:-Tiered")
+    })
+}
+
+fn is_env_truthy(key: &str) -> bool {
+    env::var(key)
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+fn append_env_forwarded_agent_props(args: &mut Vec<String>, jvm_args: &[String]) {
+    for (env_key, prop_prefix) in [
+        ("REWIND_CLASS_SUMMARY_FILE", "-Drewind.classSummaryFile="),
+        ("REWIND_TARGET_BCI_SET", "-Drewind.targetBciSet="),
+        ("REWIND_JAR_CACHE_DIR", "-Drewind.jarCacheDir="),
+    ] {
+        if !jvm_args.iter().any(|a| a.starts_with(prop_prefix)) {
+            if let Ok(val) = env::var(env_key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    args.push(format!("{prop_prefix}{trimmed}"));
+                }
+            }
+        }
+    }
+    if !jvm_args
+        .iter()
+        .any(|a| a.starts_with("-Drewind.staticUndoLog="))
+        && is_env_truthy("REWIND_STATIC_UNDO_LOG")
+    {
+        args.push("-Drewind.staticUndoLog=true".to_string());
+    }
 }
 
 pub(crate) fn is_byte_buddy_agent_jar_name(name: &str) -> bool {
@@ -220,11 +460,10 @@ impl WorkerAdapter for JvmWorker {
             self.classpath.clone()
         };
 
+        let jdk_major = resolve_jdk_major_version(&self.java_exe, req);
         let mut args = Vec::new();
         args.push(format!("-javaagent:{}", self.agent_jar.display()));
-        if resolve_jdk_major_version(&self.java_exe, req).is_some_and(|v| v >= 21)
-            && !has_byte_buddy_agent_arg(&self.jvm_args)
-        {
+        if jdk_major.is_some_and(|v| v >= 21) && !has_byte_buddy_agent_arg(&self.jvm_args) {
             if let Some(bb_jar) = find_byte_buddy_agent_jar(&effective_cp) {
                 args.push(format!("-javaagent:{}", bb_jar.display()));
             }
@@ -244,14 +483,11 @@ impl WorkerAdapter for JvmWorker {
             };
             args.push(format!("-Drewind.granularity={gran}"));
         }
-        let has_tiered_flag = self.jvm_args.iter().any(|arg| {
-            arg.starts_with("-XX:Tiered")
-                || arg.starts_with("-XX:+Tiered")
-                || arg.starts_with("-XX:-Tiered")
-        });
-        if !has_tiered_flag {
+        append_env_forwarded_agent_props(&mut args, &self.jvm_args);
+        if !has_user_tiered_flag(&self.jvm_args) {
             args.push("-XX:TieredStopAtLevel=1".to_string());
         }
+        append_aot_or_cds_cache_arg(&mut args, &self.jvm_args, jdk_major);
         let has_gc_flag = self.jvm_args.iter().any(|arg| {
             ((arg.starts_with("-XX:+Use") || arg.starts_with("-XX:-Use")) && arg.ends_with("GC"))
                 || arg == "-Xincgc"
@@ -316,14 +552,22 @@ impl WorkerAdapter for JvmWorker {
     fn build_server_command(&self, req: &RunRequest) -> Result<Option<WorkerCommand>> {
         if req.perturbations.scrub_env
             || req.no_warm_pool
-            || env::var("REWIND_NO_WARM_POOL")
-                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+            || is_env_truthy("REWIND_DISABLE_WARM_JVM")
+            || is_env_truthy("REWIND_NO_WARM_POOL")
             || env::var("REWIND_WARM_POOL")
                 .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false"))
         {
             return Ok(None);
         }
         let mut cmd = self.build_command(req, Path::new(""), Path::new(""))?;
+        if !has_user_tiered_flag(&self.jvm_args) {
+            for arg in &mut cmd.args {
+                if arg == "-XX:TieredStopAtLevel=1" {
+                    *arg = "-XX:+TieredCompilation".to_string();
+                    break;
+                }
+            }
+        }
         cmd.args.push("--server".to_string());
         Ok(Some(cmd))
     }
@@ -515,7 +759,12 @@ mod tests {
     #[test]
     fn server_defaults_on_and_respects_opt_out() {
         let _lock = ENV_LOCK.lock().unwrap();
-        let _guard = EnvVarGuard::new(&["REWIND_NO_WARM_POOL", "REWIND_WARM_POOL"]);
+        let _guard = EnvVarGuard::new(&[
+            "REWIND_DISABLE_WARM_JVM",
+            "REWIND_NO_WARM_POOL",
+            "REWIND_WARM_POOL",
+        ]);
+        env::remove_var("REWIND_DISABLE_WARM_JVM");
         env::remove_var("REWIND_NO_WARM_POOL");
         env::remove_var("REWIND_WARM_POOL");
         let worker = sample_worker(vec![]);
@@ -713,5 +962,189 @@ mod tests {
             format!("-javaagent:{}", bb_jar.display())
         );
         let _ = std::fs::remove_dir_all(&fake_jdk);
+    }
+
+    #[test]
+    fn build_server_command_uses_tiered_compilation_and_respects_disable_warm_jvm() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&[
+            "REWIND_DISABLE_WARM_JVM",
+            "REWIND_NO_WARM_POOL",
+            "REWIND_WARM_POOL",
+        ]);
+        env::remove_var("REWIND_DISABLE_WARM_JVM");
+        env::remove_var("REWIND_NO_WARM_POOL");
+        env::remove_var("REWIND_WARM_POOL");
+
+        let req = sample_req();
+        let default_worker = sample_worker(vec![]);
+        let server_cmd = default_worker.build_server_command(&req).unwrap().unwrap();
+        assert!(server_cmd
+            .args
+            .contains(&"-XX:+TieredCompilation".to_string()));
+        assert!(!server_cmd
+            .args
+            .contains(&"-XX:TieredStopAtLevel=1".to_string()));
+        assert_eq!(server_cmd.args.last().unwrap(), "--server");
+
+        // User-supplied tiered flag must be preserved rather than replaced.
+        let custom_worker = sample_worker(vec!["-XX:TieredStopAtLevel=1"]);
+        let custom_cmd = custom_worker.build_server_command(&req).unwrap().unwrap();
+        assert!(custom_cmd
+            .args
+            .contains(&"-XX:TieredStopAtLevel=1".to_string()));
+        assert!(!custom_cmd
+            .args
+            .contains(&"-XX:+TieredCompilation".to_string()));
+
+        // REWIND_DISABLE_WARM_JVM disables warm pooling.
+        for val in ["1", "true", "TRUE"] {
+            env::set_var("REWIND_DISABLE_WARM_JVM", val);
+            assert!(default_worker.build_server_command(&req).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn detect_jdk_version_fast_reads_release_file_without_invoking_java() {
+        let dir = crate::agent::tests::TestTempDir::new("jdk-release-fast");
+        let java_exe = dir.path().join("bin").join("java");
+        std::fs::create_dir_all(java_exe.parent().unwrap()).unwrap();
+        // Write a failing stub script to prove java -version is NOT executed when release exists.
+        std::fs::write(&java_exe, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::write(
+            dir.path().join("release"),
+            "IMPLEMENTOR=\"Eclipse Adoptium\"\nJAVA_VERSION=\"21.0.5\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_jdk_release_version_string(&java_exe).as_deref(),
+            Some("21.0.5")
+        );
+        assert_eq!(
+            detect_jdk_version_fast(&java_exe).as_deref(),
+            Some("21.0.5")
+        );
+    }
+
+    #[test]
+    fn stat_cached_classpath_sha256_hits_cache_and_invalidates_on_change() {
+        let dir = crate::agent::tests::TestTempDir::new("stat-cp-sha");
+        let jar_a = dir.path().join("a.jar");
+        let jar_b = dir.path().join("b.jar");
+        std::fs::write(&jar_a, b"PK\x03\x04jar-a-v1").unwrap();
+        std::fs::write(&jar_b, b"PK\x03\x04jar-b-v1").unwrap();
+
+        let cp = vec![jar_a.clone(), jar_b.clone()];
+        let h1 = stat_cached_classpath_sha256(&cp).unwrap();
+        let h2 = stat_cached_classpath_sha256(&cp).unwrap();
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
+
+        // Mutating a JAR's content/length invalidates the stat key and changes the hash.
+        std::fs::write(&jar_a, b"PK\x03\x04jar-a-v2-updated-content").unwrap();
+        let h3 = stat_cached_classpath_sha256(&cp).unwrap();
+        assert_ne!(h1, h3);
+
+        // Directory entries also hash deterministically and reflect child changes.
+        let classes_dir = dir.path().join("classes");
+        std::fs::create_dir_all(classes_dir.join("pkg")).unwrap();
+        let cls = classes_dir.join("pkg").join("Foo.class");
+        std::fs::write(&cls, b"\xCA\xFE\xBA\xBEv1").unwrap();
+        let cp_with_dir = vec![classes_dir.clone(), jar_b];
+        let d1 = stat_cached_classpath_sha256(&cp_with_dir).unwrap();
+        let d2 = stat_cached_classpath_sha256(&cp_with_dir).unwrap();
+        assert_eq!(d1, d2);
+        std::fs::write(&cls, b"\xCA\xFE\xBA\xBEv2-modified").unwrap();
+        let d3 = stat_cached_classpath_sha256(&cp_with_dir).unwrap();
+        assert_ne!(d1, d3);
+    }
+
+    #[test]
+    fn resolve_aot_cache_flag_matches_jdk_major_version() {
+        let cache = Path::new("/tmp/app.aot");
+        assert_eq!(
+            resolve_aot_cache_flag(cache, Some(24)).as_deref(),
+            Some("-XX:AOTCache=/tmp/app.aot")
+        );
+        assert_eq!(
+            resolve_aot_cache_flag(cache, Some(25)).as_deref(),
+            Some("-XX:AOTCache=/tmp/app.aot")
+        );
+        assert_eq!(
+            resolve_aot_cache_flag(cache, Some(21)).as_deref(),
+            Some("-XX:SharedArchiveFile=/tmp/app.aot")
+        );
+        assert_eq!(resolve_aot_cache_flag(cache, Some(17)), None);
+        assert_eq!(resolve_aot_cache_flag(cache, None), None);
+    }
+
+    #[test]
+    fn build_command_forwards_wave2b_env_props_and_respects_overrides() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&[
+            "REWIND_CLASS_SUMMARY_FILE",
+            "REWIND_TARGET_BCI_SET",
+            "REWIND_STATIC_UNDO_LOG",
+            "REWIND_JAR_CACHE_DIR",
+            "REWIND_AOT_CACHE",
+            "REWIND_CDS_ARCHIVE",
+        ]);
+        env::set_var("REWIND_CLASS_SUMMARY_FILE", "/tmp/summaries.bin");
+        env::set_var("REWIND_TARGET_BCI_SET", "Foo#bar:12,18");
+        env::set_var("REWIND_STATIC_UNDO_LOG", "1");
+        env::set_var("REWIND_JAR_CACHE_DIR", "/tmp/jar-cache");
+        env::set_var("REWIND_AOT_CACHE", "/tmp/app.aot");
+        env::remove_var("REWIND_CDS_ARCHIVE");
+
+        let mut req24 = sample_req();
+        req24.runtime_version = "24.0.1".to_string();
+
+        let worker = sample_worker(vec![]);
+        let cmd = worker
+            .build_command(&req24, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert!(cmd
+            .args
+            .contains(&"-Drewind.classSummaryFile=/tmp/summaries.bin".to_string()));
+        assert!(cmd
+            .args
+            .contains(&"-Drewind.targetBciSet=Foo#bar:12,18".to_string()));
+        assert!(cmd
+            .args
+            .contains(&"-Drewind.staticUndoLog=true".to_string()));
+        assert!(cmd
+            .args
+            .contains(&"-Drewind.jarCacheDir=/tmp/jar-cache".to_string()));
+        assert!(cmd
+            .args
+            .contains(&"-XX:AOTCache=/tmp/app.aot".to_string()));
+
+        // Existing jvm_args must not be duplicated or overridden.
+        let override_worker = sample_worker(vec![
+            "-Drewind.classSummaryFile=/custom/sum.bin",
+            "-Drewind.targetBciSet=Custom#m:1",
+            "-Drewind.staticUndoLog=false",
+            "-Drewind.jarCacheDir=/custom/cache",
+            "-XX:AOTCache=/custom/app.aot",
+        ]);
+        let override_cmd = override_worker
+            .build_command(&req24, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert!(!override_cmd
+            .args
+            .contains(&"-Drewind.classSummaryFile=/tmp/summaries.bin".to_string()));
+        assert!(!override_cmd
+            .args
+            .contains(&"-Drewind.targetBciSet=Foo#bar:12,18".to_string()));
+        assert!(!override_cmd
+            .args
+            .contains(&"-Drewind.staticUndoLog=true".to_string()));
+        assert!(!override_cmd
+            .args
+            .contains(&"-Drewind.jarCacheDir=/tmp/jar-cache".to_string()));
+        assert!(!override_cmd
+            .args
+            .contains(&"-XX:AOTCache=/tmp/app.aot".to_string()));
     }
 }

@@ -319,7 +319,7 @@
   "moduleExtensions": {
     "//bazel/gradle:gradle_dist.bzl%gradle_dist": {
       "general": {
-        "bzlTransitiveDigest": "osKvJ1lAMBvaiDHpwgQ3J0RY77bCy6QBONjMdAIYIuo=",
+        "bzlTransitiveDigest": "Qcs5aaPxVOqDO5r2R/Zx3YIkb/v2tJpacnWjMtnuiqU=",
         "usagesDigest": "hdeAvRZK7GiPIXNpRFPihK0Qfet1HILooC7CUhq60+w=",
         "recordedInputs": [],
         "generatedRepoSpecs": {

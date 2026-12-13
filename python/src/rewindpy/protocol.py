@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import mmap
 import os
 import re
 import struct
@@ -20,7 +21,7 @@ SCHEDULE_HEADER_FMT = "<4sHHQ"
 SCHEDULE_HEADER_SIZE = struct.calcsize(SCHEDULE_HEADER_FMT)
 SUPPORTED_CLI_PROTOCOL_VERSION = 1
 
-VALID_STRATEGIES = ("pct", "pct-sync", "wakeup", "random", "conflict", "starve", "exhaustive", "guided")
+VALID_STRATEGIES = ("pct", "pct-sync", "wakeup", "random", "conflict", "starve", "exhaustive", "guided", "surgical")
 VALID_PREEMPT_ON = ("shared-op", "line", "instruction")
 
 
@@ -404,6 +405,10 @@ class WorkerConfig:
     turbo_prefix_until_step: int = 0
     snapshot_keypoint_step: int | None = None
     snapshot_control_pipe: str | None = None
+    target_bci_set: list[str] = field(default_factory=list)
+    use_stacklets: bool = False
+    probe_outcome_path: Path | None = None
+    probe_outcome_slot: int = 0
 
 
 def normalize_preempt_on(raw: Any) -> str:
@@ -541,7 +546,10 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
             f"conflictSites must be a list of strings, got {type(raw_conflict_sites).__name__}"
         )
 
-    raw_strategy = raw.get("strategy", "pct")
+    raw_strategy = raw.get("strategy")
+    if raw_strategy is None:
+        env_strategy = os.environ.get("REWIND_STRATEGY", "").strip().lower()
+        raw_strategy = "surgical" if env_strategy == "surgical" else "pct"
     strategy = str(raw_strategy).strip().lower() if raw_strategy is not None else "pct"
     if not strategy:
         strategy = "pct"
@@ -599,6 +607,45 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
     snapshot_control_pipe = str(raw_pipe).strip() if raw_pipe is not None else None
     if not snapshot_control_pipe:
         snapshot_control_pipe = None
+
+    raw_bci_set = raw.get("targetBciSet")
+    if raw_bci_set is None:
+        raw_bci_set = os.environ.get("REWIND_TARGET_BCI_SET")
+    if raw_bci_set is None:
+        target_bci_set: list[str] = []
+    elif isinstance(raw_bci_set, str):
+        target_bci_set = [part.strip() for part in raw_bci_set.split(",") if part.strip()]
+    elif isinstance(raw_bci_set, list):
+        target_bci_set = [str(part).strip() for part in raw_bci_set if str(part).strip()]
+    else:
+        raise ValueError(
+            f"targetBciSet must be a list of strings or comma-separated string, got {type(raw_bci_set).__name__}"
+        )
+
+    raw_use_stacklets = raw.get("useStacklets")
+    if raw_use_stacklets is None:
+        env_stacklets = os.environ.get("REWIND_USE_STACKLETS", "").strip().lower()
+        use_stacklets = env_stacklets in ("1", "true", "yes")
+    elif isinstance(raw_use_stacklets, str):
+        use_stacklets = raw_use_stacklets.strip().lower() in ("1", "true", "yes")
+    else:
+        use_stacklets = bool(raw_use_stacklets)
+
+    raw_po_path = raw.get("probeOutcomePath")
+    if raw_po_path is None:
+        raw_po_path = os.environ.get("REWIND_PROBE_OUTCOME_PATH")
+    probe_outcome_str = str(raw_po_path).strip() if raw_po_path is not None else ""
+    probe_outcome_path = Path(probe_outcome_str) if probe_outcome_str else None
+
+    raw_po_slot = raw.get("probeOutcomeSlot")
+    if raw_po_slot is None or (isinstance(raw_po_slot, str) and not raw_po_slot.strip()):
+        probe_outcome_slot = 0
+    elif isinstance(raw_po_slot, bool):
+        raise ValueError("probeOutcomeSlot must be >= 0")
+    else:
+        probe_outcome_slot = int(raw_po_slot)
+        if probe_outcome_slot < 0:
+            raise ValueError("probeOutcomeSlot must be >= 0")
 
     return WorkerConfig(
         run_id=str(raw["runId"]),
@@ -670,6 +717,10 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         turbo_prefix_until_step=turbo_prefix_until_step,
         snapshot_keypoint_step=snapshot_keypoint_step,
         snapshot_control_pipe=snapshot_control_pipe,
+        target_bci_set=target_bci_set,
+        use_stacklets=use_stacklets,
+        probe_outcome_path=probe_outcome_path,
+        probe_outcome_slot=probe_outcome_slot,
     )
 
 
@@ -824,3 +875,191 @@ def write_worker_result(path: str | Path, result: WorkerResult) -> None:
     tmp = out.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(result.to_dict(), indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, out)
+
+
+PROBE_OUTCOME_MAGIC = b"RWPO0001"
+PROBE_OUTCOME_SIZE = 96
+PROBE_OUTCOME_FILENAME = ".probe_outcome.bin"
+PROBE_OUTCOME_STRUCT = struct.Struct("<8sB3xiQQQI4x32sq8x")
+
+_PROBE_CODE_TO_STATUS: dict[int, str] = {
+    0: "pass",
+    1: "fail",
+    2: "deadlock",
+    3: "timeout",
+    4: "divergence",
+    5: "unmanaged_error",
+    6: "error",
+    7: "harness_error",
+}
+_PROBE_STATUS_TO_CODE: dict[str, int] = {v: k for k, v in _PROBE_CODE_TO_STATUS.items()}
+
+PROBE_FLAG_REPLAYABLE = 1 << 0
+PROBE_FLAG_HAD_UNMANAGED = 1 << 1
+PROBE_FLAG_TARGET_REACHED_KNOWN = 1 << 2
+PROBE_FLAG_TARGET_REACHED_VALUE = 1 << 3
+PROBE_FLAG_HAS_JSON_FALLBACK = 1 << 4
+PROBE_FLAG_HAD_EXTERNAL_IO = 1 << 5
+
+
+@dataclass(slots=True)
+class ProbeOutcome:
+    """Fixed 96-byte binary outcome record matching crates/rewindpy-cli/src/worker.rs."""
+
+    status: str
+    exit_code: int
+    steps: int
+    virtual_time_ns: int
+    event_count: int
+    flags: int
+    event_hash_bytes: bytes
+    deciding_step: int = -1
+
+    def pack(self) -> bytes:
+        code = _PROBE_STATUS_TO_CODE.get(self.status)
+        if code is None:
+            raise ValueError(f"Unsupported ProbeOutcome status {self.status!r}")
+        hash_bytes = bytes(self.event_hash_bytes)
+        if len(hash_bytes) != 32:
+            raise ValueError(f"event_hash_bytes must be 32 bytes, got {len(hash_bytes)}")
+        return PROBE_OUTCOME_STRUCT.pack(
+            PROBE_OUTCOME_MAGIC,
+            code,
+            int(self.exit_code),
+            int(self.steps),
+            int(self.virtual_time_ns),
+            int(self.event_count),
+            int(self.flags) & 0xFFFFFFFF,
+            hash_bytes,
+            int(self.deciding_step),
+        )
+
+    @classmethod
+    def unpack(cls, data: bytes | bytearray | memoryview) -> ProbeOutcome:
+        if len(data) < PROBE_OUTCOME_SIZE:
+            raise ValueError(f"ProbeOutcome buffer too short: {len(data)} < {PROBE_OUTCOME_SIZE}")
+        (
+            magic,
+            status_code,
+            exit_code,
+            steps,
+            virtual_time_ns,
+            event_count,
+            flags,
+            event_hash_bytes,
+            deciding_step,
+        ) = PROBE_OUTCOME_STRUCT.unpack_from(data, 0)
+        if magic != PROBE_OUTCOME_MAGIC:
+            raise ValueError(f"Invalid ProbeOutcome magic: {magic!r}")
+        status = _PROBE_CODE_TO_STATUS.get(status_code)
+        if status is None:
+            raise ValueError(f"Invalid ProbeOutcome status code: {status_code}")
+        return cls(
+            status=status,
+            exit_code=exit_code,
+            steps=steps,
+            virtual_time_ns=virtual_time_ns,
+            event_count=event_count,
+            flags=flags,
+            event_hash_bytes=event_hash_bytes,
+            deciding_step=deciding_step,
+        )
+
+    def event_hash_str(self) -> str:
+        return "sha256:" + self.event_hash_bytes.hex()
+
+    @classmethod
+    def from_worker_result(
+        cls,
+        res: WorkerResult,
+        *,
+        deciding_step: int = -1,
+        has_json_fallback: bool = True,
+    ) -> ProbeOutcome:
+        hash_bytes = b"\x00" * 32
+        raw_hash = res.event_hash or ""
+        if isinstance(raw_hash, str) and raw_hash.startswith("sha256:"):
+            hex_part = raw_hash[7:]
+            if len(hex_part) == 64:
+                try:
+                    hash_bytes = bytes.fromhex(hex_part)
+                except ValueError:
+                    hash_bytes = b"\x00" * 32
+        flags = 0
+        if res.replayable:
+            flags |= PROBE_FLAG_REPLAYABLE
+        if res.had_unmanaged:
+            flags |= PROBE_FLAG_HAD_UNMANAGED
+        if res.target_reached is not None:
+            flags |= PROBE_FLAG_TARGET_REACHED_KNOWN
+            if res.target_reached:
+                flags |= PROBE_FLAG_TARGET_REACHED_VALUE
+        if has_json_fallback:
+            flags |= PROBE_FLAG_HAS_JSON_FALLBACK
+        status = res.status if res.status in _PROBE_STATUS_TO_CODE else "error"
+        return cls(
+            status=status,
+            exit_code=res.exit_code,
+            steps=res.steps,
+            virtual_time_ns=res.virtual_time_ns,
+            event_count=res.event_count,
+            flags=flags,
+            event_hash_bytes=hash_bytes,
+            deciding_step=deciding_step,
+        )
+
+    def to_worker_result(self) -> WorkerResult:
+        replayable = bool(self.flags & PROBE_FLAG_REPLAYABLE)
+        had_unmanaged = bool(self.flags & PROBE_FLAG_HAD_UNMANAGED)
+        target_reached: bool | None = None
+        if self.flags & PROBE_FLAG_TARGET_REACHED_KNOWN:
+            target_reached = bool(self.flags & PROBE_FLAG_TARGET_REACHED_VALUE)
+        return WorkerResult(
+            status=self.status,
+            exit_code=self.exit_code,
+            steps=self.steps,
+            virtual_time_ns=self.virtual_time_ns,
+            event_count=self.event_count,
+            event_hash=self.event_hash_str(),
+            had_unmanaged=had_unmanaged,
+            replayable=replayable,
+            target_reached=target_reached,
+        )
+
+
+def write_probe_outcome(path: str | Path, outcome: ProbeOutcome, *, slot_index: int = 0) -> None:
+    """Write a 96-byte ProbeOutcome record at slot_index via mmap."""
+    if slot_index < 0:
+        raise ValueError(f"slot_index must be >= 0, got {slot_index}")
+    out = Path(path)
+    _orig.orig_os_makedirs(out.parent, exist_ok=True)
+    payload = outcome.pack()
+    offset = slot_index * PROBE_OUTCOME_SIZE
+    needed_size = offset + PROBE_OUTCOME_SIZE
+    fd = _orig.orig_os_open(str(out), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        cur_size = _orig.orig_os_fstat(fd).st_size
+        if cur_size < needed_size:
+            os.ftruncate(fd, needed_size)
+        with mmap.mmap(fd, needed_size, access=mmap.ACCESS_WRITE) as mm:
+            mm[offset:needed_size] = payload
+            mm.flush()
+    finally:
+        os.close(fd)
+
+
+def read_probe_outcome(path: str | Path, *, slot_index: int = 0) -> ProbeOutcome:
+    """Read and unpack a 96-byte ProbeOutcome record at slot_index via mmap."""
+    if slot_index < 0:
+        raise ValueError(f"slot_index must be >= 0, got {slot_index}")
+    offset = slot_index * PROBE_OUTCOME_SIZE
+    needed_size = offset + PROBE_OUTCOME_SIZE
+    fd = _orig.orig_os_open(os.fspath(path), os.O_RDONLY)
+    try:
+        cur_size = _orig.orig_os_fstat(fd).st_size
+        if cur_size < needed_size:
+            raise ValueError(f"ProbeOutcome file {path} too small ({cur_size} < {needed_size})")
+        with mmap.mmap(fd, needed_size, access=mmap.ACCESS_READ) as mm:
+            return ProbeOutcome.unpack(mm[offset:needed_size])
+    finally:
+        os.close(fd)

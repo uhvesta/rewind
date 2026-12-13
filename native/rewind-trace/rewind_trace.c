@@ -1,0 +1,745 @@
+#if defined(__linux__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#elif defined(__APPLE__)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#endif
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
+
+#include "rewind_trace_ring.h"
+
+#define REWIND_DEDUP_SIZE 16384u
+#define REWIND_DEDUP_MASK (REWIND_DEDUP_SIZE - 1u)
+#define REWIND_DEDUP_MAX_PROBES 8u
+#define REWIND_MAX_EVENT_SLOTS 24u
+
+static _Thread_local int t_in_hook = 0;
+
+static _Atomic uint64_t g_dedup_table[REWIND_DEDUP_SIZE];
+static _Atomic uint32_t g_cached_pid = 0;
+
+static atomic_flag g_init_lock = ATOMIC_FLAG_INIT;
+static _Atomic int g_init_state = 0;
+static pthread_once_t g_atfork_once = PTHREAD_ONCE_INIT;
+
+static RewindTraceRingHeader *g_shm_ring = NULL;
+static uint32_t g_shm_slot_mask = 0;
+
+static int g_trace_fd = -1;
+static _Atomic uint64_t g_file_seq = 0;
+
+#if defined(__linux__)
+
+typedef int (*rewind_real_open_t)(const char *, int, ...);
+typedef int (*rewind_real_openat_t)(int, const char *, int, ...);
+typedef FILE *(*rewind_real_fopen_t)(const char *, const char *);
+typedef int (*rewind_real_stat_t)(const char *, struct stat *);
+typedef int (*rewind_real_lstat_t)(const char *, struct stat *);
+typedef int (*rewind_real_execve_t)(const char *, char *const[], char *const[]);
+typedef int (*rewind_real_posix_spawn_t)(pid_t *, const char *,
+                                         const posix_spawn_file_actions_t *,
+                                         const posix_spawnattr_t *,
+                                         char *const[], char *const[]);
+typedef int (*rewind_real_rename_t)(const char *, const char *);
+typedef int (*rewind_real_renameat_t)(int, const char *, int, const char *);
+
+#define REWIND_DEFINE_RESOLVER(fn_type, name, sym)                            \
+    static fn_type resolve_real_##name(void) {                                \
+        static _Atomic(fn_type) cached = NULL;                                \
+        fn_type fn = atomic_load_explicit(&cached, memory_order_acquire);     \
+        if (fn == NULL) {                                                     \
+            fn = (fn_type)dlsym(RTLD_NEXT, sym);                              \
+            if (fn != NULL) {                                                 \
+                atomic_store_explicit(&cached, fn, memory_order_release);     \
+            }                                                                 \
+        }                                                                     \
+        return fn;                                                            \
+    }
+
+REWIND_DEFINE_RESOLVER(rewind_real_open_t, open, "open")
+REWIND_DEFINE_RESOLVER(rewind_real_openat_t, openat, "openat")
+REWIND_DEFINE_RESOLVER(rewind_real_fopen_t, fopen, "fopen")
+REWIND_DEFINE_RESOLVER(rewind_real_stat_t, stat, "stat")
+REWIND_DEFINE_RESOLVER(rewind_real_lstat_t, lstat, "lstat")
+REWIND_DEFINE_RESOLVER(rewind_real_execve_t, execve, "execve")
+REWIND_DEFINE_RESOLVER(rewind_real_posix_spawn_t, posix_spawn, "posix_spawn")
+REWIND_DEFINE_RESOLVER(rewind_real_rename_t, rename, "rename")
+REWIND_DEFINE_RESOLVER(rewind_real_renameat_t, renameat, "renameat")
+
+static int rewind_raw_open(const char *path, int oflag, mode_t mode) {
+    rewind_real_open_t real_fn = resolve_real_open();
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (oflag & O_CREAT) {
+        return real_fn(path, oflag, mode);
+    }
+    return real_fn(path, oflag, 0);
+}
+
+static int rewind_raw_stat(const char *path, struct stat *buf) {
+    rewind_real_stat_t real_fn = resolve_real_stat();
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return real_fn(path, buf);
+}
+
+#elif defined(__APPLE__)
+
+static int rewind_raw_open(const char *path, int oflag, mode_t mode) {
+    if (oflag & O_CREAT) {
+        return open(path, oflag, mode);
+    }
+    return open(path, oflag);
+}
+
+static int rewind_raw_stat(const char *path, struct stat *buf) {
+    return stat(path, buf);
+}
+
+#endif
+
+static inline uint32_t rewind_get_pid(void) {
+    uint32_t pid = atomic_load_explicit(&g_cached_pid, memory_order_relaxed);
+    if (pid == 0u) {
+        pid = (uint32_t)getpid();
+        atomic_store_explicit(&g_cached_pid, pid, memory_order_relaxed);
+    }
+    return pid;
+}
+
+static uint64_t rewind_fnv1a_path(uint8_t opcode, const char *path, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    h ^= (uint64_t)opcode;
+    h *= 1099511628211ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)(uint8_t)path[i];
+        h *= 1099511628211ULL;
+    }
+    return h == 0u ? 1ULL : h;
+}
+
+static bool rewind_dedup_seen(uint8_t opcode, const char *path, size_t len) {
+    uint64_t h = rewind_fnv1a_path(opcode, path, len);
+    uint32_t base = (uint32_t)(h & REWIND_DEDUP_MASK);
+
+    for (uint32_t i = 0; i < REWIND_DEDUP_MAX_PROBES; i++) {
+        uint32_t idx = (base + i) & REWIND_DEDUP_MASK;
+        uint64_t cur = atomic_load_explicit(&g_dedup_table[idx], memory_order_relaxed);
+        if (cur == h) {
+            return true;
+        }
+        if (cur == 0u) {
+            uint64_t expected = 0u;
+            if (atomic_compare_exchange_strong_explicit(
+                    &g_dedup_table[idx], &expected, h, memory_order_relaxed,
+                    memory_order_relaxed)) {
+                return false;
+            }
+            if (expected == h) {
+                return true;
+            }
+        }
+    }
+
+    atomic_store_explicit(&g_dedup_table[base], h, memory_order_relaxed);
+    return false;
+}
+
+static void rewind_lock_init(void) {
+    while (atomic_flag_test_and_set_explicit(&g_init_lock, memory_order_acquire)) {
+    }
+}
+
+static void rewind_unlock_init(void) {
+    atomic_flag_clear_explicit(&g_init_lock, memory_order_release);
+}
+
+static void rewind_atfork_prepare(void) {
+    rewind_lock_init();
+}
+
+static void rewind_atfork_parent(void) {
+    rewind_unlock_init();
+}
+
+static void rewind_atfork_child(void) {
+    atomic_store_explicit(&g_cached_pid, 0u, memory_order_relaxed);
+    for (uint32_t i = 0; i < REWIND_DEDUP_SIZE; i++) {
+        atomic_store_explicit(&g_dedup_table[i], 0u, memory_order_relaxed);
+    }
+    if (g_trace_fd >= 0) {
+        close(g_trace_fd);
+        g_trace_fd = -1;
+    }
+    if (g_shm_ring == NULL) {
+        atomic_store_explicit(&g_file_seq, 0u, memory_order_relaxed);
+        atomic_store_explicit(&g_init_state, 0, memory_order_release);
+    }
+    rewind_unlock_init();
+}
+
+static void rewind_register_atfork(void) {
+    pthread_atfork(rewind_atfork_prepare, rewind_atfork_parent, rewind_atfork_child);
+}
+
+static uint32_t rewind_parse_slot_count(void) {
+    const char *env = getenv(REWIND_TRACE_ENV_SLOTS);
+    if (env == NULL || env[0] == '\0') {
+        return REWIND_TRACE_DEFAULT_SLOTS;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long val = strtoul(env, &end, 10);
+    if (errno != 0 || end == env || *end != '\0') {
+        return REWIND_TRACE_DEFAULT_SLOTS;
+    }
+    if (val < 64ul || val > (1ul << 24) || (val & (val - 1ul)) != 0ul) {
+        return REWIND_TRACE_DEFAULT_SLOTS;
+    }
+    return (uint32_t)val;
+}
+
+static bool rewind_init_shm(void) {
+    const char *shm_name = getenv(REWIND_TRACE_ENV_SHM);
+    if (shm_name == NULL || shm_name[0] == '\0') {
+        return false;
+    }
+
+    int fd = shm_open(shm_name, O_RDWR | O_CREAT, 0600);
+    if (fd < 0) {
+        return false;
+    }
+
+    uint32_t slot_count = rewind_parse_slot_count();
+    size_t expected_size = rewind_trace_ring_byte_size(slot_count);
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return false;
+    }
+    size_t map_size = expected_size;
+    if (st.st_size < (off_t)expected_size) {
+        if (ftruncate(fd, (off_t)expected_size) != 0) {
+            close(fd);
+            return false;
+        }
+    } else {
+        map_size = (size_t)st.st_size;
+    }
+
+    void *addr = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (addr == MAP_FAILED) {
+        return false;
+    }
+
+    RewindTraceRingHeader *hdr = (RewindTraceRingHeader *)addr;
+    if (memcmp(hdr->magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN) != 0) {
+        hdr->version = REWIND_TRACE_VERSION;
+        hdr->slot_size = REWIND_TRACE_SLOT_SIZE;
+        hdr->slot_count = slot_count;
+        hdr->flags = 0u;
+        atomic_store_explicit(&hdr->head, 0u, memory_order_relaxed);
+        atomic_store_explicit(&hdr->dropped, 0u, memory_order_relaxed);
+        atomic_store_explicit(&hdr->written, 0u, memory_order_relaxed);
+        memset(hdr->reserved, 0, sizeof(hdr->reserved));
+        atomic_thread_fence(memory_order_release);
+        memcpy(hdr->magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN);
+        atomic_thread_fence(memory_order_release);
+    }
+
+    uint32_t active_slots = hdr->slot_count;
+    if (active_slots < 64u || (active_slots & (active_slots - 1u)) != 0u ||
+        rewind_trace_ring_byte_size(active_slots) > map_size) {
+        active_slots = slot_count;
+    }
+
+    g_shm_ring = hdr;
+    g_shm_slot_mask = active_slots - 1u;
+    return true;
+}
+
+static void rewind_write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, p + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        off += (size_t)n;
+    }
+}
+
+static bool rewind_init_file(void) {
+    const char *file_env = getenv(REWIND_TRACE_ENV_FILE);
+    if (file_env == NULL || file_env[0] == '\0') {
+        return false;
+    }
+
+    uint32_t pid = rewind_get_pid();
+    char path_buf[4096];
+    struct stat st;
+    int n;
+
+    if (rewind_raw_stat(file_env, &st) == 0 && S_ISDIR(st.st_mode)) {
+        size_t dir_len = strlen(file_env);
+        while (dir_len > 1u && file_env[dir_len - 1u] == '/') {
+            dir_len--;
+        }
+        if (dir_len == 1u && file_env[0] == '/') {
+            n = snprintf(path_buf, sizeof(path_buf), "/rewind-trace.%u.bin", pid);
+        } else {
+            n = snprintf(path_buf, sizeof(path_buf), "%.*s/rewind-trace.%u.bin",
+                         (int)dir_len, file_env, pid);
+        }
+    } else {
+        n = snprintf(path_buf, sizeof(path_buf), "%s.%u", file_env, pid);
+    }
+
+    if (n <= 0 || (size_t)n >= sizeof(path_buf)) {
+        return false;
+    }
+
+    int fd = rewind_raw_open(path_buf, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return false;
+    }
+
+    if (fstat(fd, &st) == 0 && st.st_size == 0) {
+        RewindTraceRingHeader hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        memcpy(hdr.magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN);
+        hdr.version = REWIND_TRACE_VERSION;
+        hdr.slot_size = REWIND_TRACE_SLOT_SIZE;
+        hdr.slot_count = 0u;
+        rewind_write_all(fd, &hdr, sizeof(hdr));
+    }
+
+    g_trace_fd = fd;
+    return true;
+}
+
+static void rewind_ensure_init(void) {
+    if (atomic_load_explicit(&g_init_state, memory_order_acquire) != 0) {
+        return;
+    }
+
+    pthread_once(&g_atfork_once, rewind_register_atfork);
+    rewind_lock_init();
+
+    if (atomic_load_explicit(&g_init_state, memory_order_relaxed) == 0) {
+        if (!rewind_init_shm()) {
+            (void)rewind_init_file();
+        }
+        atomic_store_explicit(&g_init_state, 1, memory_order_release);
+    }
+
+    rewind_unlock_init();
+}
+
+static inline void rewind_populate_slot(RewindTraceSlot *slot,
+                                        uint8_t opcode,
+                                        const char *chunk,
+                                        size_t chunk_len,
+                                        uint32_t pid,
+                                        uint64_t event_id,
+                                        uint8_t flags,
+                                        memory_order pub_order) {
+    atomic_store_explicit(&slot->flags, 0u, memory_order_relaxed);
+    slot->opcode = opcode;
+    slot->path_len = (uint16_t)chunk_len;
+    slot->pid = pid;
+    slot->event_id = event_id;
+    if (chunk_len > 0u) {
+        memcpy(slot->path, chunk, chunk_len);
+    }
+    if (chunk_len < REWIND_TRACE_SLOT_PATH_CAP) {
+        memset(slot->path + chunk_len, 0, REWIND_TRACE_SLOT_PATH_CAP - chunk_len);
+    }
+    atomic_store_explicit(&slot->flags, flags, pub_order);
+}
+
+static void rewind_trace_emit(uint8_t opcode, const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return;
+    }
+
+    if (atomic_load_explicit(&g_init_state, memory_order_acquire) == 0) {
+        rewind_ensure_init();
+    }
+    if (g_shm_ring == NULL && g_trace_fd < 0) {
+        return;
+    }
+
+    size_t len = strnlen(path, REWIND_TRACE_MAX_PATH_LEN + 1u);
+    bool truncated = (len > REWIND_TRACE_MAX_PATH_LEN);
+    if (truncated) {
+        len = REWIND_TRACE_MAX_PATH_LEN;
+    }
+
+    if (rewind_dedup_seen(opcode, path, len)) {
+        return;
+    }
+
+    size_t n_slots = (len + REWIND_TRACE_SLOT_PATH_CAP - 1u) / REWIND_TRACE_SLOT_PATH_CAP;
+    if (n_slots == 0u) {
+        n_slots = 1u;
+    }
+
+    uint32_t pid = rewind_get_pid();
+
+    if (g_shm_ring != NULL) {
+        RewindTraceRingHeader *hdr = g_shm_ring;
+        RewindTraceSlot *slots = (RewindTraceSlot *)(hdr + 1);
+        uint32_t mask = g_shm_slot_mask;
+        uint64_t base = atomic_fetch_add_explicit(&hdr->head, (uint64_t)n_slots,
+                                                  memory_order_acq_rel);
+
+        for (size_t i = 0; i < n_slots; i++) {
+            size_t offset = i * REWIND_TRACE_SLOT_PATH_CAP;
+            size_t rem = len - offset;
+            size_t chunk_len =
+                rem > REWIND_TRACE_SLOT_PATH_CAP ? REWIND_TRACE_SLOT_PATH_CAP : rem;
+            uint8_t slot_op = (i == 0u) ? opcode : (uint8_t)REWIND_TRACE_OP_CONT;
+            uint8_t fl = (uint8_t)(REWIND_TRACE_FLAG_COMMITTED |
+                                   (i + 1u < n_slots ? REWIND_TRACE_FLAG_MORE : 0u) |
+                                   (truncated && i == 0u ? REWIND_TRACE_FLAG_TRUNCATED : 0u));
+            RewindTraceSlot *slot = &slots[(base + (uint64_t)i) & (uint64_t)mask];
+            rewind_populate_slot(slot, slot_op, path + offset, chunk_len, pid, base,
+                                 fl, memory_order_release);
+        }
+
+        atomic_fetch_add_explicit(&hdr->written, (uint64_t)n_slots,
+                                  memory_order_relaxed);
+    } else if (g_trace_fd >= 0) {
+        RewindTraceSlot batch[REWIND_MAX_EVENT_SLOTS];
+        uint64_t base = atomic_fetch_add_explicit(&g_file_seq, (uint64_t)n_slots,
+                                                  memory_order_relaxed);
+
+        for (size_t i = 0; i < n_slots; i++) {
+            size_t offset = i * REWIND_TRACE_SLOT_PATH_CAP;
+            size_t rem = len - offset;
+            size_t chunk_len =
+                rem > REWIND_TRACE_SLOT_PATH_CAP ? REWIND_TRACE_SLOT_PATH_CAP : rem;
+            uint8_t slot_op = (i == 0u) ? opcode : (uint8_t)REWIND_TRACE_OP_CONT;
+            uint8_t fl = (uint8_t)(REWIND_TRACE_FLAG_COMMITTED |
+                                   (i + 1u < n_slots ? REWIND_TRACE_FLAG_MORE : 0u) |
+                                   (truncated && i == 0u ? REWIND_TRACE_FLAG_TRUNCATED : 0u));
+            rewind_populate_slot(&batch[i], slot_op, path + offset, chunk_len, pid,
+                                 base, fl, memory_order_relaxed);
+        }
+
+        ssize_t nw = write(g_trace_fd, batch, n_slots * sizeof(RewindTraceSlot));
+        (void)nw;
+    }
+}
+
+static inline uint8_t rewind_open_opcode(int oflag) {
+    return (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND))
+               ? (uint8_t)REWIND_TRACE_OP_OPEN_WRITE
+               : (uint8_t)REWIND_TRACE_OP_OPEN;
+}
+
+#if defined(__APPLE__)
+
+#define DYLD_INTERPOSE(_replacement, _replacee)                               \
+    __attribute__((used)) static struct {                                     \
+        const void *replacement;                                              \
+        const void *replacee;                                                 \
+    } _interpose_##_replacee                                                  \
+        __attribute__((section("__DATA,__interpose"))) = {                    \
+            (const void *)(unsigned long)&_replacement,                       \
+            (const void *)(unsigned long)&_replacee                           \
+    };
+
+static void rewind_trace_guarded(uint8_t opcode, const char *path) {
+    if (!t_in_hook) {
+        int saved_errno = errno;
+        t_in_hook = 1;
+        rewind_trace_emit(opcode, path);
+        t_in_hook = 0;
+        errno = saved_errno;
+    }
+}
+
+static void rewind_trace_guarded_rename(const char *oldpath, const char *newpath) {
+    if (!t_in_hook) {
+        int saved_errno = errno;
+        t_in_hook = 1;
+        rewind_trace_emit(REWIND_TRACE_OP_RENAME, oldpath);
+        rewind_trace_emit(REWIND_TRACE_OP_RENAME, newpath);
+        t_in_hook = 0;
+        errno = saved_errno;
+    }
+}
+
+static int rewind_open(const char *path, int oflag, ...) {
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    rewind_trace_guarded(rewind_open_opcode(oflag), path);
+    if (oflag & O_CREAT) {
+        return open(path, oflag, mode);
+    }
+    return open(path, oflag);
+}
+
+static int rewind_openat(int dirfd, const char *path, int oflag, ...) {
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    rewind_trace_guarded(rewind_open_opcode(oflag), path);
+    if (oflag & O_CREAT) {
+        return openat(dirfd, path, oflag, mode);
+    }
+    return openat(dirfd, path, oflag);
+}
+
+static FILE *rewind_fopen(const char *path, const char *mode) {
+    rewind_trace_guarded(REWIND_TRACE_OP_FOPEN, path);
+    return fopen(path, mode);
+}
+
+static int rewind_stat(const char *path, struct stat *buf) {
+    rewind_trace_guarded(REWIND_TRACE_OP_STAT, path);
+    return stat(path, buf);
+}
+
+static int rewind_lstat(const char *path, struct stat *buf) {
+    rewind_trace_guarded(REWIND_TRACE_OP_STAT, path);
+    return lstat(path, buf);
+}
+
+static int rewind_execve(const char *path, char *const argv[], char *const envp[]) {
+    rewind_trace_guarded(REWIND_TRACE_OP_EXEC, path);
+    return execve(path, argv, envp);
+}
+
+static int rewind_posix_spawn(pid_t *pid,
+                              const char *path,
+                              const posix_spawn_file_actions_t *file_actions,
+                              const posix_spawnattr_t *attrp,
+                              char *const argv[],
+                              char *const envp[]) {
+    rewind_trace_guarded(REWIND_TRACE_OP_EXEC, path);
+    return posix_spawn(pid, path, file_actions, attrp, argv, envp);
+}
+
+static int rewind_rename(const char *oldpath, const char *newpath) {
+    rewind_trace_guarded_rename(oldpath, newpath);
+    return rename(oldpath, newpath);
+}
+
+static int rewind_renameat(int olddirfd, const char *oldpath,
+                           int newdirfd, const char *newpath) {
+    rewind_trace_guarded_rename(oldpath, newpath);
+    return renameat(olddirfd, oldpath, newdirfd, newpath);
+}
+
+DYLD_INTERPOSE(rewind_open, open)
+DYLD_INTERPOSE(rewind_openat, openat)
+DYLD_INTERPOSE(rewind_fopen, fopen)
+DYLD_INTERPOSE(rewind_stat, stat)
+DYLD_INTERPOSE(rewind_lstat, lstat)
+DYLD_INTERPOSE(rewind_execve, execve)
+DYLD_INTERPOSE(rewind_posix_spawn, posix_spawn)
+DYLD_INTERPOSE(rewind_rename, rename)
+DYLD_INTERPOSE(rewind_renameat, renameat)
+
+#elif defined(__linux__)
+
+#define REWIND_RESOLVE_AND_TRACE(real_fn, resolver, trace_stmt)               \
+    do {                                                                      \
+        if (!t_in_hook) {                                                     \
+            int saved_errno = errno;                                          \
+            t_in_hook = 1;                                                    \
+            (real_fn) = (resolver)();                                         \
+            trace_stmt;                                                       \
+            t_in_hook = 0;                                                    \
+            errno = saved_errno;                                              \
+        } else {                                                              \
+            (real_fn) = (resolver)();                                         \
+        }                                                                     \
+    } while (0)
+
+__attribute__((visibility("default")))
+int open(const char *path, int oflag, ...) {
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+
+    rewind_real_open_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_open,
+                             rewind_trace_emit(rewind_open_opcode(oflag), path));
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (oflag & O_CREAT) {
+        return real_fn(path, oflag, mode);
+    }
+    return real_fn(path, oflag, 0);
+}
+
+__attribute__((visibility("default")))
+int openat(int dirfd, const char *path, int oflag, ...) {
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+
+    rewind_real_openat_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_openat,
+                             rewind_trace_emit(rewind_open_opcode(oflag), path));
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (oflag & O_CREAT) {
+        return real_fn(dirfd, path, oflag, mode);
+    }
+    return real_fn(dirfd, path, oflag, 0);
+}
+
+__attribute__((visibility("default")))
+FILE *fopen(const char *path, const char *mode) {
+    rewind_real_fopen_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_fopen,
+                             rewind_trace_emit(REWIND_TRACE_OP_FOPEN, path));
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return NULL;
+    }
+    return real_fn(path, mode);
+}
+
+__attribute__((visibility("default")))
+int stat(const char *path, struct stat *buf) {
+    rewind_real_stat_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_stat,
+                             rewind_trace_emit(REWIND_TRACE_OP_STAT, path));
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return real_fn(path, buf);
+}
+
+__attribute__((visibility("default")))
+int lstat(const char *path, struct stat *buf) {
+    rewind_real_lstat_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_lstat,
+                             rewind_trace_emit(REWIND_TRACE_OP_STAT, path));
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return real_fn(path, buf);
+}
+
+__attribute__((visibility("default")))
+int execve(const char *path, char *const argv[], char *const envp[]) {
+    rewind_real_execve_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_execve,
+                             rewind_trace_emit(REWIND_TRACE_OP_EXEC, path));
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return real_fn(path, argv, envp);
+}
+
+__attribute__((visibility("default")))
+int posix_spawn(pid_t *pid,
+                const char *path,
+                const posix_spawn_file_actions_t *file_actions,
+                const posix_spawnattr_t *attrp,
+                char *const argv[],
+                char *const envp[]) {
+    rewind_real_posix_spawn_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_posix_spawn,
+                             rewind_trace_emit(REWIND_TRACE_OP_EXEC, path));
+    if (real_fn == NULL) {
+        return ENOSYS;
+    }
+    return real_fn(pid, path, file_actions, attrp, argv, envp);
+}
+
+__attribute__((visibility("default")))
+int rename(const char *oldpath, const char *newpath) {
+    rewind_real_rename_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_rename, {
+        rewind_trace_emit(REWIND_TRACE_OP_RENAME, oldpath);
+        rewind_trace_emit(REWIND_TRACE_OP_RENAME, newpath);
+    });
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return real_fn(oldpath, newpath);
+}
+
+__attribute__((visibility("default")))
+int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
+    rewind_real_renameat_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_renameat, {
+        rewind_trace_emit(REWIND_TRACE_OP_RENAME, oldpath);
+        rewind_trace_emit(REWIND_TRACE_OP_RENAME, newpath);
+    });
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return real_fn(olddirfd, oldpath, newdirfd, newpath);
+}
+
+#endif

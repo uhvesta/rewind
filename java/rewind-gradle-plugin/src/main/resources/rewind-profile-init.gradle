@@ -1,0 +1,190 @@
+// Always-on Tier 0/1/2 Groovy Gradle build profiler init script compatible with Gradle 7.0 - 9.x
+// (failure-only capsule-v1.json & tier1/tier2 persistence across root, subprojects, buildSrc, and includeBuild trees).
+// Configure tier with -Prewind.profile=tier0|tier1|tier2, -Prewind.profileTier=..., or REWIND_PROFILE / REWIND_PROFILE_TIER.
+// Disable with -Prewind.profile=off or REWIND_PROFILE=off.
+
+initscript {
+    def isRewindProfileOff = { raw ->
+        if (raw == null) return false
+        String v = raw.toString().trim()
+        return v.equalsIgnoreCase("off") ||
+            v.equalsIgnoreCase("false") ||
+            v.equalsIgnoreCase("0") ||
+            v.equalsIgnoreCase("disabled")
+    }
+
+    def firstNonBlank = { candidates ->
+        for (c in candidates) {
+            if (c != null) {
+                String s = c.toString().trim()
+                if (!s.isEmpty()) {
+                    return s
+                }
+            }
+        }
+        return null
+    }
+
+    def sysProp = { key ->
+        try {
+            return System.getProperty(key)
+        } catch (Throwable ignored) {
+            return null
+        }
+    }
+
+    def startSysProp = { key ->
+        try {
+            return gradle.startParameter.systemPropertiesArgs[key]
+        } catch (Throwable ignored) {
+            return null
+        }
+    }
+
+    def startProjProp = { key ->
+        try {
+            return gradle.startParameter.projectProperties[key]
+        } catch (Throwable ignored) {
+            return null
+        }
+    }
+
+    def envVar = { key ->
+        try {
+            return System.getenv(key)
+        } catch (Throwable ignored) {
+            return null
+        }
+    }
+
+    String rawProfile = firstNonBlank([
+        startProjProp("rewind.profile"),
+        sysProp("rewind.profile"),
+        startSysProp("rewind.profile"),
+        envVar("REWIND_PROFILE")
+    ])
+
+    if (!isRewindProfileOff(rawProfile)) {
+        String pluginJarProp = firstNonBlank([
+            sysProp("rewind.pluginJar"),
+            startSysProp("rewind.pluginJar"),
+            startProjProp("rewind.pluginJar"),
+            envVar("REWIND_PLUGIN_JAR")
+        ])
+
+        File foundJar = null
+        if (pluginJarProp != null) {
+            File direct = new File(pluginJarProp)
+            if (direct.isFile()) {
+                foundJar = direct
+            }
+        }
+
+        if (foundJar == null) {
+            File scriptDir = null
+            try {
+                if (sourceFile != null) {
+                    scriptDir = sourceFile.parentFile
+                }
+            } catch (Throwable ignored) {
+                scriptDir = null
+            }
+
+            String rewindHome = firstNonBlank([envVar("REWIND_HOME")])
+            String userHome = sysProp("user.home")
+            List candidates = []
+            if (scriptDir != null) {
+                candidates.add(new File(scriptDir, "../lib/rewind-gradle-plugin.jar"))
+                candidates.add(new File(scriptDir, "../libs/rewind-gradle-plugin-0.1.0.jar"))
+                candidates.add(new File(scriptDir, "../../../build/libs/rewind-gradle-plugin-0.1.0.jar"))
+            }
+            if (rewindHome != null) {
+                candidates.add(new File(rewindHome, "lib/rewind-gradle-plugin.jar"))
+            }
+            if (userHome != null && !userHome.trim().isEmpty()) {
+                candidates.add(new File(userHome + "/.rewind", "lib/rewind-gradle-plugin.jar"))
+            }
+
+            for (candidate in candidates) {
+                if (candidate != null && candidate.isFile()) {
+                    foundJar = candidate
+                    break
+                }
+            }
+        }
+
+        if (foundJar != null) {
+            dependencies {
+                classpath(files(foundJar))
+            }
+        }
+    }
+}
+
+def isRewindProfileOff = { raw ->
+    if (raw == null) return false
+    String v = raw.toString().trim()
+    return v.equalsIgnoreCase("off") ||
+        v.equalsIgnoreCase("false") ||
+        v.equalsIgnoreCase("0") ||
+        v.equalsIgnoreCase("disabled")
+}
+
+def firstNonBlankProfile = { candidates ->
+    for (c in candidates) {
+        if (c != null) {
+            String s = c.toString().trim()
+            if (!s.isEmpty()) {
+                return s
+            }
+        }
+    }
+    return null
+}
+
+def readInitProfileVal = {
+    def p1 = null
+    def p2 = null
+    def p3 = null
+    def p4 = null
+    try { p1 = gradle.startParameter.projectProperties["rewind.profile"] } catch (Throwable ignored) {}
+    try { p2 = System.getProperty("rewind.profile") } catch (Throwable ignored) {}
+    try { p3 = gradle.startParameter.systemPropertiesArgs["rewind.profile"] } catch (Throwable ignored) {}
+    try { p4 = System.getenv("REWIND_PROFILE") } catch (Throwable ignored) {}
+    return firstNonBlankProfile([p1, p2, p3, p4])
+}
+
+String rawInitProfile = readInitProfileVal()
+if (!isRewindProfileOff(rawInitProfile)) {
+    ClassLoader initScriptLoader = initscript.classLoader
+    Class profilePluginClass = null
+    try {
+        profilePluginClass = Class.forName("dev.rewind.gradle.RewindProfilePlugin", true, initScriptLoader)
+    } catch (Throwable ignored) {
+    }
+
+    if (profilePluginClass != null) {
+        gradle.beforeProject { proj ->
+            try {
+                def g1 = null
+                def g2 = null
+                def g3 = null
+                def g4 = null
+                def g5 = null
+                def g6 = null
+                try { g1 = proj.providers.gradleProperty("rewind.profile").getOrNull() } catch (Throwable ignored) {}
+                try { g2 = proj.gradle.startParameter.projectProperties["rewind.profile"] } catch (Throwable ignored) {}
+                try { g3 = System.getProperty("rewind.profile") } catch (Throwable ignored) {}
+                try { g4 = proj.gradle.startParameter.systemPropertiesArgs["rewind.profile"] } catch (Throwable ignored) {}
+                try { g5 = proj.providers.environmentVariable("REWIND_PROFILE").getOrNull() } catch (Throwable ignored) {}
+                try { g6 = System.getenv("REWIND_PROFILE") } catch (Throwable ignored) {}
+
+                String propVal = firstNonBlankProfile([g1, g2, g3, g4, g5, g6])
+                if (!isRewindProfileOff(propVal) && !proj.plugins.hasPlugin(profilePluginClass)) {
+                    proj.plugins.apply(profilePluginClass)
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+}

@@ -1,0 +1,214 @@
+// Standalone Groovy Gradle init script for running RewindJVM across Gradle 7.0 - 9.x
+// (including root, subprojects, buildSrc, and composite includeBuild trees):
+//   gradle rewindCheck -I /path/to/rewind-init.gradle
+//   gradle test -Prewind.enabled=true -I /path/to/rewind-init.gradle
+
+initscript {
+    def firstNonBlank = { candidates ->
+        for (c in candidates) {
+            if (c != null) {
+                def s = c.toString().trim()
+                if (!s.isEmpty()) {
+                    return s
+                }
+            }
+        }
+        return null
+    }
+
+    def sysProp = { key ->
+        try {
+            return System.getProperty(key)
+        } catch (Throwable ignored) {
+            return null
+        }
+    }
+
+    def startSysProp = { key ->
+        try {
+            return gradle.startParameter.systemPropertiesArgs[key]
+        } catch (Throwable ignored) {
+            return null
+        }
+    }
+
+    def startProjProp = { key ->
+        try {
+            return gradle.startParameter.projectProperties[key]
+        } catch (Throwable ignored) {
+            return null
+        }
+    }
+
+    def envVar = { key ->
+        try {
+            return System.getenv(key)
+        } catch (Throwable ignored) {
+            return null
+        }
+    }
+
+    String pluginJarProp = firstNonBlank([
+        sysProp("rewind.pluginJar"),
+        startSysProp("rewind.pluginJar"),
+        startProjProp("rewind.pluginJar"),
+        envVar("REWIND_PLUGIN_JAR")
+    ])
+
+    File foundJar = null
+    if (pluginJarProp != null) {
+        File direct = new File(pluginJarProp)
+        if (direct.isFile()) {
+            foundJar = direct
+        }
+    }
+
+    if (foundJar == null) {
+        File scriptDir = null
+        try {
+            if (sourceFile != null) {
+                scriptDir = sourceFile.parentFile
+            }
+        } catch (Throwable ignored) {
+            scriptDir = null
+        }
+
+        String rewindHome = firstNonBlank([envVar("REWIND_HOME")])
+        String userHome = sysProp("user.home")
+        List candidates = []
+        if (scriptDir != null) {
+            candidates.add(new File(scriptDir, "../lib/rewind-gradle-plugin.jar"))
+            candidates.add(new File(scriptDir, "../libs/rewind-gradle-plugin-0.1.0.jar"))
+            candidates.add(new File(scriptDir, "../../../build/libs/rewind-gradle-plugin-0.1.0.jar"))
+        }
+        if (rewindHome != null) {
+            candidates.add(new File(rewindHome, "lib/rewind-gradle-plugin.jar"))
+        }
+        if (userHome != null && !userHome.trim().isEmpty()) {
+            candidates.add(new File(userHome + "/.rewind", "lib/rewind-gradle-plugin.jar"))
+        }
+
+        for (candidate in candidates) {
+            if (candidate != null && candidate.isFile()) {
+                foundJar = candidate
+                break
+            }
+        }
+    }
+
+    if (foundJar != null) {
+        dependencies {
+            classpath(files(foundJar))
+        }
+    }
+}
+
+ClassLoader initScriptLoader = initscript.classLoader
+Class rewindPluginClass = null
+Class profilePluginClass = null
+try {
+    rewindPluginClass = Class.forName("dev.rewind.gradle.RewindPlugin", true, initScriptLoader)
+} catch (Throwable ignored) {
+}
+try {
+    profilePluginClass = Class.forName("dev.rewind.gradle.RewindProfilePlugin", true, initScriptLoader)
+} catch (Throwable ignored) {
+}
+
+def readProjectProp = { proj, String key ->
+    try {
+        def v = proj.providers.gradleProperty(key).getOrNull()
+        if (v != null && !v.toString().trim().isEmpty()) {
+            return v.toString().trim()
+        }
+    } catch (Throwable ignored) {
+    }
+    try {
+        def v = proj.gradle.startParameter.projectProperties[key]
+        if (v != null && !v.toString().trim().isEmpty()) {
+            return v.toString().trim()
+        }
+    } catch (Throwable ignored) {
+    }
+    try {
+        def v = proj.gradle.startParameter.systemPropertiesArgs[key]
+        if (v != null && !v.toString().trim().isEmpty()) {
+            return v.toString().trim()
+        }
+    } catch (Throwable ignored) {
+    }
+    try {
+        def v = System.getProperty(key)
+        if (v != null && !v.toString().trim().isEmpty()) {
+            return v.toString().trim()
+        }
+    } catch (Throwable ignored) {
+    }
+    return null
+}
+
+def appendJvmArgIfAbsent = { testTask, String propName, String value ->
+    String prefix = "-D" + propName + "="
+    String bare = "-D" + propName
+    def existingArgs = testTask.jvmArgs ?: []
+    boolean hasArg = existingArgs.any { arg ->
+        def s = arg != null ? arg.toString() : ""
+        return s.startsWith(prefix) || s == bare
+    }
+    if (!hasArg && !testTask.systemProperties.containsKey(propName)) {
+        testTask.jvmArgs(prefix + value)
+    }
+}
+
+gradle.beforeProject { proj ->
+    if (rewindPluginClass != null) {
+        boolean isNested = proj.gradle.parent != null
+        String enabledVal = readProjectProp(proj, "rewind.enabled")
+        boolean isEnabled = enabledVal != null && enabledVal.equalsIgnoreCase("true")
+        boolean hasRewindTask = proj.gradle.startParameter.taskNames.any { taskName ->
+            String t = taskName != null ? taskName.toString() : ""
+            int idx = t.lastIndexOf(':')
+            String simpleName = idx >= 0 ? t.substring(idx + 1) : t
+            return simpleName.startsWith("rewind")
+        }
+        Class targetPlugin = (isNested && !isEnabled && !hasRewindTask && profilePluginClass != null)
+            ? profilePluginClass
+            : rewindPluginClass
+        if (!proj.plugins.hasPlugin(targetPlugin)) {
+            proj.plugins.apply(targetPlugin)
+        }
+    } else {
+        String enabledVal = readProjectProp(proj, "rewind.enabled")
+        boolean isEnabled = enabledVal != null && enabledVal.equalsIgnoreCase("true")
+        String agentJarPath = readProjectProp(proj, "rewind.agentJar")
+        if (agentJarPath == null) {
+            try {
+                def envAgent = System.getenv("REWIND_AGENT_JAR")
+                if (envAgent != null && !envAgent.trim().isEmpty()) {
+                    agentJarPath = envAgent.trim()
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (isEnabled && agentJarPath != null) {
+            File agentFile = new File(agentJarPath)
+            if (agentFile.isFile()) {
+                String agentAbsPath = agentFile.absolutePath
+                String seedVal = readProjectProp(proj, "rewind.seed") ?: "0"
+                String strategyVal = readProjectProp(proj, "rewind.strategy") ?: "pct"
+                proj.tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { testTask ->
+                    def currentArgs = testTask.jvmArgs ?: []
+                    boolean hasAgent = currentArgs.any { arg ->
+                        arg != null && arg.toString().startsWith("-javaagent:")
+                    }
+                    if (!hasAgent) {
+                        testTask.jvmArgs("-javaagent:" + agentAbsPath)
+                    }
+                    appendJvmArgIfAbsent(testTask, "rewind.active", "true")
+                    appendJvmArgIfAbsent(testTask, "rewind.seed", seedVal)
+                    appendJvmArgIfAbsent(testTask, "rewind.strategy", strategyVal)
+                }
+            }
+        }
+    }
+}

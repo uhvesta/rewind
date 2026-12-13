@@ -15,6 +15,29 @@ from pathlib import Path
 from typing import Any
 
 from . import _orig
+from .bytecode_engine import (
+    ACTION_DISABLE,
+    ACTION_MEM_TRACE,
+    ACTION_RMW_COMMIT,
+    ACTION_SHARED_PREEMPT,
+    CodeActionBitmap,
+    build_action_bitmap,
+)
+from .native_bridge import (
+    FLAG_RMW,
+    FLAG_WRITE,
+    KIND_ATTR_READ,
+    KIND_ATTR_WRITE,
+    KIND_DEREF_READ,
+    KIND_DEREF_WRITE,
+    KIND_GLOBAL_READ,
+    KIND_GLOBAL_WRITE,
+    KIND_SUBSCR_READ,
+    KIND_SUBSCR_WRITE,
+    CodeActionTable,
+    NativeRingBuffer,
+    stable_key_hash,
+)
 from .protocol import normalize_loc, normalize_preempt_on
 from .scheduler import _INTERNAL_OS_IDENTS, RewindAbortError, RewindScheduler
 
@@ -354,6 +377,7 @@ class RewindMonitor:
         include_paths: list[str | Path] | None = None,
         project_root: str | Path | None = None,
         force_settrace: bool = False,
+        target_bci_set: tuple[str, ...] | list[str] | None = None,
     ) -> None:
         self.scheduler = scheduler
         self.preempt_on = normalize_preempt_on(preempt_on)
@@ -392,6 +416,87 @@ class RewindMonitor:
         self._in_callback: set[int] = set()
         self._sched_lock = getattr(scheduler, "_sched_lock", None)
         self._os_to_managed = getattr(scheduler, "_os_to_managed", None)
+        self._action_table = CodeActionTable()
+        self._mem_ring = NativeRingBuffer()
+        self._code_action_bitmaps: weakref.WeakKeyDictionary[types.CodeType, CodeActionBitmap] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._target_bci_set: tuple[str, ...] = tuple(
+            dict.fromkeys(str(s).strip() for s in (target_bci_set or ()) if str(s).strip())
+        )
+
+    def get_action_bitmap(self, code: Any) -> CodeActionBitmap:
+        """Build or return cached CodeActionBitmap and register it in the action table."""
+        bm = self._code_action_bitmaps.get(code)
+        if bm is None:
+            bm = build_action_bitmap(
+                code,
+                shared_offsets=self._code_shared_ops_for(code),
+                mem_offsets=self._code_mem_ops_for(code).keys(),
+                rmw_commit_offsets=self._code_rmw_commits_for(code),
+            )
+            self._code_action_bitmaps[code] = bm
+            self._action_table.set_code_bitmap(code, bm)
+        return bm
+
+    def lookup_offset_action(self, code: Any, offset: int) -> int:
+        """Ensure code bitmap is registered and return action flag for instruction offset."""
+        self.get_action_bitmap(code)
+        return self._action_table.lookup_action(code, offset)
+
+    def _matches_target_bci(self, code: Any, offset: int) -> bool:
+        sched_bci = getattr(self.scheduler, "target_bci_set", ())
+        targets = self._target_bci_set
+        if not targets and not sched_bci:
+            return False
+        if targets and sched_bci:
+            combined = tuple(dict.fromkeys((*targets, *sched_bci)))
+        else:
+            combined = targets or sched_bci
+        co_name = getattr(code, "co_name", "")
+        co_filename = getattr(code, "co_filename", "")
+        offset_loc = self._format_offset_loc(code, offset)
+        cand_fn = f"{co_name}@{offset}"
+        cand_base = f"{os.path.basename(co_filename)}:{co_name}@{offset}"
+        cand_loc = f"{offset_loc}@{offset}"
+        for entry in combined:
+            if entry in (cand_fn, cand_base, cand_loc) or (offset_loc and entry in offset_loc):
+                return True
+        return False
+
+    def _record_ring_mem_event(
+        self,
+        obj_id: int,
+        key_hash: int,
+        code: Any,
+        offset: int,
+        kind: int,
+        is_write: bool,
+        label: str,
+        loc: str,
+    ) -> None:
+        try:
+            get_mt = getattr(self.scheduler, "get_managed_thread", None)
+            mt = get_mt() if callable(get_mt) else None
+            tid = int(getattr(mt, "tid", 0) or 0)
+            step = int(getattr(self.scheduler, "current_step", 0) or 0)
+            flags = FLAG_WRITE if is_write else 0
+            if offset in self._code_rmw_commits_for(code):
+                flags |= FLAG_RMW
+            self._mem_ring.record_mem_event(
+                obj_id,
+                key_hash,
+                tid,
+                step,
+                id(code),
+                offset,
+                kind,
+                flags,
+                label=label,
+                loc=loc,
+            )
+        except Exception:
+            pass
 
     def _is_ignored_file(self, filename: str) -> bool:
         cached = self._ignored_file_cache.get(filename)
@@ -1107,9 +1212,19 @@ class RewindMonitor:
             # conservative stable namespace shared by sibling closures.
             module = self.scheduler.alloc_race_obj_id(frame.f_globals, "mod")
             key = ("deref", module, code.co_filename, base_expr)
-            self.scheduler.record_mem_access(
-                key, f"cell:{base_expr}", op_kind == "deref_write",
-                self._format_offset_loc(code, offset),
+            loc = self._format_offset_loc(code, offset)
+            obj_label = f"cell:{base_expr}"
+            is_write = op_kind == "deref_write"
+            self.scheduler.record_mem_access(key, obj_label, is_write, loc)
+            self._record_ring_mem_event(
+                id(code),
+                stable_key_hash(base_expr),
+                code,
+                offset,
+                KIND_DEREF_WRITE if is_write else KIND_DEREF_READ,
+                is_write,
+                obj_label,
+                loc,
             )
             return True
 
@@ -1130,7 +1245,18 @@ class RewindMonitor:
             mod_id = self.scheduler.alloc_race_obj_id(f_globals, "mod")
             obj_key = ("global", mod_id, name)
             obj_label = f"global:{mod_name}.{name}" if mod_name else f"global:{name}"
-            self.scheduler.record_mem_access(obj_key, obj_label, op_kind == "global_write", loc)
+            is_write = op_kind == "global_write"
+            self.scheduler.record_mem_access(obj_key, obj_label, is_write, loc)
+            self._record_ring_mem_event(
+                id(f_globals),
+                stable_key_hash(name),
+                code,
+                offset,
+                KIND_GLOBAL_WRITE if is_write else KIND_GLOBAL_READ,
+                is_write,
+                obj_label,
+                loc,
+            )
             return True
 
         if op_kind in ("attr_read", "attr_write"):
@@ -1163,7 +1289,18 @@ class RewindMonitor:
             obj_id = self.scheduler.alloc_race_obj_id(base_obj, type(base_obj).__name__)
             obj_key = ("attr", obj_id, attr_name)
             obj_label = f"{obj_id}.{attr_name}"
-            self.scheduler.record_mem_access(obj_key, obj_label, op_kind == "attr_write", loc)
+            is_write = op_kind == "attr_write"
+            self.scheduler.record_mem_access(obj_key, obj_label, is_write, loc)
+            self._record_ring_mem_event(
+                id(base_obj),
+                stable_key_hash(attr_name),
+                code,
+                offset,
+                KIND_ATTR_WRITE if is_write else KIND_ATTR_READ,
+                is_write,
+                obj_label,
+                loc,
+            )
             return True
 
         if op_kind in ("subscr_read", "subscr_write", "container_read", "container_write"):
@@ -1186,6 +1323,16 @@ class RewindMonitor:
             is_write = op_kind in ("subscr_write", "container_write")
             self.scheduler.record_mem_access(
                 obj_key, obj_label, is_write, loc, container_id=cid, sub_key=k
+            )
+            self._record_ring_mem_event(
+                id(base_obj),
+                stable_key_hash(k),
+                code,
+                offset,
+                KIND_SUBSCR_WRITE if is_write else KIND_SUBSCR_READ,
+                is_write,
+                obj_label,
+                loc,
             )
             return True
 
@@ -1414,12 +1561,13 @@ class RewindMonitor:
 
         gc_chaos = sched.gc_chaos
         conflict_sites = self._conflict_sites()
+        is_surgical = self._matches_target_bci(code, instruction_offset)
         if preempt_on == "shared-op":
             shared_ops = self._code_shared_ops.get(code)
             if shared_ops is None:
                 shared_ops = self._code_shared_ops_for(code)
             is_shared = instruction_offset in shared_ops
-            if not is_shared and not conflict_sites and not race_active and not gc_chaos:
+            if not is_shared and not conflict_sites and not is_surgical and not race_active and not gc_chaos:
                 return _MONITORING_DISABLE
             is_conflict = bool(conflict_sites) and self._matches_conflict_site(
                 self._format_offset_loc(code, instruction_offset)
@@ -1437,18 +1585,21 @@ class RewindMonitor:
                         frame = None
                     if frame is not None:
                         self._record_race_instruction(ident, code, instruction_offset, frame)
-            if not is_shared and not is_conflict and not gc_chaos:
+            if not is_shared and not is_conflict and not is_surgical and not gc_chaos:
                 return None if has_race_op else _MONITORING_DISABLE
             if not self._has_peers() and not gc_chaos:
                 sched._progress_counter += 1
                 return None
+            is_rmw = (instruction_offset in self._code_rmw_commits_for(code)) or (
+                is_surgical and getattr(sched, "strategy", "") == "surgical"
+            )
             self._maybe_yield_step(
                 ident=ident,
                 op="shared_op",
                 code=code,
                 line_number=0,
                 offset=instruction_offset,
-                is_rmw_commit=instruction_offset in self._code_rmw_commits_for(code),
+                is_rmw_commit=is_rmw,
             )
             return None
 
@@ -1458,7 +1609,7 @@ class RewindMonitor:
             if mem_ops is None:
                 mem_ops = self._code_mem_ops_for(code)
             has_race_op = instruction_offset in mem_ops
-        if not gc_chaos and not has_race_op:
+        if not gc_chaos and not has_race_op and not is_surgical:
             pure_entry = self._code_pure_local.get(code)
             if pure_entry is None:
                 pure_entry = self._code_pure_local_for(code)
@@ -1480,13 +1631,16 @@ class RewindMonitor:
             sched._progress_counter += 1
             return None
 
+        is_rmw = (instruction_offset in self._code_rmw_commits_for(code)) or (
+            is_surgical and getattr(sched, "strategy", "") == "surgical"
+        )
         self._maybe_yield_step(
             ident=ident,
             op="instr",
             code=code,
             line_number=0,
             offset=instruction_offset,
-            is_rmw_commit=instruction_offset in self._code_rmw_commits_for(code),
+            is_rmw_commit=is_rmw,
         )
         return None
 
@@ -1539,10 +1693,15 @@ class RewindMonitor:
                 is_conflict = bool(self._conflict_sites()) and self._matches_conflict_site(
                     self._format_offset_loc(code, offset)
                 )
+                is_surgical = self._matches_target_bci(code, offset)
+                is_rmw = (offset in self._code_rmw_commits_for(code)) or (
+                    is_surgical and getattr(self.scheduler, "strategy", "") == "surgical"
+                )
                 if self.preempt_on == "shared-op":
                     if (
                         offset in self._code_shared_ops_for(code)
                         or is_conflict
+                        or is_surgical
                         or (self.scheduler.gc_chaos and self.scheduler.live_thread_count <= 1)
                     ):
                         self._maybe_yield_step(
@@ -1551,18 +1710,18 @@ class RewindMonitor:
                             code=code,
                             line_number=frame.f_lineno,
                             offset=offset,
-                            is_rmw_commit=offset in self._code_rmw_commits_for(code),
+                            is_rmw_commit=is_rmw,
                         )
                 else:
                     pure_offsets, _ = self._code_pure_local_for(code)
-                    if offset not in pure_offsets or is_conflict:
+                    if offset not in pure_offsets or is_conflict or is_surgical:
                         self._maybe_yield_step(
                             ident=ident,
                             op="instr",
                             code=code,
                             line_number=frame.f_lineno,
                             offset=offset,
-                            is_rmw_commit=offset in self._code_rmw_commits_for(code),
+                            is_rmw_commit=is_rmw,
                         )
             return self._trace_local
         if self.preempt_on in ("shared-op", "instruction") or race_active:
@@ -1592,6 +1751,7 @@ class RewindMonitor:
         return bool(
             self.preempt_on != "shared-op" or self.scheduler.gc_chaos
             or self._conflict_sites() or self._race_monitoring_active()
+            or self._target_bci_set or getattr(self.scheduler, "target_bci_set", ())
             or self._code_shared_ops_for(code)
         )
 

@@ -1,0 +1,973 @@
+use crate::artifact_diff::{crc32_ieee, inflate_raw, MAX_INFLATE_BYTES};
+use anyhow::{anyhow, bail, Context, Result};
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+const DEFAULT_TARGET_JAVA_RELEASE: u16 = 25;
+const CLASSFILE_MAGIC_BYTES: [u8; 4] = [0xCA, 0xFE, 0xBA, 0xBE];
+
+const EOCD_SIG: u32 = 0x0605_4b50;
+const ZIP64_EOCD_LOCATOR_SIG: u32 = 0x0706_4b50;
+const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
+const CD_SIG: u32 = 0x0201_4b50;
+const LFH_SIG: u32 = 0x0403_4b50;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoadedClass {
+    pub internal_name: String,
+    pub source_origin: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClasspathScanResult {
+    pub classes: Vec<LoadedClass>,
+    pub classpath_sha256: [u8; 32],
+    pub jar_count: usize,
+    pub dir_count: usize,
+    pub skipped_multi_release: usize,
+    pub skipped_invalid: usize,
+}
+
+#[derive(Clone, Debug)]
+struct CdCandidate {
+    raw_name: String,
+    internal_name: String,
+    version: u16,
+    compression_method: u16,
+    crc32: u32,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    local_header_offset: u64,
+}
+
+fn read_u16_le(data: &[u8], offset: usize) -> Result<u16> {
+    let bytes: [u8; 2] = data
+        .get(offset..offset + 2)
+        .ok_or_else(|| anyhow!("truncated ZIP u16 at offset {offset}"))?
+        .try_into()?;
+    Ok(u16::from_le_bytes(bytes))
+}
+
+fn read_u32_le(data: &[u8], offset: usize) -> Result<u32> {
+    let bytes: [u8; 4] = data
+        .get(offset..offset + 4)
+        .ok_or_else(|| anyhow!("truncated ZIP u32 at offset {offset}"))?
+        .try_into()?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_u64_le(data: &[u8], offset: usize) -> Result<u64> {
+    let bytes: [u8; 8] = data
+        .get(offset..offset + 8)
+        .ok_or_else(|| anyhow!("truncated ZIP u64 at offset {offset}"))?
+        .try_into()?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn find_eocd_offset(data: &[u8]) -> Result<usize> {
+    if data.len() < 22 {
+        bail!("file too small to be a ZIP/JAR archive ({} bytes)", data.len());
+    }
+    let min_offset = data.len().saturating_sub(22 + 65_535);
+    let mut pos = data.len() - 22;
+    loop {
+        if read_u32_le(data, pos)? == EOCD_SIG {
+            let comment_len = read_u16_le(data, pos + 20)? as usize;
+            if pos + 22 + comment_len == data.len() {
+                return Ok(pos);
+            }
+        }
+        if pos == min_offset {
+            break;
+        }
+        pos -= 1;
+    }
+    bail!("ZIP End of Central Directory signature not found")
+}
+
+fn apply_zip64_extra(
+    extra: &[u8],
+    uncompressed_size: &mut u64,
+    compressed_size: &mut u64,
+    local_header_offset: &mut u64,
+) {
+    let mut pos = 0usize;
+    while pos + 4 <= extra.len() {
+        let tag = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
+        let size = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
+        pos += 4;
+        if pos + size > extra.len() {
+            break;
+        }
+        if tag == 0x0001 {
+            let field = &extra[pos..pos + size];
+            let mut fpos = 0usize;
+            if *uncompressed_size == u64::from(u32::MAX) && fpos + 8 <= field.len() {
+                if let Ok(v) = read_u64_le(field, fpos) {
+                    *uncompressed_size = v;
+                }
+                fpos += 8;
+            }
+            if *compressed_size == u64::from(u32::MAX) && fpos + 8 <= field.len() {
+                if let Ok(v) = read_u64_le(field, fpos) {
+                    *compressed_size = v;
+                }
+                fpos += 8;
+            }
+            if *local_header_offset == u64::from(u32::MAX) && fpos + 8 <= field.len() {
+                if let Ok(v) = read_u64_le(field, fpos) {
+                    *local_header_offset = v;
+                }
+            }
+            break;
+        }
+        pos += size;
+    }
+}
+
+fn classify_entry_path(raw_name: &str) -> Option<(u16, String)> {
+    let normalized = raw_name.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.ends_with('/') || !trimmed.ends_with(".class") {
+        return None;
+    }
+
+    let (version, rel_path) = if let Some(after) = trimmed.strip_prefix("META-INF/versions/") {
+        let (ver_str, rest) = after.split_once('/')?;
+        let ver = ver_str.parse::<u16>().ok()?;
+        if rest.is_empty() {
+            return None;
+        }
+        (ver, rest)
+    } else {
+        (0u16, trimmed)
+    };
+
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    if file_name == "module-info.class" || file_name == "package-info.class" {
+        return None;
+    }
+
+    let internal_name = rel_path.strip_suffix(".class")?.to_string();
+    if internal_name.is_empty() {
+        return None;
+    }
+
+    Some((version, internal_name))
+}
+
+fn extract_zip_entry(jar_bytes: &[u8], source_label: &str, cand: &CdCandidate) -> Result<LoadedClass> {
+    if cand.uncompressed_size > MAX_INFLATE_BYTES as u64 {
+        bail!(
+            "JAR entry '{}' uncompressed size {} exceeds {} byte limit",
+            cand.raw_name,
+            cand.uncompressed_size,
+            MAX_INFLATE_BYTES
+        );
+    }
+
+    let lfh_off = usize::try_from(cand.local_header_offset)
+        .map_err(|_| anyhow!("local header offset overflow for '{}'", cand.raw_name))?;
+    if lfh_off + 30 > jar_bytes.len() || read_u32_le(jar_bytes, lfh_off)? != LFH_SIG {
+        bail!(
+            "invalid ZIP local file header for '{}' at {lfh_off}",
+            cand.raw_name
+        );
+    }
+
+    let lfh_name_len = read_u16_le(jar_bytes, lfh_off + 26)? as usize;
+    let lfh_extra_len = read_u16_le(jar_bytes, lfh_off + 28)? as usize;
+    let payload_start = lfh_off
+        .checked_add(30 + lfh_name_len + lfh_extra_len)
+        .ok_or_else(|| anyhow!("ZIP local header length overflow for '{}'", cand.raw_name))?;
+    let comp_len = usize::try_from(cand.compressed_size)
+        .map_err(|_| anyhow!("compressed size overflow for '{}'", cand.raw_name))?;
+    let payload_end = payload_start
+        .checked_add(comp_len)
+        .ok_or_else(|| anyhow!("ZIP payload end overflow for '{}'", cand.raw_name))?;
+    if payload_end > jar_bytes.len() {
+        bail!("ZIP entry payload out of bounds for '{}'", cand.raw_name);
+    }
+
+    let payload = &jar_bytes[payload_start..payload_end];
+    let bytes = match cand.compression_method {
+        0 => {
+            if payload.len() as u64 != cand.uncompressed_size {
+                bail!(
+                    "stored JAR entry '{}' size mismatch: payload={} header={}",
+                    cand.raw_name,
+                    payload.len(),
+                    cand.uncompressed_size
+                );
+            }
+            let actual_crc = crc32_ieee(payload);
+            if actual_crc != cand.crc32 {
+                bail!(
+                    "stored JAR entry '{}' CRC-32 mismatch: computed={actual_crc:#010x} header={:#010x}",
+                    cand.raw_name,
+                    cand.crc32
+                );
+            }
+            payload.to_vec()
+        }
+        8 => {
+            let inflated = inflate_raw(payload)
+                .with_context(|| format!("failed to inflate JAR entry '{}'", cand.raw_name))?;
+            if inflated.len() as u64 != cand.uncompressed_size {
+                bail!(
+                    "deflated JAR entry '{}' size mismatch: inflated={} header={}",
+                    cand.raw_name,
+                    inflated.len(),
+                    cand.uncompressed_size
+                );
+            }
+            let actual_crc = crc32_ieee(&inflated);
+            if actual_crc != cand.crc32 {
+                bail!(
+                    "deflated JAR entry '{}' CRC-32 mismatch: computed={actual_crc:#010x} header={:#010x}",
+                    cand.raw_name,
+                    cand.crc32
+                );
+            }
+            inflated
+        }
+        method => {
+            bail!(
+                "unsupported ZIP compression method {method} for JAR entry '{}'",
+                cand.raw_name
+            );
+        }
+    };
+
+    Ok(LoadedClass {
+        internal_name: cand.internal_name.clone(),
+        source_origin: format!("{source_label}!/{}", cand.raw_name),
+        bytes,
+    })
+}
+
+pub fn scan_jar_class_entries(
+    jar_bytes: &[u8],
+    source_label: &str,
+    target_java_release: Option<u16>,
+) -> Result<(Vec<LoadedClass>, usize)> {
+    let target_release = target_java_release.unwrap_or(DEFAULT_TARGET_JAVA_RELEASE);
+    let eocd_off = find_eocd_offset(jar_bytes)?;
+
+    let mut total_entries = u64::from(read_u16_le(jar_bytes, eocd_off + 10)?);
+    let mut cd_size = u64::from(read_u32_le(jar_bytes, eocd_off + 12)?);
+    let mut cd_offset = u64::from(read_u32_le(jar_bytes, eocd_off + 16)?);
+
+    if eocd_off >= 20 && read_u32_le(jar_bytes, eocd_off - 20)? == ZIP64_EOCD_LOCATOR_SIG {
+        let z64_off = usize::try_from(read_u64_le(jar_bytes, eocd_off - 12)?)
+            .map_err(|_| anyhow!("ZIP64 EOCD offset overflow"))?;
+        if z64_off + 56 <= jar_bytes.len() && read_u32_le(jar_bytes, z64_off)? == ZIP64_EOCD_SIG {
+            if total_entries == u64::from(u16::MAX) {
+                total_entries = read_u64_le(jar_bytes, z64_off + 32)?;
+            }
+            if cd_size == u64::from(u32::MAX) {
+                cd_size = read_u64_le(jar_bytes, z64_off + 40)?;
+            }
+            if cd_offset == u64::from(u32::MAX) {
+                cd_offset = read_u64_le(jar_bytes, z64_off + 48)?;
+            }
+        }
+    }
+
+    let cd_start =
+        usize::try_from(cd_offset).map_err(|_| anyhow!("ZIP central directory offset overflow"))?;
+    let cd_len =
+        usize::try_from(cd_size).map_err(|_| anyhow!("ZIP central directory size overflow"))?;
+    let cd_end = cd_start
+        .checked_add(cd_len)
+        .ok_or_else(|| anyhow!("ZIP central directory end overflow"))?;
+    if cd_end > jar_bytes.len() {
+        bail!(
+            "ZIP central directory out of bounds ({cd_start}..{cd_end} > {})",
+            jar_bytes.len()
+        );
+    }
+
+    let _ = total_entries;
+    let mut selected: BTreeMap<String, CdCandidate> = BTreeMap::new();
+    let mut skipped_multi_release = 0usize;
+    let mut pos = cd_start;
+
+    while pos < cd_end {
+        if pos + 46 > cd_end {
+            bail!("truncated ZIP central directory header at {pos}");
+        }
+        if read_u32_le(jar_bytes, pos)? != CD_SIG {
+            bail!("invalid ZIP central directory signature at {pos}");
+        }
+
+        let compression_method = read_u16_le(jar_bytes, pos + 10)?;
+        let crc32 = read_u32_le(jar_bytes, pos + 16)?;
+        let mut compressed_size = u64::from(read_u32_le(jar_bytes, pos + 20)?);
+        let mut uncompressed_size = u64::from(read_u32_le(jar_bytes, pos + 24)?);
+        let name_len = read_u16_le(jar_bytes, pos + 28)? as usize;
+        let extra_len = read_u16_le(jar_bytes, pos + 30)? as usize;
+        let comment_len = read_u16_le(jar_bytes, pos + 32)? as usize;
+        let mut local_header_offset = u64::from(read_u32_le(jar_bytes, pos + 42)?);
+
+        let name_start = pos + 46;
+        let extra_start = name_start + name_len;
+        let comment_start = extra_start + extra_len;
+        let next_pos = comment_start + comment_len;
+        if next_pos > cd_end {
+            bail!("truncated ZIP central directory entry at {pos}");
+        }
+
+        let raw_name = String::from_utf8_lossy(&jar_bytes[name_start..extra_start]).into_owned();
+        let extra_field = &jar_bytes[extra_start..comment_start];
+        apply_zip64_extra(
+            extra_field,
+            &mut uncompressed_size,
+            &mut compressed_size,
+            &mut local_header_offset,
+        );
+
+        pos = next_pos;
+
+        let Some((version, internal_name)) = classify_entry_path(&raw_name) else {
+            continue;
+        };
+
+        if version > target_release {
+            skipped_multi_release += 1;
+            continue;
+        }
+
+        let candidate = CdCandidate {
+            raw_name,
+            internal_name: internal_name.clone(),
+            version,
+            compression_method,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            local_header_offset,
+        };
+
+        match selected.get(&internal_name) {
+            Some(existing) if candidate.version > existing.version => {
+                selected.insert(internal_name, candidate);
+                skipped_multi_release += 1;
+            }
+            Some(_) => {
+                skipped_multi_release += 1;
+            }
+            None => {
+                selected.insert(internal_name, candidate);
+            }
+        }
+    }
+
+    let candidates: Vec<CdCandidate> = selected.into_values().collect();
+    let classes: Vec<LoadedClass> = candidates
+        .par_iter()
+        .map(|cand| extract_zip_entry(jar_bytes, source_label, cand))
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok((classes, skipped_multi_release))
+}
+
+struct EntryScanOutput {
+    classes: Vec<LoadedClass>,
+    jar_count: usize,
+    dir_count: usize,
+    skipped_multi_release: usize,
+    skipped_invalid: usize,
+}
+
+fn is_valid_classfile_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 10 && bytes[0..4] == CLASSFILE_MAGIC_BYTES
+}
+
+fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
+    let mut class_files = Vec::new();
+    for entry in WalkDir::new(dir_path).follow_links(false) {
+        let entry = entry.with_context(|| format!("walking directory '{}'", dir_path.display()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("class") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(dir_path)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let file_name = rel.rsplit('/').next().unwrap_or(&rel);
+        if file_name == "module-info.class" || file_name == "package-info.class" {
+            continue;
+        }
+        let Some(internal_name) = rel.strip_suffix(".class").map(ToString::to_string) else {
+            continue;
+        };
+        if internal_name.is_empty() {
+            continue;
+        }
+        class_files.push((internal_name, path.to_path_buf()));
+    }
+
+    class_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let loaded_results: Vec<Result<Option<LoadedClass>>> = class_files
+        .par_iter()
+        .map(|(internal_name, file_path)| {
+            let bytes = fs::read(file_path)
+                .with_context(|| format!("reading class file '{}'", file_path.display()))?;
+            if !is_valid_classfile_header(&bytes) {
+                return Ok(None);
+            }
+            Ok(Some(LoadedClass {
+                internal_name: internal_name.clone(),
+                source_origin: file_path.to_string_lossy().into_owned(),
+                bytes,
+            }))
+        })
+        .collect();
+
+    let mut classes = Vec::with_capacity(loaded_results.len());
+    let mut skipped_invalid = 0usize;
+    for res in loaded_results {
+        match res? {
+            Some(cls) => classes.push(cls),
+            None => skipped_invalid += 1,
+        }
+    }
+
+    Ok(EntryScanOutput {
+        classes,
+        jar_count: 0,
+        dir_count: 1,
+        skipped_multi_release: 0,
+        skipped_invalid,
+    })
+}
+
+fn scan_single_classpath_entry(
+    path: &Path,
+    target_java_release: Option<u16>,
+) -> Result<EntryScanOutput> {
+    if !path.exists() {
+        return Ok(EntryScanOutput {
+            classes: Vec::new(),
+            jar_count: 0,
+            dir_count: 0,
+            skipped_multi_release: 0,
+            skipped_invalid: 1,
+        });
+    }
+
+    if path.is_dir() {
+        return scan_directory_classes(path);
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if !matches!(ext.as_deref(), Some("jar") | Some("zip")) {
+        return Ok(EntryScanOutput {
+            classes: Vec::new(),
+            jar_count: 0,
+            dir_count: 0,
+            skipped_multi_release: 0,
+            skipped_invalid: 1,
+        });
+    }
+
+    let jar_bytes =
+        fs::read(path).with_context(|| format!("reading JAR '{}'", path.display()))?;
+    let label = path.to_string_lossy();
+    let (raw_classes, skipped_multi_release) =
+        scan_jar_class_entries(&jar_bytes, &label, target_java_release)?;
+
+    let mut classes = Vec::with_capacity(raw_classes.len());
+    let mut skipped_invalid = 0usize;
+    for cls in raw_classes {
+        if is_valid_classfile_header(&cls.bytes) {
+            classes.push(cls);
+        } else {
+            skipped_invalid += 1;
+        }
+    }
+
+    Ok(EntryScanOutput {
+        classes,
+        jar_count: 1,
+        dir_count: 0,
+        skipped_multi_release,
+        skipped_invalid,
+    })
+}
+
+pub fn scan_classpath(entries: &[PathBuf]) -> Result<ClasspathScanResult> {
+    scan_classpath_with_release(entries, None)
+}
+
+pub fn scan_classpath_with_release(
+    entries: &[PathBuf],
+    target_java_release: Option<u16>,
+) -> Result<ClasspathScanResult> {
+    let per_entry: Vec<EntryScanOutput> = entries
+        .par_iter()
+        .map(|path| scan_single_classpath_entry(path, target_java_release))
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut classes = Vec::new();
+    let mut jar_count = 0usize;
+    let mut dir_count = 0usize;
+    let mut skipped_multi_release = 0usize;
+    let mut skipped_invalid = 0usize;
+
+    for output in per_entry {
+        jar_count += output.jar_count;
+        dir_count += output.dir_count;
+        skipped_multi_release += output.skipped_multi_release;
+        skipped_invalid += output.skipped_invalid;
+        for cls in output.classes {
+            if seen.insert(cls.internal_name.clone()) {
+                classes.push(cls);
+            }
+        }
+    }
+
+    classes.sort_by(|a, b| a.internal_name.cmp(&b.internal_name));
+
+    let mut hasher = Sha256::new();
+    for cls in &classes {
+        hasher.update((cls.internal_name.len() as u64).to_le_bytes());
+        hasher.update(cls.internal_name.as_bytes());
+        hasher.update((cls.bytes.len() as u64).to_le_bytes());
+        hasher.update(&cls.bytes);
+    }
+    let classpath_sha256: [u8; 32] = hasher.finalize().into();
+
+    Ok(ClasspathScanResult {
+        classes,
+        classpath_sha256,
+        jar_count,
+        dir_count,
+        skipped_multi_release,
+        skipped_invalid,
+    })
+}
+
+pub fn compute_classpath_fingerprint(entries: &[PathBuf]) -> Result<[u8; 32]> {
+    Ok(scan_classpath(entries)?.classpath_sha256)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classfile::parser::test_builder::ClassBuilder;
+    use tempfile::TempDir;
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        cur: u8,
+        bit_cnt: u8,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur: 0,
+                bit_cnt: 0,
+            }
+        }
+
+        fn push_bits_lsb(&mut self, val: u32, n: u8) {
+            for i in 0..n {
+                let bit = ((val >> i) & 1) as u8;
+                self.cur |= bit << self.bit_cnt;
+                self.bit_cnt += 1;
+                if self.bit_cnt == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.bit_cnt = 0;
+                }
+            }
+        }
+
+        fn push_bits_msb(&mut self, val: u32, n: u8) {
+            for i in (0..n).rev() {
+                let bit = ((val >> i) & 1) as u8;
+                self.cur |= bit << self.bit_cnt;
+                self.bit_cnt += 1;
+                if self.bit_cnt == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.bit_cnt = 0;
+                }
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            if self.bit_cnt > 0 {
+                self.bytes.push(self.cur);
+            }
+            self.bytes
+        }
+    }
+
+    fn deflate_fixed_literals(data: &[u8]) -> Vec<u8> {
+        let mut bw = BitWriter::new();
+        // BFINAL = 1, BTYPE = 01 (fixed Huffman)
+        bw.push_bits_lsb(1, 1);
+        bw.push_bits_lsb(1, 2);
+        for &b in data {
+            if b <= 143 {
+                bw.push_bits_msb(0x30 + u32::from(b), 8);
+            } else {
+                bw.push_bits_msb(0x190 + u32::from(b - 144), 9);
+            }
+        }
+        // EOB = 256 (7 bits of 0)
+        bw.push_bits_msb(0, 7);
+        bw.finish()
+    }
+
+    struct ZipEntrySpec {
+        name: String,
+        data: Vec<u8>,
+        deflate: bool,
+        use_zip64: bool,
+    }
+
+    fn build_synthetic_zip(entries: &[ZipEntrySpec], force_zip64_eocd: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+
+        for spec in entries {
+            let crc = crc32_ieee(&spec.data);
+            let uncompressed_size = spec.data.len() as u64;
+            let (method, payload) = if spec.deflate {
+                (8u16, deflate_fixed_literals(&spec.data))
+            } else {
+                (0u16, spec.data.clone())
+            };
+            let compressed_size = payload.len() as u64;
+            let lfh_offset = out.len() as u64;
+            let name_bytes = spec.name.as_bytes();
+
+            // Local file header
+            out.extend_from_slice(&LFH_SIG.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(compressed_size as u32).to_le_bytes());
+            out.extend_from_slice(&(uncompressed_size as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&payload);
+
+            // Central directory entry
+            let mut z64_extra = Vec::new();
+            let (cd_uncomp, cd_comp, cd_off) = if spec.use_zip64 {
+                z64_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+                z64_extra.extend_from_slice(&24u16.to_le_bytes());
+                z64_extra.extend_from_slice(&uncompressed_size.to_le_bytes());
+                z64_extra.extend_from_slice(&compressed_size.to_le_bytes());
+                z64_extra.extend_from_slice(&lfh_offset.to_le_bytes());
+                (u32::MAX, u32::MAX, u32::MAX)
+            } else {
+                (
+                    uncompressed_size as u32,
+                    compressed_size as u32,
+                    lfh_offset as u32,
+                )
+            };
+
+            cd.extend_from_slice(&CD_SIG.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&cd_comp.to_le_bytes());
+            cd.extend_from_slice(&cd_uncomp.to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&(z64_extra.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&cd_off.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+            cd.extend_from_slice(&z64_extra);
+        }
+
+        let cd_offset = out.len() as u64;
+        let cd_size = cd.len() as u64;
+        out.extend_from_slice(&cd);
+
+        let entry_count = entries.len() as u64;
+        if force_zip64_eocd {
+            let z64_eocd_offset = out.len() as u64;
+            out.extend_from_slice(&ZIP64_EOCD_SIG.to_le_bytes());
+            out.extend_from_slice(&44u64.to_le_bytes()); // size of remaining record
+            out.extend_from_slice(&45u16.to_le_bytes());
+            out.extend_from_slice(&45u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&entry_count.to_le_bytes());
+            out.extend_from_slice(&entry_count.to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_offset.to_le_bytes());
+
+            // ZIP64 EOCD Locator
+            out.extend_from_slice(&ZIP64_EOCD_LOCATOR_SIG.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&z64_eocd_offset.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+
+            // Standard EOCD with sentinels
+            out.extend_from_slice(&EOCD_SIG.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&u16::MAX.to_le_bytes());
+            out.extend_from_slice(&u16::MAX.to_le_bytes());
+            out.extend_from_slice(&u32::MAX.to_le_bytes());
+            out.extend_from_slice(&u32::MAX.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+        } else {
+            out.extend_from_slice(&EOCD_SIG.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(entry_count as u16).to_le_bytes());
+            out.extend_from_slice(&(entry_count as u16).to_le_bytes());
+            out.extend_from_slice(&(cd_size as u32).to_le_bytes());
+            out.extend_from_slice(&(cd_offset as u32).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+        }
+
+        out
+    }
+
+    fn make_class_bytes(name: &str, major: u16) -> Vec<u8> {
+        let mut b = ClassBuilder::new(name);
+        b.version(major, 0);
+        b.build()
+    }
+
+    #[test]
+    fn scans_stored_deflated_zip64_and_multi_release_jar() {
+        let v8 = make_class_bytes("com/example/Foo", 52);
+        let v11 = make_class_bytes("com/example/Foo", 55);
+        let v17 = make_class_bytes("com/example/Foo", 61);
+        let v24 = make_class_bytes("com/example/Foo", 68);
+        let bar = make_class_bytes("com/example/Bar", 65);
+        let mod_info = make_class_bytes("module-info", 53);
+        let pkg_info = make_class_bytes("com/example/package-info", 65);
+
+        let jar = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "com/example/".to_string(),
+                    data: vec![],
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/MANIFEST.MF".to_string(),
+                    data: b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n".to_vec(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "module-info.class".to_string(),
+                    data: mod_info.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/9/module-info.class".to_string(),
+                    data: mod_info,
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/package-info.class".to_string(),
+                    data: pkg_info,
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Foo.class".to_string(),
+                    data: v8.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/11/com/example/Foo.class".to_string(),
+                    data: v11,
+                    deflate: true,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/17/com/example/Foo.class".to_string(),
+                    data: v17.clone(),
+                    deflate: true,
+                    use_zip64: true,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/24/com/example/Foo.class".to_string(),
+                    data: v24.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Bar.class".to_string(),
+                    data: bar.clone(),
+                    deflate: true,
+                    use_zip64: true,
+                },
+            ],
+            true,
+        );
+
+        // Target release 17 -> selects v17 for Foo, skips v8/v11 (shadowed) + v24 (above target).
+        let (classes_17, skipped_17) =
+            scan_jar_class_entries(&jar, "test.jar", Some(17)).unwrap();
+        assert_eq!(skipped_17, 3);
+        assert_eq!(classes_17.len(), 2);
+        let foo_17 = classes_17
+            .iter()
+            .find(|c| c.internal_name == "com/example/Foo")
+            .unwrap();
+        assert_eq!(foo_17.bytes, v17);
+
+        // Default release (None -> 25) -> selects v24 for Foo.
+        let (classes_def, skipped_def) = scan_jar_class_entries(&jar, "test.jar", None).unwrap();
+        assert_eq!(skipped_def, 3);
+        let foo_def = classes_def
+            .iter()
+            .find(|c| c.internal_name == "com/example/Foo")
+            .unwrap();
+        assert_eq!(foo_def.bytes, v24);
+
+        // Target release 8 -> selects base v8 for Foo.
+        let (classes_8, skipped_8) = scan_jar_class_entries(&jar, "test.jar", Some(8)).unwrap();
+        assert_eq!(skipped_8, 3);
+        let foo_8 = classes_8
+            .iter()
+            .find(|c| c.internal_name == "com/example/Foo")
+            .unwrap();
+        assert_eq!(foo_8.bytes, v8);
+    }
+
+    #[test]
+    fn scans_classpath_parallel_with_first_entry_wins_and_deterministic_fingerprint() {
+        let dir = TempDir::new().unwrap();
+        let classes_dir = dir.path().join("classes");
+        fs::create_dir_all(classes_dir.join("com/example")).unwrap();
+
+        let foo_dir_bytes = make_class_bytes("com/example/Foo", 65);
+        let alpha_bytes = make_class_bytes("com/example/Alpha", 65);
+        let foo_jar_bytes = make_class_bytes("com/example/Foo", 52);
+        let beta_bytes = make_class_bytes("com/example/Beta", 65);
+
+        fs::write(classes_dir.join("com/example/Foo.class"), &foo_dir_bytes).unwrap();
+        fs::write(classes_dir.join("com/example/Alpha.class"), &alpha_bytes).unwrap();
+        // Corrupt class file in directory -> skipped_invalid
+        fs::write(classes_dir.join("com/example/Broken.class"), b"not-a-class").unwrap();
+        fs::write(
+            classes_dir.join("com/example/package-info.class"),
+            &alpha_bytes,
+        )
+        .unwrap();
+
+        let jar_path = dir.path().join("lib.jar");
+        let jar_bytes = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "com/example/Foo.class".to_string(),
+                    data: foo_jar_bytes,
+                    deflate: true,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Beta.class".to_string(),
+                    data: beta_bytes.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        fs::write(&jar_path, &jar_bytes).unwrap();
+
+        let missing_path = dir.path().join("does-not-exist.jar");
+        let cp = vec![classes_dir.clone(), jar_path.clone(), missing_path];
+
+        let res = scan_classpath(&cp).unwrap();
+        assert_eq!(res.dir_count, 1);
+        assert_eq!(res.jar_count, 1);
+        assert_eq!(res.skipped_invalid, 2); // Broken.class + missing_path
+        assert_eq!(
+            res.classes
+                .iter()
+                .map(|c| c.internal_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["com/example/Alpha", "com/example/Beta", "com/example/Foo"]
+        );
+        // First-entry-wins: Foo comes from classes_dir, not lib.jar
+        let foo = res
+            .classes
+            .iter()
+            .find(|c| c.internal_name == "com/example/Foo")
+            .unwrap();
+        assert_eq!(foo.bytes, foo_dir_bytes);
+
+        // Deterministic fingerprint regardless of JAR vs directory packaging
+        let jar_only_all = dir.path().join("all.jar");
+        let all_jar_bytes = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "com/example/Beta.class".to_string(),
+                    data: beta_bytes,
+                    deflate: true,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Alpha.class".to_string(),
+                    data: alpha_bytes,
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Foo.class".to_string(),
+                    data: foo_dir_bytes,
+                    deflate: true,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        fs::write(&jar_only_all, &all_jar_bytes).unwrap();
+
+        let fp1 = compute_classpath_fingerprint(&cp).unwrap();
+        let fp2 = compute_classpath_fingerprint(&[jar_only_all]).unwrap();
+        assert_eq!(res.classpath_sha256, fp1);
+        assert_eq!(fp1, fp2);
+    }
+}

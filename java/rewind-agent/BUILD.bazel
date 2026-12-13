@@ -181,6 +181,8 @@ _AGENT_TEST_CLASSES = [
     ("wave1a_transformer_test", "dev.rewind.agent.Wave1ATransformerTest"),
     ("wave1a_primitives_and_hooks_test", "dev.rewind.rt.Wave1APrimitivesAndHooksTest"),
     ("wave1a_scheduler_conformance_test", "dev.rewind.rt.Wave1ASchedulerConformanceTest"),
+    ("wave2b_pruning_and_surgical_test", "dev.rewind.agent.Wave2BPruningAndSurgicalTest"),
+    ("wave2b_perf_and_undo_log_test", "dev.rewind.rt.Wave2BPerfAndUndoLogTest"),
 ]
 
 [

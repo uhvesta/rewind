@@ -18,7 +18,10 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.net.BindException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -358,6 +361,7 @@ public final class RewindHooks {
         }
         CURRENT_FJ_EXECUTOR.remove();
         WORKER_TASK_TLS.remove();
+        LOOP_TICKS.remove();
         RewindLoc.clear();
     }
 
@@ -377,6 +381,7 @@ public final class RewindHooks {
     }
 
     public static void onStep(String owner, String sourceFile, int line, String op) {
+        if (Thread.currentThread() == RewindScheduler.FAST_SINGLE_THREAD) return;
         if (!RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return;
@@ -414,12 +419,246 @@ public final class RewindHooks {
             String sourceFile,
             int line
     ) {
+        if (Thread.currentThread() == RewindScheduler.FAST_SINGLE_THREAD) return;
         if (!RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null || sched.canFastSkipSingleThreadFieldAccess()) {
             return;
         }
         sched.onFieldAccess(target, owner, name, isWrite, isVolatile, normalizeLoc(owner, sourceFile, line));
+    }
+
+    // --- Reflective field invalidation bitmap/set ---
+
+    public static volatile boolean ANY_FIELD_INVALIDATED = false;
+    private static volatile boolean ALL_FIELDS_INVALIDATED = false;
+    private static final ConcurrentHashMap<String, Boolean> INVALIDATED_FIELDS = new ConcurrentHashMap<>();
+
+    private static String normalizeFieldKey(String ownerInternalName, String fieldName) {
+        String owner = ownerInternalName != null ? ownerInternalName.replace('.', '/') : "";
+        String name = fieldName != null ? fieldName : "";
+        return owner + "#" + name;
+    }
+
+    public static void invalidateField(String ownerInternalName, String fieldName) {
+        INVALIDATED_FIELDS.put(normalizeFieldKey(ownerInternalName, fieldName), Boolean.TRUE);
+        ANY_FIELD_INVALIDATED = true;
+    }
+
+    public static void invalidateAllFields() {
+        ALL_FIELDS_INVALIDATED = true;
+        ANY_FIELD_INVALIDATED = true;
+    }
+
+    public static boolean isFieldInvalidated(String ownerInternalName, String fieldName) {
+        if (!ANY_FIELD_INVALIDATED) {
+            return false;
+        }
+        if (ALL_FIELDS_INVALIDATED) {
+            return true;
+        }
+        return INVALIDATED_FIELDS.containsKey(normalizeFieldKey(ownerInternalName, fieldName));
+    }
+
+    public static void resetInvalidatedFieldsForTest() {
+        ANY_FIELD_INVALIDATED = false;
+        ALL_FIELDS_INVALIDATED = false;
+        INVALIDATED_FIELDS.clear();
+    }
+
+    public static void onFieldSetAccessible(Field field, boolean flag) {
+        if (flag && field != null) {
+            invalidateField(field.getDeclaringClass().getName().replace('.', '/'), field.getName());
+        }
+    }
+
+    public static void onReflectiveFieldWrite(Field field, Object target, String sourceFile, int line) {
+        if (field == null) {
+            return;
+        }
+        String owner = field.getDeclaringClass().getName().replace('.', '/');
+        String name = field.getName();
+        invalidateField(owner, name);
+        onFieldAccess(
+                target != null ? target : owner,
+                owner,
+                name,
+                true,
+                Modifier.isVolatile(field.getModifiers()),
+                sourceFile,
+                line);
+    }
+
+    public static void onLookupFindSetter(Class<?> refc, String name) {
+        if (refc != null && name != null) {
+            invalidateField(refc.getName().replace('.', '/'), name);
+        }
+    }
+
+    public static void onUnsafePutField(Object target, long offset) {
+        if (target == null) {
+            return;
+        }
+        invalidateAllFields();
+        if (Thread.currentThread() == RewindScheduler.FAST_SINGLE_THREAD || !RewindScheduler.isActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null || sched.canFastSkipSingleThreadFieldAccess()) {
+            return;
+        }
+        String owner = target.getClass().getName().replace('.', '/');
+        sched.onFieldAccess(target, owner, "unsafe@" + offset, true, false, "");
+    }
+
+    // --- Dense siteId table and fast hooks ---
+
+    private static final class SiteInfo {
+        final String owner;
+        final String name;
+        final String loc;
+
+        SiteInfo(String owner, String name, String loc) {
+            this.owner = owner;
+            this.name = name;
+            this.loc = loc;
+        }
+    }
+
+    private static final Object SITE_LOCK = new Object();
+    private static volatile SiteInfo[] SITES = new SiteInfo[512];
+    private static int SITE_COUNT = 0;
+    private static final ConcurrentHashMap<String, Integer> SITE_DEDUP = new ConcurrentHashMap<>();
+    private static final ThreadLocal<int[]> LOOP_TICKS = ThreadLocal.withInitial(() -> new int[1]);
+
+    public static int registerSite(String owner, String name, String sourceFile, int line) {
+        String safeOwner = owner != null ? owner : "";
+        String safeName = name != null ? name : "";
+        String safeSource = sourceFile != null ? sourceFile : "";
+        String key = safeOwner + "|" + safeName + "|" + safeSource + "|" + line;
+        Integer existing = SITE_DEDUP.get(key);
+        if (existing != null) {
+            return existing.intValue();
+        }
+        synchronized (SITE_LOCK) {
+            existing = SITE_DEDUP.get(key);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            int id = SITE_COUNT++;
+            String loc = normalizeLoc(safeOwner, safeSource, line);
+            SiteInfo info = new SiteInfo(safeOwner, safeName, loc);
+            SiteInfo[] arr = SITES;
+            if (id >= arr.length) {
+                SiteInfo[] grown = Arrays.copyOf(arr, arr.length * 2);
+                grown[id] = info;
+                SITES = grown;
+            } else {
+                arr[id] = info;
+            }
+            SITE_DEDUP.put(key, Integer.valueOf(id));
+            return id;
+        }
+    }
+
+    private static SiteInfo getSite(int siteId) {
+        if (siteId < 0) {
+            return null;
+        }
+        SiteInfo[] arr = SITES;
+        return siteId < arr.length ? arr[siteId] : null;
+    }
+
+    public static void onFieldAccessSite(Object target, int siteId, boolean isWrite, boolean isVolatile) {
+        if (Thread.currentThread() == RewindScheduler.FAST_SINGLE_THREAD) return;
+        if (!RewindScheduler.isActive()) return;
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null || sched.canFastSkipSingleThreadFieldAccess()) {
+            return;
+        }
+        SiteInfo s = getSite(siteId);
+        if (s == null) {
+            return;
+        }
+        sched.onFieldAccess(target, s.owner, s.name, isWrite, isVolatile, s.loc);
+    }
+
+    public static void beforeArrayRead(Object arrayRef, int index, int siteId) {
+        if (Thread.currentThread() == RewindScheduler.FAST_SINGLE_THREAD) return;
+        if (!RewindScheduler.isActive() || arrayRef == null) return;
+        SiteInfo s = getSite(siteId);
+        beforeArrayRead(arrayRef, index, s != null ? s.loc : "");
+    }
+
+    public static void beforeArrayRead(Object arrayRef, int index, String loc) {
+        if (Thread.currentThread() == RewindScheduler.FAST_SINGLE_THREAD) return;
+        if (!RewindScheduler.isActive() || arrayRef == null) return;
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) return;
+        sched.onArrayAccess(arrayRef, index, false, loc != null ? loc : "");
+    }
+
+    public static void beforeArrayWrite(Object arrayRef, int index, int siteId) {
+        if (Thread.currentThread() == RewindScheduler.FAST_SINGLE_THREAD) return;
+        if (!RewindScheduler.isActive() || arrayRef == null) return;
+        SiteInfo s = getSite(siteId);
+        beforeArrayWrite(arrayRef, index, s != null ? s.loc : "");
+    }
+
+    public static void beforeArrayWrite(Object arrayRef, int index, String loc) {
+        if (Thread.currentThread() == RewindScheduler.FAST_SINGLE_THREAD) return;
+        if (!RewindScheduler.isActive() || arrayRef == null) return;
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) return;
+        sched.onArrayAccess(arrayRef, index, true, loc != null ? loc : "");
+    }
+
+    public static void onLoopBackEdge(int siteId) {
+        onLoopBackEdgeInternal(siteId, null);
+    }
+
+    public static void onLoopBackEdge(String loc) {
+        onLoopBackEdgeInternal(-1, loc != null ? loc : "");
+    }
+
+    private static void onLoopBackEdgeInternal(int siteId, String explicitLoc) {
+        if (Thread.currentThread() == RewindScheduler.FAST_SINGLE_THREAD || !RewindScheduler.isActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return;
+        }
+        int[] tick = LOOP_TICKS.get();
+        int count = ++tick[0];
+        boolean gcChaos = sched.isGcChaosEnabled();
+        if (!gcChaos && (count & 31) != 0) {
+            return;
+        }
+        String loc;
+        if (explicitLoc != null) {
+            loc = explicitLoc;
+        } else {
+            SiteInfo s = getSite(siteId);
+            loc = s != null ? s.loc : "";
+        }
+        if (!sched.canFastSkipSingleThreadStep()) {
+            if ((count & 31) == 0) {
+                sched.checkStep(loc, "loop.backedge");
+            } else if (gcChaos) {
+                sched.maybeTriggerGcChaos(loc);
+            }
+        } else if (gcChaos) {
+            sched.maybeTriggerGcChaos(loc);
+        }
+    }
+
+    public static void onSurgicalPoint(String siteKey, int roleCode) {
+        if (!RewindScheduler.isActive()) return;
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.onSurgicalPoint(siteKey, roleCode);
+        }
     }
 
     public static void recordNonVolatileWrite(
@@ -1768,6 +2007,37 @@ public final class RewindHooks {
         return sched != null ? sched.identityHashCode(obj) : System.identityHashCode(obj);
     }
 
+    private static final Method CLASS_IS_RECORD_METHOD = resolveMethod(Class.class, "isRecord");
+
+    private static final ClassValue<Boolean> FAST_PURE_HASH_CLASS = new ClassValue<Boolean>() {
+        @Override
+        protected Boolean computeValue(Class<?> cls) {
+            if (cls == String.class
+                    || cls == Boolean.class
+                    || cls == Byte.class
+                    || cls == Short.class
+                    || cls == Character.class
+                    || cls == Integer.class
+                    || cls == Long.class
+                    || cls == Float.class
+                    || cls == Double.class
+                    || cls == BigInteger.class
+                    || cls == BigDecimal.class
+                    || cls == UUID.class) {
+                return Boolean.TRUE;
+            }
+            if (CLASS_IS_RECORD_METHOD != null) {
+                try {
+                    if (Boolean.TRUE.equals(CLASS_IS_RECORD_METHOD.invoke(cls))) {
+                        return Boolean.TRUE;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            return Boolean.FALSE;
+        }
+    };
+
     private static final ClassValue<Boolean> USES_OBJECT_HASH_CODE = new ClassValue<Boolean>() {
         @Override
         protected Boolean computeValue(Class<?> cls) {
@@ -1781,6 +2051,12 @@ public final class RewindHooks {
 
     public static int objectHashCode(Object obj) {
         if (obj == null) return 0;
+        if (obj instanceof String) {
+            return obj.hashCode();
+        }
+        if (FAST_PURE_HASH_CLASS.get(obj.getClass())) {
+            return obj.hashCode();
+        }
         if (RewindScheduler.isActive() && USES_OBJECT_HASH_CODE.get(obj.getClass())) {
             return identityHashCode(obj);
         }

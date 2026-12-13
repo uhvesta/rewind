@@ -1,6 +1,7 @@
 use crate::cli::{
-    parse_duration_ns, resolve_wall_timeout_ms, CheckArgs, CliCommand, CliStrategy, EventsArgs,
-    ForkArgs, ForkSweepArgs, LsArgs, ReplayArgs, RewindCli,
+    parse_duration_ns, resolve_wall_timeout_ms, AuditBytecodeArgs, CheckArgs, CliCommand,
+    CliStrategy, EventsArgs, ForkArgs, ForkSweepArgs, LsArgs, ReplayArgs, RewindCli,
+    SliceCrashArgs,
 };
 use anyhow::Result;
 use clap::Args;
@@ -78,6 +79,8 @@ fn dispatch(cmd: CliCommand, backend: &dyn CliBackend) -> Result<i32> {
         CliCommand::ForkSweep(args) => handle_fork_sweep(&args, backend),
         CliCommand::Events(args) => handle_events(&args),
         CliCommand::Ls(args) => handle_ls(&args),
+        CliCommand::AuditBytecode(args) => handle_audit_bytecode(&args),
+        CliCommand::SliceCrash(args) => handle_slice_crash(&args),
     }
 }
 
@@ -234,6 +237,12 @@ pub fn execute_check_with_backend(
         )?;
     }
     let resolved_perturbations = effective_args.try_resolved_perturbations()?;
+    let conflict_sites = if let Some(ref spec) = effective_args.perturbations.target_bci_set {
+        let bci_set = rewind_core::classfile::slicer::TargetBciSet::from_path_or_json(spec)?;
+        bci_set.to_conflict_sites()
+    } else {
+        Vec::new()
+    };
     let mut ctx = backend.resolve_for_check(&effective_args, timeout_virtual_ns)?;
     ctx.perturbations = resolved_perturbations;
     let store = RunStore::new(resolve_store_dir(effective_args.store.as_deref()));
@@ -281,7 +290,7 @@ pub fn execute_check_with_backend(
         },
         perturbations: ctx.perturbations,
         pct_horizon: None,
-        conflict_sites: Vec::new(),
+        conflict_sites,
         first_concurrent_step: None,
         last_concurrent_step: None,
         pass_fast: false,
@@ -1595,6 +1604,281 @@ fn handle_ls(args: &LsArgs) -> Result<i32> {
     Ok(0)
 }
 
+fn write_audit_bytecode_output(
+    report: &rewind_core::classfile::BytecodeAuditReport,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    if json {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("{}", serde_json::to_string_pretty(report)?),
+        )?;
+    } else {
+        let gradle_findings = report
+            .gradle_report
+            .as_ref()
+            .map_or(0, |g| g.findings.len());
+        let mut keep = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "audit-bytecode: classes_scanned={} summary_methods={} effectively_final_fields={} concurrency_findings={} gradle_findings={} sha256={}",
+                report.classes_scanned,
+                report.summary_methods,
+                report.effectively_final_fields,
+                report.concurrency_findings.len(),
+                gradle_findings,
+                report.classpath_sha256,
+            ),
+        )?;
+        if keep {
+            if let Some(ref path) = report.summary_written_to {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!("summary written to: {path}"),
+                )?;
+            }
+        }
+        for f in &report.concurrency_findings {
+            if !keep {
+                break;
+            }
+            let loc = match (&f.source_file, f.line) {
+                (Some(sf), Some(ln)) => format!("{sf}:{ln}"),
+                (Some(sf), None) => sf.clone(),
+                _ => format!("bci:{}", f.bci),
+            };
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "  [concurrency/{:?}/{:?}] {}.{} ({loc}, {}) - {}",
+                    f.kind, f.severity, f.class_name, f.method_name, f.field_or_lock, f.description
+                ),
+            )?;
+            if keep && !f.remediation.is_empty() {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!("    remediation: {}", f.remediation),
+                )?;
+            }
+        }
+        if let Some(ref gradle_rep) = report.gradle_report {
+            for f in &gradle_rep.findings {
+                if !keep {
+                    break;
+                }
+                let loc = match (&f.source_file, f.line) {
+                    (Some(sf), Some(ln)) => format!("{sf}:{ln}"),
+                    (Some(sf), None) => sf.clone(),
+                    _ => format!("bci:{}", f.bci),
+                };
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "  [gradle/{:?}/{:?}] {}.{} ({loc}, {}) - {}",
+                        f.kind,
+                        f.severity,
+                        f.class_name,
+                        f.method_name,
+                        f.target_api_or_property,
+                        f.description
+                    ),
+                )?;
+                if keep && !f.remediation.is_empty() {
+                    keep = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!("    remediation: {}", f.remediation),
+                    )?;
+                }
+            }
+        }
+        if keep && (!report.concurrency_findings.is_empty() || gradle_findings > 0) {
+            let _ = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "next: rewind slice-crash --classpath <CLASSES> --stack-trace-file <TRACE> --output-bci-set target-bci.json"
+                ),
+            )?;
+        }
+    }
+    flush_ignoring_broken_pipe(out)
+}
+
+pub fn handle_audit_bytecode(args: &AuditBytecodeArgs) -> Result<i32> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    for cp in &args.classpath {
+        if seen.insert(cp.clone()) {
+            roots.push(cp.clone());
+        }
+    }
+    if let Some(ref project_dir) = args.project_dir {
+        for r in rewind_core::classfile::gradle_static::discover_gradle_bytecode_roots(project_dir) {
+            if seen.insert(r.clone()) {
+                roots.push(r);
+            }
+        }
+    } else if args.classpath.is_empty() && args.gradle {
+        let cwd = std::env::current_dir()?;
+        for r in rewind_core::classfile::gradle_static::discover_gradle_bytecode_roots(&cwd) {
+            if seen.insert(r.clone()) {
+                roots.push(r);
+            }
+        }
+    }
+
+    if roots.is_empty() {
+        anyhow::bail!(
+            "no bytecode classpath roots found; pass --classpath <PATH> or --project-dir <DIR>"
+        );
+    }
+
+    let report = rewind_core::classfile::audit_classpath(
+        &roots,
+        args.gradle,
+        args.java_release,
+        args.write_summary.as_deref(),
+    )?;
+
+    {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        write_audit_bytecode_output(&report, args.json, &mut out)?;
+    }
+
+    let total_findings = report.concurrency_findings.len()
+        + report
+            .gradle_report
+            .as_ref()
+            .map_or(0, |g| g.findings.len());
+    Ok(if total_findings == 0 { 0 } else { 1 })
+}
+
+fn write_slice_crash_output(
+    result: &rewind_core::classfile::slicer::SliceResult,
+    output_bci_set: Option<&Path>,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    if json {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("{}", serde_json::to_string_pretty(result)?),
+        )?;
+    } else {
+        let conflict_sites = result.target_bci_set.to_conflict_sites();
+        let mut keep = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "slice-crash: {} (resolved_frames={}, breakpoints={}, causal_shared_reads={}, causal_mutators={})",
+                result.summary,
+                result.resolved_frames.len(),
+                result.target_bci_set.breakpoints.len(),
+                result.target_bci_set.causal_shared_reads.len(),
+                result.target_bci_set.causal_mutators.len(),
+            ),
+        )?;
+        if keep && !result.target_bci_set.causal_shared_reads.is_empty() {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "  causal shared reads: {}",
+                    result.target_bci_set.causal_shared_reads.join(", ")
+                ),
+            )?;
+        }
+        if keep && !result.target_bci_set.causal_mutators.is_empty() {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "  causal mutators: {}",
+                    result.target_bci_set.causal_mutators.join(", ")
+                ),
+            )?;
+        }
+        if keep && !conflict_sites.is_empty() {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("  surgical conflict sites: {}", conflict_sites.join(", ")),
+            )?;
+        }
+        for bp in &result.target_bci_set.breakpoints {
+            if !keep {
+                break;
+            }
+            keep = write_line_ignoring_broken_pipe(out, format_args!("  breakpoint: {bp:?}"))?;
+        }
+        if keep {
+            if let Some(path) = output_bci_set {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!("wrote target-bci-set: {}", path.display()),
+                )?;
+            }
+        }
+        if keep {
+            let bci_arg = output_bci_set
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<TARGET_BCI_JSON>".to_string());
+            let _ = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "next: rewind check --strategy surgical --target-bci-set {bci_arg} -- <TARGET>"
+                ),
+            )?;
+        }
+    }
+    flush_ignoring_broken_pipe(out)
+}
+
+pub fn handle_slice_crash(args: &SliceCrashArgs) -> Result<i32> {
+    let trace = match (&args.stack_trace_file, &args.stack_trace) {
+        (Some(path), _) => std::fs::read_to_string(path).map_err(|err| {
+            anyhow::anyhow!("failed to read stack trace file '{}': {err}", path.display())
+        })?,
+        (None, Some(text)) => text.clone(),
+        (None, None) => {
+            anyhow::bail!(
+                "slice-crash requires --stack-trace-file <PATH> or --stack-trace <TEXT>"
+            );
+        }
+    };
+    if trace.trim().is_empty() {
+        anyhow::bail!("stack trace input is empty");
+    }
+    if args.classpath.is_empty() {
+        anyhow::bail!("slice-crash requires at least one --classpath <PATH>");
+    }
+
+    let scan = rewind_core::classfile::zip_scan::scan_classpath(&args.classpath)?;
+    let mut views = Vec::with_capacity(scan.classes.len());
+    for lc in &scan.classes {
+        if let Ok(view) = rewind_core::classfile::parser::parse_class(&lc.bytes) {
+            views.push(view);
+        }
+    }
+
+    let result = rewind_core::classfile::slicer::slice_crash_trace(&trace, &views)?;
+
+    if let Some(ref out_path) = args.output_bci_set {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let bci_json = serde_json::to_string_pretty(&result.target_bci_set)?;
+        std::fs::write(out_path, bci_json)?;
+    }
+
+    {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        write_slice_crash_output(&result, args.output_bci_set.as_deref(), args.json, &mut out)?;
+    }
+
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1774,6 +2058,7 @@ EOF
                 executor_descriptors: None,
                 queue_delay_max_ms: None,
                 fault_spec: Vec::new(),
+                target_bci_set: None,
             },
             target: vec!["tests/test_net.py::test_fetch".to_string()],
         };
@@ -4046,5 +4331,420 @@ EOF
         assert!(below_cfg.get("turboPrefixUntilStep").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_synthetic_test_class(include_flaky_patterns: bool) -> Vec<u8> {
+        struct CpBuilder {
+            entries: Vec<Vec<u8>>,
+        }
+        impl CpBuilder {
+            fn new() -> Self {
+                Self {
+                    entries: Vec::new(),
+                }
+            }
+            fn push(&mut self, raw: Vec<u8>) -> u16 {
+                self.entries.push(raw);
+                self.entries.len() as u16
+            }
+            fn utf8(&mut self, s: &str) -> u16 {
+                let mut buf = Vec::with_capacity(3 + s.len());
+                buf.push(1);
+                buf.extend_from_slice(&(s.len() as u16).to_be_bytes());
+                buf.extend_from_slice(s.as_bytes());
+                self.push(buf)
+            }
+            fn class(&mut self, name: &str) -> u16 {
+                let n = self.utf8(name);
+                let mut buf = Vec::with_capacity(3);
+                buf.push(7);
+                buf.extend_from_slice(&n.to_be_bytes());
+                self.push(buf)
+            }
+            fn nat(&mut self, name: &str, desc: &str) -> u16 {
+                let n = self.utf8(name);
+                let d = self.utf8(desc);
+                let mut buf = Vec::with_capacity(5);
+                buf.push(12);
+                buf.extend_from_slice(&n.to_be_bytes());
+                buf.extend_from_slice(&d.to_be_bytes());
+                self.push(buf)
+            }
+            fn fieldref(&mut self, owner: &str, name: &str, desc: &str) -> u16 {
+                let c = self.class(owner);
+                let nt = self.nat(name, desc);
+                let mut buf = Vec::with_capacity(5);
+                buf.push(9);
+                buf.extend_from_slice(&c.to_be_bytes());
+                buf.extend_from_slice(&nt.to_be_bytes());
+                self.push(buf)
+            }
+            fn methodref(&mut self, owner: &str, name: &str, desc: &str) -> u16 {
+                let c = self.class(owner);
+                let nt = self.nat(name, desc);
+                let mut buf = Vec::with_capacity(5);
+                buf.push(10);
+                buf.extend_from_slice(&c.to_be_bytes());
+                buf.extend_from_slice(&nt.to_be_bytes());
+                self.push(buf)
+            }
+        }
+
+        let mut cp = CpBuilder::new();
+        let class_name = if include_flaky_patterns {
+            "com/example/FlakyTask"
+        } else {
+            "com/example/CleanHelper"
+        };
+        let super_name = if include_flaky_patterns {
+            "org/gradle/api/DefaultTask"
+        } else {
+            "java/lang/Object"
+        };
+        let this_cls = cp.class(class_name);
+        let super_cls = cp.class(super_name);
+        let field_name = cp.utf8("counter");
+        let field_desc = cp.utf8("Ljava/lang/String;");
+        let vol_field_name = cp.utf8("hits");
+        let vol_field_desc = cp.utf8("I");
+        let counter_ref = cp.fieldref(class_name, "counter", "Ljava/lang/String;");
+        let hits_ref = cp.fieldref(class_name, "hits", "I");
+        let getenv_ref = cp.methodref("java/lang/System", "getenv", "()Ljava/util/Map;");
+        let sleep_ref = cp.methodref("java/lang/Thread", "sleep", "(J)V");
+        let str_len_ref = cp.methodref("java/lang/String", "length", "()I");
+        let run_name = cp.utf8("run");
+        let run_desc = cp.utf8("()V");
+        let bump_name = cp.utf8("bump");
+        let bump_desc = cp.utf8("()V");
+        let code_attr_name = cp.utf8("Code");
+        let lnt_attr_name = cp.utf8("LineNumberTable");
+        let rva_attr_name = cp.utf8("RuntimeVisibleAnnotations");
+        let task_action_desc = cp.utf8("Lorg/gradle/api/tasks/TaskAction;");
+        let source_file_attr_name = cp.utf8("SourceFile");
+        let source_file_val = cp.utf8(if include_flaky_patterns {
+            "FlakyTask.java"
+        } else {
+            "CleanHelper.java"
+        });
+
+        let mut code = Vec::new();
+        if include_flaky_patterns {
+            code.push(0x2a); // aload_0
+            code.push(0x01); // aconst_null
+            code.push(0xb5); // putfield counter
+            code.extend_from_slice(&counter_ref.to_be_bytes());
+            code.push(0xb8); // invokestatic System.getenv()Map
+            code.extend_from_slice(&getenv_ref.to_be_bytes());
+            code.push(0x57); // pop
+            code.push(0x0a); // lconst_1
+            code.push(0xb8); // invokestatic Thread.sleep(J)V
+            code.extend_from_slice(&sleep_ref.to_be_bytes());
+            code.push(0x2a); // aload_0
+            code.push(0xb4); // getfield counter
+            code.extend_from_slice(&counter_ref.to_be_bytes());
+            code.push(0xb6); // invokevirtual String.length()I
+            code.extend_from_slice(&str_len_ref.to_be_bytes());
+            code.push(0x57); // pop
+            code.push(0xb1); // return
+        } else {
+            code.push(0xb1); // return
+        }
+
+        let lnt_entries: &[(u16, u16)] = if include_flaky_patterns {
+            &[(0, 12), (5, 13), (9, 14), (13, 16), (21, 17)]
+        } else {
+            &[(0, 5)]
+        };
+        let mut lnt = Vec::new();
+        lnt.extend_from_slice(&lnt_attr_name.to_be_bytes());
+        lnt.extend_from_slice(&((2 + 4 * lnt_entries.len()) as u32).to_be_bytes());
+        lnt.extend_from_slice(&(lnt_entries.len() as u16).to_be_bytes());
+        for &(pc, line) in lnt_entries {
+            lnt.extend_from_slice(&pc.to_be_bytes());
+            lnt.extend_from_slice(&line.to_be_bytes());
+        }
+
+        let mut code_attr = Vec::new();
+        code_attr.extend_from_slice(&code_attr_name.to_be_bytes());
+        let code_attr_len = 2 + 2 + 4 + code.len() + 2 + 2 + lnt.len();
+        code_attr.extend_from_slice(&(code_attr_len as u32).to_be_bytes());
+        code_attr.extend_from_slice(&4u16.to_be_bytes());
+        code_attr.extend_from_slice(&1u16.to_be_bytes());
+        code_attr.extend_from_slice(&(code.len() as u32).to_be_bytes());
+        code_attr.extend_from_slice(&code);
+        code_attr.extend_from_slice(&0u16.to_be_bytes());
+        code_attr.extend_from_slice(&1u16.to_be_bytes());
+        code_attr.extend_from_slice(&lnt);
+
+        let mut bump_code = Vec::new();
+        bump_code.push(0x2a); // aload_0
+        bump_code.push(0x59); // dup
+        bump_code.push(0xb4); // getfield hits
+        bump_code.extend_from_slice(&hits_ref.to_be_bytes());
+        bump_code.push(0x04); // iconst_1
+        bump_code.push(0x60); // iadd
+        bump_code.push(0xb5); // putfield hits
+        bump_code.extend_from_slice(&hits_ref.to_be_bytes());
+        bump_code.push(0xb1); // return
+        let mut bump_lnt = Vec::new();
+        bump_lnt.extend_from_slice(&lnt_attr_name.to_be_bytes());
+        bump_lnt.extend_from_slice(&6u32.to_be_bytes());
+        bump_lnt.extend_from_slice(&1u16.to_be_bytes());
+        bump_lnt.extend_from_slice(&0u16.to_be_bytes());
+        bump_lnt.extend_from_slice(&20u16.to_be_bytes());
+        let mut bump_code_attr = Vec::new();
+        bump_code_attr.extend_from_slice(&code_attr_name.to_be_bytes());
+        let bump_code_attr_len = 2 + 2 + 4 + bump_code.len() + 2 + 2 + bump_lnt.len();
+        bump_code_attr.extend_from_slice(&(bump_code_attr_len as u32).to_be_bytes());
+        bump_code_attr.extend_from_slice(&3u16.to_be_bytes());
+        bump_code_attr.extend_from_slice(&1u16.to_be_bytes());
+        bump_code_attr.extend_from_slice(&(bump_code.len() as u32).to_be_bytes());
+        bump_code_attr.extend_from_slice(&bump_code);
+        bump_code_attr.extend_from_slice(&0u16.to_be_bytes());
+        bump_code_attr.extend_from_slice(&1u16.to_be_bytes());
+        bump_code_attr.extend_from_slice(&bump_lnt);
+
+        let mut rva_attr = Vec::new();
+        rva_attr.extend_from_slice(&rva_attr_name.to_be_bytes());
+        rva_attr.extend_from_slice(&6u32.to_be_bytes());
+        rva_attr.extend_from_slice(&1u16.to_be_bytes());
+        rva_attr.extend_from_slice(&task_action_desc.to_be_bytes());
+        rva_attr.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&52u16.to_be_bytes());
+        out.extend_from_slice(&((cp.entries.len() + 1) as u16).to_be_bytes());
+        for entry in cp.entries {
+            out.extend_from_slice(&entry);
+        }
+        out.extend_from_slice(&0x0021u16.to_be_bytes());
+        out.extend_from_slice(&this_cls.to_be_bytes());
+        out.extend_from_slice(&super_cls.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+
+        // fields: 2 for FlakyTask (counter + volatile hits), 1 final for CleanHelper
+        if include_flaky_patterns {
+            out.extend_from_slice(&2u16.to_be_bytes());
+            out.extend_from_slice(&0x0001u16.to_be_bytes());
+            out.extend_from_slice(&field_name.to_be_bytes());
+            out.extend_from_slice(&field_desc.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&0x0041u16.to_be_bytes()); // ACC_PUBLIC | ACC_VOLATILE
+            out.extend_from_slice(&vol_field_name.to_be_bytes());
+            out.extend_from_slice(&vol_field_desc.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+        } else {
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&0x0011u16.to_be_bytes()); // ACC_PUBLIC | ACC_FINAL
+            out.extend_from_slice(&field_name.to_be_bytes());
+            out.extend_from_slice(&field_desc.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        if include_flaky_patterns {
+            out.extend_from_slice(&2u16.to_be_bytes());
+            out.extend_from_slice(&0x0021u16.to_be_bytes()); // ACC_PUBLIC | ACC_SYNCHRONIZED
+            out.extend_from_slice(&run_name.to_be_bytes());
+            out.extend_from_slice(&run_desc.to_be_bytes());
+            out.extend_from_slice(&2u16.to_be_bytes());
+            out.extend_from_slice(&code_attr);
+            out.extend_from_slice(&rva_attr);
+
+            out.extend_from_slice(&0x0001u16.to_be_bytes()); // ACC_PUBLIC
+            out.extend_from_slice(&bump_name.to_be_bytes());
+            out.extend_from_slice(&bump_desc.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&bump_code_attr);
+        } else {
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&0x0001u16.to_be_bytes()); // ACC_PUBLIC
+            out.extend_from_slice(&run_name.to_be_bytes());
+            out.extend_from_slice(&run_desc.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&code_attr);
+        }
+
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&source_file_attr_name.to_be_bytes());
+        out.extend_from_slice(&2u32.to_be_bytes());
+        out.extend_from_slice(&source_file_val.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn handle_audit_bytecode_scans_classes_writes_summary_and_returns_exit_code() {
+        let dir = TempDir::new();
+        let clean_cp = dir.path().join("clean/com/example");
+        let flaky_cp = dir.path().join("flaky/com/example");
+        std::fs::create_dir_all(&clean_cp).unwrap();
+        std::fs::create_dir_all(&flaky_cp).unwrap();
+        std::fs::write(
+            clean_cp.join("CleanHelper.class"),
+            build_synthetic_test_class(false),
+        )
+        .unwrap();
+        std::fs::write(
+            flaky_cp.join("FlakyTask.class"),
+            build_synthetic_test_class(true),
+        )
+        .unwrap();
+
+        // Missing classpath & project_dir fails cleanly.
+        let empty_args = AuditBytecodeArgs::default();
+        assert!(handle_audit_bytecode(&empty_args).is_err());
+
+        // Clean class returns exit code 0 and writes summary.
+        let summary_path = dir.path().join("out/class-summary-v1.bin");
+        let clean_args = AuditBytecodeArgs {
+            classpath: vec![dir.path().join("clean")],
+            project_dir: None,
+            gradle: false,
+            write_summary: Some(summary_path.clone()),
+            java_release: None,
+            json: true,
+        };
+        assert_eq!(handle_audit_bytecode(&clean_args).unwrap(), 0);
+        assert!(summary_path.is_file());
+
+        // FlakyTask with --gradle detects findings and returns exit code 1.
+        let flaky_args = AuditBytecodeArgs {
+            classpath: vec![dir.path().join("flaky")],
+            project_dir: None,
+            gradle: true,
+            write_summary: None,
+            java_release: None,
+            json: false,
+        };
+        assert_eq!(handle_audit_bytecode(&flaky_args).unwrap(), 1);
+    }
+
+    #[test]
+    fn handle_slice_crash_and_surgical_check_wire_conflict_sites_into_run_request() {
+        use crate::cli::{CliCommand, RewindCli};
+        use clap::Parser;
+
+        #[derive(Clone, Debug, Args)]
+        struct EmptyExtra {}
+
+        struct SurgicalBackend;
+        impl CliBackend for SurgicalBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindjvm"
+            }
+
+            fn resolve_for_check(
+                &self,
+                args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                Ok(ResolvedRunContext {
+                    runtime: RuntimeKind::Jvm,
+                    runtime_version: "21".to_string(),
+                    target: "com.example.FlakyTaskTest".to_string(),
+                    target_kind: "junit".to_string(),
+                    preempt_on: "line".to_string(),
+                    inputs_hash: "sha256:surgical".to_string(),
+                    virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                    timezone: DEFAULT_TIMEZONE.to_string(),
+                    locale: DEFAULT_LOCALE.to_string(),
+                    perturbations: args.try_resolved_perturbations()?,
+                    adapter: Box::new(EchoConfigAdapter),
+                })
+            }
+
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                Ok((
+                    Box::new(EchoConfigAdapter),
+                    "junit".to_string(),
+                    "line".to_string(),
+                ))
+            }
+        }
+
+        let dir = TempDir::new();
+        let classes_root = dir.path().join("classes");
+        let pkg_dir = classes_root.join("com/example");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("FlakyTask.class"),
+            build_synthetic_test_class(true),
+        )
+        .unwrap();
+
+        let trace_path = dir.path().join("crash.txt");
+        std::fs::write(
+            &trace_path,
+            "java.lang.NullPointerException: Cannot invoke \"String.length()\" because \"this.counter\" is null\n\tat com.example.FlakyTask.run(FlakyTask.java:16)\n",
+        )
+        .unwrap();
+        let bci_set_path = dir.path().join("out/target-bci.json");
+
+        let slice_args = SliceCrashArgs {
+            classpath: vec![classes_root],
+            stack_trace_file: Some(trace_path),
+            stack_trace: None,
+            output_bci_set: Some(bci_set_path.clone()),
+            json: true,
+        };
+        assert_eq!(handle_slice_crash(&slice_args).unwrap(), 0);
+        assert!(bci_set_path.is_file());
+
+        let parsed_bci_set = rewind_core::classfile::slicer::TargetBciSet::from_path_or_json(
+            bci_set_path.to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_sites = parsed_bci_set.to_conflict_sites();
+        assert!(
+            !expected_sites.is_empty(),
+            "expected non-empty conflict_sites from sliced crash trace"
+        );
+
+        let store_path = dir.path().join("runs");
+        let cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--seeds",
+            "1",
+            "--jobs",
+            "1",
+            "--no-cache",
+            "--no-analyze",
+            "--store",
+            store_path.to_str().unwrap(),
+            "--strategy",
+            "surgical",
+            "--target-bci-set",
+            bci_set_path.to_str().unwrap(),
+            "--",
+            "com.example.FlakyTaskTest",
+        ])
+        .unwrap();
+        let check_args = match cli.command {
+            CliCommand::Check(c) => c,
+            _ => panic!("expected check"),
+        };
+
+        let backend = SurgicalBackend;
+        let outcome = execute_check_with_backend(&check_args, &backend).unwrap();
+        assert_eq!(outcome.batch.records.len(), 1);
+        let rec = &outcome.batch.records[0];
+        assert_eq!(rec.strategy, StrategyKind::Conflict);
+
+        let store = RunStore::new(store_path);
+        let (_, run_dir) = store.resolve_run(&rec.run_id).unwrap();
+        let captured_cfg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(run_dir.join("captured_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(captured_cfg["strategy"], "conflict");
+        assert_eq!(
+            captured_cfg["conflictSites"],
+            serde_json::json!(expected_sites)
+        );
     }
 }

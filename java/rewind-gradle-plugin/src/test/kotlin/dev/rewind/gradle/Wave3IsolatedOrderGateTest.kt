@@ -1,0 +1,510 @@
+package dev.rewind.gradle
+
+import org.gradle.testfixtures.ProjectBuilder
+import org.gradle.testkit.runner.GradleRunner
+import org.gradle.testkit.runner.TaskOutcome
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.util.Collections
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.jar.JarEntry
+import java.util.jar.JarFile
+import java.util.jar.JarOutputStream
+
+class Wave3IsolatedOrderGateTest {
+
+    private fun readResourceText(name: String): String {
+        val stream = javaClass.classLoader.getResourceAsStream(name)
+        if (stream != null) {
+            return stream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+        }
+        return File("src/main/resources/$name").readText(StandardCharsets.UTF_8)
+    }
+
+    private fun buildPluginJar(target: File): File {
+        val pluginClasspath = GradleRunner.create().withPluginClasspath().pluginClasspath
+        JarOutputStream(target.outputStream()).use { out ->
+            val seen = HashSet<String>()
+            if (seen.add("META-INF/MANIFEST.MF")) {
+                out.putNextEntry(JarEntry("META-INF/MANIFEST.MF"))
+                out.write("Manifest-Version: 1.0\n".toByteArray(StandardCharsets.UTF_8))
+                out.closeEntry()
+            }
+            fun copyDir(base: File) {
+                if (!base.isDirectory) return
+                base.walkTopDown().filter { it.isFile }.forEach { f ->
+                    val rel = f.relativeTo(base).invariantSeparatorsPath
+                    if (!rel.equals("META-INF/MANIFEST.MF", ignoreCase = true) && seen.add(rel)) {
+                        out.putNextEntry(JarEntry(rel))
+                        f.inputStream().use { it.copyTo(out) }
+                        out.closeEntry()
+                    }
+                }
+            }
+            for (entry in pluginClasspath) {
+                if (entry.isDirectory) {
+                    copyDir(entry)
+                } else if (entry.isFile && entry.name.endsWith(".jar")) {
+                    JarFile(entry).use { src ->
+                        val entries = src.entries()
+                        while (entries.hasMoreElements()) {
+                            val e = entries.nextElement()
+                            if (e.isDirectory) continue
+                            val upper = e.name.uppercase(Locale.ROOT)
+                            if (upper == "META-INF/MANIFEST.MF" ||
+                                upper == "META-INF/INDEX.LIST" ||
+                                upper == "MODULE-INFO.CLASS" ||
+                                upper.endsWith("/MODULE-INFO.CLASS") ||
+                                (upper.startsWith("META-INF/") && (
+                                    upper.endsWith(".SF") || upper.endsWith(".DSA") ||
+                                        upper.endsWith(".RSA") || upper.endsWith(".EC") ||
+                                        upper.startsWith("META-INF/SIG-")
+                                    ))
+                            ) {
+                                continue
+                            }
+                            if (seen.add(e.name)) {
+                                out.putNextEntry(JarEntry(e.name))
+                                src.getInputStream(e).use { it.copyTo(out) }
+                                out.closeEntry()
+                            }
+                        }
+                    }
+                }
+            }
+            if ("dev/rewind/gradle/RewindProfilePlugin.class" !in seen) {
+                copyDir(File("build/classes/kotlin/main"))
+            }
+            check("dev/rewind/gradle/RewindProfilePlugin.class" in seen) {
+                "Incomplete plugin JAR built at ${target.absolutePath}"
+            }
+        }
+        return target
+    }
+
+    private fun parseTaskOrderPaths(orderFile: File): List<String> {
+        assertTrue(orderFile.isFile, "Expected task-order.txt at ${orderFile.absolutePath}")
+        return orderFile.readLines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .mapNotNull { line -> line.split('\t').firstOrNull()?.trim() }
+    }
+
+    @Test
+    fun `binary control file round-trip and text fallback and corrupt file safety`(@TempDir tempDir: File) {
+        val binFile = File(tempDir, ".rewind/active-task-order.bin")
+        val spec = ActiveTaskOrderSpec(
+            seed = 42L,
+            orderedTasks = listOf(":subA:step", ":subB:step", ":subC:step"),
+            swapTaskPair = ":subA:step" to ":subB:step",
+            flags = 3
+        )
+        RewindIsolatedOrderGateService.writeControlFileBinary(binFile, spec)
+        assertTrue(binFile.isFile)
+        val rawHeader = binFile.readBytes().copyOfRange(0, 4).toString(Charsets.UTF_8)
+        assertEquals("RWTO", rawHeader)
+        assertEquals(spec, RewindIsolatedOrderGateService.readControlFile(binFile))
+
+        val noSwapSpec = ActiveTaskOrderSpec(
+            seed = 77L,
+            orderedTasks = listOf(":only:a", ":only:b"),
+            swapTaskPair = null,
+            flags = 0
+        )
+        RewindIsolatedOrderGateService.writeControlFileBinary(binFile, noSwapSpec)
+        assertEquals(noSwapSpec, RewindIsolatedOrderGateService.readControlFile(binFile))
+
+        val textFile = File(tempDir, ".rewind/active-task-order.txt")
+        textFile.writeText("# comment\nseed=99\nswap=:a,:b\n:a\n:b\n")
+        assertEquals(
+            ActiveTaskOrderSpec(
+                seed = 99L,
+                orderedTasks = listOf(":a", ":b"),
+                swapTaskPair = ":a" to ":b"
+            ),
+            RewindIsolatedOrderGateService.readControlFile(textFile)
+        )
+
+        val corruptFile = File(tempDir, ".rewind/corrupt.bin")
+        corruptFile.writeBytes(byteArrayOf(0x52, 0x57, 0x54, 0x4F, 0x00, 0x01, 0x00))
+        assertNull(RewindIsolatedOrderGateService.readControlFile(corruptFile))
+
+        val emptyFile = File(tempDir, ".rewind/empty.bin")
+        emptyFile.writeBytes(ByteArray(0))
+        assertNull(RewindIsolatedOrderGateService.readControlFile(emptyFile))
+        assertNull(RewindIsolatedOrderGateService.readControlFile(File(tempDir, ".rewind/missing.bin")))
+    }
+
+    @Test
+    fun `computeSeededPriority is deterministic and varies across seeds`() {
+        val tasks = (0 until 10).map { ":sub$it:work" }
+        for (t in tasks) {
+            assertEquals(
+                RewindIsolatedOrderGateService.computeSeededPriority(12345L, t),
+                RewindIsolatedOrderGateService.computeSeededPriority(12345L, t)
+            )
+        }
+
+        val orderSeed1 = tasks.sortedBy { RewindIsolatedOrderGateService.computeSeededPriority(1L, it) }
+        val orderSeed2 = tasks.sortedBy { RewindIsolatedOrderGateService.computeSeededPriority(2L, it) }
+        val orderSeed99 = tasks.sortedBy { RewindIsolatedOrderGateService.computeSeededPriority(99L, it) }
+        assertNotEquals(orderSeed1, orderSeed2)
+        assertNotEquals(orderSeed1, orderSeed99)
+    }
+
+    @Test
+    fun `concurrent barrier enforces active task order across parallel threads`(@TempDir tempDir: File) {
+        val controlFile = File(tempDir, ".rewind/active-task-order.bin")
+        val outputFile = File(tempDir, "build/reports/rewind/task-order.txt")
+        RewindIsolatedOrderGateService.writeControlFileBinary(
+            controlFile,
+            ActiveTaskOrderSpec(seed = 7L, orderedTasks = listOf(":a", ":b", ":c"))
+        )
+
+        val project = ProjectBuilder.builder().withProjectDir(tempDir).build()
+        val service = RewindIsolatedOrderGateService.registerService(
+            project = project,
+            seed = 7L,
+            controlFile = controlFile,
+            outputFile = outputFile,
+            gateTimeoutMs = 5_000L
+        ).get()
+        service.registerPlannedTasks(listOf(":a", ":b", ":c"))
+
+        val observed = Collections.synchronizedList(mutableListOf<String>())
+        val startGate = CountDownLatch(1)
+        val okA = AtomicBoolean(false)
+        val okB = AtomicBoolean(false)
+        val okC = AtomicBoolean(false)
+
+        val threadC = Thread {
+            startGate.await()
+            okC.set(service.awaitTurn(":c"))
+            observed.add(":c")
+            service.markCompleted(":c")
+        }
+        val threadB = Thread {
+            startGate.await()
+            okB.set(service.awaitTurn(":b"))
+            observed.add(":b")
+            service.markCompleted(":b")
+        }
+        val threadA = Thread {
+            startGate.await()
+            Thread.sleep(30L)
+            okA.set(service.awaitTurn(":a"))
+            observed.add(":a")
+            service.markCompleted(":a")
+        }
+
+        threadC.start()
+        threadB.start()
+        threadA.start()
+        startGate.countDown()
+
+        threadA.join(5_000L)
+        threadB.join(5_000L)
+        threadC.join(5_000L)
+
+        assertTrue(okA.get() && okB.get() && okC.get())
+        assertEquals(listOf(":a", ":b", ":c"), observed)
+        assertEquals(listOf(":a", ":b", ":c"), service.recordedOrder())
+
+        service.close()
+        val lines = outputFile.readLines()
+        assertTrue(lines.contains("# rewind task order seed=7"), "Lines: $lines")
+        val entries = lines.filter { it.isNotBlank() && !it.startsWith("#") }
+        assertEquals(listOf(":a\tExecuted", ":b\tExecuted", ":c\tExecuted"), entries)
+    }
+
+    @Test
+    fun `failed predecessor unblocks downstream task without waiting for timeout`(@TempDir tempDir: File) {
+        val controlFile = File(tempDir, ".rewind/active-task-order.bin")
+        RewindIsolatedOrderGateService.writeControlFileBinary(
+            controlFile,
+            ActiveTaskOrderSpec(seed = 13L, orderedTasks = listOf(":a", ":b"))
+        )
+
+        val project = ProjectBuilder.builder().withProjectDir(tempDir).build()
+        val service = RewindIsolatedOrderGateService.registerService(
+            project = project,
+            seed = 13L,
+            controlFile = controlFile,
+            outputFile = File(tempDir, "build/reports/rewind/task-order.txt"),
+            gateTimeoutMs = 10_000L
+        ).get()
+        service.registerPlannedTasks(listOf(":a", ":b"))
+
+        val resultB = AtomicBoolean(true)
+        val elapsedMs = AtomicLong(-1L)
+        val enteredWait = CountDownLatch(1)
+        val waiter = Thread {
+            val startNs = System.nanoTime()
+            enteredWait.countDown()
+            resultB.set(service.awaitTurn(":b"))
+            elapsedMs.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs))
+        }
+        waiter.start()
+        assertTrue(enteredWait.await(2_000L, TimeUnit.MILLISECONDS))
+        Thread.sleep(20L)
+        service.markCompleted(":a", "Failed", failed = true)
+
+        waiter.join(3_000L)
+        assertFalse(waiter.isAlive)
+        assertFalse(resultB.get())
+        assertTrue(elapsedMs.get() in 0L until 2_000L, "Expected fast unblock, took ${elapsedMs.get()}ms")
+    }
+
+    @Test
+    fun `plannedTasks subset avoids blocking on unscheduled predecessor`(@TempDir tempDir: File) {
+        val controlFile = File(tempDir, ".rewind/active-task-order.bin")
+        RewindIsolatedOrderGateService.writeControlFileBinary(
+            controlFile,
+            ActiveTaskOrderSpec(seed = 19L, orderedTasks = listOf(":a", ":b", ":c"))
+        )
+
+        val project = ProjectBuilder.builder().withProjectDir(tempDir).build()
+        val service = RewindIsolatedOrderGateService.registerService(
+            project = project,
+            seed = 19L,
+            controlFile = controlFile,
+            outputFile = File(tempDir, "build/reports/rewind/task-order.txt"),
+            gateTimeoutMs = 5_000L
+        ).get()
+        service.registerPlannedTasks(listOf(":b", ":c"))
+
+        val cDone = CountDownLatch(1)
+        val okC = AtomicBoolean(false)
+        val threadC = Thread {
+            okC.set(service.awaitTurn(":c"))
+            service.markCompleted(":c")
+            cDone.countDown()
+        }
+        threadC.start()
+
+        assertTrue(service.awaitTurn(":b"))
+        Thread.sleep(20L)
+        assertEquals(1L, cDone.count, ":c must wait on scheduled :b before :b completes")
+        service.markCompleted(":b")
+
+        assertTrue(cDone.await(3_000L, TimeUnit.MILLISECONDS))
+        assertTrue(okC.get())
+        assertEquals(listOf(":b", ":c"), service.recordedOrder())
+    }
+
+    @Test
+    fun `groovy init scripts exist, are valid Groovy syntax, and do not exclude nested builds`() {
+        val initGroovy = readResourceText("rewind-init.gradle")
+        val profileGroovy = readResourceText("rewind-profile-init.gradle")
+
+        for ((name, text) in listOf(
+            "rewind-init.gradle" to initGroovy,
+            "rewind-profile-init.gradle" to profileGroovy
+        )) {
+            assertTrue(text.contains("initscript {"), "$name must declare initscript {")
+            assertTrue(text.contains("gradle.beforeProject"), "$name must attach via gradle.beforeProject")
+            assertFalse(text.contains("if (gradle.parent == null)"), "$name must not exclude nested builds")
+            assertFalse(text.contains("gradle.parent == null"), "$name must not contain gradle.parent == null")
+            assertFalse(text.contains("runCatching"), "$name must not use Kotlin runCatching")
+            assertFalse(text.contains("listOfNotNull"), "$name must not use Kotlin listOfNotNull")
+            assertFalse(text.contains("\nval "), "$name must not declare Kotlin val")
+        }
+    }
+
+    @Test
+    fun `Gradle TestKit end-to-end Groovy init scripts attach to root and includedBuild with configuration cache`(
+        @TempDir tempDir: File
+    ) {
+        val projectDir = File(tempDir, "multi-build").apply { mkdirs() }
+        File(projectDir, "settings.gradle").writeText(
+            """
+            rootProject.name = 'groovy-init-root'
+            includeBuild('included-lib')
+            """.trimIndent()
+        )
+        File(projectDir, "build.gradle").writeText(
+            """
+            tasks.register('rootTask') {
+                doLast { println 'ROOT_OK' }
+            }
+            """.trimIndent()
+        )
+        val includedDir = File(projectDir, "included-lib").apply { mkdirs() }
+        File(includedDir, "settings.gradle").writeText("rootProject.name = 'included-lib'\n")
+        File(includedDir, "build.gradle").writeText(
+            """
+            tasks.register('greet') {
+                doLast { println 'INCLUDED_OK' }
+            }
+            """.trimIndent()
+        )
+
+        val rewindInitFile = File(tempDir, "rewind-init.gradle").apply {
+            writeText(readResourceText("rewind-init.gradle"))
+        }
+        val profileInitFile = File(tempDir, "rewind-profile-init.gradle").apply {
+            writeText(readResourceText("rewind-profile-init.gradle"))
+        }
+
+        // Standalone mode (no pluginJar supplied): both init scripts must succeed cleanly under CC.
+        val noJarInit = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "rootTask",
+                ":included-lib:greet",
+                "-I",
+                rewindInitFile.absolutePath,
+                "--configuration-cache",
+                "--max-workers=2"
+            )
+            .build()
+        assertEquals(TaskOutcome.SUCCESS, noJarInit.task(":rootTask")?.outcome)
+        assertTrue(noJarInit.output.contains("ROOT_OK"))
+        assertTrue(noJarInit.output.contains("INCLUDED_OK"))
+
+        val noJarProfile = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "rootTask",
+                ":included-lib:greet",
+                "-I",
+                profileInitFile.absolutePath,
+                "--configuration-cache",
+                "--max-workers=2"
+            )
+            .build()
+        assertEquals(TaskOutcome.SUCCESS, noJarProfile.task(":rootTask")?.outcome)
+        assertTrue(noJarProfile.output.contains("ROOT_OK"))
+        assertTrue(noJarProfile.output.contains("INCLUDED_OK"))
+
+        // With pluginJar supplied: both init scripts attach plugin classes cleanly under CC.
+        val pluginJar = buildPluginJar(File(tempDir, "rewind-gradle-plugin.jar"))
+        val withJarInit = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "rootTask",
+                ":included-lib:greet",
+                "-I",
+                rewindInitFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "--configuration-cache",
+                "--max-workers=2"
+            )
+            .build()
+        assertEquals(TaskOutcome.SUCCESS, withJarInit.task(":rootTask")?.outcome)
+        assertTrue(withJarInit.output.contains("ROOT_OK"))
+        assertTrue(withJarInit.output.contains("INCLUDED_OK"))
+
+        val withJarProfile = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "rootTask",
+                ":included-lib:greet",
+                "-I",
+                profileInitFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "--configuration-cache",
+                "--max-workers=2"
+            )
+            .build()
+        assertEquals(TaskOutcome.SUCCESS, withJarProfile.task(":rootTask")?.outcome)
+        assertTrue(withJarProfile.output.contains("ROOT_OK"))
+        assertTrue(withJarProfile.output.contains("INCLUDED_OK"))
+    }
+
+    @Test
+    fun `Gradle TestKit end-to-end RewindIsolatedOrderGateService works across subprojects under configuration cache without allprojects`(
+        @TempDir projectDir: File
+    ) {
+        File(projectDir, "settings.gradle.kts").writeText(
+            """
+            rootProject.name = "isolated-order-gate-test"
+            include(":subA", ":subB")
+            """.trimIndent()
+        )
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("dev.rewind.jvm") apply false
+            }
+            """.trimIndent()
+        )
+
+        val subADir = File(projectDir, "subA").apply { mkdirs() }
+        File(subADir, "build.gradle.kts").writeText(
+            """
+            val svc = dev.rewind.gradle.RewindIsolatedOrderGateService.registerService(project)
+            tasks.register("work") {
+                doLast {
+                    println("EXECUTED :subA:work")
+                }
+            }
+            dev.rewind.gradle.RewindIsolatedOrderGateService.configureProjectIsolated(project, svc)
+            """.trimIndent()
+        )
+
+        val subBDir = File(projectDir, "subB").apply { mkdirs() }
+        File(subBDir, "build.gradle.kts").writeText(
+            """
+            val svc = dev.rewind.gradle.RewindIsolatedOrderGateService.registerService(project)
+            tasks.register("work") {
+                doLast {
+                    println("EXECUTED :subB:work")
+                }
+            }
+            dev.rewind.gradle.RewindIsolatedOrderGateService.configureProjectIsolated(project, svc)
+            """.trimIndent()
+        )
+
+        val controlFile = File(projectDir, ".rewind/active-task-order.bin")
+        val orderReport = File(projectDir, "build/reports/rewind/task-order.txt")
+
+        RewindIsolatedOrderGateService.writeControlFileBinary(
+            controlFile,
+            ActiveTaskOrderSpec(seed = 11L, orderedTasks = listOf(":subB:work", ":subA:work"))
+        )
+        val run1 = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("--configuration-cache", "--parallel", "--max-workers=2", ":subA:work", ":subB:work")
+            .build()
+        assertEquals(TaskOutcome.SUCCESS, run1.task(":subA:work")?.outcome)
+        assertEquals(TaskOutcome.SUCCESS, run1.task(":subB:work")?.outcome)
+        assertEquals(listOf(":subB:work", ":subA:work"), parseTaskOrderPaths(orderReport))
+
+        // Flip active order without modifying any build script: CC must be reused and order reversed.
+        RewindIsolatedOrderGateService.writeControlFileBinary(
+            controlFile,
+            ActiveTaskOrderSpec(seed = 22L, orderedTasks = listOf(":subA:work", ":subB:work"))
+        )
+        val run2 = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "--configuration-cache",
+                "--parallel",
+                "--max-workers=2",
+                ":subA:work",
+                ":subB:work"
+            )
+            .build()
+        assertTrue(
+            run2.output.contains("Reusing configuration cache."),
+            "Expected configuration cache reuse in Run 2:\n${run2.output}"
+        )
+        assertEquals(TaskOutcome.SUCCESS, run2.task(":subA:work")?.outcome)
+        assertEquals(TaskOutcome.SUCCESS, run2.task(":subB:work")?.outcome)
+        assertEquals(listOf(":subA:work", ":subB:work"), parseTaskOrderPaths(orderReport))
+    }
+}

@@ -29,7 +29,51 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+static NEXT_UNINSTRUMENTED_ARGFILE_ID: AtomicU64 = AtomicU64::new(0);
+
+struct ArgfileDirCleanup(PathBuf);
+
+impl Drop for ArgfileDirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Read `JAVA_VERSION` or `IMPLEMENTOR_VERSION` directly from `<jdk_home>/release`
+/// without spawning a `java -version` subprocess.
+pub fn read_jdk_version_from_release(jdk_home: &Path) -> Option<String> {
+    rewind_core::capsule::release_version(jdk_home)
+}
+
+/// Infer the deciding step from a trace given an optional failure step, supporting both
+/// `STEP`-instrumented traces and `sync`-only / Lipton-reduced traces.
+pub fn infer_deciding_step_from_events(
+    events: &[CanonicalEvent],
+    failure_step: Option<u64>,
+) -> Option<u64> {
+    let end = failure_step?;
+    if let Some(ev) = events
+        .iter()
+        .rev()
+        .find(|e| e.step <= end && e.kind == rewind_core::schema::EventKind::Step)
+    {
+        return Some(ev.step);
+    }
+    if let Some(ev) = events.iter().rev().find(|e| {
+        e.step <= end
+            && e.step > 0
+            && !matches!(
+                e.kind,
+                rewind_core::schema::EventKind::RunStart | rewind_core::schema::EventKind::RunEnd
+            )
+    }) {
+        return Some(ev.step);
+    }
+    (end > 0).then_some(end)
+}
 
 const DEFAULT_MAX_STEPS: u64 = 100_000;
 const DEFAULT_TIMEOUT_VIRTUAL_NS: u64 = 30_000_000_000;
@@ -181,6 +225,39 @@ impl JvmReproExecutor {
         args
     }
 
+    fn resolve_runtime_version(&self, plan: &ReproLaunchPlan, java_exe: &Path) -> String {
+        if let Some(ver) = plan
+            .jdk_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ver.to_string();
+        }
+        if let Some(home) = plan.jdk_home.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(ver) = read_jdk_version_from_release(Path::new(home)) {
+                return ver;
+            }
+        }
+        if let Some(ver) = java_exe
+            .parent()
+            .and_then(Path::parent)
+            .and_then(read_jdk_version_from_release)
+        {
+            return ver;
+        }
+        if let Ok(canon) = java_exe.canonicalize() {
+            if let Some(ver) = canon
+                .parent()
+                .and_then(Path::parent)
+                .and_then(read_jdk_version_from_release)
+            {
+                return ver;
+            }
+        }
+        query_java_version(java_exe).unwrap_or_else(|_| "17".to_string())
+    }
+
     fn build_worker_and_request(
         &self,
         plan: &ReproLaunchPlan,
@@ -189,13 +266,7 @@ impl JvmReproExecutor {
     ) -> Result<(JvmWorker, RunRequest)> {
         let work_dir = self.resolve_working_dir(plan);
         let java_exe = self.resolve_java_exe(plan)?;
-        let runtime_version = plan
-            .jdk_version
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                query_java_version(&java_exe).unwrap_or_else(|_| "17".to_string())
-            });
+        let runtime_version = self.resolve_runtime_version(plan, &java_exe);
         let agent_jar = find_agent_jar(self.agent_jar_override.as_deref(), &work_dir)?;
 
         let joined_plan_cp = if self.cp_override.is_none() && !plan.classpath.is_empty() {
@@ -295,13 +366,19 @@ impl ReproExecutor for JvmReproExecutor {
         } else {
             plan.test_order.join(" ")
         };
+        let argfile_dir = env::temp_dir().join(format!(
+            "rewind-uninst-{}-{}",
+            std::process::id(),
+            NEXT_UNINSTRUMENTED_ARGFILE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _argfile_cleanup = ArgfileDirCleanup(argfile_dir.clone());
         let mut cmd = Command::new(self.resolve_java_exe(plan)?);
         cmd.current_dir(work_dir)
             .env_remove("REWIND_CONFIG")
             .args(Self::safe_jvm_args_and_props(plan))
             .args(rewindjvm_cli::worker::classpath_args(
                 &classpath,
-                Path::new(""),
+                &argfile_dir,
             )?)
             .args([
                 "dev.rewind.agent.RewindRunner",
@@ -396,7 +473,7 @@ impl ReproExecutor for JvmReproExecutor {
             sync_sketch: sketch.cloned(),
             sketch_path: None,
             sketch_window: 64,
-            jobs,
+            jobs: jobs.or(self.jobs),
             expected_signature: self.expected_signature.clone(),
             early_stop_on_match: true,
             no_warm_pool: template_req.no_warm_pool,
@@ -430,13 +507,8 @@ impl ReproExecutor for JvmReproExecutor {
             .0
             .failure
             .and_then(|f| f.step);
-        let deciding_step = failure_step.and_then(|end| {
-            self.load_run_events(failing_run_id)
-                .into_iter()
-                .rev()
-                .find(|e| e.step <= end && e.kind == rewind_core::schema::EventKind::Step)
-                .map(|e| e.step)
-        });
+        let events = self.load_run_events(failing_run_id);
+        let deciding_step = infer_deciding_step_from_events(&events, failure_step);
         let cfg = ProveConfig {
             jobs: self.jobs,
             expected_signature: self.expected_signature.clone(),
@@ -895,5 +967,193 @@ mod tests {
             rendered.contains("signature: matched=2 unmatched_failures=1"),
             "rendered={rendered}"
         );
+    }
+
+    #[test]
+    fn read_jdk_version_from_release_parses_java_and_implementor_versions() {
+        let dir = tempdir().unwrap();
+
+        let jdk_java = dir.path().join("jdk21");
+        fs::create_dir_all(jdk_java.join("bin")).unwrap();
+        fs::write(
+            jdk_java.join("release"),
+            "JAVA_VERSION=\"21.0.3\"\nIMPLEMENTOR_VERSION=\"Temurin-21.0.3+9\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_jdk_version_from_release(&jdk_java).as_deref(),
+            Some("21.0.3")
+        );
+
+        let jdk_impl = dir.path().join("jdk17");
+        fs::create_dir_all(jdk_impl.join("bin")).unwrap();
+        fs::write(
+            jdk_impl.join("release"),
+            "OS_NAME=\"Linux\"\nIMPLEMENTOR_VERSION=\"Temurin-17.0.9+9\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_jdk_version_from_release(&jdk_impl).as_deref(),
+            Some("Temurin-17.0.9+9")
+        );
+
+        let jdk_missing = dir.path().join("missing");
+        assert_eq!(read_jdk_version_from_release(&jdk_missing), None);
+
+        // Non-executable stub java proves resolve_runtime_version reads <jdkHome>/release
+        // without spawning `java -version`.
+        let stub_java_21 = jdk_java.join("bin/java");
+        fs::write(&stub_java_21, "not-executable").unwrap();
+        let stub_java_17 = jdk_impl.join("bin/java");
+        fs::write(&stub_java_17, "not-executable").unwrap();
+
+        let executor = JvmReproExecutor {
+            jobs: None,
+            expected_signature: None,
+            project_dir: dir.path().to_path_buf(),
+            store_dir: dir.path().join("runs"),
+            agent_jar_override: None,
+            cp_override: None,
+        };
+        let mut plan = ReproLaunchPlan {
+            task_path: ":test".to_string(),
+            target: "com.example.T#m".to_string(),
+            failing_class: None,
+            failing_method: None,
+            failing_fork: None,
+            test_order: vec![],
+            jdk_version: Some("23.0.1".to_string()),
+            jdk_home: Some(jdk_java.to_string_lossy().into_owned()),
+            executable: Some(stub_java_17.to_string_lossy().into_owned()),
+            jvm_args: vec![],
+            classpath: vec![],
+            system_properties: std::collections::BTreeMap::new(),
+            working_dir: None,
+            max_parallel_forks: None,
+            fork_every: None,
+            redacted_args_filtered: 0,
+            redacted_props_filtered: 0,
+            capsule_path: PathBuf::from("capsule-v1.json"),
+        };
+
+        assert_eq!(executor.resolve_runtime_version(&plan, &stub_java_17), "23.0.1");
+
+        plan.jdk_version = None;
+        assert_eq!(executor.resolve_runtime_version(&plan, &stub_java_17), "21.0.3");
+
+        plan.jdk_home = None;
+        assert_eq!(
+            executor.resolve_runtime_version(&plan, &stub_java_17),
+            "Temurin-17.0.9+9"
+        );
+    }
+
+    #[test]
+    fn infer_deciding_step_from_events_handles_step_and_sync_only_traces() {
+        use rewind_core::schema::EventKind;
+        let make_ev = |step: u64, kind: EventKind| CanonicalEvent {
+            step,
+            t: step * 10,
+            tid: "T0".to_string(),
+            kind,
+            op: "op".to_string(),
+            loc: "App.java:10".to_string(),
+            res: "L".to_string(),
+            detail: String::new(),
+        };
+
+        let step_trace = vec![
+            make_ev(0, EventKind::RunStart),
+            make_ev(2, EventKind::Step),
+            make_ev(4, EventKind::SyncAcquire),
+            make_ev(6, EventKind::Step),
+            make_ev(8, EventKind::RunEnd),
+        ];
+        assert_eq!(infer_deciding_step_from_events(&step_trace, Some(7)), Some(6));
+        assert_eq!(infer_deciding_step_from_events(&step_trace, None), None);
+
+        let sync_only_trace = vec![
+            make_ev(0, EventKind::RunStart),
+            make_ev(3, EventKind::SyncAcquire),
+            make_ev(5, EventKind::MemWrite),
+            make_ev(9, EventKind::RunEnd),
+        ];
+        assert_eq!(
+            infer_deciding_step_from_events(&sync_only_trace, Some(7)),
+            Some(5)
+        );
+        assert_eq!(infer_deciding_step_from_events(&[], Some(4)), Some(4));
+        assert_eq!(infer_deciding_step_from_events(&[], Some(0)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_uninstrumented_uses_argfile_for_large_classpaths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(&work_dir).unwrap();
+        let java = dir.path().join("java");
+        let agent = dir.path().join("agent.jar");
+        fs::write(&agent, []).unwrap();
+        fs::write(
+            &java,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  printf '%s\\n' \"$a\"\n  case \"$a\" in\n    @*) cat \"${a#@}\" ;;\n  esac\ndone\n",
+        )
+        .unwrap();
+        fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cp: Vec<String> = (0..40)
+            .map(|i| dir.path().join(format!("dep-{i}.jar")).to_string_lossy().into_owned())
+            .collect();
+
+        let plan = ReproLaunchPlan {
+            task_path: ":test".to_string(),
+            target: "com.example.T#m".to_string(),
+            failing_class: Some("com.example.T".to_string()),
+            failing_method: Some("m".to_string()),
+            failing_fork: None,
+            test_order: vec![],
+            jdk_version: None,
+            jdk_home: None,
+            executable: Some(java.to_string_lossy().into_owned()),
+            jvm_args: vec!["-Xmx256m".to_string()],
+            classpath: cp,
+            system_properties: std::collections::BTreeMap::new(),
+            working_dir: Some(work_dir.to_string_lossy().into_owned()),
+            max_parallel_forks: None,
+            fork_every: None,
+            redacted_args_filtered: 0,
+            redacted_props_filtered: 0,
+            capsule_path: PathBuf::from("capsule-v1.json"),
+        };
+
+        let executor = JvmReproExecutor {
+            jobs: None,
+            expected_signature: None,
+            project_dir: dir.path().to_path_buf(),
+            store_dir: dir.path().join("runs"),
+            agent_jar_override: Some(agent),
+            cp_override: None,
+        };
+        let out = executor.run_uninstrumented(&plan).unwrap();
+        assert!(out.passed, "stderr={}", out.stderr);
+        let argfile_line = out
+            .stdout
+            .lines()
+            .find(|l| l.starts_with('@') && l.ends_with(".args"))
+            .expect("expected @...args argument for >35 classpath entries");
+        let argfile_path = Path::new(&argfile_line[1..]);
+        assert!(
+            !argfile_path.exists(),
+            "temporary argfile {} should be cleaned up",
+            argfile_path.display()
+        );
+        assert!(out.stdout.contains("-cp \""));
+        assert!(out.stdout.contains(
+            "dev.rewind.agent.RewindRunner\n--uninstrumented\n--junit\ncom.example.T#m"
+        ));
+        assert!(!out.stdout.contains("gradlew"));
     }
 }

@@ -65,6 +65,73 @@ pub struct JvmCliExtra {
     /// Gradle test task name or path (e.g. `integrationTest` or `:app:integrationTest`).
     #[arg(long = "gradle-task", global = true, value_name = "TASK")]
     pub gradle_task: Option<String>,
+
+    /// Precomputed class summary file path forwarded as `-Drewind.classSummaryFile=<PATH>`.
+    #[arg(long = "class-summary-file", global = true, value_name = "PATH")]
+    pub class_summary_file: Option<PathBuf>,
+
+    /// Enable static undo log optimization (`-Drewind.staticUndoLog=true`).
+    #[arg(long = "static-undo-log", global = true)]
+    pub static_undo_log: bool,
+
+    /// Instrumented JAR cache directory forwarded as `-Drewind.jarCacheDir=<PATH>`.
+    #[arg(long = "jar-cache-dir", global = true, value_name = "PATH")]
+    pub jar_cache_dir: Option<PathBuf>,
+
+    /// Optional Leyden AOT (`-XX:AOTCache=`) or CDS (`-XX:SharedArchiveFile=`) cache path.
+    #[arg(long = "aot-cache", global = true, value_name = "PATH")]
+    pub aot_cache: Option<PathBuf>,
+}
+
+fn append_wave2b_jvm_args(
+    jvm_args: &mut Vec<String>,
+    extra: &JvmCliExtra,
+    target_bci_set: Option<&str>,
+    jdk_major: Option<u16>,
+) {
+    if let Some(ref p) = extra.class_summary_file {
+        if !jvm_args
+            .iter()
+            .any(|a| a.starts_with("-Drewind.classSummaryFile="))
+        {
+            jvm_args.push(format!("-Drewind.classSummaryFile={}", p.display()));
+        }
+    }
+    if let Some(s) = target_bci_set {
+        let trimmed = s.trim();
+        if !trimmed.is_empty()
+            && !jvm_args
+                .iter()
+                .any(|a| a.starts_with("-Drewind.targetBciSet="))
+        {
+            jvm_args.push(format!("-Drewind.targetBciSet={trimmed}"));
+        }
+    }
+    if extra.static_undo_log
+        && !jvm_args
+            .iter()
+            .any(|a| a.starts_with("-Drewind.staticUndoLog="))
+    {
+        jvm_args.push("-Drewind.staticUndoLog=true".to_string());
+    }
+    if let Some(ref p) = extra.jar_cache_dir {
+        if !jvm_args
+            .iter()
+            .any(|a| a.starts_with("-Drewind.jarCacheDir="))
+        {
+            jvm_args.push(format!("-Drewind.jarCacheDir={}", p.display()));
+        }
+    }
+    if let Some(ref p) = extra.aot_cache {
+        if !jvm_args
+            .iter()
+            .any(|a| a.starts_with("-XX:AOTCache=") || a.starts_with("-XX:SharedArchiveFile="))
+        {
+            if let Some(flag) = worker::resolve_aot_cache_flag(p, jdk_major) {
+                jvm_args.push(flag);
+            }
+        }
+    }
 }
 
 pub struct JvmBackend {
@@ -131,7 +198,7 @@ impl CliBackend for JvmBackend {
             validate_jdk_version(version)?;
         }
         let target = args.target.join(" ");
-        let env_info = agent::discover_launch(
+        let mut env_info = agent::discover_launch(
             self.extra.cp.as_deref(),
             self.extra.agent_jar.as_deref(),
             jdk_vendor,
@@ -139,6 +206,21 @@ impl CliBackend for JvmBackend {
             self.extra.gradle_task.as_deref(),
             &self.extra.jvm_args,
         )?;
+        let jdk_major = self
+            .extra
+            .jdk_version
+            .or_else(|| worker::parse_java_major_version(&env_info.java_version))
+            .or_else(|| {
+                worker::read_jdk_release_version_string(&env_info.java_exe)
+                    .as_deref()
+                    .and_then(worker::parse_java_major_version)
+            });
+        append_wave2b_jvm_args(
+            &mut env_info.jvm_args,
+            &self.extra,
+            args.perturbations.target_bci_set.as_deref(),
+            jdk_major,
+        );
 
         let perturbations = args.try_resolved_perturbations()?;
         if perturbations.shuffle_classpath {
@@ -264,7 +346,15 @@ impl CliBackend for JvmBackend {
         };
         let junit_mode =
             self.extra.junit || record.target_kind().map_or(rec_junit, |k| k == "junit");
-        let jvm_args = meta.jvm_args;
+        let mut jvm_args = meta.jvm_args;
+        let jdk_major = jdk_version
+            .or_else(|| {
+                worker::read_jdk_release_version_string(&java_exe)
+                    .as_deref()
+                    .and_then(worker::parse_java_major_version)
+            })
+            .or_else(|| worker::parse_java_major_version(&record.runtime_version));
+        append_wave2b_jvm_args(&mut jvm_args, &self.extra, None, jdk_major);
         let work_dir = meta.working_dir.unwrap_or(work_dir);
 
         let target_kind = if junit_mode {
@@ -333,6 +423,7 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
             || arg.starts_with("-Duser.language=")
             || arg.starts_with("-Duser.country=")
             || arg == "-XX:TieredStopAtLevel=1"
+            || arg == "-XX:+TieredCompilation"
             || arg == "-XX:+UseSerialGC"
             || arg == "-XX:-UsePerfData"
         {
@@ -784,5 +875,116 @@ mod tests {
             .build_command(&dummy_req, root.path(), &root.path().join("cfg.json"))
             .unwrap();
         assert_eq!(cmd_overridden.program, cached_temurin21.to_string_lossy());
+    }
+
+    #[test]
+    fn jvm_cli_extra_parses_wave2b_flags() {
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+
+        let def = JvmCliExtra::default();
+        assert_eq!(def.class_summary_file, None);
+        assert!(!def.static_undo_log);
+        assert_eq!(def.jar_cache_dir, None);
+        assert_eq!(def.aot_cache, None);
+
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--class-summary-file",
+            "/tmp/summaries.bin",
+            "--target-bci-set",
+            "Foo#bar:10,20",
+            "--static-undo-log",
+            "--jar-cache-dir",
+            "/tmp/jar-cache",
+            "--aot-cache",
+            "/tmp/app.aot",
+            "Example#test",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.extra.class_summary_file,
+            Some(PathBuf::from("/tmp/summaries.bin"))
+        );
+        assert!(cli.extra.static_undo_log);
+        assert_eq!(
+            cli.extra.jar_cache_dir,
+            Some(PathBuf::from("/tmp/jar-cache"))
+        );
+        assert_eq!(cli.extra.aot_cache, Some(PathBuf::from("/tmp/app.aot")));
+        match cli.command {
+            CliCommand::Check(check_args) => {
+                assert_eq!(
+                    check_args.perturbations.target_bci_set.as_deref(),
+                    Some("Foo#bar:10,20")
+                );
+            }
+            other => panic!("expected Check command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_recorded_command_skips_injected_tiered_compilation() {
+        let cmd = vec![
+            "/usr/bin/java".to_string(),
+            "-javaagent:/opt/rewind-agent-all.jar".to_string(),
+            "-Drewind.granularity=full".to_string(),
+            "-XX:+TieredCompilation".to_string(),
+            "-XX:+UseSerialGC".to_string(),
+            "-XX:-UsePerfData".to_string(),
+            "-Xmx512m".to_string(),
+            "-cp".to_string(),
+            "/tmp/classes".to_string(),
+            "dev.rewind.agent.RewindRunner".to_string(),
+            "--server".to_string(),
+        ];
+        let parsed = parse_recorded_command(&cmd);
+        assert_eq!(parsed.jvm_args, vec!["-Xmx512m"]);
+    }
+
+    #[test]
+    fn append_wave2b_jvm_args_forwards_flags_without_duplicating_existing() {
+        let extra = JvmCliExtra {
+            class_summary_file: Some(PathBuf::from("/tmp/summaries.bin")),
+            static_undo_log: true,
+            jar_cache_dir: Some(PathBuf::from("/tmp/jar-cache")),
+            aot_cache: Some(PathBuf::from("/tmp/app.aot")),
+            ..Default::default()
+        };
+
+        let mut args25 = Vec::new();
+        append_wave2b_jvm_args(&mut args25, &extra, Some("Foo#bar:10,20"), Some(25));
+        assert_eq!(
+            args25,
+            vec![
+                "-Drewind.classSummaryFile=/tmp/summaries.bin",
+                "-Drewind.targetBciSet=Foo#bar:10,20",
+                "-Drewind.staticUndoLog=true",
+                "-Drewind.jarCacheDir=/tmp/jar-cache",
+                "-XX:AOTCache=/tmp/app.aot",
+            ]
+        );
+
+        let mut args21 = Vec::new();
+        append_wave2b_jvm_args(&mut args21, &extra, Some("Foo#bar:10,20"), Some(21));
+        assert!(args21.contains(&"-XX:SharedArchiveFile=/tmp/app.aot".to_string()));
+
+        let mut args17 = Vec::new();
+        append_wave2b_jvm_args(&mut args17, &extra, Some("Foo#bar:10,20"), Some(17));
+        assert!(!args17
+            .iter()
+            .any(|a| a.starts_with("-XX:AOTCache=") || a.starts_with("-XX:SharedArchiveFile=")));
+
+        let mut existing = vec![
+            "-Drewind.classSummaryFile=/custom/s.bin".to_string(),
+            "-Drewind.targetBciSet=Custom#m:1".to_string(),
+            "-Drewind.staticUndoLog=false".to_string(),
+            "-Drewind.jarCacheDir=/custom/j".to_string(),
+            "-XX:SharedArchiveFile=/custom/c.jsa".to_string(),
+        ];
+        let snapshot = existing.clone();
+        append_wave2b_jvm_args(&mut existing, &extra, Some("Foo#bar:10,20"), Some(25));
+        assert_eq!(existing, snapshot);
     }
 }

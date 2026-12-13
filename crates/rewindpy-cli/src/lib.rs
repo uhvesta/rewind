@@ -4,7 +4,7 @@ pub mod worker;
 use anyhow::Result;
 use clap::Args;
 use project::{classify_target_kind, discover_project, PreemptOn, RunnerMode};
-use rewind_cli_common::cli::CheckArgs;
+use rewind_cli_common::cli::{CheckArgs, CliStrategy};
 use rewind_cli_common::commands::{CliBackend, ResolvedRunContext};
 use rewind_core::hash::hash_python_inputs_with_config;
 use rewind_core::runner::WorkerAdapter;
@@ -39,6 +39,60 @@ impl Default for PythonCliExtra {
             runner: RunnerMode::Auto,
             preempt_on: PreemptOn::SharedOp,
         }
+    }
+}
+
+/// Wave 2C opt-in runtime controls forwarded to `PythonWorker`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PythonRuntimeOptions {
+    pub use_stacklets: bool,
+    pub target_bci_set: Vec<String>,
+    pub surgical: bool,
+}
+
+impl PythonRuntimeOptions {
+    /// Resolve opt-in stacklet / surgical / target-BCI controls from environment variables.
+    pub fn from_env() -> Self {
+        let use_stacklets = std::env::var("REWIND_USE_STACKLETS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let target_bci_set = std::env::var("REWIND_TARGET_BCI_SET")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let surgical = std::env::var("REWIND_SURGICAL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            || std::env::var("REWIND_STRATEGY")
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("surgical"));
+        Self {
+            use_stacklets,
+            target_bci_set,
+            surgical,
+        }
+    }
+
+    /// Merge CLI `CheckArgs` surgical strategy and `--target-bci-set` options on top of env defaults.
+    pub fn for_check_args(args: &CheckArgs) -> Self {
+        let mut opts = Self::from_env();
+        if args.strategy == CliStrategy::Surgical {
+            opts.surgical = true;
+        }
+        if let Some(ref raw) = args.perturbations.target_bci_set {
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !opts.target_bci_set.iter().any(|existing| existing == part) {
+                    opts.target_bci_set.push(part.to_string());
+                }
+            }
+        }
+        opts
     }
 }
 
@@ -127,12 +181,16 @@ impl CliBackend for PythonBackend {
             &perturbations,
         )?;
 
+        let runtime_opts = PythonRuntimeOptions::for_check_args(args);
         let adapter = PythonWorker {
             python_exe: proj.python_exe,
             venv_dir: proj.venv_dir,
             project_root: proj.project_root,
             has_rewindpy: proj.has_rewindpy,
             pythonpath_entries: proj.pythonpath_entries,
+            use_stacklets: runtime_opts.use_stacklets,
+            target_bci_set: runtime_opts.target_bci_set,
+            surgical: runtime_opts.surgical,
         };
 
         Ok(ResolvedRunContext {
@@ -205,12 +263,16 @@ impl CliBackend for PythonBackend {
             proj.python_exe
         };
 
+        let runtime_opts = PythonRuntimeOptions::from_env();
         let adapter = PythonWorker {
             python_exe,
             venv_dir: proj.venv_dir,
             project_root: proj.project_root,
             has_rewindpy: proj.has_rewindpy,
             pythonpath_entries: proj.pythonpath_entries,
+            use_stacklets: runtime_opts.use_stacklets,
+            target_bci_set: runtime_opts.target_bci_set,
+            surgical: runtime_opts.surgical,
         };
 
         Ok((Box::new(adapter), target_kind, preempt_on))
@@ -381,5 +443,36 @@ mod tests {
         assert_eq!(preempt_override, "instruction");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Debug, Parser)]
+    struct WrapCheck {
+        #[command(flatten)]
+        check: CheckArgs,
+    }
+
+    #[test]
+    fn resolves_wave2c_stacklet_surgical_and_target_bci_options() {
+        let mut parsed = WrapCheck::try_parse_from([
+            "check",
+            "--strategy",
+            "surgical",
+            "--target-bci-set",
+            "foo.py:12@4,bar.py:30@8",
+            "tests/test_a.py::test_x",
+        ])
+        .unwrap();
+        let opts = PythonRuntimeOptions::for_check_args(&parsed.check);
+        assert!(opts.surgical);
+        assert_eq!(
+            opts.target_bci_set,
+            vec!["foo.py:12@4".to_string(), "bar.py:30@8".to_string()]
+        );
+
+        parsed.check.strategy = CliStrategy::Pct;
+        parsed.check.perturbations.target_bci_set = None;
+        let default_opts = PythonRuntimeOptions::for_check_args(&parsed.check);
+        assert!(!default_opts.surgical);
+        assert!(default_opts.target_bci_set.is_empty());
     }
 }

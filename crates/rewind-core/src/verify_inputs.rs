@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -35,6 +36,8 @@ pub enum SandboxMode {
     SandboxExec,
     /// Use Linux `bwrap` (bubblewrap) hiding `project_dir` behind the allowlisted workspace.
     Bwrap,
+    /// Use Linux Landlock LSM (kernel >= 5.13) read-allowlist restriction, falling back gracefully.
+    Landlock,
 }
 
 /// Configuration for [`verify_task_inputs`].
@@ -642,9 +645,15 @@ fn resolve_sandbox_mode(requested: SandboxMode) -> Result<SandboxMode> {
             }
             Ok(SandboxMode::Bwrap)
         }
+        SandboxMode::Landlock => Ok(resolve_landlock_or_fallback(
+            &probe_landlock_support(),
+            can_run_bwrap(),
+        )),
         SandboxMode::Auto => {
             if can_run_bwrap() {
                 Ok(SandboxMode::Bwrap)
+            } else if probe_landlock_support().supported {
+                Ok(SandboxMode::Landlock)
             } else if can_run_sandbox_exec() {
                 Ok(SandboxMode::SandboxExec)
             } else {
@@ -655,9 +664,97 @@ fn resolve_sandbox_mode(requested: SandboxMode) -> Result<SandboxMode> {
 }
 
 fn escape_seatbelt_path(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    let mut out = String::with_capacity(path.as_os_str().len());
+    for ch in path.to_string_lossy().chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\0' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn swap_macos_private_prefix(path: &Path) -> Option<PathBuf> {
+    let s = path.to_string_lossy();
+    if s == "/var" || s.starts_with("/var/") || s == "/tmp" || s.starts_with("/tmp/") || s == "/etc" || s.starts_with("/etc/") {
+        Some(PathBuf::from(format!("/private{s}")))
+    } else if s == "/private/var"
+        || s.starts_with("/private/var/")
+        || s == "/private/tmp"
+        || s.starts_with("/private/tmp/")
+        || s == "/private/etc"
+        || s.starts_with("/private/etc/")
+    {
+        s.strip_prefix("/private").map(PathBuf::from)
+    } else {
+        None
+    }
+}
+
+fn canonicalize_macos_seatbelt_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    let mapped = if s == "/var"
+        || s.starts_with("/var/")
+        || s == "/tmp"
+        || s.starts_with("/tmp/")
+        || s == "/etc"
+        || s.starts_with("/etc/")
+    {
+        PathBuf::from(format!("/private{s}"))
+    } else {
+        path.to_path_buf()
+    };
+    if mapped.exists() {
+        fs::canonicalize(&mapped).unwrap_or(mapped)
+    } else if path.exists() {
+        fs::canonicalize(path).unwrap_or(mapped)
+    } else {
+        mapped
+    }
+}
+
+fn macos_seatbelt_path_aliases(path: &Path) -> Vec<PathBuf> {
+    let mut aliases = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            aliases.push(p);
+        }
+    };
+
+    // Always preserve the original path as the first entry.
+    push_unique(path.to_path_buf());
+    if let Some(swapped) = swap_macos_private_prefix(path) {
+        push_unique(swapped);
+    }
+    let canonical = canonicalize_macos_seatbelt_path(path);
+    if let Some(swapped_canon) = swap_macos_private_prefix(&canonical) {
+        push_unique(swapped_canon);
+    }
+    push_unique(canonical);
+    if path.exists() {
+        if let Ok(real) = fs::canonicalize(path) {
+            if let Some(swapped_real) = swap_macos_private_prefix(&real) {
+                push_unique(swapped_real);
+            }
+            push_unique(real);
+        }
+    }
+    aliases
+}
+
+fn is_path_equal_or_inside_any(candidate: &Path, roots: &[PathBuf]) -> bool {
+    let candidate_aliases = macos_seatbelt_path_aliases(candidate);
+    for cand in &candidate_aliases {
+        for root in roots {
+            if cand == root || cand.starts_with(root) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn build_seatbelt_profile(
@@ -666,28 +763,69 @@ fn build_seatbelt_profile(
     allowlisted_real_paths: &BTreeSet<PathBuf>,
 ) -> String {
     let mut profile = String::from("(version 1)\n(allow default)\n");
-    profile.push_str(&format!(
-        "(deny file-read* (subpath \"{}\"))\n",
-        escape_seatbelt_path(canonical_project)
-    ));
-    profile.push_str(&format!(
-        "(allow file-read* (subpath \"{}\"))\n",
-        escape_seatbelt_path(sandbox_dir)
-    ));
+
+    let project_aliases = macos_seatbelt_path_aliases(canonical_project);
+    let mut denied_projects = BTreeSet::new();
+    for alias in &project_aliases {
+        denied_projects.insert(alias.clone());
+    }
+    for alias in &denied_projects {
+        profile.push_str(&format!(
+            "(deny file-read* (subpath \"{}\"))\n",
+            escape_seatbelt_path(alias)
+        ));
+    }
+
+    // Explicit toolchain dyld shared cache & JDK library read allows.
+    let mut toolchain_ro_paths = vec![
+        PathBuf::from("/System/Library/dyld"),
+        PathBuf::from("/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld"),
+        PathBuf::from("/usr/lib"),
+        PathBuf::from("/System/Library/Frameworks"),
+        PathBuf::from("/Library/Java/JavaVirtualMachines"),
+        default_toolchains_root(),
+    ];
+    if let Some(java_home) = std::env::var_os("JAVA_HOME").filter(|v| !v.is_empty()) {
+        toolchain_ro_paths.push(PathBuf::from(java_home));
+    }
+    let mut emitted_toolchain_paths = BTreeSet::new();
+    for tc_path in toolchain_ro_paths {
+        for alias in macos_seatbelt_path_aliases(&tc_path) {
+            if !is_path_equal_or_inside_any(&alias, &project_aliases)
+                && emitted_toolchain_paths.insert(alias.clone())
+            {
+                profile.push_str(&format!(
+                    "(allow file-read* (subpath \"{}\"))\n",
+                    escape_seatbelt_path(&alias)
+                ));
+            }
+        }
+    }
+
     let mut ancestors = BTreeSet::new();
+    for sb_alias in macos_seatbelt_path_aliases(sandbox_dir) {
+        profile.push_str(&format!(
+            "(allow file-read* (subpath \"{}\"))\n",
+            escape_seatbelt_path(&sb_alias)
+        ));
+        ancestors.extend(sb_alias.ancestors().skip(1).map(Path::to_path_buf));
+    }
+
     for p in allowlisted_real_paths {
         let filter = if p.is_dir() { "subpath" } else { "literal" };
-        profile.push_str(&format!(
-            "(allow file-read* ({filter} \"{}\"))\n",
-            escape_seatbelt_path(p)
-        ));
-        ancestors.extend(p.ancestors().skip(1));
+        for alias in macos_seatbelt_path_aliases(p) {
+            profile.push_str(&format!(
+                "(allow file-read* ({filter} \"{}\"))\n",
+                escape_seatbelt_path(&alias)
+            ));
+            ancestors.extend(alias.ancestors().skip(1).map(Path::to_path_buf));
+        }
     }
-    ancestors.extend(sandbox_dir.ancestors().skip(1));
+
     for dir in ancestors {
         profile.push_str(&format!(
             "(allow file-read-metadata (literal \"{}\"))\n",
-            escape_seatbelt_path(dir)
+            escape_seatbelt_path(&dir)
         ));
     }
     profile
@@ -757,6 +895,63 @@ fn run_sandboxed_gradlew(
             );
             cmd.arg(&gradlew).args(&inv.args).current_dir(&inv.work_dir);
             cmd.output().context("failed to execute gradlew under bwrap")?
+        }
+        SandboxMode::Landlock => {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::process::CommandExt;
+                let probe = probe_landlock_support();
+                if probe.supported {
+                    let home = std::env::var_os("GRADLE_USER_HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                        .or_else(|| {
+                            std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".gradle"))
+                        })
+                        .unwrap_or_else(|| inv.work_dir.join(".gradle-home"));
+                    let home = inv.work_dir.join(home);
+                    fs::create_dir_all(&home)?;
+                    let gradle_home = home.canonicalize().unwrap_or(home);
+                    let canonical_sandbox = inv
+                        .work_dir
+                        .canonicalize()
+                        .unwrap_or_else(|_| inv.work_dir.clone());
+                    let plan = LandlockRulesetBuilder::for_task_input_allowlist(
+                        probe.abi_version.unwrap_or(1),
+                        canonical_project,
+                        &canonical_sandbox,
+                        &gradle_home,
+                        allowlisted_real_paths,
+                        &[],
+                    );
+                    let mut cmd = Command::new(&gradlew);
+                    cmd.current_dir(&inv.work_dir).args(&inv.args);
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            apply_landlock_plan(&plan).map_err(|e| {
+                                std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+                            })
+                        });
+                    }
+                    cmd.output()
+                        .context("failed to execute gradlew under Landlock")?
+                } else {
+                    Command::new(&gradlew)
+                        .current_dir(&inv.work_dir)
+                        .args(&inv.args)
+                        .output()
+                        .with_context(|| format!("failed to execute '{}'", gradlew.display()))?
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (canonical_project, allowlisted_real_paths);
+                Command::new(&gradlew)
+                    .current_dir(&inv.work_dir)
+                    .args(&inv.args)
+                    .output()
+                    .with_context(|| format!("failed to execute '{}'", gradlew.display()))?
+            }
         }
     };
 
@@ -2043,6 +2238,977 @@ fn collect_hermeticity_suggestions(
     Ok(())
 }
 
+// ============================================================================
+// Binary Trace Ring Reader (`native/rewind-trace/rewind_trace_ring.h`)
+// ============================================================================
+
+pub const TRACE_RING_MAGIC: &[u8; 8] = b"RWTR0001";
+pub const TRACE_RING_VERSION: u32 = 1;
+pub const TRACE_RING_HEADER_SIZE: usize = 64;
+pub const TRACE_RING_SLOT_SIZE: usize = 64;
+pub const TRACE_RING_SLOT_PATH_CAP: usize = 48;
+pub const TRACE_FLAG_MORE: u8 = 0x01;
+pub const TRACE_FLAG_TRUNCATED: u8 = 0x02;
+pub const TRACE_FLAG_COMMITTED: u8 = 0x04;
+pub const TRACE_OP_CONT: u8 = 7;
+
+/// Filesystem/process operation captured in a trace ring slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceOpcode {
+    Open = 1,
+    OpenWrite = 2,
+    Fopen = 3,
+    Stat = 4,
+    Exec = 5,
+    Rename = 6,
+}
+
+impl TraceOpcode {
+    /// Decode a raw slot opcode byte into a [`TraceOpcode`].
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Open),
+            2 => Some(Self::OpenWrite),
+            3 => Some(Self::Fopen),
+            4 => Some(Self::Stat),
+            5 => Some(Self::Exec),
+            6 => Some(Self::Rename),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this opcode represents a read/input-observing access.
+    pub fn is_read_access(self) -> bool {
+        matches!(self, Self::Open | Self::Fopen | Self::Stat | Self::Exec)
+    }
+}
+
+/// Decoded trace event reassembled from one or more 64-byte ring slots.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceEvent {
+    pub opcode: TraceOpcode,
+    pub pid: u32,
+    pub event_id: u64,
+    pub path: String,
+    pub truncated: bool,
+}
+
+/// Parsed 64-byte header of a `RWTR0001` trace file or SHM ring buffer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TraceRingHeader {
+    pub version: u32,
+    pub slot_size: u32,
+    pub slot_count: u32,
+    pub flags: u32,
+    pub head: u64,
+    pub dropped: u64,
+    pub written: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PendingTraceEvent {
+    opcode: TraceOpcode,
+    pid: u32,
+    event_id: u64,
+    path_bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl PendingTraceEvent {
+    fn finalize(self) -> TraceEvent {
+        TraceEvent {
+            opcode: self.opcode,
+            pid: self.pid,
+            event_id: self.event_id,
+            path: String::from_utf8_lossy(&self.path_bytes).into_owned(),
+            truncated: self.truncated,
+        }
+    }
+}
+
+/// Reader for `RWTR0001` binary trace files and POSIX SHM ring buffers.
+pub struct TraceRingReader;
+
+impl TraceRingReader {
+    /// Parse and validate the 64-byte little-endian `RWTR0001` header.
+    pub fn parse_header(bytes: &[u8]) -> Result<TraceRingHeader> {
+        if bytes.len() < TRACE_RING_HEADER_SIZE {
+            bail!(
+                "trace ring header truncated: expected at least {} bytes, got {}",
+                TRACE_RING_HEADER_SIZE,
+                bytes.len()
+            );
+        }
+        if &bytes[0..8] != TRACE_RING_MAGIC {
+            bail!("invalid trace ring magic (expected RWTR0001)");
+        }
+        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if version != TRACE_RING_VERSION {
+            bail!(
+                "unsupported trace ring version {version} (expected {TRACE_RING_VERSION})"
+            );
+        }
+        let slot_size = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        if slot_size != TRACE_RING_SLOT_SIZE as u32 {
+            bail!(
+                "unsupported trace ring slot_size {slot_size} (expected {TRACE_RING_SLOT_SIZE})"
+            );
+        }
+        let slot_count = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let flags = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        let head = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        let dropped = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        let written = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+
+        Ok(TraceRingHeader {
+            version,
+            slot_size,
+            slot_count,
+            flags,
+            head,
+            dropped,
+            written,
+        })
+    }
+
+    /// Decode a linear trace file (`slot_count == 0`) or SHM ring buffer (`slot_count > 0`).
+    pub fn decode_bytes(bytes: &[u8]) -> Result<(TraceRingHeader, Vec<TraceEvent>)> {
+        let header = Self::parse_header(bytes)?;
+        let mut slot_offsets: Vec<usize> = Vec::new();
+
+        if header.slot_count == 0 {
+            let num_slots = (bytes.len() - TRACE_RING_HEADER_SIZE) / TRACE_RING_SLOT_SIZE;
+            slot_offsets.reserve(num_slots);
+            for i in 0..num_slots {
+                slot_offsets.push(TRACE_RING_HEADER_SIZE + i * TRACE_RING_SLOT_SIZE);
+            }
+        } else {
+            if !header.slot_count.is_power_of_two() {
+                bail!(
+                    "SHM trace ring slot_count {} is not a power of two",
+                    header.slot_count
+                );
+            }
+            let slots_bytes = (header.slot_count as usize)
+                .checked_mul(TRACE_RING_SLOT_SIZE)
+                .context("trace ring slot byte count overflow")?;
+            let required_len = TRACE_RING_HEADER_SIZE
+                .checked_add(slots_bytes)
+                .context("trace ring total byte count overflow")?;
+            if bytes.len() < required_len {
+                bail!(
+                    "SHM trace ring truncated: expected at least {required_len} bytes, got {}",
+                    bytes.len()
+                );
+            }
+            let cap = header.slot_count as u64;
+            let start = header.head.saturating_sub(cap);
+            slot_offsets.reserve((header.head - start) as usize);
+            for idx in start..header.head {
+                let slot_idx = (idx % cap) as usize;
+                slot_offsets.push(TRACE_RING_HEADER_SIZE + slot_idx * TRACE_RING_SLOT_SIZE);
+            }
+        }
+
+        let mut pending: BTreeMap<(u32, u64), PendingTraceEvent> = BTreeMap::new();
+        let mut events: Vec<TraceEvent> = Vec::new();
+
+        for offset in slot_offsets {
+            let slot = &bytes[offset..offset + TRACE_RING_SLOT_SIZE];
+            let opcode_raw = slot[0];
+            let slot_flags = slot[1];
+            if opcode_raw == 0 || (slot_flags & TRACE_FLAG_COMMITTED) == 0 {
+                continue;
+            }
+
+            let path_len =
+                (u16::from_le_bytes([slot[2], slot[3]]) as usize).min(TRACE_RING_SLOT_PATH_CAP);
+            let pid = u32::from_le_bytes([slot[4], slot[5], slot[6], slot[7]]);
+            let event_id = u64::from_le_bytes(slot[8..16].try_into().unwrap());
+            let chunk = &slot[16..16 + path_len];
+            let has_more = (slot_flags & TRACE_FLAG_MORE) != 0;
+            let is_truncated = (slot_flags & TRACE_FLAG_TRUNCATED) != 0;
+
+            if opcode_raw == TRACE_OP_CONT {
+                if has_more {
+                    if let Some(entry) = pending.get_mut(&(pid, event_id)) {
+                        entry.path_bytes.extend_from_slice(chunk);
+                        entry.truncated |= is_truncated;
+                    }
+                } else if let Some(mut entry) = pending.remove(&(pid, event_id)) {
+                    entry.path_bytes.extend_from_slice(chunk);
+                    entry.truncated |= is_truncated;
+                    events.push(entry.finalize());
+                }
+                continue;
+            }
+
+            let Some(opcode) = TraceOpcode::from_u8(opcode_raw) else {
+                continue;
+            };
+            if let Some(prev) = pending.remove(&(pid, event_id)) {
+                events.push(prev.finalize());
+            }
+
+            if has_more {
+                pending.insert(
+                    (pid, event_id),
+                    PendingTraceEvent {
+                        opcode,
+                        pid,
+                        event_id,
+                        path_bytes: chunk.to_vec(),
+                        truncated: is_truncated,
+                    },
+                );
+            } else {
+                events.push(TraceEvent {
+                    opcode,
+                    pid,
+                    event_id,
+                    path: String::from_utf8_lossy(chunk).into_owned(),
+                    truncated: is_truncated,
+                });
+            }
+        }
+
+        for (_, leftover) in pending {
+            events.push(leftover.finalize());
+        }
+
+        Ok((header, events))
+    }
+
+    /// Read and decode a single `RWTR0001` trace file from disk.
+    pub fn read_file(path: &Path) -> Result<Vec<TraceEvent>> {
+        let bytes = fs::read(path)
+            .with_context(|| format!("failed to read trace file '{}'", path.display()))?;
+        let (_, events) = Self::decode_bytes(&bytes)?;
+        Ok(events)
+    }
+
+    /// Read a trace directory or a base trace file along with `<base>.<pid>` siblings.
+    pub fn read_file_and_pid_siblings(base_path: &Path) -> Result<Vec<TraceEvent>> {
+        let mut all_events = Vec::new();
+        if base_path.is_dir() {
+            let mut entries: Vec<(String, PathBuf)> = Vec::new();
+            for entry in fs::read_dir(base_path)
+                .with_context(|| format!("failed to read trace dir '{}'", base_path.display()))?
+            {
+                let entry = entry?;
+                let path = entry.path();
+                if path.is_file() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    entries.push((name, path));
+                }
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, path) in entries {
+                let Ok(mut f) = fs::File::open(&path) else {
+                    continue;
+                };
+                let mut magic = [0u8; 8];
+                if f.read_exact(&mut magic).is_ok() && &magic == TRACE_RING_MAGIC {
+                    all_events.extend(Self::read_file(&path)?);
+                }
+            }
+            return Ok(all_events);
+        }
+
+        if base_path.is_file() {
+            all_events.extend(Self::read_file(base_path)?);
+        }
+
+        if let (Some(raw_parent), Some(base_name)) = (
+            base_path.parent(),
+            base_path.file_name().and_then(|n| n.to_str()),
+        ) {
+            let parent = if raw_parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                raw_parent
+            };
+            if parent.is_dir() {
+                let prefix = format!("{base_name}.");
+                let mut siblings: Vec<(u32, String, PathBuf)> = Vec::new();
+                for entry in fs::read_dir(parent)
+                    .with_context(|| format!("failed to read dir '{}'", parent.display()))?
+                {
+                    let entry = entry?;
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if let Some(suffix) = name.strip_prefix(&prefix) {
+                        if let Ok(pid) = suffix.parse::<u32>() {
+                            siblings.push((pid, name, path));
+                        }
+                    }
+                }
+                siblings.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, _, sibling_path) in siblings {
+                    all_events.extend(Self::read_file(&sibling_path)?);
+                }
+            }
+        }
+
+        Ok(all_events)
+    }
+
+    /// Read and decode a POSIX shared-memory `RWTR0001` ring buffer via safe two-stage `mmap`.
+    #[cfg(unix)]
+    pub fn read_shm(shm_name: &str) -> Result<Vec<TraceEvent>> {
+        mod unix_shm {
+            use std::ffi::{c_char, c_int, c_void};
+
+            pub const O_RDONLY: c_int = 0;
+            pub const PROT_READ: c_int = 1;
+            pub const MAP_SHARED: c_int = 1;
+            pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+
+            extern "C" {
+                pub fn shm_open(name: *const c_char, oflag: c_int, ...) -> c_int;
+                pub fn mmap(
+                    addr: *mut c_void,
+                    len: usize,
+                    prot: c_int,
+                    flags: c_int,
+                    fd: c_int,
+                    offset: i64,
+                ) -> *mut c_void;
+                pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
+                pub fn close(fd: c_int) -> c_int;
+            }
+        }
+
+        struct FdGuard(std::ffi::c_int);
+        impl Drop for FdGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    unix_shm::close(self.0);
+                }
+            }
+        }
+
+        let normalized = if shm_name.starts_with('/') {
+            shm_name.to_string()
+        } else {
+            format!("/{shm_name}")
+        };
+        let c_name = std::ffi::CString::new(normalized.as_str())
+            .with_context(|| format!("invalid SHM name '{shm_name}'"))?;
+
+        let fd = unsafe {
+            unix_shm::shm_open(
+                c_name.as_ptr(),
+                unix_shm::O_RDONLY,
+                0 as std::ffi::c_int,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            bail!("shm_open('{normalized}') failed: {err}");
+        }
+        let fd_guard = FdGuard(fd);
+
+        let hdr_ptr = unsafe {
+            unix_shm::mmap(
+                std::ptr::null_mut(),
+                TRACE_RING_HEADER_SIZE,
+                unix_shm::PROT_READ,
+                unix_shm::MAP_SHARED,
+                fd_guard.0,
+                0,
+            )
+        };
+        if hdr_ptr == unix_shm::MAP_FAILED {
+            let err = std::io::Error::last_os_error();
+            bail!("mmap header('{normalized}') failed: {err}");
+        }
+        let mut hdr_bytes = [0u8; TRACE_RING_HEADER_SIZE];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                hdr_ptr as *const u8,
+                hdr_bytes.as_mut_ptr(),
+                TRACE_RING_HEADER_SIZE,
+            );
+            unix_shm::munmap(hdr_ptr, TRACE_RING_HEADER_SIZE);
+        }
+
+        let header = Self::parse_header(&hdr_bytes)?;
+        if header.slot_count == 0 {
+            bail!("SHM trace ring '{normalized}' has slot_count == 0");
+        }
+        let slots_bytes = (header.slot_count as usize)
+            .checked_mul(TRACE_RING_SLOT_SIZE)
+            .context("SHM trace ring size overflow")?;
+        let total_size = TRACE_RING_HEADER_SIZE
+            .checked_add(slots_bytes)
+            .context("SHM trace ring total size overflow")?;
+        const MAX_SHM_MAP_BYTES: usize = 64 * 1024 * 1024;
+        if total_size > MAX_SHM_MAP_BYTES {
+            bail!(
+                "SHM trace ring '{normalized}' size {total_size} exceeds 64 MiB safety cap"
+            );
+        }
+
+        let full_ptr = unsafe {
+            unix_shm::mmap(
+                std::ptr::null_mut(),
+                total_size,
+                unix_shm::PROT_READ,
+                unix_shm::MAP_SHARED,
+                fd_guard.0,
+                0,
+            )
+        };
+        if full_ptr == unix_shm::MAP_FAILED {
+            let err = std::io::Error::last_os_error();
+            bail!("mmap('{normalized}', {total_size}) failed: {err}");
+        }
+
+        let mut buf = vec![0u8; total_size];
+        unsafe {
+            std::ptr::copy_nonoverlapping(full_ptr as *const u8, buf.as_mut_ptr(), total_size);
+            unix_shm::munmap(full_ptr, total_size);
+        }
+        drop(fd_guard);
+
+        let (_, events) = Self::decode_bytes(&buf)?;
+        Ok(events)
+    }
+
+    /// Read and decode a POSIX shared-memory `RWTR0001` ring buffer (unsupported on non-Unix).
+    #[cfg(not(unix))]
+    pub fn read_shm(_shm_name: &str) -> Result<Vec<TraceEvent>> {
+        bail!("POSIX shared memory tracing is only supported on Unix")
+    }
+}
+
+/// Find sorted, deduplicated project-relative read accesses outside `allowlisted_real_paths`.
+pub fn find_undeclared_traced_reads(
+    events: &[TraceEvent],
+    canonical_project: &Path,
+    allowlisted_real_paths: &BTreeSet<PathBuf>,
+) -> Vec<String> {
+    let project_aliases = macos_seatbelt_path_aliases(canonical_project);
+    let mut allow_aliases = Vec::new();
+    for allowed in allowlisted_real_paths {
+        allow_aliases.extend(macos_seatbelt_path_aliases(allowed));
+    }
+
+    let mut undeclared = BTreeSet::new();
+    for ev in events {
+        if !ev.opcode.is_read_access() || ev.path.is_empty() {
+            continue;
+        }
+        let raw_path = Path::new(&ev.path);
+        let rel_path: Option<PathBuf> = if raw_path.is_relative() {
+            if raw_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                None
+            } else {
+                Some(raw_path.to_path_buf())
+            }
+        } else {
+            project_aliases
+                .iter()
+                .find_map(|proj_alias| {
+                    raw_path
+                        .strip_prefix(proj_alias)
+                        .ok()
+                        .map(Path::to_path_buf)
+                })
+                .or_else(|| {
+                    macos_seatbelt_path_aliases(raw_path)
+                        .into_iter()
+                        .find_map(|cand| {
+                            project_aliases.iter().find_map(|proj_alias| {
+                                cand.strip_prefix(proj_alias).ok().map(Path::to_path_buf)
+                            })
+                        })
+                })
+                .or_else(|| {
+                    fs::canonicalize(raw_path).ok().and_then(|real| {
+                        project_aliases.iter().find_map(|proj_alias| {
+                            real.strip_prefix(proj_alias).ok().map(Path::to_path_buf)
+                        })
+                    })
+                })
+        };
+
+        let Some(rel) = rel_path else {
+            continue;
+        };
+        let rel_norm = normalize_slash_path(&rel.to_string_lossy());
+        if rel_norm.is_empty() || rel_norm == "." {
+            continue;
+        }
+        if rel_norm == "build"
+            || rel_norm.starts_with("build/")
+            || rel_norm == ".gradle"
+            || rel_norm.starts_with(".gradle/")
+        {
+            continue;
+        }
+
+        let abs_candidate = canonical_project.join(&rel);
+        let candidate_aliases = macos_seatbelt_path_aliases(&abs_candidate);
+        let is_allowlisted = candidate_aliases.iter().any(|cand| {
+            allow_aliases
+                .iter()
+                .any(|allowed| cand == allowed || cand.starts_with(allowed))
+        });
+        if !is_allowlisted {
+            undeclared.insert(rel_norm);
+        }
+    }
+
+    undeclared.into_iter().collect()
+}
+
+/// Configure `DYLD_INSERT_LIBRARIES` / `LD_PRELOAD` and trace output env vars on a `Command`.
+pub fn configure_trace_command_env(
+    cmd: &mut Command,
+    lib_path: &Path,
+    trace_file: Option<&Path>,
+    trace_shm: Option<&str>,
+) {
+    if cfg!(target_os = "macos") {
+        cmd.env("DYLD_INSERT_LIBRARIES", lib_path);
+    } else if cfg!(target_os = "linux") {
+        cmd.env("LD_PRELOAD", lib_path);
+    }
+    if let Some(file) = trace_file {
+        cmd.env("REWIND_TRACE_FILE", file);
+    }
+    if let Some(shm) = trace_shm {
+        cmd.env("REWIND_TRACE_SHM", shm);
+    }
+}
+
+// ============================================================================
+// Linux Landlock LSM Read-Allowlist Support
+// ============================================================================
+
+pub const SYS_LANDLOCK_CREATE_RULESET: i64 = 444;
+pub const SYS_LANDLOCK_ADD_RULE: i64 = 445;
+pub const SYS_LANDLOCK_RESTRICT_SELF: i64 = 446;
+pub const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+pub const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+pub const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+pub const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+pub const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+pub const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+pub const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+pub const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+pub const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
+pub const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+pub const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+pub const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+pub const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
+pub const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
+pub const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+pub const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+pub const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+pub const LANDLOCK_ACCESS_FS_FILE_ONLY_MASK: u64 = LANDLOCK_ACCESS_FS_EXECUTE
+    | LANDLOCK_ACCESS_FS_WRITE_FILE
+    | LANDLOCK_ACCESS_FS_READ_FILE
+    | LANDLOCK_ACCESS_FS_TRUNCATE;
+pub const LANDLOCK_ACCESS_FS_READ_DIR_MASK: u64 =
+    LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+pub const LANDLOCK_ACCESS_FS_READ_FILE_MASK: u64 =
+    LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE;
+pub const LANDLOCK_ACCESS_FS_V1_ALL: u64 = (1 << 13) - 1;
+pub const LANDLOCK_ACCESS_FS_V2_ALL: u64 = (1 << 14) - 1;
+pub const LANDLOCK_ACCESS_FS_V3_ALL: u64 = (1 << 15) - 1;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LandlockRulesetAttr {
+    handled_access_fs: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C, packed)]
+struct LandlockPathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+/// Result of probing Linux kernel Landlock LSM availability.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandlockProbeResult {
+    pub supported: bool,
+    pub abi_version: Option<u32>,
+    pub reason: String,
+}
+
+/// Single path rule in a [`LandlockRulesetPlan`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandlockRule {
+    pub path: PathBuf,
+    pub access_mask: u64,
+    pub is_dir: bool,
+}
+
+/// Complete, ABI-clamped Landlock ruleset ready to be enforced on a child process.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandlockRulesetPlan {
+    pub abi_version: u32,
+    pub handled_access_fs: u64,
+    pub rules: Vec<LandlockRule>,
+}
+
+/// Builder for constructing deduplicated, ABI-clamped [`LandlockRulesetPlan`] instances.
+pub struct LandlockRulesetBuilder {
+    abi_version: u32,
+    handled_access_fs: u64,
+    entries: BTreeMap<PathBuf, (u64, bool)>,
+}
+
+impl LandlockRulesetBuilder {
+    /// Create a builder clamping `handled_access_fs` to the target Landlock ABI version.
+    pub fn new(abi_version: u32) -> Self {
+        let handled_access_fs = match abi_version {
+            0..=1 => LANDLOCK_ACCESS_FS_V1_ALL,
+            2 => LANDLOCK_ACCESS_FS_V2_ALL,
+            _ => LANDLOCK_ACCESS_FS_V3_ALL,
+        };
+        Self {
+            abi_version,
+            handled_access_fs,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn insert_entry(&mut self, path: PathBuf, mask: u64, is_dir: bool) {
+        self.entries
+            .entry(path)
+            .and_modify(|(existing_mask, existing_is_dir)| {
+                *existing_mask |= mask;
+                *existing_is_dir |= is_dir;
+            })
+            .or_insert((mask, is_dir));
+    }
+
+    /// Allow read + execute + list access on a directory path.
+    pub fn allow_read_dir(&mut self, path: impl Into<PathBuf>) -> &mut Self {
+        self.insert_entry(path.into(), LANDLOCK_ACCESS_FS_READ_DIR_MASK, true);
+        self
+    }
+
+    /// Allow read + execute access on a regular file path.
+    pub fn allow_read_file(&mut self, path: impl Into<PathBuf>) -> &mut Self {
+        self.insert_entry(path.into(), LANDLOCK_ACCESS_FS_READ_FILE_MASK, false);
+        self
+    }
+
+    /// Allow read access on a path, choosing directory vs file access bits via `path.is_dir()`.
+    pub fn allow_read_path(&mut self, path: impl Into<PathBuf>) -> &mut Self {
+        let path = path.into();
+        if path.is_dir() {
+            self.allow_read_dir(path)
+        } else {
+            self.allow_read_file(path)
+        }
+    }
+
+    /// Allow full read/write/create/remove access on a directory path.
+    pub fn allow_read_write_dir(&mut self, path: impl Into<PathBuf>) -> &mut Self {
+        self.insert_entry(path.into(), self.handled_access_fs, true);
+        self
+    }
+
+    /// Allow read/write/truncate/execute access on a regular file path.
+    pub fn allow_read_write_file(&mut self, path: impl Into<PathBuf>) -> &mut Self {
+        self.insert_entry(path.into(), LANDLOCK_ACCESS_FS_FILE_ONLY_MASK, false);
+        self
+    }
+
+    /// Allow read/write access on a path, choosing directory vs file access bits via `path.is_dir()`.
+    pub fn allow_read_write_path(&mut self, path: impl Into<PathBuf>) -> &mut Self {
+        let path = path.into();
+        if path.is_dir() {
+            self.allow_read_write_dir(path)
+        } else {
+            self.allow_read_write_file(path)
+        }
+    }
+
+    /// Build a task-input allowlist plan that keeps `canonical_project` unreadable except for declared inputs.
+    pub fn for_task_input_allowlist(
+        abi_version: u32,
+        canonical_project: &Path,
+        sandbox_dir: &Path,
+        gradle_home: &Path,
+        allowlisted_real_paths: &BTreeSet<PathBuf>,
+        extra_ro_paths: &[PathBuf],
+    ) -> LandlockRulesetPlan {
+        let mut builder = Self::new(abi_version);
+        let overlaps_project = |candidate: &Path| -> bool {
+            canonical_project.starts_with(candidate) || candidate.starts_with(canonical_project)
+        };
+
+        for sys_dir in [
+            "/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/proc", "/dev", "/sys",
+        ] {
+            let p = Path::new(sys_dir);
+            if !overlaps_project(p) {
+                builder.allow_read_dir(p);
+            }
+        }
+
+        if let Some(java_home) = std::env::var_os("JAVA_HOME").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(java_home);
+            if !overlaps_project(&p) {
+                builder.allow_read_dir(p);
+            }
+        }
+
+        let toolchains_root = default_toolchains_root();
+        if !overlaps_project(&toolchains_root) {
+            builder.allow_read_dir(toolchains_root);
+        }
+
+        for extra in extra_ro_paths {
+            if !overlaps_project(extra) {
+                builder.allow_read_path(extra);
+            }
+        }
+
+        builder.allow_read_write_dir(sandbox_dir);
+        builder.allow_read_write_dir(gradle_home);
+
+        let project_under_tmp = canonical_project.starts_with(Path::new("/tmp"))
+            || canonical_project.starts_with(Path::new("/var/tmp"));
+        if !project_under_tmp {
+            builder.allow_read_write_dir("/tmp");
+            builder.allow_read_write_dir("/var/tmp");
+        }
+
+        for allowed in allowlisted_real_paths {
+            builder.allow_read_path(allowed);
+        }
+
+        builder.build()
+    }
+
+    /// Finalize rules, merging duplicates and clamping masks to `handled_access_fs` and file-only bits.
+    pub fn build(self) -> LandlockRulesetPlan {
+        let rules = self
+            .entries
+            .into_iter()
+            .map(|(path, (mask, is_dir))| {
+                let mut access_mask = mask & self.handled_access_fs;
+                if !is_dir {
+                    access_mask &= LANDLOCK_ACCESS_FS_FILE_ONLY_MASK;
+                }
+                LandlockRule {
+                    path,
+                    access_mask,
+                    is_dir,
+                }
+            })
+            .collect();
+        LandlockRulesetPlan {
+            abi_version: self.abi_version,
+            handled_access_fs: self.handled_access_fs,
+            rules,
+        }
+    }
+}
+
+/// Probe Linux kernel Landlock LSM ABI support (`kernel >= 5.13`).
+#[cfg(target_os = "linux")]
+pub fn probe_landlock_support() -> LandlockProbeResult {
+    extern "C" {
+        fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
+    }
+
+    let ret = unsafe {
+        syscall(
+            SYS_LANDLOCK_CREATE_RULESET as std::ffi::c_long,
+            std::ptr::null::<u8>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION as std::ffi::c_long,
+        )
+    };
+    if ret >= 1 {
+        LandlockProbeResult {
+            supported: true,
+            abi_version: Some(ret as u32),
+            reason: format!("Landlock ABI v{ret} supported"),
+        }
+    } else {
+        let err = std::io::Error::last_os_error();
+        LandlockProbeResult {
+            supported: false,
+            abi_version: None,
+            reason: format!("Landlock unavailable: {err}"),
+        }
+    }
+}
+
+/// Probe Linux kernel Landlock LSM ABI support (non-Linux always returns unsupported).
+#[cfg(not(target_os = "linux"))]
+pub fn probe_landlock_support() -> LandlockProbeResult {
+    LandlockProbeResult {
+        supported: false,
+        abi_version: None,
+        reason: "Landlock LSM is only supported on Linux (kernel >= 5.13)".to_string(),
+    }
+}
+
+/// Resolve [`SandboxMode::Landlock`] to `Landlock`, falling back to `Bwrap` or `Symlink`.
+pub fn resolve_landlock_or_fallback(probe: &LandlockProbeResult, has_bwrap: bool) -> SandboxMode {
+    if probe.supported {
+        SandboxMode::Landlock
+    } else if has_bwrap {
+        SandboxMode::Bwrap
+    } else {
+        SandboxMode::Symlink
+    }
+}
+
+/// Enforce a [`LandlockRulesetPlan`] on the calling process (Linux kernel >= 5.13).
+#[cfg(target_os = "linux")]
+pub fn apply_landlock_plan(plan: &LandlockRulesetPlan) -> Result<()> {
+    use std::ffi::{c_int, c_long, c_ulong, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    mod linux_landlock {
+        use std::ffi::{c_char, c_int, c_long};
+
+        pub const PR_SET_NO_NEW_PRIVS: c_int = 38;
+        pub const O_PATH: c_int = 0o10000000;
+        pub const O_CLOEXEC: c_int = 0o2000000;
+
+        extern "C" {
+            pub fn syscall(num: c_long, ...) -> c_long;
+            pub fn prctl(option: c_int, ...) -> c_int;
+            pub fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
+            pub fn close(fd: c_int) -> c_int;
+        }
+    }
+
+    struct CloseGuard(c_int);
+    impl Drop for CloseGuard {
+        fn drop(&mut self) {
+            unsafe {
+                linux_landlock::close(self.0);
+            }
+        }
+    }
+
+    let rc = unsafe {
+        linux_landlock::prctl(
+            linux_landlock::PR_SET_NO_NEW_PRIVS,
+            1 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+        )
+    };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        bail!("prctl(PR_SET_NO_NEW_PRIVS) failed: {err}");
+    }
+
+    let attr = LandlockRulesetAttr {
+        handled_access_fs: plan.handled_access_fs,
+    };
+    let ruleset_fd = unsafe {
+        linux_landlock::syscall(
+            SYS_LANDLOCK_CREATE_RULESET as c_long,
+            &attr as *const LandlockRulesetAttr,
+            std::mem::size_of::<LandlockRulesetAttr>(),
+            0 as c_long,
+        )
+    };
+    if ruleset_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        bail!("landlock_create_ruleset failed: {err}");
+    }
+    let ruleset_guard = CloseGuard(ruleset_fd as c_int);
+
+    for rule in &plan.rules {
+        if !rule.path.exists() {
+            continue;
+        }
+        let Ok(c_path) = CString::new(rule.path.as_os_str().as_bytes()) else {
+            continue;
+        };
+        let parent_fd = unsafe {
+            linux_landlock::open(
+                c_path.as_ptr(),
+                linux_landlock::O_PATH | linux_landlock::O_CLOEXEC,
+                0 as c_int,
+            )
+        };
+        if parent_fd < 0 {
+            continue;
+        }
+        let parent_guard = CloseGuard(parent_fd);
+
+        let mut allowed_access = rule.access_mask & plan.handled_access_fs;
+        if !rule.path.is_dir() {
+            allowed_access &= LANDLOCK_ACCESS_FS_FILE_ONLY_MASK;
+        }
+        if allowed_access == 0 {
+            continue;
+        }
+        let path_attr = LandlockPathBeneathAttr {
+            allowed_access,
+            parent_fd: parent_guard.0,
+        };
+        let add_rc = unsafe {
+            linux_landlock::syscall(
+                SYS_LANDLOCK_ADD_RULE as c_long,
+                ruleset_guard.0 as c_long,
+                LANDLOCK_RULE_PATH_BENEATH as c_long,
+                &path_attr as *const LandlockPathBeneathAttr,
+                0 as c_long,
+            )
+        };
+        if add_rc < 0 {
+            let err = std::io::Error::last_os_error();
+            bail!(
+                "landlock_add_rule failed for '{}': {err}",
+                rule.path.display()
+            );
+        }
+    }
+
+    let restrict_rc = unsafe {
+        linux_landlock::syscall(
+            SYS_LANDLOCK_RESTRICT_SELF as c_long,
+            ruleset_guard.0 as c_long,
+            0 as c_long,
+        )
+    };
+    if restrict_rc < 0 {
+        let err = std::io::Error::last_os_error();
+        bail!("landlock_restrict_self failed: {err}");
+    }
+
+    Ok(())
+}
+
+/// Enforce a [`LandlockRulesetPlan`] (unsupported on non-Linux).
+#[cfg(not(target_os = "linux"))]
+pub fn apply_landlock_plan(_plan: &LandlockRulesetPlan) -> Result<()> {
+    bail!("Landlock LSM is only supported on Linux (kernel >= 5.13)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2644,5 +3810,488 @@ mod tests {
         assert!(report.suggestions[0]
             .groovy_snippet
             .contains("mustRunAfter ':a:x'"));
+    }
+
+    fn build_trace_header(
+        slot_count: u32,
+        flags: u32,
+        head: u64,
+        dropped: u64,
+        written: u64,
+    ) -> [u8; TRACE_RING_HEADER_SIZE] {
+        let mut hdr = [0u8; TRACE_RING_HEADER_SIZE];
+        hdr[0..8].copy_from_slice(TRACE_RING_MAGIC);
+        hdr[8..12].copy_from_slice(&TRACE_RING_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&(TRACE_RING_SLOT_SIZE as u32).to_le_bytes());
+        hdr[16..20].copy_from_slice(&slot_count.to_le_bytes());
+        hdr[20..24].copy_from_slice(&flags.to_le_bytes());
+        hdr[24..32].copy_from_slice(&head.to_le_bytes());
+        hdr[32..40].copy_from_slice(&dropped.to_le_bytes());
+        hdr[40..48].copy_from_slice(&written.to_le_bytes());
+        hdr
+    }
+
+    fn build_trace_slot(
+        opcode: u8,
+        flags: u8,
+        pid: u32,
+        event_id: u64,
+        path_chunk: &[u8],
+    ) -> [u8; TRACE_RING_SLOT_SIZE] {
+        let mut slot = [0u8; TRACE_RING_SLOT_SIZE];
+        let len = path_chunk.len().min(TRACE_RING_SLOT_PATH_CAP);
+        slot[0] = opcode;
+        slot[1] = flags;
+        slot[2..4].copy_from_slice(&(len as u16).to_le_bytes());
+        slot[4..8].copy_from_slice(&pid.to_le_bytes());
+        slot[8..16].copy_from_slice(&event_id.to_le_bytes());
+        slot[16..16 + len].copy_from_slice(&path_chunk[..len]);
+        slot
+    }
+
+    #[test]
+    fn trace_ring_reader_decodes_single_and_multi_slot_linear_file() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&build_trace_header(0, 0, 10, 0, 10));
+
+        // Short single-slot events covering all 6 opcodes.
+        buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            101,
+            1,
+            b"/proj/src/main/resources/declared.txt",
+        ));
+        buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::OpenWrite as u8,
+            TRACE_FLAG_COMMITTED,
+            101,
+            2,
+            b"/proj/src/main/resources/undeclared_write.txt",
+        ));
+        buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Fopen as u8,
+            TRACE_FLAG_COMMITTED,
+            101,
+            3,
+            b"/proj/src/main/resources/secret.cfg",
+        ));
+
+        // Uncommitted slot (flags = 0) must be ignored.
+        buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            0,
+            101,
+            99,
+            b"/proj/uncommitted.txt",
+        ));
+
+        // Empty slot (opcode = 0) must be ignored.
+        buf.extend_from_slice(&build_trace_slot(0, TRACE_FLAG_COMMITTED, 101, 100, b"ignored"));
+
+        // Long 130-byte path spanning 3 slots (48 + 48 + 34 = 130), interleaved with PID 202.
+        let long_path = format!("/proj/{}/tail.dat", "a".repeat(115));
+        assert_eq!(long_path.len(), 130);
+        let long_bytes = long_path.as_bytes();
+
+        buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Stat as u8,
+            TRACE_FLAG_COMMITTED | TRACE_FLAG_MORE,
+            101,
+            4,
+            &long_bytes[0..48],
+        ));
+        // Interleaved PID 202 event (Exec) while PID 101 continuation is in flight.
+        buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Exec as u8,
+            TRACE_FLAG_COMMITTED,
+            202,
+            1,
+            b"/usr/bin/env",
+        ));
+        buf.extend_from_slice(&build_trace_slot(
+            TRACE_OP_CONT,
+            TRACE_FLAG_COMMITTED | TRACE_FLAG_MORE,
+            101,
+            4,
+            &long_bytes[48..96],
+        ));
+        // Interleaved PID 202 Rename event.
+        buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Rename as u8,
+            TRACE_FLAG_COMMITTED,
+            202,
+            2,
+            b"/proj/build/out.tmp",
+        ));
+        buf.extend_from_slice(&build_trace_slot(
+            TRACE_OP_CONT,
+            TRACE_FLAG_COMMITTED,
+            101,
+            4,
+            &long_bytes[96..130],
+        ));
+        // Ignored build/ and .gradle/ reads + external read.
+        buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            202,
+            3,
+            b"/proj/build/generated/tmp.txt",
+        ));
+        buf.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            202,
+            4,
+            b"/proj/.gradle/caches/x.bin",
+        ));
+
+        let (hdr, events) = TraceRingReader::decode_bytes(&buf).unwrap();
+        assert_eq!(hdr.version, TRACE_RING_VERSION);
+        assert_eq!(hdr.slot_count, 0);
+        assert_eq!(events.len(), 8);
+        assert_eq!(events[0].opcode, TraceOpcode::Open);
+        assert_eq!(events[1].opcode, TraceOpcode::OpenWrite);
+        assert_eq!(events[2].opcode, TraceOpcode::Fopen);
+        assert_eq!(events[3].opcode, TraceOpcode::Exec);
+        assert_eq!(events[3].pid, 202);
+        assert_eq!(events[4].opcode, TraceOpcode::Rename);
+        assert_eq!(events[5].opcode, TraceOpcode::Stat);
+        assert_eq!(events[5].pid, 101);
+        assert_eq!(events[5].event_id, 4);
+        assert_eq!(events[5].path, long_path);
+        assert!(!events[5].truncated);
+
+        let project = Path::new("/proj");
+        let allowlisted = BTreeSet::from([PathBuf::from("/proj/src/main/resources/declared.txt")]);
+        let undeclared = find_undeclared_traced_reads(&events, project, &allowlisted);
+        let expected_rel_long = long_path.strip_prefix("/proj/").unwrap().to_string();
+        assert_eq!(
+            undeclared,
+            vec![
+                expected_rel_long,
+                "src/main/resources/secret.cfg".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn trace_ring_reader_decodes_wrapped_shm_ring_and_rejects_bad_magic() {
+        // Power-of-2 ring of 4 slots, head = 6 => scans logical indices 2, 3, 4, 5 (slot 2, 3, 0, 1).
+        let mut buf = vec![0u8; TRACE_RING_HEADER_SIZE + 4 * TRACE_RING_SLOT_SIZE];
+        buf[0..TRACE_RING_HEADER_SIZE].copy_from_slice(&build_trace_header(4, 0, 6, 2, 6));
+
+        let write_slot = |ring: &mut [u8], slot_idx: usize, slot: [u8; TRACE_RING_SLOT_SIZE]| {
+            let off = TRACE_RING_HEADER_SIZE + slot_idx * TRACE_RING_SLOT_SIZE;
+            ring[off..off + TRACE_RING_SLOT_SIZE].copy_from_slice(&slot);
+        };
+
+        // idx 2 (slot 2): orphaned continuation slot whose starter at idx 1 was overwritten.
+        write_slot(
+            &mut buf,
+            2,
+            build_trace_slot(TRACE_OP_CONT, TRACE_FLAG_COMMITTED, 50, 1, b"/orphaned"),
+        );
+        // idx 3 (slot 3): starter of wrapped multi-slot event.
+        write_slot(
+            &mut buf,
+            3,
+            build_trace_slot(
+                TraceOpcode::Open as u8,
+                TRACE_FLAG_COMMITTED | TRACE_FLAG_MORE,
+                50,
+                2,
+                b"/proj/part1/",
+            ),
+        );
+        // idx 4 (slot 0): continuation finishing idx 3.
+        write_slot(
+            &mut buf,
+            0,
+            build_trace_slot(
+                TRACE_OP_CONT,
+                TRACE_FLAG_COMMITTED | TRACE_FLAG_TRUNCATED,
+                50,
+                2,
+                b"part2.txt",
+            ),
+        );
+        // idx 5 (slot 1): single-slot Stat event.
+        write_slot(
+            &mut buf,
+            1,
+            build_trace_slot(TraceOpcode::Stat as u8, TRACE_FLAG_COMMITTED, 51, 9, b"/proj/s.txt"),
+        );
+
+        let (hdr, events) = TraceRingReader::decode_bytes(&buf).unwrap();
+        assert_eq!(hdr.slot_count, 4);
+        assert_eq!(hdr.head, 6);
+        assert_eq!(hdr.dropped, 2);
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 50,
+                event_id: 2,
+                path: "/proj/part1/part2.txt".to_string(),
+                truncated: true,
+            }
+        );
+        assert_eq!(
+            events[1],
+            TraceEvent {
+                opcode: TraceOpcode::Stat,
+                pid: 51,
+                event_id: 9,
+                path: "/proj/s.txt".to_string(),
+                truncated: false,
+            }
+        );
+
+        // Reject invalid magic.
+        let mut bad_magic = buf.clone();
+        bad_magic[0..8].copy_from_slice(b"BADMAGIC");
+        assert!(TraceRingReader::decode_bytes(&bad_magic).is_err());
+
+        // Reject bad version.
+        let mut bad_ver = buf.clone();
+        bad_ver[8..12].copy_from_slice(&2u32.to_le_bytes());
+        assert!(TraceRingReader::decode_bytes(&bad_ver).is_err());
+
+        // Reject bad slot_size.
+        let mut bad_slot_size = buf.clone();
+        bad_slot_size[12..16].copy_from_slice(&32u32.to_le_bytes());
+        assert!(TraceRingReader::decode_bytes(&bad_slot_size).is_err());
+
+        // Reject non-power-of-two SHM slot_count.
+        let mut bad_pow2 = buf.clone();
+        bad_pow2[16..20].copy_from_slice(&3u32.to_le_bytes());
+        assert!(TraceRingReader::decode_bytes(&bad_pow2).is_err());
+
+        // Reject truncated header.
+        assert!(TraceRingReader::decode_bytes(&buf[..32]).is_err());
+    }
+
+    #[test]
+    fn trace_ring_reader_reads_pid_sibling_files_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("trace.rwtr");
+
+        let mut f1 = Vec::new();
+        f1.extend_from_slice(&build_trace_header(0, 0, 1, 0, 1));
+        f1.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            1001,
+            1,
+            b"/proj/a.txt",
+        ));
+
+        let mut f2 = Vec::new();
+        f2.extend_from_slice(&build_trace_header(0, 0, 1, 0, 1));
+        f2.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Fopen as u8,
+            TRACE_FLAG_COMMITTED,
+            1002,
+            1,
+            b"/proj/b.txt",
+        ));
+
+        fs::write(dir.path().join("trace.rwtr.1002"), &f2).unwrap();
+        fs::write(dir.path().join("trace.rwtr.1001"), &f1).unwrap();
+        // Non-PID sibling should be ignored by sibling scan.
+        fs::write(dir.path().join("trace.rwtr.bak"), b"not a trace").unwrap();
+
+        let events = TraceRingReader::read_file_and_pid_siblings(&base).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].pid, 1001);
+        assert_eq!(events[0].path, "/proj/a.txt");
+        assert_eq!(events[1].pid, 1002);
+        assert_eq!(events[1].path, "/proj/b.txt");
+
+        // Directory mode reads all RWTR0001 files deterministically and ignores non-magic files.
+        let dir_events = TraceRingReader::read_file_and_pid_siblings(dir.path()).unwrap();
+        assert_eq!(dir_events.len(), 2);
+
+        // Verify configure_trace_command_env sets trace env vars.
+        let mut cmd = Command::new("echo");
+        configure_trace_command_env(
+            &mut cmd,
+            Path::new("/opt/librewind_trace.so"),
+            Some(&base),
+            Some("/rw_shm_1"),
+        );
+        let envs: BTreeMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_str()?.to_string(),
+                    v?.to_str()?.to_string(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            envs.get("REWIND_TRACE_FILE").map(String::as_str),
+            Some(base.to_str().unwrap())
+        );
+        assert_eq!(
+            envs.get("REWIND_TRACE_SHM").map(String::as_str),
+            Some("/rw_shm_1")
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                envs.get("DYLD_INSERT_LIBRARIES").map(String::as_str),
+                Some("/opt/librewind_trace.so")
+            );
+        } else if cfg!(target_os = "linux") {
+            assert_eq!(
+                envs.get("LD_PRELOAD").map(String::as_str),
+                Some("/opt/librewind_trace.so")
+            );
+        }
+    }
+
+    #[test]
+    fn seatbelt_profile_canonicalizes_private_var_tmp_escapes_and_allows_dyld_jdk() {
+        let proj_var = Path::new("/var/folders/x/proj");
+        let sandbox = Path::new("/tmp/sbx");
+        let declared_file = Path::new("/var/folders/x/proj/src/declared.txt");
+        let inputs = BTreeSet::from([declared_file.to_path_buf()]);
+
+        let profile_var = build_seatbelt_profile(proj_var, sandbox, &inputs);
+        assert!(profile_var.contains("(deny file-read* (subpath \"/var/folders/x/proj\"))"));
+        assert!(
+            profile_var.contains("(deny file-read* (subpath \"/private/var/folders/x/proj\"))")
+        );
+        assert!(profile_var.contains("(allow file-read* (subpath \"/System/Library/dyld\"))"));
+        assert!(profile_var.contains(
+            "(allow file-read* (subpath \"/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld\"))"
+        ));
+        assert!(
+            profile_var.contains("(allow file-read* (subpath \"/Library/Java/JavaVirtualMachines\"))")
+        );
+        assert!(profile_var.contains("(allow file-read* (subpath \"/usr/lib\"))"));
+        assert!(profile_var.contains("(allow file-read* (literal \"/var/folders/x/proj/src/declared.txt\"))"));
+        assert!(profile_var.contains("(allow file-read* (literal \"/private/var/folders/x/proj/src/declared.txt\"))"));
+        assert!(profile_var.contains("(allow file-read-metadata (literal \"/private/var/folders/x/proj/src\"))"));
+        assert!(!profile_var.contains("undeclared"));
+
+        // Special characters (\, ", \n) must be escaped/stripped so quotes cannot break Seatbelt syntax.
+        let weird_proj = Path::new("/tmp/my \"quoted\"\\dir\nproj");
+        let weird_profile = build_seatbelt_profile(weird_proj, sandbox, &BTreeSet::new());
+        assert!(weird_profile.contains(
+            "(deny file-read* (subpath \"/tmp/my \\\"quoted\\\"\\\\dirproj\"))"
+        ));
+        assert!(weird_profile.contains(
+            "(deny file-read* (subpath \"/private/tmp/my \\\"quoted\\\"\\\\dirproj\"))"
+        ));
+        for line in weird_profile.lines() {
+            // Every non-header rule line must be balanced on a single line.
+            if line.starts_with("(deny") || line.starts_with("(allow file-read") {
+                assert!(line.ends_with(')'), "malformed multi-line rule: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn landlock_ruleset_builder_clamps_abi_masks_and_isolates_project_root() {
+        let mut b1 = LandlockRulesetBuilder::new(1);
+        b1.allow_read_file("/etc/hosts");
+        b1.allow_read_write_file("/tmp/rw_file");
+        let p1 = b1.build();
+        assert_eq!(p1.handled_access_fs, LANDLOCK_ACCESS_FS_V1_ALL);
+        let etc_rule = p1.rules.iter().find(|r| r.path == Path::new("/etc/hosts")).unwrap();
+        assert_eq!(etc_rule.access_mask & LANDLOCK_ACCESS_FS_READ_DIR, 0);
+        assert_eq!(etc_rule.access_mask & LANDLOCK_ACCESS_FS_MAKE_DIR, 0);
+        let rw_file_rule = p1
+            .rules
+            .iter()
+            .find(|r| r.path == Path::new("/tmp/rw_file"))
+            .unwrap();
+        // ABI v1 must clamp out TRUNCATE (v3) and dir-only bits.
+        assert_eq!(rw_file_rule.access_mask & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+        assert_eq!(rw_file_rule.access_mask & LANDLOCK_ACCESS_FS_MAKE_DIR, 0);
+        assert_ne!(rw_file_rule.access_mask & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+
+        let p2 = LandlockRulesetBuilder::new(2).build();
+        assert_eq!(p2.handled_access_fs, LANDLOCK_ACCESS_FS_V2_ALL);
+        let p3 = LandlockRulesetBuilder::new(3).build();
+        assert_eq!(p3.handled_access_fs, LANDLOCK_ACCESS_FS_V3_ALL);
+
+        // Non-/tmp project: /tmp and /var/tmp get RW, project root is NOT allowed.
+        let proj = Path::new("/workspace/proj");
+        let sbx = Path::new("/var/sandbox/run1");
+        let ghome = Path::new("/var/gradle-home");
+        let allowed_file = Path::new("/workspace/proj/src/Input.java");
+        let allowlisted = BTreeSet::from([allowed_file.to_path_buf()]);
+        let plan_non_tmp = LandlockRulesetBuilder::for_task_input_allowlist(
+            3,
+            proj,
+            sbx,
+            ghome,
+            &allowlisted,
+            &[PathBuf::from("/workspace"), PathBuf::from("/opt/sdk")],
+        );
+        assert!(plan_non_tmp.rules.iter().any(|r| r.path == Path::new("/usr")));
+        assert!(plan_non_tmp.rules.iter().any(|r| r.path == Path::new("/opt/sdk")));
+        // Ancestor /workspace of project must NOT be added as RO!
+        assert!(!plan_non_tmp.rules.iter().any(|r| r.path == Path::new("/workspace")));
+        assert!(!plan_non_tmp.rules.iter().any(|r| r.path == proj));
+        assert!(plan_non_tmp.rules.iter().any(|r| r.path == allowed_file));
+        assert!(plan_non_tmp
+            .rules
+            .iter()
+            .any(|r| r.path == sbx && (r.access_mask & LANDLOCK_ACCESS_FS_WRITE_FILE) != 0));
+        assert!(plan_non_tmp
+            .rules
+            .iter()
+            .any(|r| r.path == Path::new("/tmp") && (r.access_mask & LANDLOCK_ACCESS_FS_WRITE_FILE) != 0));
+
+        // Project under /tmp: /tmp and /var/tmp MUST NOT be granted RW!
+        let tmp_proj = Path::new("/tmp/myproj");
+        let tmp_allowed = BTreeSet::from([PathBuf::from("/tmp/myproj/declared.txt")]);
+        let plan_tmp = LandlockRulesetBuilder::for_task_input_allowlist(
+            3,
+            tmp_proj,
+            sbx,
+            ghome,
+            &tmp_allowed,
+            &[],
+        );
+        assert!(!plan_tmp.rules.iter().any(|r| r.path == Path::new("/tmp")));
+        assert!(!plan_tmp.rules.iter().any(|r| r.path == Path::new("/var/tmp")));
+        assert!(!plan_tmp.rules.iter().any(|r| r.path == tmp_proj));
+        assert!(plan_tmp.rules.iter().any(|r| r.path == sbx));
+        assert!(plan_tmp.rules.iter().any(|r| r.path == ghome));
+        assert!(plan_tmp
+            .rules
+            .iter()
+            .any(|r| r.path == Path::new("/tmp/myproj/declared.txt")));
+
+        // Fallback resolution logic.
+        let supported = LandlockProbeResult {
+            supported: true,
+            abi_version: Some(3),
+            reason: "ok".to_string(),
+        };
+        let unsupported = LandlockProbeResult {
+            supported: false,
+            abi_version: None,
+            reason: "old kernel".to_string(),
+        };
+        assert_eq!(
+            resolve_landlock_or_fallback(&supported, false),
+            SandboxMode::Landlock
+        );
+        assert_eq!(
+            resolve_landlock_or_fallback(&unsupported, true),
+            SandboxMode::Bwrap
+        );
+        assert_eq!(
+            resolve_landlock_or_fallback(&unsupported, false),
+            SandboxMode::Symlink
+        );
     }
 }

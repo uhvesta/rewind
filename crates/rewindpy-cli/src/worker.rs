@@ -1,10 +1,276 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rewind_core::prng::SplitMix64;
 use rewind_core::runner::{RunMode, RunRequest, WorkerAdapter, WorkerCommand};
-use rewind_core::schema::{DEFAULT_LOCALE, DEFAULT_TIMEZONE};
+use rewind_core::schema::{RunStatus, WorkerResult, DEFAULT_LOCALE, DEFAULT_TIMEZONE};
 use rewind_core::snapshot::SnapshotMode;
 use std::env;
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+pub const PROBE_OUTCOME_MAGIC: [u8; 8] = *b"RWPO0001";
+pub const PROBE_OUTCOME_SIZE: usize = 96;
+pub const PROBE_OUTCOME_FILENAME: &str = ".probe_outcome.bin";
+pub const PROBE_FLAG_REPLAYABLE: u32 = 1 << 0;
+pub const PROBE_FLAG_HAD_UNMANAGED: u32 = 1 << 1;
+pub const PROBE_FLAG_TARGET_REACHED_KNOWN: u32 = 1 << 2;
+pub const PROBE_FLAG_TARGET_REACHED_VALUE: u32 = 1 << 3;
+pub const PROBE_FLAG_HAS_JSON_FALLBACK: u32 = 1 << 4;
+pub const PROBE_FLAG_HAD_EXTERNAL_IO: u32 = 1 << 5;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProbeOutcome {
+    pub status: RunStatus,
+    pub exit_code: i32,
+    pub steps: u64,
+    pub virtual_time_ns: u64,
+    pub event_count: u64,
+    pub flags: u32,
+    pub event_hash: [u8; 32],
+    pub deciding_step: i64,
+}
+
+fn status_to_u8(status: RunStatus) -> u8 {
+    match status {
+        RunStatus::Pass => 0,
+        RunStatus::Fail => 1,
+        RunStatus::Deadlock => 2,
+        RunStatus::Timeout => 3,
+        RunStatus::Divergence => 4,
+        RunStatus::UnmanagedError => 5,
+        RunStatus::Error => 6,
+        RunStatus::HarnessError => 7,
+    }
+}
+
+fn u8_to_status(code: u8) -> Result<RunStatus> {
+    match code {
+        0 => Ok(RunStatus::Pass),
+        1 => Ok(RunStatus::Fail),
+        2 => Ok(RunStatus::Deadlock),
+        3 => Ok(RunStatus::Timeout),
+        4 => Ok(RunStatus::Divergence),
+        5 => Ok(RunStatus::UnmanagedError),
+        6 => Ok(RunStatus::Error),
+        7 => Ok(RunStatus::HarnessError),
+        _ => anyhow::bail!("invalid probe outcome status byte: {code}"),
+    }
+}
+
+fn parse_event_hash_bytes(raw: Option<&str>) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let Some(s) = raw else {
+        return out;
+    };
+    let hex = s.strip_prefix("sha256:").unwrap_or(s).trim();
+    if hex.len() != 64 {
+        return out;
+    }
+    for (i, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let hi = (chunk[0] as char).to_digit(16);
+        let lo = (chunk[1] as char).to_digit(16);
+        match (hi, lo) {
+            (Some(h), Some(l)) => out[i] = ((h << 4) | l) as u8,
+            _ => return [0u8; 32],
+        }
+    }
+    out
+}
+
+impl ProbeOutcome {
+    pub fn to_bytes(&self) -> [u8; PROBE_OUTCOME_SIZE] {
+        let mut buf = [0u8; PROBE_OUTCOME_SIZE];
+        buf[0..8].copy_from_slice(&PROBE_OUTCOME_MAGIC);
+        buf[8] = status_to_u8(self.status);
+        // 9..12: 3 zero pad bytes
+        buf[12..16].copy_from_slice(&self.exit_code.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.steps.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.virtual_time_ns.to_le_bytes());
+        buf[32..40].copy_from_slice(&self.event_count.to_le_bytes());
+        buf[40..44].copy_from_slice(&self.flags.to_le_bytes());
+        // 44..48: 4 zero pad bytes
+        buf[48..80].copy_from_slice(&self.event_hash);
+        buf[80..88].copy_from_slice(&self.deciding_step.to_le_bytes());
+        // 88..96: 8 zero reserved bytes
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Result<Self> {
+        if buf.len() < PROBE_OUTCOME_SIZE {
+            anyhow::bail!(
+                "probe outcome buffer too short: {} < {PROBE_OUTCOME_SIZE}",
+                buf.len()
+            );
+        }
+        if buf[0..8] != PROBE_OUTCOME_MAGIC {
+            anyhow::bail!("invalid probe outcome magic");
+        }
+        let status = u8_to_status(buf[8])?;
+        let exit_code = i32::from_le_bytes(buf[12..16].try_into().unwrap());
+        let steps = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+        let virtual_time_ns = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+        let event_count = u64::from_le_bytes(buf[32..40].try_into().unwrap());
+        let flags = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+        let mut event_hash = [0u8; 32];
+        event_hash.copy_from_slice(&buf[48..80]);
+        let deciding_step = i64::from_le_bytes(buf[80..88].try_into().unwrap());
+        Ok(Self {
+            status,
+            exit_code,
+            steps,
+            virtual_time_ns,
+            event_count,
+            flags,
+            event_hash,
+            deciding_step,
+        })
+    }
+
+    pub fn event_hash_string(&self) -> String {
+        let mut out = String::with_capacity(7 + 64);
+        out.push_str("sha256:");
+        for byte in self.event_hash {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    pub fn from_worker_result(
+        res: &WorkerResult,
+        deciding_step: i64,
+        has_json_fallback: bool,
+    ) -> Self {
+        let mut flags = 0u32;
+        if res.is_replayable() {
+            flags |= PROBE_FLAG_REPLAYABLE;
+        }
+        if res.had_unmanaged {
+            flags |= PROBE_FLAG_HAD_UNMANAGED;
+        }
+        if let Some(tr) = res.target_reached {
+            flags |= PROBE_FLAG_TARGET_REACHED_KNOWN;
+            if tr {
+                flags |= PROBE_FLAG_TARGET_REACHED_VALUE;
+            }
+        }
+        if has_json_fallback {
+            flags |= PROBE_FLAG_HAS_JSON_FALLBACK;
+        }
+        if res.had_external_io {
+            flags |= PROBE_FLAG_HAD_EXTERNAL_IO;
+        }
+        Self {
+            status: res.status,
+            exit_code: res.exit_code,
+            steps: res.steps,
+            virtual_time_ns: res.virtual_time_ns,
+            event_count: res.event_count.unwrap_or(0),
+            flags,
+            event_hash: parse_event_hash_bytes(res.event_hash.as_deref()),
+            deciding_step,
+        }
+    }
+
+    pub fn to_worker_result(&self) -> WorkerResult {
+        let target_reached = if (self.flags & PROBE_FLAG_TARGET_REACHED_KNOWN) != 0 {
+            Some((self.flags & PROBE_FLAG_TARGET_REACHED_VALUE) != 0)
+        } else {
+            None
+        };
+        WorkerResult {
+            status: self.status,
+            exit_code: self.exit_code,
+            steps: self.steps,
+            virtual_time_ns: self.virtual_time_ns,
+            event_count: Some(self.event_count),
+            event_hash: Some(self.event_hash_string()),
+            failure: None,
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            had_unmanaged: (self.flags & PROBE_FLAG_HAD_UNMANAGED) != 0,
+            had_external_io: (self.flags & PROBE_FLAG_HAD_EXTERNAL_IO) != 0,
+            replayable: Some((self.flags & PROBE_FLAG_REPLAYABLE) != 0),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached,
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+        }
+    }
+
+    pub fn read_from_slot(path: &Path, slot_index: usize) -> Result<Self> {
+        let offset = (slot_index as u64)
+            .checked_mul(PROBE_OUTCOME_SIZE as u64)
+            .ok_or_else(|| anyhow::anyhow!("probe outcome slot index overflow"))?;
+        let mut file = File::open(path)
+            .with_context(|| format!("failed to open probe outcome file {}", path.display()))?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = [0u8; PROBE_OUTCOME_SIZE];
+        file.read_exact(&mut buf)?;
+        Self::from_bytes(&buf)
+    }
+
+    pub fn write_to_slot(&self, path: &Path, slot_index: usize) -> Result<()> {
+        let offset = (slot_index as u64)
+            .checked_mul(PROBE_OUTCOME_SIZE as u64)
+            .ok_or_else(|| anyhow::anyhow!("probe outcome slot index overflow"))?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("failed to open probe outcome file {}", path.display()))?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(&self.to_bytes())?;
+        file.flush()?;
+        Ok(())
+    }
+}
+
+pub fn read_probe_outcome_or_json(
+    run_dir: &Path,
+    slot_path: Option<&Path>,
+    slot_index: usize,
+) -> Result<WorkerResult> {
+    let bin_path = slot_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| run_dir.join(PROBE_OUTCOME_FILENAME));
+    let json_path = run_dir.join(".worker_result.json");
+
+    if bin_path.is_file() {
+        if let Ok(outcome) = ProbeOutcome::read_from_slot(&bin_path, slot_index) {
+            if outcome.status == RunStatus::Pass {
+                return Ok(outcome.to_worker_result());
+            }
+            if json_path.is_file() {
+                let text = fs::read_to_string(&json_path)
+                    .with_context(|| format!("failed to read {}", json_path.display()))?;
+                let parsed: WorkerResult = serde_json::from_str(&text)
+                    .with_context(|| format!("invalid {}", json_path.display()))?;
+                return Ok(parsed);
+            }
+            return Ok(outcome.to_worker_result());
+        }
+    }
+
+    let text = fs::read_to_string(&json_path)
+        .with_context(|| format!("failed to read {}", json_path.display()))?;
+    let parsed: WorkerResult = serde_json::from_str(&text)
+        .with_context(|| format!("invalid {}", json_path.display()))?;
+    Ok(parsed)
+}
 
 #[derive(Clone, Debug)]
 pub struct PythonWorker {
@@ -13,6 +279,9 @@ pub struct PythonWorker {
     pub venv_dir: Option<PathBuf>,
     pub project_root: PathBuf,
     pub pythonpath_entries: Vec<PathBuf>,
+    pub use_stacklets: bool,
+    pub target_bci_set: Vec<String>,
+    pub surgical: bool,
 }
 
 fn parse_env_bool(name: &str) -> Option<bool> {
@@ -84,6 +353,18 @@ impl PythonWorker {
                 }
             }
         }
+        if self.use_stacklets {
+            env_vars.push(("REWIND_USE_STACKLETS".to_string(), "1".to_string()));
+        }
+        if !self.target_bci_set.is_empty() {
+            env_vars.push((
+                "REWIND_TARGET_BCI_SET".to_string(),
+                self.target_bci_set.join(","),
+            ));
+        }
+        if self.surgical {
+            env_vars.push(("REWIND_STRATEGY".to_string(), "surgical".to_string()));
+        }
         env_vars
     }
 
@@ -141,13 +422,22 @@ impl WorkerAdapter for PythonWorker {
     fn build_command(
         &self,
         req: &RunRequest,
-        _run_dir: &Path,
+        run_dir: &Path,
         _config_path: &Path,
     ) -> Result<WorkerCommand> {
         let mut cmd = self.build_module_command(req, "rewindpy.worker");
         if let Some(k) = effective_turbo_prefix_until_step(req) {
             cmd.env
                 .push(("REWIND_TURBO_PREFIX_UNTIL_STEP".to_string(), k.to_string()));
+        }
+        if req.pass_fast || parse_env_bool("REWIND_BINARY_IPC") == Some(true) {
+            cmd.env.push((
+                "REWIND_PROBE_OUTCOME_PATH".to_string(),
+                run_dir
+                    .join(PROBE_OUTCOME_FILENAME)
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
         }
         Ok(cmd)
     }
@@ -239,6 +529,9 @@ mod tests {
             venv_dir: Some(PathBuf::from("/tmp/.venv")),
             project_root: PathBuf::from("/tmp/proj"),
             pythonpath_entries,
+            use_stacklets: false,
+            target_bci_set: Vec::new(),
+            surgical: false,
         }
     }
 
@@ -586,6 +879,192 @@ mod tests {
         assert!(
             worker.build_server_command(&req_server).unwrap().is_none(),
             "SnapshotMode::Vm must bypass fork_server so prepare_command runs"
+        );
+    }
+
+    #[test]
+    fn probe_outcome_binary_layout_and_roundtrip() {
+        let mut event_hash = [0u8; 32];
+        for (i, b) in event_hash.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let outcome = ProbeOutcome {
+            status: RunStatus::Fail,
+            exit_code: -11,
+            steps: 0x0102_0304_0506_0708,
+            virtual_time_ns: 987_654_321_012,
+            event_count: 42_000,
+            flags: PROBE_FLAG_REPLAYABLE
+                | PROBE_FLAG_HAD_UNMANAGED
+                | PROBE_FLAG_TARGET_REACHED_KNOWN
+                | PROBE_FLAG_TARGET_REACHED_VALUE
+                | PROBE_FLAG_HAS_JSON_FALLBACK
+                | PROBE_FLAG_HAD_EXTERNAL_IO,
+            event_hash,
+            deciding_step: -1,
+        };
+
+        let bytes = outcome.to_bytes();
+        assert_eq!(bytes.len(), PROBE_OUTCOME_SIZE);
+        assert_eq!(&bytes[0..8], b"RWPO0001");
+        assert_eq!(bytes[8], 1);
+        assert_eq!(&bytes[9..12], &[0, 0, 0]);
+        assert_eq!(&bytes[12..16], &(-11i32).to_le_bytes());
+        assert_eq!(&bytes[16..24], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&bytes[24..32], &987_654_321_012u64.to_le_bytes());
+        assert_eq!(&bytes[32..40], &42_000u64.to_le_bytes());
+        assert_eq!(&bytes[40..44], &outcome.flags.to_le_bytes());
+        assert_eq!(&bytes[44..48], &[0, 0, 0, 0]);
+        assert_eq!(&bytes[48..80], &event_hash);
+        assert_eq!(&bytes[80..88], &(-1i64).to_le_bytes());
+        assert_eq!(&bytes[88..96], &[0; 8]);
+
+        let decoded = ProbeOutcome::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, outcome);
+
+        let wr = decoded.to_worker_result();
+        assert_eq!(wr.status, RunStatus::Fail);
+        assert_eq!(wr.exit_code, -11);
+        assert_eq!(wr.steps, 0x0102_0304_0506_0708);
+        assert_eq!(wr.virtual_time_ns, 987_654_321_012);
+        assert_eq!(wr.event_count, Some(42_000));
+        assert_eq!(wr.event_hash.as_deref(), Some(decoded.event_hash_string().as_str()));
+        assert!(wr.had_unmanaged);
+        assert!(wr.had_external_io);
+        assert_eq!(wr.replayable, Some(true));
+        assert_eq!(wr.target_reached, Some(true));
+
+        let rebuilt = ProbeOutcome::from_worker_result(&wr, 77, true);
+        assert_eq!(rebuilt.deciding_step, 77);
+        assert_eq!(rebuilt.flags, outcome.flags);
+        assert_eq!(rebuilt.event_hash, event_hash);
+
+        let mut bad_magic = bytes;
+        bad_magic[0] = b'X';
+        assert!(ProbeOutcome::from_bytes(&bad_magic).is_err());
+
+        let mut bad_status = bytes;
+        bad_status[8] = 99;
+        assert!(ProbeOutcome::from_bytes(&bad_status).is_err());
+        assert!(ProbeOutcome::from_bytes(&bytes[..PROBE_OUTCOME_SIZE - 1]).is_err());
+    }
+
+    #[test]
+    fn read_probe_outcome_or_json_fast_path_and_fallbacks() {
+        // 1. Pass fast-path with binary slot only (no .worker_result.json)
+        let dir_pass = TempDirGuard::new("probe_pass_fast");
+        let pass_outcome = ProbeOutcome {
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 123,
+            virtual_time_ns: 456,
+            event_count: 78,
+            flags: PROBE_FLAG_REPLAYABLE | PROBE_FLAG_TARGET_REACHED_KNOWN | PROBE_FLAG_TARGET_REACHED_VALUE,
+            event_hash: [0xab; 32],
+            deciding_step: -1,
+        };
+        let slot_file = dir_pass.path.join("slots.bin");
+        pass_outcome.write_to_slot(&slot_file, 2).unwrap();
+        let res_pass = read_probe_outcome_or_json(&dir_pass.path, Some(&slot_file), 2).unwrap();
+        assert_eq!(res_pass.status, RunStatus::Pass);
+        assert_eq!(res_pass.steps, 123);
+        assert_eq!(res_pass.event_count, Some(78));
+        assert_eq!(res_pass.event_hash, Some(format!("sha256:{}", "ab".repeat(32))));
+        assert_eq!(res_pass.target_reached, Some(true));
+
+        // 2. Non-Pass falls back to .worker_result.json when present for rich FailureInfo
+        let dir_fail = TempDirGuard::new("probe_fail_fallback");
+        let fail_outcome = ProbeOutcome {
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps: 55,
+            virtual_time_ns: 999,
+            event_count: 10,
+            flags: PROBE_FLAG_REPLAYABLE | PROBE_FLAG_HAS_JSON_FALLBACK,
+            event_hash: [0x11; 32],
+            deciding_step: 42,
+        };
+        fail_outcome
+            .write_to_slot(&dir_fail.path.join(PROBE_OUTCOME_FILENAME), 0)
+            .unwrap();
+        let rich_json = serde_json::json!({
+            "status": "fail",
+            "exitCode": 1,
+            "steps": 55,
+            "virtualTimeNs": 999,
+            "eventCount": 10,
+            "eventHash": format!("sha256:{}", "11".repeat(32)),
+            "failure": {
+                "kind": "assertion_failure",
+                "message": "boom",
+                "step": 42,
+                "thread": "T1",
+                "location": null,
+                "deadlock": null,
+                "divergence": null
+            },
+            "replayable": true
+        });
+        fs::write(
+            dir_fail.path.join(".worker_result.json"),
+            serde_json::to_string(&rich_json).unwrap(),
+        )
+        .unwrap();
+        let res_fail = read_probe_outcome_or_json(&dir_fail.path, None, 0).unwrap();
+        assert_eq!(res_fail.status, RunStatus::Fail);
+        assert_eq!(res_fail.failure.as_ref().unwrap().message, "boom");
+        assert_eq!(res_fail.failure.as_ref().unwrap().step, Some(42));
+
+        // 3. Legacy worker with only .worker_result.json (no binary slot)
+        let dir_legacy = TempDirGuard::new("probe_legacy_json");
+        fs::write(
+            dir_legacy.path.join(".worker_result.json"),
+            serde_json::to_string(&rich_json).unwrap(),
+        )
+        .unwrap();
+        let res_legacy = read_probe_outcome_or_json(&dir_legacy.path, None, 0).unwrap();
+        assert_eq!(res_legacy.status, RunStatus::Fail);
+        assert_eq!(res_legacy.failure.as_ref().unwrap().kind, "assertion_failure");
+    }
+
+    #[test]
+    fn python_worker_forwards_wave2c_flags_and_probe_outcome_path() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&["REWIND_BINARY_IPC"]);
+        env::remove_var("REWIND_BINARY_IPC");
+
+        let mut worker = sample_worker(vec![PathBuf::from("/tmp/proj")]);
+        worker.use_stacklets = true;
+        worker.target_bci_set = vec!["foo.py:12@4".to_string(), "bar.py:30@8".to_string()];
+        worker.surgical = true;
+
+        let mut req = sample_req();
+        req.pass_fast = true;
+        let run_dir = PathBuf::from("/tmp/run_fast");
+        let cmd = worker
+            .build_command(&req, &run_dir, Path::new("/tmp/run_fast/.worker_config.json"))
+            .unwrap();
+
+        let env_lookup = |key: &str| -> Option<String> {
+            cmd.env
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(env_lookup("REWIND_USE_STACKLETS").as_deref(), Some("1"));
+        assert_eq!(
+            env_lookup("REWIND_TARGET_BCI_SET").as_deref(),
+            Some("foo.py:12@4,bar.py:30@8")
+        );
+        assert_eq!(env_lookup("REWIND_STRATEGY").as_deref(), Some("surgical"));
+        assert_eq!(
+            env_lookup("REWIND_PROBE_OUTCOME_PATH").as_deref(),
+            Some(
+                run_dir
+                    .join(PROBE_OUTCOME_FILENAME)
+                    .to_string_lossy()
+                    .as_ref()
+            )
         );
     }
 }

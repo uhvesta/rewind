@@ -5,9 +5,12 @@ import dev.rewind.rt.ScheduleCodec.ScheduleData;
 import dev.rewind.rt.ScheduleCodec.StepRecord;
 
 import java.io.BufferedReader;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.InterruptedIOException;
+import java.io.OutputStream;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.net.InetAddress;
@@ -59,7 +62,7 @@ public final class RewindScheduler {
     }
 
     public enum Strategy {
-        PCT, RANDOM, WAKEUP, PCT_SYNC, CONFLICT, STARVE, EXHAUSTIVE, GUIDED;
+        PCT, RANDOM, WAKEUP, PCT_SYNC, CONFLICT, STARVE, EXHAUSTIVE, GUIDED, SURGICAL;
 
         public static Strategy parse(String raw) {
             if (RewindCompat.isBlank(raw)) {
@@ -86,6 +89,9 @@ public final class RewindScheduler {
             }
             if ("guided".equals(norm)) {
                 return GUIDED;
+            }
+            if ("surgical".equals(norm)) {
+                return SURGICAL;
             }
             return PCT;
         }
@@ -192,6 +198,10 @@ public final class RewindScheduler {
         public long turboPrefixUntilStep = 0L;
         public int forcedHoldSteps = 1;
         public boolean sharedFieldsOnly = false;
+        public String targetBciSet = null;
+        public String snapshotControlPipe = null;
+        public long snapshotKeypointStep = -1L;
+        public String snapshotRestorePipe = null;
     }
 
     private static String propOrEnv(String prop, String env) {
@@ -480,6 +490,26 @@ public final class RewindScheduler {
                 cfg.turboPrefixUntilStep = steps;
             }
         }
+
+        String targetBciSet = propOrEnv("rewind.targetBciSet", "REWIND_TARGET_BCI_SET");
+        if (targetBciSet != null) {
+            cfg.targetBciSet = targetBciSet;
+        }
+
+        String snapshotControlPipe = propOrEnv("rewind.snapshotControlPipe", "REWIND_SNAPSHOT_CONTROL_PIPE");
+        if (snapshotControlPipe != null) {
+            cfg.snapshotControlPipe = snapshotControlPipe;
+        }
+
+        String snapshotKeypointStep = propOrEnv("rewind.snapshotKeypointStep", "REWIND_SNAPSHOT_KEYPOINT_STEP");
+        if (snapshotKeypointStep != null) {
+            cfg.snapshotKeypointStep = Long.parseLong(snapshotKeypointStep);
+        }
+
+        String snapshotRestorePipe = propOrEnv("rewind.snapshotRestorePipe", "REWIND_SNAPSHOT_RESTORE_PIPE");
+        if (snapshotRestorePipe != null) {
+            cfg.snapshotRestorePipe = snapshotRestorePipe;
+        }
     }
 
     public static final class DeadlockEdge {
@@ -596,6 +626,13 @@ public final class RewindScheduler {
         boolean adopted = false;
         boolean idleInExternalPool = false;
         int externalTaskDepth = 0;
+        int stepLease = 0;
+        int leasedCount = 0;
+        final EventKind[] leaseKinds = new EventKind[64];
+        final int[] leaseOpCodes = new int[64];
+        final String[] leaseOps = new String[64];
+        final String[] leaseLocs = new String[64];
+        final String[] leaseRes = new String[64];
         final Condition turnCond;
 
         ThreadState(int id, Thread javaThread, Condition turnCond) {
@@ -1031,6 +1068,11 @@ public final class RewindScheduler {
     private final Set<String> normalizedConflictSites = new LinkedHashSet<>();
     private final Map<String, Integer> resourceFirstTid = new HashMap<>();
     private final Set<String> dynamicConflictResources = new LinkedHashSet<>();
+    private RewindSurgicalStrategy surgicalStrategy = null;
+    private boolean snapshotTargetStartEmitted = false;
+    private boolean snapshotKeypointEmitted = false;
+    private boolean committingLease = false;
+    private long totalLeasedSteps = 0L;
 
     private static final int MAX_LOCK_EDGE_OBS = 16;
     private static final int MAX_LOCK_CYCLE_LEN = 8;
@@ -1453,7 +1495,18 @@ public final class RewindScheduler {
     }
 
     public long getStep() {
-        return step;
+        ThreadState ts = activeThreadState;
+        return step + (ts != null ? ts.leasedCount : 0);
+    }
+
+    public long getTotalLeasedSteps() {
+        schedLock.lock();
+        try {
+            commitPendingLeaseLocked(activeThreadState);
+            return totalLeasedSteps;
+        } finally {
+            schedLock.unlock();
+        }
     }
 
     public long getSyncStep() {
@@ -1532,23 +1585,13 @@ public final class RewindScheduler {
         long initialSeed = ((config.mode == Mode.FORK || config.mode == Mode.REPLAY) && parentSchedule != null)
                 ? parentSchedule.seed
                 : config.seed;
-        schedRng = new SplitMix64(initialSeed ^ SplitMix64.SCHED_XOR);
-        strategyRng = new SplitMix64(initialSeed ^ 0x524557494E445354L);
-        userRng = new SplitMix64(initialSeed ^ SplitMix64.USER_XOR);
-        clockRng = new SplitMix64(initialSeed ^ 0x524557494E44434CL);
-        wallChaosRng = new SplitMix64(initialSeed ^ 0x524557494E445743L);
-        fsRng = new SplitMix64(initialSeed ^ 0x524557494E444653L);
-        gcRng = new SplitMix64(initialSeed ^ 0x524557494E444743L);
-        entropyRng = new SplitMix64(initialSeed ^ 0x524557494E44454EL);
-        spuriousWakeupRng = new SplitMix64(initialSeed ^ 0x524557494E445357L);
-        staleReadRng = new SplitMix64(initialSeed ^ 0x524557494E445352L);
-        timeoutChaosRng = new SplitMix64(initialSeed ^ 0x524557494E44544FL);
-        interruptChaosRng = new SplitMix64(initialSeed ^ 0x524557494E44494EL);
-        collectionRng = new SplitMix64(initialSeed ^ 0x524557494E444353L);
-        completionRng = new SplitMix64(initialSeed ^ 0x524557494E444346L);
-        cleanerRng = new SplitMix64(initialSeed ^ 0x524557494E44434CL);
-        long qdSeed = (config.queueDelaySeed != null ? config.queueDelaySeed : initialSeed) ^ 0x524557494E445144L;
-        queueDelayRng = new SplitMix64(qdSeed);
+        reseedSessionRngsLocked(initialSeed);
+        if (config.strategy == Strategy.SURGICAL) {
+            RewindSurgicalStrategy.TargetSpec spec = !RewindCompat.isBlank(config.targetBciSet)
+                    ? RewindSurgicalStrategy.parse(config.targetBciSet)
+                    : RewindSurgicalStrategy.currentFromSystemProperty();
+            this.surgicalStrategy = new RewindSurgicalStrategy(spec, initialSeed);
+        }
 
         Thread mainThread = Thread.currentThread();
         for (Thread t : Thread.getAllStackTraces().keySet()) {
@@ -1903,6 +1946,7 @@ public final class RewindScheduler {
         }
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             if (!active || finished || aborted || activeJavaThread != blockedTarget || activeSt.waitingInScheduler) {
                 return false;
             }
@@ -2185,9 +2229,11 @@ public final class RewindScheduler {
 
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             if (finished || aborted) {
                 return;
             }
+            info.step = step;
             ThreadState st = threadMap.get(blockedThread);
             String tid = st != null ? st.tid : "T" + activeTid;
             info.thread = tid;
@@ -2283,6 +2329,7 @@ public final class RewindScheduler {
     }
 
     private ThreadState requireManagedThreadLocked(boolean syncCritical) {
+        commitPendingLeaseLocked(activeThreadState);
         Thread curr = Thread.currentThread();
         ThreadState st = threadMap.get(curr);
         if (st == null) {
@@ -2479,6 +2526,7 @@ public final class RewindScheduler {
     }
 
     public void checkStep(String loc, String op) {
+        if (Thread.currentThread() == FAST_SINGLE_THREAD) return;
         if (!active) return;
         if (canFastSkipSingleThreadStep()) {
             if (config.gcChaos) {
@@ -2486,8 +2534,33 @@ public final class RewindScheduler {
             }
             return;
         }
+        ThreadState meFast = activeThreadState;
+        if (meFast != null
+                && meFast.javaThread == Thread.currentThread()
+                && meFast.stepLease > 0
+                && !meFast.yieldedByWatchdog
+                && !aborted && !finished) {
+            int opCode = resolveOpCode(op);
+            if ((opCode == OP_LINE || opCode == OP_CUSTOM)
+                    && !isSyncOrSharedMemYield(EventKind.STEP, opCode)
+                    && (OP_FLAGS[opCode] & (OP_FLAG_SPIN | OP_FLAG_RESET_TINY_POLL | OP_FLAG_SYNC_YIELD)) == 0) {
+                int idx = meFast.leasedCount;
+                if (idx < 64) {
+                    meFast.leasedCount = idx + 1;
+                    meFast.stepLease--;
+                    meFast.leaseKinds[idx] = EventKind.STEP;
+                    meFast.leaseOpCodes[idx] = opCode;
+                    meFast.leaseOps[idx] = op != null ? op : "";
+                    meFast.leaseLocs[idx] = loc != null ? loc : "";
+                    meFast.leaseRes[idx] = "";
+                    heartbeatSeq++;
+                    return;
+                }
+            }
+        }
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             ThreadState me = requireManagedThreadLocked(false);
             if (me == null || me.clinitDepth > 0) return;
             checkAbortedLocked();
@@ -3238,8 +3311,30 @@ public final class RewindScheduler {
                 return;
             }
         }
+        if (!isVolatile && !config.sharedFieldsOnly) {
+            ThreadState meFast = activeThreadState;
+            if (meFast != null
+                    && meFast.javaThread == Thread.currentThread()
+                    && meFast.stepLease > 0
+                    && !meFast.yieldedByWatchdog
+                    && !aborted && !finished) {
+                int idx = meFast.leasedCount;
+                if (idx < 64) {
+                    meFast.leasedCount = idx + 1;
+                    meFast.stepLease--;
+                    meFast.leaseKinds[idx] = isWrite ? EventKind.MEM_WRITE : EventKind.MEM_READ;
+                    meFast.leaseOpCodes[idx] = isWrite ? OP_PUTFIELD : OP_GETFIELD;
+                    meFast.leaseOps[idx] = isWrite ? "putfield" : "getfield";
+                    meFast.leaseLocs[idx] = loc != null ? loc : "";
+                    meFast.leaseRes[idx] = owner + "." + name;
+                    heartbeatSeq++;
+                    return;
+                }
+            }
+        }
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             ThreadState me = requireManagedThreadLocked(false);
             if (me == null || me.clinitDepth > 0) return;
             checkAbortedLocked();
@@ -3266,6 +3361,96 @@ public final class RewindScheduler {
                         false
                 );
             }
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public void onArrayAccess(Object arrayRef, int index, boolean isWrite, String loc) {
+        if (Thread.currentThread() == FAST_SINGLE_THREAD || !active || arrayRef == null) {
+            return;
+        }
+        if (canFastSkipSingleThreadFieldAccess()) {
+            return;
+        }
+        ThreadState meFast = activeThreadState;
+        if (meFast != null
+                && meFast.javaThread == Thread.currentThread()
+                && meFast.stepLease > 0
+                && !meFast.yieldedByWatchdog
+                && !aborted && !finished) {
+            int idx = meFast.leasedCount;
+            if (idx < 64) {
+                meFast.leasedCount = idx + 1;
+                meFast.stepLease--;
+                meFast.leaseKinds[idx] = isWrite ? EventKind.MEM_WRITE : EventKind.MEM_READ;
+                meFast.leaseOpCodes[idx] = isWrite ? OP_PUTFIELD : OP_GETFIELD;
+                meFast.leaseOps[idx] = isWrite ? "putfield" : "getfield";
+                meFast.leaseLocs[idx] = loc != null ? loc : "";
+                meFast.leaseRes[idx] = "array[" + index + "]";
+                heartbeatSeq++;
+                return;
+            }
+        }
+        schedLock.lock();
+        try {
+            commitPendingLeaseLocked(activeThreadState);
+            ThreadState me = requireManagedThreadLocked(false);
+            if (me == null || me.clinitDepth > 0) return;
+            checkAbortedLocked();
+            boolean turbo = isInTurboPrefixLocked();
+            if (!turbo && config.detectRaces && nextThreadId > 1) {
+                recordFieldAccessLocked(me, arrayRef, "array", Integer.toString(index), isWrite, loc);
+            }
+            if (liveThreadCount > 1 || config.stepCostNs > 0L) {
+                yieldPointLocked(
+                        me,
+                        isWrite ? EventKind.MEM_WRITE : EventKind.MEM_READ,
+                        isWrite ? OP_PUTFIELD : OP_GETFIELD,
+                        null,
+                        loc,
+                        "array[" + index + "]",
+                        "",
+                        ScheduleCodec.KIND_YIELD,
+                        false
+                );
+            }
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public void onSurgicalPoint(String siteKey, int roleCode) {
+        if (!active) {
+            return;
+        }
+        String safeKey = siteKey != null ? siteKey : "";
+        String roleName;
+        if (roleCode == RewindSurgicalStrategy.ROLE_WINDOW_OPEN_AFTER) {
+            roleName = "window_open_after";
+        } else if (roleCode == RewindSurgicalStrategy.ROLE_WINDOW_CLOSE_BEFORE) {
+            roleName = "window_close_before";
+        } else if (roleCode == RewindSurgicalStrategy.ROLE_CONFLICT_WRITE) {
+            roleName = "conflict_write";
+        } else {
+            roleName = "point";
+        }
+        schedLock.lock();
+        try {
+            commitPendingLeaseLocked(activeThreadState);
+            ThreadState me = requireManagedThreadLocked(false);
+            if (me == null || me.clinitDepth > 0) return;
+            checkAbortedLocked();
+            if (surgicalStrategy != null) {
+                if (roleCode == RewindSurgicalStrategy.ROLE_WINDOW_OPEN_AFTER) {
+                    surgicalStrategy.onWindowOpenAfter(me.id, safeKey, countRunnableLocked());
+                } else if (roleCode == RewindSurgicalStrategy.ROLE_WINDOW_CLOSE_BEFORE) {
+                    surgicalStrategy.onWindowCloseBefore(me.id, safeKey);
+                } else if (roleCode == RewindSurgicalStrategy.ROLE_CONFLICT_WRITE) {
+                    surgicalStrategy.onConflictWrite(me.id, safeKey, countRunnableLocked());
+                }
+            }
+            yieldPointLocked(me, EventKind.STEP, "surgical." + roleName, safeKey, safeKey, "", ScheduleCodec.KIND_YIELD);
         } finally {
             schedLock.unlock();
         }
@@ -4041,9 +4226,11 @@ public final class RewindScheduler {
         if (!active) return;
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             ThreadState me = threadMap.get(Thread.currentThread());
             if (me != null) {
                 me.jdkMonitorCallbackDepth++;
+                me.stepLease = 0;
             }
         } finally {
             schedLock.unlock();
@@ -4054,6 +4241,7 @@ public final class RewindScheduler {
         if (!active) return;
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             ThreadState me = threadMap.get(Thread.currentThread());
             if (me != null && me.jdkMonitorCallbackDepth > 0) {
                 me.jdkMonitorCallbackDepth--;
@@ -5321,11 +5509,13 @@ public final class RewindScheduler {
                 Thread.currentThread().interrupt();
             }
             checkAbortedLocked();
+            commitPendingLeaseLocked(activeThreadState);
             me.started = true;
             activeJavaThread = curr;
             activeThreadState = me;
             heartbeatSeq++;
             emitEventLocked(step, me.tid, EventKind.THREAD_START, "thread.enter", "", me.tid, "");
+            maybeGrantPctLeaseLocked(me);
         } finally {
             schedLock.unlock();
         }
@@ -5335,9 +5525,11 @@ public final class RewindScheduler {
         if (!active) return;
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             ThreadState me = threadMap.get(Thread.currentThread());
             if (me != null) {
                 me.clinitDepth++;
+                me.stepLease = 0;
             }
         } finally {
             schedLock.unlock();
@@ -5361,6 +5553,7 @@ public final class RewindScheduler {
         if (!active) return;
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             ThreadState me = threadMap.get(Thread.currentThread());
             if (me == null || me.exited) {
                 return;
@@ -5416,6 +5609,7 @@ public final class RewindScheduler {
 
     private void onAdoptedThreadExitedLocked(ThreadState ts) {
         if (ts == null || ts.exited) return;
+        commitPendingLeaseLocked(activeThreadState);
         markThreadExitedLocked(ts);
         releaseAdoptedMonitorsLocked(monitors.values(), ts);
         releaseAdoptedMonitorsLocked(shadowMonitors.values(), ts);
@@ -5943,6 +6137,7 @@ public final class RewindScheduler {
         if (!active) return System.nanoTime();
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             ThreadState me = threadMap.get(Thread.currentThread());
             if (me != null && me.yieldedByWatchdog && !aborted && !finished) {
                 me.yieldedByWatchdog = false;
@@ -5984,6 +6179,7 @@ public final class RewindScheduler {
         if (!active) return System.currentTimeMillis();
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             ThreadState me = threadMap.get(Thread.currentThread());
             if (me != null && me.yieldedByWatchdog && !aborted && !finished) {
                 me.yieldedByWatchdog = false;
@@ -6002,6 +6198,7 @@ public final class RewindScheduler {
         if (!active) return java.time.Instant.now();
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             ThreadState me = threadMap.get(Thread.currentThread());
             if (me != null && me.yieldedByWatchdog && !aborted && !finished) {
                 me.yieldedByWatchdog = false;
@@ -7661,6 +7858,7 @@ public final class RewindScheduler {
     public void markTargetLaunch(String target) {
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             if (active && !finished) {
                 if (target != null && !target.isEmpty() && (this.targetName == null || this.targetName.isEmpty())) {
                     this.targetName = target;
@@ -7708,6 +7906,7 @@ public final class RewindScheduler {
     public void markClassInitStart(String className) {
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             if (active && !finished) {
                 emitEventLocked(
                         step,
@@ -7728,6 +7927,7 @@ public final class RewindScheduler {
     public void markClassInitFail(String className, Throwable error) {
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             if (active && !finished) {
                 String safeClass = className != null ? className : "";
                 emitEventLocked(
@@ -7750,6 +7950,7 @@ public final class RewindScheduler {
     public boolean markTargetStart(String name, String targetKind) {
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             this.targetReached = true;
             this.targetEntry = true;
             if (name != null && !name.isEmpty()) {
@@ -7767,6 +7968,11 @@ public final class RewindScheduler {
                         (targetKind != null && !targetKind.isEmpty()) ? ("targetKind=" + targetKind) : ""
                 );
                 flushEventLogEagerlyLocked();
+                if (!snapshotTargetStartEmitted) {
+                    snapshotTargetStartEmitted = true;
+                    signalSnapshotReadyLocked(step);
+                    lastStepWallNs = System.nanoTime();
+                }
                 return true;
             }
             return false;
@@ -7778,6 +7984,7 @@ public final class RewindScheduler {
     public void markAssertionEntry(String testId, Throwable t) {
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             if (!active || finished) {
                 return;
             }
@@ -7800,6 +8007,7 @@ public final class RewindScheduler {
     public void markCausalBoundary(String reason) {
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             if (active && !finished) {
                 markCausalBoundaryLocked(reason);
             }
@@ -7916,6 +8124,7 @@ public final class RewindScheduler {
     public void markTargetEnd(String name, boolean success) {
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             if (this.targetStartEmitted && !this.targetEndEmitted && active && !finished) {
                 this.targetEndEmitted = true;
                 String resolvedName = (name != null && !name.isEmpty())
@@ -8435,6 +8644,7 @@ public final class RewindScheduler {
     private static final int OP_NET_IDLE_TIMEOUT = 59;
     private static final int OP_NET_CLEANER = 60;
     private static final int OP_FAULT_DELAY = 61;
+    private static final int OP_LINE = 62;
 
     private static final int OP_FLAG_SYNC_YIELD = 1 << 0;
     private static final int OP_FLAG_RESET_TINY_POLL = 1 << 1;
@@ -8503,7 +8713,8 @@ public final class RewindScheduler {
             "NET_EVICT",             // OP_NET_EVICT
             "NET_IDLE_TIMEOUT",      // OP_NET_IDLE_TIMEOUT
             "NET_CLEANER",           // OP_NET_CLEANER
-            "fault.delay"            // OP_FAULT_DELAY
+            "fault.delay",           // OP_FAULT_DELAY
+            "line"                   // OP_LINE
     };
 
     private static final int[] OP_FLAGS = new int[OP_STRINGS.length];
@@ -8607,6 +8818,7 @@ public final class RewindScheduler {
             case "NET_IDLE_TIMEOUT": return OP_NET_IDLE_TIMEOUT;
             case "NET_CLEANER": return OP_NET_CLEANER;
             case "fault.delay": return OP_FAULT_DELAY;
+            case "line": return OP_LINE;
             default:
                 return op.startsWith("atomic.") ? OP_ATOMIC_OTHER_READ : OP_CUSTOM;
         }
@@ -8665,6 +8877,7 @@ public final class RewindScheduler {
             byte defaultDecisionKind,
             boolean releasedSyncResource
     ) {
+        commitPendingLeaseLocked(activeThreadState);
         if (me.status == ThreadStatus.BLOCKED) FAST_SINGLE_THREAD = null;
         step++;
         if (step > config.maxSteps) {
@@ -8688,6 +8901,13 @@ public final class RewindScheduler {
         }
 
         emitEventLocked(step, me.tid, kind, op, loc, res, detail);
+        if (config.snapshotKeypointStep > 0L
+                && !snapshotKeypointEmitted
+                && step == config.snapshotKeypointStep) {
+            snapshotKeypointEmitted = true;
+            signalSnapshotReadyLocked(step);
+            lastStepWallNs = System.nanoTime();
+        }
 
         if ((kind == EventKind.MEM_WRITE && liveThreadCount > 1)
                 || kind == EventKind.THREAD_CREATE
@@ -8736,7 +8956,8 @@ public final class RewindScheduler {
                     || config.strategy == Strategy.CONFLICT
                     || config.strategy == Strategy.STARVE
                     || config.strategy == Strategy.EXHAUSTIVE
-                    || config.strategy == Strategy.GUIDED)
+                    || config.strategy == Strategy.GUIDED
+                    || config.strategy == Strategy.SURGICAL)
                     && me.clinitDepth == 0
                     && me.consecutiveSteps >= 64
                     && countRunnableLocked() > 1) {
@@ -8885,9 +9106,11 @@ public final class RewindScheduler {
         activeJavaThread = Thread.currentThread();
         activeThreadState = me;
         heartbeatSeq++;
+        maybeGrantPctLeaseLocked(me);
     }
 
     private void scheduleNextOnExitLocked(ThreadState exiting) {
+        commitPendingLeaseLocked(activeThreadState);
         List<ThreadState> runnable = collectRunnableLocked();
         if (runnable.isEmpty()
                 && !hasAnyTimedWaitersLocked()
@@ -8941,37 +9164,8 @@ public final class RewindScheduler {
         // Handle FORK transition right before step K + 1
         if (config.mode == Mode.FORK && !forkSwitched && config.forkFromStep != null && step > config.forkFromStep) {
             forkSwitched = true;
-            schedRng = new SplitMix64(config.seed ^ SplitMix64.SCHED_XOR);
-            strategyRng = new SplitMix64(config.seed ^ 0x524557494E445354L);
-            userRng = new SplitMix64(config.seed ^ SplitMix64.USER_XOR);
-            clockRng = new SplitMix64(config.seed ^ 0x524557494E44434CL);
-            wallChaosRng = new SplitMix64(config.seed ^ 0x524557494E445743L);
-            fsRng = new SplitMix64(config.seed ^ 0x524557494E444653L);
-            gcRng = new SplitMix64(config.seed ^ 0x524557494E444743L);
-            entropyRng = new SplitMix64(config.seed ^ 0x524557494E44454EL);
-            spuriousWakeupRng = new SplitMix64(config.seed ^ 0x524557494E445357L);
-            staleReadRng = new SplitMix64(config.seed ^ 0x524557494E445352L);
-            timeoutChaosRng = new SplitMix64(config.seed ^ 0x524557494E44544FL);
-            interruptChaosRng = new SplitMix64(config.seed ^ 0x524557494E44494EL);
-            collectionRng = new SplitMix64(config.seed ^ 0x524557494E444353L);
-            completionRng = new SplitMix64(config.seed ^ 0x524557494E444346L);
-            cleanerRng = new SplitMix64(config.seed ^ 0x524557494E44434CL);
-            long qdForkSeed = (config.queueDelaySeed != null ? config.queueDelaySeed : config.seed)
-                    ^ 0x524557494E445144L;
-            queueDelayRng = new SplitMix64(qdForkSeed);
-            starveVictimTid = -1;
-            starveStepsRemaining = 0;
-            pctInitialized = false;
-            conflictInitialized = false;
+            reseedSessionRngsLocked(config.seed);
             forkBaseSyncStep = isSyncYield ? Math.max(0L, syncStep - 1L) : syncStep;
-            wakeupQueue.clear();
-            wakeupDeferRemaining = 0;
-            for (ThreadState ts : threadsById.values()) {
-                if (!ts.exited) {
-                    ts.pctBand = 0L;
-                    ts.pctSubprio = schedRng.nextU64();
-                }
-            }
         }
 
         boolean inReplayPrefix = config.mode == Mode.REPLAY
@@ -9247,6 +9441,8 @@ public final class RewindScheduler {
                 chosen = selectConflictLocked(runnable, eventLoc, eventRes);
             } else if (config.strategy == Strategy.STARVE) {
                 chosen = selectStarveLocked(runnable);
+            } else if (config.strategy == Strategy.SURGICAL) {
+                chosen = selectSurgicalLocked(runnable, activeState);
             } else {
                 chosen = selectPctLocked(runnable);
             }
@@ -9435,6 +9631,257 @@ public final class RewindScheduler {
             cpCursor++;
         }
         return maxPctThread(runnable);
+    }
+
+    private ThreadState selectSurgicalLocked(List<ThreadState> runnable, ThreadState activeState) {
+        initPctIfNeededLocked(false);
+        while (cpCursor < changePoints.length && changePoints[cpCursor] <= step) {
+            ThreadState top = maxPctThread(runnable);
+            lowestBand -= 1L;
+            top.pctBand = lowestBand;
+            top.pctSubprio = 0L;
+            cpCursor++;
+        }
+        if (surgicalStrategy != null) {
+            int[] tids = new int[runnable.size()];
+            for (int i = 0; i < runnable.size(); i++) {
+                tids[i] = runnable.get(i).id;
+            }
+            int activeId = activeState != null ? activeState.id : -1;
+            int preferred = surgicalStrategy.selectPreferredTid(tids, activeId);
+            if (preferred >= 0) {
+                for (int i = 0; i < runnable.size(); i++) {
+                    ThreadState ts = runnable.get(i);
+                    if (ts.id == preferred) {
+                        return ts;
+                    }
+                }
+            }
+        }
+        return maxPctThread(runnable);
+    }
+
+    private boolean allLiveThreadsStartedLocked() {
+        for (ThreadState ts : threadsById.values()) {
+            if (!ts.exited && (!ts.started || ts.adopted || ts.externalTaskDepth > 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean canGrantPctLeaseLocked(ThreadState chosen) {
+        return config.mode == Mode.RUN
+                && config.strategy == Strategy.PCT
+                && !config.recordBranchPoints
+                && pctInitialized
+                && active && !aborted && !finished
+                && chosen != null
+                && chosen.status == ThreadStatus.RUNNABLE
+                && chosen.clinitDepth == 0
+                && chosen.externalTaskDepth == 0
+                && !chosen.adopted
+                && !chosen.yieldedByWatchdog
+                && config.forcedStep == null
+                && forcedHoldRemaining == 0
+                && liveThreadCount > 1
+                && pendingVirtualTimers.get() == 0
+                && !hasAnyTimedWaitersLocked()
+                && !hasExternalIoWaitersFast()
+                && !hasPendingExternalIoWaitersLocked()
+                && pendingExternalAsyncTasks == 0
+                && !externalIoActive
+                && !isExternalBoundaryActive()
+                && !hasActiveHttpServers()
+                && adoptedThreads.isEmpty()
+                && commonPool == null
+                && delayPool == null
+                && allLiveThreadsStartedLocked()
+                && !config.gcChaos
+                && !config.staleReads
+                && !config.detectRaces
+                && !config.detectCheckThenAct
+                && !config.timeoutChaos
+                && !config.interruptChaos
+                && !config.spuriousWakeups
+                && config.stepCostNs <= 0L
+                && chosen.jdkMonitorCallbackDepth == 0
+                && chosen.shadowLockDepth == 0
+                && chosen.leasedCount == 0
+                && isStrictlyHighestPriorityRunnableLocked(chosen);
+    }
+
+    private boolean isStrictlyHighestPriorityRunnableLocked(ThreadState chosen) {
+        for (ThreadState ts : threadsById.values()) {
+            if (ts != chosen && !ts.exited && ts.status == ThreadStatus.RUNNABLE) {
+                if (comparePct(chosen, ts) <= 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private int computePctLeaseLocked(ThreadState chosen) {
+        long untilQuota = (countRunnableLocked() > 1) ? (63L - chosen.consecutiveSteps) : 64L;
+        long untilCp = (cpCursor < changePoints.length) ? (changePoints[cpCursor] - step - 1L) : 64L;
+        long untilMax = config.maxSteps > 0L ? (config.maxSteps - step) : 64L;
+        long untilSnap = (config.snapshotKeypointStep > 0L && !snapshotKeypointEmitted)
+                ? (config.snapshotKeypointStep - step - 1L)
+                : 64L;
+        long raw = Math.min(Math.min(untilQuota, untilCp), Math.min(untilMax, untilSnap));
+        return (int) Math.min(63L, Math.max(0L, raw));
+    }
+
+    private void maybeGrantPctLeaseLocked(ThreadState chosen) {
+        if (canGrantPctLeaseLocked(chosen)) {
+            chosen.stepLease = computePctLeaseLocked(chosen);
+        } else if (chosen != null) {
+            chosen.stepLease = 0;
+        }
+    }
+
+    private void commitPendingLeaseLocked(ThreadState ts) {
+        if (ts == null) {
+            return;
+        }
+        ts.stepLease = 0;
+        int count = ts.leasedCount;
+        if (count <= 0 || committingLease) {
+            return;
+        }
+        ts.leasedCount = 0;
+        totalLeasedSteps += count;
+        committingLease = true;
+        try {
+            List<ThreadState> runnable = (config.runDir != null && countRunnableLocked() >= 2)
+                    ? collectRunnableLocked()
+                    : null;
+            for (int i = 0; i < count; i++) {
+                EventKind kind = ts.leaseKinds[i];
+                int opCode = ts.leaseOpCodes[i];
+                String op = ts.leaseOps[i];
+                String loc = ts.leaseLocs[i];
+                String res = ts.leaseRes[i];
+                ts.leaseKinds[i] = null;
+                ts.leaseOps[i] = null;
+                ts.leaseLocs[i] = null;
+                ts.leaseRes[i] = null;
+                step++;
+                if (isSyncOrSharedMemYield(kind, opCode)) {
+                    syncStep++;
+                }
+                emitEventLocked(step, ts.tid, kind, op, loc, res, "");
+                if (kind == EventKind.MEM_WRITE && liveThreadCount > 1) {
+                    ts.tinyPollCount = 0;
+                }
+                ts.nonSpinSteps++;
+                if (ts.nonSpinSteps >= 8) {
+                    ts.spinStepCount = 0;
+                    consecutiveClockPolls = 0;
+                }
+                ts.consecutiveSteps++;
+                if (runnable != null) {
+                    recordBranchPointLocked(step, ts.id, runnable, loc, op);
+                }
+                writeScheduleRecord(ts.id, ScheduleCodec.KIND_YIELD, 0L);
+            }
+        } finally {
+            committingLease = false;
+        }
+    }
+
+    private void reseedSessionRngsLocked(long seed) {
+        schedRng = new SplitMix64(seed ^ SplitMix64.SCHED_XOR);
+        strategyRng = new SplitMix64(seed ^ 0x524557494E445354L);
+        userRng = new SplitMix64(seed ^ SplitMix64.USER_XOR);
+        clockRng = new SplitMix64(seed ^ 0x524557494E44434CL);
+        wallChaosRng = new SplitMix64(seed ^ 0x524557494E445743L);
+        fsRng = new SplitMix64(seed ^ 0x524557494E444653L);
+        gcRng = new SplitMix64(seed ^ 0x524557494E444743L);
+        entropyRng = new SplitMix64(seed ^ 0x524557494E44454EL);
+        spuriousWakeupRng = new SplitMix64(seed ^ 0x524557494E445357L);
+        staleReadRng = new SplitMix64(seed ^ 0x524557494E445352L);
+        timeoutChaosRng = new SplitMix64(seed ^ 0x524557494E44544FL);
+        interruptChaosRng = new SplitMix64(seed ^ 0x524557494E44494EL);
+        collectionRng = new SplitMix64(seed ^ 0x524557494E444353L);
+        completionRng = new SplitMix64(seed ^ 0x524557494E444346L);
+        cleanerRng = new SplitMix64(seed ^ 0x524557494E44434CL);
+        long qdSeed = (config.queueDelaySeed != null ? config.queueDelaySeed : seed) ^ 0x524557494E445144L;
+        queueDelayRng = new SplitMix64(qdSeed);
+        starveVictimTid = -1;
+        starveStepsRemaining = 0;
+        pctInitialized = false;
+        conflictInitialized = false;
+        wakeupQueue.clear();
+        wakeupDeferRemaining = 0;
+        if (config.strategy == Strategy.SURGICAL && surgicalStrategy != null) {
+            surgicalStrategy = new RewindSurgicalStrategy(surgicalStrategy.getSpec(), seed);
+        }
+        for (ThreadState ts : threadsById.values()) {
+            if (!ts.exited) {
+                ts.pctBand = 0L;
+                ts.pctSubprio = schedRng.nextU64();
+            }
+        }
+    }
+
+    private void signalSnapshotReadyLocked(long atStep) {
+        if (RewindCompat.isBlank(config.snapshotControlPipe)) {
+            return;
+        }
+        flushLogsQuietly();
+        try {
+            Path pipePath = Paths.get(config.snapshotControlPipe);
+            Path parent = pipePath.getParent();
+            if (parent != null && !Files.exists(parent)) {
+                Files.createDirectories(parent);
+            }
+            try (OutputStream out = new FileOutputStream(pipePath.toFile(), true)) {
+                out.write(("SNAPSHOT_READY " + atStep + "\n").getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+        } catch (IOException ignored) {
+        }
+        if (!RewindCompat.isBlank(config.snapshotRestorePipe)) {
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(Paths.get(config.snapshotRestorePipe).toFile()),
+                    StandardCharsets.UTF_8))) {
+                String line = reader.readLine();
+                if (!RewindCompat.isBlank(line)) {
+                    applySnapshotRestoreCommandLocked(line.trim(), atStep);
+                }
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private void applySnapshotRestoreCommandLocked(String cmd, long atStep) {
+        if (!cmd.startsWith("RESTORE")) {
+            return;
+        }
+        String[] parts = cmd.split("\\s+");
+        if (parts.length < 2) {
+            return;
+        }
+        long newSeed;
+        try {
+            newSeed = parts[1].startsWith("-")
+                    ? Long.parseLong(parts[1])
+                    : Long.parseUnsignedLong(parts[1]);
+        } catch (NumberFormatException ignored) {
+            return;
+        }
+        config.seed = newSeed;
+        reseedSessionRngsLocked(newSeed);
+        if (parts.length >= 3 && !"none".equalsIgnoreCase(parts[2]) && !"-".equals(parts[2])) {
+            try {
+                int tid = parseTidInt(parts[2]);
+                config.forcedStep = Long.valueOf(atStep + 1L);
+                config.forcedTid = Integer.valueOf(tid);
+            } catch (NumberFormatException ignored) {
+            }
+        }
     }
 
     private ThreadState selectStarveLocked(List<ThreadState> runnable) {
@@ -9867,6 +10314,7 @@ public final class RewindScheduler {
     }
 
     private void abortLocked(String status, FailureInfo failure) {
+        commitPendingLeaseLocked(activeThreadState);
         if (!aborted) {
             FAST_SINGLE_THREAD = null;
             aborted = true;
@@ -10119,6 +10567,7 @@ public final class RewindScheduler {
         SessionResult result;
         schedLock.lock();
         try {
+            commitPendingLeaseLocked(activeThreadState);
             poolToShutdown = this.commonPool;
             this.commonPool = null;
             delayPoolToShutdown = this.delayPool;
@@ -10604,6 +11053,7 @@ public final class RewindScheduler {
         }
         if (locked) {
             try {
+                commitPendingLeaseLocked(activeThreadState);
                 if (finished || workerResultWritten) {
                     return;
                 }

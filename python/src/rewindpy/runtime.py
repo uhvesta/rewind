@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import _orig
+from .crash_slicer import PythonCrashSlice, slice_live_traceback
 from .manifest import (
     StaticMutationSnapshot,
     TempPathTracker,
@@ -20,7 +21,16 @@ from .manifest import (
 )
 from .monitor import RewindMonitor
 from .patch import apply_session_timezone, install_patches, restore_session_timezone
-from .protocol import VALID_STRATEGIES, EventWriter, ScheduleWriter, WorkerResult, normalize_preempt_on, write_worker_result
+from .protocol import (
+    VALID_STRATEGIES,
+    EventWriter,
+    ProbeOutcome,
+    ScheduleWriter,
+    WorkerResult,
+    normalize_preempt_on,
+    write_probe_outcome,
+    write_worker_result,
+)
 from .scheduler import RewindAbortError, RewindScheduler, get_active_scheduler
 
 
@@ -272,6 +282,12 @@ class RewindSession:
         snapshot_control_pipe: str | None = None,
         _skip_static_mutation_hook: bool = False,
         _state_leak_threads_only: bool = False,
+        target_bci_set: list[str] | tuple[str, ...] | None = None,
+        use_stacklets: bool = False,
+        probe_outcome_path: str | Path | None = None,
+        probe_outcome_slot: int = 0,
+        checkpoint_step: int | None = None,
+        checkpoint_callback: Callable[[int, Any], None] | None = None,
     ) -> None:
         ensure_supported_python()
         if get_active_scheduler() is not None:
@@ -412,6 +428,26 @@ class RewindSession:
             self.snapshot_control_pipe = None
         self._skip_static_mutation_hook = bool(_skip_static_mutation_hook)
         self._state_leak_threads_only = bool(_state_leak_threads_only)
+        self.target_bci_set = tuple(
+            dict.fromkeys(str(s).strip() for s in (target_bci_set or ()) if str(s).strip())
+        )
+        self.use_stacklets = bool(use_stacklets)
+        self.probe_outcome_path: Path | None = (
+            Path(probe_outcome_path) if probe_outcome_path is not None and str(probe_outcome_path).strip() else None
+        )
+        probe_slot_val = int(probe_outcome_slot)
+        if probe_slot_val < 0:
+            raise ValueError("probe_outcome_slot must be >= 0")
+        self.probe_outcome_slot = probe_slot_val
+        if checkpoint_step is not None:
+            ckpt_val = int(checkpoint_step)
+            if ckpt_val < 0:
+                raise ValueError("checkpoint_step must be >= 0")
+            self.checkpoint_step: int | None = ckpt_val
+        else:
+            self.checkpoint_step = None
+        self.checkpoint_callback = checkpoint_callback
+        self.crash_slice: PythonCrashSlice | None = None
 
         self._schedule_writer: ScheduleWriter | None = None
         self._event_writer: EventWriter | None = None
@@ -500,6 +536,10 @@ class RewindSession:
                 turbo_prefix_until_step=self.turbo_prefix_until_step,
                 snapshot_keypoint_step=self.snapshot_keypoint_step,
                 snapshot_control_pipe=self.snapshot_control_pipe,
+                target_bci_set=self.target_bci_set,
+                use_stacklets=self.use_stacklets,
+                checkpoint_step=self.checkpoint_step,
+                checkpoint_callback=self.checkpoint_callback,
             )
             self.monitor = RewindMonitor(
                 self.scheduler,
@@ -507,6 +547,7 @@ class RewindSession:
                 granularity=self.granularity,
                 include_paths=self.include_paths,
                 project_root=self.project_root,
+                target_bci_set=self.target_bci_set,
             )
             self.scheduler.set_monitor(self.monitor)
             self.scheduler.start()
@@ -608,6 +649,20 @@ class RewindSession:
             finally:
                 if self.scheduler is not None:
                     self.scheduler.set_monitor(None)
+                if exc_val is not None and not isinstance(exc_val, RewindAbortError) and exc_tb is not None:
+                    try:
+                        self.crash_slice = slice_live_traceback(
+                            exc_val,
+                            exc_tb,
+                            ring_buffer=getattr(self.monitor, "_mem_ring", None),
+                            project_root=self.project_root,
+                            include_paths=self.include_paths,
+                        )
+                        if self.crash_slice is not None and self.scheduler is not None:
+                            self.scheduler.attach_crash_slice(self.crash_slice.to_dict())
+                    except Exception:
+                        pass
+                if self.scheduler is not None:
                     status, exit_code, failure, event_hash, event_count = self.scheduler.finish(exc_val)
                     self.result = WorkerResult(
                         status=status,
@@ -688,4 +743,14 @@ class RewindSession:
         assert self.result is not None
         if write_result:
             write_worker_result(self.run_dir / ".worker_result.json", self.result)
+        if self.probe_outcome_path is not None and self.result is not None:
+            outcome = ProbeOutcome.from_worker_result(
+                self.result,
+                has_json_fallback=bool(write_result),
+            )
+            write_probe_outcome(
+                self.probe_outcome_path,
+                outcome,
+                slot_index=self.probe_outcome_slot,
+            )
         return self.result

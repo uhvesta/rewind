@@ -58,6 +58,17 @@ pub struct GuidedConfig {
 }
 
 impl GuidedConfig {
+    /// Enable early stop once a `TargetFailure` run matches `expected_signature` (or any
+    /// `TargetFailure` when `expected_signature` is `None`).
+    pub fn with_early_stop(
+        mut self,
+        expected_signature: Option<crate::schema::ExpectedSignature>,
+    ) -> Self {
+        self.early_stop_on_match = true;
+        self.expected_signature = expected_signature;
+        self
+    }
+
     fn effective_window(&self) -> usize {
         if self.sketch_window == 0 {
             64
@@ -667,154 +678,159 @@ pub fn execute_guided_check_with_config(
         Ok(rec)
     };
     let seed0_rec = run(0, &seed0_req)?;
-    let (seed0_dir_opt, seed0_events) = load_events(store, &seed0_rec.run_id);
     records.push(seed0_rec.clone());
 
-    let seed0_edges = extract_causal_edges(&seed0_events);
-    let seed0_novel: Vec<CausalEdge> = seed0_edges.difference(&global_edges).cloned().collect();
-    for edge in &seed0_novel {
-        global_edges.insert(edge.clone());
-    }
-    let seed0_sketch_score = sketch
-        .as_ref()
-        .map_or(0, |s| score_events_against_sketch(&seed0_events, s, sketch_window));
-    let mut best_sketch_score = seed0_sketch_score;
-
-    if let Some(seed0_dir) = seed0_dir_opt {
-        let novel_sites = collect_edge_sites(&seed0_novel);
-        let fork_steps =
-            prioritized_fork_steps_with_sketch(&seed0_events, &novel_sites, &sketch_sites);
-        let mut conflict_sites: BTreeSet<String> = novel_sites;
-        conflict_sites.extend(sketch_sites.iter().cloned());
-        conflict_sites.extend(extract_conflict_sites(&seed0_events));
-
-        corpus_size += 1;
-        let entry = CorpusEntry {
-            run_id: seed0_rec.run_id,
-            run_dir: seed0_dir,
-            novel_edges: seed0_novel.len().max(1),
-            sketch_score: seed0_sketch_score,
-            fork_steps,
-            conflict_sites: conflict_sites.into_iter().collect(),
-            cursor: 0,
-            seq_id: next_seq_id,
-        };
-        next_seq_id += 1;
-        if entry.has_next_mutation() {
-            heap.push(entry);
+    if !stop.load(AtomicOrdering::Acquire) {
+        let (seed0_dir_opt, seed0_events) = load_events(store, &seed0_rec.run_id);
+        let seed0_edges = extract_causal_edges(&seed0_events);
+        let seed0_novel: Vec<CausalEdge> = seed0_edges.difference(&global_edges).cloned().collect();
+        for edge in &seed0_novel {
+            global_edges.insert(edge.clone());
         }
-    }
+        let seed0_sketch_score = sketch
+            .as_ref()
+            .map_or(0, |s| score_events_against_sketch(&seed0_events, s, sketch_window));
+        let mut best_sketch_score = seed0_sketch_score;
 
-    // Generate mutations serially and merge completed runs in seed order.
-    while (records.len() as u64) < num_seeds && !stop.load(AtomicOrdering::Acquire) {
-        let start = records.len();
-        let mut batch = Vec::new();
-        for step_idx in start..start.saturating_add(jobs).min(num_seeds as usize) {
-            let req = if let Some(mut parent) = heap.pop() {
-                let n_steps = parent.fork_steps.len();
-                let round = parent.cursor / n_steps;
-                let fork_idx = parent.cursor % n_steps;
-                let strat_idx = (fork_idx + round) % GUIDED_STRATEGIES.len();
-                let fork_step = parent.fork_steps[fork_idx];
-                let strategy = GUIDED_STRATEGIES[strat_idx];
-                let fork_seed = derive_seed(template_req.seed, fork_step, step_idx);
+        if let Some(seed0_dir) = seed0_dir_opt {
+            let novel_sites = collect_edge_sites(&seed0_novel);
+            let fork_steps =
+                prioritized_fork_steps_with_sketch(&seed0_events, &novel_sites, &sketch_sites);
+            let mut conflict_sites: BTreeSet<String> = novel_sites;
+            conflict_sites.extend(sketch_sites.iter().cloned());
+            conflict_sites.extend(extract_conflict_sites(&seed0_events));
 
-                let mut child_req = template_req.clone();
-                child_req.mode = RunMode::Fork {
-                    parent_run_id: parent.run_id.clone(),
-                    parent_dir: parent.run_dir.clone(),
-                    from_step: fork_step,
-                };
-                child_req.strategy = strategy;
-                child_req.seed = fork_seed;
-                child_req.conflict_sites = parent.conflict_sites.clone();
-                child_req.pass_fast = false;
-                child_req.no_cache = true;
-
-                parent.cursor += 1;
-                if parent.has_next_mutation() {
-                    heap.push(parent);
-                }
-                child_req
-            } else {
-                let mut fallback_req = template_req.clone();
-                fallback_req.strategy = StrategyKind::Guided;
-                fallback_req.seed = template_req.seed.wrapping_add(step_idx as u64);
-                let mut fallback_conflicts = collect_edge_sites(&global_edges);
-                fallback_conflicts.extend(sketch_sites.iter().cloned());
-                fallback_req.conflict_sites = fallback_conflicts.into_iter().collect();
-                fallback_req.pass_fast = false;
-                fallback_req.no_cache = true;
-                fallback_req
+            corpus_size += 1;
+            let entry = CorpusEntry {
+                run_id: seed0_rec.run_id,
+                run_dir: seed0_dir,
+                novel_edges: seed0_novel.len().max(1),
+                sketch_score: seed0_sketch_score,
+                fork_steps,
+                conflict_sites: conflict_sites.into_iter().collect(),
+                cursor: 0,
+                seq_id: next_seq_id,
             };
-
-            batch.push((step_idx, req));
-        }
-        let completed = if batch.len() == 1 {
-            vec![run(start, &batch[0].1)?]
-        } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = batch
-                    .iter()
-                    .map(|(idx, req)| {
-                        scope.spawn(|| {
-                            if stop.load(AtomicOrdering::Acquire) {
-                                None
-                            } else {
-                                Some(run(*idx, req))
-                            }
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|h| h.join().expect("guided worker panicked"))
-                    .collect::<Result<Vec<_>>>()
-            })?
-        };
-        for child_rec in completed {
-            let (child_dir_opt, child_events) = load_events(store, &child_rec.run_id);
-            records.push(child_rec.clone());
-
-            let child_edges = extract_causal_edges(&child_events);
-            let novel: Vec<CausalEdge> = child_edges.difference(&global_edges).cloned().collect();
-            let child_sketch_score = sketch.as_ref().map_or(0, |s| {
-                score_events_against_sketch(&child_events, s, sketch_window)
-            });
-            let sketch_improved = child_sketch_score > best_sketch_score;
-            if sketch_improved {
-                best_sketch_score = child_sketch_score;
+            next_seq_id += 1;
+            if entry.has_next_mutation() {
+                heap.push(entry);
             }
+        }
 
-            if !novel.is_empty() || sketch_improved {
-                for edge in &novel {
-                    global_edges.insert(edge.clone());
-                }
-                if let Some(child_dir) = child_dir_opt {
-                    let novel_sites = collect_edge_sites(&novel);
-                    let fork_steps = prioritized_fork_steps_with_sketch(
-                        &child_events,
-                        &novel_sites,
-                        &sketch_sites,
-                    );
-                    let mut conflict_sites = novel_sites;
-                    conflict_sites.extend(sketch_sites.iter().cloned());
-                    conflict_sites.extend(extract_conflict_sites(&child_events));
+        // Generate mutations serially and merge completed runs in seed order.
+        while (records.len() as u64) < num_seeds && !stop.load(AtomicOrdering::Acquire) {
+            let start = records.len();
+            let mut batch = Vec::new();
+            for step_idx in start..start.saturating_add(jobs).min(num_seeds as usize) {
+                let req = if let Some(mut parent) = heap.pop() {
+                    let n_steps = parent.fork_steps.len();
+                    let round = parent.cursor / n_steps;
+                    let fork_idx = parent.cursor % n_steps;
+                    let strat_idx = (fork_idx + round) % GUIDED_STRATEGIES.len();
+                    let fork_step = parent.fork_steps[fork_idx];
+                    let strategy = GUIDED_STRATEGIES[strat_idx];
+                    let fork_seed = derive_seed(template_req.seed, fork_step, step_idx);
 
-                    corpus_size += 1;
-                    let entry = CorpusEntry {
-                        run_id: child_rec.run_id,
-                        run_dir: child_dir,
-                        novel_edges: novel.len(),
-                        sketch_score: child_sketch_score,
-                        fork_steps,
-                        conflict_sites: conflict_sites.into_iter().collect(),
-                        cursor: 0,
-                        seq_id: next_seq_id,
+                    let mut child_req = template_req.clone();
+                    child_req.mode = RunMode::Fork {
+                        parent_run_id: parent.run_id.clone(),
+                        parent_dir: parent.run_dir.clone(),
+                        from_step: fork_step,
                     };
-                    next_seq_id += 1;
-                    if entry.has_next_mutation() {
-                        heap.push(entry);
+                    child_req.strategy = strategy;
+                    child_req.seed = fork_seed;
+                    child_req.conflict_sites = parent.conflict_sites.clone();
+                    child_req.pass_fast = false;
+                    child_req.no_cache = true;
+
+                    parent.cursor += 1;
+                    if parent.has_next_mutation() {
+                        heap.push(parent);
+                    }
+                    child_req
+                } else {
+                    let mut fallback_req = template_req.clone();
+                    fallback_req.strategy = StrategyKind::Guided;
+                    fallback_req.seed = template_req.seed.wrapping_add(step_idx as u64);
+                    let mut fallback_conflicts = collect_edge_sites(&global_edges);
+                    fallback_conflicts.extend(sketch_sites.iter().cloned());
+                    fallback_req.conflict_sites = fallback_conflicts.into_iter().collect();
+                    fallback_req.pass_fast = false;
+                    fallback_req.no_cache = true;
+                    fallback_req
+                };
+
+                batch.push((step_idx, req));
+            }
+            let completed = if batch.len() == 1 {
+                vec![run(start, &batch[0].1)?]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = batch
+                        .iter()
+                        .map(|(idx, req)| {
+                            scope.spawn(|| {
+                                if stop.load(AtomicOrdering::Acquire) {
+                                    None
+                                } else {
+                                    Some(run(*idx, req))
+                                }
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().expect("guided worker panicked"))
+                        .collect::<Result<Vec<_>>>()
+                })?
+            };
+            for child_rec in completed {
+                records.push(child_rec.clone());
+                if stop.load(AtomicOrdering::Acquire) {
+                    continue;
+                }
+                let (child_dir_opt, child_events) = load_events(store, &child_rec.run_id);
+
+                let child_edges = extract_causal_edges(&child_events);
+                let novel: Vec<CausalEdge> = child_edges.difference(&global_edges).cloned().collect();
+                let child_sketch_score = sketch.as_ref().map_or(0, |s| {
+                    score_events_against_sketch(&child_events, s, sketch_window)
+                });
+                let sketch_improved = child_sketch_score > best_sketch_score;
+                if sketch_improved {
+                    best_sketch_score = child_sketch_score;
+                }
+
+                if !novel.is_empty() || sketch_improved {
+                    for edge in &novel {
+                        global_edges.insert(edge.clone());
+                    }
+                    if let Some(child_dir) = child_dir_opt {
+                        let novel_sites = collect_edge_sites(&novel);
+                        let fork_steps = prioritized_fork_steps_with_sketch(
+                            &child_events,
+                            &novel_sites,
+                            &sketch_sites,
+                        );
+                        let mut conflict_sites = novel_sites;
+                        conflict_sites.extend(sketch_sites.iter().cloned());
+                        conflict_sites.extend(extract_conflict_sites(&child_events));
+
+                        corpus_size += 1;
+                        let entry = CorpusEntry {
+                            run_id: child_rec.run_id,
+                            run_dir: child_dir,
+                            novel_edges: novel.len(),
+                            sketch_score: child_sketch_score,
+                            fork_steps,
+                            conflict_sites: conflict_sites.into_iter().collect(),
+                            cursor: 0,
+                            seq_id: next_seq_id,
+                        };
+                        next_seq_id += 1;
+                        if entry.has_next_mutation() {
+                            heap.push(entry);
+                        }
                     }
                 }
             }
@@ -1525,5 +1541,173 @@ exit 0
         assert_eq!(low.priority_score(), 2);
         assert_eq!(high.priority_score(), 6);
         assert!(high > low);
+    }
+
+    #[test]
+    fn guided_early_stops_immediately_on_seed0_signature_match_and_skips_unmatched_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct SigEarlyStopAdapter {
+            calls: Arc<AtomicUsize>,
+            seed0_only_match: bool,
+        }
+
+        impl WorkerAdapter for SigEarlyStopAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let (status, exit_code, msg_opt) = if self.seed0_only_match {
+                    ("fail", 1, Some("AssertionError: target failure"))
+                } else {
+                    match idx {
+                        0 => ("fail", 1, Some("AssertionError: unrelated error")),
+                        1 => ("pass", 0, None),
+                        2 => ("fail", 1, Some("AssertionError: target failure")),
+                        _ => ("pass", 0, None),
+                    }
+                };
+                let failure_json = match msg_opt {
+                    Some(msg) => format!(
+                        r#"{{"kind":"assertion","message":"{msg}","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}"#
+                    ),
+                    None => "null".to_string(),
+                };
+                let script = format!(
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"idx={idx}"}}
+{{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"line","loc":"s.py:1","res":"","detail":""}}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"{status}","exitCode":{exit_code},"steps":1,"virtualTimeNs":10,"failure":{failure_json}}}
+EOF
+exit {exit_code}
+"#
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let sig = crate::schema::ExpectedSignature::from_exprs(&["assert:target failure".into()]);
+
+        // Case A: Seed 0 fails matching signature -> instant early stop with 1 schedule.
+        let adapter_a = SigEarlyStopAdapter {
+            calls: Arc::new(AtomicUsize::new(0)),
+            seed0_only_match: true,
+        };
+        let mut cfg_a = GuidedConfig::default().with_early_stop(Some(sig.clone()));
+        cfg_a.jobs = Some(3);
+        let rep_a =
+            execute_guided_check_with_config(&store, &adapter_a, &base_req(0), 10, 1, &cfg_a)
+                .unwrap();
+        assert_eq!(rep_a.total_schedules, 1);
+        assert_eq!(rep_a.failed, 1);
+
+        // Case B: Seed 0 fails with unrelated error -> continues; Seed 2 matches -> stops <= 3.
+        let adapter_b = SigEarlyStopAdapter {
+            calls: Arc::new(AtomicUsize::new(0)),
+            seed0_only_match: false,
+        };
+        let mut cfg_b = GuidedConfig::default().with_early_stop(Some(sig));
+        cfg_b.jobs = Some(2);
+        let rep_b =
+            execute_guided_check_with_config(&store, &adapter_b, &base_req(50), 10, 1, &cfg_b)
+                .unwrap();
+        assert!(
+            (2..=3).contains(&rep_b.total_schedules),
+            "expected Seed 0 to continue and Seed 2 to stop early, got {} schedules",
+            rep_b.total_schedules
+        );
+        assert_eq!(rep_b.failed, 2);
+    }
+
+    #[test]
+    fn guided_runs_parallel_probes_concurrently_when_jobs_gt_1() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct ConcurrentMockAdapter {
+            calls: Arc<AtomicUsize>,
+            in_flight: Arc<AtomicUsize>,
+            peak_in_flight: Arc<AtomicUsize>,
+        }
+
+        impl WorkerAdapter for ConcurrentMockAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call_idx >= 1 {
+                    let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.peak_in_flight.fetch_max(active, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while self.peak_in_flight.load(Ordering::SeqCst) < 2
+                        && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                }
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"p.py:1","res":"T1","detail":""}
+{"step":2,"t":20,"tid":"T1","kind":"THREAD_START","op":"start","loc":"p.py:5","res":"","detail":""}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":2,"virtualTimeNs":20,"failure":null}
+EOF
+exit 0
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = ConcurrentMockAdapter {
+            calls: Arc::new(AtomicUsize::new(0)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            peak_in_flight: Arc::new(AtomicUsize::new(0)),
+        };
+        let cfg = GuidedConfig {
+            jobs: Some(3),
+            ..Default::default()
+        };
+        let rep =
+            execute_guided_check_with_config(&store, &adapter, &base_req(0), 7, 1, &cfg).unwrap();
+
+        assert_eq!(rep.total_schedules, 7);
+        assert_eq!(rep.passed, 7);
+        assert!(
+            adapter.peak_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected concurrent execution with jobs=3, peak={}",
+            adapter.peak_in_flight.load(Ordering::SeqCst)
+        );
     }
 }

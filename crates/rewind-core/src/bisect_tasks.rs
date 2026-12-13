@@ -1,19 +1,23 @@
 use crate::build_snapshot::{
     build_gradle_snapshot_args, evaluate_task_order_with_snapshot_cache,
-    BuildPrefixSnapshotCache, BuildSnapshotStats, AcceleratedEvalRequest,
+    AcceleratedEvalRequest, BuildPrefixSnapshotCache, BuildSnapshotStats,
 };
 use crate::gradle::{
-    apply_snapshot_command_spec, build_error_excerpt, hash_output_files,
-    resolve_jdk_env_for_snapshot, resolve_gradlew, run_gradle_check_build, GradleCheckBuildParams,
+    apply_snapshot_command_spec, build_error_excerpt, discover_targeted_overlap_pairs,
+    hash_output_files, resolve_jdk_env_for_snapshot, resolve_gradlew, run_gradle_check_build,
+    GradleCheckBuildParams,
 };
 use crate::jdk_toolchain::default_toolchains_root;
+use crate::runner::env_is_truthy;
 use crate::snapshot::{backend_for_mode, SnapshotCommandSpec, SnapshotMode, SnapshotRunConfig};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Result of evaluating a single candidate Gradle task ordering.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -619,9 +623,534 @@ fn non_empty_string(s: &str) -> Option<String> {
     }
 }
 
+/// Magic header identifying binary `.rewind/active-task-order.bin` files.
+pub const ACTIVE_TASK_ORDER_MAGIC: &[u8; 8] = b"RWTO0001";
+/// Binary protocol version for `.rewind/active-task-order.bin`.
+pub const ACTIVE_TASK_ORDER_VERSION: u32 = 1;
+/// Relative path under a Gradle project directory for the active task-order file.
+pub const ACTIVE_TASK_ORDER_BIN_REL: &str = ".rewind/active-task-order.bin";
+
+static ACTIVE_TASK_ORDER_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Encode `(seed, order)` into the little-endian binary format consumed by Kotlin `RewindTaskOrderService`.
+pub fn encode_active_task_order_bin(seed: u64, order: &[String]) -> Vec<u8> {
+    let payload_len: usize = order.iter().map(|t| 4 + t.len()).sum();
+    let mut buf = Vec::with_capacity(28 + payload_len);
+    buf.extend_from_slice(ACTIVE_TASK_ORDER_MAGIC);
+    buf.extend_from_slice(&ACTIVE_TASK_ORDER_VERSION.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&seed.to_le_bytes());
+    buf.extend_from_slice(&(order.len() as u32).to_le_bytes());
+    for task in order {
+        let bytes = task.as_bytes();
+        buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    }
+    buf
+}
+
+/// Decode a little-endian `.rewind/active-task-order.bin` payload into `(seed, order)`.
+pub fn decode_active_task_order_bin(bytes: &[u8]) -> Result<(u64, Vec<String>)> {
+    if bytes.len() < 28 {
+        bail!(
+            "active-task-order.bin truncated: expected at least 28 bytes, got {}",
+            bytes.len()
+        );
+    }
+    if &bytes[0..8] != ACTIVE_TASK_ORDER_MAGIC {
+        bail!("invalid active-task-order.bin magic header");
+    }
+    let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if version != ACTIVE_TASK_ORDER_VERSION {
+        bail!("unsupported active-task-order.bin version {version}");
+    }
+    let _flags = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let seed = u64::from_le_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+    ]);
+    let task_count = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) as usize;
+    let mut cursor = 28usize;
+    let mut order = Vec::with_capacity(task_count.min(1024));
+    for _ in 0..task_count {
+        if bytes.len().saturating_sub(cursor) < 4 {
+            bail!("truncated task length in active-task-order.bin");
+        }
+        let byte_len = u32::from_le_bytes([
+            bytes[cursor],
+            bytes[cursor + 1],
+            bytes[cursor + 2],
+            bytes[cursor + 3],
+        ]) as usize;
+        cursor += 4;
+        if bytes.len().saturating_sub(cursor) < byte_len {
+            bail!("truncated task entry in active-task-order.bin");
+        }
+        let task = std::str::from_utf8(&bytes[cursor..cursor + byte_len])
+            .context("invalid UTF-8 task name in active-task-order.bin")?
+            .to_string();
+        cursor += byte_len;
+        order.push(task);
+    }
+    Ok((seed, order))
+}
+
+/// RAII guard that atomically writes `.rewind/active-task-order.bin` and removes it on drop.
+pub struct ActiveTaskOrderFileGuard {
+    path: PathBuf,
+}
+
+impl ActiveTaskOrderFileGuard {
+    /// Atomically write `.rewind/active-task-order.bin` under `project_dir`.
+    pub fn write(project_dir: &Path, seed: u64, order: &[String]) -> Result<Self> {
+        let path = project_dir.join(ACTIVE_TASK_ORDER_BIN_REL);
+        let parent = path
+            .parent()
+            .context("active-task-order.bin path has no parent directory")?;
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create directory '{}' for active-task-order.bin",
+                parent.display()
+            )
+        })?;
+        let seq = ACTIVE_TASK_ORDER_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(
+            "active-task-order.{}.{}.tmp",
+            std::process::id(),
+            seq
+        ));
+        let encoded = encode_active_task_order_bin(seed, order);
+        fs::write(&tmp_path, &encoded).with_context(|| {
+            format!(
+                "failed to write temporary task-order file '{}'",
+                tmp_path.display()
+            )
+        })?;
+        if let Err(err) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to rename '{}' to '{}'",
+                    tmp_path.display(),
+                    path.display()
+                )
+            });
+        }
+        Ok(Self { path })
+    }
+
+    /// Return the path to `.rewind/active-task-order.bin`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ActiveTaskOrderFileGuard {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_file(&self.path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                let _ = err;
+            }
+        }
+    }
+}
+
+/// Native Copy-on-Write directory cloning backend actually used by [`clone_dir_cow`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CowCloneMethod {
+    MacosClonefile,
+    LinuxFiclone,
+    RecursiveCopy,
+}
+
+fn remove_path_if_exists(dst: &Path) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(dst) else {
+        return Ok(());
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        fs::remove_dir_all(dst)
+            .with_context(|| format!("failed to remove existing directory '{}'", dst.display()))?;
+    } else {
+        fs::remove_file(dst)
+            .with_context(|| format!("failed to remove existing path '{}'", dst.display()))?;
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)
+        .with_context(|| format!("failed to create directory '{}'", dst.display()))?;
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(src)
+        .with_context(|| format!("failed to read directory '{}'", src.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("failed to iterate directory '{}'", src.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let ftype = entry
+            .file_type()
+            .with_context(|| format!("failed to stat '{}'", src_path.display()))?;
+        if ftype.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if ftype.is_symlink() {
+            let target = fs::read_link(&src_path)
+                .with_context(|| format!("failed to read symlink '{}'", src_path.display()))?;
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, &dst_path).with_context(|| {
+                    format!(
+                        "failed to create symlink '{}' -> '{}'",
+                        dst_path.display(),
+                        target.display()
+                    )
+                })?;
+            }
+            #[cfg(not(unix))]
+            {
+                if src_path.is_dir() {
+                    copy_dir_recursive(&src_path, &dst_path)?;
+                } else if src_path.is_file() {
+                    fs::copy(&src_path, &dst_path)?;
+                }
+            }
+        } else if ftype.is_file() {
+            fs::copy(&src_path, &dst_path).with_context(|| {
+                format!(
+                    "failed to copy '{}' to '{}'",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn clone_dir_linux_ficlone_inner(
+    src: &Path,
+    dst: &Path,
+    regular_files: &mut usize,
+    reflinked_files: &mut usize,
+) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    unsafe extern "C" {
+        fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+    }
+    const FICLONE: std::ffi::c_ulong = 0x4004_9409;
+
+    fs::create_dir_all(dst)
+        .with_context(|| format!("failed to create directory '{}'", dst.display()))?;
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(src)
+        .with_context(|| format!("failed to read directory '{}'", src.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("failed to iterate directory '{}'", src.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let ftype = entry
+            .file_type()
+            .with_context(|| format!("failed to stat '{}'", src_path.display()))?;
+        if ftype.is_dir() {
+            clone_dir_linux_ficlone_inner(&src_path, &dst_path, regular_files, reflinked_files)?;
+        } else if ftype.is_symlink() {
+            let target = fs::read_link(&src_path)
+                .with_context(|| format!("failed to read symlink '{}'", src_path.display()))?;
+            std::os::unix::fs::symlink(&target, &dst_path).with_context(|| {
+                format!(
+                    "failed to create symlink '{}' -> '{}'",
+                    dst_path.display(),
+                    target.display()
+                )
+            })?;
+        } else if ftype.is_file() {
+            *regular_files += 1;
+            let src_file = fs::File::open(&src_path)
+                .with_context(|| format!("failed to open '{}'", src_path.display()))?;
+            let dst_file = fs::File::create(&dst_path)
+                .with_context(|| format!("failed to create '{}'", dst_path.display()))?;
+            let rc = unsafe { ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+            if rc == 0 {
+                *reflinked_files += 1;
+                if let Ok(meta) = src_file.metadata() {
+                    let _ = dst_file.set_permissions(meta.permissions());
+                }
+            } else {
+                drop(dst_file);
+                drop(src_file);
+                fs::copy(&src_path, &dst_path).with_context(|| {
+                    format!(
+                        "failed to copy '{}' to '{}'",
+                        src_path.display(),
+                        dst_path.display()
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Clone directory `src` to `dst` using native Copy-on-Write (`clonefile(2)` on macOS,
+/// `ioctl(FICLONE)` on Linux) with safe recursive-copy fallback.
+pub fn clone_dir_cow(src: &Path, dst: &Path) -> Result<CowCloneMethod> {
+    if !src.is_dir() {
+        bail!("source directory '{}' does not exist", src.display());
+    }
+    let src_clean: PathBuf = src.components().collect();
+    let dst_clean: PathBuf = dst.components().collect();
+    if src_clean == dst_clean {
+        bail!(
+            "source and destination directories must differ ('{}')",
+            src.display()
+        );
+    }
+
+    remove_path_if_exists(&dst_clean)?;
+    if let Some(parent) = dst_clean.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create parent directory '{}'", parent.display())
+            })?;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, CString};
+        use std::os::unix::ffi::OsStrExt;
+
+        unsafe extern "C" {
+            fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> i32;
+        }
+
+        if let (Ok(c_src), Ok(c_dst)) = (
+            CString::new(src_clean.as_os_str().as_bytes()),
+            CString::new(dst_clean.as_os_str().as_bytes()),
+        ) {
+            let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+            if rc == 0 {
+                return Ok(CowCloneMethod::MacosClonefile);
+            }
+        }
+        let _ = remove_path_if_exists(&dst_clean);
+        copy_dir_recursive(&src_clean, &dst_clean)?;
+        return Ok(CowCloneMethod::RecursiveCopy);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut regular_files = 0usize;
+        let mut reflinked_files = 0usize;
+        clone_dir_linux_ficlone_inner(
+            &src_clean,
+            &dst_clean,
+            &mut regular_files,
+            &mut reflinked_files,
+        )?;
+        if regular_files == 0 || reflinked_files > 0 {
+            return Ok(CowCloneMethod::LinuxFiclone);
+        }
+        return Ok(CowCloneMethod::RecursiveCopy);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        copy_dir_recursive(&src_clean, &dst_clean)?;
+        Ok(CowCloneMethod::RecursiveCopy)
+    }
+}
+
 /// Format the `-Prewind.swapTaskPair=TaskA,TaskB` Gradle property argument.
 pub fn swap_task_pair(task_a: &str, task_b: &str) -> String {
     format!("-Prewind.swapTaskPair={task_a},{task_b}")
+}
+
+/// Execution options for [`execute_gradle_with_task_control_options`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TaskControlOptions {
+    pub no_daemon: bool,
+    pub configuration_cache: Option<bool>,
+}
+
+fn combined_output_contains_any(stdout: &[u8], stderr: &[u8], patterns: &[&str]) -> bool {
+    let out = String::from_utf8_lossy(stdout);
+    let err = String::from_utf8_lossy(stderr);
+    patterns
+        .iter()
+        .any(|pat| out.contains(pat) || err.contains(pat))
+}
+
+fn looks_like_daemon_crash(stdout: &[u8], stderr: &[u8]) -> bool {
+    combined_output_contains_any(
+        stdout,
+        stderr,
+        &[
+            "Gradle build daemon disappeared",
+            "DaemonDisappearedException",
+            "Could not dispatch a message to the daemon",
+            "Unable to establish loopback connection",
+        ],
+    )
+}
+
+fn looks_like_config_cache_incompatibility(stdout: &[u8], stderr: &[u8]) -> bool {
+    combined_output_contains_any(
+        stdout,
+        stderr,
+        &[
+            "Configuration cache problems found in this build",
+            "ConfigurationCacheProblemsException",
+            "configuration cache cannot be reused",
+        ],
+    )
+}
+
+fn has_max_workers_arg(gradle_args: &[String]) -> bool {
+    gradle_args
+        .iter()
+        .any(|a| a == "--max-workers" || a.starts_with("--max-workers="))
+}
+
+fn is_real_gradle_project_dir(project_dir: &Path) -> bool {
+    project_dir.join("settings.gradle.kts").is_file()
+        || project_dir.join("settings.gradle").is_file()
+        || project_dir.join("build.gradle.kts").is_file()
+        || project_dir.join("build.gradle").is_file()
+}
+
+/// Execute Gradle with explicit task-control options, warm-daemon default, binary
+/// `.rewind/active-task-order.bin` guard, optional Configuration Cache control mode,
+/// and automatic fallback retries on daemon crashes or Configuration Cache problems.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_gradle_with_task_control_options(
+    project_dir: &Path,
+    gradlew: &Path,
+    tasks: &[String],
+    gradle_args: &[String],
+    output_files: &[String],
+    explicit_order: Option<&[String]>,
+    task_order_seed: Option<u64>,
+    swap_pair: Option<(&str, &str)>,
+    opts: TaskControlOptions,
+) -> Result<TaskOrderEval> {
+    let explicit_non_empty = explicit_order.filter(|o| !o.is_empty());
+    let effective_order = explicit_non_empty.unwrap_or(tasks);
+    let _order_guard = if !effective_order.is_empty() {
+        Some(ActiveTaskOrderFileGuard::write(
+            project_dir,
+            task_order_seed.unwrap_or(0),
+            effective_order,
+        )?)
+    } else {
+        None
+    };
+
+    let use_no_daemon = opts.no_daemon
+        || gradle_args.iter().any(|a| a == "--no-daemon")
+        || env_is_truthy("REWIND_BISECT_NO_DAEMON");
+    let is_real_gradle_project = is_real_gradle_project_dir(project_dir);
+    let has_no_cc_flag = gradle_args.iter().any(|a| a == "--no-configuration-cache");
+    let use_cc_mode = !has_no_cc_flag
+        && explicit_non_empty.is_some()
+        && swap_pair.is_none()
+        && (opts.configuration_cache == Some(true)
+            || gradle_args.iter().any(|a| a == "--configuration-cache")
+            || (opts.configuration_cache.is_none() && is_real_gradle_project));
+
+    let run_once = |cc_mode: bool, no_daemon_flag: bool, force_no_cc: bool| -> Result<std::process::Output> {
+        let mut cmd = Command::new(gradlew);
+        cmd.current_dir(project_dir);
+        if cc_mode {
+            let order = explicit_non_empty.unwrap_or(tasks);
+            let mut sorted_tasks = order.to_vec();
+            sorted_tasks.sort();
+            cmd.args(&sorted_tasks);
+            cmd.arg("-Prewind.taskOrderControl=true");
+            if !gradle_args.iter().any(|a| a == "--configuration-cache") {
+                cmd.arg("--configuration-cache");
+            }
+            if !has_max_workers_arg(gradle_args) {
+                cmd.arg(format!("--max-workers={}", order.len().clamp(2, 16)));
+            }
+        } else {
+            if let Some(order) = explicit_non_empty {
+                cmd.args(order);
+                cmd.arg(format!("-Prewind.taskOrder={}", order.join(",")));
+            } else {
+                cmd.args(tasks);
+            }
+            if !has_max_workers_arg(gradle_args) {
+                cmd.arg("--max-workers=2");
+            }
+        }
+
+        if let Some(seed) = task_order_seed {
+            cmd.arg(format!("-Prewind.taskOrderSeed={seed}"));
+        }
+        if let Some((a, b)) = swap_pair {
+            cmd.arg(swap_task_pair(a, b));
+        }
+        cmd.arg("--rerun-tasks");
+        if !gradle_args
+            .iter()
+            .any(|a| a == "--build-cache" || a == "--no-build-cache")
+        {
+            cmd.arg("--no-build-cache");
+        }
+        if no_daemon_flag && !gradle_args.iter().any(|a| a == "--no-daemon") {
+            cmd.arg("--no-daemon");
+        }
+        if force_no_cc && !has_no_cc_flag {
+            cmd.arg("--no-configuration-cache");
+        }
+        for arg in gradle_args {
+            if force_no_cc && arg == "--configuration-cache" {
+                continue;
+            }
+            cmd.arg(arg);
+        }
+
+        cmd.output().with_context(|| {
+            format!(
+                "failed to execute {} in {}",
+                gradlew.display(),
+                project_dir.display()
+            )
+        })
+    };
+
+    let mut output = run_once(use_cc_mode, use_no_daemon, false)?;
+    if !output.status.success()
+        && !use_no_daemon
+        && looks_like_daemon_crash(&output.stdout, &output.stderr)
+    {
+        output = run_once(use_cc_mode, true, false)?;
+    } else if !output.status.success()
+        && use_cc_mode
+        && looks_like_config_cache_incompatibility(&output.stdout, &output.stderr)
+    {
+        output = run_once(false, use_no_daemon, true)?;
+    }
+
+    let passed = output.status.success();
+    let output_hashes = hash_output_files(project_dir, output_files)?;
+    let excerpt = if !passed {
+        build_error_excerpt(&output.stdout, &output.stderr)
+    } else {
+        String::new()
+    };
+
+    Ok(TaskOrderEval {
+        passed,
+        output_hashes,
+        excerpt,
+    })
 }
 
 /// Execute Gradle with either an explicit `-Prewind.taskOrder=...` or a seed-based
@@ -637,47 +1166,17 @@ pub fn execute_gradle_with_task_control(
     task_order_seed: Option<u64>,
     swap_pair: Option<(&str, &str)>,
 ) -> Result<TaskOrderEval> {
-    let mut cmd = Command::new(gradlew);
-    cmd.current_dir(project_dir);
-    if let Some(order) = explicit_order.filter(|o| !o.is_empty()) {
-        cmd.args(order);
-        cmd.arg(format!("-Prewind.taskOrder={}", order.join(",")));
-    } else {
-        cmd.args(tasks);
-    }
-    if let Some(seed) = task_order_seed {
-        cmd.arg(format!("-Prewind.taskOrderSeed={seed}"));
-    }
-    if let Some((a, b)) = swap_pair {
-        cmd.arg(swap_task_pair(a, b));
-    }
-    cmd.arg("--rerun-tasks");
-    cmd.arg("--no-build-cache");
-    cmd.arg("--no-daemon");
-    cmd.arg("--max-workers=2");
-    cmd.args(gradle_args);
-
-    let output = cmd.output().with_context(|| {
-        format!(
-            "failed to execute {} in {}",
-            gradlew.display(),
-            project_dir.display()
-        )
-    })?;
-
-    let passed = output.status.success();
-    let output_hashes = hash_output_files(project_dir, output_files)?;
-    let excerpt = if !passed {
-        build_error_excerpt(&output.stdout, &output.stderr)
-    } else {
-        String::new()
-    };
-
-    Ok(TaskOrderEval {
-        passed,
-        output_hashes,
-        excerpt,
-    })
+    execute_gradle_with_task_control_options(
+        project_dir,
+        gradlew,
+        tasks,
+        gradle_args,
+        output_files,
+        explicit_order,
+        task_order_seed,
+        swap_pair,
+        TaskControlOptions::default(),
+    )
 }
 
 /// Execute Gradle with an explicit `-Prewind.taskOrder=...` task sequence.
@@ -708,43 +1207,14 @@ pub fn execute_gradle_task_order_with_snapshot_control(
     tasks_to_run: &[String],
     reset_clean_before_run: bool,
 ) -> Result<TaskOrderEval> {
-    if reset_clean_before_run {
-        let build_dir = project_dir.join("build");
-        if build_dir.exists() {
-            fs::remove_dir_all(&build_dir).with_context(|| {
-                format!("failed to clean build dir '{}'", build_dir.display())
-            })?;
-        }
-    }
-
-    let mut args = tasks_to_run.to_vec();
-    if !tasks_to_run.is_empty() {
-        args.push(format!("-Prewind.taskOrder={}", tasks_to_run.join(",")));
-    }
-    if reset_clean_before_run {
-        args.push("--rerun-tasks".to_string());
-    }
-    args.push("--no-daemon".to_string());
-    args.push("--max-workers=2".to_string());
-    args.extend(cfg.gradle_args.iter().cloned());
-    if !args
-        .iter()
-        .any(|a| a == "--build-cache" || a == "--no-build-cache")
-    {
-        args.push("--no-build-cache".to_string());
-    }
-
-    let prefix_k = if reset_clean_before_run {
-        Some(tasks_to_run.len())
+    let _order_guard = if !tasks_to_run.is_empty() {
+        Some(ActiveTaskOrderFileGuard::write(project_dir, 0, tasks_to_run)?)
     } else {
         None
     };
-    for extra in build_gradle_snapshot_args(&cfg.snapshot, prefix_k) {
-        if !args.contains(&extra) {
-            args.push(extra);
-        }
-    }
 
+    let use_no_daemon = cfg.gradle_args.iter().any(|a| a == "--no-daemon")
+        || env_is_truthy("REWIND_BISECT_NO_DAEMON");
     let toolchains_root = default_toolchains_root();
     let vm_bridges_linux_jdk =
         cfg!(target_os = "macos") && cfg.snapshot.mode == SnapshotMode::Criu;
@@ -754,26 +1224,78 @@ pub fn execute_gradle_task_order_with_snapshot_control(
         Vec::new()
     };
 
-    let mut cmd_spec = SnapshotCommandSpec {
-        program: gradlew.display().to_string(),
-        args,
-        env: jdk_env,
-        cwd: Some(project_dir.to_path_buf()),
-    };
-    if matches!(cfg.snapshot.mode, SnapshotMode::Criu | SnapshotMode::Vm) {
-        let backend = backend_for_mode(cfg.snapshot.mode);
-        cmd_spec = backend.prepare_command(&cmd_spec, project_dir, &cfg.snapshot, &toolchains_root)?;
-    }
+    let run_once = |no_daemon_flag: bool| -> Result<std::process::Output> {
+        if reset_clean_before_run {
+            let build_dir = project_dir.join("build");
+            if build_dir.exists() {
+                fs::remove_dir_all(&build_dir).with_context(|| {
+                    format!("failed to clean build dir '{}'", build_dir.display())
+                })?;
+            }
+        }
 
-    let mut cmd = Command::new(&cmd_spec.program);
-    apply_snapshot_command_spec(&mut cmd, &cmd_spec);
-    let output = cmd.output().with_context(|| {
-        format!(
-            "failed to execute {} in {}",
-            gradlew.display(),
-            project_dir.display()
-        )
-    })?;
+        let mut args = tasks_to_run.to_vec();
+        if !tasks_to_run.is_empty() {
+            args.push(format!("-Prewind.taskOrder={}", tasks_to_run.join(",")));
+        }
+        if reset_clean_before_run {
+            args.push("--rerun-tasks".to_string());
+        }
+        if no_daemon_flag && !cfg.gradle_args.iter().any(|a| a == "--no-daemon") {
+            args.push("--no-daemon".to_string());
+        }
+        if !has_max_workers_arg(&cfg.gradle_args) {
+            args.push("--max-workers=2".to_string());
+        }
+        args.extend(cfg.gradle_args.iter().cloned());
+        if !args
+            .iter()
+            .any(|a| a == "--build-cache" || a == "--no-build-cache")
+        {
+            args.push("--no-build-cache".to_string());
+        }
+
+        let prefix_k = if reset_clean_before_run {
+            Some(tasks_to_run.len())
+        } else {
+            None
+        };
+        for extra in build_gradle_snapshot_args(&cfg.snapshot, prefix_k) {
+            if !args.contains(&extra) {
+                args.push(extra);
+            }
+        }
+
+        let mut cmd_spec = SnapshotCommandSpec {
+            program: gradlew.display().to_string(),
+            args,
+            env: jdk_env.clone(),
+            cwd: Some(project_dir.to_path_buf()),
+        };
+        if matches!(cfg.snapshot.mode, SnapshotMode::Criu | SnapshotMode::Vm) {
+            let backend = backend_for_mode(cfg.snapshot.mode);
+            cmd_spec =
+                backend.prepare_command(&cmd_spec, project_dir, &cfg.snapshot, &toolchains_root)?;
+        }
+
+        let mut cmd = Command::new(&cmd_spec.program);
+        apply_snapshot_command_spec(&mut cmd, &cmd_spec);
+        cmd.output().with_context(|| {
+            format!(
+                "failed to execute {} in {}",
+                gradlew.display(),
+                project_dir.display()
+            )
+        })
+    };
+
+    let mut output = run_once(use_no_daemon)?;
+    if !output.status.success()
+        && !use_no_daemon
+        && looks_like_daemon_crash(&output.stdout, &output.stderr)
+    {
+        output = run_once(true)?;
+    }
 
     let passed = output.status.success();
     let output_hashes = hash_output_files(project_dir, &cfg.output_files)?;
@@ -875,6 +1397,366 @@ fn flip_pair_in_order(order: &[String], earlier: &str, later: &str) -> Option<Ve
     Some(flipped)
 }
 
+fn normalize_io_path(project_dir: &Path, canonical_project: &Path, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return String::new();
+    }
+    let p = Path::new(trimmed);
+    let rel = if p.is_absolute() {
+        p.strip_prefix(project_dir)
+            .or_else(|_| p.strip_prefix(canonical_project))
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| trimmed.to_string())
+    } else {
+        trimmed.to_string()
+    };
+    let normalized = rel.replace('\\', "/");
+    let mut s = normalized.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.trim_end_matches('/').to_string()
+}
+
+fn collect_io_paths_from_value(
+    val: Option<&Value>,
+    project_dir: &Path,
+    canonical_project: &Path,
+) -> Vec<String> {
+    let Some(val) = val else {
+        return Vec::new();
+    };
+    let mut out = BTreeSet::new();
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                let raw = match item {
+                    Value::String(s) => Some(s.as_str()),
+                    Value::Object(obj) => obj
+                        .get("path")
+                        .or_else(|| obj.get("filePath"))
+                        .and_then(|v| v.as_str()),
+                    _ => None,
+                };
+                if let Some(s) = raw {
+                    let norm = normalize_io_path(project_dir, canonical_project, s);
+                    if !norm.is_empty() {
+                        out.insert(norm);
+                    }
+                }
+            }
+        }
+        Value::Object(obj) => {
+            for k in obj.keys() {
+                let norm = normalize_io_path(project_dir, canonical_project, k);
+                if !norm.is_empty() {
+                    out.insert(norm);
+                }
+            }
+        }
+        _ => {}
+    }
+    out.into_iter().collect()
+}
+
+fn io_paths_overlap(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn record_task_io_object(
+    obj: &serde_json::Map<String, Value>,
+    project_dir: &Path,
+    canonical_project: &Path,
+    task_inputs: &mut BTreeMap<String, BTreeSet<String>>,
+    task_outputs: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    let task_path = obj
+        .get("taskPath")
+        .or_else(|| obj.get("task_path"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if task_path.is_empty() {
+        return;
+    }
+    let ins_entry = task_inputs.entry(task_path.to_string()).or_default();
+    for key in ["readFiles", "inputs", "inputFiles", "declaredInputs"] {
+        for p in collect_io_paths_from_value(obj.get(key), project_dir, canonical_project) {
+            ins_entry.insert(p);
+        }
+    }
+    let outs_entry = task_outputs.entry(task_path.to_string()).or_default();
+    for key in [
+        "writtenFiles",
+        "outputFiles",
+        "outputs",
+        "outputDirs",
+        "declaredOutputs",
+    ] {
+        for p in collect_io_paths_from_value(obj.get(key), project_dir, canonical_project) {
+            outs_entry.insert(p);
+        }
+    }
+}
+
+/// Discover candidate `(writer, reader)` / overlapping task pairs from
+/// `hermeticity-report.json`, `task-io-manifest.json`, and per-task `task-io/*.json` manifests.
+pub fn discover_io_overlap_candidate_pairs(project_dir: &Path) -> Vec<(String, String)> {
+    let mut pairs: BTreeSet<(String, String)> = discover_targeted_overlap_pairs(project_dir)
+        .into_iter()
+        .collect();
+
+    let canonical_project =
+        fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let mut task_io_dirs = vec![
+        project_dir.join("build/reports/rewind/task-io"),
+        project_dir.join(".rewind/task-io"),
+    ];
+    if let Ok(entries) = fs::read_dir(project_dir) {
+        let mut subdirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+            .filter(|e| {
+                let name = e.file_name();
+                let s = name.to_string_lossy();
+                !matches!(s.as_ref(), ".git" | ".gradle" | ".rewind" | "build")
+            })
+            .map(|e| e.path().join("build/reports/rewind/task-io"))
+            .collect();
+        subdirs.sort();
+        task_io_dirs.extend(subdirs);
+    }
+
+    let mut task_inputs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut task_outputs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for dir in task_io_dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut json_files: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|ext| ext.to_str()) == Some("json"))
+            .collect();
+        json_files.sort();
+        for path in json_files {
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            match &root {
+                Value::Object(obj) => {
+                    record_task_io_object(
+                        obj,
+                        project_dir,
+                        &canonical_project,
+                        &mut task_inputs,
+                        &mut task_outputs,
+                    );
+                    if let Some(tasks) = obj.get("tasks").and_then(|v| v.as_array()) {
+                        for item in tasks {
+                            if let Some(task_obj) = item.as_object() {
+                                record_task_io_object(
+                                    task_obj,
+                                    project_dir,
+                                    &canonical_project,
+                                    &mut task_inputs,
+                                    &mut task_outputs,
+                                );
+                            }
+                        }
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(task_obj) = item.as_object() {
+                            record_task_io_object(
+                                task_obj,
+                                project_dir,
+                                &canonical_project,
+                                &mut task_inputs,
+                                &mut task_outputs,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (writer, outs) in &task_outputs {
+        for (reader, ins) in &task_inputs {
+            if writer == reader {
+                continue;
+            }
+            if outs
+                .iter()
+                .any(|o| ins.iter().any(|i| io_paths_overlap(o, i)))
+            {
+                pairs.insert((writer.clone(), reader.clone()));
+            }
+        }
+    }
+
+    let writers: Vec<(&String, &BTreeSet<String>)> = task_outputs.iter().collect();
+    for i in 0..writers.len() {
+        for j in (i + 1)..writers.len() {
+            let (w1, outs1) = writers[i];
+            let (w2, outs2) = writers[j];
+            if outs1
+                .iter()
+                .any(|p1| outs2.iter().any(|p2| io_paths_overlap(p1, p2)))
+            {
+                pairs.insert((w1.clone(), w2.clone()));
+            }
+        }
+    }
+
+    pairs.into_iter().collect()
+}
+
+/// Filter `overlap_pairs` down to pairs present in both `passing_order` and `failing_order`
+/// whose relative order is inverted, normalized so `.0` appears before `.1` in `passing_order`.
+pub fn prefilter_candidate_pairs_for_orders(
+    passing_order: &[String],
+    failing_order: &[String],
+    overlap_pairs: &[(String, String)],
+) -> Vec<(String, String)> {
+    let pass_pos: HashMap<&str, usize> = passing_order
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.as_str(), i))
+        .collect();
+    let fail_pos: HashMap<&str, usize> = failing_order
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.as_str(), i))
+        .collect();
+
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut out = Vec::new();
+    for (a, b) in overlap_pairs {
+        let (Some(&pa), Some(&pb)) = (pass_pos.get(a.as_str()), pass_pos.get(b.as_str())) else {
+            continue;
+        };
+        let (Some(&fa), Some(&fb)) = (fail_pos.get(a.as_str()), fail_pos.get(b.as_str())) else {
+            continue;
+        };
+        if pa == pb || fa == fb {
+            continue;
+        }
+        let inverted = (pa < pb && fa > fb) || (pb < pa && fb > fa);
+        if !inverted {
+            continue;
+        }
+        let normalized = if pa < pb {
+            (a.clone(), b.clone())
+        } else {
+            (b.clone(), a.clone())
+        };
+        if seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
+/// Probe inverted I/O-overlap candidate pairs directly as 2-task orders `[producer, consumer]`
+/// vs `[consumer, producer]` before falling back to full interpolation + `ddmin`.
+pub fn bisect_task_order_with_overlap_prefilter<F>(
+    passing_order: &[String],
+    failing_order: &[String],
+    overlap_pairs: &[(String, String)],
+    max_runs: usize,
+    mut eval: F,
+) -> Result<BisectTasksReport>
+where
+    F: FnMut(&[String]) -> Result<TaskOrderEval>,
+{
+    if passing_order.is_empty() || failing_order.is_empty() {
+        bail!("both passing_order and failing_order must be non-empty");
+    }
+    if max_runs == 0 {
+        bail!("max_runs must be >= 1");
+    }
+
+    let (norm_pass, norm_fail) = normalize_order_pair(passing_order, failing_order);
+    let candidates = prefilter_candidate_pairs_for_orders(&norm_pass, &norm_fail, overlap_pairs);
+    let mut pre_runs = 0usize;
+
+    let pre_budget = if max_runs >= 6 {
+        (max_runs / 2).min(16)
+    } else {
+        max_runs
+    };
+    if !candidates.is_empty() && pre_budget >= 2 {
+        for (producer, consumer) in candidates {
+            if pre_runs + 2 > pre_budget {
+                break;
+            }
+            let pass_pair = vec![producer.clone(), consumer.clone()];
+            let fail_pair = vec![consumer.clone(), producer.clone()];
+
+            pre_runs += 1;
+            let p_eval = eval(&pass_pair)?;
+            if !p_eval.passed {
+                continue;
+            }
+
+            pre_runs += 1;
+            let f_eval = eval(&fail_pair)?;
+            let diverges = !f_eval.passed
+                || (!p_eval.output_hashes.is_empty()
+                    && f_eval.output_hashes != p_eval.output_hashes);
+            if diverges {
+                let (_, swaps) = build_inversion_interpolation(&norm_pass, &norm_fail);
+                let critical_pair = build_critical_pair(producer.clone(), consumer.clone());
+                let diagnosis = format!(
+                    "Critical task-order pair found via I/O-overlap pre-filtering in {pre_runs} run(s): `{producer}` must run before `{consumer}` (reduced from {} tasks to 2 minimal tasks). Fix: {}",
+                    norm_pass.len(),
+                    critical_pair.kotlin_fix
+                );
+                return Ok(BisectTasksReport {
+                    status: "found_critical_pair".to_string(),
+                    passing_order: norm_pass,
+                    failing_order: norm_fail,
+                    interpolation_steps: swaps.len(),
+                    transition_index: None,
+                    minimal_subset: pass_pair.clone(),
+                    critical_pass_order: pass_pair,
+                    critical_fail_order: fail_pair,
+                    critical_pair: Some(critical_pair),
+                    runs_executed: pre_runs,
+                    cache_hits: 0,
+                    truncated_by_budget: false,
+                    failure_excerpt: non_empty_string(&f_eval.excerpt),
+                    lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+                    diagnosis,
+                    snapshot_stats: None,
+                });
+            }
+        }
+    }
+
+    let remaining_budget = max_runs.saturating_sub(pre_runs);
+    let mut report =
+        bisect_task_order_with_eval(passing_order, failing_order, remaining_budget.max(1), eval)?;
+    report.runs_executed += pre_runs;
+    Ok(report)
+}
+
 /// Discover passing & failing Gradle task orders (via `run_gradle_check_build` if omitted)
 /// and bisect them against `./gradlew` to isolate the minimal critical task pair.
 pub fn run_bisect_tasks(cfg: &BisectTasksConfig) -> Result<BisectTasksReport> {
@@ -961,9 +1843,11 @@ pub fn run_bisect_tasks(cfg: &BisectTasksConfig) -> Result<BisectTasksReport> {
     };
 
     let mut report = if cfg.snapshot.mode == SnapshotMode::None {
-        bisect_task_order_with_eval(
+        let overlap_pairs = discover_io_overlap_candidate_pairs(&project_dir);
+        bisect_task_order_with_overlap_prefilter(
             &passing_order,
             &failing_order,
+            &overlap_pairs,
             cfg.max_runs.max(1),
             |order| execute_gradle_task_order(&project_dir, &gradlew, cfg, order),
         )?
@@ -1238,7 +2122,7 @@ exit 0
         assert!(logged.contains("-Prewind.taskOrder="));
         assert!(logged.contains("--rerun-tasks"));
         assert!(logged.contains("--no-build-cache"));
-        assert!(logged.contains("--no-daemon"));
+        assert!(!logged.contains("--no-daemon"));
         assert!(logged.contains("--max-workers=2"));
     }
 
@@ -1385,5 +2269,335 @@ exit 0
                 "Turbo suffix run unexpectedly had --no-build-cache: {line}"
             );
         }
+    }
+
+    #[test]
+    fn active_task_order_bin_roundtrip_and_raii_cleanup() {
+        use tempfile::tempdir;
+
+        let order = s(&[":app:compileKotlin", ":lib:generateSources", ":app:jar"]);
+        let seed = 0x0102_0304_0506_0708_u64;
+        let bytes = encode_active_task_order_bin(seed, &order);
+
+        assert_eq!(&bytes[0..8], b"RWTO0001");
+        assert_eq!(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]), 1);
+        assert_eq!(
+            u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            0
+        );
+        assert_eq!(
+            u64::from_le_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                bytes[23],
+            ]),
+            seed
+        );
+        assert_eq!(
+            u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
+            3
+        );
+
+        let (decoded_seed, decoded_order) = decode_active_task_order_bin(&bytes).unwrap();
+        assert_eq!(decoded_seed, seed);
+        assert_eq!(decoded_order, order);
+
+        assert!(decode_active_task_order_bin(&bytes[..12]).is_err());
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_active_task_order_bin(&bad_magic).is_err());
+
+        let dir = tempdir().unwrap();
+        let bin_path = dir.path().join(ACTIVE_TASK_ORDER_BIN_REL);
+        {
+            let guard = ActiveTaskOrderFileGuard::write(dir.path(), 42, &order).unwrap();
+            assert_eq!(guard.path(), bin_path.as_path());
+            assert!(bin_path.is_file());
+            let disk_bytes = fs::read(&bin_path).unwrap();
+            let (disk_seed, disk_order) = decode_active_task_order_bin(&disk_bytes).unwrap();
+            assert_eq!(disk_seed, 42);
+            assert_eq!(disk_order, order);
+        }
+        assert!(!bin_path.exists());
+    }
+
+    #[test]
+    fn clone_dir_cow_clones_nested_tree_and_replaces_existing_destination() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+
+        fs::create_dir_all(src.join("a/b")).unwrap();
+        fs::write(src.join("root.txt"), "root-v1").unwrap();
+        fs::write(src.join("a/b/nested.txt"), "nested-v1").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("root.txt", src.join("link.txt")).unwrap();
+
+        // Pre-populate dst with stale data that clone_dir_cow must replace cleanly.
+        fs::create_dir_all(dst.join("stale_dir")).unwrap();
+        fs::write(dst.join("stale_dir/old.txt"), "stale").unwrap();
+
+        let method = clone_dir_cow(&src, &dst).unwrap();
+        assert!(matches!(
+            method,
+            CowCloneMethod::MacosClonefile
+                | CowCloneMethod::LinuxFiclone
+                | CowCloneMethod::RecursiveCopy
+        ));
+        assert!(!dst.join("stale_dir").exists());
+        assert_eq!(fs::read_to_string(dst.join("root.txt")).unwrap(), "root-v1");
+        assert_eq!(
+            fs::read_to_string(dst.join("a/b/nested.txt")).unwrap(),
+            "nested-v1"
+        );
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(dst.join("link.txt")).unwrap();
+            assert_eq!(target, PathBuf::from("root.txt"));
+        }
+
+        // Mutating dst must not affect src (CoW isolation).
+        fs::write(dst.join("root.txt"), "mutated").unwrap();
+        assert_eq!(fs::read_to_string(src.join("root.txt")).unwrap(), "root-v1");
+    }
+
+    #[test]
+    fn io_overlap_prefilter_discovers_hermeticity_and_task_io_pairs_and_shortcuts_ddmin() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+
+        fs::create_dir_all(proj.join(".rewind")).unwrap();
+        fs::write(
+            proj.join(".rewind/hermeticity-report.json"),
+            r#"{
+  "taskOverlaps": [
+    { "taskA": ":noise-a", "taskB": ":noise-b" }
+  ]
+}"#,
+        )
+        .unwrap();
+
+        fs::create_dir_all(proj.join("build/reports/rewind/task-io")).unwrap();
+        fs::write(
+            proj.join("build/reports/rewind/task-io/gen.json"),
+            r#"{
+  "taskPath": ":sub-a:gen",
+  "readFiles": [],
+  "writtenFiles": ["./build/generated/out.txt"]
+}"#,
+        )
+        .unwrap();
+
+        fs::create_dir_all(proj.join("sub/build/reports/rewind/task-io")).unwrap();
+        fs::write(
+            proj.join("sub/build/reports/rewind/task-io/use.json"),
+            r#"{
+  "taskPath": ":sub-b:use",
+  "readFiles": ["build/generated"],
+  "writtenFiles": []
+}"#,
+        )
+        .unwrap();
+
+        let pairs = discover_io_overlap_candidate_pairs(proj);
+        assert!(pairs.contains(&(":noise-a".to_string(), ":noise-b".to_string())));
+        assert!(pairs.contains(&(":sub-a:gen".to_string(), ":sub-b:use".to_string())));
+
+        let passing = s(&[
+            ":t1",
+            ":t2",
+            ":sub-a:gen",
+            ":t3",
+            ":t4",
+            ":t5",
+            ":sub-b:use",
+            ":t6",
+            ":noise-a",
+            ":noise-b",
+        ]);
+        let failing = s(&[
+            ":t6",
+            ":sub-b:use",
+            ":t5",
+            ":t4",
+            ":t3",
+            ":sub-a:gen",
+            ":t2",
+            ":t1",
+            ":noise-a",
+            ":noise-b",
+        ]);
+
+        // Only :sub-a:gen vs :sub-b:use is inverted (:noise-a/:noise-b stay in same order).
+        let filtered = prefilter_candidate_pairs_for_orders(&passing, &failing, &pairs);
+        assert_eq!(
+            filtered,
+            vec![(":sub-a:gen".to_string(), ":sub-b:use".to_string())]
+        );
+
+        let report = bisect_task_order_with_overlap_prefilter(
+            &passing,
+            &failing,
+            &pairs,
+            40,
+            |order| {
+                let gen_idx = order.iter().position(|t| t == ":sub-a:gen");
+                let use_idx = order.iter().position(|t| t == ":sub-b:use");
+                let passed = match (gen_idx, use_idx) {
+                    (Some(g), Some(u)) => g < u,
+                    _ => true,
+                };
+                Ok(TaskOrderEval {
+                    passed,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if passed {
+                        String::new()
+                    } else {
+                        "missing generated file".to_string()
+                    },
+                })
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.status, "found_critical_pair");
+        assert_eq!(report.runs_executed, 2);
+        assert_eq!(report.minimal_subset, s(&[":sub-a:gen", ":sub-b:use"]));
+        assert_eq!(
+            report.critical_pass_order,
+            s(&[":sub-a:gen", ":sub-b:use"])
+        );
+        assert_eq!(
+            report.critical_fail_order,
+            s(&[":sub-b:use", ":sub-a:gen"])
+        );
+        let pair = report.critical_pair.unwrap();
+        assert_eq!(pair.producer_before_in_pass, ":sub-a:gen");
+        assert_eq!(pair.consumer_after_in_pass, ":sub-b:use");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_daemon_default_omits_no_daemon_and_falls_back_on_daemon_crash() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let gradlew = proj.join("gradlew");
+        let args_log = proj.join("gradlew-args.log");
+
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> gradlew-args.log
+has_no_daemon=0
+for arg in "$@"; do
+  if [ "$arg" = "--no-daemon" ]; then
+    has_no_daemon=1
+  fi
+done
+if [ "$has_no_daemon" -eq 0 ]; then
+  echo "Gradle build daemon disappeared unexpectedly" >&2
+  exit 1
+fi
+exit 0
+"#;
+        fs::write(&gradlew, script).unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let order = s(&[":a", ":b"]);
+        let eval = execute_gradle_with_task_control(
+            proj,
+            &gradlew,
+            &order,
+            &[],
+            &[],
+            Some(&order),
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(eval.passed);
+        let logged = fs::read_to_string(&args_log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "expected initial warm attempt + --no-daemon retry: {logged}");
+        assert!(
+            !lines[0].contains("--no-daemon"),
+            "initial attempt should omit --no-daemon: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("--no-daemon"),
+            "fallback retry should pass --no-daemon: {}",
+            lines[1]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_cache_mode_uses_sorted_tasks_and_control_flag_for_real_gradle_project() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let gradlew = proj.join("gradlew");
+        let args_log = proj.join("gradlew-args.log");
+        let captured_bin = proj.join("captured-order.bin");
+
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> gradlew-args.log
+if [ ! -f .rewind/active-task-order.bin ]; then
+  echo "missing .rewind/active-task-order.bin during execution" >&2
+  exit 1
+fi
+cp .rewind/active-task-order.bin captured-order.bin
+exit 0
+"#;
+        fs::write(&gradlew, script).unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let order = s(&[":z:task", ":a:task", ":m:task"]);
+        let eval = execute_gradle_with_task_control(
+            proj,
+            &gradlew,
+            &order,
+            &[],
+            &[],
+            Some(&order),
+            Some(77),
+            None,
+        )
+        .unwrap();
+
+        assert!(eval.passed);
+        assert!(
+            !proj.join(ACTIVE_TASK_ORDER_BIN_REL).exists(),
+            "active-task-order.bin must be cleaned up after completion"
+        );
+
+        let bin_bytes = fs::read(&captured_bin).unwrap();
+        let (decoded_seed, decoded_order) = decode_active_task_order_bin(&bin_bytes).unwrap();
+        assert_eq!(decoded_seed, 77);
+        assert_eq!(decoded_order, order);
+
+        let logged = fs::read_to_string(&args_log).unwrap();
+        assert!(logged.contains(":a:task :m:task :z:task"), "expected sorted tasks: {logged}");
+        assert!(logged.contains("--configuration-cache"), "expected --configuration-cache: {logged}");
+        assert!(logged.contains("-Prewind.taskOrderControl=true"), "expected taskOrderControl: {logged}");
+        assert!(logged.contains("-Prewind.taskOrderSeed=77"), "expected taskOrderSeed=77: {logged}");
+        assert!(!logged.contains("-Prewind.taskOrder="), "CC mode must not pass -Prewind.taskOrder=: {logged}");
+        assert!(!logged.contains("--no-daemon"), "warm daemon default must omit --no-daemon: {logged}");
     }
 }

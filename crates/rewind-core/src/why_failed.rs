@@ -1,10 +1,10 @@
-use crate::log_signatures::{classify_failure_signatures, LogSignatureMatch};
+use crate::log_signatures::{classify_failure_signatures, LogSignatureMatch, SignatureCategory};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 /// A single task step in the reconstructed causal chain leading to build failure.
@@ -48,6 +48,17 @@ pub struct WhyFailedReport {
     pub missing_producers: Vec<MissingProducerHint>,
     pub signatures: Vec<LogSignatureMatch>,
     pub summary: String,
+}
+
+/// Extended provenance report combining [`WhyFailedReport`] with static JVM bytecode
+/// crash slicing, concurrency detectors, and Gradle task bytecode analysis.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhyFailedBytecodeReport {
+    pub report: WhyFailedReport,
+    pub crash_slices: Vec<crate::classfile::slicer::SliceResult>,
+    pub concurrency_findings: Vec<crate::classfile::detectors::ConcurrencyFinding>,
+    pub gradle_static_findings: Vec<crate::classfile::gradle_static::GradleStaticFinding>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -987,9 +998,104 @@ fn match_producer_for_resource(
     )
 }
 
+fn debug_variant_to_snake_case(val: &impl std::fmt::Debug) -> String {
+    let raw = format!("{val:?}");
+    let variant = raw.split(['(', '{', ' ']).next().unwrap_or(&raw);
+    let chars: Vec<char> = variant.chars().collect();
+    let mut out = String::with_capacity(chars.len() + 4);
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch.is_ascii_uppercase() {
+            let prev_lower_or_digit =
+                i > 0 && (chars[i - 1].is_ascii_lowercase() || chars[i - 1].is_ascii_digit());
+            let next_lower = i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase();
+            let prev_upper = i > 0 && chars[i - 1].is_ascii_uppercase();
+            if i > 0 && (prev_lower_or_digit || (prev_upper && next_lower)) {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if ch == '-' || ch == '_' {
+            out.push('_');
+        }
+    }
+    out
+}
+
+fn has_jvm_stack_frames(text: &str) -> bool {
+    text.contains("\tat ")
+        || text
+            .lines()
+            .any(|line| line.trim_start().starts_with("at "))
+}
+
+fn collect_why_failed_bytecode_roots(
+    canonical_dir: &Path,
+    extra_classpath: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots = crate::classfile::gradle_static::discover_gradle_bytecode_roots(canonical_dir);
+    let mut candidates = vec![
+        canonical_dir.join("build/classes"),
+        canonical_dir.join("buildSrc/build/classes"),
+    ];
+    let build_logic = canonical_dir.join("build-logic");
+    if build_logic.is_dir() {
+        for entry in WalkDir::new(&build_logic)
+            .max_depth(4)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if entry.file_type().is_dir()
+                && entry.file_name() == "classes"
+                && entry
+                    .path()
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|n| n == "build")
+            {
+                candidates.push(entry.into_path());
+            }
+        }
+    }
+    for sub in discover_subproject_dirs(canonical_dir) {
+        candidates.push(canonical_dir.join(sub).join("build/classes"));
+    }
+    for cand in candidates {
+        if cand.is_dir()
+            && !roots
+                .iter()
+                .any(|r| r == &cand || r.starts_with(&cand) || cand.starts_with(r))
+        {
+            roots.push(cand);
+        }
+    }
+    for cp in extra_classpath {
+        let resolved = if cp.is_absolute() {
+            cp.clone()
+        } else {
+            canonical_dir.join(cp)
+        };
+        if (resolved.is_dir() || resolved.is_file()) && !roots.contains(&resolved) {
+            roots.push(resolved);
+        }
+    }
+    roots
+}
+
 /// Perform provenance & causal-chain analysis across Rewind Gradle reports under
 /// `<project_dir>/build/reports/rewind/` plus optional build log.
 pub fn analyze_why_failed(project_dir: &Path, log_path: Option<&Path>) -> Result<WhyFailedReport> {
+    Ok(analyze_why_failed_with_bytecode(project_dir, log_path, &[])?.report)
+}
+
+/// Perform provenance & causal-chain analysis enriched with static JVM bytecode crash slicing,
+/// concurrency detectors, and Gradle task bytecode analysis when `.class` files or
+/// `extra_classpath` entries are present.
+pub fn analyze_why_failed_with_bytecode(
+    project_dir: &Path,
+    log_path: Option<&Path>,
+    extra_classpath: &[PathBuf],
+) -> Result<WhyFailedBytecodeReport> {
     if !project_dir.is_dir() {
         bail!("project_dir '{}' does not exist", project_dir.display());
     }
@@ -1110,7 +1216,118 @@ pub fn analyze_why_failed(project_dir: &Path, log_path: Option<&Path>) -> Result
     if let Some((ref src, ref body)) = extra_log {
         sig_slices.push((src.as_str(), body.as_str()));
     }
-    let signatures = classify_failure_signatures(&sig_slices, &canonical_dir);
+    let mut signatures = classify_failure_signatures(&sig_slices, &canonical_dir);
+
+    let bytecode_roots = collect_why_failed_bytecode_roots(&canonical_dir, extra_classpath);
+    let mut crash_slices = Vec::new();
+    let mut concurrency_findings = Vec::new();
+    let mut gradle_static_findings = Vec::new();
+
+    if !bytecode_roots.is_empty() {
+        let scan = crate::classfile::zip_scan::scan_classpath(&bytecode_roots)?;
+        let mut views = Vec::with_capacity(scan.classes.len());
+        let mut origins = Vec::with_capacity(scan.classes.len());
+        for lc in &scan.classes {
+            if let Ok(view) = crate::classfile::parser::parse_class(&lc.bytes) {
+                views.push(view);
+                origins.push(lc.source_origin.clone());
+            }
+        }
+        if !views.is_empty() {
+            let cp_display = bytecode_roots
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "build/classes/java/main".to_string());
+
+            for &(src, text) in &sig_slices {
+                if has_jvm_stack_frames(text) {
+                    if let Ok(slice_res) =
+                        crate::classfile::slicer::slice_crash_trace(text, &views)
+                    {
+                        if !slice_res.target_bci_set.breakpoints.is_empty()
+                            && !crash_slices.contains(&slice_res)
+                        {
+                            signatures.push(LogSignatureMatch {
+                                id: "bytecode_crash_slice".to_string(),
+                                category: SignatureCategory::Code,
+                                label: "Bytecode Crash Slice".to_string(),
+                                matched_text: slice_res.summary.clone(),
+                                source: src.to_string(),
+                                remediation: format!(
+                                    "Crash trace sliced against compiled bytecode ({} breakpoints, {} causal shared reads, {} mutators). Use surgical scheduling on the sliced BCI sites.",
+                                    slice_res.target_bci_set.breakpoints.len(),
+                                    slice_res.target_bci_set.causal_shared_reads.len(),
+                                    slice_res.target_bci_set.causal_mutators.len(),
+                                ),
+                                next_commands: vec![format!(
+                                    "rewind slice-crash --classpath {cp_display} --json"
+                                )],
+                            });
+                            crash_slices.push(slice_res);
+                        }
+                    }
+                }
+            }
+
+            if let Ok(findings) = crate::classfile::detectors::run_concurrency_detectors(&views) {
+                for f in &findings {
+                    let sig_id =
+                        format!("static_bytecode_{}", debug_variant_to_snake_case(&f.kind));
+                    let source = match (&f.source_file, f.line) {
+                        (Some(sf), Some(ln)) => format!("{sf}:{ln}"),
+                        (Some(sf), None) => sf.clone(),
+                        _ => format!("{}.{}@bci:{}", f.class_name, f.method_name, f.bci),
+                    };
+                    signatures.push(LogSignatureMatch {
+                        id: sig_id,
+                        category: SignatureCategory::Code,
+                        label: format!("Static Bytecode Concurrency: {:?}", f.kind),
+                        matched_text: format!(
+                            "{}.{} ({}) - {}",
+                            f.class_name, f.method_name, f.field_or_lock, f.description
+                        ),
+                        source,
+                        remediation: f.remediation.clone(),
+                        next_commands: vec![format!(
+                            "rewind audit-bytecode --project-dir {} --json",
+                            canonical_dir.display()
+                        )],
+                    });
+                }
+                concurrency_findings = findings;
+            }
+
+            if let Ok(gradle_rep) =
+                crate::classfile::gradle_static::audit_gradle_classes(&views, &origins)
+            {
+                for f in &gradle_rep.findings {
+                    let sig_id =
+                        format!("gradle_static_{}", debug_variant_to_snake_case(&f.kind));
+                    let source = match (&f.source_file, f.line) {
+                        (Some(sf), Some(ln)) => format!("{sf}:{ln}"),
+                        (Some(sf), None) => sf.clone(),
+                        _ => format!("{}.{}@bci:{}", f.class_name, f.method_name, f.bci),
+                    };
+                    signatures.push(LogSignatureMatch {
+                        id: sig_id,
+                        category: SignatureCategory::Code,
+                        label: format!("Gradle Static Bytecode: {:?}", f.kind),
+                        matched_text: format!(
+                            "{}.{} ({}) - {}",
+                            f.class_name, f.method_name, f.target_api_or_property, f.description
+                        ),
+                        source,
+                        remediation: f.remediation.clone(),
+                        next_commands: vec![format!(
+                            "rewind audit-bytecode --project-dir {} --gradle --json",
+                            canonical_dir.display()
+                        )],
+                    });
+                }
+                gradle_static_findings = gradle_rep.findings;
+            }
+        }
+    }
 
     // Build causal chain across executed tasks in topological/execution order.
     let execution_order = derive_execution_order(
@@ -1398,7 +1615,7 @@ pub fn analyze_why_failed(project_dir: &Path, log_path: Option<&Path>) -> Result
         &signatures,
     );
 
-    Ok(WhyFailedReport {
+    let report = WhyFailedReport {
         project_dir: canonical_dir.to_string_lossy().into_owned(),
         status,
         reports_read,
@@ -1408,6 +1625,13 @@ pub fn analyze_why_failed(project_dir: &Path, log_path: Option<&Path>) -> Result
         missing_producers,
         signatures,
         summary,
+    };
+
+    Ok(WhyFailedBytecodeReport {
+        report,
+        crash_slices,
+        concurrency_findings,
+        gradle_static_findings,
     })
 }
 
@@ -1465,7 +1689,6 @@ fn _bfs_reachable(adj: &BTreeMap<String, Vec<String>>, start: &str) -> BTreeSet<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::log_signatures::SignatureCategory;
     use serde_json::json;
     use tempfile::tempdir;
 
@@ -1852,5 +2075,330 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["real.txt", "Foo", "Bar", "Baz"]
         );
+    }
+
+    fn build_synthetic_flaky_task_class() -> Vec<u8> {
+        struct CpBuilder {
+            entries: Vec<Vec<u8>>,
+        }
+        impl CpBuilder {
+            fn new() -> Self {
+                Self {
+                    entries: Vec::new(),
+                }
+            }
+            fn push(&mut self, raw: Vec<u8>) -> u16 {
+                self.entries.push(raw);
+                self.entries.len() as u16
+            }
+            fn utf8(&mut self, s: &str) -> u16 {
+                let mut buf = Vec::with_capacity(3 + s.len());
+                buf.push(1);
+                buf.extend_from_slice(&(s.len() as u16).to_be_bytes());
+                buf.extend_from_slice(s.as_bytes());
+                self.push(buf)
+            }
+            fn class(&mut self, name: &str) -> u16 {
+                let n = self.utf8(name);
+                let mut buf = Vec::with_capacity(3);
+                buf.push(7);
+                buf.extend_from_slice(&n.to_be_bytes());
+                self.push(buf)
+            }
+            fn nat(&mut self, name: &str, desc: &str) -> u16 {
+                let n = self.utf8(name);
+                let d = self.utf8(desc);
+                let mut buf = Vec::with_capacity(5);
+                buf.push(12);
+                buf.extend_from_slice(&n.to_be_bytes());
+                buf.extend_from_slice(&d.to_be_bytes());
+                self.push(buf)
+            }
+            fn fieldref(&mut self, owner: &str, name: &str, desc: &str) -> u16 {
+                let c = self.class(owner);
+                let nt = self.nat(name, desc);
+                let mut buf = Vec::with_capacity(5);
+                buf.push(9);
+                buf.extend_from_slice(&c.to_be_bytes());
+                buf.extend_from_slice(&nt.to_be_bytes());
+                self.push(buf)
+            }
+            fn methodref(&mut self, owner: &str, name: &str, desc: &str) -> u16 {
+                let c = self.class(owner);
+                let nt = self.nat(name, desc);
+                let mut buf = Vec::with_capacity(5);
+                buf.push(10);
+                buf.extend_from_slice(&c.to_be_bytes());
+                buf.extend_from_slice(&nt.to_be_bytes());
+                self.push(buf)
+            }
+        }
+
+        let mut cp = CpBuilder::new();
+        let this_cls = cp.class("com/example/FlakyTask");
+        let super_cls = cp.class("org/gradle/api/DefaultTask");
+        let field_name = cp.utf8("counter");
+        let field_desc = cp.utf8("Ljava/lang/String;");
+        let vol_field_name = cp.utf8("hits");
+        let vol_field_desc = cp.utf8("I");
+        let counter_ref = cp.fieldref("com/example/FlakyTask", "counter", "Ljava/lang/String;");
+        let hits_ref = cp.fieldref("com/example/FlakyTask", "hits", "I");
+        let getenv_ref = cp.methodref("java/lang/System", "getenv", "()Ljava/util/Map;");
+        let sleep_ref = cp.methodref("java/lang/Thread", "sleep", "(J)V");
+        let str_len_ref = cp.methodref("java/lang/String", "length", "()I");
+        let run_name = cp.utf8("run");
+        let run_desc = cp.utf8("()V");
+        let bump_name = cp.utf8("bump");
+        let bump_desc = cp.utf8("()V");
+        let code_attr_name = cp.utf8("Code");
+        let lnt_attr_name = cp.utf8("LineNumberTable");
+        let rva_attr_name = cp.utf8("RuntimeVisibleAnnotations");
+        let task_action_desc = cp.utf8("Lorg/gradle/api/tasks/TaskAction;");
+        let source_file_attr_name = cp.utf8("SourceFile");
+        let source_file_val = cp.utf8("FlakyTask.java");
+
+        let mut code = Vec::new();
+        // bci 0: aload_0; aconst_null; putfield counter
+        code.push(0x2a);
+        code.push(0x01);
+        code.push(0xb5);
+        code.extend_from_slice(&counter_ref.to_be_bytes());
+        // bci 5: invokestatic System.getenv()Map; pop
+        code.push(0xb8);
+        code.extend_from_slice(&getenv_ref.to_be_bytes());
+        code.push(0x57);
+        // bci 9: lconst_1; invokestatic Thread.sleep(J)V
+        code.push(0x0a);
+        code.push(0xb8);
+        code.extend_from_slice(&sleep_ref.to_be_bytes());
+        // bci 13: aload_0; getfield counter; invokevirtual String.length()I; pop
+        code.push(0x2a);
+        code.push(0xb4);
+        code.extend_from_slice(&counter_ref.to_be_bytes());
+        code.push(0xb6);
+        code.extend_from_slice(&str_len_ref.to_be_bytes());
+        code.push(0x57);
+        // bci 21: return
+        code.push(0xb1);
+
+        // LineNumberTable
+        let lnt_entries: &[(u16, u16)] = &[(0, 12), (5, 13), (9, 14), (13, 16), (21, 17)];
+        let mut lnt = Vec::new();
+        lnt.extend_from_slice(&lnt_attr_name.to_be_bytes());
+        lnt.extend_from_slice(&((2 + 4 * lnt_entries.len()) as u32).to_be_bytes());
+        lnt.extend_from_slice(&(lnt_entries.len() as u16).to_be_bytes());
+        for &(pc, line) in lnt_entries {
+            lnt.extend_from_slice(&pc.to_be_bytes());
+            lnt.extend_from_slice(&line.to_be_bytes());
+        }
+
+        let mut code_attr = Vec::new();
+        code_attr.extend_from_slice(&code_attr_name.to_be_bytes());
+        let code_attr_len = 2 + 2 + 4 + code.len() + 2 + 2 + lnt.len();
+        code_attr.extend_from_slice(&(code_attr_len as u32).to_be_bytes());
+        code_attr.extend_from_slice(&4u16.to_be_bytes()); // max_stack
+        code_attr.extend_from_slice(&1u16.to_be_bytes()); // max_locals
+        code_attr.extend_from_slice(&(code.len() as u32).to_be_bytes());
+        code_attr.extend_from_slice(&code);
+        code_attr.extend_from_slice(&0u16.to_be_bytes()); // exception_table_length
+        code_attr.extend_from_slice(&1u16.to_be_bytes()); // attributes_count
+        code_attr.extend_from_slice(&lnt);
+
+        // bump()V: unsynchronized non-atomic RMW on volatile int hits (`hits++`)
+        let mut bump_code = Vec::new();
+        bump_code.push(0x2a); // aload_0
+        bump_code.push(0x59); // dup
+        bump_code.push(0xb4); // getfield hits
+        bump_code.extend_from_slice(&hits_ref.to_be_bytes());
+        bump_code.push(0x04); // iconst_1
+        bump_code.push(0x60); // iadd
+        bump_code.push(0xb5); // putfield hits
+        bump_code.extend_from_slice(&hits_ref.to_be_bytes());
+        bump_code.push(0xb1); // return
+        let mut bump_lnt = Vec::new();
+        bump_lnt.extend_from_slice(&lnt_attr_name.to_be_bytes());
+        bump_lnt.extend_from_slice(&6u32.to_be_bytes());
+        bump_lnt.extend_from_slice(&1u16.to_be_bytes());
+        bump_lnt.extend_from_slice(&0u16.to_be_bytes());
+        bump_lnt.extend_from_slice(&20u16.to_be_bytes());
+        let mut bump_code_attr = Vec::new();
+        bump_code_attr.extend_from_slice(&code_attr_name.to_be_bytes());
+        let bump_code_attr_len = 2 + 2 + 4 + bump_code.len() + 2 + 2 + bump_lnt.len();
+        bump_code_attr.extend_from_slice(&(bump_code_attr_len as u32).to_be_bytes());
+        bump_code_attr.extend_from_slice(&3u16.to_be_bytes());
+        bump_code_attr.extend_from_slice(&1u16.to_be_bytes());
+        bump_code_attr.extend_from_slice(&(bump_code.len() as u32).to_be_bytes());
+        bump_code_attr.extend_from_slice(&bump_code);
+        bump_code_attr.extend_from_slice(&0u16.to_be_bytes());
+        bump_code_attr.extend_from_slice(&1u16.to_be_bytes());
+        bump_code_attr.extend_from_slice(&bump_lnt);
+
+        // RuntimeVisibleAnnotations: @TaskAction
+        let mut rva_attr = Vec::new();
+        rva_attr.extend_from_slice(&rva_attr_name.to_be_bytes());
+        rva_attr.extend_from_slice(&6u32.to_be_bytes());
+        rva_attr.extend_from_slice(&1u16.to_be_bytes()); // num_annotations
+        rva_attr.extend_from_slice(&task_action_desc.to_be_bytes());
+        rva_attr.extend_from_slice(&0u16.to_be_bytes()); // num_element_value_pairs
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // minor
+        out.extend_from_slice(&52u16.to_be_bytes()); // major (Java 8)
+        out.extend_from_slice(&((cp.entries.len() + 1) as u16).to_be_bytes());
+        for entry in cp.entries {
+            out.extend_from_slice(&entry);
+        }
+        out.extend_from_slice(&0x0021u16.to_be_bytes()); // ACC_PUBLIC | ACC_SUPER
+        out.extend_from_slice(&this_cls.to_be_bytes());
+        out.extend_from_slice(&super_cls.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // interfaces_count
+
+        // fields_count = 2 (counter:Ljava/lang/String;, volatile hits:I)
+        out.extend_from_slice(&2u16.to_be_bytes());
+        out.extend_from_slice(&0x0001u16.to_be_bytes()); // ACC_PUBLIC
+        out.extend_from_slice(&field_name.to_be_bytes());
+        out.extend_from_slice(&field_desc.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // attributes_count
+        out.extend_from_slice(&0x0041u16.to_be_bytes()); // ACC_PUBLIC | ACC_VOLATILE
+        out.extend_from_slice(&vol_field_name.to_be_bytes());
+        out.extend_from_slice(&vol_field_desc.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // attributes_count
+
+        // methods_count = 2 (@TaskAction run()V, unsynchronized volatile RMW bump()V)
+        out.extend_from_slice(&2u16.to_be_bytes());
+        out.extend_from_slice(&0x0021u16.to_be_bytes()); // ACC_PUBLIC | ACC_SYNCHRONIZED
+        out.extend_from_slice(&run_name.to_be_bytes());
+        out.extend_from_slice(&run_desc.to_be_bytes());
+        out.extend_from_slice(&2u16.to_be_bytes()); // attributes_count
+        out.extend_from_slice(&code_attr);
+        out.extend_from_slice(&rva_attr);
+
+        out.extend_from_slice(&0x0001u16.to_be_bytes()); // ACC_PUBLIC
+        out.extend_from_slice(&bump_name.to_be_bytes());
+        out.extend_from_slice(&bump_desc.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes()); // attributes_count
+        out.extend_from_slice(&bump_code_attr);
+
+        // class attributes: SourceFile
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&source_file_attr_name.to_be_bytes());
+        out.extend_from_slice(&2u32.to_be_bytes());
+        out.extend_from_slice(&source_file_val.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn analyze_why_failed_with_bytecode_integrates_slicing_concurrency_and_gradle_findings() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let report_dir = proj.join("build/reports/rewind");
+        let classes_dir = proj.join("build/classes/java/main/com/example");
+        fs::create_dir_all(&report_dir).unwrap();
+        fs::create_dir_all(&classes_dir).unwrap();
+
+        fs::write(
+            classes_dir.join("FlakyTask.class"),
+            build_synthetic_flaky_task_class(),
+        )
+        .unwrap();
+
+        fs::write(
+            report_dir.join("failure-report.json"),
+            serde_json::to_string_pretty(&json!({
+                "status": "failed",
+                "executedTasks": [":flakyTask"],
+                "failedTasks": [
+                    {
+                        "taskPath": ":flakyTask",
+                        "failureType": "java.lang.NullPointerException",
+                        "message": "java.lang.NullPointerException: Cannot invoke \"String.length()\" because \"this.counter\" is null",
+                        "stackTrace": "java.lang.NullPointerException: Cannot invoke \"String.length()\" because \"this.counter\" is null\n\tat com.example.FlakyTask.run(FlakyTask.java:16)"
+                    }
+                ],
+                "failedTests": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let full = analyze_why_failed_with_bytecode(proj, None, &[]).unwrap();
+        assert_eq!(full.report.status, "failed");
+        assert!(
+            !full.crash_slices.is_empty(),
+            "expected crash_slices from stack trace"
+        );
+        assert!(
+            !full.concurrency_findings.is_empty(),
+            "expected concurrency findings from non-atomic volatile RMW"
+        );
+        assert!(
+            !full.gradle_static_findings.is_empty(),
+            "expected Gradle static findings from DefaultTask @TaskAction"
+        );
+        assert!(
+            full.report
+                .signatures
+                .iter()
+                .any(|s| s.id == "bytecode_crash_slice"),
+            "expected bytecode_crash_slice signature: {:?}",
+            full.report.signatures
+        );
+        assert!(
+            full.report
+                .signatures
+                .iter()
+                .any(|s| s.id.starts_with("static_bytecode_")),
+            "expected static_bytecode_* signature: {:?}",
+            full.report.signatures
+        );
+        assert!(
+            full.report
+                .signatures
+                .iter()
+                .any(|s| s.id.starts_with("gradle_static_")),
+            "expected gradle_static_* signature: {:?}",
+            full.report.signatures
+        );
+
+        // analyze_why_failed delegates cleanly and preserves identical WhyFailedReport.
+        let plain = analyze_why_failed(proj, None).unwrap();
+        assert_eq!(plain, full.report);
+    }
+
+    #[test]
+    fn analyze_why_failed_with_bytecode_emits_zero_extra_findings_without_classes() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let report_dir = proj.join("build/reports/rewind");
+        fs::create_dir_all(&report_dir).unwrap();
+        fs::write(
+            report_dir.join("failure-report.json"),
+            serde_json::to_string_pretty(&json!({
+                "status": "failed",
+                "executedTasks": [":app:test"],
+                "failedTasks": [
+                    {
+                        "taskPath": ":app:test",
+                        "message": "java.lang.AssertionError: expected 1"
+                    }
+                ],
+                "failedTests": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let full = analyze_why_failed_with_bytecode(proj, None, &[]).unwrap();
+        assert!(full.crash_slices.is_empty());
+        assert!(full.concurrency_findings.is_empty());
+        assert!(full.gradle_static_findings.is_empty());
+        assert!(full
+            .report
+            .signatures
+            .iter()
+            .all(|s| s.id != "bytecode_crash_slice"
+                && !s.id.starts_with("static_bytecode_")
+                && !s.id.starts_with("gradle_static_")));
     }
 }

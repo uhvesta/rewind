@@ -65,6 +65,7 @@ public final class RewindAgent {
     private static volatile String agentWindowSizeArg = "";
     private static volatile String agentJfrArg = "";
     private static volatile String agentSampleIntervalMsArg = "";
+    private static volatile String agentClassSummaryArg = "";
 
     private RewindAgent() {}
 
@@ -91,6 +92,10 @@ public final class RewindAgent {
 
     static String getAgentIncludeArg() {
         return agentIncludeArg;
+    }
+
+    static String getAgentClassSummaryArg() {
+        return agentClassSummaryArg;
     }
 
     private static void recordBootstrapConflict(String cause, String message) {
@@ -351,6 +356,7 @@ public final class RewindAgent {
         agentWindowSizeArg = "";
         agentJfrArg = "";
         agentSampleIntervalMsArg = "";
+        agentClassSummaryArg = "";
         if (isBlank(agentArgs)) {
             return;
         }
@@ -407,6 +413,8 @@ public final class RewindAgent {
             agentJfrArg = val;
         } else if ("sampleIntervalMs".equals(key) || "rewind.profile.sampleIntervalMs".equals(key)) {
             agentSampleIntervalMsArg = val;
+        } else if ("classSummaryFile".equals(key) || "rewind.classSummaryFile".equals(key)) {
+            agentClassSummaryArg = val;
         }
     }
 

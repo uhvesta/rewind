@@ -981,6 +981,7 @@ abstract class RewindPlugin @Inject constructor(
                 if (resolveBooleanFlag(rootProject, ext.offlineTrap, "rewind.offlineTrap")) {
                     registerOfflineTrapService(rootProject, listOf(rootProject))
                 }
+                configureTaskBundleCapture(rootProject, isolatedProjects = true)
             }
             return
         }
@@ -1151,32 +1152,97 @@ abstract class RewindPlugin @Inject constructor(
                 dependsOn(targetTasks)
             }
 
-            if (activeSeed != null) {
+            val taskOrderControlEnabled = parseBooleanProperty(rootProject, "rewind.taskOrderControl") == true
+            val taskOrderControlFile = localOrGradleProperty(rootProject, "rewind.taskOrderControlFile")
+                ?.trim()?.takeIf { it.isNotEmpty() }
+
+            if (activeSeed != null || taskOrderControlEnabled) {
                 val orderFile = rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt")
+                val rootProjectDirPath = rootProject.projectDir.absolutePath
+                val maxWorkersCount = rootProject.gradle.startParameter.maxWorkerCount
                 val serviceProvider = rootProject.gradle.sharedServices.registerIfAbsent(
                     "rewindTaskOrderService",
                     RewindTaskOrderService::class.java
                 ) {
                     parameters.outputFile.set(orderFile)
-                    parameters.seed.set(activeSeed)
-                    parameters.logSeedOnFailure.set(settings.autoSeed)
+                    if (activeSeed != null) {
+                        parameters.seed.set(activeSeed)
+                        parameters.logSeedOnFailure.set(settings.autoSeed)
+                    }
                     if (swapTaskPairRaw != null) {
                         parameters.swapTaskPair.set(swapTaskPairRaw)
                     }
                     if (forceTaskOrderRaw != null) {
                         parameters.forceTaskOrder.set(forceTaskOrderRaw)
                     }
+                    parameters.projectDirPath.set(rootProjectDirPath)
+                    parameters.maxWorkers.set(maxWorkersCount)
+                    if (taskOrderControlFile != null) {
+                        parameters.controlFilePath.set(taskOrderControlFile)
+                    }
                 }
                 listenerRegistry.onTaskCompletion(serviceProvider)
 
-                applyDeterministicTaskOrder(
-                    rootProject,
-                    activeSeed,
-                    settings.preserveCache,
-                    parsedSwapPair,
-                    parsedForceOrder
-                )
+                if (taskOrderControlEnabled) {
+                    val cliExcludedTasks = rootProject.gradle.startParameter.excludedTaskNames.toSet()
+                    for (proj in selectProjectsToOrder(rootProject)) {
+                        proj.tasks.configureEach(
+                            object : org.gradle.api.Action<Task> {
+                                override fun execute(task: Task) {
+                                    if (shouldSkipTaskForOrdering(task.name) ||
+                                        isTaskExcludedByCli(task.name, task.path, cliExcludedTasks) ||
+                                        isRewindOwnTaskName(task.name)
+                                    ) {
+                                        return
+                                    }
+                                    val tp = task.path
+                                    task.usesService(serviceProvider)
+                                    task.doFirst(RewindTaskOrderGateAction(serviceProvider, tp))
+                                }
+                            }
+                        )
+                    }
+                }
+
+                if (activeSeed != null) {
+                    applyDeterministicTaskOrder(
+                        rootProject,
+                        activeSeed,
+                        settings.preserveCache,
+                        parsedSwapPair,
+                        parsedForceOrder
+                    )
+                }
             }
+
+            configureTaskBundleCapture(rootProject, isolatedProjects = false)
+        }
+    }
+
+    private fun configureTaskBundleCapture(rootProject: Project, isolatedProjects: Boolean) {
+        if (parseBooleanProperty(rootProject, "rewind.captureTaskBundles") != true) return
+        val bundleService = rootProject.gradle.sharedServices.registerIfAbsent(
+            "rewindTaskBundleCaptureService",
+            RewindTaskBundleCaptureService::class.java
+        ) {
+            parameters.bundleOutputDir.set(
+                rootProject.layout.buildDirectory.dir("reports/rewind/task-bundles")
+            )
+        }
+        listenerRegistry.onTaskCompletion(bundleService)
+        val projects = if (isolatedProjects) listOf(rootProject) else rootProject.allprojects.toList()
+        for (proj in projects) {
+            val projDirPath = proj.projectDir.absolutePath
+            proj.tasks.configureEach(
+                object : org.gradle.api.Action<Task> {
+                    override fun execute(task: Task) {
+                        if (task is Test || isRewindOwnTaskName(task.name)) return
+                        val tp = task.path
+                        task.usesService(bundleService)
+                        task.doFirst(RewindStageTaskBundleAction(bundleService, projDirPath, tp))
+                    }
+                }
+            )
         }
     }
 
@@ -1634,6 +1700,23 @@ abstract class RewindPlugin @Inject constructor(
             "linux", "mingw", "native", "link", "cinterop",
             "embedAndSign", "pod"
         )
+
+        private val REWIND_OWN_TASK_NAMES = setOf(
+            "rewindCheck",
+            "rewindReplay",
+            "rewindFork",
+            "rewindTaskOrder",
+            "rewindCheckBuild",
+            "rewindAuditBuild",
+            "rewindDiffArtifacts",
+            "rewindExplainCache",
+            "rewindAuditCodegen",
+            "rewindStateMatrix",
+            "rewindCheckIncrementalCleanup",
+            "rewindAuditWarmLeaks"
+        )
+
+        internal fun isRewindOwnTaskName(name: String): Boolean = name in REWIND_OWN_TASK_NAMES
 
         internal fun shouldSkipTaskForOrdering(name: String): Boolean {
             return SKIPPED_TASK_PREFIXES.any { name.startsWith(it) }

@@ -1,0 +1,44 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "rewind_trace_ring",
+    hdrs = ["rewind_trace_ring.h"],
+    strip_include_prefix = ".",
+)
+
+_COMMON_COPTS = [
+    "-std=c11",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Wno-unused-parameter",
+    "-fvisibility=default",
+]
+
+cc_binary(
+    name = "librewind_trace.dylib",
+    srcs = ["rewind_trace.c"],
+    copts = _COMMON_COPTS,
+    linkshared = True,
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [":rewind_trace_ring"],
+)
+
+cc_binary(
+    name = "librewind_trace.so",
+    srcs = ["rewind_trace.c"],
+    copts = _COMMON_COPTS + ["-fPIC"],
+    linkshared = True,
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [":rewind_trace_ring"],
+)
+
+alias(
+    name = "rewind_trace",
+    actual = select({
+        "@platforms//os:macos": ":librewind_trace.dylib",
+        "@platforms//os:linux": ":librewind_trace.so",
+    }),
+)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import gc
 import importlib
 import json
@@ -19,16 +20,23 @@ from . import _orig
 from .patch import install_patches, is_patched, uninstall_patches
 from .prng import python_hash_seed
 from .protocol import (
+    VALID_STRATEGIES,
     FailureInfo,
     HarnessConfigError,
+    ProbeOutcome,
     WorkerConfig,
     WorkerResult,
+    read_probe_outcome,
     read_worker_config,
+    write_probe_outcome,
     write_worker_result,
 )
-from .runtime import ensure_supported_python
+from . import runtime as _runtime
+from .runtime import RewindSession, ensure_supported_python
 from .scheduler import (
     ProcessWatchdog,
+    RewindAbortError,
+    RewindScheduler,
     resolve_parent_pid,
     resolve_wall_timeout_ms,
     set_active_process_watchdog,
@@ -39,7 +47,7 @@ try:
 except ImportError:
     def terminate_tracked_child_processes() -> int:
         return 0
-from .worker import _load_module_from_path, _split_nodeid, execute_worker_config
+from .worker import _build_target_callable, _load_module_from_path, _split_nodeid, execute_worker_config
 
 
 def _has_background_threads() -> bool:
@@ -167,6 +175,10 @@ def _parse_run_request(raw: dict[str, Any]) -> tuple[Path, WorkerConfig, dict[st
             "passFast",
             "firstConcurrentStep",
             "lastConcurrentStep",
+            "targetBciSet",
+            "useStacklets",
+            "probeOutcomePath",
+            "probeOutcomeSlot",
         ):
             if opt_key not in cfg_dict and opt_key in raw:
                 cfg_dict[opt_key] = raw[opt_key]
@@ -184,10 +196,17 @@ def _parse_run_request(raw: dict[str, Any]) -> tuple[Path, WorkerConfig, dict[st
 
 
 def _read_or_write_crash_result(cfg: WorkerConfig, message: str) -> dict[str, Any]:
-    """Load .worker_result.json if present, or write/return a synthetic crash error result."""
+    """Load .worker_result.json or ProbeOutcome slot if present, or write/return a synthetic crash error result."""
     result_path = cfg.run_dir / ".worker_result.json"
     if result_path.is_file():
         return json.loads(result_path.read_text(encoding="utf-8"))
+    if cfg.probe_outcome_path is not None:
+        po_path = Path(cfg.probe_outcome_path)
+        if po_path.is_file():
+            try:
+                return read_probe_outcome(po_path, slot_index=cfg.probe_outcome_slot).to_worker_result().to_dict()
+            except Exception:
+                pass
     err_res = WorkerResult(
         status="error",
         exit_code=1,
@@ -198,6 +217,15 @@ def _read_or_write_crash_result(cfg: WorkerConfig, message: str) -> dict[str, An
         failure=FailureInfo(kind="exception", message=message),
     )
     write_worker_result(result_path, err_res)
+    if cfg.probe_outcome_path is not None:
+        try:
+            write_probe_outcome(
+                cfg.probe_outcome_path,
+                ProbeOutcome.from_worker_result(err_res, has_json_fallback=True),
+                slot_index=cfg.probe_outcome_slot,
+            )
+        except Exception:
+            pass
     return err_res.to_dict()
 
 
@@ -453,6 +481,146 @@ def _execute_subprocess(
     return _build_run_response("subprocess_fallback", cfg, proc.pid, result_dict)
 
 
+class _ParentDeathWatcher:
+    """Zero-thread parent-death + stdin readiness watcher using kqueue (macOS/BSD) or pidfd (Linux)."""
+
+    __slots__ = (
+        "backend",
+        "_parent_pids",
+        "_kq",
+        "_registered_stdin_fd",
+        "_pidfds",
+        "_already_dead",
+    )
+
+    def __init__(self, parent_pids: Sequence[int]) -> None:
+        self._parent_pids: tuple[int, ...] = tuple(
+            dict.fromkeys(int(p) for p in parent_pids if p and int(p) > 0)
+        )
+        self._kq: Any = None
+        self._registered_stdin_fd: int | None = None
+        self._pidfds: list[int] = []
+        self._already_dead: bool = False
+        self.backend: str = "poll"
+
+        if not self._parent_pids:
+            return
+
+        if hasattr(select, "kqueue"):
+            try:
+                kq = select.kqueue()
+                ok = True
+                for pid in self._parent_pids:
+                    ev = select.kevent(
+                        pid,
+                        filter=select.KQ_FILTER_PROC,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                        fflags=select.KQ_NOTE_EXIT,
+                    )
+                    try:
+                        kq.control([ev], 0, 0)
+                    except ProcessLookupError:
+                        self._already_dead = True
+                        break
+                    except OSError:
+                        ok = False
+                        break
+                if ok:
+                    self._kq = kq
+                    self.backend = "kqueue"
+                    return
+                kq.close()
+            except Exception:
+                pass
+
+        if hasattr(os, "pidfd_open"):
+            pidfds: list[int] = []
+            ok = True
+            for pid in self._parent_pids:
+                try:
+                    pidfds.append(os.pidfd_open(pid, 0))  # type: ignore[attr-defined]
+                except ProcessLookupError:
+                    self._already_dead = True
+                    break
+                except OSError:
+                    ok = False
+                    break
+            if ok:
+                self._pidfds = pidfds
+                self.backend = "pidfd"
+                return
+            for pfd in pidfds:
+                try:
+                    os.close(pfd)
+                except OSError:
+                    pass
+
+    def wait_readable(self, stdin_fd: int, timeout_s: float) -> tuple[bool, bool]:
+        """Return (stdin_ready, parent_dead)."""
+        if self._already_dead:
+            return False, True
+
+        if self.backend == "kqueue" and self._kq is not None:
+            if self._registered_stdin_fd != stdin_fd:
+                try:
+                    ev = select.kevent(
+                        stdin_fd,
+                        filter=select.KQ_FILTER_READ,
+                        flags=select.KQ_EV_ADD,
+                    )
+                    self._kq.control([ev], 0, 0)
+                    self._registered_stdin_fd = stdin_fd
+                except OSError:
+                    try:
+                        self._kq.close()
+                    except OSError:
+                        pass
+                    self._kq = None
+                    self.backend = "poll"
+            if self.backend == "kqueue" and self._kq is not None:
+                events = self._kq.control(None, 8, timeout_s)
+                stdin_ready = False
+                parent_dead = False
+                for ev in events:
+                    if ev.filter == select.KQ_FILTER_PROC:
+                        parent_dead = True
+                    elif ev.filter == select.KQ_FILTER_READ and ev.ident == stdin_fd:
+                        stdin_ready = True
+                return stdin_ready, parent_dead
+
+        if self.backend == "pidfd" and self._pidfds:
+            ready, _, _ = select.select([stdin_fd, *self._pidfds], [], [], timeout_s)
+            stdin_ready = stdin_fd in ready
+            parent_dead = any(pfd in ready for pfd in self._pidfds)
+            return stdin_ready, parent_dead
+
+        ready, _, _ = select.select([stdin_fd], [], [], timeout_s)
+        if ready:
+            return True, False
+        for pid in self._parent_pids:
+            try:
+                _orig.orig_os_kill(pid, 0)
+            except ProcessLookupError:
+                return False, True
+            except PermissionError:
+                pass
+        return False, False
+
+    def close(self) -> None:
+        if self._kq is not None:
+            try:
+                self._kq.close()
+            except OSError:
+                pass
+            self._kq = None
+        for pfd in self._pidfds:
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+        self._pidfds.clear()
+
+
 def _rpc_lines(stream: TextIO, parent_pids: Sequence[int], initial_ppid: int | None) -> Iterator[str]:
     try:
         fd = stream.fileno()
@@ -462,35 +630,651 @@ def _rpc_lines(stream: TextIO, parent_pids: Sequence[int], initial_ppid: int | N
 
     # TextIOWrapper.readline can buffer a second request, hiding it from select.
     pending = bytearray()
-    while True:
-        try:
-            ready, _, _ = select.select([fd], [], [], 0.25)
-        except InterruptedError:
-            continue
-        except (OSError, ValueError):
-            return
-        if not ready:
-            if initial_ppid is not None and _orig.orig_os_getppid() != initial_ppid:
-                return
-            for pid in parent_pids:
-                try:
-                    _orig.orig_os_kill(pid, 0)
-                except ProcessLookupError:
+    watcher = _ParentDeathWatcher(parent_pids) if parent_pids else None
+    try:
+        while True:
+            if watcher is not None:
+                if initial_ppid is not None and _orig.orig_os_getppid() != initial_ppid:
                     return
-                except PermissionError:
+                try:
+                    stdin_ready, parent_dead = watcher.wait_readable(fd, 0.25)
+                except InterruptedError:
+                    continue
+                except (OSError, ValueError):
+                    return
+                if parent_dead:
+                    return
+                if not stdin_ready:
+                    if initial_ppid is not None and _orig.orig_os_getppid() != initial_ppid:
+                        return
+                    continue
+            else:
+                try:
+                    ready, _, _ = select.select([fd], [], [], 0.25)
+                except InterruptedError:
+                    continue
+                except (OSError, ValueError):
+                    return
+                if not ready:
+                    if initial_ppid is not None and _orig.orig_os_getppid() != initial_ppid:
+                        return
+                    continue
+            chunk = _orig.orig_os_read(fd, 65536)
+            lines = chunk.split(b"\n")
+            pending.extend(lines[0])
+            if len(lines) > 1 or not chunk:
+                yield pending.decode("utf-8")
+                pending.clear()
+                for line in lines[1:-1]:
+                    yield line.decode("utf-8")
+                pending.extend(lines[-1])
+            if not chunk:
+                return
+    finally:
+        if watcher is not None:
+            watcher.close()
+
+
+def _build_probe_config(
+    base_cfg: WorkerConfig,
+    probe: dict[str, Any],
+    idx: int,
+    default_outcome_path: Path | None,
+) -> WorkerConfig:
+    if not isinstance(probe, dict):
+        raise ValueError(f"Probe spec at index {idx} must be a JSON object")
+    raw_seed = probe.get("seed")
+    seed = int(raw_seed) if raw_seed is not None else base_cfg.seed
+    run_id = str(probe.get("runId") or probe.get("run_id") or f"{base_cfg.run_id}-probe-{idx}")
+    run_dir_raw = probe.get("runDir") or probe.get("run_dir")
+    run_dir = Path(str(run_dir_raw)) if run_dir_raw else (base_cfg.run_dir / f"probe_{idx}")
+
+    raw_fs = probe.get("forcedStep", probe.get("forced_step", base_cfg.forced_step))
+    forced_step = int(raw_fs) if raw_fs is not None else None
+    if forced_step is not None and forced_step < 0:
+        raise ValueError("forcedStep must be >= 0")
+
+    raw_ft = probe.get("forcedTid", probe.get("forced_tid", base_cfg.forced_tid))
+    forced_tid = int(raw_ft) if raw_ft is not None else None
+    if forced_tid is not None and forced_tid < 0:
+        raise ValueError("forcedTid must be >= 0")
+
+    raw_strategy = probe.get("strategy")
+    if raw_strategy is not None and str(raw_strategy).strip():
+        strategy = str(raw_strategy).strip().lower()
+        if strategy == "pct_sync":
+            strategy = "pct-sync"
+        if strategy not in VALID_STRATEGIES and strategy != "replay":
+            raise ValueError(
+                f"Unsupported strategy {strategy!r}; expected one of {', '.join(VALID_STRATEGIES)}"
+            )
+    else:
+        strategy = base_cfg.strategy
+
+    raw_po_path = probe.get("probeOutcomePath", probe.get("probe_outcome_path"))
+    if raw_po_path is not None and str(raw_po_path).strip():
+        po_path: Path | None = Path(str(raw_po_path).strip())
+    else:
+        po_path = default_outcome_path
+
+    raw_po_slot = probe.get(
+        "probeOutcomeSlot",
+        probe.get("probe_outcome_slot", probe.get("slotIndex", probe.get("slot_index"))),
+    )
+    po_slot = int(raw_po_slot) if raw_po_slot is not None else idx
+    if po_slot < 0:
+        raise ValueError("probeOutcomeSlot must be >= 0")
+
+    return replace(
+        base_cfg,
+        run_id=run_id,
+        run_dir=run_dir,
+        seed=seed,
+        strategy=strategy,
+        forced_step=forced_step,
+        forced_tid=forced_tid,
+        probe_outcome_path=po_path,
+        probe_outcome_slot=po_slot,
+    )
+
+
+def _run_probe_fallback(
+    p_cfg: WorkerConfig,
+    extra_env: dict[str, str],
+    resolved_root: Path,
+    out_stream: TextIO,
+    *,
+    allow_fork: bool,
+    base_cfg_path: Path | None = None,
+) -> dict[str, Any]:
+    if _can_fork(allow_fork=allow_fork):
+        return _execute_forked(p_cfg, extra_env, out_stream)
+    if _has_background_threads():
+        cfg_file = p_cfg.run_dir / ".worker_config.json"
+        _orig.orig_os_makedirs(p_cfg.run_dir, exist_ok=True)
+        payload: dict[str, Any] = {}
+        if base_cfg_path is not None and base_cfg_path.is_file():
+            try:
+                loaded = json.loads(base_cfg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    payload = loaded
+            except Exception:
+                payload = {}
+        payload.update(
+            {
+                "runId": p_cfg.run_id,
+                "runDir": str(p_cfg.run_dir),
+                "mode": p_cfg.mode,
+                "strategy": p_cfg.strategy,
+                "seed": p_cfg.seed,
+                "depth": p_cfg.depth,
+                "maxSteps": p_cfg.max_steps,
+                "timeoutVirtualNs": p_cfg.timeout_virtual_ns,
+                "forkFromStep": p_cfg.fork_from_step,
+                "parentSchedulePath": str(p_cfg.parent_schedule_path) if p_cfg.parent_schedule_path else None,
+                "parentEventsPath": str(p_cfg.parent_events_path) if p_cfg.parent_events_path else None,
+                "target": p_cfg.target,
+                "targetKind": p_cfg.target_kind,
+                "preemptOn": p_cfg.preempt_on,
+                "debug": p_cfg.debug,
+                "unmanagedBlockMs": p_cfg.unmanaged_block_ms,
+                "projectRoot": str(p_cfg.project_root) if p_cfg.project_root else None,
+                "forcedStep": p_cfg.forced_step,
+                "forcedTid": p_cfg.forced_tid,
+                "turboPrefixUntilStep": p_cfg.turbo_prefix_until_step,
+                "targetBciSet": list(p_cfg.target_bci_set),
+                "useStacklets": p_cfg.use_stacklets,
+                "probeOutcomePath": str(p_cfg.probe_outcome_path) if p_cfg.probe_outcome_path else None,
+                "probeOutcomeSlot": p_cfg.probe_outcome_slot,
+            }
+        )
+        _write_worker_config_atomic(cfg_file, payload)
+        return _execute_subprocess(cfg_file, p_cfg, extra_env, resolved_root)
+    return _execute_in_process(p_cfg, extra_env)
+
+
+def _execute_checkpoint_mid_exec(
+    base_cfg: WorkerConfig,
+    probe_configs: list[WorkerConfig],
+    checkpoint_step: int,
+    extra_env: dict[str, str],
+    resolved_root: Path,
+    out_stream: TextIO,
+    *,
+    cfg_path: Path | None = None,
+) -> tuple[bool, bool, list[dict[str, Any]]]:
+    """Fork a checkpoint-parent child that runs to checkpoint_step and forks probe children mid-execution."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if out_stream is not sys.stdout:
+        out_stream.flush()
+
+    r_fd, w_fd = os.pipe()
+    was_patched = is_patched()
+    if was_patched:
+        uninstall_patches()
+    try:
+        pid = os.fork()
+    except BaseException:
+        os.close(r_fd)
+        os.close(w_fd)
+        if was_patched:
+            install_patches()
+        raise
+
+    if pid == 0:
+        os.close(r_fd)
+        is_probe_child = False
+        active_probe_cfg: WorkerConfig | None = None
+        mid_exec_results: list[dict[str, Any]] = []
+        mid_exec_frozen = False
+        mid_exec_succeeded = False
+        exit_code = 1
+        eff_cfg = base_cfg
+        try:
+            for key, val in extra_env.items():
+                os.environ[key] = val
+            pythonpath = extra_env.get("PYTHONPATH")
+            if pythonpath:
+                for entry in reversed(pythonpath.split(os.pathsep)):
+                    if entry and entry not in sys.path:
+                        sys.path.insert(0, entry)
+            eff_cfg = _apply_extra_env_to_cfg(base_cfg, cfg_path, extra_env)
+            if hasattr(threading, "_active_limbo_lock"):
+                threading._active_limbo_lock = _orig.orig_RLock()  # type: ignore[attr-defined]
+            set_active_process_watchdog(None)
+            install_patches(
+                virtual_cpus=eff_cfg.virtual_cpus,
+                timezone=eff_cfg.timezone,
+                locale=eff_cfg.locale,
+                granularity=eff_cfg.granularity,
+            )
+            _redirect_child_fds(eff_cfg.run_dir)
+            os.environ["PYTHONHASHSEED"] = str(python_hash_seed(eff_cfg.seed))
+            _orig.orig_random_inst.seed(eff_cfg.seed)
+
+            project_root = (eff_cfg.project_root or resolved_root).resolve()
+            if str(project_root) not in sys.path:
+                sys.path.insert(0, str(project_root))
+            target_fn, include_paths = _build_target_callable(eff_cfg, project_root)
+
+            run_mode = eff_cfg.mode
+            if run_mode in ("fork", "replay") and eff_cfg.parent_schedule_path is None:
+                run_mode = "run"
+
+            def _on_checkpoint(step: int, sched: RewindScheduler) -> None:
+                nonlocal is_probe_child, active_probe_cfg, mid_exec_frozen, mid_exec_succeeded
+                if not sched.can_fork_mid_execution():
+                    return
+                sched.schedule_writer.flush()
+                sched.event_writer.flush()
+                sys.stdout.flush()
+                sys.stderr.flush()
+                if hasattr(gc, "freeze"):
+                    gc.collect()
+                    gc.freeze()
+                    mid_exec_frozen = True
+
+                base_sched_path = sched.schedule_writer.path
+                base_sched_bytes = base_sched_path.read_bytes() if base_sched_path.is_file() else b""
+                base_events_path = sched.event_writer.path
+                base_events_bytes = base_events_path.read_bytes() if base_events_path.is_file() else b""
+
+                for p_cfg in probe_configs:
+                    _orig.orig_os_makedirs(p_cfg.run_dir, exist_ok=True)
+                    p_pid = os.fork()
+                    if p_pid == 0:
+                        is_probe_child = True
+                        active_probe_cfg = p_cfg
+                        try:
+                            os.close(w_fd)
+                        except OSError:
+                            pass
+                        _redirect_child_fds(p_cfg.run_dir)
+                        os.environ["PYTHONHASHSEED"] = str(python_hash_seed(p_cfg.seed))
+
+                        # Rebind schedule & event writers to probe child's own run_dir
+                        new_sched_path = p_cfg.run_dir / "schedule.bin"
+                        new_sched_path.write_bytes(base_sched_bytes)
+                        try:
+                            sched.schedule_writer._fp.close()
+                        except Exception:
+                            pass
+                        sched.schedule_writer.path = new_sched_path
+                        sched.schedule_writer._fp = _orig.orig_builtins_open(new_sched_path, "ab")
+
+                        new_events_path = p_cfg.run_dir / "events.jsonl"
+                        new_events_path.write_bytes(base_events_bytes)
+                        try:
+                            if sched.event_writer._fp is not None and not sched.event_writer._fp.closed:
+                                sched.event_writer._fp.close()
+                        except Exception:
+                            pass
+                        sched.event_writer.path = new_events_path
+                        sched.event_writer.defer_write = False
+                        sched.event_writer._fp = _orig.orig_builtins_open(
+                            new_events_path, "a", encoding="utf-8", newline="\n"
+                        )
+
+                        session.run_dir = p_cfg.run_dir
+                        session.seed = p_cfg.seed
+                        session.forced_step = p_cfg.forced_step
+                        session.forced_tid = p_cfg.forced_tid
+                        session.probe_outcome_path = p_cfg.probe_outcome_path
+                        session.probe_outcome_slot = p_cfg.probe_outcome_slot
+                        with _runtime._ACTIVE_SESSION_LOCK:
+                            if session not in _runtime._ACTIVE_SESSION_STACK:
+                                _runtime._ACTIVE_SESSION_STACK.append(session)
+
+                        sched.reseed_after_fork(
+                            p_cfg.seed,
+                            forced_step=p_cfg.forced_step,
+                            forced_tid=p_cfg.forced_tid,
+                        )
+                        if p_cfg.unmanaged_block_ms > 0:
+                            sched.unmanaged_block_ms = p_cfg.unmanaged_block_ms
+                            sched._watchdog_stop = _orig.orig_Event()
+                            sched._watchdog_done = _orig.orig_Event()
+                            sched._watchdog_started = True
+                            _orig.orig_start_new_thread(sched._watchdog_loop, ())
+                        return
+
+                    p_wait_status = -1
+                    while True:
+                        try:
+                            _, p_wait_status = os.waitpid(p_pid, 0)
+                            break
+                        except InterruptedError:
+                            continue
+                    p_res = _read_or_write_crash_result(
+                        p_cfg,
+                        f"Mid-exec forked probe pid={p_pid} exited (wait_status={p_wait_status}) without result",
+                    )
+                    mid_exec_results.append(_build_run_response("fork", p_cfg, p_pid, p_res))
+
+                mid_exec_succeeded = True
+                raise RewindAbortError()
+
+            session = RewindSession(
+                run_dir=eff_cfg.run_dir,
+                mode=run_mode,
+                strategy=eff_cfg.strategy,
+                seed=eff_cfg.seed,
+                depth=eff_cfg.depth,
+                max_steps=eff_cfg.max_steps,
+                timeout_virtual_ns=eff_cfg.timeout_virtual_ns,
+                preempt_on=eff_cfg.preempt_on,
+                include_paths=include_paths,
+                project_root=project_root,
+                fork_from_step=eff_cfg.fork_from_step if run_mode == "fork" else None,
+                parent_schedule_path=eff_cfg.parent_schedule_path if run_mode in ("fork", "replay") else None,
+                unmanaged_block_ms=0,
+                exit_on_hang=True,
+                suppress_exceptions=True,
+                detect_external_io=eff_cfg.detect_external_io,
+                fail_on_external_io=eff_cfg.fail_on_external_io,
+                fault_inject=eff_cfg.fault_inject,
+                virtual_cpus=eff_cfg.virtual_cpus,
+                timezone=eff_cfg.timezone,
+                locale=eff_cfg.locale,
+                granularity=eff_cfg.granularity,
+                clock_chaos=eff_cfg.clock_chaos,
+                clock_epoch_preset=eff_cfg.clock_epoch_preset,
+                listdir_shuffle=eff_cfg.listdir_shuffle,
+                hermetic_fs=eff_cfg.hermetic_fs,
+                fail_on_unhermetic_fs=eff_cfg.fail_on_unhermetic_fs,
+                gc_chaos=eff_cfg.gc_chaos,
+                test_order_seed=eff_cfg.test_order_seed,
+                check_state_leak=eff_cfg.check_state_leak,
+                detect_subprocess=eff_cfg.detect_subprocess,
+                detect_lock_cycles=eff_cfg.detect_lock_cycles,
+                detect_races=eff_cfg.detect_races,
+                check_resource_leaks=eff_cfg.check_resource_leaks,
+                cancel_chaos=eff_cfg.cancel_chaos,
+                seed_entropy=eff_cfg.seed_entropy,
+                pct_horizon=eff_cfg.pct_horizon,
+                conflict_sites=eff_cfg.conflict_sites,
+                spurious_wakeups=eff_cfg.spurious_wakeups,
+                stale_reads=eff_cfg.stale_reads,
+                timeout_chaos=eff_cfg.timeout_chaos,
+                interrupt_chaos=eff_cfg.interrupt_chaos,
+                collection_shuffle=eff_cfg.collection_shuffle,
+                check_static_mutation=eff_cfg.check_static_mutation,
+                detect_port_leaks=eff_cfg.detect_port_leaks,
+                detect_check_then_act=eff_cfg.detect_check_then_act,
+                detect_fragile_asserts=eff_cfg.detect_fragile_asserts,
+                detect_temp_collisions=eff_cfg.detect_temp_collisions,
+                first_concurrent_step=eff_cfg.first_concurrent_step,
+                last_concurrent_step=eff_cfg.last_concurrent_step,
+                record_manifest=eff_cfg.record_manifest,
+                step_cost_ns=eff_cfg.step_cost_ns,
+                sleep_jitter_pct=eff_cfg.sleep_jitter_pct,
+                fail_on_unmanaged=eff_cfg.fail_on_unmanaged,
+                unmanaged_policy=eff_cfg.unmanaged_policy,
+                forced_step=eff_cfg.forced_step,
+                forced_tid=eff_cfg.forced_tid,
+                record_branch_points=eff_cfg.record_branch_points,
+                parent_events_path=eff_cfg.parent_events_path,
+                pass_fast=eff_cfg.pass_fast,
+                debug=eff_cfg.debug,
+                turbo_prefix_until_step=eff_cfg.turbo_prefix_until_step,
+                snapshot_keypoint_step=eff_cfg.snapshot_keypoint_step,
+                snapshot_control_pipe=eff_cfg.snapshot_control_pipe,
+                test_id=eff_cfg.target,
+                target_name=eff_cfg.target,
+                track_target_reached=True,
+                target_bci_set=eff_cfg.target_bci_set,
+                use_stacklets=eff_cfg.use_stacklets,
+                checkpoint_step=checkpoint_step,
+                checkpoint_callback=_on_checkpoint,
+            )
+            res = session.run(target_fn, write_result=False)
+            if is_probe_child and active_probe_cfg is not None:
+                write_worker_result(active_probe_cfg.run_dir / ".worker_result.json", res)
+                if active_probe_cfg.probe_outcome_path is not None:
+                    write_probe_outcome(
+                        active_probe_cfg.probe_outcome_path,
+                        ProbeOutcome.from_worker_result(res, has_json_fallback=True),
+                        slot_index=active_probe_cfg.probe_outcome_slot,
+                    )
+                exit_code = res.exit_code
+            else:
+                msg = json.dumps(
+                    {
+                        "usedMidExecFork": mid_exec_succeeded,
+                        "frozenGc": mid_exec_frozen,
+                        "probes": mid_exec_results,
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                _orig.orig_os_makedirs(eff_cfg.run_dir, exist_ok=True)
+                os.write(w_fd, msg)
+                exit_code = 0
+        except BaseException as exc:
+            if is_probe_child and active_probe_cfg is not None:
+                try:
+                    _read_or_write_crash_result(active_probe_cfg, f"Probe child error: {exc}")
+                except BaseException:
                     pass
-            continue
-        chunk = _orig.orig_os_read(fd, 65536)
-        lines = chunk.split(b"\n")
-        pending.extend(lines[0])
-        if len(lines) > 1 or not chunk:
-            yield pending.decode("utf-8")
-            pending.clear()
-            for line in lines[1:-1]:
-                yield line.decode("utf-8")
-            pending.extend(lines[-1])
-        if not chunk:
-            return
+            else:
+                try:
+                    os.write(
+                        w_fd,
+                        json.dumps({"usedMidExecFork": False, "frozenGc": False, "probes": []}).encode("utf-8"),
+                    )
+                except BaseException:
+                    pass
+            exit_code = 1
+        finally:
+            try:
+                terminate_tracked_child_processes()
+            except BaseException:
+                pass
+            if not is_probe_child:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except BaseException:
+                pass
+            os._exit(exit_code)
+
+    os.close(w_fd)
+    if was_patched:
+        install_patches()
+
+    chunks: list[bytes] = []
+    try:
+        while True:
+            try:
+                data = _orig.orig_os_read(r_fd, 65536)
+            except InterruptedError:
+                continue
+            if not data:
+                break
+            chunks.append(data)
+    finally:
+        try:
+            os.close(r_fd)
+        except OSError:
+            pass
+        while True:
+            try:
+                os.waitpid(pid, 0)
+                break
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                break
+
+    raw_payload = b"".join(chunks)
+    if not raw_payload:
+        return False, False, []
+    try:
+        parsed = json.loads(raw_payload.decode("utf-8"))
+        return (
+            bool(parsed.get("usedMidExecFork", False)),
+            bool(parsed.get("frozenGc", False)),
+            list(parsed.get("probes", [])),
+        )
+    except Exception:
+        return False, False, []
+
+
+def _execute_fork_at_step(
+    raw: dict[str, Any],
+    resolved_root: Path,
+    out_stream: TextIO,
+    *,
+    allow_fork: bool = True,
+) -> dict[str, Any]:
+    """Handle `fork_at_step` checkpoint ladder RPC."""
+    cfg_path, base_cfg, extra_env = _parse_run_request(raw)
+    raw_ckpt = raw.get("checkpointStep", 0)
+    if isinstance(raw_ckpt, str) and raw_ckpt.strip().upper() == "TARGET_START":
+        checkpoint_step = 0
+    elif raw_ckpt is None or (isinstance(raw_ckpt, str) and not raw_ckpt.strip()):
+        checkpoint_step = 0
+    elif isinstance(raw_ckpt, bool):
+        raise ValueError("checkpointStep must be >= 0")
+    else:
+        checkpoint_step = int(raw_ckpt)
+        if checkpoint_step < 0:
+            raise ValueError("checkpointStep must be >= 0")
+
+    raw_probes = raw.get("probes")
+    if raw_probes is None:
+        raw_probes = []
+    if not isinstance(raw_probes, list):
+        raise ValueError("probes must be a list of probe objects")
+    if not raw_probes:
+        single_slot = raw.get(
+            "probeOutcomeSlot",
+            raw.get("probe_outcome_slot", raw.get("slotIndex", raw.get("slot_index", base_cfg.probe_outcome_slot))),
+        )
+        raw_probes = [
+            {
+                "seed": base_cfg.seed,
+                "runId": base_cfg.run_id,
+                "runDir": str(base_cfg.run_dir),
+                "forcedStep": base_cfg.forced_step,
+                "forcedTid": base_cfg.forced_tid,
+                "strategy": base_cfg.strategy,
+                "probeOutcomeSlot": single_slot,
+            }
+        ]
+
+    raw_po_path = raw.get("probeOutcomePath")
+    top_probe_outcome_path = (
+        Path(str(raw_po_path).strip())
+        if raw_po_path is not None and str(raw_po_path).strip()
+        else base_cfg.probe_outcome_path
+    )
+    probe_configs = [
+        _build_probe_config(base_cfg, p, idx, top_probe_outcome_path)
+        for idx, p in enumerate(raw_probes)
+    ]
+
+    if checkpoint_step == 0 and _can_fork(allow_fork=allow_fork):
+        frozen_gc = False
+        if hasattr(gc, "freeze"):
+            gc.collect()
+            gc.freeze()
+            frozen_gc = True
+        results = [_execute_forked(p_cfg, extra_env, out_stream) for p_cfg in probe_configs]
+        return {
+            "ok": True,
+            "type": "fork_at_step",
+            "checkpointStep": 0,
+            "usedMidExecFork": False,
+            "frozenGc": frozen_gc,
+            "probes": results,
+        }
+
+    if checkpoint_step > 0 and _can_fork(allow_fork=allow_fork):
+        used_mid, frozen_gc, results = _execute_checkpoint_mid_exec(
+            base_cfg,
+            probe_configs,
+            checkpoint_step,
+            extra_env,
+            resolved_root,
+            out_stream,
+            cfg_path=cfg_path,
+        )
+        if used_mid:
+            return {
+                "ok": True,
+                "type": "fork_at_step",
+                "checkpointStep": checkpoint_step,
+                "usedMidExecFork": True,
+                "frozenGc": frozen_gc,
+                "probes": results,
+            }
+
+    # Fallback: per-probe execution with fork_from_step = checkpoint_step & turbo_prefix_until_step = checkpoint_step
+    fallback_sched: Path | None = None
+    fallback_events: Path | None = None
+    if base_cfg.parent_schedule_path and Path(base_cfg.parent_schedule_path).is_file():
+        fallback_sched = Path(base_cfg.parent_schedule_path)
+        if base_cfg.parent_events_path and Path(base_cfg.parent_events_path).is_file():
+            fallback_events = Path(base_cfg.parent_events_path)
+    elif (base_cfg.run_dir / "schedule.bin").is_file():
+        fallback_sched = base_cfg.run_dir / "schedule.bin"
+        if (base_cfg.run_dir / "events.jsonl").is_file():
+            fallback_events = base_cfg.run_dir / "events.jsonl"
+    elif checkpoint_step > 0:
+        _run_probe_fallback(
+            base_cfg,
+            extra_env,
+            resolved_root,
+            out_stream,
+            allow_fork=allow_fork,
+            base_cfg_path=cfg_path,
+        )
+        if (base_cfg.run_dir / "schedule.bin").is_file():
+            fallback_sched = base_cfg.run_dir / "schedule.bin"
+            if (base_cfg.run_dir / "events.jsonl").is_file():
+                fallback_events = base_cfg.run_dir / "events.jsonl"
+
+    fallback_results: list[dict[str, Any]] = []
+    for p_cfg in probe_configs:
+        same_sched = (
+            fallback_sched is not None
+            and (p_cfg.run_dir / "schedule.bin").resolve() == fallback_sched.resolve()
+        )
+        if checkpoint_step > 0 and fallback_sched is not None and not same_sched:
+            eff_p_cfg = replace(
+                p_cfg,
+                mode="fork",
+                fork_from_step=checkpoint_step,
+                turbo_prefix_until_step=checkpoint_step,
+                parent_schedule_path=fallback_sched,
+                parent_events_path=fallback_events or p_cfg.parent_events_path,
+            )
+        else:
+            eff_p_cfg = p_cfg
+        fallback_results.append(
+            _run_probe_fallback(
+                eff_p_cfg,
+                extra_env,
+                resolved_root,
+                out_stream,
+                allow_fork=allow_fork,
+                base_cfg_path=cfg_path,
+            )
+        )
+
+    return {
+        "ok": True,
+        "type": "fork_at_step",
+        "checkpointStep": checkpoint_step,
+        "usedMidExecFork": False,
+        "frozenGc": False,
+        "probes": fallback_results,
+    }
 
 
 def serve(
@@ -554,6 +1338,21 @@ def serve(
             if req_type == "shutdown":
                 _write_json_line(out_stream, {"ok": True, "type": "shutdown"})
                 return 0
+
+            if req_type == "fork_at_step":
+                try:
+                    resp = _execute_fork_at_step(raw, resolved_root, out_stream, allow_fork=allow_fork)
+                except HarnessConfigError as exc:
+                    run_dir = _extract_run_dir_from_request(raw)
+                    if run_dir is not None:
+                        _write_harness_error_result(run_dir, str(exc))
+                    _write_json_line(out_stream, {"ok": False, "error": str(exc)})
+                    continue
+                except Exception as exc:
+                    _write_json_line(out_stream, {"ok": False, "error": str(exc)})
+                    continue
+                _write_json_line(out_stream, resp)
+                continue
 
             if req_type not in (None, "run"):
                 _write_json_line(out_stream, {"ok": False, "error": f"Unknown request type: {req_type!r}"})

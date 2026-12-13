@@ -1,0 +1,2808 @@
+//! Incremental vs. clean compilation ABI and bytecode verifier across Java, Kotlin, and Scala.
+//!
+//! Parses `.class` files directly according to the JVMS specification and canonicalizes constant
+//! pool references, class attributes, fields, methods, `@kotlin.Metadata`, and bytecode streams
+//! into index-independent fingerprints so constant-pool permutations and debug line-table edits
+//! produce zero false positives while real incremental-compilation staleness is pinpointed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use walkdir::{DirEntry, WalkDir};
+
+use crate::verify_cache::{
+    copy_project_for_build, run_gradlew_command, GradleInvocation, GradleInvocationOutput,
+    TempDirGuard,
+};
+
+const CLASS_FILE_MAGIC: u32 = 0xCAFE_BABE;
+const MAX_CP_RESOLVE_DEPTH: usize = 24;
+const MAX_ANNOTATION_DEPTH: usize = 32;
+const DEFAULT_MAX_FINDINGS: usize = 128;
+
+// ---------------------------------------------------------------------------
+// Public Data Structures
+// ---------------------------------------------------------------------------
+
+/// Canonicalized representation of a JVM class field, independent of constant pool ordering.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanonicalField {
+    pub name: String,
+    pub descriptor: String,
+    pub access_flags: u16,
+    pub signature: Option<String>,
+    pub constant_value: Option<String>,
+}
+
+/// Canonicalized representation of a JVM class method, independent of constant pool ordering.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanonicalMethod {
+    pub name: String,
+    pub descriptor: String,
+    pub access_flags: u16,
+    pub signature: Option<String>,
+    pub exceptions: Vec<String>,
+    pub canonical_code_sha256: Option<String>,
+}
+
+/// Index-independent ABI and bytecode fingerprint for a compiled `.class` file.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassAbiFingerprint {
+    pub class_name: String,
+    pub major_version: u16,
+    pub minor_version: u16,
+    pub access_flags: u16,
+    pub super_class: Option<String>,
+    pub interfaces: Vec<String>,
+    pub signature: Option<String>,
+    pub permitted_subclasses: Vec<String>,
+    pub record_components: Vec<String>,
+    pub has_kotlin_metadata: bool,
+    pub kotlin_metadata_sha256: Option<String>,
+    pub fields: Vec<CanonicalField>,
+    pub methods: Vec<CanonicalMethod>,
+    pub abi_sha256: String,
+    pub bytecode_sha256: String,
+    pub raw_sha256: String,
+}
+
+/// Classification of an incremental vs. clean compilation discrepancy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IcDiscrepancyKind {
+    MissingInIncremental,
+    StaleExtraInIncremental,
+    AbiMismatch,
+    ConstantValueDrift,
+    InlineOrBytecodeDrift,
+    KotlinMetadataDrift,
+    ClassParseError,
+}
+
+/// Detailed finding for a single `.class` file that diverged between incremental and clean builds.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IcDiscrepancy {
+    pub relative_class_path: String,
+    pub class_name: String,
+    pub language_hint: String,
+    pub kind: IcDiscrepancyKind,
+    pub details: Vec<String>,
+    pub incremental_abi_sha256: Option<String>,
+    pub clean_abi_sha256: Option<String>,
+    pub incremental_bytecode_sha256: Option<String>,
+    pub clean_bytecode_sha256: Option<String>,
+    pub remediation: String,
+}
+
+/// Aggregated comparison statistics and findings across two compiled class trees.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IcComparisonSummary {
+    pub classes_compared: usize,
+    pub exact_raw_matches: usize,
+    pub cp_reordered_identical_count: usize,
+    pub findings: Vec<IcDiscrepancy>,
+    pub truncated: bool,
+}
+
+/// Configuration for the 2-run incremental vs. clean compilation verifier.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyIcConfig {
+    pub project_dir: PathBuf,
+    #[serde(default = "default_verify_ic_tasks")]
+    pub tasks: Vec<String>,
+    #[serde(default)]
+    pub gradle_args: Vec<String>,
+    #[serde(default)]
+    pub class_dirs: Vec<PathBuf>,
+    #[serde(default = "default_max_findings")]
+    pub max_findings: usize,
+}
+
+fn default_verify_ic_tasks() -> Vec<String> {
+    vec!["classes".to_string(), "testClasses".to_string()]
+}
+
+const fn default_max_findings() -> usize {
+    DEFAULT_MAX_FINDINGS
+}
+
+impl Default for VerifyIcConfig {
+    fn default() -> Self {
+        Self {
+            project_dir: PathBuf::from("."),
+            tasks: default_verify_ic_tasks(),
+            gradle_args: Vec::new(),
+            class_dirs: Vec::new(),
+            max_findings: DEFAULT_MAX_FINDINGS,
+        }
+    }
+}
+
+/// Result of verifying incremental compilation outputs against a clean `--rerun-tasks` build.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyIcReport {
+    pub clean_matches_incremental: bool,
+    pub incremental_exit_code: i32,
+    pub clean_exit_code: i32,
+    pub class_dirs_inspected: Vec<String>,
+    pub classes_compared: usize,
+    pub exact_raw_matches: usize,
+    pub cp_reordered_identical_count: usize,
+    pub findings: Vec<IcDiscrepancy>,
+    pub truncated: bool,
+    pub remediations: Vec<String>,
+    pub summary: String,
+}
+
+// ---------------------------------------------------------------------------
+// JVMS Byte Reader & MUTF-8 Decoder
+// ---------------------------------------------------------------------------
+
+struct ClassCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ClassCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        if self.pos >= self.data.len() {
+            bail!("unexpected EOF reading u8 at offset {}", self.pos);
+        }
+        let b = self.data[self.pos];
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_u16(&mut self) -> Result<u16> {
+        let bytes = self.read_bytes(2)?;
+        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        let bytes = self.read_bytes(4)?;
+        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn read_i32(&mut self) -> Result<i32> {
+        let bytes = self.read_bytes(4)?;
+        Ok(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn read_i64(&mut self) -> Result<i64> {
+        let bytes = self.read_bytes(8)?;
+        Ok(i64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        let bytes = self.read_bytes(8)?;
+        Ok(u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("integer overflow advancing cursor by {len}"))?;
+        if end > self.data.len() {
+            bail!(
+                "unexpected EOF: wanted {} bytes at offset {}, only {} remaining",
+                len,
+                self.pos,
+                self.remaining()
+            );
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn skip(&mut self, len: usize) -> Result<()> {
+        let _ = self.read_bytes(len)?;
+        Ok(())
+    }
+}
+
+/// Decode JVMS Modified UTF-8 (handles `0xC0 0x80` NUL and supplementary UTF-16 surrogate pairs).
+fn decode_mutf8(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            out.push(b0 as char);
+            i += 1;
+        } else if (b0 & 0xE0) == 0xC0 {
+            if i + 1 < bytes.len() && (bytes[i + 1] & 0xC0) == 0x80 {
+                let code = (((b0 & 0x1F) as u32) << 6) | ((bytes[i + 1] & 0x3F) as u32);
+                out.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+                i += 2;
+            } else {
+                out.push(char::REPLACEMENT_CHARACTER);
+                i += 1;
+            }
+        } else if (b0 & 0xF0) == 0xE0 {
+            if i + 2 < bytes.len()
+                && (bytes[i + 1] & 0xC0) == 0x80
+                && (bytes[i + 2] & 0xC0) == 0x80
+            {
+                let unit = (((b0 & 0x0F) as u16) << 12)
+                    | (((bytes[i + 1] & 0x3F) as u16) << 6)
+                    | ((bytes[i + 2] & 0x3F) as u16);
+                // Check for a 6-byte supplementary surrogate pair.
+                if (0xD800..=0xDBFF).contains(&unit)
+                    && i + 5 < bytes.len()
+                    && (bytes[i + 3] & 0xF0) == 0xE0
+                    && (bytes[i + 4] & 0xC0) == 0x80
+                    && (bytes[i + 5] & 0xC0) == 0x80
+                {
+                    let lo = (((bytes[i + 3] & 0x0F) as u16) << 12)
+                        | (((bytes[i + 4] & 0x3F) as u16) << 6)
+                        | ((bytes[i + 5] & 0x3F) as u16);
+                    if (0xDC00..=0xDFFF).contains(&lo) {
+                        let cp = 0x10000 + ((((unit as u32) - 0xD800) << 10) | ((lo as u32) - 0xDC00));
+                        out.push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
+                        i += 6;
+                        continue;
+                    }
+                }
+                out.push(char::from_u32(unit as u32).unwrap_or(char::REPLACEMENT_CHARACTER));
+                i += 3;
+            } else {
+                out.push(char::REPLACEMENT_CHARACTER);
+                i += 1;
+            }
+        } else {
+            out.push(char::REPLACEMENT_CHARACTER);
+            i += 1;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JVMS Constant Pool & Resolution
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum CpEntry {
+    Utf8(String),
+    Integer(i32),
+    Float(u32),
+    Long(i64),
+    Double(u64),
+    Class(u16),
+    StringRef(u16),
+    Fieldref(u16, u16),
+    Methodref(u16, u16),
+    InterfaceMethodref(u16, u16),
+    NameAndType(u16, u16),
+    MethodHandle(u8, u16),
+    MethodType(u16),
+    Dynamic(u16, u16),
+    InvokeDynamic(u16, u16),
+    Module(u16),
+    Package(u16),
+}
+
+struct ConstantPool {
+    entries: Vec<Option<CpEntry>>,
+}
+
+impl ConstantPool {
+    fn parse(cursor: &mut ClassCursor<'_>) -> Result<Self> {
+        let count = cursor.read_u16()? as usize;
+        if count == 0 {
+            bail!("constant_pool_count cannot be 0");
+        }
+        let mut entries = vec![None; count];
+        let mut idx = 1usize;
+        while idx < count {
+            let tag = cursor.read_u8()?;
+            let entry = match tag {
+                1 => {
+                    let len = cursor.read_u16()? as usize;
+                    let bytes = cursor.read_bytes(len)?;
+                    CpEntry::Utf8(decode_mutf8(bytes))
+                }
+                3 => CpEntry::Integer(cursor.read_i32()?),
+                4 => CpEntry::Float(cursor.read_u32()?),
+                5 => CpEntry::Long(cursor.read_i64()?),
+                6 => CpEntry::Double(cursor.read_u64()?),
+                7 => CpEntry::Class(cursor.read_u16()?),
+                8 => CpEntry::StringRef(cursor.read_u16()?),
+                9 => CpEntry::Fieldref(cursor.read_u16()?, cursor.read_u16()?),
+                10 => CpEntry::Methodref(cursor.read_u16()?, cursor.read_u16()?),
+                11 => CpEntry::InterfaceMethodref(cursor.read_u16()?, cursor.read_u16()?),
+                12 => CpEntry::NameAndType(cursor.read_u16()?, cursor.read_u16()?),
+                15 => CpEntry::MethodHandle(cursor.read_u8()?, cursor.read_u16()?),
+                16 => CpEntry::MethodType(cursor.read_u16()?),
+                17 => CpEntry::Dynamic(cursor.read_u16()?, cursor.read_u16()?),
+                18 => CpEntry::InvokeDynamic(cursor.read_u16()?, cursor.read_u16()?),
+                19 => CpEntry::Module(cursor.read_u16()?),
+                20 => CpEntry::Package(cursor.read_u16()?),
+                other => bail!("unsupported constant pool tag {other} at CP index {idx}"),
+            };
+            let is_wide = matches!(entry, CpEntry::Long(_) | CpEntry::Double(_));
+            entries[idx] = Some(entry);
+            if is_wide {
+                if idx + 1 >= count {
+                    bail!("wide constant pool entry at index {idx} overflows constant_pool_count {count}");
+                }
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+        }
+        Ok(Self { entries })
+    }
+
+    fn get(&self, index: u16) -> Result<&CpEntry> {
+        if index == 0 {
+            bail!("invalid constant pool index 0");
+        }
+        self.entries
+            .get(index as usize)
+            .and_then(|opt| opt.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("constant pool index #{index} is empty or out of bounds"))
+    }
+
+    fn resolve_utf8(&self, index: u16) -> Result<&str> {
+        match self.get(index)? {
+            CpEntry::Utf8(s) => Ok(s.as_str()),
+            other => bail!("expected CONSTANT_Utf8 at #{index}, found {other:?}"),
+        }
+    }
+
+    fn resolve_class_name(&self, index: u16) -> Result<String> {
+        match self.get(index)? {
+            CpEntry::Class(name_idx) => Ok(self.resolve_utf8(*name_idx)?.to_string()),
+            other => bail!("expected CONSTANT_Class at #{index}, found {other:?}"),
+        }
+    }
+
+    fn resolve_name_and_type(&self, index: u16) -> Result<(String, String)> {
+        match self.get(index)? {
+            CpEntry::NameAndType(name_idx, desc_idx) => Ok((
+                self.resolve_utf8(*name_idx)?.to_string(),
+                self.resolve_utf8(*desc_idx)?.to_string(),
+            )),
+            other => bail!("expected CONSTANT_NameAndType at #{index}, found {other:?}"),
+        }
+    }
+
+    fn resolve_canonical(&self, index: u16, bootstrap_methods: Option<&[String]>) -> Result<String> {
+        self.resolve_canonical_depth(index, bootstrap_methods, 0)
+    }
+
+    fn resolve_canonical_depth(
+        &self,
+        index: u16,
+        bootstrap_methods: Option<&[String]>,
+        depth: usize,
+    ) -> Result<String> {
+        if depth > MAX_CP_RESOLVE_DEPTH {
+            bail!("constant pool resolution exceeded max depth at #{index}");
+        }
+        match self.get(index)? {
+            CpEntry::Utf8(s) => Ok(format!("Utf8:{s:?}")),
+            CpEntry::Integer(v) => Ok(format!("Int:{v}")),
+            CpEntry::Float(bits) => Ok(format!("Float:{:?}(0x{bits:08x})", f32::from_bits(*bits))),
+            CpEntry::Long(v) => Ok(format!("Long:{v}")),
+            CpEntry::Double(bits) => {
+                Ok(format!("Double:{:?}(0x{bits:016x})", f64::from_bits(*bits)))
+            }
+            CpEntry::Class(name_idx) => {
+                let name = self.resolve_utf8(*name_idx)?;
+                Ok(format!("Class:{name}"))
+            }
+            CpEntry::StringRef(str_idx) => {
+                let s = self.resolve_utf8(*str_idx)?;
+                Ok(format!("Str:{s:?}"))
+            }
+            CpEntry::Fieldref(class_idx, nat_idx) => {
+                let cls = self.resolve_class_name(*class_idx)?;
+                let (name, desc) = self.resolve_name_and_type(*nat_idx)?;
+                Ok(format!("Fieldref:{cls}.{name}:{desc}"))
+            }
+            CpEntry::Methodref(class_idx, nat_idx) => {
+                let cls = self.resolve_class_name(*class_idx)?;
+                let (name, desc) = self.resolve_name_and_type(*nat_idx)?;
+                Ok(format!("Methodref:{cls}.{name}:{desc}"))
+            }
+            CpEntry::InterfaceMethodref(class_idx, nat_idx) => {
+                let cls = self.resolve_class_name(*class_idx)?;
+                let (name, desc) = self.resolve_name_and_type(*nat_idx)?;
+                Ok(format!("InterfaceMethodref:{cls}.{name}:{desc}"))
+            }
+            CpEntry::NameAndType(name_idx, desc_idx) => {
+                let name = self.resolve_utf8(*name_idx)?;
+                let desc = self.resolve_utf8(*desc_idx)?;
+                Ok(format!("NameAndType:{name}:{desc}"))
+            }
+            CpEntry::MethodHandle(kind, ref_idx) => {
+                let target =
+                    self.resolve_canonical_depth(*ref_idx, bootstrap_methods, depth + 1)?;
+                Ok(format!("MethodHandle:{kind}:{target}"))
+            }
+            CpEntry::MethodType(desc_idx) => {
+                let desc = self.resolve_utf8(*desc_idx)?;
+                Ok(format!("MethodType:{desc}"))
+            }
+            CpEntry::Dynamic(bsm_idx, nat_idx) => {
+                let (name, desc) = self.resolve_name_and_type(*nat_idx)?;
+                let bsm_tag = format_bsm_tag(*bsm_idx, bootstrap_methods);
+                Ok(format!("Dynamic:{bsm_tag}:{name}:{desc}"))
+            }
+            CpEntry::InvokeDynamic(bsm_idx, nat_idx) => {
+                let (name, desc) = self.resolve_name_and_type(*nat_idx)?;
+                let bsm_tag = format_bsm_tag(*bsm_idx, bootstrap_methods);
+                Ok(format!("InvokeDynamic:{bsm_tag}:{name}:{desc}"))
+            }
+            CpEntry::Module(name_idx) => {
+                let name = self.resolve_utf8(*name_idx)?;
+                Ok(format!("Module:{name}"))
+            }
+            CpEntry::Package(name_idx) => {
+                let name = self.resolve_utf8(*name_idx)?;
+                Ok(format!("Package:{name}"))
+            }
+        }
+    }
+}
+
+fn format_bsm_tag(bsm_idx: u16, bootstrap_methods: Option<&[String]>) -> String {
+    if let Some(bsms) = bootstrap_methods {
+        if let Some(resolved) = bsms.get(bsm_idx as usize) {
+            return format!("[{resolved}]");
+        }
+    }
+    format!("#{bsm_idx}")
+}
+
+// ---------------------------------------------------------------------------
+// JVMS Attributes, Annotations, and Bytecode Canonicalizer
+// ---------------------------------------------------------------------------
+
+struct RawCodeAttr {
+    max_stack: u16,
+    max_locals: u16,
+    code: Vec<u8>,
+    exception_table: Vec<RawExceptionHandler>,
+}
+
+struct RawExceptionHandler {
+    start_pc: u16,
+    end_pc: u16,
+    handler_pc: u16,
+    catch_type_idx: u16,
+}
+
+struct RawMethod {
+    access_flags: u16,
+    name: String,
+    descriptor: String,
+    signature: Option<String>,
+    exceptions: Vec<String>,
+    raw_code: Option<RawCodeAttr>,
+}
+
+struct RawBootstrapMethod {
+    method_handle_idx: u16,
+    arg_indices: Vec<u16>,
+}
+
+#[derive(Default)]
+struct ClassAttributes {
+    signature: Option<String>,
+    permitted_subclasses: Vec<String>,
+    record_components: Vec<String>,
+    nest_host: Option<String>,
+    nest_members: Vec<String>,
+    inner_classes: Vec<(String, String, String, u16)>,
+    visible_annotations: Vec<String>,
+    invisible_annotations: Vec<String>,
+    kotlin_metadata_pairs: Option<Vec<(String, String)>>,
+    has_scala_sig: bool,
+    raw_bootstrap_methods: Vec<RawBootstrapMethod>,
+}
+
+fn feed_str(hasher: &mut Sha256, s: &str) {
+    hasher.update((s.len() as u32).to_be_bytes());
+    hasher.update(s.as_bytes());
+}
+
+fn feed_opt_str(hasher: &mut Sha256, s: Option<&str>) {
+    match s {
+        Some(val) => {
+            hasher.update([1]);
+            feed_str(hasher, val);
+        }
+        None => hasher.update([0]),
+    }
+}
+
+fn feed_str_slice(hasher: &mut Sha256, items: &[String]) {
+    hasher.update((items.len() as u32).to_be_bytes());
+    for item in items {
+        feed_str(hasher, item);
+    }
+}
+
+fn format_sha256(hasher: Sha256) -> String {
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+fn parse_element_value(
+    cursor: &mut ClassCursor<'_>,
+    cp: &ConstantPool,
+    depth: usize,
+) -> Result<String> {
+    if depth > MAX_ANNOTATION_DEPTH {
+        bail!("annotation element_value nesting exceeded {MAX_ANNOTATION_DEPTH}");
+    }
+    let tag = cursor.read_u8()? as char;
+    match tag {
+        'B' | 'C' | 'D' | 'F' | 'I' | 'J' | 'S' | 'Z' | 's' => {
+            let idx = cursor.read_u16()?;
+            let resolved = cp.resolve_canonical(idx, None)?;
+            Ok(format!("{tag}:{resolved}"))
+        }
+        'e' => {
+            let type_idx = cursor.read_u16()?;
+            let const_idx = cursor.read_u16()?;
+            let type_name = cp.resolve_utf8(type_idx)?;
+            let const_name = cp.resolve_utf8(const_idx)?;
+            Ok(format!("e:{type_name}.{const_name}"))
+        }
+        'c' => {
+            let class_info_idx = cursor.read_u16()?;
+            let desc = cp.resolve_utf8(class_info_idx)?;
+            Ok(format!("c:{desc}"))
+        }
+        '@' => {
+            let (ann_type, pairs) = parse_annotation(cursor, cp, depth + 1)?;
+            let pair_strs: Vec<String> =
+                pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+            Ok(format!("@{ann_type}({})", pair_strs.join(",")))
+        }
+        '[' => {
+            let num_values = cursor.read_u16()? as usize;
+            let mut items = Vec::with_capacity(num_values);
+            for _ in 0..num_values {
+                items.push(parse_element_value(cursor, cp, depth + 1)?);
+            }
+            Ok(format!("[{}]", items.join(",")))
+        }
+        other => bail!("invalid JVMS annotation element_value tag '{other}'"),
+    }
+}
+
+fn parse_annotation(
+    cursor: &mut ClassCursor<'_>,
+    cp: &ConstantPool,
+    depth: usize,
+) -> Result<(String, Vec<(String, String)>)> {
+    if depth > MAX_ANNOTATION_DEPTH {
+        bail!("annotation nesting exceeded {MAX_ANNOTATION_DEPTH}");
+    }
+    let type_idx = cursor.read_u16()?;
+    let type_desc = cp.resolve_utf8(type_idx)?.to_string();
+    let num_pairs = cursor.read_u16()? as usize;
+    let mut pairs = Vec::with_capacity(num_pairs);
+    for _ in 0..num_pairs {
+        let name_idx = cursor.read_u16()?;
+        let name = cp.resolve_utf8(name_idx)?.to_string();
+        let value = parse_element_value(cursor, cp, depth + 1)?;
+        pairs.push((name, value));
+    }
+    pairs.sort();
+    Ok((type_desc, pairs))
+}
+
+fn parse_annotations_attr(
+    payload: &[u8],
+    cp: &ConstantPool,
+    out_types: &mut Vec<String>,
+    kotlin_metadata: &mut Option<Vec<(String, String)>>,
+) -> Result<()> {
+    let mut cursor = ClassCursor::new(payload);
+    let num_annotations = cursor.read_u16()? as usize;
+    for _ in 0..num_annotations {
+        let (type_desc, pairs) = parse_annotation(&mut cursor, cp, 0)?;
+        if type_desc == "Lkotlin/Metadata;" {
+            *kotlin_metadata = Some(pairs);
+        }
+        out_types.push(type_desc);
+    }
+    Ok(())
+}
+
+fn parse_raw_code_attr(payload: &[u8]) -> Result<RawCodeAttr> {
+    let mut cursor = ClassCursor::new(payload);
+    let max_stack = cursor.read_u16()?;
+    let max_locals = cursor.read_u16()?;
+    let code_len = cursor.read_u32()? as usize;
+    let code = cursor.read_bytes(code_len)?.to_vec();
+    let ex_len = cursor.read_u16()? as usize;
+    let mut exception_table = Vec::with_capacity(ex_len);
+    for _ in 0..ex_len {
+        exception_table.push(RawExceptionHandler {
+            start_pc: cursor.read_u16()?,
+            end_pc: cursor.read_u16()?,
+            handler_pc: cursor.read_u16()?,
+            catch_type_idx: cursor.read_u16()?,
+        });
+    }
+    // Code sub-attributes (LineNumberTable, LocalVariableTable, LocalVariableTypeTable,
+    // StackMapTable, etc.) are intentionally skipped so debug/line info causes zero false positives.
+    let attr_count = cursor.read_u16()? as usize;
+    for _ in 0..attr_count {
+        let _name_idx = cursor.read_u16()?;
+        let len = cursor.read_u32()? as usize;
+        cursor.skip(len)?;
+    }
+    Ok(RawCodeAttr {
+        max_stack,
+        max_locals,
+        code,
+        exception_table,
+    })
+}
+
+fn canonicalize_code(
+    raw: &RawCodeAttr,
+    cp: &ConstantPool,
+    bootstrap_methods: &[String],
+) -> Result<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"rewind-canonical-code-v1\0");
+    hasher.update(raw.max_stack.to_be_bytes());
+    hasher.update(raw.max_locals.to_be_bytes());
+
+    let code = &raw.code;
+    let mut pc = 0usize;
+    let bsm_slice = if bootstrap_methods.is_empty() {
+        None
+    } else {
+        Some(bootstrap_methods)
+    };
+
+    while pc < code.len() {
+        let op = code[pc];
+        // Normalize semantically identical `ldc` (0x12) and `ldc_w` (0x13) so CP index growth past 255 causes zero false positives.
+        let canonical_op = if op == 0x13 { 0x12 } else { op };
+        hasher.update([canonical_op]);
+        match op {
+            // 1-byte zero-operand opcodes
+            0x00..=0x0f
+            | 0x1a..=0x35
+            | 0x3b..=0x83
+            | 0x85..=0x98
+            | 0xac..=0xb1
+            | 0xbe
+            | 0xbf
+            | 0xc2
+            | 0xc3
+            | 0xca
+            | 0xfe
+            | 0xff => {
+                pc += 1;
+            }
+            // 2-byte non-CP opcodes: bipush, iload..aload, istore..astore, ret, newarray
+            0x10 | 0x15..=0x19 | 0x36..=0x3a | 0xa9 | 0xbc => {
+                let operand = *code
+                    .get(pc + 1)
+                    .ok_or_else(|| anyhow::anyhow!("truncated opcode 0x{op:02x} at pc {pc}"))?;
+                hasher.update([operand]);
+                pc += 2;
+            }
+            // ldc (u8 CP index)
+            0x12 => {
+                let idx = *code
+                    .get(pc + 1)
+                    .ok_or_else(|| anyhow::anyhow!("truncated ldc at pc {pc}"))?;
+                let resolved = cp.resolve_canonical(idx as u16, bsm_slice)?;
+                feed_str(&mut hasher, &resolved);
+                pc += 2;
+            }
+            // 3-byte u16 CP-referencing opcodes:
+            // ldc_w, ldc2_w, getstatic, putstatic, getfield, putfield,
+            // invokevirtual, invokespecial, invokestatic, new, anewarray, checkcast, instanceof
+            0x13 | 0x14 | 0xb2..=0xb8 | 0xbb | 0xbd | 0xc0 | 0xc1 => {
+                let hi = *code
+                    .get(pc + 1)
+                    .ok_or_else(|| anyhow::anyhow!("truncated CP opcode 0x{op:02x} at pc {pc}"))?;
+                let lo = *code
+                    .get(pc + 2)
+                    .ok_or_else(|| anyhow::anyhow!("truncated CP opcode 0x{op:02x} at pc {pc}"))?;
+                let idx = u16::from_be_bytes([hi, lo]);
+                let resolved = cp.resolve_canonical(idx, bsm_slice)?;
+                feed_str(&mut hasher, &resolved);
+                pc += 3;
+            }
+            // 3-byte non-CP opcodes: sipush, iinc, if*, goto, jsr, ifnull, ifnonnull
+            0x11 | 0x84 | 0x99..=0xa8 | 0xc6 | 0xc7 => {
+                let end = pc + 3;
+                if end > code.len() {
+                    bail!("truncated 3-byte opcode 0x{op:02x} at pc {pc}");
+                }
+                hasher.update(&code[pc + 1..end]);
+                pc = end;
+            }
+            // invokeinterface & invokedynamic (u16 CP index + 2 trailing bytes)
+            0xb9 | 0xba => {
+                let end = pc + 5;
+                if end > code.len() {
+                    bail!("truncated 5-byte invoke opcode 0x{op:02x} at pc {pc}");
+                }
+                let idx = u16::from_be_bytes([code[pc + 1], code[pc + 2]]);
+                let resolved = cp.resolve_canonical(idx, bsm_slice)?;
+                feed_str(&mut hasher, &resolved);
+                hasher.update(&code[pc + 3..end]);
+                pc = end;
+            }
+            // multianewarray (u16 CP index + u8 dimensions)
+            0xc5 => {
+                let end = pc + 4;
+                if end > code.len() {
+                    bail!("truncated multianewarray at pc {pc}");
+                }
+                let idx = u16::from_be_bytes([code[pc + 1], code[pc + 2]]);
+                let resolved = cp.resolve_canonical(idx, bsm_slice)?;
+                feed_str(&mut hasher, &resolved);
+                hasher.update([code[pc + 3]]);
+                pc = end;
+            }
+            // goto_w, jsr_w (5 bytes)
+            0xc8 | 0xc9 => {
+                let end = pc + 5;
+                if end > code.len() {
+                    bail!("truncated wide branch opcode 0x{op:02x} at pc {pc}");
+                }
+                hasher.update(&code[pc + 1..end]);
+                pc = end;
+            }
+            // tableswitch
+            0xaa => {
+                let pad = (4 - ((pc + 1) % 4)) % 4;
+                let base = pc + 1 + pad;
+                if base + 12 > code.len() {
+                    bail!("truncated tableswitch header at pc {pc}");
+                }
+                let default_bytes = &code[base..base + 4];
+                let low = i32::from_be_bytes([
+                    code[base + 4],
+                    code[base + 5],
+                    code[base + 6],
+                    code[base + 7],
+                ]);
+                let high = i32::from_be_bytes([
+                    code[base + 8],
+                    code[base + 9],
+                    code[base + 10],
+                    code[base + 11],
+                ]);
+                if high < low {
+                    bail!("invalid tableswitch range {low}..{high} at pc {pc}");
+                }
+                let count = (high as i64 - low as i64 + 1) as usize;
+                let table_bytes = count
+                    .checked_mul(4)
+                    .ok_or_else(|| anyhow::anyhow!("tableswitch overflow at pc {pc}"))?;
+                let end = base
+                    .checked_add(12)
+                    .and_then(|v| v.checked_add(table_bytes))
+                    .ok_or_else(|| anyhow::anyhow!("tableswitch length overflow at pc {pc}"))?;
+                if end > code.len() {
+                    bail!("truncated tableswitch jump table at pc {pc}");
+                }
+                hasher.update(default_bytes);
+                hasher.update(low.to_be_bytes());
+                hasher.update(high.to_be_bytes());
+                hasher.update(&code[base + 12..end]);
+                pc = end;
+            }
+            // lookupswitch
+            0xab => {
+                let pad = (4 - ((pc + 1) % 4)) % 4;
+                let base = pc + 1 + pad;
+                if base + 8 > code.len() {
+                    bail!("truncated lookupswitch header at pc {pc}");
+                }
+                let default_bytes = &code[base..base + 4];
+                let npairs = i32::from_be_bytes([
+                    code[base + 4],
+                    code[base + 5],
+                    code[base + 6],
+                    code[base + 7],
+                ]);
+                if npairs < 0 {
+                    bail!("negative lookupswitch npairs {npairs} at pc {pc}");
+                }
+                let table_bytes = (npairs as usize)
+                    .checked_mul(8)
+                    .ok_or_else(|| anyhow::anyhow!("lookupswitch overflow at pc {pc}"))?;
+                let end = base
+                    .checked_add(8)
+                    .and_then(|v| v.checked_add(table_bytes))
+                    .ok_or_else(|| anyhow::anyhow!("lookupswitch length overflow at pc {pc}"))?;
+                if end > code.len() {
+                    bail!("truncated lookupswitch pairs at pc {pc}");
+                }
+                hasher.update(default_bytes);
+                hasher.update(npairs.to_be_bytes());
+                hasher.update(&code[base + 8..end]);
+                pc = end;
+            }
+            // wide
+            0xc4 => {
+                let sub = *code
+                    .get(pc + 1)
+                    .ok_or_else(|| anyhow::anyhow!("truncated wide opcode at pc {pc}"))?;
+                hasher.update([sub]);
+                let len = match sub {
+                    0x84 => 6,
+                    0x15..=0x19 | 0x36..=0x3a | 0xa9 => 4,
+                    other => bail!("invalid wide sub-opcode 0x{other:02x} at pc {pc}"),
+                };
+                let end = pc + len;
+                if end > code.len() {
+                    bail!("truncated wide instruction at pc {pc}");
+                }
+                hasher.update(&code[pc + 2..end]);
+                pc = end;
+            }
+            other => bail!("unassigned JVMS opcode 0x{other:02x} at pc {pc}"),
+        }
+    }
+
+    hasher.update((raw.exception_table.len() as u32).to_be_bytes());
+    for handler in &raw.exception_table {
+        hasher.update(handler.start_pc.to_be_bytes());
+        hasher.update(handler.end_pc.to_be_bytes());
+        hasher.update(handler.handler_pc.to_be_bytes());
+        let catch_name = if handler.catch_type_idx == 0 {
+            "<any>".to_string()
+        } else {
+            cp.resolve_class_name(handler.catch_type_idx)?
+        };
+        feed_str(&mut hasher, &catch_name);
+    }
+
+    Ok(format_sha256(hasher))
+}
+
+fn parse_record_attribute(payload: &[u8], cp: &ConstantPool) -> Result<Vec<String>> {
+    let mut cursor = ClassCursor::new(payload);
+    let count = cursor.read_u16()? as usize;
+    let mut components = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name_idx = cursor.read_u16()?;
+        let desc_idx = cursor.read_u16()?;
+        let name = cp.resolve_utf8(name_idx)?;
+        let desc = cp.resolve_utf8(desc_idx)?;
+        let attr_count = cursor.read_u16()? as usize;
+        let mut sig: Option<String> = None;
+        for _ in 0..attr_count {
+            let attr_name_idx = cursor.read_u16()?;
+            let attr_len = cursor.read_u32()? as usize;
+            let attr_payload = cursor.read_bytes(attr_len)?;
+            if cp.resolve_utf8(attr_name_idx)? == "Signature" && attr_payload.len() == 2 {
+                let sig_idx = u16::from_be_bytes([attr_payload[0], attr_payload[1]]);
+                sig = Some(cp.resolve_utf8(sig_idx)?.to_string());
+            }
+        }
+        let formatted = match sig {
+            Some(s) => format!("{name}:{desc}<{s}>"),
+            None => format!("{name}:{desc}"),
+        };
+        components.push(formatted);
+    }
+    Ok(components)
+}
+
+fn parse_class_attributes(
+    cursor: &mut ClassCursor<'_>,
+    cp: &ConstantPool,
+) -> Result<ClassAttributes> {
+    let count = cursor.read_u16()? as usize;
+    let mut attrs = ClassAttributes::default();
+    for _ in 0..count {
+        let name_idx = cursor.read_u16()?;
+        let len = cursor.read_u32()? as usize;
+        let payload = cursor.read_bytes(len)?;
+        let attr_name = cp.resolve_utf8(name_idx)?;
+        match attr_name {
+            "Signature" => {
+                if payload.len() != 2 {
+                    bail!("invalid Signature attribute length {}", payload.len());
+                }
+                let sig_idx = u16::from_be_bytes([payload[0], payload[1]]);
+                attrs.signature = Some(cp.resolve_utf8(sig_idx)?.to_string());
+            }
+            "PermittedSubclasses" => {
+                let mut ac = ClassCursor::new(payload);
+                let n = ac.read_u16()? as usize;
+                for _ in 0..n {
+                    let cls_idx = ac.read_u16()?;
+                    attrs.permitted_subclasses.push(cp.resolve_class_name(cls_idx)?);
+                }
+                attrs.permitted_subclasses.sort();
+            }
+            "Record" => {
+                attrs.record_components = parse_record_attribute(payload, cp)?;
+            }
+            "NestHost" => {
+                if payload.len() != 2 {
+                    bail!("invalid NestHost attribute length {}", payload.len());
+                }
+                let host_idx = u16::from_be_bytes([payload[0], payload[1]]);
+                attrs.nest_host = Some(cp.resolve_class_name(host_idx)?);
+            }
+            "NestMembers" => {
+                let mut ac = ClassCursor::new(payload);
+                let n = ac.read_u16()? as usize;
+                for _ in 0..n {
+                    let cls_idx = ac.read_u16()?;
+                    attrs.nest_members.push(cp.resolve_class_name(cls_idx)?);
+                }
+                attrs.nest_members.sort();
+            }
+            "InnerClasses" => {
+                let mut ac = ClassCursor::new(payload);
+                let n = ac.read_u16()? as usize;
+                for _ in 0..n {
+                    let inner_idx = ac.read_u16()?;
+                    let outer_idx = ac.read_u16()?;
+                    let inner_name_idx = ac.read_u16()?;
+                    let flags = ac.read_u16()?;
+                    let inner = if inner_idx == 0 {
+                        String::new()
+                    } else {
+                        cp.resolve_class_name(inner_idx)?
+                    };
+                    let outer = if outer_idx == 0 {
+                        String::new()
+                    } else {
+                        cp.resolve_class_name(outer_idx)?
+                    };
+                    let inner_name = if inner_name_idx == 0 {
+                        String::new()
+                    } else {
+                        cp.resolve_utf8(inner_name_idx)?.to_string()
+                    };
+                    attrs.inner_classes.push((inner, outer, inner_name, flags));
+                }
+                attrs.inner_classes.sort();
+            }
+            "RuntimeVisibleAnnotations" => {
+                parse_annotations_attr(
+                    payload,
+                    cp,
+                    &mut attrs.visible_annotations,
+                    &mut attrs.kotlin_metadata_pairs,
+                )?;
+                attrs.visible_annotations.sort();
+            }
+            "RuntimeInvisibleAnnotations" => {
+                parse_annotations_attr(
+                    payload,
+                    cp,
+                    &mut attrs.invisible_annotations,
+                    &mut attrs.kotlin_metadata_pairs,
+                )?;
+                attrs.invisible_annotations.sort();
+            }
+            "BootstrapMethods" => {
+                let mut ac = ClassCursor::new(payload);
+                let n = ac.read_u16()? as usize;
+                for _ in 0..n {
+                    let method_handle_idx = ac.read_u16()?;
+                    let num_args = ac.read_u16()? as usize;
+                    let mut arg_indices = Vec::with_capacity(num_args);
+                    for _ in 0..num_args {
+                        arg_indices.push(ac.read_u16()?);
+                    }
+                    attrs.raw_bootstrap_methods.push(RawBootstrapMethod {
+                        method_handle_idx,
+                        arg_indices,
+                    });
+                }
+            }
+            "ScalaSig" | "Scala" | "ScalaInlineInfo" => {
+                attrs.has_scala_sig = true;
+            }
+            // Deliberately ignore SourceFile, SourceDebugExtension, etc.
+            _ => {}
+        }
+    }
+    Ok(attrs)
+}
+
+fn resolve_bootstrap_methods(
+    raw_bsms: &[RawBootstrapMethod],
+    cp: &ConstantPool,
+) -> Result<Vec<String>> {
+    let mut resolved = Vec::with_capacity(raw_bsms.len());
+    for bsm in raw_bsms {
+        let handle = cp.resolve_canonical(bsm.method_handle_idx, None)?;
+        let mut args = Vec::with_capacity(bsm.arg_indices.len());
+        for &arg_idx in &bsm.arg_indices {
+            args.push(cp.resolve_canonical(arg_idx, None)?);
+        }
+        resolved.push(format!("{handle}({})", args.join(",")));
+    }
+    Ok(resolved)
+}
+
+/// Parse a JVM `.class` byte buffer into a canonical, index-independent ABI & bytecode fingerprint.
+pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
+    let raw_sha256 = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+
+    let mut cursor = ClassCursor::new(bytes);
+    let magic = cursor.read_u32()?;
+    if magic != CLASS_FILE_MAGIC {
+        bail!("invalid .class magic 0x{magic:08x} (expected 0x{CLASS_FILE_MAGIC:08x})");
+    }
+    let minor_version = cursor.read_u16()?;
+    let major_version = cursor.read_u16()?;
+    let cp = ConstantPool::parse(&mut cursor)?;
+
+    let access_flags = cursor.read_u16()?;
+    let this_class_idx = cursor.read_u16()?;
+    let class_name = cp.resolve_class_name(this_class_idx)?;
+
+    let super_class_idx = cursor.read_u16()?;
+    let super_class = if super_class_idx == 0 {
+        None
+    } else {
+        Some(cp.resolve_class_name(super_class_idx)?)
+    };
+
+    let interfaces_count = cursor.read_u16()? as usize;
+    let mut interfaces = Vec::with_capacity(interfaces_count);
+    for _ in 0..interfaces_count {
+        let iface_idx = cursor.read_u16()?;
+        interfaces.push(cp.resolve_class_name(iface_idx)?);
+    }
+
+    // Parse fields.
+    let fields_count = cursor.read_u16()? as usize;
+    let mut fields = Vec::with_capacity(fields_count);
+    for _ in 0..fields_count {
+        let field_flags = cursor.read_u16()?;
+        let name = cp.resolve_utf8(cursor.read_u16()?)?.to_string();
+        let descriptor = cp.resolve_utf8(cursor.read_u16()?)?.to_string();
+        let attr_count = cursor.read_u16()? as usize;
+        let mut signature: Option<String> = None;
+        let mut constant_value: Option<String> = None;
+        for _ in 0..attr_count {
+            let attr_name_idx = cursor.read_u16()?;
+            let attr_len = cursor.read_u32()? as usize;
+            let payload = cursor.read_bytes(attr_len)?;
+            match cp.resolve_utf8(attr_name_idx)? {
+                "Signature" => {
+                    if payload.len() != 2 {
+                        bail!("invalid field Signature attribute length {}", payload.len());
+                    }
+                    let idx = u16::from_be_bytes([payload[0], payload[1]]);
+                    signature = Some(cp.resolve_utf8(idx)?.to_string());
+                }
+                "ConstantValue" => {
+                    if payload.len() != 2 {
+                        bail!("invalid ConstantValue attribute length {}", payload.len());
+                    }
+                    let idx = u16::from_be_bytes([payload[0], payload[1]]);
+                    constant_value = Some(cp.resolve_canonical(idx, None)?);
+                }
+                _ => {}
+            }
+        }
+        fields.push(CanonicalField {
+            name,
+            descriptor,
+            access_flags: field_flags,
+            signature,
+            constant_value,
+        });
+    }
+    fields.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.descriptor.cmp(&b.descriptor)));
+
+    // Parse methods (deferring Code canonicalization until BootstrapMethods is read).
+    let methods_count = cursor.read_u16()? as usize;
+    let mut raw_methods = Vec::with_capacity(methods_count);
+    for _ in 0..methods_count {
+        let method_flags = cursor.read_u16()?;
+        let name = cp.resolve_utf8(cursor.read_u16()?)?.to_string();
+        let descriptor = cp.resolve_utf8(cursor.read_u16()?)?.to_string();
+        let attr_count = cursor.read_u16()? as usize;
+        let mut signature: Option<String> = None;
+        let mut exceptions = Vec::new();
+        let mut raw_code: Option<RawCodeAttr> = None;
+        for _ in 0..attr_count {
+            let attr_name_idx = cursor.read_u16()?;
+            let attr_len = cursor.read_u32()? as usize;
+            let payload = cursor.read_bytes(attr_len)?;
+            match cp.resolve_utf8(attr_name_idx)? {
+                "Signature" => {
+                    if payload.len() != 2 {
+                        bail!("invalid method Signature attribute length {}", payload.len());
+                    }
+                    let idx = u16::from_be_bytes([payload[0], payload[1]]);
+                    signature = Some(cp.resolve_utf8(idx)?.to_string());
+                }
+                "Exceptions" => {
+                    let mut ac = ClassCursor::new(payload);
+                    let n = ac.read_u16()? as usize;
+                    for _ in 0..n {
+                        let ex_idx = ac.read_u16()?;
+                        exceptions.push(cp.resolve_class_name(ex_idx)?);
+                    }
+                    exceptions.sort();
+                }
+                "Code" => {
+                    raw_code = Some(parse_raw_code_attr(payload)?);
+                }
+                _ => {}
+            }
+        }
+        raw_methods.push(RawMethod {
+            access_flags: method_flags,
+            name,
+            descriptor,
+            signature,
+            exceptions,
+            raw_code,
+        });
+    }
+
+    let class_attrs = parse_class_attributes(&mut cursor, &cp)?;
+    let bootstrap_methods = resolve_bootstrap_methods(&class_attrs.raw_bootstrap_methods, &cp)?;
+
+    let mut methods = Vec::with_capacity(raw_methods.len());
+    for rm in raw_methods {
+        let canonical_code_sha256 = match rm.raw_code {
+            Some(ref raw) => Some(canonicalize_code(raw, &cp, &bootstrap_methods)?),
+            None => None,
+        };
+        methods.push(CanonicalMethod {
+            name: rm.name,
+            descriptor: rm.descriptor,
+            access_flags: rm.access_flags,
+            signature: rm.signature,
+            exceptions: rm.exceptions,
+            canonical_code_sha256,
+        });
+    }
+    methods.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.descriptor.cmp(&b.descriptor)));
+
+    let has_kotlin_metadata = class_attrs.kotlin_metadata_pairs.is_some();
+    let kotlin_metadata_sha256 = class_attrs.kotlin_metadata_pairs.as_ref().map(|pairs| {
+        let mut h = Sha256::new();
+        h.update(b"rewind-kotlin-metadata-v1\0");
+        h.update((pairs.len() as u32).to_be_bytes());
+        for (k, v) in pairs {
+            feed_str(&mut h, k);
+            feed_str(&mut h, v);
+        }
+        format_sha256(h)
+    });
+
+    // Compute canonical ABI SHA-256 (excludes method Code bodies and debug attributes).
+    let mut abi_hasher = Sha256::new();
+    abi_hasher.update(b"rewind-abi-v1\0");
+    feed_str(&mut abi_hasher, &class_name);
+    abi_hasher.update(major_version.to_be_bytes());
+    abi_hasher.update(minor_version.to_be_bytes());
+    abi_hasher.update(access_flags.to_be_bytes());
+    feed_opt_str(&mut abi_hasher, super_class.as_deref());
+    feed_str_slice(&mut abi_hasher, &interfaces);
+    feed_opt_str(&mut abi_hasher, class_attrs.signature.as_deref());
+    feed_str_slice(&mut abi_hasher, &class_attrs.permitted_subclasses);
+    feed_str_slice(&mut abi_hasher, &class_attrs.record_components);
+    feed_opt_str(&mut abi_hasher, class_attrs.nest_host.as_deref());
+    feed_str_slice(&mut abi_hasher, &class_attrs.nest_members);
+
+    abi_hasher.update((class_attrs.inner_classes.len() as u32).to_be_bytes());
+    for (inner, outer, inner_name, flags) in &class_attrs.inner_classes {
+        feed_str(&mut abi_hasher, inner);
+        feed_str(&mut abi_hasher, outer);
+        feed_str(&mut abi_hasher, inner_name);
+        abi_hasher.update(flags.to_be_bytes());
+    }
+    feed_str_slice(&mut abi_hasher, &class_attrs.visible_annotations);
+    feed_str_slice(&mut abi_hasher, &class_attrs.invisible_annotations);
+    abi_hasher.update([u8::from(has_kotlin_metadata)]);
+    feed_opt_str(&mut abi_hasher, kotlin_metadata_sha256.as_deref());
+    abi_hasher.update([u8::from(class_attrs.has_scala_sig)]);
+
+    abi_hasher.update((fields.len() as u32).to_be_bytes());
+    for f in &fields {
+        feed_str(&mut abi_hasher, &f.name);
+        feed_str(&mut abi_hasher, &f.descriptor);
+        abi_hasher.update(f.access_flags.to_be_bytes());
+        feed_opt_str(&mut abi_hasher, f.signature.as_deref());
+        feed_opt_str(&mut abi_hasher, f.constant_value.as_deref());
+    }
+
+    abi_hasher.update((methods.len() as u32).to_be_bytes());
+    for m in &methods {
+        feed_str(&mut abi_hasher, &m.name);
+        feed_str(&mut abi_hasher, &m.descriptor);
+        abi_hasher.update(m.access_flags.to_be_bytes());
+        feed_opt_str(&mut abi_hasher, m.signature.as_deref());
+        feed_str_slice(&mut abi_hasher, &m.exceptions);
+    }
+    let abi_sha256 = format_sha256(abi_hasher);
+
+    // Compute canonical Bytecode SHA-256 across all sorted methods.
+    let mut bc_hasher = Sha256::new();
+    bc_hasher.update(b"rewind-bytecode-v1\0");
+    bc_hasher.update((methods.len() as u32).to_be_bytes());
+    for m in &methods {
+        feed_str(&mut bc_hasher, &m.name);
+        feed_str(&mut bc_hasher, &m.descriptor);
+        feed_opt_str(&mut bc_hasher, m.canonical_code_sha256.as_deref());
+    }
+    let bytecode_sha256 = format_sha256(bc_hasher);
+
+    Ok(ClassAbiFingerprint {
+        class_name,
+        major_version,
+        minor_version,
+        access_flags,
+        super_class,
+        interfaces,
+        signature: class_attrs.signature,
+        permitted_subclasses: class_attrs.permitted_subclasses,
+        record_components: class_attrs.record_components,
+        has_kotlin_metadata,
+        kotlin_metadata_sha256,
+        fields,
+        methods,
+        abi_sha256,
+        bytecode_sha256,
+        raw_sha256,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Discrepancy Classification & Tree Comparison
+// ---------------------------------------------------------------------------
+
+fn remediation_for_kind(kind: IcDiscrepancyKind) -> String {
+    match kind {
+        IcDiscrepancyKind::MissingInIncremental => {
+            "A class produced by a clean build is missing in the incremental output; run `./gradlew --rerun-tasks` and check annotation-processor or custom codegen incremental inputs/outputs."
+        }
+        IcDiscrepancyKind::StaleExtraInIncremental => {
+            "An orphan `.class` remains in incremental output after deletion/rename; run `./gradlew clean` and verify compiler incremental cleanup or stale build-dir outputs."
+        }
+        IcDiscrepancyKind::AbiMismatch => {
+            "Upstream ABI change (superclass, interfaces, sealed PermittedSubclasses, record components, or signatures) was not propagated incrementally; run `./gradlew --rerun-tasks` and inspect incremental compilation tracking (Java/Kotlin/Scala)."
+        }
+        IcDiscrepancyKind::ConstantValueDrift => {
+            "Stale inlined `static final` / `const val` ConstantValue detected; recompile dependents cleanly (`./gradlew --rerun-tasks`) or avoid compile-time constant inlining across module boundaries."
+        }
+        IcDiscrepancyKind::InlineOrBytecodeDrift => {
+            "Method bytecode diverged despite matching ABI (typical of Kotlin `inline fun`, default arguments, or inlined constants); run `./gradlew --rerun-tasks` and check Kotlin IC / compiler plugin caches."
+        }
+        IcDiscrepancyKind::KotlinMetadataDrift => {
+            "`@kotlin.Metadata` diverged while JVM signatures matched (e.g., inline function body, sealed/typealias, or default-param metadata staleness); run `./gradlew --rerun-tasks` and ensure `kotlin.incremental` tracks ABI changes."
+        }
+        IcDiscrepancyKind::ClassParseError => {
+            "Failed to parse `.class` file as valid JVMS bytecode; clean the build directory (`./gradlew clean`) to remove any partially written or corrupted classfiles."
+        }
+    }
+    .to_string()
+}
+
+/// Compare two canonical class fingerprints and pinpoint any ABI, constant, metadata, or bytecode drift.
+pub fn compare_class_fingerprints(
+    rel_path: &str,
+    language_hint: &str,
+    inc: &ClassAbiFingerprint,
+    clean: &ClassAbiFingerprint,
+) -> Option<IcDiscrepancy> {
+    if inc.abi_sha256 == clean.abi_sha256 && inc.bytecode_sha256 == clean.bytecode_sha256 {
+        return None;
+    }
+
+    let mut details = Vec::new();
+    let mut has_jvm_abi_diff = false;
+    let mut has_constant_value_diff = false;
+    let mut has_kotlin_metadata_diff = false;
+    let mut has_bytecode_diff = false;
+
+    if inc.class_name != clean.class_name {
+        has_jvm_abi_diff = true;
+        details.push(format!(
+            "class_name differs: incremental '{}' vs clean '{}'",
+            inc.class_name, clean.class_name
+        ));
+    }
+    if (inc.major_version, inc.minor_version) != (clean.major_version, clean.minor_version) {
+        has_jvm_abi_diff = true;
+        details.push(format!(
+            "classfile version differs: incremental {}.{} vs clean {}.{}",
+            inc.major_version, inc.minor_version, clean.major_version, clean.minor_version
+        ));
+    }
+    if inc.access_flags != clean.access_flags {
+        has_jvm_abi_diff = true;
+        details.push(format!(
+            "class access_flags differ: incremental 0x{:04x} vs clean 0x{:04x}",
+            inc.access_flags, clean.access_flags
+        ));
+    }
+    if inc.super_class != clean.super_class {
+        has_jvm_abi_diff = true;
+        details.push(format!(
+            "super_class differs: incremental {:?} vs clean {:?}",
+            inc.super_class, clean.super_class
+        ));
+    }
+    if inc.interfaces != clean.interfaces {
+        has_jvm_abi_diff = true;
+        details.push(format!(
+            "interfaces differ: incremental {:?} vs clean {:?}",
+            inc.interfaces, clean.interfaces
+        ));
+    }
+    if inc.signature != clean.signature {
+        has_jvm_abi_diff = true;
+        details.push(format!(
+            "class generic Signature differs: incremental {:?} vs clean {:?}",
+            inc.signature, clean.signature
+        ));
+    }
+    if inc.permitted_subclasses != clean.permitted_subclasses {
+        has_jvm_abi_diff = true;
+        details.push(format!(
+            "PermittedSubclasses differs: incremental {:?} vs clean {:?}",
+            inc.permitted_subclasses, clean.permitted_subclasses
+        ));
+    }
+    if inc.record_components != clean.record_components {
+        has_jvm_abi_diff = true;
+        details.push(format!(
+            "Record components differ: incremental {:?} vs clean {:?}",
+            inc.record_components, clean.record_components
+        ));
+    }
+
+    // Diff fields keyed by (name, descriptor).
+    let inc_fields: BTreeMap<(&str, &str), &CanonicalField> = inc
+        .fields
+        .iter()
+        .map(|f| ((f.name.as_str(), f.descriptor.as_str()), f))
+        .collect();
+    let clean_fields: BTreeMap<(&str, &str), &CanonicalField> = clean
+        .fields
+        .iter()
+        .map(|f| ((f.name.as_str(), f.descriptor.as_str()), f))
+        .collect();
+
+    for (&key, cf) in &clean_fields {
+        match inc_fields.get(&key) {
+            None => {
+                has_jvm_abi_diff = true;
+                details.push(format!(
+                    "field '{}:{}' missing in incremental class",
+                    cf.name, cf.descriptor
+                ));
+            }
+            Some(inf) => {
+                if inf.access_flags != cf.access_flags || inf.signature != cf.signature {
+                    has_jvm_abi_diff = true;
+                    details.push(format!(
+                        "field '{}:{}' ABI/signature differs (flags 0x{:04x} vs 0x{:04x})",
+                        cf.name, cf.descriptor, inf.access_flags, cf.access_flags
+                    ));
+                }
+                if inf.constant_value != cf.constant_value {
+                    has_constant_value_diff = true;
+                    details.push(format!(
+                        "field '{}:{}' ConstantValue differs: incremental {:?} vs clean {:?}",
+                        cf.name, cf.descriptor, inf.constant_value, cf.constant_value
+                    ));
+                }
+            }
+        }
+    }
+    for (&key, inf) in &inc_fields {
+        if !clean_fields.contains_key(&key) {
+            has_jvm_abi_diff = true;
+            details.push(format!(
+                "stale extra field '{}:{}' in incremental class",
+                inf.name, inf.descriptor
+            ));
+        }
+    }
+
+    // Diff methods keyed by (name, descriptor).
+    let inc_methods: BTreeMap<(&str, &str), &CanonicalMethod> = inc
+        .methods
+        .iter()
+        .map(|m| ((m.name.as_str(), m.descriptor.as_str()), m))
+        .collect();
+    let clean_methods: BTreeMap<(&str, &str), &CanonicalMethod> = clean
+        .methods
+        .iter()
+        .map(|m| ((m.name.as_str(), m.descriptor.as_str()), m))
+        .collect();
+
+    for (&key, cm) in &clean_methods {
+        match inc_methods.get(&key) {
+            None => {
+                has_jvm_abi_diff = true;
+                details.push(format!(
+                    "method '{}{}' missing in incremental class",
+                    cm.name, cm.descriptor
+                ));
+            }
+            Some(inm) => {
+                if inm.access_flags != cm.access_flags
+                    || inm.signature != cm.signature
+                    || inm.exceptions != cm.exceptions
+                {
+                    has_jvm_abi_diff = true;
+                    details.push(format!(
+                        "method '{}{}' ABI/signature/exceptions differ",
+                        cm.name, cm.descriptor
+                    ));
+                }
+                if inm.canonical_code_sha256 != cm.canonical_code_sha256 {
+                    has_bytecode_diff = true;
+                    details.push(format!(
+                        "method '{}{}' canonical bytecode differs",
+                        cm.name, cm.descriptor
+                    ));
+                }
+            }
+        }
+    }
+    for (&key, inm) in &inc_methods {
+        if !clean_methods.contains_key(&key) {
+            has_jvm_abi_diff = true;
+            details.push(format!(
+                "stale extra method '{}{}' in incremental class",
+                inm.name, inm.descriptor
+            ));
+        }
+    }
+
+    if inc.has_kotlin_metadata != clean.has_kotlin_metadata
+        || inc.kotlin_metadata_sha256 != clean.kotlin_metadata_sha256
+    {
+        has_kotlin_metadata_diff = true;
+        details.push(format!(
+            "@kotlin.Metadata differs: incremental {:?} vs clean {:?}",
+            inc.kotlin_metadata_sha256, clean.kotlin_metadata_sha256
+        ));
+    }
+
+    if inc.abi_sha256 != clean.abi_sha256
+        && !has_jvm_abi_diff
+        && !has_constant_value_diff
+        && !has_kotlin_metadata_diff
+    {
+        has_jvm_abi_diff = true;
+        details.push(
+            "class attributes (NestHost/NestMembers/InnerClasses/Annotations) differ".to_string(),
+        );
+    }
+
+    let kind = if has_jvm_abi_diff {
+        IcDiscrepancyKind::AbiMismatch
+    } else if has_constant_value_diff {
+        IcDiscrepancyKind::ConstantValueDrift
+    } else if has_kotlin_metadata_diff {
+        IcDiscrepancyKind::KotlinMetadataDrift
+    } else if has_bytecode_diff || inc.bytecode_sha256 != clean.bytecode_sha256 {
+        IcDiscrepancyKind::InlineOrBytecodeDrift
+    } else {
+        IcDiscrepancyKind::AbiMismatch
+    };
+
+    Some(IcDiscrepancy {
+        relative_class_path: rel_path.to_string(),
+        class_name: clean.class_name.clone(),
+        language_hint: language_hint.to_string(),
+        kind,
+        details,
+        incremental_abi_sha256: Some(inc.abi_sha256.clone()),
+        clean_abi_sha256: Some(clean.abi_sha256.clone()),
+        incremental_bytecode_sha256: Some(inc.bytecode_sha256.clone()),
+        clean_bytecode_sha256: Some(clean.bytecode_sha256.clone()),
+        remediation: remediation_for_kind(kind),
+    })
+}
+
+fn to_posix_path(path: &Path) -> String {
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::CurDir => None,
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            other => Some(other.as_os_str().to_string_lossy().into_owned()),
+        })
+        .collect();
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+fn should_visit_for_class_dir_discovery(project_dir: &Path, entry: &DirEntry) -> bool {
+    if entry.depth() == 0 {
+        return true;
+    }
+    if !entry.file_type().is_dir() {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy();
+    if matches!(name.as_ref(), ".git" | ".gradle" | "src") || name.starts_with(".rewind") {
+        return false;
+    }
+    // Do not recurse into package subdirectories inside an already-matched output dir.
+    if let Some(parent) = entry.path().parent() {
+        if let Ok(rel_parent) = parent.strip_prefix(project_dir) {
+            if is_compiled_class_dir_rel(rel_parent) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_compiled_class_dir_rel(rel: &Path) -> bool {
+    let comps: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let len = comps.len();
+    let gradle_match = len >= 4
+        && comps[len - 4] == "build"
+        && comps[len - 3] == "classes"
+        && matches!(comps[len - 2].as_str(), "java" | "kotlin" | "scala");
+    let maven_match = len >= 2
+        && comps[len - 2] == "target"
+        && matches!(comps[len - 1].as_str(), "classes" | "test-classes");
+    gradle_match || maven_match
+}
+
+/// Discover compiled class output directories (`build/classes/{java,kotlin,scala}/*`,
+/// `target/classes`, `target/test-classes`) relative to `project_dir` in deterministic sorted order.
+pub fn discover_compiled_class_dirs(project_dir: &Path) -> Vec<PathBuf> {
+    if !project_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut found = BTreeSet::new();
+    let walker = WalkDir::new(project_dir)
+        .into_iter()
+        .filter_entry(|e| should_visit_for_class_dir_discovery(project_dir, e));
+    for entry in walker.flatten() {
+        if entry.depth() == 0 || !entry.file_type().is_dir() {
+            continue;
+        }
+        if let Ok(rel) = entry.path().strip_prefix(project_dir) {
+            if is_compiled_class_dir_rel(rel) {
+                found.insert(rel.to_path_buf());
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+fn language_hint_for_class_dir(rel_dir: &Path) -> &'static str {
+    let comps: Vec<String> = rel_dir
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    for pair in comps.windows(2) {
+        if pair[0] == "classes" {
+            match pair[1].as_str() {
+                "java" => return "java",
+                "kotlin" => return "kotlin",
+                "scala" => return "scala",
+                _ => {}
+            }
+        }
+    }
+    "jvm"
+}
+
+fn infer_class_name_from_rel(rel_inside_dir: &Path) -> String {
+    let s = to_posix_path(rel_inside_dir);
+    s.strip_suffix(".class").unwrap_or(&s).to_string()
+}
+
+fn collect_class_files(root: &Path, rel_dir: &Path, out: &mut BTreeMap<String, (String, PathBuf, String)>) {
+    let dir = root.join(rel_dir);
+    if !dir.is_dir() {
+        return;
+    }
+    let dir_posix = to_posix_path(rel_dir);
+    let lang_hint = language_hint_for_class_dir(rel_dir).to_string();
+    for entry in WalkDir::new(&dir).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("class") {
+            continue;
+        }
+        let Ok(rel_inside) = path.strip_prefix(&dir) else {
+            continue;
+        };
+        let inside_posix = to_posix_path(rel_inside);
+        let full_rel = if dir_posix == "." {
+            inside_posix
+        } else {
+            format!("{dir_posix}/{inside_posix}")
+        };
+        let inferred_name = infer_class_name_from_rel(rel_inside);
+        out.insert(full_rel, (lang_hint.clone(), path.to_path_buf(), inferred_name));
+    }
+}
+
+struct ClassPairWorkItem {
+    rel_class_path: String,
+    language_hint: String,
+    inferred_class_name: String,
+    inc_path: Option<PathBuf>,
+    clean_path: Option<PathBuf>,
+}
+
+enum PairOutcome {
+    ExactRawMatch,
+    CpReorderedIdentical,
+    Discrepancy(IcDiscrepancy),
+}
+
+fn evaluate_class_pair(item: &ClassPairWorkItem) -> PairOutcome {
+    match (&item.inc_path, &item.clean_path) {
+        (None, Some(clean_path)) => {
+            let clean_fp = fs::read(clean_path)
+                .ok()
+                .and_then(|b| fingerprint_class_bytes(&b).ok());
+            let class_name = clean_fp
+                .as_ref()
+                .map(|fp| fp.class_name.clone())
+                .unwrap_or_else(|| item.inferred_class_name.clone());
+            let language_hint = if item.language_hint == "jvm"
+                && clean_fp.as_ref().is_some_and(|fp| fp.has_kotlin_metadata)
+            {
+                "kotlin".to_string()
+            } else {
+                item.language_hint.clone()
+            };
+            PairOutcome::Discrepancy(IcDiscrepancy {
+                relative_class_path: item.rel_class_path.clone(),
+                class_name,
+                language_hint,
+                kind: IcDiscrepancyKind::MissingInIncremental,
+                details: vec![format!(
+                    "class '{}' produced in clean build is missing in incremental output",
+                    item.rel_class_path
+                )],
+                incremental_abi_sha256: None,
+                clean_abi_sha256: clean_fp.as_ref().map(|fp| fp.abi_sha256.clone()),
+                incremental_bytecode_sha256: None,
+                clean_bytecode_sha256: clean_fp.as_ref().map(|fp| fp.bytecode_sha256.clone()),
+                remediation: remediation_for_kind(IcDiscrepancyKind::MissingInIncremental),
+            })
+        }
+        (Some(inc_path), None) => {
+            let inc_fp = fs::read(inc_path)
+                .ok()
+                .and_then(|b| fingerprint_class_bytes(&b).ok());
+            let class_name = inc_fp
+                .as_ref()
+                .map(|fp| fp.class_name.clone())
+                .unwrap_or_else(|| item.inferred_class_name.clone());
+            let language_hint = if item.language_hint == "jvm"
+                && inc_fp.as_ref().is_some_and(|fp| fp.has_kotlin_metadata)
+            {
+                "kotlin".to_string()
+            } else {
+                item.language_hint.clone()
+            };
+            PairOutcome::Discrepancy(IcDiscrepancy {
+                relative_class_path: item.rel_class_path.clone(),
+                class_name,
+                language_hint,
+                kind: IcDiscrepancyKind::StaleExtraInIncremental,
+                details: vec![format!(
+                    "orphan class '{}' present in incremental output does not exist in clean build",
+                    item.rel_class_path
+                )],
+                incremental_abi_sha256: inc_fp.as_ref().map(|fp| fp.abi_sha256.clone()),
+                clean_abi_sha256: None,
+                incremental_bytecode_sha256: inc_fp.as_ref().map(|fp| fp.bytecode_sha256.clone()),
+                clean_bytecode_sha256: None,
+                remediation: remediation_for_kind(IcDiscrepancyKind::StaleExtraInIncremental),
+            })
+        }
+        (Some(inc_path), Some(clean_path)) => {
+            let inc_bytes = match fs::read(inc_path) {
+                Ok(b) => b,
+                Err(err) => {
+                    return PairOutcome::Discrepancy(IcDiscrepancy {
+                        relative_class_path: item.rel_class_path.clone(),
+                        class_name: item.inferred_class_name.clone(),
+                        language_hint: item.language_hint.clone(),
+                        kind: IcDiscrepancyKind::ClassParseError,
+                        details: vec![format!(
+                            "failed to read incremental class '{}': {err}",
+                            inc_path.display()
+                        )],
+                        incremental_abi_sha256: None,
+                        clean_abi_sha256: None,
+                        incremental_bytecode_sha256: None,
+                        clean_bytecode_sha256: None,
+                        remediation: remediation_for_kind(IcDiscrepancyKind::ClassParseError),
+                    });
+                }
+            };
+            let clean_bytes = match fs::read(clean_path) {
+                Ok(b) => b,
+                Err(err) => {
+                    return PairOutcome::Discrepancy(IcDiscrepancy {
+                        relative_class_path: item.rel_class_path.clone(),
+                        class_name: item.inferred_class_name.clone(),
+                        language_hint: item.language_hint.clone(),
+                        kind: IcDiscrepancyKind::ClassParseError,
+                        details: vec![format!(
+                            "failed to read clean class '{}': {err}",
+                            clean_path.display()
+                        )],
+                        incremental_abi_sha256: None,
+                        clean_abi_sha256: None,
+                        incremental_bytecode_sha256: None,
+                        clean_bytecode_sha256: None,
+                        remediation: remediation_for_kind(IcDiscrepancyKind::ClassParseError),
+                    });
+                }
+            };
+
+            let inc_fp = match fingerprint_class_bytes(&inc_bytes) {
+                Ok(fp) => fp,
+                Err(err) => {
+                    return PairOutcome::Discrepancy(IcDiscrepancy {
+                        relative_class_path: item.rel_class_path.clone(),
+                        class_name: item.inferred_class_name.clone(),
+                        language_hint: item.language_hint.clone(),
+                        kind: IcDiscrepancyKind::ClassParseError,
+                        details: vec![format!(
+                            "failed to parse incremental class '{}': {err}",
+                            item.rel_class_path
+                        )],
+                        incremental_abi_sha256: None,
+                        clean_abi_sha256: None,
+                        incremental_bytecode_sha256: None,
+                        clean_bytecode_sha256: None,
+                        remediation: remediation_for_kind(IcDiscrepancyKind::ClassParseError),
+                    });
+                }
+            };
+            let clean_fp = match fingerprint_class_bytes(&clean_bytes) {
+                Ok(fp) => fp,
+                Err(err) => {
+                    return PairOutcome::Discrepancy(IcDiscrepancy {
+                        relative_class_path: item.rel_class_path.clone(),
+                        class_name: inc_fp.class_name.clone(),
+                        language_hint: item.language_hint.clone(),
+                        kind: IcDiscrepancyKind::ClassParseError,
+                        details: vec![format!(
+                            "failed to parse clean class '{}': {err}",
+                            item.rel_class_path
+                        )],
+                        incremental_abi_sha256: Some(inc_fp.abi_sha256),
+                        clean_abi_sha256: None,
+                        incremental_bytecode_sha256: Some(inc_fp.bytecode_sha256),
+                        clean_bytecode_sha256: None,
+                        remediation: remediation_for_kind(IcDiscrepancyKind::ClassParseError),
+                    });
+                }
+            };
+
+            let language_hint = if item.language_hint == "jvm"
+                && (inc_fp.has_kotlin_metadata || clean_fp.has_kotlin_metadata)
+            {
+                "kotlin".to_string()
+            } else {
+                item.language_hint.clone()
+            };
+
+            match compare_class_fingerprints(
+                &item.rel_class_path,
+                &language_hint,
+                &inc_fp,
+                &clean_fp,
+            ) {
+                Some(discrepancy) => PairOutcome::Discrepancy(discrepancy),
+                None => {
+                    if inc_fp.raw_sha256 == clean_fp.raw_sha256 {
+                        PairOutcome::ExactRawMatch
+                    } else {
+                        PairOutcome::CpReorderedIdentical
+                    }
+                }
+            }
+        }
+        (None, None) => unreachable!("class work item always has at least one path"),
+    }
+}
+
+/// Compare compiled `.class` trees between an incremental workspace and a clean workspace.
+pub fn compare_compiled_trees(
+    incremental_root: &Path,
+    clean_root: &Path,
+    class_dirs: &[PathBuf],
+    max_findings: usize,
+) -> Result<IcComparisonSummary> {
+    if !incremental_root.is_dir() {
+        bail!(
+            "incremental_root '{}' is not a directory",
+            incremental_root.display()
+        );
+    }
+    if !clean_root.is_dir() {
+        bail!("clean_root '{}' is not a directory", clean_root.display());
+    }
+
+    let dirs_to_scan: Vec<PathBuf> = if class_dirs.is_empty() {
+        let mut union = BTreeSet::new();
+        for d in discover_compiled_class_dirs(incremental_root) {
+            union.insert(d);
+        }
+        for d in discover_compiled_class_dirs(clean_root) {
+            union.insert(d);
+        }
+        union.into_iter().collect()
+    } else {
+        let mut unique = BTreeSet::new();
+        for d in class_dirs {
+            unique.insert(d.clone());
+        }
+        unique.into_iter().collect()
+    };
+
+    let mut inc_files = BTreeMap::new();
+    let mut clean_files = BTreeMap::new();
+    for rel_dir in &dirs_to_scan {
+        collect_class_files(incremental_root, rel_dir, &mut inc_files);
+        collect_class_files(clean_root, rel_dir, &mut clean_files);
+    }
+
+    let mut all_keys = BTreeSet::new();
+    for k in inc_files.keys() {
+        all_keys.insert(k.clone());
+    }
+    for k in clean_files.keys() {
+        all_keys.insert(k.clone());
+    }
+
+    let work_items: Vec<ClassPairWorkItem> = all_keys
+        .into_iter()
+        .map(|rel_class_path| {
+            let inc_entry = inc_files.get(&rel_class_path);
+            let clean_entry = clean_files.get(&rel_class_path);
+            let (language_hint, inferred_class_name) = match (inc_entry, clean_entry) {
+                (_, Some((lang, _, name))) => (lang.clone(), name.clone()),
+                (Some((lang, _, name)), None) => (lang.clone(), name.clone()),
+                (None, None) => unreachable!(),
+            };
+            ClassPairWorkItem {
+                rel_class_path,
+                language_hint,
+                inferred_class_name,
+                inc_path: inc_entry.map(|(_, p, _)| p.clone()),
+                clean_path: clean_entry.map(|(_, p, _)| p.clone()),
+            }
+        })
+        .collect();
+
+    let outcomes: Vec<PairOutcome> = work_items.par_iter().map(evaluate_class_pair).collect();
+
+    let mut summary = IcComparisonSummary {
+        classes_compared: outcomes.len(),
+        ..Default::default()
+    };
+    for outcome in outcomes {
+        match outcome {
+            PairOutcome::ExactRawMatch => summary.exact_raw_matches += 1,
+            PairOutcome::CpReorderedIdentical => summary.cp_reordered_identical_count += 1,
+            PairOutcome::Discrepancy(discrepancy) => {
+                if summary.findings.len() < max_findings {
+                    summary.findings.push(discrepancy);
+                } else {
+                    summary.truncated = true;
+                }
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+// ---------------------------------------------------------------------------
+// 2-Run Incremental vs. Clean Compilation Driver
+// ---------------------------------------------------------------------------
+
+/// Verify incremental compilation outputs against a clean `--rerun-tasks --no-build-cache` build
+/// using the real `gradlew` binary in `cfg.project_dir`.
+pub fn verify_incremental_compilation(cfg: &VerifyIcConfig) -> Result<VerifyIcReport> {
+    verify_incremental_compilation_with(cfg, run_gradlew_command)
+}
+
+/// Verify incremental compilation outputs against a clean `--rerun-tasks --no-build-cache` build
+/// using a custom/mock Gradle runner.
+pub fn verify_incremental_compilation_with<F>(
+    cfg: &VerifyIcConfig,
+    mut runner: F,
+) -> Result<VerifyIcReport>
+where
+    F: FnMut(&GradleInvocation) -> Result<GradleInvocationOutput>,
+{
+    if cfg.tasks.is_empty() {
+        bail!("at least one Gradle task must be specified");
+    }
+    if !cfg.project_dir.is_dir() {
+        bail!(
+            "project_dir '{}' is not a directory",
+            cfg.project_dir.display()
+        );
+    }
+
+    // Run 1 (Incremental): execute directly in cfg.project_dir.
+    let mut inc_args = cfg.tasks.clone();
+    inc_args.extend(cfg.gradle_args.iter().cloned());
+    let inc_out = runner(&GradleInvocation {
+        work_dir: cfg.project_dir.clone(),
+        args: inc_args,
+    })
+    .context("incremental Gradle build invocation failed")?;
+
+    // Run 2 (Clean): copy project into an isolated TempDirGuard and run with --rerun-tasks --no-build-cache.
+    let clean_guard = TempDirGuard::new("verify-ic-clean")?;
+    copy_project_for_build(&cfg.project_dir, clean_guard.path())?;
+    let mut clean_args = cfg.tasks.clone();
+    clean_args.push("--rerun-tasks".to_string());
+    clean_args.push("--no-build-cache".to_string());
+    clean_args.extend(cfg.gradle_args.iter().cloned());
+    let clean_out = runner(&GradleInvocation {
+        work_dir: clean_guard.path().to_path_buf(),
+        args: clean_args,
+    })
+    .context("clean Gradle build invocation failed")?;
+
+    let effective_dirs: Vec<PathBuf> = if cfg.class_dirs.is_empty() {
+        let mut union = BTreeSet::new();
+        for d in discover_compiled_class_dirs(&cfg.project_dir) {
+            union.insert(d);
+        }
+        for d in discover_compiled_class_dirs(clean_guard.path()) {
+            union.insert(d);
+        }
+        union.into_iter().collect()
+    } else {
+        let mut unique = BTreeSet::new();
+        for d in &cfg.class_dirs {
+            unique.insert(d.clone());
+        }
+        unique.into_iter().collect()
+    };
+
+    let class_dirs_inspected: Vec<String> = effective_dirs
+        .iter()
+        .map(|p| to_posix_path(p))
+        .collect();
+
+    if inc_out.exit_code != 0 || clean_out.exit_code != 0 {
+        let mut remediations = Vec::new();
+        if inc_out.exit_code != 0 {
+            remediations.push(format!(
+                "Incremental build failed with exit code {}; run `./gradlew --rerun-tasks` to check if stale incremental state caused the compile failure.",
+                inc_out.exit_code
+            ));
+        }
+        if clean_out.exit_code != 0 {
+            remediations.push(format!(
+                "Clean build failed with exit code {}; fix the compilation error before verifying incremental compilation.",
+                clean_out.exit_code
+            ));
+        }
+        let summary = format!(
+            "Build failure prevented class comparison (incremental exit={}, clean exit={}).",
+            inc_out.exit_code, clean_out.exit_code
+        );
+        return Ok(VerifyIcReport {
+            clean_matches_incremental: false,
+            incremental_exit_code: inc_out.exit_code,
+            clean_exit_code: clean_out.exit_code,
+            class_dirs_inspected,
+            classes_compared: 0,
+            exact_raw_matches: 0,
+            cp_reordered_identical_count: 0,
+            findings: Vec::new(),
+            truncated: false,
+            remediations,
+            summary,
+        });
+    }
+
+    let cmp = compare_compiled_trees(
+        &cfg.project_dir,
+        clean_guard.path(),
+        &effective_dirs,
+        cfg.max_findings,
+    )?;
+
+    let clean_matches_incremental =
+        inc_out.exit_code == 0 && clean_out.exit_code == 0 && cmp.findings.is_empty();
+
+    let mut rem_set = BTreeSet::new();
+    for f in &cmp.findings {
+        rem_set.insert(f.remediation.clone());
+    }
+    let remediations: Vec<String> = rem_set.into_iter().collect();
+
+    let summary = if clean_matches_incremental {
+        format!(
+            "Incremental compilation matches clean build across {} classes ({} exact raw, {} CP-reordered identical, 0 false positives).",
+            cmp.classes_compared, cmp.exact_raw_matches, cmp.cp_reordered_identical_count
+        )
+    } else {
+        format!(
+            "Incremental compilation diverged from clean build: {} finding(s) across {} classes ({} exact raw, {} CP-reordered identical){}.",
+            cmp.findings.len(),
+            cmp.classes_compared,
+            cmp.exact_raw_matches,
+            cmp.cp_reordered_identical_count,
+            if cmp.truncated { " [truncated]" } else { "" }
+        )
+    };
+
+    Ok(VerifyIcReport {
+        clean_matches_incremental,
+        incremental_exit_code: inc_out.exit_code,
+        clean_exit_code: clean_out.exit_code,
+        class_dirs_inspected,
+        classes_compared: cmp.classes_compared,
+        exact_raw_matches: cmp.exact_raw_matches,
+        cp_reordered_identical_count: cmp.cp_reordered_identical_count,
+        findings: cmp.findings,
+        truncated: cmp.truncated,
+        remediations,
+        summary,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// Minimal JVMS `.class` builder supporting configurable CP insertion order and attributes.
+    struct TestClassBuilder {
+        cp_entries: Vec<Vec<u8>>,
+        major_version: u16,
+        minor_version: u16,
+        access_flags: u16,
+        this_class_idx: u16,
+        super_class_idx: u16,
+        interfaces: Vec<u16>,
+        fields: Vec<TestField>,
+        methods: Vec<TestMethod>,
+        class_attrs: Vec<(u16, Vec<u8>)>,
+    }
+
+    struct TestField {
+        access_flags: u16,
+        name_idx: u16,
+        desc_idx: u16,
+        attrs: Vec<(u16, Vec<u8>)>,
+    }
+
+    struct TestMethod {
+        access_flags: u16,
+        name_idx: u16,
+        desc_idx: u16,
+        attrs: Vec<(u16, Vec<u8>)>,
+    }
+
+    impl TestClassBuilder {
+        fn new() -> Self {
+            Self {
+                cp_entries: Vec::new(),
+                major_version: 61, // JDK 17
+                minor_version: 0,
+                access_flags: 0x0021, // public super
+                this_class_idx: 0,
+                super_class_idx: 0,
+                interfaces: Vec::new(),
+                fields: Vec::new(),
+                methods: Vec::new(),
+                class_attrs: Vec::new(),
+            }
+        }
+
+        fn push_cp(&mut self, raw: Vec<u8>) -> u16 {
+            self.cp_entries.push(raw);
+            self.cp_entries.len() as u16
+        }
+
+        fn add_utf8(&mut self, s: &str) -> u16 {
+            let mut buf = vec![1u8];
+            let bytes = s.as_bytes();
+            buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            buf.extend_from_slice(bytes);
+            self.push_cp(buf)
+        }
+
+        fn add_int(&mut self, val: i32) -> u16 {
+            let mut buf = vec![3u8];
+            buf.extend_from_slice(&val.to_be_bytes());
+            self.push_cp(buf)
+        }
+
+        fn add_class(&mut self, name_idx: u16) -> u16 {
+            let mut buf = vec![7u8];
+            buf.extend_from_slice(&name_idx.to_be_bytes());
+            self.push_cp(buf)
+        }
+
+        fn add_string(&mut self, utf8_idx: u16) -> u16 {
+            let mut buf = vec![8u8];
+            buf.extend_from_slice(&utf8_idx.to_be_bytes());
+            self.push_cp(buf)
+        }
+
+        fn add_name_and_type(&mut self, name_idx: u16, desc_idx: u16) -> u16 {
+            let mut buf = vec![12u8];
+            buf.extend_from_slice(&name_idx.to_be_bytes());
+            buf.extend_from_slice(&desc_idx.to_be_bytes());
+            self.push_cp(buf)
+        }
+
+        fn add_methodref(&mut self, class_idx: u16, nat_idx: u16) -> u16 {
+            let mut buf = vec![10u8];
+            buf.extend_from_slice(&class_idx.to_be_bytes());
+            buf.extend_from_slice(&nat_idx.to_be_bytes());
+            self.push_cp(buf)
+        }
+
+        fn build(&self) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&CLASS_FILE_MAGIC.to_be_bytes());
+            out.extend_from_slice(&self.minor_version.to_be_bytes());
+            out.extend_from_slice(&self.major_version.to_be_bytes());
+            out.extend_from_slice(&((self.cp_entries.len() + 1) as u16).to_be_bytes());
+            for entry in &self.cp_entries {
+                out.extend_from_slice(entry);
+            }
+            out.extend_from_slice(&self.access_flags.to_be_bytes());
+            out.extend_from_slice(&self.this_class_idx.to_be_bytes());
+            out.extend_from_slice(&self.super_class_idx.to_be_bytes());
+            out.extend_from_slice(&(self.interfaces.len() as u16).to_be_bytes());
+            for iface in &self.interfaces {
+                out.extend_from_slice(&iface.to_be_bytes());
+            }
+            out.extend_from_slice(&(self.fields.len() as u16).to_be_bytes());
+            for f in &self.fields {
+                out.extend_from_slice(&f.access_flags.to_be_bytes());
+                out.extend_from_slice(&f.name_idx.to_be_bytes());
+                out.extend_from_slice(&f.desc_idx.to_be_bytes());
+                out.extend_from_slice(&(f.attrs.len() as u16).to_be_bytes());
+                for (name_idx, payload) in &f.attrs {
+                    out.extend_from_slice(&name_idx.to_be_bytes());
+                    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                    out.extend_from_slice(payload);
+                }
+            }
+            out.extend_from_slice(&(self.methods.len() as u16).to_be_bytes());
+            for m in &self.methods {
+                out.extend_from_slice(&m.access_flags.to_be_bytes());
+                out.extend_from_slice(&m.name_idx.to_be_bytes());
+                out.extend_from_slice(&m.desc_idx.to_be_bytes());
+                out.extend_from_slice(&(m.attrs.len() as u16).to_be_bytes());
+                for (name_idx, payload) in &m.attrs {
+                    out.extend_from_slice(&name_idx.to_be_bytes());
+                    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                    out.extend_from_slice(payload);
+                }
+            }
+            out.extend_from_slice(&(self.class_attrs.len() as u16).to_be_bytes());
+            for (name_idx, payload) in &self.class_attrs {
+                out.extend_from_slice(&name_idx.to_be_bytes());
+                out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                out.extend_from_slice(payload);
+            }
+            out
+        }
+    }
+
+    fn encode_code_attr(
+        max_stack: u16,
+        max_locals: u16,
+        code: &[u8],
+        line_number_table_attr: Option<(u16, u16, u16)>,
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&max_stack.to_be_bytes());
+        p.extend_from_slice(&max_locals.to_be_bytes());
+        p.extend_from_slice(&(code.len() as u32).to_be_bytes());
+        p.extend_from_slice(code);
+        p.extend_from_slice(&0u16.to_be_bytes()); // exception_table_length
+        match line_number_table_attr {
+            Some((lnt_name_idx, start_pc, line_num)) => {
+                p.extend_from_slice(&1u16.to_be_bytes());
+                p.extend_from_slice(&lnt_name_idx.to_be_bytes());
+                p.extend_from_slice(&6u32.to_be_bytes()); // length = 2 + 4
+                p.extend_from_slice(&1u16.to_be_bytes()); // table_length
+                p.extend_from_slice(&start_pc.to_be_bytes());
+                p.extend_from_slice(&line_num.to_be_bytes());
+            }
+            None => {
+                p.extend_from_slice(&0u16.to_be_bytes());
+            }
+        }
+        p
+    }
+
+    fn encode_permitted_subclasses(subclasses: &[u16]) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&(subclasses.len() as u16).to_be_bytes());
+        for &idx in subclasses {
+            p.extend_from_slice(&idx.to_be_bytes());
+        }
+        p
+    }
+
+    fn encode_kotlin_metadata_attr(
+        ann_type_idx: u16,
+        k_name_idx: u16,
+        k_val_idx: u16,
+        d1_name_idx: u16,
+        d1_str_idx: u16,
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&1u16.to_be_bytes()); // num_annotations
+        p.extend_from_slice(&ann_type_idx.to_be_bytes());
+        p.extend_from_slice(&2u16.to_be_bytes()); // num_element_value_pairs
+        // k = <int>
+        p.extend_from_slice(&k_name_idx.to_be_bytes());
+        p.push(b'I');
+        p.extend_from_slice(&k_val_idx.to_be_bytes());
+        // d1 = [ <str> ]
+        p.extend_from_slice(&d1_name_idx.to_be_bytes());
+        p.push(b'[');
+        p.extend_from_slice(&1u16.to_be_bytes());
+        p.push(b's');
+        p.extend_from_slice(&d1_str_idx.to_be_bytes());
+        p
+    }
+
+    fn build_sample_class(
+        reordered_cp: bool,
+        line_number: u16,
+        const_val: i32,
+        inline_str: &str,
+        method_desc: &str,
+        permitted_subs: &[&str],
+        kotlin_d1: Option<&str>,
+    ) -> Vec<u8> {
+        let mut b = TestClassBuilder::new();
+        let (
+            utf8_this,
+            utf8_super,
+            utf8_const_val,
+            utf8_code,
+            utf8_lnt,
+            utf8_field_name,
+            utf8_field_desc,
+            utf8_method_name,
+            utf8_method_desc,
+            utf8_str_lit,
+            utf8_helper_cls,
+            utf8_helper_m,
+            utf8_helper_desc,
+        ) = if !reordered_cp {
+            (
+                b.add_utf8("com/acme/Sample"),
+                b.add_utf8("java/lang/Object"),
+                b.add_utf8("ConstantValue"),
+                b.add_utf8("Code"),
+                b.add_utf8("LineNumberTable"),
+                b.add_utf8("VERSION"),
+                b.add_utf8("I"),
+                b.add_utf8("greet"),
+                b.add_utf8(method_desc),
+                b.add_utf8(inline_str),
+                b.add_utf8("com/acme/Helper"),
+                b.add_utf8("log"),
+                b.add_utf8("(Ljava/lang/String;)V"),
+            )
+        } else {
+            // Reversed / scrambled CP insertion order!
+            let _unused_padding = b.add_utf8("com/acme/UnusedPaddingForCpShift");
+            let u_helper_desc = b.add_utf8("(Ljava/lang/String;)V");
+            let u_helper_m = b.add_utf8("log");
+            let u_helper_cls = b.add_utf8("com/acme/Helper");
+            let u_str_lit = b.add_utf8(inline_str);
+            let u_method_desc = b.add_utf8(method_desc);
+            let u_method_name = b.add_utf8("greet");
+            let u_field_desc = b.add_utf8("I");
+            let u_field_name = b.add_utf8("VERSION");
+            let u_lnt = b.add_utf8("LineNumberTable");
+            let u_code = b.add_utf8("Code");
+            let u_const_val = b.add_utf8("ConstantValue");
+            let u_super = b.add_utf8("java/lang/Object");
+            let u_this = b.add_utf8("com/acme/Sample");
+            (
+                u_this,
+                u_super,
+                u_const_val,
+                u_code,
+                u_lnt,
+                u_field_name,
+                u_field_desc,
+                u_method_name,
+                u_method_desc,
+                u_str_lit,
+                u_helper_cls,
+                u_helper_m,
+                u_helper_desc,
+            )
+        };
+
+        let cls_this = b.add_class(utf8_this);
+        let cls_super = b.add_class(utf8_super);
+        let cls_helper = b.add_class(utf8_helper_cls);
+        let nat_helper = b.add_name_and_type(utf8_helper_m, utf8_helper_desc);
+        let mref_helper = b.add_methodref(cls_helper, nat_helper);
+        let str_lit_idx = b.add_string(utf8_str_lit);
+        let int_const_idx = b.add_int(const_val);
+
+        b.this_class_idx = cls_this;
+        b.super_class_idx = cls_super;
+
+        // Static final field with ConstantValue
+        b.fields.push(TestField {
+            access_flags: 0x0019, // public static final
+            name_idx: utf8_field_name,
+            desc_idx: utf8_field_desc,
+            attrs: vec![(utf8_const_val, int_const_idx.to_be_bytes().to_vec())],
+        });
+
+        // Bytecode: ldc <str_lit_idx>, invokestatic <mref_helper>, return
+        let mut code = Vec::new();
+        if str_lit_idx <= 255 {
+            code.push(0x12); // ldc
+            code.push(str_lit_idx as u8);
+        } else {
+            code.push(0x13); // ldc_w
+            code.extend_from_slice(&str_lit_idx.to_be_bytes());
+        }
+        code.push(0xb8); // invokestatic
+        code.extend_from_slice(&mref_helper.to_be_bytes());
+        code.push(0xb1); // return
+
+        let code_payload = encode_code_attr(1, 1, &code, Some((utf8_lnt, 0, line_number)));
+        b.methods.push(TestMethod {
+            access_flags: 0x0009,
+            name_idx: utf8_method_name,
+            desc_idx: utf8_method_desc,
+            attrs: vec![(utf8_code, code_payload)],
+        });
+
+        if !permitted_subs.is_empty() {
+            let ps_attr_name = b.add_utf8("PermittedSubclasses");
+            let mut sub_indices = Vec::new();
+            let iter: Box<dyn Iterator<Item = &&str>> = if reordered_cp {
+                Box::new(permitted_subs.iter().rev())
+            } else {
+                Box::new(permitted_subs.iter())
+            };
+            for sub in iter {
+                let u = b.add_utf8(sub);
+                sub_indices.push(b.add_class(u));
+            }
+            b.class_attrs
+                .push((ps_attr_name, encode_permitted_subclasses(&sub_indices)));
+        }
+
+        if let Some(d1_val) = kotlin_d1 {
+            let rva_attr = b.add_utf8("RuntimeVisibleAnnotations");
+            let km_type = b.add_utf8("Lkotlin/Metadata;");
+            let k_name = b.add_utf8("k");
+            let k_val = b.add_int(1);
+            let d1_name = b.add_utf8("d1");
+            let d1_val_idx = b.add_utf8(d1_val);
+            b.class_attrs.push((
+                rva_attr,
+                encode_kotlin_metadata_attr(km_type, k_name, k_val, d1_name, d1_val_idx),
+            ));
+        }
+
+        b.build()
+    }
+
+    #[test]
+    fn test_zero_false_positives_on_cp_reorder_and_line_table() {
+        let clean_bytes = build_sample_class(
+            false,
+            10,
+            42,
+            "hello",
+            "()V",
+            &["com/acme/SubA", "com/acme/SubB"],
+            Some("meta-v1"),
+        );
+        let inc_bytes = build_sample_class(
+            true,
+            99,
+            42,
+            "hello",
+            "()V",
+            &["com/acme/SubA", "com/acme/SubB"],
+            Some("meta-v1"),
+        );
+
+        let clean_fp = fingerprint_class_bytes(&clean_bytes).expect("parse clean class");
+        let inc_fp = fingerprint_class_bytes(&inc_bytes).expect("parse inc class");
+
+        assert_ne!(clean_fp.raw_sha256, inc_fp.raw_sha256);
+        assert_eq!(clean_fp.abi_sha256, inc_fp.abi_sha256);
+        assert_eq!(clean_fp.bytecode_sha256, inc_fp.bytecode_sha256);
+
+        let inc_root = tempdir().unwrap();
+        let clean_root = tempdir().unwrap();
+        let rel_dir = PathBuf::from("build/classes/kotlin/main");
+        fs::create_dir_all(inc_root.path().join(&rel_dir).join("com/acme")).unwrap();
+        fs::create_dir_all(clean_root.path().join(&rel_dir).join("com/acme")).unwrap();
+        fs::write(
+            inc_root
+                .path()
+                .join(&rel_dir)
+                .join("com/acme/Sample.class"),
+            &inc_bytes,
+        )
+        .unwrap();
+        fs::write(
+            clean_root
+                .path()
+                .join(&rel_dir)
+                .join("com/acme/Sample.class"),
+            &clean_bytes,
+        )
+        .unwrap();
+
+        let summary = compare_compiled_trees(inc_root.path(), clean_root.path(), &[], 128).unwrap();
+        assert_eq!(summary.classes_compared, 1);
+        assert_eq!(summary.exact_raw_matches, 0);
+        assert_eq!(summary.cp_reordered_identical_count, 1);
+        assert!(summary.findings.is_empty());
+    }
+
+    #[test]
+    fn test_constant_value_drift() {
+        let inc_bytes = build_sample_class(false, 10, 1, "hello", "()V", &[], None);
+        let clean_bytes = build_sample_class(false, 10, 2, "hello", "()V", &[], None);
+
+        let inc_fp = fingerprint_class_bytes(&inc_bytes).unwrap();
+        let clean_fp = fingerprint_class_bytes(&clean_bytes).unwrap();
+
+        let diff = compare_class_fingerprints(
+            "build/classes/java/main/com/acme/Sample.class",
+            "java",
+            &inc_fp,
+            &clean_fp,
+        )
+        .expect("expected ConstantValueDrift");
+        assert_eq!(diff.kind, IcDiscrepancyKind::ConstantValueDrift);
+        assert!(diff.details.iter().any(|d| d.contains("VERSION:I")));
+    }
+
+    #[test]
+    fn test_inline_or_bytecode_drift_and_switch_alignment() {
+        // Test 3a: ldc string constant drift
+        let inc_bytes = build_sample_class(false, 10, 42, "v1", "()V", &[], None);
+        let clean_bytes = build_sample_class(false, 10, 42, "v2", "()V", &[], None);
+        let inc_fp = fingerprint_class_bytes(&inc_bytes).unwrap();
+        let clean_fp = fingerprint_class_bytes(&clean_bytes).unwrap();
+
+        let diff = compare_class_fingerprints(
+            "build/classes/kotlin/main/com/acme/Sample.class",
+            "kotlin",
+            &inc_fp,
+            &clean_fp,
+        )
+        .expect("expected InlineOrBytecodeDrift");
+        assert_eq!(diff.kind, IcDiscrepancyKind::InlineOrBytecodeDrift);
+        assert!(diff.details.iter().any(|d| d.contains("greet()V")));
+
+        // Test 3b: tableswitch & lookupswitch canonicalization with bipush change
+        let mut b1 = TestClassBuilder::new();
+        let u_this1 = b1.add_utf8("com/acme/Sw");
+        let u_sup1 = b1.add_utf8("java/lang/Object");
+        let u_code1 = b1.add_utf8("Code");
+        let u_mn1 = b1.add_utf8("pick");
+        let u_md1 = b1.add_utf8("(I)I");
+        b1.this_class_idx = b1.add_class(u_this1);
+        b1.super_class_idx = b1.add_class(u_sup1);
+        // iload_1 (1B), tableswitch (pc=1 -> pad=2 -> default=20, low=0, high=1, off0=24, off1=27),
+        // bipush 1 (2B), ireturn (1B)
+        let sw_code_1 = vec![
+            0x1b, // pc 0: iload_1
+            0xaa, // pc 1: tableswitch
+            0x00, 0x00, // padding to pc 4
+            0, 0, 0, 20, // default
+            0, 0, 0, 0, // low
+            0, 0, 0, 1, // high
+            0, 0, 0, 24, // off[0]
+            0, 0, 0, 27, // off[1]
+            0x10, 1, // bipush 1
+            0xac, // ireturn
+        ];
+        b1.methods.push(TestMethod {
+            access_flags: 0x0009,
+            name_idx: u_mn1,
+            desc_idx: u_md1,
+            attrs: vec![(u_code1, encode_code_attr(2, 2, &sw_code_1, None))],
+        });
+
+        let mut b2 = TestClassBuilder::new();
+        let u_this2 = b2.add_utf8("com/acme/Sw");
+        let u_sup2 = b2.add_utf8("java/lang/Object");
+        let u_code2 = b2.add_utf8("Code");
+        let u_mn2 = b2.add_utf8("pick");
+        let u_md2 = b2.add_utf8("(I)I");
+        b2.this_class_idx = b2.add_class(u_this2);
+        b2.super_class_idx = b2.add_class(u_sup2);
+        let mut sw_code_2 = sw_code_1.clone();
+        sw_code_2[25] = 2; // bipush 2
+        b2.methods.push(TestMethod {
+            access_flags: 0x0009,
+            name_idx: u_mn2,
+            desc_idx: u_md2,
+            attrs: vec![(u_code2, encode_code_attr(2, 2, &sw_code_2, None))],
+        });
+
+        let fp1 = fingerprint_class_bytes(&b1.build()).unwrap();
+        let fp2 = fingerprint_class_bytes(&b2.build()).unwrap();
+        let sw_diff = compare_class_fingerprints(
+            "build/classes/java/main/com/acme/Sw.class",
+            "java",
+            &fp1,
+            &fp2,
+        )
+        .expect("expected InlineOrBytecodeDrift for bipush inside switch");
+        assert_eq!(sw_diff.kind, IcDiscrepancyKind::InlineOrBytecodeDrift);
+    }
+
+    #[test]
+    fn test_abi_mismatch_permitted_subclasses_and_method_descriptor() {
+        // Stale PermittedSubclasses
+        let inc_bytes = build_sample_class(
+            false,
+            10,
+            42,
+            "hello",
+            "()V",
+            &["com/acme/SubA"],
+            None,
+        );
+        let clean_bytes = build_sample_class(
+            false,
+            10,
+            42,
+            "hello",
+            "()V",
+            &["com/acme/SubA", "com/acme/SubB"],
+            None,
+        );
+        let inc_fp = fingerprint_class_bytes(&inc_bytes).unwrap();
+        let clean_fp = fingerprint_class_bytes(&clean_bytes).unwrap();
+        let diff = compare_class_fingerprints(
+            "build/classes/java/main/com/acme/Sample.class",
+            "java",
+            &inc_fp,
+            &clean_fp,
+        )
+        .expect("expected AbiMismatch for PermittedSubclasses");
+        assert_eq!(diff.kind, IcDiscrepancyKind::AbiMismatch);
+        assert!(diff
+            .details
+            .iter()
+            .any(|d| d.contains("PermittedSubclasses")));
+
+        // Method descriptor change
+        let inc_m = build_sample_class(false, 10, 42, "hello", "()V", &[], None);
+        let clean_m = build_sample_class(false, 10, 42, "hello", "(I)V", &[], None);
+        let m_diff = compare_class_fingerprints(
+            "build/classes/java/main/com/acme/Sample.class",
+            "java",
+            &fingerprint_class_bytes(&inc_m).unwrap(),
+            &fingerprint_class_bytes(&clean_m).unwrap(),
+        )
+        .expect("expected AbiMismatch for method descriptor");
+        assert_eq!(m_diff.kind, IcDiscrepancyKind::AbiMismatch);
+    }
+
+    #[test]
+    fn test_kotlin_metadata_drift() {
+        let inc_bytes = build_sample_class(false, 10, 42, "hello", "()V", &[], Some("meta-v1"));
+        let clean_bytes = build_sample_class(false, 10, 42, "hello", "()V", &[], Some("meta-v2"));
+        let inc_fp = fingerprint_class_bytes(&inc_bytes).unwrap();
+        let clean_fp = fingerprint_class_bytes(&clean_bytes).unwrap();
+
+        let diff = compare_class_fingerprints(
+            "build/classes/kotlin/main/com/acme/Sample.class",
+            "kotlin",
+            &inc_fp,
+            &clean_fp,
+        )
+        .expect("expected KotlinMetadataDrift");
+        assert_eq!(diff.kind, IcDiscrepancyKind::KotlinMetadataDrift);
+        assert!(diff.details.iter().any(|d| d.contains("@kotlin.Metadata")));
+    }
+
+    #[test]
+    fn test_missing_and_stale_extra_classes_in_trees() {
+        let inc_root = tempdir().unwrap();
+        let clean_root = tempdir().unwrap();
+        let rel_dir = PathBuf::from("build/classes/java/main");
+        fs::create_dir_all(inc_root.path().join(&rel_dir).join("com/acme")).unwrap();
+        fs::create_dir_all(clean_root.path().join(&rel_dir).join("com/acme")).unwrap();
+
+        let bytes = build_sample_class(false, 10, 42, "hello", "()V", &[], None);
+        fs::write(
+            inc_root
+                .path()
+                .join(&rel_dir)
+                .join("com/acme/Orphan.class"),
+            &bytes,
+        )
+        .unwrap();
+        fs::write(
+            clean_root
+                .path()
+                .join(&rel_dir)
+                .join("com/acme/Generated.class"),
+            &bytes,
+        )
+        .unwrap();
+
+        let summary = compare_compiled_trees(inc_root.path(), clean_root.path(), &[], 128).unwrap();
+        assert_eq!(summary.classes_compared, 2);
+        assert_eq!(summary.findings.len(), 2);
+        assert_eq!(
+            summary.findings[0].kind,
+            IcDiscrepancyKind::MissingInIncremental
+        );
+        assert_eq!(
+            summary.findings[1].kind,
+            IcDiscrepancyKind::StaleExtraInIncremental
+        );
+    }
+
+    #[test]
+    fn test_verify_incremental_compilation_with_mock_runner() {
+        let project = tempdir().unwrap();
+        fs::write(project.path().join("build.gradle.kts"), "// root").unwrap();
+        // Ensure `src` and `.git` are ignored by discover_compiled_class_dirs.
+        fs::create_dir_all(project.path().join("src/main/build/classes/java/main")).unwrap();
+        fs::create_dir_all(project.path().join(".git/build/classes/java/main")).unwrap();
+
+        let inc_class = build_sample_class(true, 55, 10, "stale-inline", "()V", &[], None);
+        let clean_class = build_sample_class(false, 12, 10, "fresh-inline", "()V", &[], None);
+        let matching_class = build_sample_class(false, 10, 99, "same", "()V", &[], None);
+        let matching_reordered = build_sample_class(true, 88, 99, "same", "()V", &[], None);
+
+        let cfg = VerifyIcConfig {
+            project_dir: project.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        let mut call_count = 0usize;
+        let report = verify_incremental_compilation_with(&cfg, |inv| {
+            call_count += 1;
+            let class_dir = inv.work_dir.join("build/classes/kotlin/main/com/acme");
+            fs::create_dir_all(&class_dir)?;
+            if call_count == 1 {
+                assert!(!inv.args.iter().any(|a| a == "--rerun-tasks"));
+                fs::write(class_dir.join("Sample.class"), &inc_class)?;
+                fs::write(class_dir.join("Stable.class"), &matching_reordered)?;
+            } else {
+                assert!(inv.args.iter().any(|a| a == "--rerun-tasks"));
+                assert!(inv.args.iter().any(|a| a == "--no-build-cache"));
+                fs::write(class_dir.join("Sample.class"), &clean_class)?;
+                fs::write(class_dir.join("Stable.class"), &matching_class)?;
+            }
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert_eq!(call_count, 2);
+        assert!(!report.clean_matches_incremental);
+        assert_eq!(report.incremental_exit_code, 0);
+        assert_eq!(report.clean_exit_code, 0);
+        assert_eq!(
+            report.class_dirs_inspected,
+            vec!["build/classes/kotlin/main".to_string()]
+        );
+        assert_eq!(report.classes_compared, 2);
+        assert_eq!(report.exact_raw_matches, 0);
+        assert_eq!(report.cp_reordered_identical_count, 1);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].kind, IcDiscrepancyKind::InlineOrBytecodeDrift);
+        assert_eq!(report.findings[0].language_hint, "kotlin");
+        assert!(!report.remediations.is_empty());
+
+        let json = serde_json::to_string(&report).expect("serialize VerifyIcReport");
+        assert!(json.contains("cleanMatchesIncremental"));
+    }
+}

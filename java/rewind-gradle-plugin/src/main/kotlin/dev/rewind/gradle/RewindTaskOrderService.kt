@@ -1,16 +1,26 @@
 package dev.rewind.gradle
 
+import org.gradle.api.Action
+import org.gradle.api.Task
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.logging.Logging
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.Provider
 import org.gradle.api.services.BuildService
 import org.gradle.api.services.BuildServiceParameters
 import org.gradle.tooling.events.FinishEvent
 import org.gradle.tooling.events.OperationCompletionListener
 import org.gradle.tooling.events.task.TaskFailureResult
 import org.gradle.tooling.events.task.TaskFinishEvent
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
 import java.util.Collections
+import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Level 2 BuildService recording observed task execution order when rewindTaskOrder / taskOrderSeed is active.
@@ -26,16 +36,103 @@ abstract class RewindTaskOrderService :
         val logSeedOnFailure: Property<Boolean>
         val swapTaskPair: Property<String>
         val forceTaskOrder: Property<String>
+        val projectDirPath: Property<String>
+        val controlFilePath: Property<String>
+        val maxWorkers: Property<Int>
+        val controlTimeoutMs: Property<Long>
     }
 
     private val executedTasks: MutableList<String> = Collections.synchronizedList(mutableListOf())
     private val anyFailed = AtomicBoolean(false)
+
+    private val gateLock = ReentrantLock()
+    private val gateCond = gateLock.newCondition()
+    private var controlLoaded = false
+    private var activeControl: ActiveTaskOrderControl? = null
+    private var activeOrder: List<String> = emptyList()
+    private val activeRankByPath = HashMap<String, Int>()
+    private val completedTasks = HashSet<String>()
+    private val runningTasks = HashSet<String>()
+    private val waitingByRank = TreeMap<Int, String>()
+    private val forceReleasedRanks = HashSet<Int>()
+
+    private fun ensureControlLoadedLocked() {
+        if (controlLoaded) return
+        controlLoaded = true
+        val projPath = parameters.projectDirPath.orNull?.trim()?.takeIf { it.isNotEmpty() }
+        val overridePath = parameters.controlFilePath.orNull?.trim()?.takeIf { it.isNotEmpty() }
+        if (projPath == null && overridePath == null) return
+        val baseDir = File(projPath ?: ".")
+        val loaded = runCatching { readActiveTaskOrderControl(baseDir, overridePath) }.getOrNull() ?: return
+        activeControl = loaded
+        val deduped = loaded.taskOrder.distinct()
+        activeOrder = deduped
+        deduped.forEachIndexed { idx, path ->
+            activeRankByPath[path] = idx
+        }
+    }
+
+    fun awaitTurn(taskPath: String) {
+        gateLock.withLock {
+            ensureControlLoadedLocked()
+            val myRank = activeRankByPath[taskPath] ?: return
+            val timeoutMs = parameters.controlTimeoutMs.getOrElse(10_000L).coerceAtLeast(1L)
+            val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
+            val workers = parameters.maxWorkers.getOrElse(2).coerceAtLeast(1)
+
+            try {
+                while (!hasAllEarlierCompletedLocked(myRank) && myRank !in forceReleasedRanks) {
+                    waitingByRank[myRank] = taskPath
+                    val remainingNs = deadlineNs - System.nanoTime()
+                    if (remainingNs <= 0L) {
+                        break
+                    }
+                    if (runningTasks.isEmpty() && waitingByRank.size >= workers) {
+                        val graceNs = minOf(remainingNs, 30_000_000L)
+                        gateCond.awaitNanos(graceNs)
+                        if (runningTasks.isEmpty() &&
+                            waitingByRank.size >= workers &&
+                            waitingByRank.firstKey() == myRank
+                        ) {
+                            forceReleasedRanks.add(myRank)
+                            break
+                        }
+                    } else {
+                        gateCond.awaitNanos(minOf(remainingNs, 50_000_000L))
+                    }
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } finally {
+                waitingByRank.remove(myRank, taskPath)
+                runningTasks.add(taskPath)
+            }
+        }
+    }
+
+    private fun hasAllEarlierCompletedLocked(myRank: Int): Boolean {
+        for (idx in 0 until myRank) {
+            if (activeOrder[idx] !in completedTasks) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fun markTaskFinished(taskPath: String) {
+        gateLock.withLock {
+            runningTasks.remove(taskPath)
+            completedTasks.add(taskPath)
+            gateCond.signalAll()
+        }
+    }
 
     override fun onFinish(event: FinishEvent) {
         if (event is TaskFinishEvent) {
             executedTasks.add(
                 formatTaskOrderEntry(event.descriptor.taskPath, event.result.javaClass.simpleName)
             )
+            markTaskFinished(event.descriptor.taskPath)
             if (event.result is TaskFailureResult && anyFailed.compareAndSet(false, true)) {
                 if (parameters.logSeedOnFailure.getOrElse(false)) {
                     val seedVal = parameters.seed.getOrElse(0L)
@@ -48,6 +145,124 @@ abstract class RewindTaskOrderService :
     }
 
     internal companion object {
+        internal const val ACTIVE_TASK_ORDER_MAGIC = "RWTO0001"
+        internal const val ACTIVE_TASK_ORDER_VERSION = 1
+        internal const val ACTIVE_TASK_ORDER_BIN_REL = ".rewind/active-task-order.bin"
+        internal const val ACTIVE_TASK_ORDER_JSON_REL = ".rewind/active-task-order.json"
+
+        internal data class ActiveTaskOrderControl(
+            val seed: Long,
+            val taskOrder: List<String>,
+            val swapPair: Pair<String, String>? = null,
+            val sourcePath: String? = null
+        )
+
+        internal fun encodeActiveTaskOrderBin(seed: Long, taskOrder: List<String>): ByteArray {
+            val encodedPaths = taskOrder.map { it.toByteArray(StandardCharsets.UTF_8) }
+            val bodyBytes = encodedPaths.sumOf { 4 + it.size }
+            val totalBytes = 8 + 4 + 4 + 8 + 4 + bodyBytes
+            val buf = ByteBuffer.allocate(totalBytes).order(ByteOrder.LITTLE_ENDIAN)
+            buf.put(ACTIVE_TASK_ORDER_MAGIC.toByteArray(StandardCharsets.US_ASCII))
+            buf.putInt(ACTIVE_TASK_ORDER_VERSION)
+            buf.putInt(0)
+            buf.putLong(seed)
+            buf.putInt(encodedPaths.size)
+            for (pathBytes in encodedPaths) {
+                buf.putInt(pathBytes.size)
+                buf.put(pathBytes)
+            }
+            return buf.array()
+        }
+
+        internal fun decodeActiveTaskOrderBin(bytes: ByteArray): ActiveTaskOrderControl {
+            if (bytes.size < 28) {
+                throw IllegalArgumentException("Active task order binary too short: ${bytes.size} bytes")
+            }
+            val magic = String(bytes, 0, 8, StandardCharsets.US_ASCII)
+            if (magic != ACTIVE_TASK_ORDER_MAGIC) {
+                throw IllegalArgumentException("Invalid active task order magic: '$magic'")
+            }
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            buf.position(8)
+            val version = buf.getInt()
+            if (version != ACTIVE_TASK_ORDER_VERSION) {
+                throw IllegalArgumentException("Unsupported active task order version: $version")
+            }
+            buf.getInt() // reserved flags
+            val seed = buf.getLong()
+            val count = buf.getInt()
+            if (count < 0 || count > 1_000_000) {
+                throw IllegalArgumentException("Invalid task count in active task order binary: $count")
+            }
+            val tasks = ArrayList<String>(count)
+            for (i in 0 until count) {
+                if (buf.remaining() < 4) {
+                    throw IllegalArgumentException("Truncated task length at index $i")
+                }
+                val len = buf.getInt()
+                if (len < 0 || len > buf.remaining()) {
+                    throw IllegalArgumentException("Invalid task string length $len at index $i")
+                }
+                val strBytes = ByteArray(len)
+                buf.get(strBytes)
+                tasks.add(String(strBytes, StandardCharsets.UTF_8))
+            }
+            return ActiveTaskOrderControl(seed = seed, taskOrder = tasks)
+        }
+
+        internal fun readActiveTaskOrderControl(
+            projectDir: File,
+            overridePath: String? = null
+        ): ActiveTaskOrderControl? {
+            val explicitFile = overridePath
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { raw ->
+                    val f = File(raw)
+                    if (f.isAbsolute || f.isFile) f else File(projectDir, raw)
+                }
+            if (explicitFile != null) {
+                return if (explicitFile.isFile) decodeControlFile(explicitFile) else null
+            }
+            val binFile = File(projectDir, ACTIVE_TASK_ORDER_BIN_REL)
+            if (binFile.isFile) {
+                return decodeControlFile(binFile)
+            }
+            val jsonFile = File(projectDir, ACTIVE_TASK_ORDER_JSON_REL)
+            if (jsonFile.isFile) {
+                return decodeControlFile(jsonFile)
+            }
+            return null
+        }
+
+        private fun decodeControlFile(file: File): ActiveTaskOrderControl {
+            val bytes = file.readBytes()
+            val hasMagic = bytes.size >= 8 &&
+                String(bytes, 0, 8, StandardCharsets.US_ASCII) == ACTIVE_TASK_ORDER_MAGIC
+            if (hasMagic || file.name.endsWith(".bin", ignoreCase = true)) {
+                return decodeActiveTaskOrderBin(bytes).copy(sourcePath = file.absolutePath)
+            }
+            val obj = RewindJson.asObject(RewindJson.parse(String(bytes, StandardCharsets.UTF_8)))
+            val seed = RewindJson.asLong(obj["seed"], 0L)
+            val order = if (obj.containsKey("order")) {
+                RewindJson.asStringList(obj["order"])
+            } else {
+                RewindJson.asStringList(obj["taskOrder"])
+            }
+            val swapList = RewindJson.asStringList(obj["swapPair"])
+            val swapPair = if (swapList.size == 2 && swapList[0] != swapList[1]) {
+                swapList[0] to swapList[1]
+            } else {
+                null
+            }
+            return ActiveTaskOrderControl(
+                seed = seed,
+                taskOrder = order,
+                swapPair = swapPair,
+                sourcePath = file.absolutePath
+            )
+        }
+
         internal fun formatTaskOrderEntry(taskPath: String, resultClassSimpleName: String): String {
             val result = resultClassSimpleName
                 .removePrefix("DefaultTask")
@@ -416,7 +631,8 @@ abstract class RewindTaskOrderService :
     override fun close() {
         val out = parameters.outputFile.asFile.get()
         out.parentFile.mkdirs()
-        val seedVal = parameters.seed.getOrElse(0L)
+        val ctrl = gateLock.withLock { activeControl }
+        val seedVal = parameters.seed.orNull ?: ctrl?.seed ?: 0L
         val swapVal = parameters.swapTaskPair.orNull?.trim()?.takeIf { it.isNotEmpty() }
         val forceVal = parameters.forceTaskOrder.orNull?.trim()?.takeIf { it.isNotEmpty() }
         val lines = buildList {
@@ -427,11 +643,43 @@ abstract class RewindTaskOrderService :
             if (forceVal != null) {
                 add("# rewind forceTaskOrder=$forceVal")
             }
+            if (ctrl != null) {
+                ctrl.sourcePath?.let { add("# rewind activeTaskOrderSource=$it") }
+                if (ctrl.taskOrder.isNotEmpty()) {
+                    add("# rewind activeTaskOrder=${ctrl.taskOrder.joinToString(",")}")
+                }
+            }
             synchronized(executedTasks) {
                 addAll(executedTasks)
             }
         }
         out.writeText(lines.joinToString("\n", postfix = "\n"))
+    }
+}
+
+/**
+ * Configuration-cache-safe `doFirst` gate action blocking until prior tasks in the runtime
+ * active task order have completed (with worker-saturation and timeout deadlock guards).
+ */
+internal class RewindTaskOrderGateAction(
+    private val serviceProvider: Provider<RewindTaskOrderService>,
+    private val taskPath: String
+) : Action<Task> {
+    override fun execute(task: Task) {
+        serviceProvider.get().awaitTurn(taskPath)
+    }
+}
+
+/**
+ * Configuration-cache-safe `doLast` action notifying [RewindTaskOrderService] immediately upon
+ * task action completion so waiting downstream tasks unblock promptly.
+ */
+internal class RewindTaskOrderFinishAction(
+    private val serviceProvider: Provider<RewindTaskOrderService>,
+    private val taskPath: String
+) : Action<Task> {
+    override fun execute(task: Task) {
+        serviceProvider.get().markTaskFinished(taskPath)
     }
 }
 

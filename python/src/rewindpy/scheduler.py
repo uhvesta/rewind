@@ -61,6 +61,10 @@ from .protocol import (
     normalize_loc,
     read_schedule_bin,
 )
+from .stacklet import (
+    StackletPool,
+    can_fork_mid_execution as _stacklet_can_fork_mid_execution,
+)
 
 
 class RewindAbortError(BaseException):
@@ -797,6 +801,10 @@ class RewindScheduler:
         turbo_prefix_until_step: int = 0,
         snapshot_keypoint_step: int | None = None,
         snapshot_control_pipe: str | None = None,
+        target_bci_set: list[str] | tuple[str, ...] | None = None,
+        use_stacklets: bool = False,
+        checkpoint_step: int | None = None,
+        checkpoint_callback: Callable[[int, Any], None] | None = None,
     ) -> None:
         self.mode = "run" if mode == "check" else mode
         norm_strategy = str(strategy or "pct").strip().lower() or "pct"
@@ -962,6 +970,17 @@ class RewindScheduler:
             else:
                 self.snapshot_keypoint_step = None
         self._snapshot_keypoint_done: bool = False
+        self.target_bci_set: tuple[str, ...] = tuple(
+            dict.fromkeys(str(s).strip() for s in (target_bci_set or ()) if str(s).strip())
+        )
+        self.use_stacklets: bool = bool(use_stacklets)
+        self.stacklet_pool: StackletPool | None = StackletPool() if self.use_stacklets else None
+        if checkpoint_step is not None and int(checkpoint_step) < 0:
+            raise ValueError("checkpoint_step must be >= 0")
+        self.checkpoint_step: int | None = int(checkpoint_step) if checkpoint_step is not None else None
+        self._checkpoint_callback = checkpoint_callback
+        self._checkpoint_fired: bool = False
+        self._crash_slice: dict[str, Any] | None = None
         self._caller_loc_cache: dict[tuple[Any, int, bool], str] = {}
         self._forced_applied: bool = False
         self._counterfactual_diverged: bool = False
@@ -1190,7 +1209,7 @@ class RewindScheduler:
         t0_prio = (
             (0, self._sched_rng.next_u64())
             if (
-                self.strategy in ("pct", "pct-sync", "wakeup", "conflict", "starve", "guided", "exhaustive")
+                self.strategy in ("pct", "pct-sync", "wakeup", "conflict", "starve", "guided", "exhaustive", "surgical")
                 or self._in_prefix
             )
             else (0, 0)
@@ -1618,12 +1637,12 @@ class RewindScheduler:
                 self.forced_step = None
                 self.forced_tid = None
             base_step = step if new_forced_tid is not None else max(0, step - 1)
-            if self.strategy in ("pct", "pct-sync", "wakeup", "conflict", "starve", "guided", "exhaustive"):
+            if self.strategy in ("pct", "pct-sync", "wakeup", "conflict", "starve", "guided", "exhaustive", "surgical"):
                 for tid in sorted(self._threads.keys()):
                     t = self._threads[tid]
                     if t.state != "finished":
                         t.prio = (0, self._sched_rng.next_u64())
-                if self.strategy in ("pct", "guided", "exhaustive"):
+                if self.strategy in ("pct", "guided", "exhaustive", "surgical"):
                     self._init_pct_locked(base_step=base_step)
                 elif self.strategy == "pct-sync":
                     self._init_pct_locked(base_step=self.sync_step)
@@ -2139,6 +2158,11 @@ class RewindScheduler:
                     self.manifest.write_manifest(self.schedule_writer.path.parent / "manifest.json")
                 except Exception:
                     pass
+            if self.failure_info is not None and self._crash_slice is not None:
+                meta = dict(self.failure_info.metadata) if self.failure_info.metadata else {}
+                meta["crashSlice"] = self._crash_slice
+                self.failure_info.metadata = meta
+
             if self._should_write_branch_points(status):
                 try:
                     self._write_branch_points_file(status)
@@ -2147,6 +2171,11 @@ class RewindScheduler:
             self._clear_heavy_state_after_finish()
             return status, exit_code, self.failure_info, event_hash, event_count
         finally:
+            if self.stacklet_pool is not None:
+                try:
+                    self.stacklet_pool.close()
+                except Exception:
+                    pass
             self._stop_owned_process_watchdog()
             _set_active_scheduler(None)
 
@@ -2288,7 +2317,7 @@ class RewindScheduler:
             prio = (
                 (0, self._sched_rng.next_u64())
                 if (
-                    self.strategy in ("pct", "pct-sync", "wakeup", "conflict", "starve", "guided", "exhaustive")
+                    self.strategy in ("pct", "pct-sync", "wakeup", "conflict", "starve", "guided", "exhaustive", "surgical")
                     or self._in_prefix
                 )
                 else (0, 0)
@@ -2780,7 +2809,7 @@ class RewindScheduler:
             self._in_turbo_prefix = self._is_in_turbo_prefix_locked()
 
             if not self._pct_initialized:
-                if self.strategy in ("pct", "pct-sync", "conflict", "guided", "exhaustive"):
+                if self.strategy in ("pct", "pct-sync", "conflict", "guided", "exhaustive", "surgical"):
                     self._init_pct_locked(base_step=0)
                 elif self.strategy == "wakeup" and self.seed > 0:
                     self._init_pct_locked(base_step=0)
@@ -6483,7 +6512,7 @@ class RewindScheduler:
         if (
             self._cal_first_concurrent_step is not None
             and self._cal_last_concurrent_step is not None
-            and self.strategy in ("pct", "guided", "exhaustive")
+            and self.strategy in ("pct", "guided", "exhaustive", "surgical")
         ):
             win_start = max(base_step + 1, self._cal_first_concurrent_step)
             win_end = max(win_start, self._cal_last_concurrent_step)
@@ -6581,12 +6610,12 @@ class RewindScheduler:
         self._starve_victim_tid = None
         self._starve_remaining = 0
         self._starve_epoch = 0
-        if self.strategy in ("pct", "pct-sync", "wakeup", "conflict", "starve", "guided", "exhaustive"):
+        if self.strategy in ("pct", "pct-sync", "wakeup", "conflict", "starve", "guided", "exhaustive", "surgical"):
             for tid in sorted(self._threads.keys()):
                 t = self._threads[tid]
                 if t.state != "finished":
                     t.prio = (0, self._sched_rng.next_u64())
-            if self.strategy in ("pct", "guided", "exhaustive"):
+            if self.strategy in ("pct", "guided", "exhaustive", "surgical"):
                 self._init_pct_locked(base_step=k)
             elif self.strategy == "pct-sync":
                 self._init_pct_locked(base_step=self.sync_step)
@@ -6597,6 +6626,107 @@ class RewindScheduler:
                 self._wakeup_skip_steps = 0
                 if self.seed > 0:
                     self._init_pct_locked(base_step=self.sync_step)
+
+    def attach_crash_slice(self, crash_slice: dict[str, Any] | None) -> None:
+        """Attach a causal crash slice dict to be included in FailureInfo.metadata."""
+        self._crash_slice = crash_slice
+
+    def can_fork_mid_execution(self) -> bool:
+        """Return True if execution is single-OS-threaded and safe for mid-execution os.fork()."""
+        return _stacklet_can_fork_mid_execution(self.stacklet_pool)
+
+    def _reseed_after_fork_locked(
+        self,
+        new_seed: int,
+        *,
+        forced_step: int | None = None,
+        forced_tid: int | None = None,
+    ) -> None:
+        self._owner_pid = os.getpid()
+        _set_active_scheduler(self)
+        self._watchdog_started = False
+        self.watchdog_ident = None
+        self.seed = int(new_seed)
+        self._reset_rngs_locked(self.seed)
+        self._spurious_streaks.clear()
+        self._starve_victim_tid = None
+        self._starve_remaining = 0
+        self._starve_epoch = 0
+        self._replay_tiebreak = False
+        self._preferred_wakeup_tid = None
+        self._wakeup_skip_steps = 0
+        self._pct_initialized = False
+        self._pct_change_points = []
+        self._pct_cursor = 0
+        self._pct_lowest_band = 0
+        self._in_prefix = False
+        self._in_turbo_prefix = False
+        self._turbo_parent_events.clear()
+        self._has_turbo_parent_events = False
+        self._turbo_parent_idx = 0
+        self._counterfactual_diverged = False
+        self._forced_applied = False
+        if forced_tid is not None:
+            tid_val = int(forced_tid)
+            if tid_val < 0:
+                raise ValueError("forced_tid must be >= 0")
+            step_val = self.current_step if forced_step is None else int(forced_step)
+            if step_val < 0:
+                raise ValueError("forced_step must be >= 0")
+            self.forced_step = step_val
+            self.forced_tid = tid_val
+        elif forced_step is not None:
+            step_val = int(forced_step)
+            if step_val < 0:
+                raise ValueError("forced_step must be >= 0")
+            self.forced_step = step_val
+            self.forced_tid = None
+        else:
+            self.forced_step = None
+            self.forced_tid = None
+        base_step = self.current_step if self.forced_tid is not None else max(0, self.current_step - 1)
+        if self.strategy in ("pct", "pct-sync", "wakeup", "conflict", "starve", "guided", "exhaustive", "surgical"):
+            for tid in sorted(self._threads.keys()):
+                t = self._threads[tid]
+                if t.state != "finished":
+                    t.prio = (0, self._sched_rng.next_u64())
+            if self.strategy in ("pct", "guided", "exhaustive", "surgical"):
+                self._init_pct_locked(base_step=base_step)
+            elif self.strategy == "pct-sync":
+                self._init_pct_locked(base_step=self.sync_step)
+            elif self.strategy == "conflict":
+                self._init_pct_locked(base_step=self._conflict_step)
+            elif self.strategy == "wakeup" and self.seed > 0:
+                self._init_pct_locked(base_step=self.sync_step)
+        self._last_step_wall_ns = _orig.orig_monotonic_ns()
+
+    def reseed_after_fork(
+        self,
+        new_seed: int,
+        *,
+        forced_step: int | None = None,
+        forced_tid: int | None = None,
+    ) -> None:
+        """Reset RNGs, PCT state, prefix flags, and forced action inside a forked probe child."""
+        if self._sched_lock.locked():
+            self._sched_lock.owner_tid = _orig.orig_get_ident()
+            self._reseed_after_fork_locked(
+                new_seed,
+                forced_step=forced_step,
+                forced_tid=forced_tid,
+            )
+            return
+        with self._sched_lock:
+            self._reseed_after_fork_locked(
+                new_seed,
+                forced_step=forced_step,
+                forced_tid=forced_tid,
+            )
+
+    def _is_surgical_site_locked(self, eff_loc: str) -> bool:
+        if not self.target_bci_set or not eff_loc:
+            return False
+        return any(site in eff_loc for site in self.target_bci_set)
 
     def _is_conflict_event_locked(self, op: str, loc: str, res: str) -> bool:
         eff_loc = loc or ""
@@ -6640,7 +6770,7 @@ class RewindScheduler:
         turbo_prefix = self._in_turbo_prefix
 
         if not self._pct_initialized and not self._replay_tiebreak:
-            if self.strategy in ("pct", "pct-sync", "conflict", "guided", "exhaustive"):
+            if self.strategy in ("pct", "pct-sync", "conflict", "guided", "exhaustive", "surgical"):
                 self._init_pct_locked(base_step=0)
             elif self.strategy == "wakeup" and self.seed > 0:
                 self._init_pct_locked(base_step=0)
@@ -6680,6 +6810,7 @@ class RewindScheduler:
             and self.step_cost_ns == 0
             and step != self.forced_step
             and step != self.snapshot_keypoint_step
+            and step != self.checkpoint_step
             and idx < len(self._parent_decisions)
         ):
             rec = self._parent_decisions[idx]
@@ -6754,6 +6885,16 @@ class RewindScheduler:
                 self._snapshot_handshake_locked(step)
                 turbo_prefix = self._in_turbo_prefix
 
+            if (
+                self.checkpoint_step is not None
+                and step == self.checkpoint_step
+                and self._checkpoint_callback is not None
+                and not self._checkpoint_fired
+            ):
+                self._checkpoint_fired = True
+                self._checkpoint_callback(step, self)
+                turbo_prefix = self._in_turbo_prefix
+
             forced_thread: ManagedThread | None = None
             if self.forced_step is not None and step == self.forced_step and self.forced_tid is not None:
                 forced_thread = next((t for t in runnable if t.tid == self.forced_tid), None)
@@ -6821,6 +6962,16 @@ class RewindScheduler:
                 ):
                     others = [t for t in runnable if t is not caller]
                     chosen = others[0]
+                elif (
+                    self.strategy == "surgical"
+                    and (is_rmw_commit or self._is_surgical_site_locked(loc or caller.loc))
+                    and chosen is caller
+                    and len(runnable) > 1
+                    and self.live_thread_count >= 2
+                    and not self._counterfactual_diverged
+                ):
+                    others = [t for t in runnable if t is not caller]
+                    chosen = others[abs(self.seed) % len(others)]
                 if forced_thread is not None:
                     if forced_thread is not chosen:
                         self._counterfactual_diverged = True
@@ -6996,7 +7147,7 @@ class RewindScheduler:
         if self.strategy == "starve":
             self._demote_priority_band_locked(t)
             return
-        if self.strategy not in ("pct", "pct-sync", "wakeup", "conflict", "guided", "exhaustive"):
+        if self.strategy not in ("pct", "pct-sync", "wakeup", "conflict", "guided", "exhaustive", "surgical"):
             return
         if not self._pct_initialized:
             base = (

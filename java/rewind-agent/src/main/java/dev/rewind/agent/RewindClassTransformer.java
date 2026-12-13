@@ -1,5 +1,6 @@
 package dev.rewind.agent;
 
+import dev.rewind.rt.RewindSurgicalStrategy;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
@@ -11,6 +12,10 @@ import org.objectweb.asm.Type;
 import org.objectweb.asm.commons.AdviceAdapter;
 
 import java.lang.instrument.ClassFileTransformer;
+import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -21,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * ASM 9.8 bytecode transformer implementing section 4.3 instrumentation rules.
@@ -779,7 +785,73 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         return false;
     }
 
+    private static final Set<String> PURE_VALUE_HASHCODE_OWNERS = unmodifiableSet(
+            "java/lang/String",
+            "java/lang/Integer",
+            "java/lang/Long",
+            "java/lang/Double",
+            "java/lang/Float",
+            "java/lang/Boolean",
+            "java/lang/Byte",
+            "java/lang/Short",
+            "java/lang/Character",
+            "java/math/BigInteger",
+            "java/math/BigDecimal",
+            "java/util/UUID"
+    );
+
+    public static final AtomicLong COMPUTE_MAXS_COUNT = new AtomicLong(0L);
+    public static final AtomicLong COMPUTE_FRAMES_COUNT = new AtomicLong(0L);
+    public static final AtomicLong PURE_METHOD_RAW_COPY_COUNT = new AtomicLong(0L);
+    public static volatile String LAST_WRITER_MODE = "";
+
+    private static final String PROCESS_UNDO_SALT =
+            Long.toHexString(System.nanoTime()) + "-" + System.identityHashCode(RewindClassTransformer.class);
+
     private static volatile String cachedEffectiveAgentFp;
+
+    public static String currentAgentFingerprint() {
+        return effectiveAgentFingerprint();
+    }
+
+    public static String currentJarTransformFlags() {
+        String granProp = System.getProperty("rewind.granularity");
+        String lineStepsProp = System.getProperty("rewind.lineSteps");
+        boolean lineStepsEnabled = (lineStepsProp != null && !lineStepsProp.trim().isEmpty())
+                ? Boolean.parseBoolean(lineStepsProp.trim())
+                : "full".equalsIgnoreCase(granProp);
+        boolean staleReadsProp = Boolean.getBoolean("rewind.staleReads");
+        boolean staticUndoLogEnabled = Boolean.getBoolean("rewind.staticUndoLog");
+        ExecutorDescriptorRegistry descriptorRegistry = ExecutorDescriptorRegistry.getCurrent();
+        boolean jniObserve = dev.rewind.rt.RewindJniObserver.isEnabled();
+        ClassSummaryIndex summaryIndex = ClassSummaryIndex.loadCurrent();
+        RewindSurgicalStrategy.TargetSpec surgicalSpec = RewindSurgicalStrategy.currentFromSystemProperty();
+        return buildJarTransformFlags(
+                granProp, lineStepsEnabled, staleReadsProp, staticUndoLogEnabled,
+                descriptorRegistry, jniObserve, summaryIndex, surgicalSpec);
+    }
+
+    private static String buildJarTransformFlags(
+            String granProp,
+            boolean lineStepsEnabled,
+            boolean staleReadsProp,
+            boolean staticUndoLogEnabled,
+            ExecutorDescriptorRegistry descriptorRegistry,
+            boolean jniObserve,
+            ClassSummaryIndex summaryIndex,
+            RewindSurgicalStrategy.TargetSpec surgicalSpec
+    ) {
+        boolean surgicalMode = surgicalSpec != null && !surgicalSpec.isEmpty();
+        return "v7|gran=" + (granProp != null ? granProp : "field")
+                + "|ls=" + lineStepsEnabled
+                + "|sr=" + staleReadsProp
+                + "|undo=" + staticUndoLogEnabled
+                + "|edr=" + descriptorRegistry.getFingerprint()
+                + "|jniObs=" + jniObserve
+                + "|csum=" + (summaryIndex != null ? summaryIndex.getFingerprint() : "empty")
+                + "|surg=" + (surgicalMode ? surgicalSpec.fingerprint() : "none")
+                + "|inv=" + dev.rewind.rt.RewindHooks.ANY_FIELD_INVALIDATED;
+    }
 
     private static String effectiveAgentFingerprint() {
         String cached = cachedEffectiveAgentFp;
@@ -930,18 +1002,53 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
             FieldMetaCache.ClassFieldInfo metaInfo =
                     fieldMetaCache.registerClassFromBytes(loader, className, classfileBuffer);
-            boolean syncGranularity = "sync".equalsIgnoreCase(System.getProperty("rewind.granularity", "full"));
+            String granProp = System.getProperty("rewind.granularity");
+            boolean syncGranularity = "sync".equalsIgnoreCase(granProp);
+            String lineStepsProp = System.getProperty("rewind.lineSteps");
+            boolean lineStepsEnabled = (lineStepsProp != null && !lineStepsProp.trim().isEmpty())
+                    ? Boolean.parseBoolean(lineStepsProp.trim())
+                    : "full".equalsIgnoreCase(granProp);
             boolean staleReadsProp = Boolean.getBoolean("rewind.staleReads");
+            boolean staticUndoLogEnabled = Boolean.getBoolean("rewind.staticUndoLog");
+            ClassSummaryIndex summaryIndex = ClassSummaryIndex.loadCurrent();
+            RewindSurgicalStrategy.TargetSpec surgicalSpec = RewindSurgicalStrategy.currentFromSystemProperty();
+            boolean surgicalMode = surgicalSpec != null && !surgicalSpec.isEmpty();
             ExecutorDescriptorRegistry descriptorRegistry = ExecutorDescriptorRegistry.getCurrent();
+            String jarTransformFlags = buildJarTransformFlags(
+                    granProp, lineStepsEnabled, staleReadsProp, staticUndoLogEnabled,
+                    descriptorRegistry, jniObserve, summaryIndex, surgicalSpec);
+
+            if (!staticUndoLogEnabled
+                    && PreTransformedJarCache.isEnabled()
+                    && protectionDomain != null
+                    && protectionDomain.getCodeSource() != null
+                    && protectionDomain.getCodeSource().getLocation() != null) {
+                try {
+                    URL loc = protectionDomain.getCodeSource().getLocation();
+                    if ("file".equalsIgnoreCase(loc.getProtocol())) {
+                        Path jarPath = Paths.get(loc.toURI());
+                        String fileName = jarPath.getFileName() != null ? jarPath.getFileName().toString() : "";
+                        if (fileName.endsWith(".jar") && Files.isRegularFile(jarPath)) {
+                            byte[] jarCached = PreTransformedJarCache.lookupClass(
+                                    jarPath, className, effectiveAgentFingerprint(), jarTransformFlags);
+                            if (jarCached != null) {
+                                registerTransformedUserClass(className, loader, metaInfo);
+                                dev.rewind.rt.RewindScheduler.recordClassTransformEvent(className, null);
+                                return jarCached;
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+
             boolean cacheEnabled = BytecodeCache.isEnabled();
             String cacheKey = null;
             if (cacheEnabled) {
                 String hierarchyFp = fieldMetaCache.computeHierarchyFingerprint(loader, className);
-                String transformFlags = "v5|gran=" + (syncGranularity ? "sync" : "full")
-                        + "|sr=" + staleReadsProp
+                String transformFlags = jarTransformFlags
                         + "|hier=" + hierarchyFp
-                        + "|edr=" + descriptorRegistry.getFingerprint()
-                        + "|jniObs=" + jniObserve;
+                        + (staticUndoLogEnabled ? "|undoSalt=" + PROCESS_UNDO_SALT : "");
                 cacheKey = BytecodeCache.computeKey(classfileBuffer, effectiveAgentFingerprint(), transformFlags);
                 byte[] cached = BytecodeCache.get(cacheKey);
                 if (cached != null) {
@@ -951,14 +1058,55 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
             }
 
+            TwoPassMethodAnalyzer.ClassAnalysis classAnalysis = TwoPassMethodAnalyzer.analyze(
+                    classfileBuffer,
+                    summaryIndex,
+                    syncGranularity || surgicalMode,
+                    staleReadsProp,
+                    lineStepsEnabled && !surgicalMode,
+                    jniObserve,
+                    staticUndoLogEnabled,
+                    surgicalSpec);
+
+            int preferredWriterFlags = (classAnalysis.canUseComputeMaxs && !surgicalMode)
+                    ? ClassWriter.COMPUTE_MAXS
+                    : ClassWriter.COMPUTE_FRAMES;
             byte[] transformed;
             try {
-                transformed = transformWithFlags(
-                        cr, loader, ClassWriter.COMPUTE_FRAMES, syncGranularity, staleReadsProp, metaInfo, descriptorRegistry);
+                if (preferredWriterFlags == ClassWriter.COMPUTE_MAXS) {
+                    try {
+                        transformed = transformWithFlags(
+                                cr, loader, ClassWriter.COMPUTE_MAXS, syncGranularity, staleReadsProp,
+                                metaInfo, descriptorRegistry, lineStepsEnabled, staticUndoLogEnabled,
+                                summaryIndex, surgicalSpec, classAnalysis);
+                        COMPUTE_MAXS_COUNT.incrementAndGet();
+                        LAST_WRITER_MODE = "COMPUTE_MAXS";
+                    } catch (org.objectweb.asm.MethodTooLargeException oversized) {
+                        throw oversized;
+                    } catch (RuntimeException computeMaxsErr) {
+                        transformed = transformWithFlags(
+                                cr, loader, ClassWriter.COMPUTE_FRAMES, syncGranularity, staleReadsProp,
+                                metaInfo, descriptorRegistry, lineStepsEnabled, staticUndoLogEnabled,
+                                summaryIndex, surgicalSpec, classAnalysis);
+                        COMPUTE_FRAMES_COUNT.incrementAndGet();
+                        LAST_WRITER_MODE = "COMPUTE_FRAMES";
+                    }
+                } else {
+                    transformed = transformWithFlags(
+                            cr, loader, ClassWriter.COMPUTE_FRAMES, syncGranularity, staleReadsProp,
+                            metaInfo, descriptorRegistry, lineStepsEnabled, staticUndoLogEnabled,
+                            summaryIndex, surgicalSpec, classAnalysis);
+                    COMPUTE_FRAMES_COUNT.incrementAndGet();
+                    LAST_WRITER_MODE = "COMPUTE_FRAMES";
+                }
             } catch (org.objectweb.asm.MethodTooLargeException oversized) {
                 if (syncGranularity && !staleReadsProp) throw oversized;
                 transformed = transformWithFlags(
-                        cr, loader, ClassWriter.COMPUTE_FRAMES, true, false, metaInfo, descriptorRegistry);
+                        cr, loader, ClassWriter.COMPUTE_FRAMES, true, false,
+                        metaInfo, descriptorRegistry, false, staticUndoLogEnabled,
+                        summaryIndex, surgicalSpec, classAnalysis);
+                COMPUTE_FRAMES_COUNT.incrementAndGet();
+                LAST_WRITER_MODE = "COMPUTE_FRAMES";
             }
             if (transformed != null) {
                 if (cacheEnabled && cacheKey != null) {
@@ -978,6 +1126,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         }
     }
 
+    private static final class RequiresComputeFramesException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+    }
+
     private byte[] transformWithFlags(
             ClassReader cr,
             ClassLoader loader,
@@ -985,12 +1137,19 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             boolean syncGranularity,
             boolean staleReadsEnabled,
             FieldMetaCache.ClassFieldInfo metaInfo,
-            ExecutorDescriptorRegistry descriptorRegistry
+            ExecutorDescriptorRegistry descriptorRegistry,
+            boolean lineStepsEnabled,
+            boolean staticUndoLogEnabled,
+            ClassSummaryIndex summaryIndex,
+            RewindSurgicalStrategy.TargetSpec surgicalSpec,
+            TwoPassMethodAnalyzer.ClassAnalysis classAnalysis
     ) {
         ClassWriter cw = new LoaderAwareClassWriter(cr, writerFlags, loader);
         boolean hasMutableStaticFields = metaInfo != null && metaInfo.hasMutableStaticFields();
         RewindClassVisitor cv = new RewindClassVisitor(
-                cw, loader, fieldMetaCache, syncGranularity, staleReadsEnabled, hasMutableStaticFields, descriptorRegistry);
+                cw, loader, fieldMetaCache, syncGranularity, staleReadsEnabled, hasMutableStaticFields,
+                descriptorRegistry, lineStepsEnabled, staticUndoLogEnabled, summaryIndex, surgicalSpec,
+                classAnalysis, writerFlags == ClassWriter.COMPUTE_MAXS);
         cr.accept(cv, ClassReader.EXPAND_FRAMES);
         return cw.toByteArray();
     }
@@ -1153,6 +1312,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         private boolean hasMutableStaticFields;
         private final ExecutorDescriptorRegistry descriptorRegistry;
         private final ExecutorDescriptorRegistry.HierarchyLookup hierarchyLookup;
+        private final boolean lineStepsEnabled;
+        private final boolean staticUndoLogEnabled;
+        private final ClassSummaryIndex summaryIndex;
+        private final RewindSurgicalStrategy.TargetSpec surgicalSpec;
+        private final TwoPassMethodAnalyzer.ClassAnalysis classAnalysis;
+        private final boolean computeMaxsMode;
         private int classVersion = Opcodes.V1_5;
         private String className = "";
         private String sourceFile = "";
@@ -1168,7 +1333,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 boolean syncGranularity,
                 boolean staleReadsEnabled,
                 boolean hasMutableStaticFields,
-                ExecutorDescriptorRegistry descriptorRegistry
+                ExecutorDescriptorRegistry descriptorRegistry,
+                boolean lineStepsEnabled,
+                boolean staticUndoLogEnabled,
+                ClassSummaryIndex summaryIndex,
+                RewindSurgicalStrategy.TargetSpec surgicalSpec,
+                TwoPassMethodAnalyzer.ClassAnalysis classAnalysis,
+                boolean computeMaxsMode
         ) {
             super(Opcodes.ASM9, cv);
             this.loader = loader;
@@ -1179,6 +1350,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             this.descriptorRegistry = descriptorRegistry != null
                     ? descriptorRegistry
                     : ExecutorDescriptorRegistry.getCurrent();
+            this.lineStepsEnabled = lineStepsEnabled;
+            this.staticUndoLogEnabled = staticUndoLogEnabled;
+            this.summaryIndex = summaryIndex != null ? summaryIndex : ClassSummaryIndex.empty();
+            this.surgicalSpec = surgicalSpec != null ? surgicalSpec : RewindSurgicalStrategy.TargetSpec.EMPTY;
+            this.classAnalysis = classAnalysis;
+            this.computeMaxsMode = computeMaxsMode;
             this.hierarchyLookup = new ExecutorDescriptorRegistry.HierarchyLookup() {
                 @Override
                 public boolean isAssignable(String candidateInternalName, String targetInternalName) {
@@ -1238,10 +1415,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
         @Override
         public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
-            if ((access & Opcodes.ACC_NATIVE) != 0
-                    && className != null
-                    && dev.rewind.rt.RewindJniObserver.isEnabled()) {
-                dev.rewind.rt.RewindJniObserver.registerDeclaredNative(className, name, descriptor);
+            if ((access & Opcodes.ACC_NATIVE) != 0 && className != null) {
+                if (dev.rewind.rt.RewindJniObserver.isEnabled()) {
+                    dev.rewind.rt.RewindJniObserver.registerDeclaredNative(className, name, descriptor);
+                }
+                if (staticUndoLogEnabled) {
+                    dev.rewind.rt.RewindStaticUndoLog.markUnsafeClass(className);
+                }
             }
             if ("$jacocoInit".equals(name) || name.startsWith("$jacoco")) {
                 return super.visitMethod(access, name, descriptor, signature, exceptions);
@@ -1262,19 +1442,212 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             if (!isInit && !isClinit && !isThreadRun) {
                 descriptorRunCall = descriptorRegistry.matchMethodEntry(className, name, descriptor, hierarchyLookup);
             }
+            if (computeMaxsMode && (wrapSynchronized || isThreadRun || isClinit || descriptorRunCall != null
+                    || isThreadSubclass || isLockSubclass)) {
+                throw new RequiresComputeFramesException();
+            }
 
-            MethodVisitor visitor = new RewindMethodVisitor(
+            TwoPassMethodAnalyzer.MethodAnalysis methodAnalysis =
+                    classAnalysis != null ? classAnalysis.getMethod(name, descriptor) : null;
+            if (methodAnalysis != null
+                    && methodAnalysis.pureCopyEligible
+                    && !wrapSynchronized
+                    && !isThreadRun
+                    && !isClinit
+                    && descriptorRunCall == null
+                    && !isThreadSubclass
+                    && !isLockSubclass) {
+                PURE_METHOD_RAW_COPY_COUNT.incrementAndGet();
+                return mv;
+            }
+
+            RewindMethodVisitor rewindMv = new RewindMethodVisitor(
                     this, mv, outAccess, name, descriptor,
                     classVersion, className, sourceFile, isStatic, isClinit, isInit,
                     isThreadSubclass, isLockSubclass, wrapSynchronized, isThreadRun,
                     syncGranularity, staleReadsEnabled, hasMutableStaticFields, loader, fieldMetaCache,
-                    descriptorRegistry, hierarchyLookup, descriptorRunCall
+                    descriptorRegistry, hierarchyLookup, descriptorRunCall,
+                    lineStepsEnabled, staticUndoLogEnabled, summaryIndex, surgicalSpec,
+                    classAnalysis, methodAnalysis
             );
+            MethodVisitor trackingMv = new OrdinalTrackingMethodVisitor(
+                    rewindMv, className, name, descriptor, methodAnalysis, surgicalSpec);
             if ((classVersion & 0xffff) <= Opcodes.V1_6) {
                 return new org.objectweb.asm.commons.JSRInlinerAdapter(
-                        visitor, outAccess, name, descriptor, signature, exceptions);
+                        trackingMv, outAccess, name, descriptor, signature, exceptions);
             }
-            return visitor;
+            return trackingMv;
+        }
+    }
+
+    private static final class OrdinalTrackingMethodVisitor extends MethodVisitor {
+        private final RewindMethodVisitor target;
+        private final String className;
+        private final String methodName;
+        private final String methodDesc;
+        private final TwoPassMethodAnalyzer.MethodAnalysis methodAnalysis;
+        private final RewindSurgicalStrategy.TargetSpec surgicalSpec;
+        private final boolean surgicalTargetMethod;
+        private int realInsnOrdinal = 0;
+
+        OrdinalTrackingMethodVisitor(
+                RewindMethodVisitor target,
+                String className,
+                String methodName,
+                String methodDesc,
+                TwoPassMethodAnalyzer.MethodAnalysis methodAnalysis,
+                RewindSurgicalStrategy.TargetSpec surgicalSpec
+        ) {
+            super(Opcodes.ASM9, target);
+            this.target = target;
+            this.className = className;
+            this.methodName = methodName;
+            this.methodDesc = methodDesc;
+            this.methodAnalysis = methodAnalysis;
+            this.surgicalSpec = surgicalSpec;
+            this.surgicalTargetMethod = surgicalSpec != null
+                    && !surgicalSpec.isEmpty()
+                    && surgicalSpec.targetsMethod(className, methodName, methodDesc);
+        }
+
+        private int nextOrdinal() {
+            int ord = this.realInsnOrdinal++;
+            target.setCurrentRealInsnOrdinal(ord);
+            return ord;
+        }
+
+        private List<RewindSurgicalStrategy.TargetBci> rolesForOrdinal(int ord) {
+            if (!surgicalTargetMethod) {
+                return Collections.emptyList();
+            }
+            int origBci = methodAnalysis != null ? methodAnalysis.getBciForRealInsn(ord) : -1;
+            if (origBci < 0) {
+                return Collections.emptyList();
+            }
+            return surgicalSpec.getRolesForBci(className, methodName, methodDesc, origBci);
+        }
+
+        private void emitSurgicalBefore(List<RewindSurgicalStrategy.TargetBci> roles) {
+            for (int i = 0; i < roles.size(); i++) {
+                RewindSurgicalStrategy.TargetBci tb = roles.get(i);
+                if (tb.roleCode == RewindSurgicalStrategy.ROLE_WINDOW_CLOSE_BEFORE
+                        || tb.roleCode == RewindSurgicalStrategy.ROLE_CONFLICT_WRITE) {
+                    target.emitSurgicalPoint(tb.key, tb.roleCode);
+                }
+            }
+        }
+
+        private void emitSurgicalAfter(List<RewindSurgicalStrategy.TargetBci> roles) {
+            for (int i = 0; i < roles.size(); i++) {
+                RewindSurgicalStrategy.TargetBci tb = roles.get(i);
+                if (tb.roleCode == RewindSurgicalStrategy.ROLE_WINDOW_OPEN_AFTER) {
+                    target.emitSurgicalPoint(tb.key, tb.roleCode);
+                }
+            }
+        }
+
+        @Override
+        public void visitInsn(int opcode) {
+            List<RewindSurgicalStrategy.TargetBci> roles = rolesForOrdinal(nextOrdinal());
+            if (!roles.isEmpty()) emitSurgicalBefore(roles);
+            super.visitInsn(opcode);
+            if (!roles.isEmpty()) emitSurgicalAfter(roles);
+        }
+
+        @Override
+        public void visitIntInsn(int opcode, int operand) {
+            List<RewindSurgicalStrategy.TargetBci> roles = rolesForOrdinal(nextOrdinal());
+            if (!roles.isEmpty()) emitSurgicalBefore(roles);
+            super.visitIntInsn(opcode, operand);
+            if (!roles.isEmpty()) emitSurgicalAfter(roles);
+        }
+
+        @Override
+        public void visitVarInsn(int opcode, int varIndex) {
+            List<RewindSurgicalStrategy.TargetBci> roles = rolesForOrdinal(nextOrdinal());
+            if (!roles.isEmpty()) emitSurgicalBefore(roles);
+            super.visitVarInsn(opcode, varIndex);
+            if (!roles.isEmpty()) emitSurgicalAfter(roles);
+        }
+
+        @Override
+        public void visitTypeInsn(int opcode, String type) {
+            List<RewindSurgicalStrategy.TargetBci> roles = rolesForOrdinal(nextOrdinal());
+            if (!roles.isEmpty()) emitSurgicalBefore(roles);
+            super.visitTypeInsn(opcode, type);
+            if (!roles.isEmpty()) emitSurgicalAfter(roles);
+        }
+
+        @Override
+        public void visitFieldInsn(int opcode, String owner, String name, String descriptor) {
+            List<RewindSurgicalStrategy.TargetBci> roles = rolesForOrdinal(nextOrdinal());
+            if (!roles.isEmpty()) emitSurgicalBefore(roles);
+            super.visitFieldInsn(opcode, owner, name, descriptor);
+            if (!roles.isEmpty()) emitSurgicalAfter(roles);
+        }
+
+        @Override
+        public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean isInterface) {
+            List<RewindSurgicalStrategy.TargetBci> roles = rolesForOrdinal(nextOrdinal());
+            if (!roles.isEmpty()) emitSurgicalBefore(roles);
+            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+            if (!roles.isEmpty()) emitSurgicalAfter(roles);
+        }
+
+        @Override
+        public void visitInvokeDynamicInsn(String name, String descriptor, Handle bootstrapMethodHandle, Object... bootstrapMethodArguments) {
+            List<RewindSurgicalStrategy.TargetBci> roles = rolesForOrdinal(nextOrdinal());
+            if (!roles.isEmpty()) emitSurgicalBefore(roles);
+            super.visitInvokeDynamicInsn(name, descriptor, bootstrapMethodHandle, bootstrapMethodArguments);
+            if (!roles.isEmpty()) emitSurgicalAfter(roles);
+        }
+
+        @Override
+        public void visitJumpInsn(int opcode, Label label) {
+            List<RewindSurgicalStrategy.TargetBci> roles = rolesForOrdinal(nextOrdinal());
+            if (!roles.isEmpty()) emitSurgicalBefore(roles);
+            super.visitJumpInsn(opcode, label);
+            if (!roles.isEmpty()) emitSurgicalAfter(roles);
+        }
+
+        @Override
+        public void visitLdcInsn(Object value) {
+            List<RewindSurgicalStrategy.TargetBci> roles = rolesForOrdinal(nextOrdinal());
+            if (!roles.isEmpty()) emitSurgicalBefore(roles);
+            super.visitLdcInsn(value);
+            if (!roles.isEmpty()) emitSurgicalAfter(roles);
+        }
+
+        @Override
+        public void visitIincInsn(int varIndex, int increment) {
+            List<RewindSurgicalStrategy.TargetBci> roles = rolesForOrdinal(nextOrdinal());
+            if (!roles.isEmpty()) emitSurgicalBefore(roles);
+            super.visitIincInsn(varIndex, increment);
+            if (!roles.isEmpty()) emitSurgicalAfter(roles);
+        }
+
+        @Override
+        public void visitTableSwitchInsn(int min, int max, Label dflt, Label... labels) {
+            List<RewindSurgicalStrategy.TargetBci> roles = rolesForOrdinal(nextOrdinal());
+            if (!roles.isEmpty()) emitSurgicalBefore(roles);
+            super.visitTableSwitchInsn(min, max, dflt, labels);
+            if (!roles.isEmpty()) emitSurgicalAfter(roles);
+        }
+
+        @Override
+        public void visitLookupSwitchInsn(Label dflt, int[] keys, Label[] labels) {
+            List<RewindSurgicalStrategy.TargetBci> roles = rolesForOrdinal(nextOrdinal());
+            if (!roles.isEmpty()) emitSurgicalBefore(roles);
+            super.visitLookupSwitchInsn(dflt, keys, labels);
+            if (!roles.isEmpty()) emitSurgicalAfter(roles);
+        }
+
+        @Override
+        public void visitMultiANewArrayInsn(String descriptor, int numDimensions) {
+            List<RewindSurgicalStrategy.TargetBci> roles = rolesForOrdinal(nextOrdinal());
+            if (!roles.isEmpty()) emitSurgicalBefore(roles);
+            super.visitMultiANewArrayInsn(descriptor, numDimensions);
+            if (!roles.isEmpty()) emitSurgicalAfter(roles);
         }
     }
 
@@ -1298,9 +1671,18 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         private final ExecutorDescriptorRegistry.HierarchyLookup hierarchyLookup;
         private final ExecutorDescriptorRegistry.MatchedCall descriptorRunCall;
         private final int descriptorRunPayloadSlot;
+        private final boolean lineStepsEnabled;
+        private final boolean staticUndoLogEnabled;
+        private final ClassSummaryIndex summaryIndex;
+        private final boolean surgicalMode;
+        private final TwoPassMethodAnalyzer.ClassAnalysis classAnalysis;
+        private final TwoPassMethodAnalyzer.MethodAnalysis methodAnalysis;
 
         private int currentLine = 0;
+        private int currentRealInsnOrdinal = 0;
         private boolean methodEntered = false;
+        private boolean instructionsEmittedAfterLabel = false;
+        private boolean allocatedLocal = false;
         private Label tryStart;
         private Label tryEnd;
         private Label catchHandler;
@@ -1331,7 +1713,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 FieldMetaCache fieldMetaCache,
                 ExecutorDescriptorRegistry descriptorRegistry,
                 ExecutorDescriptorRegistry.HierarchyLookup hierarchyLookup,
-                ExecutorDescriptorRegistry.MatchedCall descriptorRunCall
+                ExecutorDescriptorRegistry.MatchedCall descriptorRunCall,
+                boolean lineStepsEnabled,
+                boolean staticUndoLogEnabled,
+                ClassSummaryIndex summaryIndex,
+                RewindSurgicalStrategy.TargetSpec surgicalSpec,
+                TwoPassMethodAnalyzer.ClassAnalysis classAnalysis,
+                TwoPassMethodAnalyzer.MethodAnalysis methodAnalysis
         ) {
             super(Opcodes.ASM9, mv, access, name, descriptor);
             this.enclosing = enclosing;
@@ -1353,6 +1741,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             this.descriptorRegistry = descriptorRegistry;
             this.hierarchyLookup = hierarchyLookup;
             this.descriptorRunCall = descriptorRunCall;
+            this.lineStepsEnabled = lineStepsEnabled;
+            this.staticUndoLogEnabled = staticUndoLogEnabled;
+            this.summaryIndex = summaryIndex != null ? summaryIndex : ClassSummaryIndex.empty();
+            this.surgicalMode = surgicalSpec != null && !surgicalSpec.isEmpty();
+            this.classAnalysis = classAnalysis;
+            this.methodAnalysis = methodAnalysis;
             int resolvedPayloadSlot = -1;
             if (descriptorRunCall != null) {
                 Type[] argTypes = Type.getArgumentTypes(descriptor);
@@ -1477,11 +1871,46 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             );
         }
 
+        void setCurrentRealInsnOrdinal(int ordinal) {
+            this.currentRealInsnOrdinal = ordinal;
+        }
+
+        void emitSurgicalPoint(String siteKey, int roleCode) {
+            super.visitLdcInsn(siteKey);
+            pushInt(roleCode);
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onSurgicalPoint", "(Ljava/lang/String;I)V", false);
+        }
+
+        @Override
+        public void visitLabel(Label label) {
+            instructionsEmittedAfterLabel = false;
+            super.visitLabel(label);
+        }
+
+        @Override
+        public void visitFrame(int type, int numLocal, Object[] local, int numStack, Object[] stack) {
+            if (enclosing.computeMaxsMode && (instructionsEmittedAfterLabel || allocatedLocal)) {
+                throw new RequiresComputeFramesException();
+            }
+            instructionsEmittedAfterLabel = false;
+            super.visitFrame(type, numLocal, local, numStack, stack);
+        }
+
+        @Override
+        public int newLocal(Type type) {
+            if (enclosing.computeMaxsMode && methodAnalysis != null && methodAnalysis.hasBranchesOrFrames) {
+                throw new RequiresComputeFramesException();
+            }
+            allocatedLocal = true;
+            return super.newLocal(type);
+        }
+
         @Override
         public void visitLineNumber(int line, Label start) {
             this.currentLine = line;
             super.visitLineNumber(line, start);
-            if (!syncGranularity && !isClinit && (!isInit || methodEntered)) {
+            if (lineStepsEnabled && !syncGranularity && !surgicalMode && !isClinit && (!isInit || methodEntered)) {
+                instructionsEmittedAfterLabel = true;
                 super.visitLdcInsn(className);
                 super.visitLdcInsn(sourceFile);
                 pushInt(line);
@@ -1491,16 +1920,39 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         }
 
         @Override
+        public void visitJumpInsn(int opcode, Label label) {
+            if (!isClinit
+                    && (!isInit || methodEntered)
+                    && !surgicalMode
+                    && methodAnalysis != null
+                    && methodAnalysis.syncFreeLoopBackEdgeIndices.contains(Integer.valueOf(currentRealInsnOrdinal))) {
+                String loc = dev.rewind.rt.RewindHooks.normalizeLoc(className, sourceFile, currentLine);
+                super.visitLdcInsn(loc);
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onLoopBackEdge", "(Ljava/lang/String;)V", false);
+            }
+            super.visitJumpInsn(opcode, label);
+        }
+
+        @Override
         public void visitFieldInsn(int opcode, String owner, String name, String descriptor) {
             if (!isClinit && (!isInit || methodEntered)
                     && !owner.startsWith("java/") && !owner.startsWith("javax/")
                     && !owner.startsWith("org/jacoco/")
                     && !isRewindInternal(owner)) {
-                boolean instrumentField = (syncGranularity && !staleReadsEnabled)
-                        ? fieldMetaCache.isVolatileField(loader, owner, name)
-                        : !fieldMetaCache.shouldSkipField(loader, owner, name);
+                boolean isVolatile = fieldMetaCache.isVolatileField(loader, owner, name);
+                boolean isEffectivelyFinal = (summaryIndex != null && summaryIndex.isEffectivelyFinalField(owner, name))
+                        || (classAnalysis != null && owner.equals(className) && classAnalysis.isLocalEffectivelyFinal(name));
+                boolean instrumentField;
+                if (isEffectivelyFinal && !isVolatile) {
+                    instrumentField = false;
+                } else if (surgicalMode) {
+                    instrumentField = isVolatile;
+                } else {
+                    instrumentField = (syncGranularity && !staleReadsEnabled)
+                            ? isVolatile
+                            : !fieldMetaCache.shouldSkipField(loader, owner, name);
+                }
                 if (instrumentField) {
-                    boolean isVolatile = fieldMetaCache.isVolatileField(loader, owner, name);
                     if (opcode == Opcodes.GETSTATIC) {
                         super.visitLdcInsn(owner);
                         emitOnFieldAccess(owner, name, false, isVolatile);
@@ -1549,8 +2001,6 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             loadLocal(newValLocal);
                             super.visitLabel(skipStale);
                         }
-                        super.visitFieldInsn(opcode, owner, name, descriptor);
-                        return;
                     } else if (opcode == Opcodes.GETFIELD) {
                         super.visitInsn(Opcodes.DUP);
                         emitOnFieldAccess(owner, name, false, isVolatile);
@@ -1615,7 +2065,39 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     }
                 }
             }
+            if (opcode == Opcodes.PUTSTATIC) {
+                maybeEmitStaticUndoBarrier(owner, name, descriptor);
+            }
             super.visitFieldInsn(opcode, owner, name, descriptor);
+        }
+
+        private void maybeEmitStaticUndoBarrier(String owner, String name, String descriptor) {
+            if (!staticUndoLogEnabled || isClinit) {
+                return;
+            }
+            if (owner == null
+                    || owner.startsWith("java/")
+                    || owner.startsWith("javax/")
+                    || owner.startsWith("org/jacoco/")
+                    || RewindTypeFilter.isJdkCore(owner)
+                    || isRewindInternal(owner)
+                    || fieldMetaCache.shouldSkipField(loader, owner, name)) {
+                return;
+            }
+            int slotId = dev.rewind.rt.RewindStaticUndoLog.registerStaticField(owner, name, descriptor);
+            if ((classVersion & 0xFFFF) >= Opcodes.V1_5) {
+                super.visitLdcInsn(Type.getObjectType(owner));
+            } else {
+                super.visitInsn(Opcodes.ACONST_NULL);
+            }
+            pushInt(slotId);
+            super.visitMethodInsn(
+                    Opcodes.INVOKESTATIC,
+                    "dev/rewind/rt/RewindStaticUndoLog",
+                    "onBeforePutStatic",
+                    "(Ljava/lang/Class;I)V",
+                    false
+            );
         }
 
         private void emitMaybeStaleReadCall(Type fieldType, String descriptor) {
@@ -1701,11 +2183,56 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 return;
             }
             if (!isClinit && opcode == Opcodes.LCMP) {
-                emitRewindLocSet();
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lcmp", "(JJ)I", false);
+                if (methodAnalysis == null
+                        || methodAnalysis.timeTaintedLcmpIndices.contains(Integer.valueOf(currentRealInsnOrdinal))) {
+                    emitRewindLocSet();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lcmp", "(JJ)I", false);
+                    return;
+                }
+                super.visitInsn(opcode);
                 return;
             }
+            if (!isClinit && (!isInit || methodEntered) && !syncGranularity && !surgicalMode
+                    && methodAnalysis != null
+                    && methodAnalysis.sharedArrayInsnIndices.contains(Integer.valueOf(currentRealInsnOrdinal))) {
+                if (opcode >= Opcodes.IALOAD && opcode <= Opcodes.SALOAD) {
+                    super.visitInsn(Opcodes.DUP2);
+                    String loc = dev.rewind.rt.RewindHooks.normalizeLoc(className, sourceFile, currentLine);
+                    super.visitLdcInsn(loc);
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC, HOOKS, "beforeArrayRead", "(Ljava/lang/Object;ILjava/lang/String;)V", false);
+                } else if (opcode >= Opcodes.IASTORE && opcode <= Opcodes.SASTORE) {
+                    Type valType = arrayStoreValueType(opcode);
+                    int tmpVal = newLocal(valType);
+                    storeLocal(tmpVal);
+                    super.visitInsn(Opcodes.DUP2);
+                    String loc = dev.rewind.rt.RewindHooks.normalizeLoc(className, sourceFile, currentLine);
+                    super.visitLdcInsn(loc);
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC, HOOKS, "beforeArrayWrite", "(Ljava/lang/Object;ILjava/lang/String;)V", false);
+                    loadLocal(tmpVal);
+                }
+            }
             super.visitInsn(opcode);
+        }
+
+        private static Type arrayStoreValueType(int opcode) {
+            switch (opcode) {
+                case Opcodes.LASTORE:
+                    return Type.LONG_TYPE;
+                case Opcodes.FASTORE:
+                    return Type.FLOAT_TYPE;
+                case Opcodes.DASTORE:
+                    return Type.DOUBLE_TYPE;
+                case Opcodes.AASTORE:
+                    return Type.getType(Object.class);
+                case Opcodes.IASTORE:
+                case Opcodes.BASTORE:
+                case Opcodes.CASTORE:
+                case Opcodes.SASTORE:
+                default:
+                    return Type.INT_TYPE;
+            }
         }
 
         @Override
@@ -2577,6 +3104,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 return;
             }
             if ("hashCode".equals(name) && "()I".equals(descriptor)) {
+                if (opcode == Opcodes.INVOKEVIRTUAL && PURE_VALUE_HASHCODE_OWNERS.contains(owner)) {
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    return;
+                }
                 if (opcode == Opcodes.INVOKEVIRTUAL || opcode == Opcodes.INVOKEINTERFACE) {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "objectHashCode", "(Ljava/lang/Object;)I", false);
                     return;
@@ -2592,6 +3123,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     && "java/lang/reflect/Method".equals(owner)
                     && "invoke".equals(name)
                     && "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;".equals(descriptor)) {
+                if (enclosing.computeMaxsMode) {
+                    throw new RequiresComputeFramesException();
+                }
                 int argsLocal = newLocal(Type.getType("[Ljava/lang/Object;"));
                 int targetLocal = newLocal(Type.getType(Object.class));
                 storeLocal(argsLocal);
@@ -2648,6 +3182,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     return;
                 }
             }
+
+            tryEmitReflectiveInvalidationHook(opcode, owner, name, descriptor);
 
             if (!isClinit && tryRewriteCollectionShadowLock(opcode, owner, name, descriptor)) {
                 return;
@@ -3873,6 +4409,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 String descriptor,
                 boolean isInterface
         ) {
+            if (enclosing.computeMaxsMode) {
+                throw new RequiresComputeFramesException();
+            }
             super.visitLdcInsn(owner);
             super.visitLdcInsn(name);
             pushFileLine();
@@ -3927,6 +4466,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     || !VARHANDLE_OWNER.equals(owner)
                     || !VARHANDLE_METHODS.contains(name)) {
                 return false;
+            }
+            if (enclosing.computeMaxsMode) {
+                throw new RequiresComputeFramesException();
             }
 
             Type[] argTypes = Type.getArgumentTypes(descriptor);
@@ -4318,8 +4860,153 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
         }
 
+        private void tryEmitReflectiveInvalidationHook(int opcode, String owner, String name, String descriptor) {
+            if (opcode != Opcodes.INVOKEVIRTUAL || owner == null || name == null || descriptor == null) {
+                return;
+            }
+            if ("java/lang/reflect/Field".equals(owner)) {
+                if ("setAccessible".equals(name) && "(Z)V".equals(descriptor)) {
+                    super.visitInsn(Opcodes.DUP2);
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC,
+                            HOOKS,
+                            "onFieldSetAccessible",
+                            "(Ljava/lang/reflect/Field;Z)V",
+                            false
+                    );
+                    return;
+                }
+                if (isFieldReflectiveSetMethod(name, descriptor)) {
+                    Type[] args = Type.getArgumentTypes(descriptor);
+                    int valLocal = newLocal(args[1]);
+                    storeLocal(valLocal);
+                    super.visitInsn(Opcodes.DUP2);
+                    pushFileLine();
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC,
+                            HOOKS,
+                            "onReflectiveFieldWrite",
+                            "(Ljava/lang/reflect/Field;Ljava/lang/Object;Ljava/lang/String;I)V",
+                            false
+                    );
+                    loadLocal(valLocal);
+                    return;
+                }
+                return;
+            }
+            if ("java/lang/invoke/MethodHandles$Lookup".equals(owner)) {
+                if ((("findSetter".equals(name) || "findStaticSetter".equals(name))
+                        && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;".equals(descriptor))
+                        || (("findVarHandle".equals(name) || "findStaticVarHandle".equals(name))
+                        && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;".equals(descriptor))) {
+                    int typeLocal = newLocal(Type.getType(Class.class));
+                    storeLocal(typeLocal);
+                    super.visitInsn(Opcodes.DUP2);
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC,
+                            HOOKS,
+                            "onLookupFindSetter",
+                            "(Ljava/lang/Class;Ljava/lang/String;)V",
+                            false
+                    );
+                    loadLocal(typeLocal);
+                    return;
+                }
+                if (("unreflectSetter".equals(name)
+                        && "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;".equals(descriptor))
+                        || ("unreflectVarHandle".equals(name)
+                        && "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;".equals(descriptor))) {
+                    super.visitInsn(Opcodes.DUP);
+                    super.visitInsn(Opcodes.ICONST_1);
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC,
+                            HOOKS,
+                            "onFieldSetAccessible",
+                            "(Ljava/lang/reflect/Field;Z)V",
+                            false
+                    );
+                    return;
+                }
+                return;
+            }
+            if (("sun/misc/Unsafe".equals(owner) || "jdk/internal/misc/Unsafe".equals(owner))
+                    && isUnsafePutFieldMethod(name, descriptor)) {
+                Type[] args = Type.getArgumentTypes(descriptor);
+                int valLocal = newLocal(args[2]);
+                storeLocal(valLocal);
+                int offsetLocal = newLocal(Type.LONG_TYPE);
+                storeLocal(offsetLocal);
+                super.visitInsn(Opcodes.DUP);
+                loadLocal(offsetLocal);
+                super.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        HOOKS,
+                        "onUnsafePutField",
+                        "(Ljava/lang/Object;J)V",
+                        false
+                );
+                loadLocal(offsetLocal);
+                loadLocal(valLocal);
+            }
+        }
+
+        private static boolean isFieldReflectiveSetMethod(String name, String descriptor) {
+            if ("set".equals(name)) {
+                return "(Ljava/lang/Object;Ljava/lang/Object;)V".equals(descriptor);
+            }
+            if ("setBoolean".equals(name)) {
+                return "(Ljava/lang/Object;Z)V".equals(descriptor);
+            }
+            if ("setByte".equals(name)) {
+                return "(Ljava/lang/Object;B)V".equals(descriptor);
+            }
+            if ("setChar".equals(name)) {
+                return "(Ljava/lang/Object;C)V".equals(descriptor);
+            }
+            if ("setShort".equals(name)) {
+                return "(Ljava/lang/Object;S)V".equals(descriptor);
+            }
+            if ("setInt".equals(name)) {
+                return "(Ljava/lang/Object;I)V".equals(descriptor);
+            }
+            if ("setLong".equals(name)) {
+                return "(Ljava/lang/Object;J)V".equals(descriptor);
+            }
+            if ("setFloat".equals(name)) {
+                return "(Ljava/lang/Object;F)V".equals(descriptor);
+            }
+            if ("setDouble".equals(name)) {
+                return "(Ljava/lang/Object;D)V".equals(descriptor);
+            }
+            return false;
+        }
+
+        private static boolean isUnsafePutFieldMethod(String name, String descriptor) {
+            if (!(name.startsWith("putObject")
+                    || name.startsWith("putReference")
+                    || name.startsWith("putInt")
+                    || name.startsWith("putLong")
+                    || name.startsWith("putBoolean")
+                    || name.startsWith("putByte")
+                    || name.startsWith("putChar")
+                    || name.startsWith("putShort")
+                    || name.startsWith("putFloat")
+                    || name.startsWith("putDouble"))) {
+                return false;
+            }
+            Type[] args = Type.getArgumentTypes(descriptor);
+            return args.length == 3
+                    && "Ljava/lang/Object;".equals(args[0].getDescriptor())
+                    && args[1].getSort() == Type.LONG
+                    && Type.getReturnType(descriptor).getSort() == Type.VOID;
+        }
+
         private boolean tryRewriteCollectionShadowLock(int opcode, String owner, String name, String descriptor) {
             if (opcode != Opcodes.INVOKEINTERFACE && opcode != Opcodes.INVOKEVIRTUAL) {
+                return false;
+            }
+            if (methodAnalysis != null
+                    && methodAnalysis.nonEscapingCollectionInsnIndices.contains(Integer.valueOf(currentRealInsnOrdinal))) {
                 return false;
             }
             if (isExcludedCollectionOwner(owner)) {

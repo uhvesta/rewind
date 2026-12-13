@@ -6,7 +6,9 @@ load("//bazel/java:mrjar.bzl", "mrjar_shadow")
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "src/main/resources/rewind-init.gradle",
     "src/main/resources/rewind-init.gradle.kts",
+    "src/main/resources/rewind-profile-init.gradle",
     "src/main/resources/rewind-profile-init.gradle.kts",
 ])
 
@@ -86,5 +88,7 @@ kt_jvm_library(
         ("rewind_extended_auditors_test", "dev.rewind.gradle.RewindExtendedAuditorsTest"),
         ("rewind_hermeticity_and_cleanup_wave1_test", "dev.rewind.gradle.RewindHermeticityAndCleanupWave1Test"),
         ("rewind_profile_and_plugin_wave1_test", "dev.rewind.gradle.RewindProfileAndPluginWave1Test"),
+        ("wave2d_task_worker_and_config_cache_test", "dev.rewind.gradle.Wave2DTaskWorkerAndConfigCacheTest"),
+        ("wave3_isolated_order_gate_test", "dev.rewind.gradle.Wave3IsolatedOrderGateTest"),
     ]
 ]

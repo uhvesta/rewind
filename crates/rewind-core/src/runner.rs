@@ -341,6 +341,7 @@ pub enum WaitOutcome {
 pub struct ChildKillGuard {
     child: Option<std::process::Child>,
     stdin: Option<std::process::ChildStdin>,
+    exit_notify: Option<std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>>,
 }
 
 impl ChildKillGuard {
@@ -350,7 +351,28 @@ impl ChildKillGuard {
         Self {
             child: Some(child),
             stdin,
+            exit_notify: None,
         }
+    }
+
+    /// Attach a background watcher draining `reader` until EOF so `wait_with_timeout` wakes
+    /// immediately when the child closes the pipe on exit.
+    pub fn attach_exit_pipe_watcher<R: std::io::Read + Send + 'static>(&mut self, mut reader: R) {
+        let notify = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        self.exit_notify = Some(std::sync::Arc::clone(&notify));
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+            let (lock, cvar) = &*notify;
+            if let Ok(mut exited) = lock.lock() {
+                *exited = true;
+                cvar.notify_all();
+            }
+        });
     }
 
     pub(crate) fn has_child(&self) -> bool {
@@ -399,21 +421,55 @@ impl ChildKillGuard {
         if self.child.is_none() {
             anyhow::bail!("child process handle is absent");
         }
+        if let Some(status) = self.try_wait()? {
+            return Ok(WaitOutcome::Exited(status));
+        }
         let deadline = Instant::now() + timeout;
-        let mut sleep_dur = std::time::Duration::from_micros(200);
-        let max_sleep = std::time::Duration::from_millis(2);
-        loop {
-            if let Some(status) = self.try_wait()? {
-                return Ok(WaitOutcome::Exited(status));
+        if let Some(notify) = self.exit_notify.clone() {
+            let (lock, cvar) = &*notify;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(status) = self.try_wait()? {
+                    return Ok(WaitOutcome::Exited(status));
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(guard);
+                    self.kill_and_reap();
+                    return Ok(WaitOutcome::TimedOut);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                if *guard {
+                    drop(guard);
+                    std::thread::sleep(remaining.min(std::time::Duration::from_micros(100)));
+                    guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                } else {
+                    let wait_slice = remaining.min(std::time::Duration::from_millis(10));
+                    let (next_guard, _) = cvar
+                        .wait_timeout(guard, wait_slice)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                }
             }
-            let now = Instant::now();
-            if now >= deadline {
-                self.kill_and_reap();
-                return Ok(WaitOutcome::TimedOut);
+        } else {
+            const BACKOFF_US: [u64; 4] = [100, 500, 2_000, 10_000];
+            let mut step = 0usize;
+            loop {
+                if let Some(status) = self.try_wait()? {
+                    return Ok(WaitOutcome::Exited(status));
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    self.kill_and_reap();
+                    return Ok(WaitOutcome::TimedOut);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let sleep_dur = std::time::Duration::from_micros(BACKOFF_US[step]);
+                std::thread::sleep(sleep_dur.min(remaining));
+                if step + 1 < BACKOFF_US.len() {
+                    step += 1;
+                }
             }
-            let remaining = deadline.saturating_duration_since(now);
-            std::thread::sleep(sleep_dur.min(remaining));
-            sleep_dur = (sleep_dur * 2).min(max_sleep);
         }
     }
 }
@@ -595,23 +651,333 @@ pub trait WorkerAdapter: Send + Sync {
     }
 }
 
+const DEFAULT_PARENT_EVENTS_CACHE_CAPACITY: usize = 32;
+
+type ParentEventsCacheKey = (PathBuf, std::time::SystemTime, u64);
+
+#[derive(Debug, Default)]
+struct ParentEventsCacheState {
+    entries: std::collections::VecDeque<(
+        ParentEventsCacheKey,
+        std::sync::Arc<Vec<CanonicalEvent>>,
+    )>,
+    hits: usize,
+    misses: usize,
+}
+
+/// Thread-safe bounded LRU cache of validated parent event traces keyed by
+/// `(canonical_path, mtime, len)`.
+#[derive(Debug)]
+pub struct ParentEventsCache {
+    max_entries: usize,
+    inner: Mutex<ParentEventsCacheState>,
+}
+
+impl ParentEventsCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            inner: Mutex::new(ParentEventsCacheState::default()),
+        }
+    }
+
+    pub fn get_or_load(&self, path: &Path) -> Result<std::sync::Arc<Vec<CanonicalEvent>>> {
+        let meta = path.metadata()?;
+        let key = (path.canonicalize()?, meta.modified()?, meta.len());
+        {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = state.entries.iter().position(|(k, _)| k == &key) {
+                let (k, events) = state.entries.remove(pos).expect("valid cache index");
+                let out = events.clone();
+                state.entries.push_back((k, events));
+                state.hits += 1;
+                return Ok(out);
+            }
+            state.misses += 1;
+        }
+        let events = std::sync::Arc::new(read_and_validate_events(path)?.0);
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = state.entries.iter().position(|(k, _)| k == &key) {
+            let (k, existing) = state.entries.remove(pos).expect("valid cache index");
+            let out = existing.clone();
+            state.entries.push_back((k, existing));
+            return Ok(out);
+        }
+        while state.entries.len() >= self.max_entries {
+            state.entries.pop_front();
+        }
+        state.entries.push_back((key, events.clone()));
+        Ok(events)
+    }
+
+    pub fn hits(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).hits
+    }
+
+    pub fn misses(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).misses
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .clear();
+    }
+}
+
+pub fn global_parent_events_cache() -> &'static ParentEventsCache {
+    static CACHE: std::sync::OnceLock<ParentEventsCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| ParentEventsCache::new(DEFAULT_PARENT_EVENTS_CACHE_CAPACITY))
+}
+
 fn cached_parent_events(path: &Path) -> Result<std::sync::Arc<Vec<CanonicalEvent>>> {
-    use std::sync::{Arc, OnceLock};
-    type Key = (PathBuf, u64, std::time::SystemTime);
-    type Trace = Arc<Vec<CanonicalEvent>>;
-    static CACHE: OnceLock<Mutex<std::collections::VecDeque<(Key, Trace)>>> = OnceLock::new();
-    let meta = path.metadata()?;
-    let key = (path.canonicalize()?, meta.len(), meta.modified()?);
-    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
-    if let Some((_, events)) = cache.iter().find(|(k, _)| k == &key) {
-        return Ok(events.clone());
+    global_parent_events_cache().get_or_load(path)
+}
+
+pub const PROBE_OUTCOME_SLOT_MAGIC: &[u8; 8] = b"RWPO0001";
+pub const PROBE_OUTCOME_SLOT_SIZE: usize = 96;
+
+pub const PROBE_FLAG_TARGET_REACHED: u64 = 1 << 0;
+pub const PROBE_FLAG_REPLAYABLE: u64 = 1 << 1;
+pub const PROBE_FLAG_VALID_COMPLETION: u64 = 1 << 2;
+pub const PROBE_FLAG_HAS_DECIDING_STEP: u64 = 1 << 3;
+pub const PROBE_FLAG_PASS_FAST: u64 = 1 << 4;
+
+fn run_status_to_u32(status: RunStatus) -> u32 {
+    match status {
+        RunStatus::Pass => 0,
+        RunStatus::Fail => 1,
+        RunStatus::Timeout => 2,
+        RunStatus::Deadlock => 3,
+        RunStatus::Divergence => 4,
+        RunStatus::UnmanagedError => 5,
+        RunStatus::HarnessError => 6,
+        RunStatus::Error => 7,
     }
-    let events = Arc::new(read_and_validate_events(path)?.0);
-    if cache.len() >= 8 {
-        cache.pop_front();
+}
+
+fn run_status_from_u32(raw: u32) -> Result<RunStatus> {
+    match raw {
+        0 => Ok(RunStatus::Pass),
+        1 => Ok(RunStatus::Fail),
+        2 => Ok(RunStatus::Timeout),
+        3 => Ok(RunStatus::Deadlock),
+        4 => Ok(RunStatus::Divergence),
+        5 => Ok(RunStatus::UnmanagedError),
+        6 => Ok(RunStatus::HarnessError),
+        7 => Ok(RunStatus::Error),
+        _ => anyhow::bail!("invalid RunStatus discriminant {raw} in ProbeOutcomeSlot"),
     }
-    cache.push_back((key, events.clone()));
-    Ok(events)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Compact 96-byte fixed-layout binary probe outcome slot (`RWPO0001`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProbeOutcomeSlot {
+    pub status: RunStatus,
+    pub exit_code: i32,
+    pub steps: u64,
+    pub virtual_time_ns: u64,
+    pub event_count: u64,
+    pub flags: u64,
+    pub event_hash: [u8; 32],
+    pub deciding_step: Option<u64>,
+    pub seed: u64,
+}
+
+impl ProbeOutcomeSlot {
+    pub fn to_bytes(&self) -> [u8; PROBE_OUTCOME_SLOT_SIZE] {
+        let mut buf = [0u8; PROBE_OUTCOME_SLOT_SIZE];
+        let mut flags = self.flags;
+        if self.deciding_step.is_some() {
+            flags |= PROBE_FLAG_HAS_DECIDING_STEP;
+        } else {
+            flags &= !PROBE_FLAG_HAS_DECIDING_STEP;
+        }
+        buf[0..8].copy_from_slice(PROBE_OUTCOME_SLOT_MAGIC);
+        buf[8..12].copy_from_slice(&run_status_to_u32(self.status).to_le_bytes());
+        buf[12..16].copy_from_slice(&self.exit_code.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.steps.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.virtual_time_ns.to_le_bytes());
+        buf[32..40].copy_from_slice(&self.event_count.to_le_bytes());
+        buf[40..48].copy_from_slice(&flags.to_le_bytes());
+        buf[48..80].copy_from_slice(&self.event_hash);
+        buf[80..88].copy_from_slice(&self.deciding_step.unwrap_or(u64::MAX).to_le_bytes());
+        buf[88..96].copy_from_slice(&self.seed.to_le_bytes());
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Result<Self> {
+        if buf.len() != PROBE_OUTCOME_SLOT_SIZE {
+            anyhow::bail!(
+                "invalid ProbeOutcomeSlot length: expected {PROBE_OUTCOME_SLOT_SIZE}, got {}",
+                buf.len()
+            );
+        }
+        if &buf[0..8] != PROBE_OUTCOME_SLOT_MAGIC {
+            anyhow::bail!("invalid ProbeOutcomeSlot magic header");
+        }
+        let status = run_status_from_u32(u32::from_le_bytes(buf[8..12].try_into().unwrap()))?;
+        let exit_code = i32::from_le_bytes(buf[12..16].try_into().unwrap());
+        let steps = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+        let virtual_time_ns = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+        let event_count = u64::from_le_bytes(buf[32..40].try_into().unwrap());
+        let flags = u64::from_le_bytes(buf[40..48].try_into().unwrap());
+        let mut event_hash = [0u8; 32];
+        event_hash.copy_from_slice(&buf[48..80]);
+        let raw_deciding = u64::from_le_bytes(buf[80..88].try_into().unwrap());
+        let deciding_step = if (flags & PROBE_FLAG_HAS_DECIDING_STEP) != 0 && raw_deciding != u64::MAX
+        {
+            Some(raw_deciding)
+        } else {
+            None
+        };
+        let seed = u64::from_le_bytes(buf[88..96].try_into().unwrap());
+        Ok(Self {
+            status,
+            exit_code,
+            steps,
+            virtual_time_ns,
+            event_count,
+            flags,
+            event_hash,
+            deciding_step,
+            seed,
+        })
+    }
+
+    pub fn parse_event_hash_bytes(hex_or_prefixed: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let trimmed = hex_or_prefixed.trim();
+        let hex_str = trimmed
+            .strip_prefix("sha256:")
+            .or_else(|| trimmed.strip_prefix("SHA256:"))
+            .unwrap_or(trimmed);
+        let bytes = hex_str.as_bytes();
+        if bytes.len() != 64 {
+            return out;
+        }
+        for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+            let Some(hi) = hex_nibble(chunk[0]) else {
+                return [0u8; 32];
+            };
+            let Some(lo) = hex_nibble(chunk[1]) else {
+                return [0u8; 32];
+            };
+            out[i] = (hi << 4) | lo;
+        }
+        out
+    }
+
+    pub fn event_hash_hex(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(7 + 64);
+        out.push_str("sha256:");
+        for b in self.event_hash {
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    pub fn from_run_record(rec: &RunRecord, deciding_step: Option<u64>) -> Self {
+        let mut flags = 0u64;
+        if rec.target_reached == Some(true) {
+            flags |= PROBE_FLAG_TARGET_REACHED;
+        }
+        if rec.is_replayable() {
+            flags |= PROBE_FLAG_REPLAYABLE;
+        }
+        if rec.valid_completion == Some(true) {
+            flags |= PROBE_FLAG_VALID_COMPLETION;
+        }
+        if deciding_step.is_some() {
+            flags |= PROBE_FLAG_HAS_DECIDING_STEP;
+        }
+        Self {
+            status: rec.status,
+            exit_code: rec.exit_code,
+            steps: rec.steps,
+            virtual_time_ns: rec.virtual_time_ns,
+            event_count: rec.event_count,
+            flags,
+            event_hash: Self::parse_event_hash_bytes(&rec.event_hash),
+            deciding_step,
+            seed: rec.seed,
+        }
+    }
+
+    pub fn write_slots_to_file(path: &Path, slots: &[Self]) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut buf = Vec::with_capacity(slots.len() * PROBE_OUTCOME_SLOT_SIZE);
+        for slot in slots {
+            buf.extend_from_slice(&slot.to_bytes());
+        }
+        fs::write(path, &buf)
+            .with_context(|| format!("failed to write ProbeOutcomeSlot file {}", path.display()))
+    }
+
+    pub fn read_slots_from_file(path: &Path) -> Result<Vec<Self>> {
+        let bytes = fs::read(path)
+            .with_context(|| format!("failed to read ProbeOutcomeSlot file {}", path.display()))?;
+        if bytes.len() % PROBE_OUTCOME_SLOT_SIZE != 0 {
+            anyhow::bail!(
+                "corrupt ProbeOutcomeSlot file {}: byte length {} is not a multiple of {PROBE_OUTCOME_SLOT_SIZE}",
+                path.display(),
+                bytes.len()
+            );
+        }
+        bytes
+            .chunks_exact(PROBE_OUTCOME_SLOT_SIZE)
+            .map(Self::from_bytes)
+            .collect()
+    }
+
+    pub fn write_slot_at(file: &mut File, index: usize, slot: &Self) -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        let offset = (index as u64)
+            .checked_mul(PROBE_OUTCOME_SLOT_SIZE as u64)
+            .context("ProbeOutcomeSlot index offset overflow")?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(&slot.to_bytes())?;
+        Ok(())
+    }
+
+    pub fn read_slot_at(file: &mut File, index: usize) -> Result<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+        let offset = (index as u64)
+            .checked_mul(PROBE_OUTCOME_SLOT_SIZE as u64)
+            .context("ProbeOutcomeSlot index offset overflow")?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = [0u8; PROBE_OUTCOME_SLOT_SIZE];
+        file.read_exact(&mut buf)?;
+        Self::from_bytes(&buf)
+    }
 }
 
 fn normalize_run_env_defaults(req: &RunRequest) -> (u32, String, String) {
@@ -6028,6 +6394,177 @@ fi
             guard.wait_with_timeout(Duration::from_millis(5)).unwrap(),
             WaitOutcome::TimedOut
         ));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn parent_events_cache_tracks_hits_misses_and_evicts_lru() {
+        let dir = tempdir().unwrap();
+        let line = r#"{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}"#;
+        let f1 = dir.path().join("e1.jsonl");
+        let f2 = dir.path().join("e2.jsonl");
+        let f3 = dir.path().join("e3.jsonl");
+        fs::write(&f1, format!("{line}\n")).unwrap();
+        fs::write(&f2, format!("{line}\n")).unwrap();
+        fs::write(&f3, format!("{line}\n")).unwrap();
+
+        let cache = ParentEventsCache::new(2);
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+
+        let a1 = cache.get_or_load(&f1).unwrap();
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(cache.len(), 1);
+
+        let a2 = cache.get_or_load(&f2).unwrap();
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(cache.len(), 2);
+
+        // Hit f1 moves f1 to MRU so f2 becomes LRU.
+        let a1_hit = cache.get_or_load(&f1).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a1, &a1_hit));
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.misses(), 2);
+
+        // Loading f3 evicts f2 (LRU), keeping f1 cached.
+        let _a3 = cache.get_or_load(&f3).unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.misses(), 3);
+
+        let a1_still_cached = cache.get_or_load(&f1).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a1, &a1_still_cached));
+        assert_eq!(cache.hits(), 2);
+
+        // f2 was evicted, so loading it again misses and yields a new Arc.
+        let a2_reload = cache.get_or_load(&f2).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a2, &a2_reload));
+        assert_eq!(cache.misses(), 4);
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn probe_outcome_slot_96_byte_roundtrip_and_file_io() {
+        assert_eq!(
+            std::mem::size_of::<[u8; PROBE_OUTCOME_SLOT_SIZE]>(),
+            96
+        );
+        let hex_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let prefixed_digest = format!("sha256:{hex_digest}");
+        let parsed = ProbeOutcomeSlot::parse_event_hash_bytes(&prefixed_digest);
+        assert_eq!(parsed[0], 0x01);
+        assert_eq!(parsed[31], 0xef);
+        assert_eq!(ProbeOutcomeSlot::parse_event_hash_bytes("bad-hex"), [0u8; 32]);
+
+        let mut rec = RunRecord {
+            format_version: 1,
+            run_id: "r1".to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21".to_string(),
+            target: "T#m".to_string(),
+            command: vec![],
+            inputs_hash: "sha256:in".to_string(),
+            strategy: StrategyKind::Guided,
+            seed: 42,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 1_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps: 77,
+            virtual_time_ns: 9_500,
+            event_count: 14,
+            event_hash: prefixed_digest.clone(),
+            failure: None,
+            started_at_utc: "2026-01-01T00:00:00Z".to_string(),
+            duration_ms: 5,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: vec![],
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: Some(true),
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        };
+        let slot1 = ProbeOutcomeSlot::from_run_record(&rec, Some(19));
+        assert_eq!(slot1.event_hash_hex(), prefixed_digest);
+        assert_ne!(slot1.flags & PROBE_FLAG_TARGET_REACHED, 0);
+        assert_ne!(slot1.flags & PROBE_FLAG_REPLAYABLE, 0);
+        assert_ne!(slot1.flags & PROBE_FLAG_VALID_COMPLETION, 0);
+        assert_ne!(slot1.flags & PROBE_FLAG_HAS_DECIDING_STEP, 0);
+
+        let bytes1 = slot1.to_bytes();
+        assert_eq!(bytes1.len(), 96);
+        assert_eq!(&bytes1[0..8], PROBE_OUTCOME_SLOT_MAGIC);
+        assert_eq!(ProbeOutcomeSlot::from_bytes(&bytes1).unwrap(), slot1);
+
+        rec.status = RunStatus::Pass;
+        rec.exit_code = 0;
+        rec.seed = 99;
+        rec.replayable = Some(false);
+        let mut slot2 = ProbeOutcomeSlot::from_run_record(&rec, None);
+        slot2.flags |= PROBE_FLAG_PASS_FAST;
+        assert_eq!(slot2.flags & PROBE_FLAG_HAS_DECIDING_STEP, 0);
+        assert_eq!(slot2.flags & PROBE_FLAG_REPLAYABLE, 0);
+
+        let dir = tempdir().unwrap();
+        let batch_path = dir.path().join("nested/slots.bin");
+        ProbeOutcomeSlot::write_slots_to_file(&batch_path, &[slot1, slot2]).unwrap();
+        let loaded = ProbeOutcomeSlot::read_slots_from_file(&batch_path).unwrap();
+        assert_eq!(loaded, vec![slot1, slot2]);
+
+        let random_path = dir.path().join("random_slots.bin");
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&random_path)
+            .unwrap();
+        ProbeOutcomeSlot::write_slot_at(&mut file, 1, &slot2).unwrap();
+        ProbeOutcomeSlot::write_slot_at(&mut file, 0, &slot1).unwrap();
+        assert_eq!(ProbeOutcomeSlot::read_slot_at(&mut file, 0).unwrap(), slot1);
+        assert_eq!(ProbeOutcomeSlot::read_slot_at(&mut file, 1).unwrap(), slot2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_kill_guard_pipe_eof_wakes_immediately() {
+        use std::time::Duration;
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 0.02"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut guard = ChildKillGuard::from_child(child);
+        guard.attach_exit_pipe_watcher(stdout);
+        let start = Instant::now();
+        let outcome = guard.wait_with_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(outcome, WaitOutcome::Exited(s) if s.success()));
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

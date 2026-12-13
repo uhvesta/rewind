@@ -1,0 +1,2905 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::Path;
+
+use super::parser::{
+    descriptor_param_count, descriptor_param_slots, ACC_FINAL, ACC_STATIC, ClassView, CodeView,
+    Instruction, MethodView, Operand,
+};
+
+// ---------------------------------------------------------------------------
+// Public contract types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedStackFrame {
+    pub class_name: String,
+    pub internal_class_name: String,
+    pub method_name: String,
+    pub source_file: Option<String>,
+    pub line_number: Option<u16>,
+    pub is_lambda: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelpfulNpeHint {
+    pub operation: String,
+    pub field_or_method: Option<String>,
+    pub receiver_expr: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedCrashTrace {
+    pub exception_type: Option<String>,
+    pub message: Option<String>,
+    pub npe_hint: Option<HelpfulNpeHint>,
+    pub assertion_actual: Option<String>,
+    pub frames: Vec<ParsedStackFrame>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BreakpointRole {
+    WindowOpenAfter,
+    WindowCloseBefore,
+    ConflictWrite,
+}
+
+impl BreakpointRole {
+    fn as_upper_str(self) -> &'static str {
+        match self {
+            BreakpointRole::WindowOpenAfter => "WINDOW_OPEN_AFTER",
+            BreakpointRole::WindowCloseBefore => "WINDOW_CLOSE_BEFORE",
+            BreakpointRole::ConflictWrite => "CONFLICT_WRITE",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SurgicalBreakpoint {
+    pub class_name: String,
+    pub method_name: String,
+    pub descriptor: String,
+    pub bci: u32,
+    pub role: BreakpointRole,
+    pub line: Option<u16>,
+    pub field_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetBciSet {
+    pub breakpoints: Vec<SurgicalBreakpoint>,
+    pub causal_shared_reads: Vec<String>,
+    pub causal_mutators: Vec<String>,
+}
+
+impl TargetBciSet {
+    pub fn to_conflict_sites(&self) -> Vec<String> {
+        self.breakpoints
+            .iter()
+            .map(|bp| {
+                format!(
+                    "{}#{}:{}@{}:{}",
+                    bp.class_name,
+                    bp.method_name,
+                    bp.descriptor,
+                    bp.bci,
+                    bp.role.as_upper_str()
+                )
+            })
+            .collect()
+    }
+
+    pub fn from_path_or_json(spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        let path = Path::new(trimmed);
+        let json_str = if path.is_file() {
+            fs::read_to_string(path)
+                .with_context(|| format!("failed to read TargetBciSet JSON from {trimmed}"))?
+        } else {
+            trimmed.to_string()
+        };
+        serde_json::from_str(&json_str).context("failed to parse TargetBciSet JSON")
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedFrame {
+    pub class_name: String,
+    pub method_name: String,
+    pub descriptor: String,
+    pub line: Option<u16>,
+    pub seed_bci: u32,
+    pub disambiguated_by: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SliceResult {
+    pub parsed_trace: ParsedCrashTrace,
+    pub resolved_frames: Vec<ResolvedFrame>,
+    pub target_bci_set: TargetBciSet,
+    pub summary: String,
+}
+
+// ---------------------------------------------------------------------------
+// Utility helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn s<T: AsRef<str> + ?Sized>(val: &T) -> &str {
+    val.as_ref()
+}
+
+// JVM opcodes used by CFG, def-use, and slicing.
+const OP_NOP: u8 = 0x00;
+const OP_ACONST_NULL: u8 = 0x01;
+const OP_SIPUSH: u8 = 0x11;
+const OP_LDC: u8 = 0x12;
+const OP_LDC_W: u8 = 0x13;
+const OP_LDC2_W: u8 = 0x14;
+const OP_ILOAD: u8 = 0x15;
+const OP_LLOAD: u8 = 0x16;
+const OP_FLOAD: u8 = 0x17;
+const OP_DLOAD: u8 = 0x18;
+const OP_ALOAD: u8 = 0x19;
+const OP_ILOAD_0: u8 = 0x1A;
+const OP_ILOAD_3: u8 = 0x1D;
+const OP_LLOAD_0: u8 = 0x1E;
+const OP_LLOAD_3: u8 = 0x21;
+const OP_FLOAD_0: u8 = 0x22;
+const OP_FLOAD_3: u8 = 0x25;
+const OP_DLOAD_0: u8 = 0x26;
+const OP_DLOAD_3: u8 = 0x29;
+const OP_ALOAD_0: u8 = 0x2A;
+const OP_ALOAD_3: u8 = 0x2D;
+const OP_IALOAD: u8 = 0x2E;
+const OP_LALOAD: u8 = 0x2F;
+const OP_DALOAD: u8 = 0x31;
+const OP_SALOAD: u8 = 0x35;
+const OP_ISTORE: u8 = 0x36;
+const OP_LSTORE: u8 = 0x37;
+const OP_FSTORE: u8 = 0x38;
+const OP_DSTORE: u8 = 0x39;
+const OP_ASTORE: u8 = 0x3A;
+const OP_ISTORE_0: u8 = 0x3B;
+const OP_ISTORE_3: u8 = 0x3E;
+const OP_LSTORE_0: u8 = 0x3F;
+const OP_LSTORE_3: u8 = 0x42;
+const OP_FSTORE_0: u8 = 0x43;
+const OP_FSTORE_3: u8 = 0x46;
+const OP_DSTORE_0: u8 = 0x47;
+const OP_DSTORE_3: u8 = 0x4A;
+const OP_ASTORE_0: u8 = 0x4B;
+const OP_ASTORE_3: u8 = 0x4E;
+const OP_IASTORE: u8 = 0x4F;
+const OP_SASTORE: u8 = 0x56;
+const OP_POP: u8 = 0x57;
+const OP_POP2: u8 = 0x58;
+const OP_DUP: u8 = 0x59;
+const OP_DUP_X1: u8 = 0x5A;
+const OP_DUP_X2: u8 = 0x5B;
+const OP_DUP2: u8 = 0x5C;
+const OP_DUP2_X1: u8 = 0x5D;
+const OP_DUP2_X2: u8 = 0x5E;
+const OP_SWAP: u8 = 0x5F;
+const OP_IADD: u8 = 0x60;
+const OP_INEG: u8 = 0x74;
+const OP_LNEG: u8 = 0x75;
+const OP_DNEG: u8 = 0x77;
+const OP_LXOR: u8 = 0x83;
+const OP_IINC: u8 = 0x84;
+const OP_I2L: u8 = 0x85;
+const OP_I2D: u8 = 0x87;
+const OP_L2D: u8 = 0x8A;
+const OP_F2L: u8 = 0x8C;
+const OP_F2D: u8 = 0x8D;
+const OP_D2L: u8 = 0x8F;
+const OP_I2S: u8 = 0x93;
+const OP_LCMP: u8 = 0x94;
+const OP_DCMPG: u8 = 0x98;
+const OP_IFEQ: u8 = 0x99;
+const OP_IFLE: u8 = 0x9E;
+const OP_IF_ICMPEQ: u8 = 0x9F;
+const OP_IF_ACMPNE: u8 = 0xA6;
+const OP_GOTO: u8 = 0xA7;
+const OP_JSR: u8 = 0xA8;
+const OP_RET: u8 = 0xA9;
+const OP_TABLESWITCH: u8 = 0xAA;
+const OP_LOOKUPSWITCH: u8 = 0xAB;
+const OP_IRETURN: u8 = 0xAC;
+const OP_RETURN: u8 = 0xB1;
+const OP_GETSTATIC: u8 = 0xB2;
+const OP_PUTSTATIC: u8 = 0xB3;
+const OP_GETFIELD: u8 = 0xB4;
+const OP_PUTFIELD: u8 = 0xB5;
+const OP_INVOKEVIRTUAL: u8 = 0xB6;
+const OP_INVOKESPECIAL: u8 = 0xB7;
+const OP_INVOKESTATIC: u8 = 0xB8;
+const OP_INVOKEINTERFACE: u8 = 0xB9;
+const OP_INVOKEDYNAMIC: u8 = 0xBA;
+const OP_NEW: u8 = 0xBB;
+const OP_NEWARRAY: u8 = 0xBC;
+const OP_ANEWARRAY: u8 = 0xBD;
+const OP_ARRAYLENGTH: u8 = 0xBE;
+const OP_ATHROW: u8 = 0xBF;
+const OP_CHECKCAST: u8 = 0xC0;
+const OP_INSTANCEOF: u8 = 0xC1;
+const OP_MONITORENTER: u8 = 0xC2;
+const OP_MONITOREXIT: u8 = 0xC3;
+const OP_MULTIANEWARRAY: u8 = 0xC5;
+const OP_IFNULL: u8 = 0xC6;
+const OP_IFNONNULL: u8 = 0xC7;
+const OP_GOTO_W: u8 = 0xC8;
+const OP_JSR_W: u8 = 0xC9;
+
+fn is_cond_branch(op: u8) -> bool {
+    (OP_IFEQ..=OP_IF_ACMPNE).contains(&op) || op == OP_IFNULL || op == OP_IFNONNULL
+}
+
+fn is_uncond_branch(op: u8) -> bool {
+    op == OP_GOTO || op == OP_GOTO_W
+}
+
+fn is_switch(op: u8) -> bool {
+    op == OP_TABLESWITCH || op == OP_LOOKUPSWITCH
+}
+
+fn is_return_or_throw(op: u8) -> bool {
+    (OP_IRETURN..=OP_RETURN).contains(&op) || op == OP_ATHROW || op == OP_RET
+}
+
+fn is_invoke(op: u8) -> bool {
+    (OP_INVOKEVIRTUAL..=OP_INVOKEDYNAMIC).contains(&op)
+}
+
+fn is_array_load(op: u8) -> bool {
+    (OP_IALOAD..=OP_SALOAD).contains(&op)
+}
+
+fn is_array_store(op: u8) -> bool {
+    (OP_IASTORE..=OP_SASTORE).contains(&op)
+}
+
+// ---------------------------------------------------------------------------
+// 1. JVM stack trace parser
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+struct ExceptionBlock {
+    exception_type: Option<String>,
+    message: Option<String>,
+    frame_start_idx: usize,
+    frame_end_idx: usize,
+}
+
+fn parse_npe_hint(message: &str) -> Option<HelpfulNpeHint> {
+    let extract_quoted = |text: &str, prefix: &str| -> Option<String> {
+        let rest = text.strip_prefix(prefix)?;
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    };
+    let extract_because = |text: &str| -> Option<String> {
+        let idx = text.find("because \"")?;
+        let rest = &text[idx + "because \"".len()..];
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    };
+
+    if let Some(member) = extract_quoted(message, "Cannot invoke \"") {
+        let receiver = extract_because(message);
+        return Some(HelpfulNpeHint {
+            operation: "invoke".to_string(),
+            field_or_method: Some(member),
+            receiver_expr: receiver,
+        });
+    }
+    if let Some(field) = extract_quoted(message, "Cannot read field \"") {
+        let receiver = extract_because(message);
+        return Some(HelpfulNpeHint {
+            operation: "read_field".to_string(),
+            field_or_method: Some(field),
+            receiver_expr: receiver,
+        });
+    }
+    if let Some(field) = extract_quoted(message, "Cannot assign field \"") {
+        let receiver = extract_because(message);
+        return Some(HelpfulNpeHint {
+            operation: "assign_field".to_string(),
+            field_or_method: Some(field),
+            receiver_expr: receiver,
+        });
+    }
+    if message.starts_with("Cannot load from ") && message.contains(" array ") {
+        let receiver = extract_because(message);
+        return Some(HelpfulNpeHint {
+            operation: "array_load".to_string(),
+            field_or_method: None,
+            receiver_expr: receiver,
+        });
+    }
+    if message.starts_with("Cannot store to ") && message.contains(" array ") {
+        let receiver = extract_because(message);
+        return Some(HelpfulNpeHint {
+            operation: "array_store".to_string(),
+            field_or_method: None,
+            receiver_expr: receiver,
+        });
+    }
+    if message.starts_with("Cannot read the array length") {
+        let receiver = extract_because(message);
+        return Some(HelpfulNpeHint {
+            operation: "array_length".to_string(),
+            field_or_method: None,
+            receiver_expr: receiver,
+        });
+    }
+    if message.starts_with("Cannot enter synchronized block") {
+        let receiver = extract_because(message);
+        return Some(HelpfulNpeHint {
+            operation: "monitorenter".to_string(),
+            field_or_method: None,
+            receiver_expr: receiver,
+        });
+    }
+    None
+}
+
+fn parse_assertion_actual(message: &str) -> Option<String> {
+    // JUnit 5: "expected: <foo> but was: <bar>"
+    // JUnit 4: "expected:<foo> but was:<bar>"
+    for needle in ["but was: <", "but was:<"] {
+        if let Some(idx) = message.find(needle) {
+            let rest = &message[idx + needle.len()..];
+            if let Some(end) = rest.rfind('>') {
+                return Some(rest[..end].trim().to_string());
+            }
+            return Some(rest.trim().to_string());
+        }
+    }
+    // Generic "but was: bar"
+    if let Some(idx) = message.find("but was:") {
+        let rest = message[idx + "but was:".len()..].trim();
+        if !rest.is_empty() {
+            return Some(rest.to_string());
+        }
+    }
+    // AssertJ: "Expecting actual:\n  <bar>\nto be equal to:" or "Expecting actual: bar to ..."
+    for needle in ["Expecting actual:", "Expecting:"] {
+        if let Some(idx) = message.find(needle) {
+            let rest = message[idx + needle.len()..].trim_start();
+            let line = rest.lines().next().unwrap_or("").trim();
+            if let Some(stripped) = line.strip_prefix('<').and_then(|r| r.strip_suffix('>')) {
+                return Some(stripped.trim().to_string());
+            }
+            if !line.is_empty() {
+                // Stop before " to " if inline
+                let val = if let Some(to_idx) = line.find(" to ") {
+                    line[..to_idx].trim()
+                } else {
+                    line
+                };
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_stack_frame_line(line: &str) -> Option<ParsedStackFrame> {
+    let trimmed = line.trim();
+    let after_at = trimmed.strip_prefix("at ")?;
+    let paren_open = after_at.rfind('(')?;
+    let paren_close = after_at.rfind(')')?;
+    if paren_close <= paren_open {
+        return None;
+    }
+
+    let mut qual = after_at[..paren_open].trim();
+    // Strip Java 9+ module prefix such as "java.base/" or "app//"
+    if let Some(slash_idx) = qual.find('/') {
+        let after_slash = qual[slash_idx + 1..].trim_start_matches('/');
+        if after_slash.contains('.') {
+            qual = after_slash;
+        }
+    }
+
+    let dot_idx = qual.rfind('.')?;
+    let class_name = qual[..dot_idx].trim().to_string();
+    let method_name = qual[dot_idx + 1..].trim().to_string();
+    if class_name.is_empty() || method_name.is_empty() {
+        return None;
+    }
+
+    let internal_class_name = class_name.replace('.', "/");
+    let is_lambda = method_name.starts_with("lambda$") || class_name.contains("$$Lambda");
+
+    let loc = after_at[paren_open + 1..paren_close].trim();
+    let (source_file, line_number) = if loc == "Native Method" || loc == "Unknown Source" {
+        (None, None)
+    } else if let Some(colon_idx) = loc.rfind(':') {
+        let sf = loc[..colon_idx].trim();
+        let ln = loc[colon_idx + 1..].trim().parse::<u16>().ok();
+        (
+            if sf.is_empty() {
+                None
+            } else {
+                Some(sf.to_string())
+            },
+            ln,
+        )
+    } else if !loc.is_empty() {
+        (Some(loc.to_string()), None)
+    } else {
+        (None, None)
+    };
+
+    Some(ParsedStackFrame {
+        class_name,
+        internal_class_name,
+        method_name,
+        source_file,
+        line_number,
+        is_lambda,
+    })
+}
+
+fn looks_like_exception_type(token: &str) -> bool {
+    if token.is_empty() || token.contains(' ') || token.contains('\t') {
+        return false;
+    }
+    let has_dot = token.contains('.');
+    let ends_exc = token.ends_with("Exception")
+        || token.ends_with("Error")
+        || token.ends_with("Throwable")
+        || token.ends_with("Failure");
+    (has_dot || ends_exc) && token.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '$')
+}
+
+fn parse_exception_header(line: &str) -> Option<(bool, String, Option<String>)> {
+    let trimmed = line.trim();
+    if trimmed.starts_with("at ") || trimmed.starts_with("... ") {
+        return None;
+    }
+    let (is_caused_by, rest) = if let Some(r) = trimmed.strip_prefix("Caused by:") {
+        (true, r.trim())
+    } else if let Some(r) = trimmed.strip_prefix("Suppressed:") {
+        (false, r.trim())
+    } else if let Some(r) = trimmed.strip_prefix("Exception in thread ") {
+        // Skip thread name `"main" `
+        let after_quote = if let Some(q1) = r.find('"') {
+            let after_q1 = &r[q1 + 1..];
+            if let Some(q2) = after_q1.find('"') {
+                after_q1[q2 + 1..].trim()
+            } else {
+                r.trim()
+            }
+        } else {
+            r.trim()
+        };
+        (false, after_quote)
+    } else {
+        (false, trimmed)
+    };
+
+    if let Some(colon_idx) = rest.find(':') {
+        let ex_type = rest[..colon_idx].trim();
+        if looks_like_exception_type(ex_type) {
+            let msg = rest[colon_idx + 1..].trim();
+            return Some((
+                is_caused_by,
+                ex_type.to_string(),
+                if msg.is_empty() {
+                    None
+                } else {
+                    Some(msg.to_string())
+                },
+            ));
+        }
+    } else if looks_like_exception_type(rest) {
+        return Some((is_caused_by, rest.to_string(), None));
+    }
+
+    None
+}
+
+fn parse_jvm_stack_trace_internal(trace_text: &str) -> (ParsedCrashTrace, usize) {
+    let mut frames = Vec::new();
+    let mut blocks: Vec<ExceptionBlock> = Vec::new();
+    let mut active_block: Option<ExceptionBlock> = None;
+    let mut deepest_cause_block_idx: Option<usize> = None;
+    let mut in_message_continuation = false;
+
+    for raw_line in trace_text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            in_message_continuation = false;
+            continue;
+        }
+
+        if let Some(frame) = parse_stack_frame_line(trimmed) {
+            in_message_continuation = false;
+            if active_block.is_none() {
+                active_block = Some(ExceptionBlock {
+                    exception_type: None,
+                    message: None,
+                    frame_start_idx: frames.len(),
+                    frame_end_idx: frames.len(),
+                });
+            }
+            frames.push(frame);
+            if let Some(blk) = active_block.as_mut() {
+                blk.frame_end_idx = frames.len();
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("... ") && trimmed.ends_with(" more") {
+            in_message_continuation = false;
+            continue;
+        }
+
+        if let Some((is_caused_by, ex_type, msg)) = parse_exception_header(trimmed) {
+            if let Some(prev) = active_block.take() {
+                blocks.push(prev);
+            }
+            let block_idx = blocks.len();
+            if is_caused_by {
+                deepest_cause_block_idx = Some(block_idx);
+            }
+            active_block = Some(ExceptionBlock {
+                exception_type: Some(ex_type),
+                message: msg,
+                frame_start_idx: frames.len(),
+                frame_end_idx: frames.len(),
+            });
+            in_message_continuation = true;
+            continue;
+        }
+
+        if in_message_continuation {
+            if let Some(blk) = active_block.as_mut() {
+                match blk.message.as_mut() {
+                    Some(m) => {
+                        m.push('\n');
+                        m.push_str(trimmed);
+                    }
+                    None => blk.message = Some(trimmed.to_string()),
+                }
+            }
+        }
+    }
+
+    if let Some(last) = active_block.take() {
+        blocks.push(last);
+    }
+
+    let chosen_idx = deepest_cause_block_idx.unwrap_or(0);
+    let chosen = blocks.get(chosen_idx);
+
+    let exception_type = chosen.and_then(|b| b.exception_type.clone());
+    let message = chosen.and_then(|b| b.message.clone());
+    let npe_hint = message.as_deref().and_then(parse_npe_hint);
+    let assertion_actual = message.as_deref().and_then(parse_assertion_actual);
+    let root_frame_idx = chosen
+        .map(|b| {
+            if b.frame_start_idx < frames.len() {
+                b.frame_start_idx
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0);
+
+    (
+        ParsedCrashTrace {
+            exception_type,
+            message,
+            npe_hint,
+            assertion_actual,
+            frames,
+        },
+        root_frame_idx,
+    )
+}
+
+pub fn parse_jvm_stack_trace(trace_text: &str) -> ParsedCrashTrace {
+    parse_jvm_stack_trace_internal(trace_text).0
+}
+
+// ---------------------------------------------------------------------------
+// 2. CFG + Post-Dominator CDG + Abstract Stack/Local Def-Use
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct BasicBlock {
+    start_idx: usize,
+    end_idx: usize,
+    succs: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct MethodAnalysis {
+    insns: Vec<Instruction>,
+    bci_to_idx: HashMap<u32, usize>,
+    insn_to_block: Vec<usize>,
+    /// Control-dependence predecessors (terminator BCIs) for each block.
+    cdg_block_preds: Vec<Vec<u32>>,
+    /// Backward data-dependence producer BCIs for each instruction index.
+    data_deps: Vec<Vec<u32>>,
+    /// True if instruction is a parameter load whose value did not originate from an in-method store.
+    is_unmodified_param_load: Vec<bool>,
+    /// Producers per argument slot at each instruction index (for inter-frame callsite slicing).
+    call_arg_producers: HashMap<u32, Vec<BTreeSet<u32>>>,
+}
+
+fn branch_target_bci(insn: &Instruction) -> Option<u32> {
+    if let Operand::Branch(offset) = insn.operand {
+        let target = i64::from(insn.bci) + i64::from(offset);
+        u32::try_from(target).ok()
+    } else {
+        None
+    }
+}
+
+fn switch_targets_bci(insn: &Instruction) -> Vec<u32> {
+    let mut out = Vec::new();
+    match &insn.operand {
+        Operand::TableSwitch {
+            default_offset,
+            offsets,
+            ..
+        } => {
+            if let Ok(t) = u32::try_from(i64::from(insn.bci) + i64::from(*default_offset)) {
+                out.push(t);
+            }
+            for &off in offsets {
+                if let Ok(t) = u32::try_from(i64::from(insn.bci) + i64::from(off)) {
+                    out.push(t);
+                }
+            }
+        }
+        Operand::LookupSwitch {
+            default_offset,
+            pairs,
+        } => {
+            if let Ok(t) = u32::try_from(i64::from(insn.bci) + i64::from(*default_offset)) {
+                out.push(t);
+            }
+            for &(_, off) in pairs {
+                if let Ok(t) = u32::try_from(i64::from(insn.bci) + i64::from(off)) {
+                    out.push(t);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn build_cfg(
+    insns: &[Instruction],
+    bci_to_idx: &HashMap<u32, usize>,
+    code: &CodeView<'_>,
+) -> (Vec<BasicBlock>, Vec<usize>, HashSet<usize>) {
+    let n = insns.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new(), HashSet::new());
+    }
+
+    let mut is_leader = vec![false; n];
+    is_leader[0] = true;
+    for eh in &code.exception_table {
+        if let Some(&h_idx) = bci_to_idx.get(&u32::from(eh.handler_pc)) {
+            is_leader[h_idx] = true;
+        }
+    }
+
+    for (idx, insn) in insns.iter().enumerate() {
+        let op = insn.opcode;
+        if is_cond_branch(op) || is_uncond_branch(op) || op == OP_JSR || op == OP_JSR_W {
+            if let Some(target_bci) = branch_target_bci(insn) {
+                if let Some(&t_idx) = bci_to_idx.get(&target_bci) {
+                    is_leader[t_idx] = true;
+                }
+            }
+            if idx + 1 < n {
+                is_leader[idx + 1] = true;
+            }
+        } else if is_switch(op) {
+            for target_bci in switch_targets_bci(insn) {
+                if let Some(&t_idx) = bci_to_idx.get(&target_bci) {
+                    is_leader[t_idx] = true;
+                }
+            }
+            if idx + 1 < n {
+                is_leader[idx + 1] = true;
+            }
+        } else if is_return_or_throw(op) && idx + 1 < n {
+            is_leader[idx + 1] = true;
+        }
+    }
+
+    let mut blocks = Vec::new();
+    let mut insn_to_block = vec![0usize; n];
+    let mut start = 0usize;
+    while start < n {
+        let mut end = start;
+        while end + 1 < n && !is_leader[end + 1] {
+            end += 1;
+        }
+        let block_id = blocks.len();
+        for item in &mut insn_to_block[start..=end] {
+            *item = block_id;
+        }
+        blocks.push(BasicBlock {
+            start_idx: start,
+            end_idx: end,
+            succs: Vec::new(),
+        });
+        start = end + 1;
+    }
+
+    let exit_block = blocks.len();
+    for b_id in 0..blocks.len() {
+        let end_idx = blocks[b_id].end_idx;
+        let last = &insns[end_idx];
+        let op = last.opcode;
+
+        let mut succs = BTreeSet::new();
+        if is_cond_branch(op) {
+            if let Some(target_bci) = branch_target_bci(last) {
+                if let Some(&t_idx) = bci_to_idx.get(&target_bci) {
+                    succs.insert(insn_to_block[t_idx]);
+                }
+            }
+            if end_idx + 1 < n {
+                succs.insert(insn_to_block[end_idx + 1]);
+            } else {
+                succs.insert(exit_block);
+            }
+        } else if is_uncond_branch(op) {
+            if let Some(target_bci) = branch_target_bci(last) {
+                if let Some(&t_idx) = bci_to_idx.get(&target_bci) {
+                    succs.insert(insn_to_block[t_idx]);
+                }
+            }
+        } else if is_switch(op) {
+            for target_bci in switch_targets_bci(last) {
+                if let Some(&t_idx) = bci_to_idx.get(&target_bci) {
+                    succs.insert(insn_to_block[t_idx]);
+                }
+            }
+        } else if is_return_or_throw(op) {
+            succs.insert(exit_block);
+        } else if end_idx + 1 < n {
+            succs.insert(insn_to_block[end_idx + 1]);
+        } else {
+            succs.insert(exit_block);
+        }
+
+        for eh in &code.exception_table {
+            let blk_start_bci = insns[blocks[b_id].start_idx].bci;
+            let blk_end_bci = insns[end_idx].bci;
+            if blk_end_bci >= u32::from(eh.start_pc) && blk_start_bci < u32::from(eh.end_pc) {
+                if let Some(&h_idx) = bci_to_idx.get(&u32::from(eh.handler_pc)) {
+                    succs.insert(insn_to_block[h_idx]);
+                }
+            }
+        }
+
+        blocks[b_id].succs = succs.into_iter().collect();
+    }
+
+    let mut handler_blocks = HashSet::new();
+    for eh in &code.exception_table {
+        if let Some(&h_idx) = bci_to_idx.get(&u32::from(eh.handler_pc)) {
+            handler_blocks.insert(insn_to_block[h_idx]);
+        }
+    }
+
+    (blocks, insn_to_block, handler_blocks)
+}
+
+fn compute_cdg(insns: &[Instruction], blocks: &[BasicBlock]) -> Vec<Vec<u32>> {
+    let num_blocks = blocks.len();
+    if num_blocks == 0 {
+        return Vec::new();
+    }
+    let exit_block = num_blocks;
+    let total_nodes = num_blocks + 1;
+
+    // Reverse graph edges from exit_block to find nodes that can reach EXIT.
+    let mut rev_adj = vec![Vec::new(); total_nodes];
+    for (b_id, blk) in blocks.iter().enumerate() {
+        for &s_id in &blk.succs {
+            if s_id < total_nodes {
+                rev_adj[s_id].push(b_id);
+            }
+        }
+    }
+
+    let mut can_reach_exit = vec![false; total_nodes];
+    let mut q = VecDeque::new();
+    can_reach_exit[exit_block] = true;
+    q.push_back(exit_block);
+    while let Some(u) = q.pop_front() {
+        for &p in &rev_adj[u] {
+            if !can_reach_exit[p] {
+                can_reach_exit[p] = true;
+                q.push_back(p);
+            }
+        }
+    }
+
+    // pdom[node][dom] == true iff `dom` post-dominates `node`.
+    let mut pdom = vec![vec![false; total_nodes]; total_nodes];
+    for (node, row) in pdom.iter_mut().enumerate() {
+        if node == exit_block {
+            row[exit_block] = true;
+        } else if can_reach_exit[node] {
+            for (d, bit) in row.iter_mut().enumerate() {
+                *bit = can_reach_exit[d];
+            }
+        }
+    }
+
+    let mut changed = true;
+    let mut iters = 0usize;
+    while changed && iters < 256 {
+        changed = false;
+        iters += 1;
+        for b_id in (0..num_blocks).rev() {
+            if !can_reach_exit[b_id] {
+                continue;
+            }
+            let valid_succs: Vec<usize> = blocks[b_id]
+                .succs
+                .iter()
+                .copied()
+                .filter(|&s_id| can_reach_exit[s_id])
+                .collect();
+            if valid_succs.is_empty() {
+                continue;
+            }
+            let mut new_row = vec![true; total_nodes];
+            for &s_id in &valid_succs {
+                for (d, bit) in new_row.iter_mut().enumerate() {
+                    *bit &= pdom[s_id][d];
+                }
+            }
+            new_row[b_id] = true;
+            if new_row != pdom[b_id] {
+                pdom[b_id] = new_row;
+                changed = true;
+            }
+        }
+    }
+
+    // Block y is control-dependent on block x iff:
+    // there exists edge x -> s such that y in pdom[s], and !(y in pdom[x] && y != x).
+    let mut cdg_preds = vec![BTreeSet::new(); num_blocks];
+    for (x, x_blk) in blocks.iter().enumerate() {
+        if x_blk.succs.len() <= 1 {
+            continue;
+        }
+        let term_bci = insns[x_blk.end_idx].bci;
+        for &s_id in &x_blk.succs {
+            if !can_reach_exit[s_id] {
+                continue;
+            }
+            for y in 0..num_blocks {
+                if pdom[s_id][y] && (!pdom[x][y] || y == x) {
+                    cdg_preds[y].insert(term_bci);
+                }
+            }
+        }
+    }
+
+    cdg_preds
+        .into_iter()
+        .map(|set| set.into_iter().collect())
+        .collect()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StackVal {
+    producers: BTreeSet<u32>,
+    is_cat2: bool,
+}
+
+impl StackVal {
+    fn from_bci(bci: u32, is_cat2: bool) -> Self {
+        let mut producers = BTreeSet::new();
+        producers.insert(bci);
+        Self { producers, is_cat2 }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct DataflowState {
+    stack: Vec<StackVal>,
+    locals: BTreeMap<u16, BTreeSet<u32>>,
+    /// Local indices that have been written by a `*STORE` / `IINC` along reaching paths.
+    written_locals: BTreeSet<u16>,
+}
+
+impl DataflowState {
+    fn merge_from(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        if self.stack.is_empty() && !other.stack.is_empty() {
+            self.stack = other.stack.clone();
+            changed = true;
+        } else {
+            let min_len = self.stack.len().min(other.stack.len());
+            for i in 0..min_len {
+                let s_idx = self.stack.len() - 1 - i;
+                let o_idx = other.stack.len() - 1 - i;
+                for &p in &other.stack[o_idx].producers {
+                    if self.stack[s_idx].producers.insert(p) {
+                        changed = true;
+                    }
+                }
+                if other.stack[o_idx].is_cat2 && !self.stack[s_idx].is_cat2 {
+                    self.stack[s_idx].is_cat2 = true;
+                    changed = true;
+                }
+            }
+        }
+
+        for (&slot, prods) in &other.locals {
+            let entry = self.locals.entry(slot).or_default();
+            for &p in prods {
+                if entry.insert(p) {
+                    changed = true;
+                }
+            }
+        }
+
+        for &w in &other.written_locals {
+            if self.written_locals.insert(w) {
+                changed = true;
+            }
+        }
+
+        changed
+    }
+}
+
+fn local_load_slot(insn: &Instruction) -> Option<(u16, bool)> {
+    match insn.opcode {
+        OP_ILOAD | OP_FLOAD | OP_ALOAD => match insn.operand {
+            Operand::Local(idx) => Some((idx, false)),
+            Operand::UByte(idx) => Some((u16::from(idx), false)),
+            _ => None,
+        },
+        OP_LLOAD | OP_DLOAD => match insn.operand {
+            Operand::Local(idx) => Some((idx, true)),
+            Operand::UByte(idx) => Some((u16::from(idx), true)),
+            _ => None,
+        },
+        op if (OP_ILOAD_0..=OP_ILOAD_3).contains(&op) => Some((u16::from(op - OP_ILOAD_0), false)),
+        op if (OP_LLOAD_0..=OP_LLOAD_3).contains(&op) => Some((u16::from(op - OP_LLOAD_0), true)),
+        op if (OP_FLOAD_0..=OP_FLOAD_3).contains(&op) => Some((u16::from(op - OP_FLOAD_0), false)),
+        op if (OP_DLOAD_0..=OP_DLOAD_3).contains(&op) => Some((u16::from(op - OP_DLOAD_0), true)),
+        op if (OP_ALOAD_0..=OP_ALOAD_3).contains(&op) => Some((u16::from(op - OP_ALOAD_0), false)),
+        _ => None,
+    }
+}
+
+fn local_store_slot(insn: &Instruction) -> Option<u16> {
+    match insn.opcode {
+        OP_ISTORE | OP_LSTORE | OP_FSTORE | OP_DSTORE | OP_ASTORE => match insn.operand {
+            Operand::Local(idx) => Some(idx),
+            Operand::UByte(idx) => Some(u16::from(idx)),
+            _ => None,
+        },
+        op if (OP_ISTORE_0..=OP_ISTORE_3).contains(&op) => Some(u16::from(op - OP_ISTORE_0)),
+        op if (OP_LSTORE_0..=OP_LSTORE_3).contains(&op) => Some(u16::from(op - OP_LSTORE_0)),
+        op if (OP_FSTORE_0..=OP_FSTORE_3).contains(&op) => Some(u16::from(op - OP_FSTORE_0)),
+        op if (OP_DSTORE_0..=OP_DSTORE_3).contains(&op) => Some(u16::from(op - OP_DSTORE_0)),
+        op if (OP_ASTORE_0..=OP_ASTORE_3).contains(&op) => Some(u16::from(op - OP_ASTORE_0)),
+        _ => None,
+    }
+}
+
+fn pop_n_deps(stack: &mut Vec<StackVal>, count: usize, deps: &mut BTreeSet<u32>) {
+    for _ in 0..count {
+        if let Some(val) = stack.pop() {
+            deps.extend(val.producers);
+        }
+    }
+}
+
+fn is_cat2_desc(desc: &str) -> bool {
+    desc == "J" || desc == "D"
+}
+
+fn step_instruction(
+    insn: &Instruction,
+    cv: &ClassView<'_>,
+    state: &mut DataflowState,
+    param_slots: u16,
+    deps_out: &mut BTreeSet<u32>,
+    is_unmodified_param: &mut bool,
+    call_args_out: &mut Option<Vec<BTreeSet<u32>>>,
+) {
+    let op = insn.opcode;
+    let bci = insn.bci;
+    let stack = &mut state.stack;
+
+    if let Some((slot, is_cat2)) = local_load_slot(insn) {
+        if let Some(prods) = state.locals.get(&slot) {
+            deps_out.extend(prods);
+        }
+        if slot < param_slots && !state.written_locals.contains(&slot) {
+            *is_unmodified_param = true;
+        }
+        stack.push(StackVal::from_bci(bci, is_cat2));
+        return;
+    }
+
+    if let Some(slot) = local_store_slot(insn) {
+        let mut stored_prods = BTreeSet::new();
+        stored_prods.insert(bci);
+        if let Some(val) = stack.pop() {
+            deps_out.extend(&val.producers);
+            stored_prods.extend(val.producers);
+        }
+        state.locals.insert(slot, stored_prods);
+        state.written_locals.insert(slot);
+        return;
+    }
+
+    match op {
+        OP_NOP => {}
+        OP_ACONST_NULL..=OP_SIPUSH => {
+            let is_cat2 = matches!(op, 0x09 | 0x0A | 0x0E | 0x0F); // lconst / dconst
+            stack.push(StackVal::from_bci(bci, is_cat2));
+        }
+        OP_LDC | OP_LDC_W => stack.push(StackVal::from_bci(bci, false)),
+        OP_LDC2_W => stack.push(StackVal::from_bci(bci, true)),
+        op if is_array_load(op) => {
+            pop_n_deps(stack, 2, deps_out);
+            let is_cat2 = op == OP_LALOAD || op == OP_DALOAD;
+            stack.push(StackVal::from_bci(bci, is_cat2));
+        }
+        op if is_array_store(op) => {
+            pop_n_deps(stack, 3, deps_out);
+        }
+        OP_POP => {
+            let _ = stack.pop();
+        }
+        OP_POP2 => {
+            if let Some(v1) = stack.pop() {
+                if !v1.is_cat2 {
+                    let _ = stack.pop();
+                }
+            }
+        }
+        OP_DUP => {
+            if let Some(v1) = stack.last().cloned() {
+                stack.push(v1);
+            }
+        }
+        OP_DUP_X1 => {
+            if let (Some(v1), Some(v2)) = (stack.pop(), stack.pop()) {
+                stack.push(v1.clone());
+                stack.push(v2);
+                stack.push(v1);
+            }
+        }
+        OP_DUP_X2 => {
+            if let (Some(v1), Some(v2)) = (stack.pop(), stack.pop()) {
+                if v2.is_cat2 {
+                    stack.push(v1.clone());
+                    stack.push(v2);
+                    stack.push(v1);
+                } else if let Some(v3) = stack.pop() {
+                    stack.push(v1.clone());
+                    stack.push(v3);
+                    stack.push(v2);
+                    stack.push(v1);
+                } else {
+                    stack.push(v2);
+                    stack.push(v1);
+                }
+            }
+        }
+        OP_DUP2 => {
+            if let Some(v1) = stack.pop() {
+                if v1.is_cat2 {
+                    stack.push(v1.clone());
+                    stack.push(v1);
+                } else if let Some(v2) = stack.pop() {
+                    stack.push(v2.clone());
+                    stack.push(v1.clone());
+                    stack.push(v2);
+                    stack.push(v1);
+                } else {
+                    stack.push(v1.clone());
+                    stack.push(v1);
+                }
+            }
+        }
+        OP_DUP2_X1 => {
+            if let (Some(v1), Some(v2)) = (stack.pop(), stack.pop()) {
+                if v1.is_cat2 {
+                    stack.push(v1.clone());
+                    stack.push(v2);
+                    stack.push(v1);
+                } else if let Some(v3) = stack.pop() {
+                    stack.push(v2.clone());
+                    stack.push(v1.clone());
+                    stack.push(v3);
+                    stack.push(v2);
+                    stack.push(v1);
+                } else {
+                    stack.push(v2);
+                    stack.push(v1);
+                }
+            }
+        }
+        OP_DUP2_X2 => {
+            if let (Some(v1), Some(v2)) = (stack.pop(), stack.pop()) {
+                if v1.is_cat2 && v2.is_cat2 {
+                    stack.push(v1.clone());
+                    stack.push(v2);
+                    stack.push(v1);
+                } else if v1.is_cat2 {
+                    if let Some(v3) = stack.pop() {
+                        stack.push(v1.clone());
+                        stack.push(v3);
+                        stack.push(v2);
+                        stack.push(v1);
+                    }
+                } else if v2.is_cat2 {
+                    if let Some(v3) = stack.pop() {
+                        stack.push(v2.clone());
+                        stack.push(v1.clone());
+                        stack.push(v3);
+                        stack.push(v2);
+                        stack.push(v1);
+                    }
+                } else if let (Some(v3), Some(v4)) = (stack.pop(), stack.pop()) {
+                    stack.push(v2.clone());
+                    stack.push(v1.clone());
+                    stack.push(v4);
+                    stack.push(v3);
+                    stack.push(v2);
+                    stack.push(v1);
+                }
+            }
+        }
+        OP_SWAP => {
+            if let (Some(v1), Some(v2)) = (stack.pop(), stack.pop()) {
+                stack.push(v1);
+                stack.push(v2);
+            }
+        }
+        OP_IADD..=OP_LXOR => {
+            if (OP_INEG..=OP_DNEG).contains(&op) {
+                pop_n_deps(stack, 1, deps_out);
+                let is_cat2 = op == OP_LNEG || op == OP_DNEG;
+                stack.push(StackVal::from_bci(bci, is_cat2));
+            } else {
+                pop_n_deps(stack, 2, deps_out);
+                let is_cat2 = matches!(
+                    op,
+                    0x61 | 0x63
+                        | 0x65
+                        | 0x67
+                        | 0x69
+                        | 0x6B
+                        | 0x6D
+                        | 0x6F
+                        | 0x71
+                        | 0x73
+                        | 0x79
+                        | 0x7B
+                        | 0x7D
+                        | 0x7F
+                        | 0x81
+                        | 0x83
+                );
+                stack.push(StackVal::from_bci(bci, is_cat2));
+            }
+        }
+        OP_IINC => {
+            let slot = match insn.operand {
+                Operand::Iinc { index, .. } => Some(index),
+                _ => None,
+            };
+            if let Some(idx) = slot {
+                if let Some(prods) = state.locals.get(&idx) {
+                    deps_out.extend(prods);
+                }
+                state.locals.entry(idx).or_default().insert(bci);
+                state.written_locals.insert(idx);
+            }
+        }
+        OP_I2L..=OP_I2S => {
+            pop_n_deps(stack, 1, deps_out);
+            let is_cat2 = matches!(op, OP_I2L | OP_I2D | OP_F2L | OP_F2D | OP_D2L | OP_L2D);
+            stack.push(StackVal::from_bci(bci, is_cat2));
+        }
+        OP_LCMP..=OP_DCMPG => {
+            pop_n_deps(stack, 2, deps_out);
+            stack.push(StackVal::from_bci(bci, false));
+        }
+        op if (OP_IFEQ..=OP_IFLE).contains(&op) || op == OP_IFNULL || op == OP_IFNONNULL => {
+            pop_n_deps(stack, 1, deps_out);
+        }
+        op if (OP_IF_ICMPEQ..=OP_IF_ACMPNE).contains(&op) => {
+            pop_n_deps(stack, 2, deps_out);
+        }
+        OP_GOTO | OP_GOTO_W | OP_RET | OP_RETURN => {}
+        OP_JSR | OP_JSR_W => {
+            stack.push(StackVal::from_bci(bci, false));
+        }
+        OP_TABLESWITCH | OP_LOOKUPSWITCH => {
+            pop_n_deps(stack, 1, deps_out);
+        }
+        op if (OP_IRETURN..0xB1).contains(&op) || op == OP_ATHROW => {
+            pop_n_deps(stack, 1, deps_out);
+        }
+        OP_GETSTATIC => {
+            let is_cat2 = match insn.operand {
+                Operand::CpIndex(idx) => cv
+                    .cp
+                    .member_ref(idx)
+                    .ok()
+                    .map(|mr| is_cat2_desc(mr.descriptor.as_ref()))
+                    .unwrap_or(false),
+                _ => false,
+            };
+            stack.push(StackVal::from_bci(bci, is_cat2));
+        }
+        OP_PUTSTATIC => {
+            pop_n_deps(stack, 1, deps_out);
+        }
+        OP_GETFIELD => {
+            pop_n_deps(stack, 1, deps_out);
+            let is_cat2 = match insn.operand {
+                Operand::CpIndex(idx) => cv
+                    .cp
+                    .member_ref(idx)
+                    .ok()
+                    .map(|mr| is_cat2_desc(mr.descriptor.as_ref()))
+                    .unwrap_or(false),
+                _ => false,
+            };
+            stack.push(StackVal::from_bci(bci, is_cat2));
+        }
+        OP_PUTFIELD => {
+            pop_n_deps(stack, 2, deps_out);
+        }
+        op if is_invoke(op) => {
+            let (has_receiver, desc_opt) = match (op, &insn.operand) {
+                (OP_INVOKESTATIC, Operand::CpIndex(idx)) => (
+                    false,
+                    cv.cp
+                        .member_ref(*idx)
+                        .ok()
+                        .map(|mr| mr.descriptor.into_owned()),
+                ),
+                (OP_INVOKEINTERFACE, Operand::InvokeInterface { cp_index, .. }) => (
+                    true,
+                    cv.cp
+                        .member_ref(*cp_index)
+                        .ok()
+                        .map(|mr| mr.descriptor.into_owned()),
+                ),
+                (OP_INVOKEDYNAMIC, Operand::CpIndex(idx))
+                | (OP_INVOKEDYNAMIC, Operand::InvokeDynamic { cp_index: idx }) => (
+                    false,
+                    cv.resolve_invokedynamic_target(*idx)
+                        .map(|lt| lt.impl_descriptor),
+                ),
+                (_, Operand::CpIndex(idx)) => (
+                    true,
+                    cv.cp
+                        .member_ref(*idx)
+                        .ok()
+                        .map(|mr| mr.descriptor.into_owned()),
+                ),
+                _ => (op != OP_INVOKESTATIC && op != OP_INVOKEDYNAMIC, None),
+            };
+            let param_cnt = desc_opt
+                .as_deref()
+                .map(|d| descriptor_param_count(d) as usize)
+                .unwrap_or(0);
+            let total_pops = param_cnt + usize::from(has_receiver);
+            let mut popped = Vec::with_capacity(total_pops);
+            for _ in 0..total_pops {
+                if let Some(val) = stack.pop() {
+                    deps_out.extend(&val.producers);
+                    popped.push(val.producers);
+                } else {
+                    popped.push(BTreeSet::new());
+                }
+            }
+            popped.reverse();
+            *call_args_out = Some(popped);
+
+            let ret_type = desc_opt
+                .as_deref()
+                .and_then(|d| d.rsplit(')').next())
+                .unwrap_or("V");
+            if ret_type != "V" {
+                stack.push(StackVal::from_bci(bci, is_cat2_desc(ret_type)));
+            }
+        }
+        OP_NEW => {
+            stack.push(StackVal::from_bci(bci, false));
+        }
+        OP_NEWARRAY | OP_ANEWARRAY | OP_ARRAYLENGTH | OP_CHECKCAST | OP_INSTANCEOF => {
+            pop_n_deps(stack, 1, deps_out);
+            stack.push(StackVal::from_bci(bci, false));
+        }
+        OP_MONITORENTER | OP_MONITOREXIT => {
+            pop_n_deps(stack, 1, deps_out);
+        }
+        OP_MULTIANEWARRAY => {
+            let dims = match insn.operand {
+                Operand::MultiANewArray { dimensions, .. } => usize::from(dimensions),
+                _ => 1,
+            };
+            pop_n_deps(stack, dims, deps_out);
+            stack.push(StackVal::from_bci(bci, false));
+        }
+        _ => {}
+    }
+
+    if stack.len() > 128 {
+        let excess = stack.len() - 128;
+        stack.drain(0..excess);
+    }
+}
+
+fn analyze_method(cv: &ClassView<'_>, method: &MethodView<'_>, code: &CodeView<'_>) -> Result<MethodAnalysis> {
+    let insns = code.decode_instructions()?;
+    let mut bci_to_idx = HashMap::with_capacity(insns.len());
+    for (idx, insn) in insns.iter().enumerate() {
+        bci_to_idx.insert(insn.bci, idx);
+    }
+
+    let (blocks, insn_to_block, handler_blocks) = build_cfg(&insns, &bci_to_idx, code);
+    let cdg_block_preds = compute_cdg(&insns, &blocks);
+
+    let is_static = (method.access_flags & ACC_STATIC) != 0;
+    let param_slots = descriptor_param_slots(s(&method.descriptor)) as u16 + u16::from(!is_static);
+
+    let mut data_deps_sets = vec![BTreeSet::new(); insns.len()];
+    let mut is_unmodified_param_load = vec![false; insns.len()];
+    let mut call_arg_producers = HashMap::new();
+
+    if !blocks.is_empty() {
+        let mut block_in: Vec<Option<DataflowState>> = vec![None; blocks.len()];
+        block_in[0] = Some(DataflowState::default());
+
+        let mut visit_count = vec![0usize; blocks.len()];
+        let mut worklist = VecDeque::new();
+        worklist.push_back(0usize);
+
+        while let Some(b_id) = worklist.pop_front() {
+            if visit_count[b_id] >= 8 {
+                continue;
+            }
+            visit_count[b_id] += 1;
+
+            let mut state = match block_in[b_id].clone() {
+                Some(st) => st,
+                None => continue,
+            };
+
+            let blk = &blocks[b_id];
+            for idx in blk.start_idx..=blk.end_idx {
+                let mut call_args = None;
+                step_instruction(
+                    &insns[idx],
+                    cv,
+                    &mut state,
+                    param_slots,
+                    &mut data_deps_sets[idx],
+                    &mut is_unmodified_param_load[idx],
+                    &mut call_args,
+                );
+                if let Some(args) = call_args {
+                    let entry = call_arg_producers
+                        .entry(insns[idx].bci)
+                        .or_insert_with(|| vec![BTreeSet::new(); args.len()]);
+                    if entry.len() < args.len() {
+                        entry.resize(args.len(), BTreeSet::new());
+                    }
+                    for (slot, set) in args.into_iter().enumerate() {
+                        entry[slot].extend(set);
+                    }
+                }
+            }
+
+            for &succ in &blk.succs {
+                if succ >= blocks.len() {
+                    continue;
+                }
+                let incoming = if handler_blocks.contains(&succ) {
+                    DataflowState {
+                        stack: vec![StackVal::from_bci(insns[blocks[succ].start_idx].bci, false)],
+                        locals: state.locals.clone(),
+                        written_locals: state.written_locals.clone(),
+                    }
+                } else {
+                    state.clone()
+                };
+                let changed = match block_in[succ].as_mut() {
+                    None => {
+                        block_in[succ] = Some(incoming);
+                        true
+                    }
+                    Some(existing) => existing.merge_from(&incoming),
+                };
+                if changed {
+                    worklist.push_back(succ);
+                }
+            }
+        }
+    }
+
+    let data_deps = data_deps_sets
+        .into_iter()
+        .map(|set| set.into_iter().collect())
+        .collect();
+
+    Ok(MethodAnalysis {
+        insns,
+        bci_to_idx,
+        insn_to_block,
+        cdg_block_preds,
+        data_deps,
+        is_unmodified_param_load,
+        call_arg_producers,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 3. Disambiguation, seed_bci, backward slicing, and mutator discovery
+// ---------------------------------------------------------------------------
+
+fn invoke_target(cv: &ClassView<'_>, insn: &Instruction) -> Option<(String, String, String)> {
+    match (insn.opcode, &insn.operand) {
+        (OP_INVOKEVIRTUAL | OP_INVOKESPECIAL | OP_INVOKESTATIC, Operand::CpIndex(idx)) => cv
+            .cp
+            .member_ref(*idx)
+            .ok()
+            .map(|mr| (mr.owner.into_owned(), mr.name.into_owned(), mr.descriptor.into_owned())),
+        (OP_INVOKEINTERFACE, Operand::InvokeInterface { cp_index, .. }) => cv
+            .cp
+            .member_ref(*cp_index)
+            .ok()
+            .map(|mr| (mr.owner.into_owned(), mr.name.into_owned(), mr.descriptor.into_owned())),
+        (OP_INVOKEDYNAMIC, Operand::CpIndex(idx))
+        | (OP_INVOKEDYNAMIC, Operand::InvokeDynamic { cp_index: idx }) => cv
+            .resolve_invokedynamic_target(*idx)
+            .map(|lt| (lt.impl_owner, lt.impl_name, lt.impl_descriptor)),
+        _ => None,
+    }
+}
+
+fn field_ref_target(cv: &ClassView<'_>, insn: &Instruction) -> Option<(String, String, String)> {
+    match (insn.opcode, &insn.operand) {
+        (OP_GETFIELD | OP_PUTFIELD | OP_GETSTATIC | OP_PUTSTATIC, Operand::CpIndex(idx)) => cv
+            .cp
+            .member_ref(*idx)
+            .ok()
+            .map(|mr| (mr.owner.into_owned(), mr.name.into_owned(), mr.descriptor.into_owned())),
+        _ => None,
+    }
+}
+
+fn extract_member_simple_name(hint_member: &str) -> String {
+    let before_paren = hint_member.split('(').next().unwrap_or(hint_member).trim();
+    before_paren
+        .rsplit('.')
+        .next()
+        .unwrap_or(before_paren)
+        .trim()
+        .to_string()
+}
+
+fn pick_seed_bci(
+    cv: &ClassView<'_>,
+    code: &CodeView<'_>,
+    insns: &[Instruction],
+    line: Option<u16>,
+    trace: &ParsedCrashTrace,
+    callee_name: Option<&str>,
+    callee_desc: Option<&str>,
+) -> u32 {
+    let has_line = line.map(|l| !code.bcis_for_line(l).is_empty()).unwrap_or(false);
+    let candidate_insns: Vec<&Instruction> = match (line, has_line) {
+        (Some(l), true) => insns
+            .iter()
+            .filter(|i| code.line_for_bci(i.bci) == Some(l))
+            .collect(),
+        _ => insns.iter().collect(),
+    };
+
+    if candidate_insns.is_empty() {
+        return 0;
+    }
+
+    // Caller frame: match callee invoke.
+    if let Some(target_method) = callee_name {
+        if let Some(exact) = candidate_insns.iter().find(|i| {
+            invoke_target(cv, i)
+                .map(|(_, n, d)| n == target_method && callee_desc.map_or(true, |cd| cd == d))
+                .unwrap_or(false)
+        }) {
+            return exact.bci;
+        }
+        if let Some(by_name) = candidate_insns.iter().find(|i| {
+            invoke_target(cv, i)
+                .map(|(_, n, _)| n == target_method)
+                .unwrap_or(false)
+        }) {
+            return by_name.bci;
+        }
+        if let Some(any_invoke) = candidate_insns.iter().find(|i| is_invoke(i.opcode)) {
+            return any_invoke.bci;
+        }
+    }
+
+    // Crash frame: match JEP 358 NPE hint.
+    if let Some(hint) = &trace.npe_hint {
+        let member_simple = hint
+            .field_or_method
+            .as_deref()
+            .map(extract_member_simple_name);
+
+        match hint.operation.as_str() {
+            "invoke" => {
+                if let Some(target) = member_simple.as_deref() {
+                    if let Some(i) = candidate_insns.iter().find(|i| {
+                        is_invoke(i.opcode)
+                            && invoke_target(cv, i)
+                                .map(|(_, n, _)| n == target)
+                                .unwrap_or(false)
+                    }) {
+                        return i.bci;
+                    }
+                }
+                if let Some(i) = candidate_insns.iter().find(|i| is_invoke(i.opcode)) {
+                    return i.bci;
+                }
+            }
+            "read_field" => {
+                if let Some(target) = member_simple.as_deref() {
+                    if let Some(i) = candidate_insns.iter().find(|i| {
+                        (i.opcode == OP_GETFIELD || i.opcode == OP_GETSTATIC)
+                            && field_ref_target(cv, i)
+                                .map(|(_, n, _)| n == target)
+                                .unwrap_or(false)
+                    }) {
+                        return i.bci;
+                    }
+                }
+                if let Some(i) = candidate_insns
+                    .iter()
+                    .find(|i| i.opcode == OP_GETFIELD || i.opcode == OP_GETSTATIC)
+                {
+                    return i.bci;
+                }
+            }
+            "assign_field" => {
+                if let Some(target) = member_simple.as_deref() {
+                    if let Some(i) = candidate_insns.iter().find(|i| {
+                        (i.opcode == OP_PUTFIELD || i.opcode == OP_PUTSTATIC)
+                            && field_ref_target(cv, i)
+                                .map(|(_, n, _)| n == target)
+                                .unwrap_or(false)
+                    }) {
+                        return i.bci;
+                    }
+                }
+                if let Some(i) = candidate_insns
+                    .iter()
+                    .find(|i| i.opcode == OP_PUTFIELD || i.opcode == OP_PUTSTATIC)
+                {
+                    return i.bci;
+                }
+            }
+            "array_load" => {
+                if let Some(i) = candidate_insns.iter().find(|i| is_array_load(i.opcode)) {
+                    return i.bci;
+                }
+            }
+            "array_store" => {
+                if let Some(i) = candidate_insns.iter().find(|i| is_array_store(i.opcode)) {
+                    return i.bci;
+                }
+            }
+            "array_length" => {
+                if let Some(i) = candidate_insns.iter().find(|i| i.opcode == OP_ARRAYLENGTH) {
+                    return i.bci;
+                }
+            }
+            "monitorenter" => {
+                if let Some(i) = candidate_insns.iter().find(|i| i.opcode == OP_MONITORENTER) {
+                    return i.bci;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Assertion / explicit throw match.
+    let is_assertion = trace.assertion_actual.is_some()
+        || trace
+            .exception_type
+            .as_deref()
+            .map(|e| e.contains("Assertion"))
+            .unwrap_or(false);
+    if is_assertion {
+        if let Some(i) = candidate_insns.iter().find(|i| {
+            is_invoke(i.opcode)
+                && invoke_target(cv, i)
+                    .map(|(_, n, _)| n.starts_with("assert") || n.starts_with("fail"))
+                    .unwrap_or(false)
+        }) {
+            return i.bci;
+        }
+    }
+    if let Some(i) = candidate_insns.iter().find(|i| i.opcode == OP_ATHROW) {
+        return i.bci;
+    }
+
+    candidate_insns.last().map(|i| i.bci).unwrap_or(0)
+}
+
+fn class_hierarchy_matches(
+    class_map: &HashMap<&str, &ClassView<'_>>,
+    sub: &str,
+    sup: &str,
+) -> bool {
+    if sub == sup {
+        return true;
+    }
+    let mut cur = sub;
+    let mut seen = HashSet::new();
+    while seen.insert(cur) {
+        let Some(cv) = class_map.get(cur) else {
+            break;
+        };
+        if cv.interfaces.iter().any(|iface| s(iface) == sup) {
+            return true;
+        }
+        match cv.super_class.as_deref() {
+            Some(sc) => {
+                if sc == sup {
+                    return true;
+                }
+                cur = sc;
+            }
+            None => break,
+        }
+    }
+    false
+}
+
+fn find_class_for_frame<'a>(
+    class_map: &HashMap<&'a str, &'a ClassView<'a>>,
+    internal_class_name: &str,
+) -> Option<&'a ClassView<'a>> {
+    if let Some(&cv) = class_map.get(internal_class_name) {
+        return Some(cv);
+    }
+    if let Some(idx) = internal_class_name.find("$$Lambda") {
+        let outer = &internal_class_name[..idx];
+        return class_map.get(outer).copied();
+    }
+    None
+}
+
+fn is_shared_collection_or_atomic_read(owner: &str, method: &str) -> bool {
+    let is_map_or_col = owner.ends_with("Map")
+        || owner.ends_with("List")
+        || owner.ends_with("Set")
+        || owner.ends_with("Queue")
+        || owner.ends_with("Deque")
+        || owner.ends_with("Collection");
+    if is_map_or_col {
+        return matches!(
+            method,
+            "get" | "containsKey" | "containsValue" | "contains" | "isEmpty" | "size" | "getOrDefault"
+                | "poll" | "peek" | "element" | "take"
+        );
+    }
+    if owner.starts_with("java/util/concurrent/atomic/") {
+        return matches!(method, "get" | "getOpaque" | "getAcquire" | "getPlain");
+    }
+    false
+}
+
+fn is_shared_collection_or_atomic_write(owner: &str, method: &str) -> bool {
+    let is_map_or_col = owner.ends_with("Map")
+        || owner.ends_with("List")
+        || owner.ends_with("Set")
+        || owner.ends_with("Queue")
+        || owner.ends_with("Deque")
+        || owner.ends_with("Collection");
+    if is_map_or_col {
+        return matches!(
+            method,
+            "put"
+                | "putIfAbsent"
+                | "computeIfAbsent"
+                | "compute"
+                | "merge"
+                | "remove"
+                | "clear"
+                | "add"
+                | "addAll"
+                | "set"
+                | "offer"
+                | "poll"
+                | "take"
+        );
+    }
+    if owner.starts_with("java/util/concurrent/atomic/") {
+        return matches!(
+            method,
+            "set"
+                | "lazySet"
+                | "setRelease"
+                | "setOpaque"
+                | "compareAndSet"
+                | "weakCompareAndSet"
+                | "getAndSet"
+                | "incrementAndGet"
+                | "getAndIncrement"
+                | "decrementAndGet"
+                | "getAndDecrement"
+                | "addAndGet"
+                | "getAndAdd"
+        );
+    }
+    false
+}
+
+fn is_final_primitive_field(
+    field_flags: &HashMap<(String, String, String), u16>,
+    owner: &str,
+    name: &str,
+    desc: &str,
+) -> bool {
+    if let Some(&flags) = field_flags.get(&(owner.to_string(), name.to_string(), desc.to_string())) {
+        let is_final = (flags & ACC_FINAL) != 0;
+        let is_primitive_or_string = !desc.starts_with('L') && !desc.starts_with('[')
+            || desc == "Ljava/lang/String;";
+        return is_final && is_primitive_or_string;
+    }
+    false
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum SharedReadTarget {
+    Field {
+        owner: String,
+        name: String,
+        desc: String,
+    },
+    CollectionOrAtomic {
+        owner: String,
+        method: String,
+        field_key: Option<(String, String, String)>,
+    },
+}
+
+struct ResolvedEntry<'a> {
+    cv: &'a ClassView<'a>,
+    method: &'a MethodView<'a>,
+    code: &'a CodeView<'a>,
+    frame: ResolvedFrame,
+    analysis: MethodAnalysis,
+}
+
+fn resolve_frames<'a>(
+    trace: &ParsedCrashTrace,
+    root_frame_idx: usize,
+    classes: &'a [ClassView<'a>],
+    class_map: &HashMap<&'a str, &'a ClassView<'a>>,
+) -> Result<Vec<ResolvedEntry<'a>>> {
+    let mut resolved = Vec::new();
+    let frame_slice = &trace.frames[root_frame_idx.min(trace.frames.len())..];
+
+    // Pre-extract caller invoke targets per frame line to support call-chain continuity.
+    let mut caller_invokes: Vec<Vec<(String, String, String)>> = vec![Vec::new(); frame_slice.len()];
+    for (idx, frame) in frame_slice.iter().enumerate() {
+        let Some(cv) = find_class_for_frame(class_map, &frame.internal_class_name) else {
+            continue;
+        };
+        for m in &cv.methods {
+            if s(&m.name) != frame.method_name {
+                continue;
+            }
+            let Some(code) = m.code.as_ref() else {
+                continue;
+            };
+            let Ok(insns) = code.decode_instructions() else {
+                continue;
+            };
+            let has_line = frame
+                .line_number
+                .map(|l| !code.bcis_for_line(l).is_empty())
+                .unwrap_or(false);
+            for insn in &insns {
+                if let (Some(l), true) = (frame.line_number, has_line) {
+                    if code.line_for_bci(insn.bci) != Some(l) {
+                        continue;
+                    }
+                }
+                if let Some(t) = invoke_target(cv, insn) {
+                    caller_invokes[idx].push(t);
+                }
+            }
+        }
+    }
+
+    for (idx, frame) in frame_slice.iter().enumerate() {
+        let Some(cv) = find_class_for_frame(class_map, &frame.internal_class_name) else {
+            continue;
+        };
+        let candidates: Vec<&MethodView<'a>> = cv
+            .methods
+            .iter()
+            .filter(|m| s(&m.name) == frame.method_name && m.code.is_some())
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+
+        let caller_targets = caller_invokes.get(idx + 1).map(|v| v.as_slice()).unwrap_or(&[]);
+
+        let mut best: Option<(&MethodView<'a>, i32, &'static str)> = None;
+        for &m in &candidates {
+            let code = m.code.as_ref().expect("filtered has code");
+            let line_hit = frame
+                .line_number
+                .map(|l| !code.bcis_for_line(l).is_empty())
+                .unwrap_or(false);
+            let call_hit = caller_targets.iter().any(|(o, n, d)| {
+                n == s(&m.name)
+                    && d == s(&m.descriptor)
+                    && (o == s(&cv.this_class)
+                        || class_hierarchy_matches(class_map, s(&cv.this_class), o))
+            });
+
+            let (score, reason) = match (call_hit, line_hit) {
+                (true, true) => (4, "call_chain_and_line_number"),
+                (true, false) => (3, "call_chain_invoke"),
+                (false, true) => (2, "line_number_table"),
+                (false, false) => (1, "method_name_fallback"),
+            };
+
+            if best.map_or(true, |(_, bs, _)| score > bs) {
+                best = Some((m, score, reason));
+            }
+        }
+
+        if let Some((method, _, reason)) = best {
+            let code = method.code.as_ref().expect("has code");
+            let analysis = analyze_method(cv, method, code)?;
+            let callee_frame = if idx > 0 { frame_slice.get(idx - 1) } else { None };
+            let callee_resolved_desc = resolved
+                .last()
+                .and_then(|prev: &ResolvedEntry<'a>| {
+                    callee_frame.and_then(|cf| {
+                        if prev.frame.method_name == cf.method_name {
+                            Some(prev.frame.descriptor.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                });
+            let seed_bci = pick_seed_bci(
+                cv,
+                code,
+                &analysis.insns,
+                frame.line_number,
+                trace,
+                callee_frame.map(|cf| cf.method_name.as_str()),
+                callee_resolved_desc,
+            );
+            let class_dot = s(&cv.this_class).replace('/', ".");
+            resolved.push(ResolvedEntry {
+                cv,
+                method,
+                code,
+                frame: ResolvedFrame {
+                    class_name: class_dot,
+                    method_name: s(&method.name).to_string(),
+                    descriptor: s(&method.descriptor).to_string(),
+                    line: frame.line_number.or_else(|| code.line_for_bci(seed_bci)),
+                    seed_bci,
+                    disambiguated_by: reason.to_string(),
+                },
+                analysis,
+            });
+        }
+    }
+
+    // Ensure classes slice is referenced cleanly if needed for future checks.
+    let _ = classes.len();
+    Ok(resolved)
+}
+
+fn backward_slice_entry(
+    entry: &ResolvedEntry<'_>,
+    seed_bci: u32,
+    field_flags: &HashMap<(String, String, String), u16>,
+) -> (Vec<u32>, bool, BTreeSet<SharedReadTarget>, Vec<SurgicalBreakpoint>) {
+    let analysis = &entry.analysis;
+    let mut visited_bcis = BTreeSet::new();
+    let mut queue = VecDeque::new();
+
+    if analysis.bci_to_idx.contains_key(&seed_bci) {
+        visited_bcis.insert(seed_bci);
+        queue.push_back(seed_bci);
+    }
+
+    let mut hit_unmodified_param = false;
+    while let Some(bci) = queue.pop_front() {
+        let Some(&idx) = analysis.bci_to_idx.get(&bci) else {
+            continue;
+        };
+        if analysis.is_unmodified_param_load[idx] {
+            hit_unmodified_param = true;
+        }
+        for &dep_bci in &analysis.data_deps[idx] {
+            if visited_bcis.insert(dep_bci) {
+                queue.push_back(dep_bci);
+            }
+        }
+        let b_id = analysis.insn_to_block[idx];
+        for &ctrl_bci in &analysis.cdg_block_preds[b_id] {
+            if visited_bcis.insert(ctrl_bci) {
+                queue.push_back(ctrl_bci);
+            }
+        }
+    }
+
+    let mut reads = BTreeSet::new();
+    let mut bps = Vec::new();
+    let class_dot = &entry.frame.class_name;
+    let method_name = &entry.frame.method_name;
+    let descriptor = &entry.frame.descriptor;
+
+    for &bci in &visited_bcis {
+        let Some(&idx) = analysis.bci_to_idx.get(&bci) else {
+            continue;
+        };
+        let insn = &analysis.insns[idx];
+        match insn.opcode {
+            OP_GETFIELD | OP_GETSTATIC => {
+                if let Some((owner, name, desc)) = field_ref_target(entry.cv, insn) {
+                    if !is_final_primitive_field(field_flags, &owner, &name, &desc) {
+                        let ref_str = format!("{owner}.{name}:{desc}");
+                        reads.insert(SharedReadTarget::Field {
+                            owner: owner.clone(),
+                            name: name.clone(),
+                            desc: desc.clone(),
+                        });
+                        bps.push(SurgicalBreakpoint {
+                            class_name: class_dot.clone(),
+                            method_name: method_name.clone(),
+                            descriptor: descriptor.clone(),
+                            bci,
+                            role: BreakpointRole::WindowOpenAfter,
+                            line: entry.code.line_for_bci(bci),
+                            field_ref: Some(ref_str),
+                        });
+                    }
+                }
+            }
+            op if is_array_load(op) => {
+                bps.push(SurgicalBreakpoint {
+                    class_name: class_dot.clone(),
+                    method_name: method_name.clone(),
+                    descriptor: descriptor.clone(),
+                    bci,
+                    role: BreakpointRole::WindowOpenAfter,
+                    line: entry.code.line_for_bci(bci),
+                    field_ref: Some("array_element".to_string()),
+                });
+            }
+            op if is_invoke(op) => {
+                if let Some((owner, mname, desc)) = invoke_target(entry.cv, insn) {
+                    if is_shared_collection_or_atomic_read(&owner, &mname) {
+                        // Try to trace receiver field if available.
+                        let recv_field = analysis
+                            .call_arg_producers
+                            .get(&bci)
+                            .and_then(|args| args.first())
+                            .and_then(|recv_prods| {
+                                recv_prods.iter().find_map(|&p_bci| {
+                                    analysis.bci_to_idx.get(&p_bci).and_then(|&p_idx| {
+                                        let p_insn = &analysis.insns[p_idx];
+                                        if p_insn.opcode == OP_GETFIELD
+                                            || p_insn.opcode == OP_GETSTATIC
+                                        {
+                                            field_ref_target(entry.cv, p_insn)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                })
+                            });
+                        let ref_str = format!("{owner}#{mname}{desc}");
+                        reads.insert(SharedReadTarget::CollectionOrAtomic {
+                            owner,
+                            method: mname,
+                            field_key: recv_field,
+                        });
+                        bps.push(SurgicalBreakpoint {
+                            class_name: class_dot.clone(),
+                            method_name: method_name.clone(),
+                            descriptor: descriptor.clone(),
+                            bci,
+                            role: BreakpointRole::WindowOpenAfter,
+                            line: entry.code.line_for_bci(bci),
+                            field_ref: Some(ref_str),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (
+        visited_bcis.into_iter().collect(),
+        hit_unmodified_param,
+        reads,
+        bps,
+    )
+}
+
+pub fn slice_crash_trace(trace_text: &str, classes: &[ClassView<'_>]) -> Result<SliceResult> {
+    let (parsed_trace, root_frame_idx) = parse_jvm_stack_trace_internal(trace_text);
+
+    let mut class_map: HashMap<&str, &ClassView<'_>> = HashMap::new();
+    let mut field_flags: HashMap<(String, String, String), u16> = HashMap::new();
+    for cv in classes {
+        class_map.insert(s(&cv.this_class), cv);
+        for f in &cv.fields {
+            field_flags.insert(
+                (
+                    s(&cv.this_class).to_string(),
+                    s(&f.name).to_string(),
+                    s(&f.descriptor).to_string(),
+                ),
+                f.access_flags,
+            );
+        }
+    }
+
+    let resolved_entries = resolve_frames(&parsed_trace, root_frame_idx, classes, &class_map)?;
+    let resolved_frames: Vec<ResolvedFrame> =
+        resolved_entries.iter().map(|e| e.frame.clone()).collect();
+
+    let mut breakpoints: BTreeSet<SurgicalBreakpoint> = BTreeSet::new();
+    let mut causal_read_targets: BTreeSet<SharedReadTarget> = BTreeSet::new();
+    let mut causal_shared_reads: BTreeSet<String> = BTreeSet::new();
+    let mut causal_mutators: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(crash_entry) = resolved_entries.first() {
+        let seed_bci = crash_entry.frame.seed_bci;
+        let seed_field_ref = crash_entry
+            .analysis
+            .bci_to_idx
+            .get(&seed_bci)
+            .and_then(|&idx| {
+                let insn = &crash_entry.analysis.insns[idx];
+                field_ref_target(crash_entry.cv, insn)
+                    .map(|(o, n, d)| format!("{o}.{n}:{d}"))
+                    .or_else(|| {
+                        invoke_target(crash_entry.cv, insn).map(|(o, n, d)| format!("{o}#{n}{d}"))
+                    })
+            });
+
+        breakpoints.insert(SurgicalBreakpoint {
+            class_name: crash_entry.frame.class_name.clone(),
+            method_name: crash_entry.frame.method_name.clone(),
+            descriptor: crash_entry.frame.descriptor.clone(),
+            bci: seed_bci,
+            role: BreakpointRole::WindowCloseBefore,
+            line: crash_entry.code.line_for_bci(seed_bci),
+            field_ref: seed_field_ref,
+        });
+
+        let (_, mut need_caller, reads0, bps0) =
+            backward_slice_entry(crash_entry, seed_bci, &field_flags);
+        causal_read_targets.extend(reads0);
+        breakpoints.extend(bps0);
+
+        if (need_caller || causal_read_targets.is_empty()) && resolved_entries.len() > 1 {
+            for caller_entry in resolved_entries.iter().skip(1) {
+                let caller_seed = caller_entry.frame.seed_bci;
+                let (_, hit_param, reads_c, bps_c) =
+                    backward_slice_entry(caller_entry, caller_seed, &field_flags);
+                causal_read_targets.extend(reads_c);
+                breakpoints.extend(bps_c);
+                need_caller = hit_param;
+                if !need_caller && !causal_read_targets.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    for rt in &causal_read_targets {
+        match rt {
+            SharedReadTarget::Field { owner, name, desc } => {
+                causal_shared_reads.insert(format!("{owner}.{name}:{desc}"));
+            }
+            SharedReadTarget::CollectionOrAtomic { owner, method, .. } => {
+                causal_shared_reads.insert(format!("{owner}#{method}"));
+            }
+        }
+    }
+
+    // Whole-program mutator discovery across all classes (excluding <init> and <clinit>).
+    if !causal_read_targets.is_empty() {
+        for cv in classes {
+            let class_dot = s(&cv.this_class).replace('/', ".");
+            for method in &cv.methods {
+                let mname = s(&method.name);
+                if mname == "<init>" || mname == "<clinit>" {
+                    continue;
+                }
+                let Some(code) = method.code.as_ref() else {
+                    continue;
+                };
+                let Ok(insns) = code.decode_instructions() else {
+                    continue;
+                };
+                let mdesc = s(&method.descriptor);
+                for insn in &insns {
+                    match insn.opcode {
+                        OP_PUTFIELD | OP_PUTSTATIC => {
+                            if let Some((w_owner, w_name, w_desc)) = field_ref_target(cv, insn) {
+                                let matches = causal_read_targets.iter().any(|rt| match rt {
+                                    SharedReadTarget::Field { owner, name, desc } => {
+                                        w_name == *name
+                                            && w_desc == *desc
+                                            && (w_owner == *owner
+                                                || class_hierarchy_matches(
+                                                    &class_map, &w_owner, owner,
+                                                )
+                                                || class_hierarchy_matches(
+                                                    &class_map, owner, &w_owner,
+                                                ))
+                                    }
+                                    SharedReadTarget::CollectionOrAtomic {
+                                        field_key: Some((fo, fnm, fds)),
+                                        ..
+                                    } => w_name == *fnm && w_desc == *fds && w_owner == *fo,
+                                    _ => false,
+                                });
+                                if matches {
+                                    let field_ref = format!("{w_owner}.{w_name}:{w_desc}");
+                                    causal_mutators.insert(format!(
+                                        "{class_dot}#{mname}:{mdesc}@{}:{field_ref}",
+                                        insn.bci
+                                    ));
+                                    breakpoints.insert(SurgicalBreakpoint {
+                                        class_name: class_dot.clone(),
+                                        method_name: mname.to_string(),
+                                        descriptor: mdesc.to_string(),
+                                        bci: insn.bci,
+                                        role: BreakpointRole::ConflictWrite,
+                                        line: code.line_for_bci(insn.bci),
+                                        field_ref: Some(field_ref),
+                                    });
+                                }
+                            }
+                        }
+                        op if is_invoke(op) => {
+                            if let Some((w_owner, w_mname, w_desc)) = invoke_target(cv, insn) {
+                                if is_shared_collection_or_atomic_write(&w_owner, &w_mname) {
+                                    let matches = causal_read_targets.iter().any(|rt| match rt {
+                                        SharedReadTarget::CollectionOrAtomic { owner, .. } => {
+                                            w_owner == *owner
+                                                || class_hierarchy_matches(
+                                                    &class_map, &w_owner, owner,
+                                                )
+                                                || class_hierarchy_matches(
+                                                    &class_map, owner, &w_owner,
+                                                )
+                                        }
+                                        SharedReadTarget::Field { desc, .. } => {
+                                            let internal_field_type = desc
+                                                .strip_prefix('L')
+                                                .and_then(|d| d.strip_suffix(';'))
+                                                .unwrap_or("");
+                                            !internal_field_type.is_empty()
+                                                && (internal_field_type == w_owner
+                                                    || class_hierarchy_matches(
+                                                        &class_map,
+                                                        internal_field_type,
+                                                        &w_owner,
+                                                    ))
+                                        }
+                                    });
+                                    if matches {
+                                        let m_ref = format!("{w_owner}#{w_mname}{w_desc}");
+                                        causal_mutators.insert(format!(
+                                            "{class_dot}#{mname}:{mdesc}@{}:{m_ref}",
+                                            insn.bci
+                                        ));
+                                        breakpoints.insert(SurgicalBreakpoint {
+                                            class_name: class_dot.clone(),
+                                            method_name: mname.to_string(),
+                                            descriptor: mdesc.to_string(),
+                                            bci: insn.bci,
+                                            role: BreakpointRole::ConflictWrite,
+                                            line: code.line_for_bci(insn.bci),
+                                            field_ref: Some(m_ref),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let bps_vec: Vec<SurgicalBreakpoint> = breakpoints.into_iter().collect();
+    let reads_vec: Vec<String> = causal_shared_reads.into_iter().collect();
+    let mutators_vec: Vec<String> = causal_mutators.into_iter().collect();
+
+    let summary = format!(
+        "Sliced {} trace frames ({} resolved) for {}: {} surgical breakpoints ({} shared reads, {} mutators)",
+        parsed_trace.frames.len(),
+        resolved_frames.len(),
+        parsed_trace
+            .exception_type
+            .as_deref()
+            .unwrap_or("unknown exception"),
+        bps_vec.len(),
+        reads_vec.len(),
+        mutators_vec.len()
+    );
+
+    Ok(SliceResult {
+        parsed_trace,
+        resolved_frames,
+        target_bci_set: TargetBciSet {
+            breakpoints: bps_vec,
+            causal_shared_reads: reads_vec,
+            causal_mutators: mutators_vec,
+        },
+        summary,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::parser::parse_class;
+    use tempfile::NamedTempFile;
+
+    const OP_ILOAD_1: u8 = 0x1B;
+    const OP_ALOAD_1: u8 = 0x2B;
+    const OP_ALOAD_2: u8 = 0x2C;
+    const OP_ASTORE_1: u8 = 0x4C;
+    const OP_ASTORE_2: u8 = 0x4D;
+
+    /// Minimal JVMS .class binary builder for unit tests (avoids guessing external builder APIs).
+    struct MiniClassBuilder {
+        this_class: String,
+        super_class: String,
+        cp: Vec<CpItem>,
+        fields: Vec<(u16, String, String)>,
+        methods: Vec<MiniMethod>,
+    }
+
+    #[derive(Clone, Eq, PartialEq)]
+    enum CpItem {
+        Utf8(String),
+        Class(u16),
+        NameAndType(u16, u16),
+        Fieldref(u16, u16),
+        Methodref(u16, u16),
+        InterfaceMethodref(u16, u16),
+    }
+
+    struct MiniMethod {
+        access_flags: u16,
+        name: String,
+        descriptor: String,
+        max_stack: u16,
+        max_locals: u16,
+        code: Vec<u8>,
+        line_numbers: Vec<(u16, u16)>,
+    }
+
+    impl MiniClassBuilder {
+        fn new(this_class: &str, super_class: &str) -> Self {
+            Self {
+                this_class: this_class.to_string(),
+                super_class: super_class.to_string(),
+                cp: Vec::new(),
+                fields: Vec::new(),
+                methods: Vec::new(),
+            }
+        }
+
+        fn add_cp(&mut self, item: CpItem) -> u16 {
+            if let Some(pos) = self.cp.iter().position(|e| e == &item) {
+                return (pos + 1) as u16;
+            }
+            self.cp.push(item);
+            self.cp.len() as u16
+        }
+
+        fn utf8(&mut self, s: &str) -> u16 {
+            self.add_cp(CpItem::Utf8(s.to_string()))
+        }
+
+        fn class(&mut self, name: &str) -> u16 {
+            let u = self.utf8(name);
+            self.add_cp(CpItem::Class(u))
+        }
+
+        fn fieldref(&mut self, owner: &str, name: &str, desc: &str) -> u16 {
+            let c = self.class(owner);
+            let n = self.utf8(name);
+            let d = self.utf8(desc);
+            let nt = self.add_cp(CpItem::NameAndType(n, d));
+            self.add_cp(CpItem::Fieldref(c, nt))
+        }
+
+        fn methodref(&mut self, owner: &str, name: &str, desc: &str) -> u16 {
+            let c = self.class(owner);
+            let n = self.utf8(name);
+            let d = self.utf8(desc);
+            let nt = self.add_cp(CpItem::NameAndType(n, d));
+            self.add_cp(CpItem::Methodref(c, nt))
+        }
+
+        fn iface_methodref(&mut self, owner: &str, name: &str, desc: &str) -> u16 {
+            let c = self.class(owner);
+            let n = self.utf8(name);
+            let d = self.utf8(desc);
+            let nt = self.add_cp(CpItem::NameAndType(n, d));
+            self.add_cp(CpItem::InterfaceMethodref(c, nt))
+        }
+
+        fn add_field(&mut self, flags: u16, name: &str, desc: &str) {
+            self.fields
+                .push((flags, name.to_string(), desc.to_string()));
+        }
+
+        fn add_method(
+            &mut self,
+            access_flags: u16,
+            name: &str,
+            descriptor: &str,
+            max_stack: u16,
+            max_locals: u16,
+            code: Vec<u8>,
+            line_numbers: Vec<(u16, u16)>,
+        ) {
+            self.methods.push(MiniMethod {
+                access_flags,
+                name: name.to_string(),
+                descriptor: descriptor.to_string(),
+                max_stack,
+                max_locals,
+                code,
+                line_numbers,
+            });
+        }
+
+        fn build(mut self) -> Vec<u8> {
+            let this_idx = self.class(&self.this_class.clone());
+            let super_idx = self.class(&self.super_class.clone());
+            let code_attr_name = self.utf8("Code");
+            let lnt_attr_name = self.utf8("LineNumberTable");
+
+            let mut field_cp_indices = Vec::new();
+            for (_, name, desc) in self.fields.clone() {
+                field_cp_indices.push((self.utf8(&name), self.utf8(&desc)));
+            }
+            let method_names: Vec<(String, String)> = self
+                .methods
+                .iter()
+                .map(|m| (m.name.clone(), m.descriptor.clone()))
+                .collect();
+            let mut method_cp_indices = Vec::new();
+            for (n, d) in method_names {
+                let n_idx = self.utf8(&n);
+                let d_idx = self.utf8(&d);
+                method_cp_indices.push((n_idx, d_idx));
+            }
+
+            let mut out = Vec::new();
+            out.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&61u16.to_be_bytes());
+            out.extend_from_slice(&((self.cp.len() + 1) as u16).to_be_bytes());
+
+            for item in &self.cp {
+                match item {
+                    CpItem::Utf8(s) => {
+                        out.push(1);
+                        out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+                        out.extend_from_slice(s.as_bytes());
+                    }
+                    CpItem::Class(name_idx) => {
+                        out.push(7);
+                        out.extend_from_slice(&name_idx.to_be_bytes());
+                    }
+                    CpItem::Fieldref(c, nt) => {
+                        out.push(9);
+                        out.extend_from_slice(&c.to_be_bytes());
+                        out.extend_from_slice(&nt.to_be_bytes());
+                    }
+                    CpItem::Methodref(c, nt) => {
+                        out.push(10);
+                        out.extend_from_slice(&c.to_be_bytes());
+                        out.extend_from_slice(&nt.to_be_bytes());
+                    }
+                    CpItem::InterfaceMethodref(c, nt) => {
+                        out.push(11);
+                        out.extend_from_slice(&c.to_be_bytes());
+                        out.extend_from_slice(&nt.to_be_bytes());
+                    }
+                    CpItem::NameAndType(n, d) => {
+                        out.push(12);
+                        out.extend_from_slice(&n.to_be_bytes());
+                        out.extend_from_slice(&d.to_be_bytes());
+                    }
+                }
+            }
+
+            out.extend_from_slice(&0x0021u16.to_be_bytes()); // public super
+            out.extend_from_slice(&this_idx.to_be_bytes());
+            out.extend_from_slice(&super_idx.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes()); // interfaces
+
+            out.extend_from_slice(&(self.fields.len() as u16).to_be_bytes());
+            for (i, (flags, _, _)) in self.fields.iter().enumerate() {
+                let (n_idx, d_idx) = field_cp_indices[i];
+                out.extend_from_slice(&flags.to_be_bytes());
+                out.extend_from_slice(&n_idx.to_be_bytes());
+                out.extend_from_slice(&d_idx.to_be_bytes());
+                out.extend_from_slice(&0u16.to_be_bytes());
+            }
+
+            out.extend_from_slice(&(self.methods.len() as u16).to_be_bytes());
+            for (i, m) in self.methods.iter().enumerate() {
+                let (n_idx, d_idx) = method_cp_indices[i];
+                out.extend_from_slice(&m.access_flags.to_be_bytes());
+                out.extend_from_slice(&n_idx.to_be_bytes());
+                out.extend_from_slice(&d_idx.to_be_bytes());
+                out.extend_from_slice(&1u16.to_be_bytes()); // Code attr
+
+                let has_lnt = !m.line_numbers.is_empty();
+                let lnt_attr_len = 2 + m.line_numbers.len() * 4;
+                let code_attr_len = 2
+                    + 2
+                    + 4
+                    + m.code.len()
+                    + 2
+                    + 2
+                    + if has_lnt { 6 + lnt_attr_len } else { 0 };
+
+                out.extend_from_slice(&code_attr_name.to_be_bytes());
+                out.extend_from_slice(&(code_attr_len as u32).to_be_bytes());
+                out.extend_from_slice(&m.max_stack.to_be_bytes());
+                out.extend_from_slice(&m.max_locals.to_be_bytes());
+                out.extend_from_slice(&(m.code.len() as u32).to_be_bytes());
+                out.extend_from_slice(&m.code);
+                out.extend_from_slice(&0u16.to_be_bytes()); // exception_table_length
+                out.extend_from_slice(&(u16::from(has_lnt)).to_be_bytes());
+                if has_lnt {
+                    out.extend_from_slice(&lnt_attr_name.to_be_bytes());
+                    out.extend_from_slice(&(lnt_attr_len as u32).to_be_bytes());
+                    out.extend_from_slice(&(m.line_numbers.len() as u16).to_be_bytes());
+                    for &(pc, line) in &m.line_numbers {
+                        out.extend_from_slice(&pc.to_be_bytes());
+                        out.extend_from_slice(&line.to_be_bytes());
+                    }
+                }
+            }
+
+            out.extend_from_slice(&0u16.to_be_bytes()); // class attrs
+            out
+        }
+    }
+
+    fn u16_be(v: u16) -> [u8; 2] {
+        v.to_be_bytes()
+    }
+
+    #[test]
+    fn parses_jep358_npe_variants() {
+        let t1 = r#"java.lang.NullPointerException: Cannot invoke "java.lang.String.length()" because "this.cached" is null
+	at com.example.Cache.getLength(Cache.java:42)
+	at com.example.Cache.lambda$run$0(Cache.java:19)"#;
+        let p1 = parse_jvm_stack_trace(t1);
+        assert_eq!(p1.exception_type.as_deref(), Some("java.lang.NullPointerException"));
+        let hint = p1.npe_hint.unwrap();
+        assert_eq!(hint.operation, "invoke");
+        assert_eq!(hint.field_or_method.as_deref(), Some("java.lang.String.length()"));
+        assert_eq!(hint.receiver_expr.as_deref(), Some("this.cached"));
+        assert_eq!(p1.frames.len(), 2);
+        assert!(!p1.frames[0].is_lambda);
+        assert!(p1.frames[1].is_lambda);
+        assert_eq!(p1.frames[0].internal_class_name, "com/example/Cache");
+
+        let t2 = r#"java.lang.NullPointerException: Cannot read field "value" because "node" is null
+	at com.example.List.read(List.java:10)"#;
+        assert_eq!(
+            parse_jvm_stack_trace(t2).npe_hint.unwrap().operation,
+            "read_field"
+        );
+
+        let t3 = r#"java.lang.NullPointerException: Cannot assign field "next" because "tail" is null
+	at com.example.List.append(List.java:20)"#;
+        assert_eq!(
+            parse_jvm_stack_trace(t3).npe_hint.unwrap().operation,
+            "assign_field"
+        );
+
+        let t4 = r#"java.lang.NullPointerException: Cannot load from object array because "items" is null
+	at com.example.Arr.get(Arr.java:7)"#;
+        assert_eq!(
+            parse_jvm_stack_trace(t4).npe_hint.unwrap().operation,
+            "array_load"
+        );
+
+        let t5 = r#"java.lang.NullPointerException: Cannot read the array length because "buf" is null
+	at com.example.Arr.len(Arr.java:11)"#;
+        assert_eq!(
+            parse_jvm_stack_trace(t5).npe_hint.unwrap().operation,
+            "array_length"
+        );
+    }
+
+    #[test]
+    fn parses_caused_by_and_assertions() {
+        let trace = r#"java.lang.RuntimeException: outer failure
+	at com.example.App.main(App.java:15)
+Caused by: org.opentest4j.AssertionFailedError: expected: <10> but was: <7>
+	at java.base/com.example.Worker.<init>(Worker.java:33)
+	at com.example.App.run(App.java:22)"#;
+
+        let parsed = parse_jvm_stack_trace(trace);
+        assert_eq!(
+            parsed.exception_type.as_deref(),
+            Some("org.opentest4j.AssertionFailedError")
+        );
+        assert_eq!(parsed.assertion_actual.as_deref(), Some("7"));
+        assert_eq!(parsed.frames.len(), 3);
+        assert_eq!(parsed.frames[1].class_name, "com.example.Worker");
+        assert_eq!(parsed.frames[1].method_name, "<init>");
+        assert_eq!(parsed.frames[1].line_number, Some(33));
+
+        let junit4 = "junit.framework.ComparisonFailure: expected:<abc> but was:<xyz>\n\tat T.test(T.java:5)";
+        assert_eq!(
+            parse_jvm_stack_trace(junit4).assertion_actual.as_deref(),
+            Some("xyz")
+        );
+
+        let assertj = "java.lang.AssertionError: Expecting actual:\n  <42>\nto be equal to:\n  <99>\n\tat T.test(T.java:9)";
+        assert_eq!(
+            parse_jvm_stack_trace(assertj).assertion_actual.as_deref(),
+            Some("42")
+        );
+    }
+
+    #[test]
+    fn target_bci_set_roundtrips_json_and_file() {
+        let set = TargetBciSet {
+            breakpoints: vec![SurgicalBreakpoint {
+                class_name: "com.example.Foo".to_string(),
+                method_name: "bar".to_string(),
+                descriptor: "()V".to_string(),
+                bci: 4,
+                role: BreakpointRole::WindowOpenAfter,
+                line: Some(12),
+                field_ref: Some("com/example/Foo.val:Ljava/lang/String;".to_string()),
+            }],
+            causal_shared_reads: vec!["com/example/Foo.val:Ljava/lang/String;".to_string()],
+            causal_mutators: vec!["com.example.Foo#clear:()V@1:com/example/Foo.val:Ljava/lang/String;".to_string()],
+        };
+        let sites = set.to_conflict_sites();
+        assert_eq!(
+            sites,
+            vec!["com.example.Foo#bar:()V@4:WINDOW_OPEN_AFTER".to_string()]
+        );
+
+        let json = serde_json::to_string(&set).unwrap();
+        assert_eq!(TargetBciSet::from_path_or_json(&json).unwrap(), set);
+
+        let tmp = NamedTempFile::new().unwrap();
+        fs::write(tmp.path(), &json).unwrap();
+        assert_eq!(
+            TargetBciSet::from_path_or_json(tmp.path().to_str().unwrap()).unwrap(),
+            set
+        );
+    }
+
+    #[test]
+    fn slices_npe_back_to_field_read_and_finds_mutators() {
+        let mut b = MiniClassBuilder::new("com/example/SharedBox", "java/lang/Object");
+        b.add_field(0x0002, "cached", "Ljava/lang/String;");
+        let f_cached = b.fieldref("com/example/SharedBox", "cached", "Ljava/lang/String;");
+        let m_len = b.methodref("java/lang/String", "length", "()I");
+        let m_obj_init = b.methodref("java/lang/Object", "<init>", "()V");
+
+        // <init>: must NOT be emitted as ConflictWrite!
+        let mut init_code = vec![OP_ALOAD_0, OP_INVOKESPECIAL];
+        init_code.extend_from_slice(&u16_be(m_obj_init));
+        init_code.extend_from_slice(&[OP_ALOAD_0, OP_ACONST_NULL, OP_PUTFIELD]);
+        init_code.extend_from_slice(&u16_be(f_cached));
+        init_code.push(OP_RETURN);
+        b.add_method(0x0001, "<init>", "()V", 2, 1, init_code, vec![(0, 5)]);
+
+        // getLen(): 0: aload_0; 1: getfield cached; 4: astore_1; 5: aload_1; 6: invokevirtual length; 9: ireturn
+        let mut get_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        get_code.extend_from_slice(&u16_be(f_cached));
+        get_code.extend_from_slice(&[OP_ASTORE_1, OP_ALOAD_1, OP_INVOKEVIRTUAL]);
+        get_code.extend_from_slice(&u16_be(m_len));
+        get_code.push(OP_IRETURN);
+        b.add_method(
+            0x0001,
+            "getLen",
+            "()I",
+            2,
+            2,
+            get_code,
+            vec![(0, 10), (5, 11)],
+        );
+
+        // clear(): 0: aload_0; 1: aconst_null; 2: putfield cached; 5: return
+        let mut clear_code = vec![OP_ALOAD_0, OP_ACONST_NULL, OP_PUTFIELD];
+        clear_code.extend_from_slice(&u16_be(f_cached));
+        clear_code.push(OP_RETURN);
+        b.add_method(0x0001, "clear", "()V", 2, 1, clear_code, vec![(0, 20)]);
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+
+        let trace = r#"java.lang.NullPointerException: Cannot invoke "java.lang.String.length()" because "s" is null
+	at com.example.SharedBox.getLen(SharedBox.java:11)"#;
+
+        let res = slice_crash_trace(trace, &[cv]).unwrap();
+        assert_eq!(res.resolved_frames.len(), 1);
+        assert_eq!(res.resolved_frames[0].seed_bci, 6);
+
+        let bps = &res.target_bci_set.breakpoints;
+        assert!(bps.iter().any(|bp| {
+            bp.role == BreakpointRole::WindowOpenAfter
+                && bp.method_name == "getLen"
+                && bp.bci == 1
+        }));
+        assert!(bps.iter().any(|bp| {
+            bp.role == BreakpointRole::WindowCloseBefore
+                && bp.method_name == "getLen"
+                && bp.bci == 6
+        }));
+        assert!(bps.iter().any(|bp| {
+            bp.role == BreakpointRole::ConflictWrite
+                && bp.method_name == "clear"
+                && bp.bci == 2
+        }));
+        assert!(!bps.iter().any(|bp| {
+            bp.role == BreakpointRole::ConflictWrite && bp.method_name == "<init>"
+        }));
+    }
+
+    #[test]
+    fn disambiguates_overloads_via_caller_call_chain() {
+        let mut b = MiniClassBuilder::new("com/example/Overload", "java/lang/Object");
+        b.add_field(0x0002, "txt", "Ljava/lang/String;");
+        let f_txt = b.fieldref("com/example/Overload", "txt", "Ljava/lang/String;");
+        let m_len = b.methodref("java/lang/String", "length", "()I");
+        let m_work_str = b.methodref("com/example/Overload", "work", "(Ljava/lang/String;)I");
+
+        // Overload 1: work(I)I at line 30 (no line 15!)
+        b.add_method(
+            0x0001,
+            "work",
+            "(I)I",
+            1,
+            2,
+            vec![OP_ILOAD_1, OP_IRETURN],
+            vec![(0, 30)],
+        );
+
+        // Overload 2: work(Ljava/lang/String;)I at line 40
+        let mut w_str = vec![OP_ALOAD_1, OP_INVOKEVIRTUAL];
+        w_str.extend_from_slice(&u16_be(m_len));
+        w_str.push(OP_IRETURN);
+        b.add_method(
+            0x0001,
+            "work",
+            "(Ljava/lang/String;)I",
+            1,
+            2,
+            w_str,
+            vec![(0, 40)],
+        );
+
+        // Caller entry(): loads this.txt and calls work(String) at line 50
+        let mut entry_code = vec![OP_ALOAD_0, OP_ALOAD_0, OP_GETFIELD];
+        entry_code.extend_from_slice(&u16_be(f_txt));
+        entry_code.push(OP_INVOKEVIRTUAL);
+        entry_code.extend_from_slice(&u16_be(m_work_str));
+        entry_code.push(OP_IRETURN);
+        b.add_method(
+            0x0001,
+            "entry",
+            "()I",
+            2,
+            1,
+            entry_code,
+            vec![(0, 50)],
+        );
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+
+        let trace = r#"java.lang.NullPointerException: Cannot invoke "java.lang.String.length()" because "s" is null
+	at com.example.Overload.work(Overload.java:40)
+	at com.example.Overload.entry(Overload.java:50)"#;
+
+        let res = slice_crash_trace(trace, &[cv]).unwrap();
+        assert_eq!(res.resolved_frames[0].descriptor, "(Ljava/lang/String;)I");
+        assert_eq!(
+            res.resolved_frames[0].disambiguated_by,
+            "call_chain_and_line_number"
+        );
+        // Since work(String) dereferences param 1, backward slice continues into entry() and finds GETFIELD txt!
+        assert!(res
+            .target_bci_set
+            .breakpoints
+            .iter()
+            .any(|bp| bp.role == BreakpointRole::WindowOpenAfter && bp.method_name == "entry"));
+    }
+
+    #[test]
+    fn slices_through_cdg_control_dependence_and_map_read() {
+        let mut b = MiniClassBuilder::new("com/example/MapFlag", "java/lang/Object");
+        b.add_field(0x0002, "flag", "Z");
+        b.add_field(0x0002, "map", "Ljava/util/Map;");
+        let f_flag = b.fieldref("com/example/MapFlag", "flag", "Z");
+        let f_map = b.fieldref("com/example/MapFlag", "map", "Ljava/util/Map;");
+        let m_map_get = b.iface_methodref(
+            "java/util/Map",
+            "get",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let m_map_put = b.iface_methodref(
+            "java/util/Map",
+            "put",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let m_to_str = b.methodref("java/lang/Object", "toString", "()Ljava/lang/String;");
+
+        // check(Object key):
+        // 0: aload_0
+        // 1: getfield flag
+        // 4: ifeq +7 (bci 11)
+        // 7: aconst_null
+        // 8: astore_2
+        // 9: goto +12 (bci 21)
+        // 12: aload_0 -> wait: 4+7=11, let's compute exact byte offsets:
+        //   0: aload_0 (1)
+        //   1: getfield (3) -> bci 4
+        //   4: ifeq (3) -> offset +8 => 12
+        //   7: aconst_null (1)
+        //   8: astore_2 (1)
+        //   9: goto (3) -> offset +11 => 20
+        //   12: aload_0 (1)
+        //   13: getfield map (3)
+        //   16: aload_1 (1)
+        //   17: invokeinterface Map.get (5) -> bci 22
+        //   22: astore_2 (1) -> bci 23
+        //   23: aload_2 (1)
+        //   24: invokevirtual toString (3)
+        //   27: pop (1)
+        //   28: return (1)
+        //Wait: 9 + 11 = 20, not 23! 23 - 9 = 14! Let's compute exact offsets:
+        // 0: aload_0 (1)
+        // 1: getfield (3)
+        // 4: ifeq +8 -> 12 (3)
+        // 7: aconst_null (1)
+        // 8: astore_2 (1)
+        // 9: goto +14 -> 23 (3)
+        // 12: aload_0 (1)
+        // 13: getfield map (3)
+        // 16: aload_1 (1)
+        // 17: invokeinterface Map.get (5 bytes: 0xB9 idx1 idx2 count 0) -> next bci 22
+        // 22: astore_2 (1) -> next bci 23
+        // 23: aload_2 (1)
+        // 24: invokevirtual toString (3)
+        // 27: pop (1)
+        // 28: return (1)
+        let mut check_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        check_code.extend_from_slice(&u16_be(f_flag));
+        check_code.push(OP_IFEQ);
+        check_code.extend_from_slice(&8i16.to_be_bytes());
+        check_code.extend_from_slice(&[OP_ACONST_NULL, OP_ASTORE_2, OP_GOTO]);
+        check_code.extend_from_slice(&14i16.to_be_bytes());
+        check_code.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        check_code.extend_from_slice(&u16_be(f_map));
+        check_code.extend_from_slice(&[OP_ALOAD_1, OP_INVOKEINTERFACE]);
+        check_code.extend_from_slice(&u16_be(m_map_get));
+        check_code.extend_from_slice(&[2, 0]); // count=2, 0
+        check_code.extend_from_slice(&[OP_ASTORE_2, OP_ALOAD_2, OP_INVOKEVIRTUAL]);
+        check_code.extend_from_slice(&u16_be(m_to_str));
+        check_code.extend_from_slice(&[OP_POP, OP_RETURN]);
+
+        b.add_method(
+            0x0001,
+            "check",
+            "(Ljava/lang/Object;)V",
+            3,
+            3,
+            check_code,
+            vec![(0, 10), (12, 13), (23, 15)],
+        );
+
+        // update(Object k, Object v): calls map.put(k, v)
+        let mut upd_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        upd_code.extend_from_slice(&u16_be(f_map));
+        upd_code.extend_from_slice(&[OP_ALOAD_1, OP_ALOAD_2, OP_INVOKEINTERFACE]);
+        upd_code.extend_from_slice(&u16_be(m_map_put));
+        upd_code.extend_from_slice(&[3, 0, OP_POP, OP_RETURN]);
+        b.add_method(
+            0x0001,
+            "update",
+            "(Ljava/lang/Object;Ljava/lang/Object;)V",
+            3,
+            3,
+            upd_code,
+            vec![(0, 30)],
+        );
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let trace = r#"java.lang.NullPointerException: Cannot invoke "Object.toString()" because "val" is null
+	at com.example.MapFlag.check(MapFlag.java:15)"#;
+
+        let res = slice_crash_trace(trace, &[cv]).unwrap();
+        let bps = &res.target_bci_set.breakpoints;
+        // CDG backward slice reaches BOTH getfield flag (bci 1) AND map.get (bci 17) AND getfield map (bci 13)!
+        assert!(bps.iter().any(|bp| bp.role == BreakpointRole::WindowOpenAfter && bp.bci == 1));
+        assert!(bps.iter().any(|bp| bp.role == BreakpointRole::WindowOpenAfter && bp.bci == 17));
+        assert!(bps.iter().any(|bp| {
+            bp.role == BreakpointRole::ConflictWrite && bp.method_name == "update"
+        }));
+    }
+}

@@ -639,6 +639,10 @@ def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> Wo
         test_id=cfg.target,
         target_name=cfg.target,
         track_target_reached=True,
+        target_bci_set=cfg.target_bci_set,
+        use_stacklets=cfg.use_stacklets,
+        probe_outcome_path=cfg.probe_outcome_path,
+        probe_outcome_slot=cfg.probe_outcome_slot,
     )
     had_order_env = "REWIND_TEST_ORDER_SEED" in os.environ
     prev_order_env = os.environ.get("REWIND_TEST_ORDER_SEED")

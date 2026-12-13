@@ -14,6 +14,8 @@ pub enum CliStrategy {
     #[value(name = "pct-sync", alias = "pct_sync")]
     PctSync,
     Conflict,
+    #[value(name = "surgical")]
+    Surgical,
     Starve,
     #[value(name = "exhaustive")]
     Exhaustive,
@@ -45,7 +47,7 @@ impl From<CliStrategy> for StrategyKind {
             CliStrategy::Random => StrategyKind::Random,
             CliStrategy::Wakeup => StrategyKind::Wakeup,
             CliStrategy::PctSync => StrategyKind::PctSync,
-            CliStrategy::Conflict => StrategyKind::Conflict,
+            CliStrategy::Conflict | CliStrategy::Surgical => StrategyKind::Conflict,
             CliStrategy::Starve => StrategyKind::Starve,
             CliStrategy::Exhaustive => StrategyKind::Exhaustive,
             CliStrategy::Guided => StrategyKind::Guided,
@@ -281,6 +283,10 @@ pub struct PerturbationArgs {
     /// Deterministic fault-injection specification (JSON file path, inline JSON, or inline rule).
     #[arg(long = "fault-spec", value_name = "PATH_OR_INLINE")]
     pub fault_spec: Vec<String>,
+
+    /// Target BCI / surgical conflict-site specification (JSON file path or inline JSON from `rewind slice-crash`).
+    #[arg(long, value_name = "PATH_OR_JSON")]
+    pub target_bci_set: Option<String>,
 }
 
 impl PerturbationArgs {
@@ -474,6 +480,10 @@ pub struct CommonPerturbationArgs {
     /// Deterministic fault-injection specification (JSON file path, inline JSON, or inline rule).
     #[arg(long = "fault-spec", value_name = "PATH_OR_INLINE")]
     pub fault_spec: Vec<String>,
+
+    /// Target BCI / surgical conflict-site specification (JSON file path or inline JSON from `rewind slice-crash`).
+    #[arg(long, value_name = "PATH_OR_JSON")]
+    pub target_bci_set: Option<String>,
 }
 
 impl CommonPerturbationArgs {
@@ -512,6 +522,7 @@ impl CommonPerturbationArgs {
             executor_descriptors: self.executor_descriptors.clone(),
             queue_delay_max_ms: self.queue_delay_max_ms,
             fault_spec: self.fault_spec.clone(),
+            target_bci_set: self.target_bci_set.clone(),
         }
     }
 
@@ -545,6 +556,10 @@ pub enum CliCommand {
     Events(EventsArgs),
     /// List recorded runs in the store.
     Ls(LsArgs),
+    /// Statically audit JVM bytecode (`.class`/JARs) for concurrency hazards and Gradle build risks.
+    AuditBytecode(AuditBytecodeArgs),
+    /// Slice a JVM crash stack trace against compiled bytecode to produce surgical breakpoints.
+    SliceCrash(SliceCrashArgs),
 }
 
 #[derive(Clone, Debug, Args)]
@@ -557,7 +572,7 @@ pub struct CheckArgs {
     #[arg(long, default_value_t = 0, env = "REWIND_SEED", value_name = "U64")]
     pub seed: u64,
 
-    /// Scheduling strategy (`pct`, `random`, `wakeup`, `pct-sync`, `conflict`, `starve`, `exhaustive`, `guided`, `all`).
+    /// Scheduling strategy (`pct`, `random`, `wakeup`, `pct-sync`, `conflict`, `surgical`, `starve`, `exhaustive`, `guided`, `all`).
     #[arg(long, value_enum, default_value_t = CliStrategy::Pct, env = "REWIND_STRATEGY")]
     pub strategy: CliStrategy,
 
@@ -787,7 +802,7 @@ pub struct ForkArgs {
     #[arg(long, value_name = "U64")]
     pub seed: Option<u64>,
 
-    /// Scheduling strategy from `<STEP> + 1` (`pct`, `pct-sync`, `wakeup`, `conflict`, `starve`, `random`).
+    /// Scheduling strategy from `<STEP> + 1` (`pct`, `pct-sync`, `wakeup`, `conflict`, `surgical`, `starve`, `random`).
     #[arg(long, value_enum)]
     pub strategy: Option<CliStrategy>,
 
@@ -865,7 +880,7 @@ pub struct ForkSweepArgs {
     #[arg(long, default_value_t = 0, value_name = "S")]
     pub seed: u64,
 
-    /// Scheduling strategy (`wakeup`, `pct`, `pct-sync`, `conflict`, `starve`, or `random`).
+    /// Scheduling strategy (`wakeup`, `pct`, `pct-sync`, `conflict`, `surgical`, `starve`, or `random`).
     #[arg(long, value_enum, default_value_t = CliStrategy::Wakeup)]
     pub strategy: CliStrategy,
 
@@ -973,6 +988,66 @@ pub struct LsArgs {
     /// Override Rewind run store directory.
     #[arg(long, value_name = "PATH")]
     pub store: Option<PathBuf>,
+}
+
+/// Statically audit JVM bytecode (`.class` files and JARs) for concurrency bugs and Gradle hazards.
+#[derive(Clone, Debug, Default, Args)]
+#[command(
+    about = "Statically audit JVM bytecode (.class files and JARs) for concurrency bugs and Gradle task hazards",
+    after_help = "Usage:\n  rewind audit-bytecode --classpath build/classes/java/main --gradle --write-summary .rewind/class-summary-v1.bin --json\n  rewind audit-bytecode --project-dir . --gradle --json"
+)]
+pub struct AuditBytecodeArgs {
+    /// Classpath roots (`.class` files, directories, or `.jar`/`.zip` archives) to scan.
+    #[arg(long = "classpath", short = 'c', value_name = "PATH")]
+    pub classpath: Vec<PathBuf>,
+
+    /// Gradle project directory for automatic bytecode root discovery (`build/classes`, `buildSrc`, `build-logic`).
+    #[arg(long, value_name = "DIR")]
+    pub project_dir: Option<PathBuf>,
+
+    /// Enable Gradle static bytecode checks (nondeterministic APIs, unhermetic I/O, shared mutable state).
+    #[arg(long)]
+    pub gradle: bool,
+
+    /// Write precomputed class summary binary (e.g. `.rewind/class-summary-v1.bin`) to this path.
+    #[arg(long, value_name = "PATH")]
+    pub write_summary: Option<PathBuf>,
+
+    /// Target Java release version when scanning multi-release JARs (`META-INF/versions/<N>`).
+    #[arg(long, value_name = "RELEASE")]
+    pub java_release: Option<u16>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Slice a JVM crash stack trace against compiled bytecode to produce surgical breakpoints.
+#[derive(Clone, Debug, Default, Args)]
+#[command(
+    about = "Slice a JVM crash stack trace against compiled bytecode to produce surgical breakpoints",
+    after_help = "Usage:\n  rewind slice-crash --classpath build/classes/java/main --stack-trace-file crash.txt --output-bci-set target-bci.json --json\n  rewind slice-crash -c build/classes/java/main --stack-trace 'java.lang.NullPointerException\\n\\tat com.example.App.run(App.java:42)'"
+)]
+pub struct SliceCrashArgs {
+    /// Classpath roots (`.class` files, directories, or `.jar`/`.zip` archives) to resolve frames against.
+    #[arg(long = "classpath", short = 'c', value_name = "PATH")]
+    pub classpath: Vec<PathBuf>,
+
+    /// Path to a file containing the JVM crash stack trace.
+    #[arg(long, value_name = "PATH")]
+    pub stack_trace_file: Option<PathBuf>,
+
+    /// Inline JVM crash stack trace text.
+    #[arg(long, value_name = "TEXT")]
+    pub stack_trace: Option<String>,
+
+    /// Write the generated `TargetBciSet` JSON to this path for `rewind check --strategy surgical --target-bci-set`.
+    #[arg(long, value_name = "PATH")]
+    pub output_bci_set: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 pub fn parse_duration_ns(input: &str) -> Result<u64> {
@@ -1313,6 +1388,7 @@ mod tests {
                     executor_descriptors: None,
                     queue_delay_max_ms: None,
                     fault_spec: Vec::new(),
+                    target_bci_set: None,
                 };
                 assert_eq!(common.to_perturbation_args(Some(12345)).to_config(), cfg);
             }
@@ -2067,6 +2143,120 @@ mod tests {
         assert_eq!(
             effective_timezone_for_clock_epoch("Europe/Berlin", Some(ClockEpoch::Dst)),
             "Europe/Berlin"
+        );
+    }
+
+    #[test]
+    fn parses_audit_bytecode_slice_crash_surgical_and_target_bci_set() {
+        let audit_cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "audit-bytecode",
+            "--classpath",
+            "build/classes/java/main",
+            "-c",
+            "libs/app.jar",
+            "--project-dir",
+            ".",
+            "--gradle",
+            "--write-summary",
+            ".rewind/class-summary-v1.bin",
+            "--java-release",
+            "21",
+            "--json",
+        ])
+        .unwrap();
+        match audit_cli.command {
+            CliCommand::AuditBytecode(a) => {
+                assert_eq!(
+                    a.classpath,
+                    vec![
+                        PathBuf::from("build/classes/java/main"),
+                        PathBuf::from("libs/app.jar"),
+                    ]
+                );
+                assert_eq!(a.project_dir, Some(PathBuf::from(".")));
+                assert!(a.gradle);
+                assert_eq!(
+                    a.write_summary,
+                    Some(PathBuf::from(".rewind/class-summary-v1.bin"))
+                );
+                assert_eq!(a.java_release, Some(21));
+                assert!(a.json);
+            }
+            _ => panic!("expected audit-bytecode"),
+        }
+
+        let slice_cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "slice-crash",
+            "-c",
+            "build/classes/java/main",
+            "--stack-trace-file",
+            "crash.txt",
+            "--output-bci-set",
+            "target-bci.json",
+            "--json",
+        ])
+        .unwrap();
+        match slice_cli.command {
+            CliCommand::SliceCrash(s) => {
+                assert_eq!(s.classpath, vec![PathBuf::from("build/classes/java/main")]);
+                assert_eq!(s.stack_trace_file, Some(PathBuf::from("crash.txt")));
+                assert_eq!(s.stack_trace, None);
+                assert_eq!(s.output_bci_set, Some(PathBuf::from("target-bci.json")));
+                assert!(s.json);
+            }
+            _ => panic!("expected slice-crash"),
+        }
+
+        let slice_inline_cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "slice-crash",
+            "--classpath",
+            "out/classes",
+            "--stack-trace",
+            "java.lang.NullPointerException\n\tat com.example.App.run(App.java:10)",
+        ])
+        .unwrap();
+        match slice_inline_cli.command {
+            CliCommand::SliceCrash(s) => {
+                assert_eq!(s.classpath, vec![PathBuf::from("out/classes")]);
+                assert!(s.stack_trace.as_deref().unwrap().contains("App.run"));
+                assert!(!s.json);
+            }
+            _ => panic!("expected slice-crash"),
+        }
+
+        let check_cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--strategy",
+            "surgical",
+            "--target-bci-set",
+            "target-bci.json",
+            "--",
+            "com.example.AppTest",
+        ])
+        .unwrap();
+        match check_cli.command {
+            CliCommand::Check(c) => {
+                assert_eq!(c.strategy, CliStrategy::Surgical);
+                assert_eq!(StrategyKind::from(c.strategy), StrategyKind::Conflict);
+                assert_eq!(
+                    c.perturbations.target_bci_set.as_deref(),
+                    Some("target-bci.json")
+                );
+            }
+            _ => panic!("expected check"),
+        }
+
+        let common = CommonPerturbationArgs {
+            target_bci_set: Some("{\"breakpoints\":[]}".to_string()),
+            ..CommonPerturbationArgs::default()
+        };
+        assert_eq!(
+            common.to_perturbation_args(None).target_bci_set.as_deref(),
+            Some("{\"breakpoints\":[]}")
         );
     }
 }

@@ -57,6 +57,7 @@ public final class RewindRunner {
     private static final long PARENT_GUARD_POLL_MS = 500L;
     private static volatile long activeWarmRunStartNs = 0L;
     private static volatile long activeWarmRunWallTimeoutMs = -1L;
+    private static ParentLastUserClassLoader sharedUndoLoader = null;
 
     private static final class TrackCCliDefaults {
         Boolean portIsolation;
@@ -411,6 +412,19 @@ public final class RewindRunner {
                 }
             }
             applyTrackCSyspropFallbacks(config, null, null);
+            applyWave2BConfigAndSysprops(config, configMap, null);
+
+            if (configMap != null) {
+                String gran = strVal(configMap.get("granularity"));
+                if (!isBlank(gran)) {
+                    System.setProperty("rewind.granularity", gran.trim());
+                }
+                Boolean ls = parseBoolOrNull(configMap.get("lineSteps"));
+                if (ls != null) {
+                    System.setProperty("rewind.lineSteps", Boolean.toString(ls.booleanValue()));
+                }
+                System.setProperty("rewind.staleReads", Boolean.toString(config.staleReads));
+            }
 
             if (cliStepCostNs != null) config.stepCostNs = cliStepCostNs;
             if (cliSleepJitterPct != null) config.sleepJitterPct = cliSleepJitterPct;
@@ -607,6 +621,8 @@ public final class RewindRunner {
         ClassLoader savedTccl = Thread.currentThread().getContextClassLoader();
 
         ParentLastUserClassLoader runLoader = null;
+        boolean useStaticUndoLog = false;
+        boolean undoEpochStarted = false;
         RewindScheduler sched = null;
         SessionResult result = null;
         Throwable failure = null;
@@ -847,6 +863,7 @@ public final class RewindRunner {
             applyForcedAndFilterSyspropFallbacks(config, configMap, envMap);
             applyTrackCSyspropFallbacks(config, configMap, envMap);
             applyTrackCCliOverrides(config, cliTrackC, configMap, envMap);
+            applyWave2BConfigAndSysprops(config, configMap, envMap);
 
             long perRunWallTimeoutMs = -1L;
             Long cfgWallTimeout = longVal(configMap.get("wallTimeoutMs"));
@@ -863,6 +880,10 @@ public final class RewindRunner {
             String gran = strVal(configMap.get("granularity"));
             if (!isBlank(gran)) {
                 System.setProperty("rewind.granularity", gran.trim());
+            }
+            Boolean ls = parseBoolOrNull(configMap.get("lineSteps"));
+            if (ls != null) {
+                System.setProperty("rewind.lineSteps", Boolean.toString(ls.booleanValue()));
             }
             System.setProperty("rewind.staleReads", Boolean.toString(config.staleReads));
             if (!isBlank(config.executorDescriptors)) {
@@ -908,9 +929,19 @@ public final class RewindRunner {
                 String targetKind = !isBlank(tk) ? tk : "auto";
 
                 boolean shuffleCp = Boolean.TRUE.equals(boolVal(configMap.get("shuffleClasspath")));
-                runLoader = new ParentLastUserClassLoader(
-                        RewindRunner.class.getClassLoader(),
-                        shuffleCp ? config.seed : null);
+                useStaticUndoLog = Boolean.getBoolean("rewind.staticUndoLog") && !shuffleCp;
+                if (useStaticUndoLog) {
+                    if (sharedUndoLoader == null) {
+                        sharedUndoLoader = new ParentLastUserClassLoader(
+                                RewindRunner.class.getClassLoader(),
+                                null);
+                    }
+                    runLoader = sharedUndoLoader;
+                } else {
+                    runLoader = new ParentLastUserClassLoader(
+                            RewindRunner.class.getClassLoader(),
+                            shuffleCp ? config.seed : null);
+                }
 
                 OutputStream nullOut = new OutputStream() {
                     @Override
@@ -929,6 +960,10 @@ public final class RewindRunner {
                 activeWarmRunStartNs = warmStartNs == 0L ? 1L : warmStartNs;
                 startSessionAttempted = true;
                 sched = RewindScheduler.startSession(config);
+                if (useStaticUndoLog) {
+                    dev.rewind.rt.RewindStaticUndoLog.beginEpoch();
+                    undoEpochStarted = true;
+                }
                 try {
                     runTarget(target, targetKind);
                 } catch (Throwable t) {
@@ -970,8 +1005,18 @@ public final class RewindRunner {
                     }
                 }
             }
+            if (undoEpochStarted) {
+                boolean clean = dev.rewind.rt.RewindStaticUndoLog.rollbackEpoch();
+                if (!clean && sharedUndoLoader != null) {
+                    try {
+                        sharedUndoLoader.close();
+                    } catch (IOException ignored) {
+                    }
+                    sharedUndoLoader = null;
+                }
+            }
             RewindStaticMutationTracker.clearRegistry();
-            if (runLoader != null) {
+            if (runLoader != null && !useStaticUndoLog) {
                 try {
                     runLoader.close();
                 } catch (IOException ignored) {
@@ -1942,6 +1987,23 @@ public final class RewindRunner {
         if (turboPrefixUntilStep != null && turboPrefixUntilStep.longValue() >= 0L) {
             cfg.turboPrefixUntilStep = turboPrefixUntilStep.longValue();
         }
+
+        String targetBciSet = strVal(m.get("targetBciSet"));
+        if (!isBlank(targetBciSet)) {
+            cfg.targetBciSet = targetBciSet.trim();
+        }
+        String snapshotControlPipe = strVal(m.get("snapshotControlPipe"));
+        if (!isBlank(snapshotControlPipe)) {
+            cfg.snapshotControlPipe = snapshotControlPipe.trim();
+        }
+        Long snapshotKeypointStep = parseLongOrNull(m.get("snapshotKeypointStep"));
+        if (snapshotKeypointStep != null && snapshotKeypointStep.longValue() >= 0L) {
+            cfg.snapshotKeypointStep = snapshotKeypointStep.longValue();
+        }
+        String snapshotRestorePipe = strVal(m.get("snapshotRestorePipe"));
+        if (!isBlank(snapshotRestorePipe)) {
+            cfg.snapshotRestorePipe = snapshotRestorePipe.trim();
+        }
         return cfg;
     }
 
@@ -2060,6 +2122,97 @@ public final class RewindRunner {
                     config.turboPrefixUntilStep = v;
                 }
             }
+        }
+    }
+
+    private static void applyWave2BConfigAndSysprops(
+            SessionConfig config,
+            Map<String, Object> configMap,
+            Map<String, Object> envMap) {
+        if (envMap != null) {
+            if (configMap == null || configMap.get("targetBciSet") == null) {
+                String envBci = strVal(envMap.get("REWIND_TARGET_BCI_SET"));
+                if (!isBlank(envBci)) {
+                    config.targetBciSet = envBci.trim();
+                }
+            }
+            if (configMap == null || configMap.get("snapshotControlPipe") == null) {
+                String envCtrl = strVal(envMap.get("REWIND_SNAPSHOT_CONTROL_PIPE"));
+                if (!isBlank(envCtrl)) {
+                    config.snapshotControlPipe = envCtrl.trim();
+                }
+            }
+            if (configMap == null || configMap.get("snapshotKeypointStep") == null) {
+                Long envKeyStep = parseLongOrNull(envMap.get("REWIND_SNAPSHOT_KEYPOINT_STEP"));
+                if (envKeyStep != null && envKeyStep.longValue() >= 0L) {
+                    config.snapshotKeypointStep = envKeyStep.longValue();
+                }
+            }
+            if (configMap == null || configMap.get("snapshotRestorePipe") == null) {
+                String envRestore = strVal(envMap.get("REWIND_SNAPSHOT_RESTORE_PIPE"));
+                if (!isBlank(envRestore)) {
+                    config.snapshotRestorePipe = envRestore.trim();
+                }
+            }
+        }
+
+        if (!hasConfigOrEnvKey(configMap, envMap, "targetBciSet", "REWIND_TARGET_BCI_SET")) {
+            String prop = System.getProperty("rewind.targetBciSet");
+            if (!isBlank(prop)) {
+                config.targetBciSet = prop.trim();
+            }
+        }
+        if (!hasConfigOrEnvKey(configMap, envMap, "snapshotControlPipe", "REWIND_SNAPSHOT_CONTROL_PIPE")) {
+            String prop = System.getProperty("rewind.snapshotControlPipe");
+            if (!isBlank(prop)) {
+                config.snapshotControlPipe = prop.trim();
+            }
+        }
+        if (!hasConfigOrEnvKey(configMap, envMap, "snapshotKeypointStep", "REWIND_SNAPSHOT_KEYPOINT_STEP")) {
+            String prop = System.getProperty("rewind.snapshotKeypointStep");
+            if (!isBlank(prop)) {
+                long v = Long.parseLong(prop.trim());
+                if (v >= 0L) {
+                    config.snapshotKeypointStep = v;
+                }
+            }
+        }
+        if (!hasConfigOrEnvKey(configMap, envMap, "snapshotRestorePipe", "REWIND_SNAPSHOT_RESTORE_PIPE")) {
+            String prop = System.getProperty("rewind.snapshotRestorePipe");
+            if (!isBlank(prop)) {
+                config.snapshotRestorePipe = prop.trim();
+            }
+        }
+
+        if (!isBlank(config.targetBciSet)) {
+            System.setProperty("rewind.targetBciSet", config.targetBciSet);
+        }
+
+        String csf = configMap != null ? strVal(configMap.get("classSummaryFile")) : null;
+        if (isBlank(csf) && envMap != null) {
+            csf = strVal(envMap.get("REWIND_CLASS_SUMMARY_FILE"));
+        }
+        if (!isBlank(csf)) {
+            System.setProperty("rewind.classSummaryFile", csf.trim());
+        }
+
+        String jcd = configMap != null ? strVal(configMap.get("jarCacheDir")) : null;
+        if (isBlank(jcd) && envMap != null) {
+            jcd = strVal(envMap.get("REWIND_JAR_CACHE_DIR"));
+        }
+        if (!isBlank(jcd)) {
+            System.setProperty("rewind.jarCacheDir", jcd.trim());
+        }
+
+        Boolean sul = configMap != null ? parseBoolOrNull(configMap.get("staticUndoLog")) : null;
+        if (sul == null && envMap != null) {
+            sul = parseBoolOrNull(envMap.get("REWIND_STATIC_UNDO_LOG"));
+        }
+        if (sul != null) {
+            System.setProperty("rewind.staticUndoLog", Boolean.toString(sul.booleanValue()));
+        } else if (configMap == null && isBlank(System.getProperty("rewind.staticUndoLog"))
+                && parseEnvBool("REWIND_STATIC_UNDO_LOG")) {
+            System.setProperty("rewind.staticUndoLog", "true");
         }
     }
 
@@ -2356,6 +2509,25 @@ public final class RewindRunner {
             if (v >= 0L) {
                 cfg.turboPrefixUntilStep = v;
             }
+        }
+        String targetBciEnv = System.getenv("REWIND_TARGET_BCI_SET");
+        if (!isBlank(targetBciEnv)) {
+            cfg.targetBciSet = targetBciEnv.trim();
+        }
+        String snapCtrlEnv = System.getenv("REWIND_SNAPSHOT_CONTROL_PIPE");
+        if (!isBlank(snapCtrlEnv)) {
+            cfg.snapshotControlPipe = snapCtrlEnv.trim();
+        }
+        String snapKeyEnv = System.getenv("REWIND_SNAPSHOT_KEYPOINT_STEP");
+        if (!isBlank(snapKeyEnv)) {
+            long v = Long.parseLong(snapKeyEnv.trim());
+            if (v >= 0L) {
+                cfg.snapshotKeypointStep = v;
+            }
+        }
+        String snapRestoreEnv = System.getenv("REWIND_SNAPSHOT_RESTORE_PIPE");
+        if (!isBlank(snapRestoreEnv)) {
+            cfg.snapshotRestorePipe = snapRestoreEnv.trim();
         }
         String targetProp = System.getProperty("rewind.target");
         if (!isBlank(targetProp)) {
