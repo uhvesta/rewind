@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import textwrap
 from pathlib import Path
 
@@ -46,8 +47,7 @@ def write(root, name, body):
 
 def run_worker(root, target, *, kind="pytest", max_steps=100_000, seed=1, timeout=90):
     """Run `python -m rewindpy.worker` on a temp project; return (result, stdout, run_dir)."""
-    run_dir = root / f"run-{seed}-{abs(hash((target, kind, max_steps))) % 10**8}"
-    run_dir.mkdir()
+    run_dir = Path(tempfile.mkdtemp(prefix=f"run-{seed}-", dir=root))  # one fresh dir per worker run
     cfg = {"runId": "r", "runDir": str(run_dir), "target": target, "targetKind": kind,
            "maxSteps": max_steps, "seed": seed, "projectRoot": str(root), "strategy": "pct", "mode": "run"}
     (run_dir / "cfg.json").write_text(json.dumps(cfg))
