@@ -1142,7 +1142,10 @@ fn creates_mutable_collection(init: &str, lang: Lang) -> bool {
 
 /// `static final List<String> ITEMS = new ArrayList<>();` (the canonical order-dependent-test
 /// polluter). `next_line` covers initializers wrapped onto the following line.
-fn detect_java_static_mutable_collection(code_line: &str, next_line: Option<&str>) -> Option<String> {
+fn detect_java_static_mutable_collection(
+    code_line: &str,
+    next_line: Option<&str>,
+) -> Option<(String, String)> {
     if !contains_word(code_line, "final") || !is_java_static_field_line(code_line) {
         return None;
     }
@@ -1152,7 +1155,8 @@ fn detect_java_static_mutable_collection(code_line: &str, next_line: Option<&str
         init = next_line.unwrap_or("").trim().to_string();
     }
     creates_mutable_collection(&init, Lang::Java).then(|| {
-        format!("Static mutable collection `{name}` keeps entries across tests (order-dependent test polluter)")
+        let msg = format!("Static mutable collection `{name}` keeps entries across tests (order-dependent test polluter)");
+        (name, msg)
     })
 }
 
@@ -1244,7 +1248,18 @@ struct JavaFileCtx {
     declared_types: BTreeSet<String>,
     /// Comment- and string-free source with all whitespace removed (for `if(x==null)` counts).
     compact: String,
+    /// Comment- and string-free source.
+    code: String,
+    /// Byte ranges of `static { ... }` initializer blocks within `code`.
+    static_blocks: Vec<(usize, usize)>,
 }
+
+/// Collection mutators: a call `NAME.<mutator>(` outside class init means shared mutable state.
+const COLLECTION_MUTATORS: [&str; 20] = [
+    "add", "addAll", "put", "putAll", "putIfAbsent", "remove", "removeIf", "removeAll",
+    "retainAll", "clear", "set", "compute", "computeIfAbsent", "computeIfPresent", "merge",
+    "offer", "push", "poll", "addFirst", "addLast",
+];
 
 impl JavaFileCtx {
     fn new(no_strings: &str) -> Self {
@@ -1269,11 +1284,85 @@ impl JavaFileCtx {
                 }
             }
         }
-        let compact = no_strings.chars().filter(|c| !c.is_whitespace()).collect();
+        let compact: String = no_strings.chars().filter(|c| !c.is_whitespace()).collect();
+        let mut static_blocks = Vec::new();
+        for kw in find_bounded(no_strings, "static") {
+            let after = &no_strings[kw + "static".len()..];
+            if !after.trim_start().starts_with('{') {
+                continue;
+            }
+            let start = kw + "static".len() + (after.len() - after.trim_start().len());
+            let mut depth = 0i32;
+            for (off, b) in no_strings.as_bytes()[start..].iter().enumerate() {
+                match b {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            static_blocks.push((start, start + off));
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         JavaFileCtx {
             declared_types,
             compact,
+            code: no_strings.to_string(),
+            static_blocks,
         }
+    }
+
+    fn in_static_init(&self, pos: usize) -> bool {
+        self.static_blocks.iter().any(|&(a, b)| pos >= a && pos <= b)
+    }
+
+    /// Occurrences of `name` (identifier-bounded) outside `static {}` blocks for which
+    /// `is_write(text before, text after)` (both whitespace-trimmed) holds.
+    fn uses_outside_init(&self, name: &str, is_write: impl Fn(&str, &str) -> bool) -> usize {
+        let bytes = self.code.as_bytes();
+        find_bounded(&self.code, name)
+            .into_iter()
+            .filter(|&idx| {
+                let end = idx + name.len();
+                end == bytes.len() || !is_ident_char(bytes[end])
+            })
+            .filter(|&idx| !self.in_static_init(idx))
+            .filter(|&idx| {
+                is_write(
+                    self.code[..idx].trim_end(),
+                    self.code[idx + name.len()..].trim_start(),
+                )
+            })
+            .count()
+    }
+
+    /// Assignments (`=`, compound, `++`/`--`) to `name` outside class init, minus the
+    /// declaration's own initializer.
+    fn writes_after_init(&self, name: &str, has_initializer: bool) -> usize {
+        let writes = self.uses_outside_init(name, |before, after| {
+            let assign = (after.starts_with('=') && !after.starts_with("=="))
+                || ["+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<=", ">>=", "++", "--"]
+                    .iter()
+                    .any(|op| after.starts_with(op));
+            assign || before.ends_with("++") || before.ends_with("--")
+        });
+        writes.saturating_sub(usize::from(has_initializer))
+    }
+
+    /// Mutator calls (`NAME.add(`, `NAME.put(`, ...) outside class init.
+    fn mutations_after_init(&self, name: &str) -> usize {
+        self.uses_outside_init(name, |_, after| {
+            after.strip_prefix('.').is_some_and(|rest| {
+                let rest = rest.trim_start();
+                COLLECTION_MUTATORS.iter().any(|m| {
+                    rest.strip_prefix(m)
+                        .is_some_and(|r| r.trim_start().starts_with('('))
+                })
+            })
+        })
     }
 
     fn null_checks(&self, name: &str) -> usize {
@@ -1330,7 +1419,11 @@ fn parse_java_field_decl(trimmed: &str) -> Option<(String, String, Option<String
 }
 
 /// Grade a Java line that may declare a non-final static field. Returns `(score, message)`.
-fn grade_java_mutable_static(line: &str, ctx: &JavaFileCtx) -> Option<(u32, String)> {
+fn grade_java_mutable_static(
+    line: &str,
+    ctx: &JavaFileCtx,
+    test_source: bool,
+) -> Option<(u32, String)> {
     if !detect_java_mutable_static(line) {
         return None;
     }
@@ -1368,6 +1461,20 @@ fn grade_java_mutable_static(line: &str, ctx: &JavaFileCtx) -> Option<(u32, Stri
         return Some((
             LOW_SHARED_STATE_SCORE,
             format!("Static volatile field `{name}` (handler/flag): shared state, rarely test pollution"),
+        ));
+    }
+    // Production statics that are never written outside class init and are private (no other
+    // class can write them) or named like constants are effectively final: missing `final`,
+    // not shared mutable state. Test code keeps them (cheap to fix, often written reflectively).
+    let constant_name = name.bytes().any(|b| b.is_ascii_uppercase())
+        && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if !test_source
+        && (contains_word(line, "private") || constant_name)
+        && ctx.writes_after_init(&name, init.is_some()) == 0
+    {
+        return Some((
+            LOW_SHARED_STATE_SCORE,
+            format!("Static `{name}` is never reassigned after class init: effectively final (add `final`)"),
         ));
     }
     if base_ty == "String" {
@@ -2164,12 +2271,31 @@ pub fn scan_directory(root: &Path) -> Result<ScanReport> {
             match lang {
                 Lang::Java => {
                     let mut specific_static = false;
-                    if let Some(msg) = detect_java_static_mutable_collection(
+                    if let Some((name, msg)) = detect_java_static_mutable_collection(
                         code_line,
                         no_string_lines.get(idx + 1).copied(),
                     ) {
                         specific_static = true;
-                        push_hit(&mut findings, SmellKind::StaticMutableCollection, Hit::new(msg), &rel_file, line_no, lang, raw_line, &suggested_target);
+                        let ctx = java_ctx.get_or_insert_with(|| JavaFileCtx::new(&no_strings));
+                        // A private production table filled only in `static {}` is a constant.
+                        if !test_source
+                            && contains_word(code_line, "private")
+                            && ctx.mutations_after_init(&name) == 0
+                        {
+                            push_finding_scored(
+                                &mut findings,
+                                SmellKind::StaticMutableCollection,
+                                LOW_SHARED_STATE_SCORE,
+                                &rel_file,
+                                line_no,
+                                lang,
+                                raw_line,
+                                format!("Private static collection `{name}` is only filled during class init: effectively immutable (wrap it unmodifiable)"),
+                                &suggested_target,
+                            );
+                        } else {
+                            push_hit(&mut findings, SmellKind::StaticMutableCollection, Hit::new(msg), &rel_file, line_no, lang, raw_line, &suggested_target);
+                        }
                     }
                     if let Some(msg) = detect_shared_date_format(code_line, Lang::Java) {
                         specific_static = true;
@@ -2178,7 +2304,9 @@ pub fn scan_directory(root: &Path) -> Result<ScanReport> {
                     let ctx = java_ctx.get_or_insert_with(|| JavaFileCtx::new(&no_strings));
                     if specific_static {
                         // already reported as the more specific kind
-                    } else if let Some((score, msg)) = grade_java_mutable_static(code_line, ctx) {
+                    } else if let Some((score, msg)) =
+                        grade_java_mutable_static(code_line, ctx, test_source)
+                    {
                         push_finding_scored(
                             &mut findings,
                             SmellKind::MutableStaticField,
@@ -3300,5 +3428,29 @@ public class CleanControlTest {
         );
         assert!(!report.next_targets.iter().any(|t| t.ends_with("CleanControlTest")));
         assert!(report.next_targets.contains(&"seed.tests.TimeZoneLocaleTest".to_string()));
+    }
+
+    #[test]
+    fn effectively_final_production_statics_are_low() {
+        // Lines from logback-core 1.5.6 (SimpleRuleStore.java:36, Loader.java:34) and
+        // jackson-databind 2.17.1 (DateDeserializers.java:27), which were reported >= medium.
+        let report = scan_files(&[(
+            "ch/qos/logback/core/Loader.java",
+            "package x;\npublic class Loader {\n    static String KLEENE_STAR = \"*\";\n    private static boolean ignoreTCL = false;\n    private final static HashSet<String> _utilClasses = new HashSet<String>();\n    static {\n        ignoreTCL = Boolean.getBoolean(\"x\");\n        _utilClasses.add(\"java.util.Date\");\n    }\n    public static final List<String> ITEMS = new ArrayList<>();\n    private static int counter;\n    private static final Map<String, String> CACHE = new HashMap<>();\n    static void register(String s) { ITEMS.add(s); counter++; CACHE.put(s, s); }\n}\n",
+        )]);
+        let sev = |line: u32| -> String {
+            report
+                .findings
+                .iter()
+                .find(|f| f.line == line)
+                .map(|f| f.severity.clone())
+                .unwrap_or_else(|| panic!("no finding at {line}: {:#?}", report.findings))
+        };
+        assert_eq!(sev(3), "low", "constant-named, never reassigned");
+        assert_eq!(sev(4), "low", "private, written only in static init");
+        assert_eq!(sev(5), "low", "private table filled only in static init");
+        assert_eq!(sev(10), "medium", "public collection mutated by register()");
+        assert_eq!(sev(11), "high", "private counter incremented in a method");
+        assert_eq!(sev(12), "medium", "private cache mutated in a method");
     }
 }
