@@ -5387,6 +5387,7 @@ def _patched_BaseEventLoop_time(self: Any) -> float:
     sched = get_active_scheduler()
     if sched is None or sched._should_bypass_sync():
         return _orig.orig_BaseEventLoop_time(self)
+    sched._clock_read_seq += 1  # resets an asyncio spin's clock-advance quantum (F-PY-13)
     return (sched.virtual_time_ns + sched._clock_read_offset_ns) / 1e9
 
 
@@ -5688,6 +5689,7 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
     order_chaos = getattr(sched, "asyncio_order_chaos", False)
     had_ready_before_timers = bool(self._ready)
     end_time = self.time()
+    timers_fired = False
     if self._scheduled and self._scheduled[0]._when <= end_time:
         earliest_when = self._scheduled[0]._when
         window_limit = min(earliest_when + 0.002, sched.timeout_virtual_ns / 1_000_000_000.0)
@@ -5714,6 +5716,7 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
                 if not handle._cancelled:
                     fired_handles.append(handle)
         if fired_handles:
+            timers_fired = True
             max_when = max(h._when for h in fired_handles)
             cur_ns = sched.virtual_time_ns
             target_ns = _asyncio_when_to_ns(max_when)
@@ -5734,7 +5737,7 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
             self._ready.extend(fired_handles)
 
     if order_chaos:
-        _run_once_dispatch_order_chaos(self, sched)
+        _run_once_dispatch_order_chaos(self, sched, timers_fired=timers_fired)
         return
 
     _maybe_asyncio_cancel_chaos(self, sched)
@@ -5742,6 +5745,9 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
     # CPython semantics: run exactly the batch that is ready now, FIFO. Callbacks
     # scheduled by this batch run next turn; stop() still lets siblings run.
     ntodo = len(self._ready)
+    if ntodo:
+        # F-PY-13: a turn that runs handles is one recorded scheduler step.
+        sched.note_asyncio_turn_step(self, timers_fired=timers_fired)
     ready = self._ready
     for _ in range(ntodo):
         handle = ready.popleft()
@@ -5773,7 +5779,7 @@ def _maybe_asyncio_cancel_chaos(self: Any, sched: Any) -> None:
             sched.maybe_asyncio_cancel_chaos(self, candidates, loc=_external_caller_loc(sched))
 
 
-def _run_once_dispatch_order_chaos(self: Any, sched: Any) -> None:
+def _run_once_dispatch_order_chaos(self: Any, sched: Any, *, timers_fired: bool = False) -> None:
     """Opt-in `asyncio-order-chaos`: run ONE ready handle chosen at a recorded random index.
 
     This explores callback orders CPython never produces (call_soon FIFO is documented).
@@ -5791,6 +5797,7 @@ def _run_once_dispatch_order_chaos(self: Any, sched: Any) -> None:
     if ready_len == 0:
         _register_loop_asyncgens(sched, self)
         return
+    sched.note_asyncio_turn_step(self, timers_fired=timers_fired)  # F-PY-13
     if ready_len == 1:
         handle = self._ready.popleft()
         if not handle._cancelled:

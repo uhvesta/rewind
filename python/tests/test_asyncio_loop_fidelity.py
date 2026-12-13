@@ -417,7 +417,7 @@ def test_spinning_loop_lets_timed_thread_wait_expire(tmp_path, step_cost_ns, str
 
 
 @pytest.mark.parametrize("step_cost_ns", [0, 1_000])
-def test_spinner_with_nothing_pending_hits_turn_budget(tmp_path, step_cost_ns):
+def test_spinner_with_nothing_pending_hits_step_budget(tmp_path, step_cost_ns):
     def program():
         def body(loop):
             def again():
@@ -433,7 +433,9 @@ def test_spinner_with_nothing_pending_hits_turn_budget(tmp_path, step_cost_ns):
         program()
     assert run.result is not None and run.result.status == "timeout"
     assert run.result.failure is not None
-    assert "asyncio loop turn budget" in run.result.failure.message
+    # F-PY-13: every loop turn that runs a handle is a scheduler step, so max_steps bounds it.
+    assert run.result.failure.kind == "step_budget_exhausted"
+    assert run.result.steps == 50
 
 
 # ---------------------------------------------------------------- replay
@@ -512,7 +514,8 @@ def test_order_chaos_is_explicit_opt_in(tmp_path):
             assert run.scheduler.asyncio_order_chaos is False
             lost_update_program()
         assert run.result.status == "pass"
-        assert run.result.steps == 0
+        # F-PY-13: loop turns are recorded steps (one per turn that runs handles), the same for every seed.
+        assert run.result.steps > 0
         streams.add(event_stream(tmp_path / f"default-{seed}"))
     assert len(streams) == 1
 
