@@ -111,6 +111,18 @@ abstract class RewindCheckTask : DefaultTask() {
     @get:Internal
     abstract val declaredTestInputPaths: ListProperty<String>
 
+    /**
+     * Input files of the test task rewindCheck mirrors. Not fingerprinted, but a task dependency
+     * (see init): the producers of the test task's inputs (e.g. Spring AOT `aotTestClasses`,
+     * generated fixtures) must run before rewindCheck reads the collection (F-FRAME-05).
+     */
+    @get:Internal
+    abstract val declaredTestInputFiles: ConfigurableFileCollection
+
+    init {
+        dependsOn(declaredTestInputFiles)
+    }
+
     @get:Internal
     abstract val javaHomeProp: Property<String>
 
@@ -196,6 +208,7 @@ abstract class RewindCheckTask : DefaultTask() {
             }
             testClassesDirs.files.forEach(::addNormalizedPath)
             testClasspath.files.forEach(::addNormalizedPath)
+            declaredTestInputFiles.files.forEach(::addNormalizedPath)
             declaredTestInputPaths.getOrElse(emptyList())
                 .filter { it.isNotBlank() }
                 .forEach { addNormalizedPath(File(it)) }

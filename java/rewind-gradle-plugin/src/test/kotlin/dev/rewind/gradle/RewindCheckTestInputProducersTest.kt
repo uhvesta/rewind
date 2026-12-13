@@ -74,5 +74,24 @@ class RewindCheckTestInputProducersTest {
             manifest.readLines().contains(fixtureDir),
             "Expected $fixtureDir in ${manifest.readText()}"
         )
+
+        // The dependency wiring must stay configuration-cache compatible (store, then reuse).
+        File(projectDir, "build").deleteRecursively()
+        for (attempt in 1..2) {
+            val cc = GradleRunner.create()
+                .withProjectDir(projectDir)
+                .withPluginClasspath()
+                .withArguments(
+                    "rewindCheck",
+                    "--configuration-cache",
+                    "-Prewind.rewindBinary=${fakeRewindBin.absolutePath}"
+                )
+                .build()
+            assertTrue(
+                cc.task(":rewindCheck")?.outcome in setOf(TaskOutcome.SUCCESS, TaskOutcome.UP_TO_DATE),
+                "attempt $attempt:\n${cc.output}"
+            )
+            assertTrue(manifest.readLines().contains(fixtureDir), "attempt $attempt: ${manifest.readText()}")
+        }
     }
 }

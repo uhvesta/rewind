@@ -611,11 +611,10 @@ abstract class RewindPlugin @Inject constructor(
             project.layout.buildDirectory.file("reports/rewind/test-inputs/${preferredTestTaskName}.txt")
         )
         if (targetTestTask != null) {
-            task.declaredTestInputPaths.set(
-                targetTestTask.inputs.files.elements.map { elems ->
-                    elems.map { it.asFile.absolutePath }
-                }
-            )
+            // A file collection (not a mapped `elements` provider): rewindCheck depends on it, so the
+            // producers of the test task's inputs run first (F-FRAME-05).
+            task.declaredTestInputFiles.setFrom(targetTestTask.inputs.files)
+            task.declaredTestInputPaths.set(emptyList())
             val baseArgs = collectForwardedTestJvmArgs(targetTestTask.allJvmArgs)
             task.jvmArgs.set(mergeForwardedUserProperties(precomputedUserProps, baseArgs))
             val fallbackJavaHome = runCatching {
@@ -633,6 +632,7 @@ abstract class RewindPlugin @Inject constructor(
                     .orElse(fallbackJavaHome)
             )
         } else {
+            task.declaredTestInputFiles.setFrom(emptyList<Any>())
             task.declaredTestInputPaths.set(emptyList())
             task.jvmArgs.set(mergeForwardedUserProperties(precomputedUserProps, emptyList()))
             task.javaHomeProp.set("")
