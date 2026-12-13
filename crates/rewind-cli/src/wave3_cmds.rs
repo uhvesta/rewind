@@ -218,7 +218,15 @@ pub struct BazelWrapArgs {
     #[arg(long)]
     pub capture_output: bool,
 
-    /// Emit machine-readable JSON including `"next"` pointers.
+    /// Write the capsule to PATH when `TEST_UNDECLARED_OUTPUTS_DIR` is not set (running
+    /// outside `bazel test`). Same emission rule: on failure, or always with
+    /// `--always-emit-report`. Ignored under Bazel, where the capsule goes to the undeclared outputs.
+    #[arg(long, value_name = "PATH")]
+    pub capsule_out: Option<PathBuf>,
+
+    /// Emit one machine-readable JSON report (with `"next"` pointers) on stdout. The wrapped
+    /// test's own stdout is forwarded to stderr instead, so stdout stays a single JSON document
+    /// (under `bazel test` both streams end up in test.log).
     #[arg(long)]
     pub json: bool,
 
@@ -293,6 +301,8 @@ pub fn handle_bazel_wrap(args: &BazelWrapArgs) -> Result<i32> {
     };
     let opts = rewind_core::bazel_wrap::BazelWrapOptions {
         output_excerpts: args.capture_output,
+        child_stdout_to_stderr: args.json,
+        capsule_out: args.capsule_out.clone(),
     };
 
     let report = rewind_core::bazel_wrap::run_bazel_wrap_with_opts(&cfg, &opts)?;
@@ -316,8 +326,26 @@ fn render_bazel_wrap_lines(report: &BazelWrapReport) -> Vec<String> {
     if let Some(ref cap) = report.capsule_path {
         lines.push(format!("capsule: {}", cap.display()));
     }
+    if let Some(sig) = report.termination_signal {
+        lines.push(format!("terminated_by_signal: {sig}"));
+    }
     if let Some(ref durable_cap) = report.testlogs_capsule_path {
-        lines.push(format!("testlogs_capsule: {}", durable_cap.display()));
+        lines.push(format!("testlogs_capsule (inferred): {}", durable_cap.display()));
+    }
+    let inst = &report.instrumentation;
+    lines.push(format!(
+        "scheduler: {} ({})",
+        inst.scheduler_activation, inst.reason
+    ));
+    lines.push(format!(
+        "cache_polluted: {} ({})",
+        report
+            .cache_polluted
+            .map_or("unknown".to_string(), |b| b.to_string()),
+        report.cache_polluted_reason
+    ));
+    if let Some(ref note) = report.reproduce_note {
+        lines.push(format!("reproduce_note: {note}"));
     }
     lines
 }
@@ -2118,6 +2146,7 @@ index 1111111..2222222 100644
             };
             let opts = rewind_core::bazel_wrap::BazelWrapOptions {
                 output_excerpts: capture_output,
+                ..Default::default()
             };
             let report = rewind_core::bazel_wrap::run_bazel_wrap_with_options(
                 &cfg,
@@ -2128,6 +2157,7 @@ index 1111111..2222222 100644
                     exit_code: 3,
                     stdout: "token SENTINEL_s3cr3t_VALUE\n".to_string(),
                     stderr: "arg=--password=SENTINEL_argpw pw=SENTINEL_pw\n".to_string(),
+                    termination_signal: None,
                 })
             })
             .expect("bazel-wrap");

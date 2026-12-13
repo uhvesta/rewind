@@ -443,6 +443,9 @@ pub struct BazelTestEnv {
     pub test_shard_index: Option<u32>,
     pub test_total_shards: Option<u32>,
     pub test_bridge_test_only: Option<String>,
+    /// `TEST_RUN_NUMBER` (1-based run under `--runs_per_test`), when Bazel exports it.
+    #[serde(default)]
+    pub test_run_number: Option<u32>,
     pub existing_pythonpath: Option<String>,
     pub existing_java_tool_options: Option<String>,
     pub existing_pythonhashseed: Option<String>,
@@ -473,6 +476,8 @@ impl BazelTestEnv {
             test_total_shards: non_empty_str(env, "TEST_TOTAL_SHARDS")
                 .and_then(|s| s.parse::<u32>().ok()),
             test_bridge_test_only: non_empty_str(env, "TEST_BRIDGE_TEST_ONLY"),
+            test_run_number: non_empty_str(env, "TEST_RUN_NUMBER")
+                .and_then(|s| s.parse::<u32>().ok()),
             existing_pythonpath: non_empty_str(env, "PYTHONPATH"),
             existing_java_tool_options: non_empty_str(env, "JAVA_TOOL_OPTIONS"),
             existing_pythonhashseed: non_empty_str(env, "PYTHONHASHSEED"),
@@ -512,6 +517,40 @@ pub struct BazelWrapOptions {
     /// variables) or that match patterns, and the child's full output is already in Bazel's
     /// `test.log`. When on, `rewind repro` uses the excerpts as the failure signature.
     pub output_excerpts: bool,
+    /// Forward the child's stdout to the wrapper's STDERR (used by `--json`, which reserves
+    /// stdout for the single JSON report). Under `bazel test` both streams land in test.log.
+    pub child_stdout_to_stderr: bool,
+    /// Capsule path used when `TEST_UNDECLARED_OUTPUTS_DIR` is not set (outside Bazel).
+    pub capsule_out: Option<PathBuf>,
+}
+
+/// What the wrapper can honestly say about Rewind's scheduler in the child.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BazelInstrumentation {
+    pub runtime: BazelTargetKind,
+    pub agent_jar_resolved: bool,
+    pub rewindpy_path_resolved: bool,
+    /// `confirmed` (agent handshake: every test ran in a session), `partial` (some tests ran
+    /// outside a session), `zero_sessions` (agent loaded, no test ran in a session),
+    /// `requested_unconfirmed` (flags injected, no handshake read), `not_supported` (runtime
+    /// has no working activation path), `passthrough` (unknown runtime, ran unmodified).
+    pub scheduler_activation: String,
+    pub reason: String,
+}
+
+/// Bazel test context recorded in reports and capsules (flattened into both).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BazelTestContext {
+    /// `TEST_SHARD_INDEX` (0-based).
+    pub shard_index: Option<u32>,
+    /// `TEST_TOTAL_SHARDS`.
+    pub total_shards: Option<u32>,
+    /// `TEST_BRIDGE_TEST_ONLY` (the `--test_filter` Bazel passed to the test).
+    pub test_filter: Option<String>,
+    /// `TEST_RUN_NUMBER`.
+    pub test_run_number: Option<u32>,
 }
 
 impl Default for BazelWrapConfig {
@@ -539,7 +578,6 @@ pub struct BazelWrappedInvocation {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub injected_args: Vec<String>,
-    pub reproduce_command: String,
     /// JVM targets: where the agent writes its per-process session handshake (`-Drewind.sessionReport`).
     pub session_report: Option<PathBuf>,
 }
@@ -606,6 +644,9 @@ pub struct BazelProcessOutput {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    /// Unix signal that killed the child (then `exit_code` is `128 + signal`).
+    #[serde(default)]
+    pub termination_signal: Option<i32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -630,6 +671,15 @@ pub struct BazelCapsuleV1 {
     /// Why bazel-wrap refused to report the run as an instrumented success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_signal: Option<i32>,
+    #[serde(flatten)]
+    pub test_context: BazelTestContext,
+    /// Structured (scrubbed) reproduce argv; `reproduceCommand` is its shell rendering.
+    #[serde(default)]
+    pub reproduce_argv: Vec<String>,
+    #[serde(default)]
+    pub instrumentation: Option<BazelInstrumentation>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -648,11 +698,34 @@ pub struct BazelWrapReport {
     /// Why a passing JVM run was not accepted as an instrumented success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
+    /// Unix signal that killed the wrapped test (exit code is then `128 + signal`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_signal: Option<i32>,
     pub capsule_path: Option<PathBuf>,
+    /// Where the capsule should end up under `bazel-testlogs`. Inferred from the label and
+    /// shard/run variables; the wrapper cannot check it (see `testlogsCapsulePathNote`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub testlogs_capsule_path: Option<PathBuf>,
-    pub cache_polluted: bool,
-    /// Scrubbed reproduce command (display only).
+    #[serde(default)]
+    pub testlogs_capsule_path_inferred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testlogs_capsule_path_note: Option<String>,
+    /// `true`/`false`: whether the wrapper itself wrote into `TEST_UNDECLARED_OUTPUTS_DIR`
+    /// on a passing run (part of Bazel's cached result). `null`: not measured.
+    pub cache_polluted: Option<bool>,
+    #[serde(default)]
+    pub cache_polluted_reason: String,
+    #[serde(flatten)]
+    pub test_context: BazelTestContext,
+    #[serde(default)]
+    pub instrumentation: BazelInstrumentation,
+    /// Structured (scrubbed) reproduce argv; never contains `--env` values.
+    #[serde(default)]
+    pub reproduce_argv: Vec<String>,
+    /// Why the reproduce command has the shape it has (e.g. no `TEST_TARGET`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reproduce_note: Option<String>,
+    /// Scrubbed reproduce command (display rendering of `reproduceArgv`).
     pub reproduce_command: String,
     /// Public, scrubbed view of what was executed (never the private plan).
     pub invocation: BazelPublicInvocation,
@@ -661,17 +734,43 @@ pub struct BazelWrapReport {
 /// Derive the durable `bazel-testlogs/.../test.outputs/rewind-bazel-capsule.json` path
 /// corresponding to a Bazel `TEST_TARGET` label (e.g. `//pkg/sub:target`).
 pub fn derive_bazel_testlogs_capsule_path(test_target: Option<&str>) -> Option<PathBuf> {
+    derive_bazel_testlogs_capsule_path_for(test_target, None, None)
+}
+
+/// Like [`derive_bazel_testlogs_capsule_path`], adding the `shard_<i+1>_of_<n>` directory
+/// and `external/<repo>/` for `@repo//pkg:t` labels (`@//` / `@@//` are the main repo).
+/// Inferred only: Bazel's actual layout (sibling repository layout, `run_<r>_of_<n>` under
+/// `--runs_per_test`, `outputs.zip`) cannot be checked from inside the test.
+pub fn derive_bazel_testlogs_capsule_path_for(
+    test_target: Option<&str>,
+    shard_index: Option<u32>,
+    total_shards: Option<u32>,
+) -> Option<PathBuf> {
     let raw = test_target?.trim();
-    let stripped = raw.strip_prefix("//").or_else(|| raw.split_once("//").map(|(_, r)| r))?;
-    let (pkg, name) = match stripped.split_once(':') {
+    let (repo, rest) = raw.split_once("//")?;
+    let repo = repo.trim_start_matches('@');
+    let (pkg, name) = match rest.split_once(':') {
         Some((p, n)) if !n.trim().is_empty() => (p.trim(), n.trim()),
+        None if !rest.trim().is_empty() => {
+            let pkg = rest.trim();
+            (pkg, pkg.rsplit('/').next().unwrap_or(pkg))
+        }
         _ => return None,
     };
     let mut path = PathBuf::from("bazel-testlogs");
+    if !repo.is_empty() {
+        path.push("external");
+        path.push(repo);
+    }
     if !pkg.is_empty() {
         path.push(pkg);
     }
     path.push(name);
+    if let (Some(i), Some(n)) = (shard_index, total_shards) {
+        if n > 1 {
+            path.push(format!("shard_{}_of_{n}", i + 1));
+        }
+    }
     path.push("test.outputs");
     path.push(BAZEL_CAPSULE_FILENAME);
     Some(path)
@@ -754,16 +853,6 @@ pub fn build_bazel_wrap_invocation(
     }
 
     let target_kind = detect_bazel_target_kind(&cfg.test_command, cfg.runtime_override);
-    let target_label = bazel_env.test_target.as_deref().unwrap_or("//...");
-    let agent_flag = cfg
-        .agent_jar
-        .as_ref()
-        .map(|p| format!(" --agent-jar {}", p.display()))
-        .unwrap_or_default();
-    let reproduce_command = format!(
-        "bazel test {target_label} --run_under=\"rewind bazel-wrap{agent_flag} --seed {} --strategy {} --\"",
-        cfg.seed, cfg.strategy
-    );
 
     let original_program = cfg.test_command[0].clone();
     let original_args = cfg.test_command[1..].to_vec();
@@ -858,9 +947,175 @@ pub fn build_bazel_wrap_invocation(
         args,
         env,
         injected_args,
-        reproduce_command,
         session_report,
     })
+}
+
+/// Shell-quote one word for display (POSIX single quotes).
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'=' | b',' | b'@' | b'+')
+        })
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\"'\"'"))
+    }
+}
+
+/// Render an argv as one shell command line (display only).
+pub fn render_shell_command(argv: &[String]) -> String {
+    argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ")
+}
+
+/// Build the (scrubbed) reproduce argv. Never contains `--env` values: each key becomes
+/// `--env KEY=<value of KEY>`. Without `TEST_TARGET` there is no label to hand to
+/// `bazel test`, so the direct wrapper command is returned instead (with a note).
+fn build_reproduce_argv(
+    cfg: &BazelWrapConfig,
+    opts: &BazelWrapOptions,
+    bazel_env: &BazelTestEnv,
+    kind: BazelTargetKind,
+    scrubber: &SecretScrubber,
+) -> (Vec<String>, Option<String>) {
+    let mut inner: Vec<String> = vec!["rewind".into(), "bazel-wrap".into()];
+    match kind {
+        BazelTargetKind::Jvm => inner.extend(["--runtime".to_string(), "jvm".to_string()]),
+        BazelTargetKind::Python => inner.extend(["--runtime".to_string(), "python".to_string()]),
+        BazelTargetKind::Unknown => {}
+    }
+    inner.extend([
+        "--seed".into(),
+        cfg.seed.to_string(),
+        "--strategy".into(),
+        scrubber.scrub(&cfg.strategy),
+    ]);
+    if let Some(ref jar) = cfg.agent_jar {
+        inner.extend(["--agent-jar".into(), scrubber.scrub(&jar.display().to_string())]);
+    }
+    if let Some(ref py) = cfg.rewindpy_path {
+        inner.extend(["--rewindpy-path".into(), scrubber.scrub(&py.display().to_string())]);
+    }
+    for arg in scrubber.scrub_argv(&cfg.extra_jvm_args) {
+        inner.push(format!("--jvm-arg={arg}"));
+    }
+    for key in cfg.extra_env.keys() {
+        inner.extend(["--env".into(), format!("{key}=<value of {key}>")]);
+    }
+    if opts.output_excerpts {
+        inner.push("--capture-output".into());
+    }
+    if cfg.always_emit_report {
+        inner.push("--always-emit-report".into());
+    }
+    inner.push("--".into());
+
+    let mut notes = Vec::new();
+    let argv = match bazel_env.test_target.as_deref() {
+        Some(label) => {
+            let mut argv = vec![
+                "bazel".to_string(),
+                "test".to_string(),
+                label.to_string(),
+                format!("--run_under={}", render_shell_command(&inner)),
+            ];
+            if let Some(ref filter) = bazel_env.test_bridge_test_only {
+                argv.push(format!("--test_filter={}", scrubber.scrub(filter)));
+            }
+            if let (Some(i), Some(n)) = (bazel_env.test_shard_index, bazel_env.test_total_shards) {
+                notes.push(format!(
+                    "ran as shard {} of {n}; Bazel cannot select a single shard: rerun all shards or narrow with --test_filter",
+                    i + 1
+                ));
+            }
+            if let Some(r) = bazel_env.test_run_number {
+                notes.push(format!("ran as run {r} under --runs_per_test"));
+            }
+            argv
+        }
+        None => {
+            notes.push(
+                "TEST_TARGET not set (not running under `bazel test`): no label to reproduce with, \
+                 showing the direct wrapper command instead"
+                    .to_string(),
+            );
+            let mut argv = inner;
+            argv.extend(scrubber.scrub_argv(&cfg.test_command));
+            argv
+        }
+    };
+    if !cfg.extra_env.is_empty() {
+        notes.push("--env values are not recorded: fill in each <value of KEY>".to_string());
+    }
+    let note = (!notes.is_empty()).then(|| notes.join("; "));
+    (argv, note)
+}
+
+/// Map the runtime and the JVM agent handshake to an honest activation status.
+fn bazel_instrumentation(
+    cfg: &BazelWrapConfig,
+    kind: BazelTargetKind,
+    requested_handshake: bool,
+    sessions: Option<&BazelSessionReport>,
+) -> BazelInstrumentation {
+    let mut out = BazelInstrumentation {
+        runtime: kind,
+        ..Default::default()
+    };
+    let (activation, reason) = match kind {
+        BazelTargetKind::Jvm => {
+            // build_bazel_wrap_invocation refuses JVM targets without a readable agent jar.
+            out.agent_jar_resolved = true;
+            match sessions {
+                _ if !requested_handshake => (
+                    "requested_unconfirmed",
+                    "agent flags injected; no session handshake was requested".to_string(),
+                ),
+                None => (
+                    "requested_unconfirmed",
+                    "agent flags injected but the agent wrote no session handshake".to_string(),
+                ),
+                Some(s) if s.sessions_started == 0 => (
+                    "zero_sessions",
+                    format!(
+                        "agent loaded but 0 tests ran inside a Rewind scheduler session ({} unmanaged test starts)",
+                        s.unmanaged_test_starts
+                    ),
+                ),
+                Some(s) if s.unmanaged_test_starts > 0 => (
+                    "partial",
+                    format!(
+                        "{} session(s) started, {} test start(s) outside a session",
+                        s.sessions_started, s.unmanaged_test_starts
+                    ),
+                ),
+                Some(s) => (
+                    "confirmed",
+                    format!(
+                        "agent handshake: {} session(s) started, {} ended",
+                        s.sessions_started, s.sessions_ended
+                    ),
+                ),
+            }
+        }
+        BazelTargetKind::Python => {
+            out.rewindpy_path_resolved = resolve_rewindpy_path(cfg).is_some();
+            (
+                "not_supported",
+                "rewindpy has no reader for REWINDPY_AUTO_PATCH: the wrapped Python test runs without \
+                 the Rewind scheduler (F-TRUST-07)"
+                    .to_string(),
+            )
+        }
+        BazelTargetKind::Unknown => (
+            "passthrough",
+            "runtime not recognised as JVM or Python: the test ran unmodified".to_string(),
+        ),
+    };
+    out.scheduler_activation = activation.to_string();
+    out.reason = reason;
+    out
 }
 
 /// Execute a Bazel-wrapped test invocation using a custom process runner.
@@ -938,11 +1193,38 @@ where
     let exit_code = if refusal.is_some() { 1 } else { output.exit_code };
     let mut capsule_path = None;
 
+    let test_context = BazelTestContext {
+        shard_index: bazel_env.test_shard_index,
+        total_shards: bazel_env.test_total_shards,
+        test_filter: bazel_env.test_bridge_test_only.as_deref().map(|f| scrubber.scrub(f)),
+        test_run_number: bazel_env.test_run_number,
+    };
+    let instrumentation = bazel_instrumentation(
+        cfg,
+        invocation.target_kind,
+        invocation.session_report.is_some(),
+        sessions.as_ref(),
+    );
+    let (reproduce_argv, reproduce_note) =
+        build_reproduce_argv(cfg, opts, bazel_env, invocation.target_kind, &scrubber);
+    let reproduce_command = render_shell_command(&reproduce_argv);
+
+    // Inside Bazel the capsule goes to TEST_UNDECLARED_OUTPUTS_DIR; outside, to --capsule-out.
+    let undeclared_dir = bazel_env.test_undeclared_outputs_dir.as_deref();
+    let capsule_target = undeclared_dir
+        .map(|dir| dir.join(BAZEL_CAPSULE_FILENAME))
+        .or_else(|| opts.capsule_out.clone());
+
     if passed && !cfg.always_emit_report {
-        if let Some(ref dir) = bazel_env.test_undeclared_outputs_dir {
-            let stale_path = dir.join(BAZEL_CAPSULE_FILENAME);
-            if stale_path.exists() {
-                fs::remove_file(&stale_path).with_context(|| {
+        if let Some(ref stale_path) = capsule_target {
+            // Remove a stale capsule (only ours: an explicit --capsule-out path that holds
+            // something else is left alone).
+            let ours = undeclared_dir.is_some()
+                || fs::read_to_string(stale_path)
+                    .map(|s| s.contains(BAZEL_CAPSULE_SCHEMA_VERSION))
+                    .unwrap_or(false);
+            if ours && stale_path.exists() {
+                fs::remove_file(stale_path).with_context(|| {
                     format!(
                         "failed to remove stale Bazel capsule {}",
                         stale_path.display()
@@ -950,19 +1232,22 @@ where
                 })?;
             }
         }
-    } else if let Some(ref dir) = bazel_env.test_undeclared_outputs_dir {
-        fs::create_dir_all(dir).with_context(|| {
-            format!(
-                "failed to create TEST_UNDECLARED_OUTPUTS_DIR {}",
-                dir.display()
-            )
-        })?;
+    } else if let Some(path) = capsule_target {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(dir).with_context(|| {
+                format!("failed to create capsule directory {}", dir.display())
+            })?;
+        }
         let mut capsule = build_bazel_capsule_v1(
             cfg, opts, bazel_env, &public, &scrubber, &invocation, &output,
         );
         capsule.exit_code = exit_code;
         capsule.refusal = refusal.as_deref().map(|r| scrubber.scrub(r));
-        let path = dir.join(BAZEL_CAPSULE_FILENAME);
+        capsule.termination_signal = output.termination_signal;
+        capsule.test_context = test_context.clone();
+        capsule.reproduce_argv = reproduce_argv.clone();
+        capsule.reproduce_command = reproduce_command.clone();
+        capsule.instrumentation = Some(instrumentation.clone());
         let json = serde_json::to_string_pretty(&capsule)
             .context("failed to serialize BazelCapsuleV1")?;
         fs::write(&path, format!("{json}\n"))
@@ -970,11 +1255,53 @@ where
         capsule_path = Some(path);
     }
 
-    let testlogs_capsule_path = if capsule_path.is_some() {
-        derive_bazel_testlogs_capsule_path(bazel_env.test_target.as_deref())
+    // Only the wrapper's own writes can be evidenced; failing runs are not cached by Bazel.
+    let wrote_into_undeclared = capsule_path.is_some() && undeclared_dir.is_some();
+    let (cache_polluted, cache_polluted_reason) = if !passed {
+        (
+            None,
+            "not measured: the test did not pass, and Bazel does not reuse failed test results"
+                .to_string(),
+        )
+    } else if wrote_into_undeclared {
+        (
+            Some(true),
+            "--always-emit-report wrote the capsule into TEST_UNDECLARED_OUTPUTS_DIR on a passing \
+             run; it becomes part of Bazel's cached test outputs"
+                .to_string(),
+        )
+    } else {
+        (
+            Some(false),
+            "passing run: the wrapper wrote nothing into TEST_UNDECLARED_OUTPUTS_DIR (only the \
+             wrapper's own writes are measured, not the test's)"
+                .to_string(),
+        )
+    };
+
+    let in_testlogs = capsule_path.is_some() && undeclared_dir.is_some();
+    let testlogs_capsule_path = if in_testlogs {
+        derive_bazel_testlogs_capsule_path_for(
+            bazel_env.test_target.as_deref(),
+            bazel_env.test_shard_index,
+            bazel_env.test_total_shards,
+        )
     } else {
         None
     };
+    let testlogs_capsule_path_note = testlogs_capsule_path.as_ref().map(|_| {
+        let mut note = "inferred from TEST_TARGET and shard variables, not verified; Bazel zips \
+                        undeclared outputs into test.outputs/outputs.zip by default \
+                        (--zip_undeclared_test_outputs)"
+            .to_string();
+        if bazel_env.test_run_number.is_some() {
+            note.push_str(
+                "; under --runs_per_test the run directory (run_<r>_of_<n>) is not included: \
+                 Bazel does not export the total run count",
+            );
+        }
+        note
+    });
 
     Ok(BazelWrapReport {
         target_kind: invocation.target_kind,
@@ -983,10 +1310,18 @@ where
         wrapped_exit_code: output.exit_code,
         sessions,
         refusal: refusal.as_deref().map(|r| scrubber.scrub(r)),
+        termination_signal: output.termination_signal,
         capsule_path,
+        testlogs_capsule_path_inferred: testlogs_capsule_path.is_some(),
         testlogs_capsule_path,
-        cache_polluted: false,
-        reproduce_command: scrubber.scrub(&invocation.reproduce_command),
+        testlogs_capsule_path_note,
+        cache_polluted,
+        cache_polluted_reason,
+        test_context,
+        instrumentation,
+        reproduce_argv,
+        reproduce_note,
+        reproduce_command,
         invocation: public,
     })
 }
@@ -1003,31 +1338,135 @@ pub fn run_bazel_wrap_with_opts(
 ) -> Result<BazelWrapReport> {
     let bazel_env = BazelTestEnv::from_env();
     let scrubber = SecretScrubber::for_wrap(cfg, &bazel_env);
+    if detect_bazel_target_kind(&cfg.test_command, cfg.runtime_override) == BazelTargetKind::Python
+    {
+        eprintln!(
+            "[rewind] bazel-wrap: warning: Python targets run WITHOUT the Rewind scheduler \
+             (rewindpy has no REWINDPY_AUTO_PATCH bootstrap yet); only PYTHONHASHSEED/env are set"
+        );
+    }
+    let child_stdout_to_stderr = opts.child_stdout_to_stderr;
     run_bazel_wrap_with_options(cfg, opts, &bazel_env, |invocation| {
-        let output = Command::new(&invocation.program)
-            .args(&invocation.args)
-            .envs(&invocation.env)
-            .output()
-            .with_context(|| {
-                format!(
-                    "failed to spawn Bazel test command {}",
-                    scrubber.scrub(&invocation.program)
-                )
-            })?;
-
-        let _ = std::io::Write::write_all(&mut std::io::stdout(), &output.stdout);
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), &output.stderr);
-
-        Ok(BazelProcessOutput {
-            exit_code: output.status.code().unwrap_or(1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        let result = if child_stdout_to_stderr {
+            run_streaming(invocation, std::io::stderr(), std::io::stderr(), OUTPUT_TAIL_BYTES)
+        } else {
+            run_streaming(invocation, std::io::stdout(), std::io::stderr(), OUTPUT_TAIL_BYTES)
+        };
+        result.with_context(|| {
+            format!(
+                "failed to run Bazel test command {}",
+                scrubber.scrub(&invocation.program)
+            )
         })
     })
     .inspect(|report| {
         if let Some(ref why) = report.refusal {
             eprintln!("[rewind] bazel-wrap: {why}");
         }
+    })
+}
+
+/// Bytes of each child stream kept (as a tail) for excerpts; output is never buffered whole.
+pub const OUTPUT_TAIL_BYTES: usize = 64 * 1024;
+
+/// Copy `src` to `dst` chunk by chunk as it arrives (flushing each chunk, so a hung test's
+/// output is visible before it is killed) while keeping only the last `cap` bytes.
+/// Returns the tail and whether earlier bytes were dropped. Write errors on `dst` (e.g. a
+/// closed pipe) are ignored so the child never blocks on a full pipe.
+fn pump_stream<R: Read, W: std::io::Write>(mut src: R, mut dst: W, cap: usize) -> (Vec<u8>, bool) {
+    let mut tail: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    let mut dst_ok = true;
+    loop {
+        match src.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if dst_ok {
+                    dst_ok = dst.write_all(&chunk[..n]).and_then(|_| dst.flush()).is_ok();
+                }
+                tail.extend_from_slice(&chunk[..n]);
+                if tail.len() > cap.saturating_mul(2) {
+                    let cut = tail.len() - cap;
+                    tail.drain(..cut);
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if tail.len() > cap {
+        let cut = tail.len() - cap;
+        tail.drain(..cut);
+        truncated = true;
+    }
+    (tail, truncated)
+}
+
+/// Text of a captured tail. When earlier output was dropped, the first (partial) line is
+/// dropped too: it may start in the middle of a secret that known-value scrubbing could then
+/// no longer recognise.
+fn tail_text(tail: &[u8], truncated: bool) -> String {
+    let text = String::from_utf8_lossy(tail);
+    if !truncated {
+        return text.into_owned();
+    }
+    let rest = text.split_once('\n').map_or("", |(_, r)| r);
+    format!("...[truncated]\n{rest}")
+}
+
+/// Map an exit status: a Unix signal N becomes exit `128 + N` (shell convention) and is
+/// reported separately. The wrapper does not forward signals it receives itself to the
+/// child: rewind-core has no signal-handling dependency (no `libc`); under `bazel test` the
+/// whole process group is killed on timeout anyway.
+fn exit_code_of(status: std::process::ExitStatus) -> (i32, Option<i32>) {
+    if let Some(code) = status.code() {
+        return (code, None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return (128 + sig, Some(sig));
+        }
+    }
+    (1, None)
+}
+
+/// Run the private plan with stdin inherited, streaming stdout/stderr concurrently (two
+/// reader threads) to `out`/`err` and keeping bounded tails for the capsule excerpts.
+pub fn run_streaming<O, E>(
+    invocation: &BazelWrappedInvocation,
+    out: O,
+    err: E,
+    tail_cap: usize,
+) -> Result<BazelProcessOutput>
+where
+    O: std::io::Write + Send + 'static,
+    E: std::io::Write + Send + 'static,
+{
+    use std::process::Stdio;
+    let mut child = Command::new(&invocation.program)
+        .args(&invocation.args)
+        .envs(&invocation.env)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let child_out = child.stdout.take().context("child stdout pipe missing")?;
+    let child_err = child.stderr.take().context("child stderr pipe missing")?;
+    let t_out = std::thread::spawn(move || pump_stream(child_out, out, tail_cap));
+    let t_err = std::thread::spawn(move || pump_stream(child_err, err, tail_cap));
+    let status = child.wait()?;
+    let (out_tail, out_trunc) = t_out.join().unwrap_or_default();
+    let (err_tail, err_trunc) = t_err.join().unwrap_or_default();
+    let (exit_code, termination_signal) = exit_code_of(status);
+    Ok(BazelProcessOutput {
+        exit_code,
+        stdout: tail_text(&out_tail, out_trunc),
+        stderr: tail_text(&err_tail, err_trunc),
+        termination_signal,
     })
 }
 
@@ -1215,11 +1654,11 @@ fn build_bazel_capsule_v1(
     bazel_env: &BazelTestEnv,
     public: &BazelPublicInvocation,
     scrubber: &SecretScrubber,
-    invocation: &BazelWrappedInvocation,
+    _invocation: &BazelWrappedInvocation,
     output: &BazelProcessOutput,
 ) -> BazelCapsuleV1 {
     // Excerpts are scrubbed BEFORE truncation so a cut can never split a known secret
-    // into an unrecognisable fragment.
+    // into an unrecognisable fragment. The TAIL is kept: failures are reported last.
     let excerpt = |text: &str| {
         if opts.output_excerpts {
             excerpt_text(&scrubber.scrub_excerpt(text), EXCERPT_MAX_CHARS)
@@ -1243,19 +1682,27 @@ fn build_bazel_capsule_v1(
         redacted_env: public.env.clone(),
         stdout_excerpt: excerpt(&output.stdout),
         stderr_excerpt: excerpt(&output.stderr),
-        reproduce_command: scrubber.scrub(&invocation.reproduce_command),
+        // Filled in by the caller (rendered from the structured reproduce argv).
+        reproduce_command: String::new(),
         refusal: None,
+        termination_signal: output.termination_signal,
+        test_context: BazelTestContext::default(),
+        reproduce_argv: Vec::new(),
+        instrumentation: None,
     }
 }
 
+/// Last `max_chars` characters of `text`, prefixed with a truncation marker when cut.
 fn excerpt_text(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let collected: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{collected}\n...[truncated]")
-    } else {
-        collected
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
     }
+    let start = text
+        .char_indices()
+        .nth(total - max_chars)
+        .map_or(0, |(i, _)| i);
+    format!("...[truncated]\n{}", &text[start..])
 }
 
 #[cfg(test)]
@@ -1641,6 +2088,7 @@ mod tests {
                 exit_code: 0,
                 stdout: "OK".to_string(),
                 stderr: String::new(),
+                termination_signal: None,
             })
         })
         .unwrap();
@@ -1648,7 +2096,7 @@ mod tests {
         assert!(report.passed);
         assert_eq!(report.exit_code, 0);
         assert!(report.capsule_path.is_none());
-        assert!(!report.cache_polluted);
+        assert_eq!(report.cache_polluted, Some(false));
         assert!(!stale.exists());
         assert_eq!(fs::read_dir(&undeclared_dir).unwrap().count(), 0);
     }
@@ -1685,13 +2133,14 @@ mod tests {
                 exit_code: 1,
                 stdout: "running test".to_string(),
                 stderr: "AssertionError: race detected".to_string(),
+                termination_signal: None,
             })
         })
         .unwrap();
 
         assert!(!report.passed);
         assert_eq!(report.exit_code, 1);
-        assert!(!report.cache_polluted);
+        assert_eq!(report.cache_polluted, None, "failing runs are not measured");
         let capsule_path = report.capsule_path.expect("capsule should be emitted on failure");
         assert_eq!(capsule_path, undeclared_dir.join(BAZEL_CAPSULE_FILENAME));
 
@@ -1892,6 +2341,7 @@ mod tests {
                 exit_code: 3,
                 stdout: "child out SENTINEL_logged_token\nalso SENTINEL_s3cr3t_VALUE\n".into(),
                 stderr: "arg=--password=SENTINEL_argpw\n".into(),
+                termination_signal: None,
             })
         })
         .unwrap();
@@ -1905,7 +2355,10 @@ mod tests {
         assert!(parsed.stdout_excerpt.is_empty() && parsed.stderr_excerpt.is_empty());
 
         // Opt-in excerpts are scrubbed: known values and secret patterns never survive.
-        let opts = BazelWrapOptions { output_excerpts: true };
+        let opts = BazelWrapOptions {
+            output_excerpts: true,
+            ..Default::default()
+        };
         let report = run_bazel_wrap_with_options(&cfg, &opts, &bazel_env, |_| {
             Ok(BazelProcessOutput {
                 exit_code: 1,
@@ -1913,6 +2366,7 @@ mod tests {
                 stderr: "arg=--password=SENTINEL_argpw db=SENTINEL_pw amb=SENTINEL_ambient_tok\n\
                          Authorization: Bearer SENTINEL_hdr\n"
                     .into(),
+                termination_signal: None,
             })
         })
         .unwrap();
@@ -1967,5 +2421,281 @@ mod tests {
             "redactedEnv":{},"stdoutExcerpt":"","stderrExcerpt":"boom","reproduceCommand":"x"}"#;
         let parsed: BazelCapsuleV1 = serde_json::from_str(raw).unwrap();
         assert_eq!(parsed.stderr_excerpt, "boom");
+        assert_eq!(parsed.test_context, BazelTestContext::default());
+        assert!(parsed.reproduce_argv.is_empty() && parsed.instrumentation.is_none());
+    }
+
+    // ---- F-TRUST-06: streaming, exit fidelity, honest fields --------------------------
+
+    fn sh_invocation(script: &str) -> BazelWrappedInvocation {
+        BazelWrappedInvocation {
+            target_kind: BazelTargetKind::Unknown,
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script.to_string()],
+            env: BTreeMap::new(),
+            injected_args: Vec::new(),
+            session_report: None,
+        }
+    }
+
+    /// Writer that shares what it receives, for asserting on forwarded bytes.
+    #[derive(Clone, Default)]
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Counts forwarded bytes without keeping them.
+    #[derive(Clone, Default)]
+    struct CountingSink(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl std::io::Write for CountingSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.fetch_add(buf.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bazel_wrap_streaming_signal_death_maps_to_128_plus_n() {
+        let out = run_streaming(
+            &sh_invocation("echo before; kill -TERM $$"),
+            std::io::sink(),
+            std::io::sink(),
+            OUTPUT_TAIL_BYTES,
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 143);
+        assert_eq!(out.termination_signal, Some(15));
+        assert_eq!(out.stdout, "before\n");
+
+        let plain = run_streaming(&sh_invocation("exit 7"), std::io::sink(), std::io::sink(), 64)
+            .unwrap();
+        assert_eq!((plain.exit_code, plain.termination_signal), (7, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bazel_wrap_streaming_forwards_both_streams_unchanged() {
+        let (out_buf, err_buf) = (SharedBuf::default(), SharedBuf::default());
+        let out = run_streaming(
+            &sh_invocation("for i in 1 2 3; do echo out$i; echo err$i >&2; done"),
+            out_buf.clone(),
+            err_buf.clone(),
+            OUTPUT_TAIL_BYTES,
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, "out1\nout2\nout3\n");
+        assert_eq!(out.stderr, "err1\nerr2\nerr3\n");
+        assert_eq!(&*out_buf.0.lock().unwrap(), b"out1\nout2\nout3\n");
+        assert_eq!(&*err_buf.0.lock().unwrap(), b"err1\nerr2\nerr3\n");
+
+        // Routed like `--json`: the child's stdout goes to the same sink as its stderr.
+        let both = SharedBuf::default();
+        run_streaming(&sh_invocation("echo CHILD"), both.clone(), both.clone(), 64).unwrap();
+        assert_eq!(&*both.0.lock().unwrap(), b"CHILD\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bazel_wrap_streaming_keeps_bounded_tail_of_large_output() {
+        let forwarded = CountingSink::default();
+        let out = run_streaming(
+            &sh_invocation(
+                "head -c 3000000 /dev/zero | tr '\\0' 'x'; echo; echo 'partial SENTI'; echo LAST_LINE",
+            ),
+            forwarded.clone(),
+            std::io::sink(),
+            4096,
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 0);
+        // Everything was forwarded, only a bounded tail was kept.
+        assert!(forwarded.0.load(std::sync::atomic::Ordering::SeqCst) >= 3_000_000);
+        assert!(out.stdout.len() <= 4096 + 32, "tail len {}", out.stdout.len());
+        assert!(out.stdout.starts_with("...[truncated]\n"), "{}", &out.stdout[..40]);
+        assert!(out.stdout.ends_with("partial SENTI\nLAST_LINE\n"));
+        assert!(!out.stdout.contains("xxxx\nxxxx"), "first partial line is dropped");
+    }
+
+    #[test]
+    fn bazel_wrap_records_shard_filter_run_and_inferred_testlogs_path() {
+        let dir = TempDir::new().unwrap();
+        let bazel_env = BazelTestEnv::from_map(&BTreeMap::from([
+            (
+                "TEST_UNDECLARED_OUTPUTS_DIR".to_string(),
+                dir.path().join("undecl").display().to_string(),
+            ),
+            ("TEST_TARGET".to_string(), "@ext_repo//pkg/sub:race_test".to_string()),
+            ("TEST_SHARD_INDEX".to_string(), "1".to_string()),
+            ("TEST_TOTAL_SHARDS".to_string(), "3".to_string()),
+            ("TEST_BRIDGE_TEST_ONLY".to_string(), "FooTest#bar".to_string()),
+            ("TEST_RUN_NUMBER".to_string(), "2".to_string()),
+        ]));
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert("API_TOKEN".to_string(), "SENTINEL_tok_value".to_string());
+        let cfg = BazelWrapConfig {
+            seed: 9,
+            extra_env,
+            rewindpy_path: Some(PathBuf::from("/opt/rewindpy")),
+            runtime_override: Some(BazelTargetKind::Python),
+            test_command: vec!["/nonexistent/py_test".to_string()],
+            ..Default::default()
+        };
+        let report = run_bazel_wrap_with(&cfg, &bazel_env, |_| {
+            Ok(BazelProcessOutput {
+                exit_code: 143,
+                termination_signal: Some(15),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert_eq!(report.termination_signal, Some(15));
+        assert_eq!(report.test_context.shard_index, Some(1));
+        assert_eq!(report.test_context.total_shards, Some(3));
+        assert_eq!(report.test_context.test_filter.as_deref(), Some("FooTest#bar"));
+        assert_eq!(report.test_context.test_run_number, Some(2));
+        assert_eq!(
+            report.testlogs_capsule_path,
+            Some(PathBuf::from(
+                "bazel-testlogs/external/ext_repo/pkg/sub/race_test/shard_2_of_3/test.outputs/rewind-bazel-capsule.json"
+            ))
+        );
+        assert!(report.testlogs_capsule_path_inferred);
+        assert!(report.testlogs_capsule_path_note.as_deref().unwrap().contains("outputs.zip"));
+        // Structured reproduce argv: target, runtime, seed, filter, env KEY placeholder only.
+        assert_eq!(&report.reproduce_argv[..3], ["bazel", "test", "@ext_repo//pkg/sub:race_test"]);
+        let run_under = &report.reproduce_argv[3];
+        assert!(run_under.starts_with("--run_under=rewind bazel-wrap --runtime python --seed 9"), "{run_under}");
+        assert!(run_under.contains("--rewindpy-path /opt/rewindpy"), "{run_under}");
+        assert!(run_under.contains("'API_TOKEN=<value of API_TOKEN>'"), "{run_under}");
+        assert!(report.reproduce_argv.contains(&"--test_filter=FooTest#bar".to_string()));
+        assert!(report.reproduce_note.as_deref().unwrap().contains("shard 2 of 3"));
+        // Python: honest about the missing activation path.
+        assert_eq!(report.instrumentation.scheduler_activation, "not_supported");
+        assert!(report.instrumentation.rewindpy_path_resolved);
+        // Fields reach the capsule and the serialized report; no secret anywhere.
+        let capsule = fs::read_to_string(report.capsule_path.as_ref().unwrap()).unwrap();
+        let parsed: BazelCapsuleV1 = serde_json::from_str(&capsule).unwrap();
+        assert_eq!(parsed.test_context, report.test_context);
+        assert_eq!(parsed.termination_signal, Some(15));
+        assert_eq!(parsed.reproduce_argv, report.reproduce_argv);
+        let json = serde_json::to_string(&report).unwrap();
+        for s in [&json, &capsule] {
+            assert!(!s.contains("SENTINEL"), "{s}");
+            assert!(s.contains("\"shardIndex\":") && s.contains("\"terminationSignal\":"));
+        }
+    }
+
+    #[test]
+    fn bazel_wrap_without_target_never_falls_back_to_all_targets_and_capsule_out_works() {
+        let dir = TempDir::new().unwrap();
+        let capsule_out = dir.path().join("out").join("capsule.json");
+        let cfg = BazelWrapConfig {
+            extra_jvm_args: vec!["-Dx=1".to_string()],
+            test_command: vec!["/nonexistent/native_test".to_string(), "--flag".to_string()],
+            ..Default::default()
+        };
+        let opts = BazelWrapOptions {
+            capsule_out: Some(capsule_out.clone()),
+            ..Default::default()
+        };
+        let report =
+            run_bazel_wrap_with_options(&cfg, &opts, &BazelTestEnv::default(), |_| {
+                Ok(BazelProcessOutput { exit_code: 2, ..Default::default() })
+            })
+            .unwrap();
+        assert!(!report.reproduce_command.contains("//..."));
+        assert_eq!(&report.reproduce_argv[..2], ["rewind", "bazel-wrap"]);
+        assert!(report.reproduce_argv.ends_with(&[
+            "--".to_string(),
+            "/nonexistent/native_test".to_string(),
+            "--flag".to_string()
+        ]));
+        assert!(report.reproduce_note.as_deref().unwrap().contains("TEST_TARGET not set"));
+        assert_eq!(report.capsule_path.as_deref(), Some(capsule_out.as_path()));
+        assert!(capsule_out.is_file());
+        assert!(report.testlogs_capsule_path.is_none() && !report.testlogs_capsule_path_inferred);
+        assert_eq!(report.instrumentation.scheduler_activation, "passthrough");
+        assert_eq!(report.cache_polluted, None);
+
+        // Passing run: a stale capsule of ours at --capsule-out is removed; nothing written.
+        let report =
+            run_bazel_wrap_with_options(&cfg, &opts, &BazelTestEnv::default(), |_| {
+                Ok(BazelProcessOutput::default())
+            })
+            .unwrap();
+        assert!(report.capsule_path.is_none() && !capsule_out.exists());
+        assert_eq!(report.cache_polluted, Some(false));
+    }
+
+    #[test]
+    fn bazel_wrap_cache_polluted_is_true_only_when_wrapper_wrote_outputs_on_pass() {
+        let dir = TempDir::new().unwrap();
+        let bazel_env = BazelTestEnv {
+            test_undeclared_outputs_dir: Some(dir.path().join("undecl")),
+            test_target: Some("//pkg:t".to_string()),
+            ..Default::default()
+        };
+        let cfg = BazelWrapConfig {
+            always_emit_report: true,
+            test_command: vec!["/nonexistent/native_test".to_string()],
+            ..Default::default()
+        };
+        let report = run_bazel_wrap_with(&cfg, &bazel_env, |_| Ok(BazelProcessOutput::default()))
+            .unwrap();
+        assert!(report.passed);
+        assert_eq!(report.cache_polluted, Some(true));
+        assert!(report.cache_polluted_reason.contains("TEST_UNDECLARED_OUTPUTS_DIR"));
+        assert_eq!(
+            report.testlogs_capsule_path,
+            derive_bazel_testlogs_capsule_path(Some("//pkg:t"))
+        );
+    }
+
+    #[test]
+    fn bazel_wrap_jvm_instrumentation_follows_agent_handshake() {
+        let (ok, _d1) = jvm_handshake_run(
+            Some(r#"{"schema":"rewind-session-report/v1","sessionsStarted":2,"sessionsEnded":2}"#),
+            0,
+        );
+        assert_eq!(ok.instrumentation.scheduler_activation, "confirmed");
+        assert!(ok.instrumentation.agent_jar_resolved);
+        let (zero, _d2) = jvm_handshake_run(Some(r#"{"sessionsStarted":0}"#), 0);
+        assert_eq!(zero.instrumentation.scheduler_activation, "zero_sessions");
+        let (none, _d3) = jvm_handshake_run(None, 1);
+        assert_eq!(none.instrumentation.scheduler_activation, "requested_unconfirmed");
+        let (partial, _d4) =
+            jvm_handshake_run(Some(r#"{"sessionsStarted":1,"unmanagedTestStarts":2}"#), 1);
+        assert_eq!(partial.instrumentation.scheduler_activation, "partial");
+    }
+
+    #[test]
+    fn bazel_wrap_testlogs_path_label_forms() {
+        let p = |t: &str, i, n| {
+            derive_bazel_testlogs_capsule_path_for(Some(t), i, n)
+                .map(|p| p.display().to_string())
+        };
+        let tail = "test.outputs/rewind-bazel-capsule.json";
+        assert_eq!(p("//a/b:t", None, None).unwrap(), format!("bazel-testlogs/a/b/t/{tail}"));
+        assert_eq!(p("@//a:t", None, None).unwrap(), format!("bazel-testlogs/a/t/{tail}"));
+        assert_eq!(p("@@//a:t", None, None).unwrap(), format!("bazel-testlogs/a/t/{tail}"));
+        assert_eq!(
+            p("@@rules_x+//a:t", Some(0), Some(2)).unwrap(),
+            format!("bazel-testlogs/external/rules_x+/a/t/shard_1_of_2/{tail}")
+        );
+        assert_eq!(p("//a/t", None, None).unwrap(), format!("bazel-testlogs/a/t/t/{tail}"));
+        assert_eq!(p("//a:t", Some(0), Some(1)).unwrap(), format!("bazel-testlogs/a/t/{tail}"));
+        assert_eq!(p("no-label", None, None), None);
     }
 }
