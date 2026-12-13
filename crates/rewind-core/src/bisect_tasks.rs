@@ -3,9 +3,10 @@ use crate::build_snapshot::{
     AcceleratedEvalRequest, BuildPrefixSnapshotCache, BuildSnapshotStats,
 };
 use crate::gradle::{
-    apply_snapshot_command_spec, build_error_excerpt, discover_targeted_overlap_pairs,
-    hash_output_files, resolve_jdk_env_for_snapshot, resolve_gradlew, run_gradle_check_build,
-    GradleCheckBuildParams,
+    apply_snapshot_command_spec, auto_rewind_init_script_with, build_error_excerpt,
+    discover_targeted_overlap_pairs, hash_output_files, parse_task_order_text,
+    resolve_jdk_env_for_snapshot,
+    resolve_gradlew, run_gradle_check_build, GradleCheckBuildParams, InitScriptLookupRoots,
 };
 use crate::jdk_toolchain::default_toolchains_root;
 use crate::runner::env_is_truthy;
@@ -1039,6 +1040,37 @@ pub fn execute_gradle_with_task_control_options(
     swap_pair: Option<(&str, &str)>,
     opts: TaskControlOptions,
 ) -> Result<TaskOrderEval> {
+    execute_gradle_with_task_control_roots(
+        project_dir,
+        gradlew,
+        tasks,
+        gradle_args,
+        output_files,
+        explicit_order,
+        task_order_seed,
+        swap_pair,
+        opts,
+        &InitScriptLookupRoots::from_env(),
+    )
+}
+
+/// [`execute_gradle_with_task_control_options`] with explicit init-script lookup roots.
+#[allow(clippy::too_many_arguments)]
+fn execute_gradle_with_task_control_roots(
+    project_dir: &Path,
+    gradlew: &Path,
+    tasks: &[String],
+    gradle_args: &[String],
+    output_files: &[String],
+    explicit_order: Option<&[String]>,
+    task_order_seed: Option<u64>,
+    swap_pair: Option<(&str, &str)>,
+    opts: TaskControlOptions,
+    roots: &InitScriptLookupRoots,
+) -> Result<TaskOrderEval> {
+    // Same plugin provisioning as check-build: a real Gradle project that does not apply
+    // dev.rewind.jvm gets the rewind init script, or -Prewind.taskOrder would be ignored.
+    let injected_init = auto_rewind_init_script_with(project_dir, gradle_args, roots);
     let explicit_non_empty = explicit_order.filter(|o| !o.is_empty());
     let effective_order = explicit_non_empty.unwrap_or(tasks);
     let _order_guard = if !effective_order.is_empty() {
@@ -1062,10 +1094,19 @@ pub fn execute_gradle_with_task_control_options(
         && (opts.configuration_cache == Some(true)
             || gradle_args.iter().any(|a| a == "--configuration-cache")
             || (opts.configuration_cache.is_none() && is_real_gradle_project));
+    // On a real Gradle project the executed order is read back afterwards; drop the previous
+    // run's record first so it cannot stand in for this one.
+    let verify_order = explicit_non_empty.filter(|_| is_real_gradle_project && swap_pair.is_none());
+    if verify_order.is_some() {
+        let _ = fs::remove_file(project_dir.join(TASK_ORDER_REPORT_REL));
+    }
 
     let run_once = |cc_mode: bool, no_daemon_flag: bool, force_no_cc: bool| -> Result<std::process::Output> {
         let mut cmd = Command::new(gradlew);
         cmd.current_dir(project_dir);
+        if let Some(script) = &injected_init {
+            cmd.arg("-I").arg(script);
+        }
         if cc_mode {
             let order = explicit_non_empty.unwrap_or(tasks);
             let mut sorted_tasks = order.to_vec();
@@ -1146,6 +1187,9 @@ pub fn execute_gradle_with_task_control_options(
     }
 
     let passed = output.status.success();
+    if let Some(order) = verify_order {
+        verify_executed_task_order(project_dir, order, passed)?;
+    }
     let output_hashes = hash_output_files(project_dir, output_files)?;
     let excerpt = if !passed {
         build_error_excerpt(&output.stdout, &output.stderr)
@@ -1158,6 +1202,85 @@ pub fn execute_gradle_with_task_control_options(
         output_hashes,
         excerpt,
     })
+}
+
+/// `build/reports/rewind/task-order.txt`, written by the rewind plugin for every ordered run.
+const TASK_ORDER_REPORT_REL: &str = "build/reports/rewind/task-order.txt";
+
+/// An explicit-order run executed the requested tasks in another order: its pass/fail result says
+/// nothing about the requested order (inconclusive, never evidence for or against it).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrderNotEnforced {
+    pub requested: Vec<String>,
+    pub executed: Vec<String>,
+    pub passed: bool,
+}
+
+impl std::fmt::Display for OrderNotEnforced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "order_not_enforced: requested task order {} but Gradle executed {} (build/reports/rewind/task-order.txt; build {}). The result says nothing about the requested order, so it is inconclusive. Re-run with `--gradle-arg=--no-configuration-cache` or check the rewind plugin's order gate.",
+            self.requested.join(" "),
+            self.executed.join(" "),
+            if self.passed { "passed" } else { "failed" }
+        )
+    }
+}
+
+impl std::error::Error for OrderNotEnforced {}
+
+/// An explicit-order run on a real Gradle project wrote no `task-order.txt`: the rewind plugin was
+/// not active, so the requested order was neither enforced nor observed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrderNotVerified {
+    pub requested: Vec<String>,
+    pub passed: bool,
+}
+
+impl std::fmt::Display for OrderNotVerified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "not_verified: the run of task order {} (build {}) wrote no build/reports/rewind/task-order.txt, so the dev.rewind.jvm plugin was not active and the order was neither enforced nor observed. Apply the plugin, or pass `--gradle-arg=-I --gradle-arg=<rewind-init.gradle.kts>` (see `rewind install-gradle`).",
+            self.requested.join(" "),
+            if self.passed { "passed" } else { "failed" }
+        )
+    }
+}
+
+impl std::error::Error for OrderNotVerified {}
+
+/// Compare the executed order (`task-order.txt`) with `requested`, both restricted to the
+/// requested tasks that actually ran (a failed build stops early).
+fn verify_executed_task_order(project_dir: &Path, requested: &[String], passed: bool) -> Result<()> {
+    let Ok(raw) = fs::read_to_string(project_dir.join(TASK_ORDER_REPORT_REL)) else {
+        return Err(OrderNotVerified {
+            requested: requested.to_vec(),
+            passed,
+        }
+        .into());
+    };
+    let requested_set: BTreeSet<&str> = requested.iter().map(String::as_str).collect();
+    let executed: Vec<String> = parse_task_order_text(&raw)
+        .into_iter()
+        .filter(|t| requested_set.contains(t.as_str()))
+        .collect();
+    let executed_set: BTreeSet<&str> = executed.iter().map(String::as_str).collect();
+    let expected: Vec<&String> = requested
+        .iter()
+        .filter(|t| executed_set.contains(t.as_str()))
+        .collect();
+    if executed.iter().eq(expected.iter().copied()) {
+        Ok(())
+    } else {
+        Err(OrderNotEnforced {
+            requested: requested.to_vec(),
+            executed,
+            passed,
+        }
+        .into())
+    }
 }
 
 /// Execute Gradle with either an explicit `-Prewind.taskOrder=...` or a seed-based
@@ -1231,6 +1354,13 @@ pub fn execute_gradle_task_order_with_snapshot_control(
         Vec::new()
     };
 
+    // Host path: not injected for runs that execute inside a CRIU/VM backend.
+    let injected_init = if matches!(cfg.snapshot.mode, SnapshotMode::Criu | SnapshotMode::Vm) {
+        None
+    } else {
+        auto_rewind_init_script_with(project_dir, &cfg.gradle_args, &InitScriptLookupRoots::from_env())
+    };
+
     let run_once = |no_daemon_flag: bool| -> Result<std::process::Output> {
         if reset_clean_before_run {
             let build_dir = project_dir.join("build");
@@ -1241,7 +1371,12 @@ pub fn execute_gradle_task_order_with_snapshot_control(
             }
         }
 
-        let mut args = tasks_to_run.to_vec();
+        let mut args = Vec::new();
+        if let Some(script) = &injected_init {
+            args.push("-I".to_string());
+            args.push(script.display().to_string());
+        }
+        args.extend(tasks_to_run.iter().cloned());
         if !tasks_to_run.is_empty() {
             args.push(format!("-Prewind.taskOrder={}", tasks_to_run.join(",")));
         }
@@ -1296,6 +1431,13 @@ pub fn execute_gradle_task_order_with_snapshot_control(
         })
     };
 
+    let verify_order = !tasks_to_run.is_empty()
+        && is_real_gradle_project_dir(project_dir)
+        && !matches!(cfg.snapshot.mode, SnapshotMode::Criu | SnapshotMode::Vm);
+    if verify_order {
+        let _ = fs::remove_file(project_dir.join(TASK_ORDER_REPORT_REL));
+    }
+
     let mut output = run_once(use_no_daemon)?;
     if !output.status.success()
         && !use_no_daemon
@@ -1305,6 +1447,9 @@ pub fn execute_gradle_task_order_with_snapshot_control(
     }
 
     let passed = output.status.success();
+    if verify_order {
+        verify_executed_task_order(project_dir, tasks_to_run, passed)?;
+    }
     let output_hashes = hash_output_files(project_dir, &cfg.output_files)?;
     let excerpt = if !passed {
         build_error_excerpt(&output.stdout, &output.stderr)
@@ -2569,6 +2714,8 @@ if [ ! -f .rewind/active-task-order.bin ]; then
   exit 1
 fi
 cp .rewind/active-task-order.bin captured-order.bin
+mkdir -p build/reports/rewind
+printf ':z:task\tSUCCESS\n:a:task\tSUCCESS\n:m:task\tSUCCESS\n' > build/reports/rewind/task-order.txt
 exit 0
 "#;
         fs::write(&gradlew, script).unwrap();
@@ -2606,6 +2753,123 @@ exit 0
         assert!(logged.contains("-Prewind.taskOrderControl=true"), "expected taskOrderControl: {logged}");
         assert!(logged.contains("-Prewind.taskOrderSeed=77"), "expected taskOrderSeed=77: {logged}");
         assert!(!logged.contains("-Prewind.taskOrder="), "CC mode must not pass -Prewind.taskOrder=: {logged}");
-        assert!(!logged.contains("--no-daemon"), "warm daemon default must omit --no-daemon: {logged}");
+        assert!(!logged.contains("--no-daemon"), "warm daemon default must omit --no-daemon: {logged}");    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_order_runs_inject_rewind_init_script_only_into_gradle_projects() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let home = dir.path().join("rh");
+        fs::create_dir_all(home.join("gradle")).unwrap();
+        fs::create_dir_all(home.join("lib")).unwrap();
+        let script_path = home.join("gradle/rewind-init.gradle.kts");
+        fs::write(&script_path, "// rewind init").unwrap();
+        fs::write(home.join("lib/rewind-gradle-plugin.jar"), b"PK").unwrap();
+        let script_path = fs::canonicalize(&script_path).unwrap();
+        let roots = InitScriptLookupRoots {
+            rewind_home: Some(home),
+            ..Default::default()
+        };
+
+        let gradlew = proj.join("gradlew");
+        // Records the requested order as executed, unless `forced-order` says otherwise or
+        // `no-plugin` exists (then no task-order.txt is written).
+        fs::write(
+            &gradlew,
+            r#"#!/bin/sh
+echo "$*" >> args.log
+order=""
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrder=*) order="${arg#-Prewind.taskOrder=}" ;;
+  esac
+done
+[ -f forced-order ] && order=$(cat forced-order)
+if [ ! -f no-plugin ]; then
+  mkdir -p build/reports/rewind
+  printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let order = s(&[":a", ":b"]);
+        let opts = TaskControlOptions {
+            configuration_cache: Some(false),
+            ..Default::default()
+        };
+        let run = |gradle_args: &[String]| -> Vec<String> {
+            let _ = fs::remove_file(proj.join("args.log"));
+            let eval = execute_gradle_with_task_control_roots(
+                &proj, &gradlew, &order, gradle_args, &[], Some(&order), None, None, opts, &roots,
+            )
+            .unwrap();
+            assert!(eval.passed);
+            fs::read_to_string(proj.join("args.log"))
+                .unwrap()
+                .split_whitespace()
+                .map(str::to_string)
+                .collect()
+        };
+        let count_i = |argv: &[String]| argv.iter().filter(|a| *a == "-I").count();
+
+        // Not a Gradle project: nothing injected.
+        let argv = run(&[]);
+        assert_eq!(count_i(&argv), 0, "{argv:?}");
+        assert!(argv.contains(&"-Prewind.taskOrder=:a,:b".to_string()));
+
+        // Real Gradle project without dev.rewind.jvm: the resolved init script is injected.
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        let argv = run(&[]);
+        assert_eq!(count_i(&argv), 1, "{argv:?}");
+        let i = argv.iter().position(|a| a == "-I").unwrap();
+        assert_eq!(argv[i + 1], script_path.display().to_string());
+
+        // The user's own rewind-init script wins.
+        let user = vec!["-I".to_string(), "/opt/x/rewind-init.gradle.kts".to_string()];
+        let argv = run(&user);
+        assert_eq!(count_i(&argv), 1, "{argv:?}");
+        assert!(argv.contains(&"/opt/x/rewind-init.gradle.kts".to_string()));
+        assert!(argv.contains(&"-Prewind.cleanStaleOutputs=true".to_string()));
+
+        // Gradle ran the requested tasks in another order: inconclusive, never a pass/fail result.
+        let run_err = || {
+            execute_gradle_with_task_control_roots(
+                &proj, &gradlew, &order, &[], &[], Some(&order), None, None, opts, &roots,
+            )
+            .unwrap_err()
+        };
+        fs::write(proj.join("forced-order"), ":x,:b,:a").unwrap();
+        let err = run_err();
+        let not_enforced = err.downcast_ref::<OrderNotEnforced>().expect("order_not_enforced");
+        assert_eq!(not_enforced.requested, order);
+        assert_eq!(not_enforced.executed, s(&[":b", ":a"]));
+        assert!(err.to_string().starts_with("order_not_enforced:"), "{err}");
+        assert!(err.to_string().contains(":a :b") && err.to_string().contains(":b :a"));
+        // A run that stopped after the first requested task (e.g. it failed there) is still in order.
+        fs::write(proj.join("forced-order"), ":a").unwrap();
+        assert!(run(&[]).contains(&"-Prewind.taskOrder=:a,:b".to_string()));
+        fs::remove_file(proj.join("forced-order")).unwrap();
+
+        // No task-order.txt on a real Gradle project: not verified.
+        fs::write(proj.join("no-plugin"), "").unwrap();
+        fs::remove_dir_all(proj.join("build")).unwrap();
+        let err = run_err();
+        assert!(err.downcast_ref::<OrderNotVerified>().is_some(), "{err}");
+        assert!(err.to_string().starts_with("not_verified:"), "{err}");
+        fs::remove_file(proj.join("no-plugin")).unwrap();
+
+        // The build applies the plugin itself.
+        fs::write(proj.join("build.gradle.kts"), "plugins { id(\"dev.rewind.jvm\") }\n").unwrap();
+        assert_eq!(count_i(&run(&[])), 0);
     }
 }

@@ -651,6 +651,25 @@ fn decide_plugin_provision(
     Ok(PluginProvision::NotFound(searched))
 }
 
+/// Init script to add with `-I` to a run that sets the task order itself (prove-build,
+/// bisect-tasks): the check-build decision with default options. `None` when the build applies
+/// `dev.rewind.jvm`, the user already passes a rewind-init script, `project_dir` is not a Gradle
+/// project, or no script with its plugin jar is found.
+pub(crate) fn auto_rewind_init_script_with(
+    project_dir: &Path,
+    gradle_args: &[String],
+    roots: &InitScriptLookupRoots,
+) -> Option<PathBuf> {
+    let params = GradleCheckBuildParams {
+        gradle_args: gradle_args.to_vec(),
+        ..Default::default()
+    };
+    match decide_plugin_provision(project_dir, &params, &CheckBuildOptions::default(), roots) {
+        Ok(PluginProvision::Injected(p)) => Some(p),
+        _ => None,
+    }
+}
+
 /// Gradle args without `-Prewind.*` properties (for the control run).
 fn strip_rewind_gradle_args(gradle_args: &[String]) -> Vec<String> {
     gradle_args
