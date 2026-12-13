@@ -16,8 +16,9 @@ use walkdir::WalkDir;
 
 use super::{RiskVector, TestRiskProfile};
 use crate::classfile::parser::{
-    parse_class, ClassView, Operand, ACC_ABSTRACT, ACC_ANNOTATION, ACC_FINAL, ACC_INTERFACE,
-    ACC_PUBLIC, ACC_STATIC, ACC_SYNCHRONIZED, ACC_SYNTHETIC,
+    descriptor_param_count, descriptor_return_type, parse_class, parse_descriptor_param_types,
+    ClassView, CodeView, Instruction, Operand, ACC_ABSTRACT, ACC_ANNOTATION, ACC_FINAL,
+    ACC_INTERFACE, ACC_PUBLIC, ACC_STATIC, ACC_SYNCHRONIZED, ACC_SYNTHETIC,
 };
 
 /// Constant-pool reachability depth used for risk profiling.
@@ -93,6 +94,8 @@ struct ClassFacts {
     risk: RiskVector,
     static_written_keys: BTreeSet<String>,
     static_read_keys: BTreeSet<String>,
+    file_written_paths: BTreeSet<String>,
+    file_read_paths: BTreeSet<String>,
     refs: BTreeSet<String>,
     super_class: Option<String>,
 }
@@ -117,42 +120,114 @@ pub struct ClassIndex {
 fn internal_name_from_path(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let s = rel.to_string_lossy().replace('\\', "/");
-    s.strip_suffix(".class").map(str::to_string)
+    match s.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("class") => Some(stem.to_string()),
+        _ => None,
+    }
 }
 
 impl ClassIndex {
+    fn insert_dir(&mut self, root: &Path) -> Result<()> {
+        if !root.is_dir() {
+            return Ok(());
+        }
+        for entry in WalkDir::new(root).follow_links(true).sort_by_file_name() {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let path = entry.path();
+            if !entry.file_type().is_file()
+                || !path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("class"))
+            {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.eq_ignore_ascii_case("module-info.class")
+                || name.eq_ignore_ascii_case("package-info.class")
+            {
+                continue;
+            }
+            // Skip multi-release overlays; the base version is what Java 8+ loads first.
+            if path.components().any(|c| c.as_os_str() == "versions")
+                && path.to_string_lossy().contains("META-INF")
+            {
+                continue;
+            }
+            let bytes =
+                fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+            let fallback = internal_name_from_path(root, path).unwrap_or_default();
+            self.insert_bytes(&fallback, bytes);
+        }
+        Ok(())
+    }
+
     /// Walks every directory in `roots` (non-directories are ignored) for `.class` files.
     pub fn from_dirs(roots: &[PathBuf]) -> Result<Self> {
         let mut idx = ClassIndex::default();
         for root in roots {
-            if !root.is_dir() {
-                continue;
-            }
-            for entry in WalkDir::new(root).follow_links(true).sort_by_file_name() {
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                let path = entry.path();
-                if !entry.file_type().is_file()
-                    || path.extension().and_then(|e| e.to_str()) != Some("class")
-                {
-                    continue;
+            idx.insert_dir(root)?;
+        }
+        Ok(idx)
+    }
+
+    /// Reads a `.jar`/`.zip` archive and indexes all class files inside it.
+    pub fn insert_jar(&mut self, jar_path: &Path) -> Result<usize> {
+        let bytes = fs::read(jar_path)
+            .with_context(|| format!("failed to read JAR {}", jar_path.display()))?;
+        let label = jar_path.to_string_lossy();
+        let (classes, _) =
+            crate::classfile::zip_scan::scan_jar_class_entries(&bytes, &label, None)?;
+        let count = classes.len();
+        for entry in classes {
+            self.insert_bytes(&entry.internal_name, entry.bytes);
+        }
+        Ok(count)
+    }
+
+    /// Indexes `.class` files across directories, `.jar`/`.zip` archives, and loose `.class` files.
+    /// Corrupt archives are recorded in `unparseable` so they never abort classpath indexing.
+    pub fn from_classpath(entries: &[PathBuf]) -> Result<Self> {
+        let mut idx = ClassIndex::default();
+        for entry in entries {
+            if entry.is_dir() {
+                idx.insert_dir(entry)?;
+            } else if entry.is_file() {
+                let ext = entry
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                match ext.as_deref() {
+                    Some("jar") | Some("zip") => {
+                        if let Err(e) = idx.insert_jar(entry) {
+                            idx.unparseable
+                                .insert(entry.to_string_lossy().into_owned(), format!("{e:#}"));
+                        }
+                    }
+                    Some("class") => {
+                        let name = entry
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        if name.eq_ignore_ascii_case("module-info.class")
+                            || name.eq_ignore_ascii_case("package-info.class")
+                        {
+                            continue;
+                        }
+                        let bytes = fs::read(entry)
+                            .with_context(|| format!("failed to read {}", entry.display()))?;
+                        let fallback = entry
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        idx.insert_bytes(&fallback, bytes);
+                    }
+                    _ => {}
                 }
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if name == "module-info.class" || name == "package-info.class" {
-                    continue;
-                }
-                // Skip multi-release overlays; the base version is what Java 8+ loads first.
-                if path.components().any(|c| c.as_os_str() == "versions")
-                    && path.to_string_lossy().contains("META-INF")
-                {
-                    continue;
-                }
-                let bytes = fs::read(path)
-                    .with_context(|| format!("failed to read {}", path.display()))?;
-                let fallback = internal_name_from_path(root, path).unwrap_or_default();
-                idx.insert_bytes(&fallback, bytes);
             }
         }
         Ok(idx)
@@ -345,9 +420,15 @@ fn classify_member(risk: &mut RiskVector, opcode: u8, owner: &str, name: &str, d
         || owner.starts_with("java/nio/file/")
         || owner.starts_with("java/io/File")
         || owner.starts_with("java/nio/channels/")
+        || (owner == "java/io/PrintWriter"
+            && name == "<init>"
+            && (desc.starts_with("(Ljava/lang/String;") || desc.starts_with("(Ljava/io/File;")))
     {
         risk.io_net_db += 1;
         let writes = matches!(owner, "java/io/FileOutputStream" | "java/io/FileWriter")
+            || (owner == "java/io/PrintWriter"
+                && name == "<init>"
+                && (desc.starts_with("(Ljava/lang/String;") || desc.starts_with("(Ljava/io/File;")))
             || (owner == "java/nio/file/Files"
                 && (name.starts_with("write")
                     || name.starts_with("newOutputStream")
@@ -365,12 +446,528 @@ fn classify_member(risk: &mut RiskVector, opcode: u8, owner: &str, name: &str, d
                     || name.starts_with("newBufferedReader")
                     || name == "lines"
                     || name == "exists"
-                    || name == "list"));
+                    || name == "size"
+                    || name == "list"))
+            || (owner == "java/io/File"
+                && matches!(name, "exists" | "length" | "list" | "listFiles"));
         if writes {
             risk.file_writes += 1;
         }
         if reads {
             risk.file_reads += 1;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TrackedVal {
+    StringLit(String),
+    PathLit(String),
+    NewRef(usize),
+    StringArray(usize),
+    Other,
+}
+
+impl TrackedVal {
+    fn as_literal(&self) -> Option<&str> {
+        match self {
+            TrackedVal::StringLit(s) | TrackedVal::PathLit(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+}
+
+fn looks_like_path_literal(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty() && trimmed.len() <= 512 && !trimmed.chars().any(|c| c.is_control())
+}
+
+fn record_path(set: &mut BTreeSet<String>, val: Option<&str>) {
+    if let Some(s) = val {
+        if looks_like_path_literal(s) {
+            set.insert(s.to_string());
+        }
+    }
+}
+
+fn join_path_parts(base: &str, child: &str) -> String {
+    if child.is_empty() {
+        return base.to_string();
+    }
+    if base.is_empty() {
+        return child.to_string();
+    }
+    let b = base.trim_end_matches(['/', '\\']);
+    let c = child.trim_start_matches(['/', '\\']);
+    format!("{b}/{c}")
+}
+
+fn pop_or_underflow(stack: &mut Vec<TrackedVal>, underflow: &mut bool) -> TrackedVal {
+    match stack.pop() {
+        Some(v) => v,
+        None => {
+            *underflow = true;
+            TrackedVal::Other
+        }
+    }
+}
+
+fn analyze_file_paths_in_method(
+    cv: &ClassView<'_>,
+    code: &CodeView<'_>,
+    instrs: &[Instruction],
+    facts: &mut ClassFacts,
+) {
+    let mut branch_targets = BTreeSet::new();
+    let mut handler_targets = BTreeSet::new();
+    for h in &code.exception_table {
+        let pc = u32::from(h.handler_pc);
+        branch_targets.insert(pc);
+        handler_targets.insert(pc);
+    }
+    for ins in instrs {
+        match &ins.operand {
+            Operand::Branch(off) => {
+                if let Ok(target) = u32::try_from(i64::from(ins.bci) + i64::from(*off)) {
+                    branch_targets.insert(target);
+                }
+            }
+            Operand::TableSwitch {
+                default_offset,
+                offsets,
+                ..
+            } => {
+                if let Ok(t) = u32::try_from(i64::from(ins.bci) + i64::from(*default_offset)) {
+                    branch_targets.insert(t);
+                }
+                for off in offsets {
+                    if let Ok(t) = u32::try_from(i64::from(ins.bci) + i64::from(*off)) {
+                        branch_targets.insert(t);
+                    }
+                }
+            }
+            Operand::LookupSwitch {
+                default_offset,
+                pairs,
+            } => {
+                if let Ok(t) = u32::try_from(i64::from(ins.bci) + i64::from(*default_offset)) {
+                    branch_targets.insert(t);
+                }
+                for (_, off) in pairs {
+                    if let Ok(t) = u32::try_from(i64::from(ins.bci) + i64::from(*off)) {
+                        branch_targets.insert(t);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut stack: Vec<TrackedVal> = Vec::new();
+    let mut locals: Vec<TrackedVal> = vec![TrackedVal::Other; usize::from(code.max_locals).max(8)];
+    let mut arrays: Vec<Vec<String>> = Vec::new();
+    let mut next_alloc_id = 1usize;
+    let mut recent_literal: Option<String> = None;
+
+    for ins in instrs {
+        if branch_targets.contains(&ins.bci) {
+            stack.clear();
+            recent_literal = None;
+            if handler_targets.contains(&ins.bci) {
+                stack.push(TrackedVal::Other);
+            }
+        }
+
+        let cp_idx = match ins.operand {
+            Operand::CpIndex(ix) => Some(ix),
+            Operand::InvokeInterface { cp_index, .. } => Some(cp_index),
+            _ => None,
+        };
+
+        match ins.opcode {
+            0x00 | 0x84 => {} // nop, iinc
+            0x01..=0x11 | 0x14 => {
+                stack.push(TrackedVal::Other);
+            }
+            0x12 | 0x13 => {
+                if let Some(s) = cp_idx.and_then(|ix| cv.cp.string_const(ix).ok()) {
+                    let s = s.into_owned();
+                    if looks_like_path_literal(&s) {
+                        recent_literal = Some(s.clone());
+                    }
+                    stack.push(TrackedVal::StringLit(s));
+                } else {
+                    stack.push(TrackedVal::Other);
+                }
+            }
+            0x15..=0x18 | 0x1a..=0x29 => {
+                stack.push(TrackedVal::Other);
+            }
+            0x19 => {
+                let idx = match ins.operand {
+                    Operand::Local(ix) => ix as usize,
+                    _ => 0,
+                };
+                stack.push(locals.get(idx).cloned().unwrap_or(TrackedVal::Other));
+            }
+            0x2a..=0x2d => {
+                let idx = usize::from(ins.opcode - 0x2a);
+                stack.push(locals.get(idx).cloned().unwrap_or(TrackedVal::Other));
+            }
+            0x2e..=0x35 => {
+                let _ = stack.pop();
+                let _ = stack.pop();
+                stack.push(TrackedVal::Other);
+            }
+            0x36..=0x39 | 0x3b..=0x4a => {
+                let _ = stack.pop();
+            }
+            0x3a => {
+                let idx = match ins.operand {
+                    Operand::Local(ix) => ix as usize,
+                    _ => 0,
+                };
+                let val = stack.pop().unwrap_or(TrackedVal::Other);
+                if idx >= locals.len() && idx < 4096 {
+                    locals.resize(idx + 1, TrackedVal::Other);
+                }
+                if idx < locals.len() {
+                    locals[idx] = val;
+                }
+            }
+            0x4b..=0x4e => {
+                let idx = usize::from(ins.opcode - 0x4b);
+                let val = stack.pop().unwrap_or(TrackedVal::Other);
+                if idx >= locals.len() {
+                    locals.resize(idx + 1, TrackedVal::Other);
+                }
+                locals[idx] = val;
+            }
+            0x53 => {
+                // aastore: arrayref, index, value
+                let val = stack.pop().unwrap_or(TrackedVal::Other);
+                let _idx = stack.pop();
+                let arr = stack.pop().unwrap_or(TrackedVal::Other);
+                if let TrackedVal::StringArray(arr_id) = arr {
+                    if let Some(s) = val.as_literal() {
+                        if let Some(items) = arrays.get_mut(arr_id) {
+                            if items.len() < 32 {
+                                items.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            0x4f..=0x52 | 0x54..=0x56 => {
+                for _ in 0..3 {
+                    let _ = stack.pop();
+                }
+            }
+            0x57 | 0x58 => {
+                let _ = stack.pop();
+            }
+            0x59 => {
+                if let Some(top) = stack.last().cloned() {
+                    stack.push(top);
+                }
+            }
+            0x5a => {
+                if stack.len() >= 2 {
+                    let b = stack.pop().unwrap();
+                    let a = stack.pop().unwrap();
+                    stack.push(b.clone());
+                    stack.push(a);
+                    stack.push(b);
+                }
+            }
+            0x5b => {
+                if stack.len() >= 3 {
+                    let c = stack.pop().unwrap();
+                    let b = stack.pop().unwrap();
+                    let a = stack.pop().unwrap();
+                    stack.push(c.clone());
+                    stack.push(a);
+                    stack.push(b);
+                    stack.push(c);
+                }
+            }
+            0x5c => {
+                if let Some(top) = stack.last().cloned() {
+                    stack.push(top);
+                }
+            }
+            0x5f => {
+                let n = stack.len();
+                if n >= 2 {
+                    stack.swap(n - 1, n - 2);
+                }
+            }
+            0x74..=0x77 | 0x85..=0x93 => {
+                let _ = stack.pop();
+                stack.push(TrackedVal::Other);
+            }
+            0x60..=0x73 | 0x78..=0x83 | 0x94..=0x98 => {
+                let _ = stack.pop();
+                let _ = stack.pop();
+                stack.push(TrackedVal::Other);
+            }
+            0x99..=0x9e | 0xc2 | 0xc3 | 0xc6 | 0xc7 => {
+                let _ = stack.pop();
+            }
+            0x9f..=0xa6 => {
+                let _ = stack.pop();
+                let _ = stack.pop();
+            }
+            0xa7 | 0xa9 | 0xac..=0xb1 | 0xbf | 0xc8 | 0xc9 => {
+                stack.clear();
+                recent_literal = None;
+            }
+            0xaa | 0xab => {
+                stack.clear();
+                recent_literal = None;
+            }
+            0xb2 => {
+                stack.push(TrackedVal::Other);
+            }
+            0xb3 => {
+                let _ = stack.pop();
+            }
+            0xb4 => {
+                let _ = stack.pop();
+                stack.push(TrackedVal::Other);
+            }
+            0xb5 => {
+                let _ = stack.pop();
+                let _ = stack.pop();
+            }
+            0xb6..=0xb9 => {
+                let Some(mr) = cp_idx.and_then(|ix| cv.cp.member_ref(ix).ok()) else {
+                    stack.clear();
+                    continue;
+                };
+                let is_static = ins.opcode == 0xb8;
+                let param_count = descriptor_param_count(&mr.descriptor);
+                let mut underflow = false;
+                let mut args = vec![TrackedVal::Other; param_count];
+                for slot in args.iter_mut().rev() {
+                    *slot = pop_or_underflow(&mut stack, &mut underflow);
+                }
+                let receiver = if is_static {
+                    None
+                } else {
+                    Some(pop_or_underflow(&mut stack, &mut underflow))
+                };
+
+                let fallback_lit = || {
+                    if underflow {
+                        recent_literal.as_deref()
+                    } else {
+                        None
+                    }
+                };
+
+                let mut ret_val = TrackedVal::Other;
+                let owner = mr.owner.as_ref();
+                let name = mr.name.as_ref();
+                let desc = mr.descriptor.as_ref();
+
+                // 1. Path / File construction & propagation
+                if owner == "java/io/File" && name == "<init>" {
+                    let built = match args.len() {
+                        1 => args[0]
+                            .as_literal()
+                            .or_else(fallback_lit)
+                            .map(str::to_string),
+                        2 => match (args[0].as_literal(), args[1].as_literal()) {
+                            (Some(parent), Some(child)) => Some(join_path_parts(parent, child)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let (Some(path_str), Some(TrackedVal::NewRef(id))) = (built, receiver.as_ref())
+                    {
+                        for v in stack.iter_mut().chain(locals.iter_mut()) {
+                            if *v == TrackedVal::NewRef(*id) {
+                                *v = TrackedVal::PathLit(path_str.clone());
+                            }
+                        }
+                    }
+                } else if (owner == "java/nio/file/Paths" && name == "get")
+                    || (owner == "java/nio/file/Path" && name == "of")
+                {
+                    if let Some(first) = args.first().and_then(|v| v.as_literal()).or_else(fallback_lit)
+                    {
+                        let mut full = first.to_string();
+                        if let Some(TrackedVal::StringArray(arr_id)) = args.get(1) {
+                            if let Some(more) = arrays.get(*arr_id) {
+                                for part in more {
+                                    full = join_path_parts(&full, part);
+                                }
+                            }
+                        }
+                        ret_val = TrackedVal::PathLit(full);
+                    }
+                } else if (owner == "java/io/File" && name == "toPath")
+                    || (owner == "java/nio/file/Path" && name == "toFile")
+                {
+                    if let Some(p) = receiver.as_ref().and_then(|r| r.as_literal()) {
+                        ret_val = TrackedVal::PathLit(p.to_string());
+                    }
+                } else if owner == "java/nio/file/Path" && name == "resolve" {
+                    if let (Some(base), Some(child)) = (
+                        receiver.as_ref().and_then(|r| r.as_literal()),
+                        args.first().and_then(|a| a.as_literal()),
+                    ) {
+                        ret_val = TrackedVal::PathLit(join_path_parts(base, child));
+                    }
+                }
+
+                // 2. Write APIs
+                if (matches!(owner, "java/io/FileOutputStream" | "java/io/FileWriter")
+                    && name == "<init>")
+                    || (owner == "java/io/PrintWriter"
+                        && name == "<init>"
+                        && (desc.starts_with("(Ljava/lang/String;")
+                            || desc.starts_with("(Ljava/io/File;")))
+                {
+                    let p = args.first().and_then(|a| a.as_literal()).or_else(fallback_lit);
+                    record_path(&mut facts.file_written_paths, p);
+                } else if owner == "java/nio/file/Files" {
+                    if matches!(
+                        name,
+                        "write"
+                            | "writeString"
+                            | "newOutputStream"
+                            | "newBufferedWriter"
+                            | "createFile"
+                            | "createDirectories"
+                            | "createDirectory"
+                            | "delete"
+                            | "deleteIfExists"
+                    ) {
+                        let p = args.first().and_then(|a| a.as_literal()).or_else(fallback_lit);
+                        record_path(&mut facts.file_written_paths, p);
+                    } else if name == "move" {
+                        let src = args.first().and_then(|a| a.as_literal());
+                        let dst = args.get(1).and_then(|a| a.as_literal());
+                        record_path(&mut facts.file_read_paths, src);
+                        record_path(&mut facts.file_written_paths, src);
+                        record_path(&mut facts.file_written_paths, dst);
+                    } else if name == "copy" {
+                        let ptypes = parse_descriptor_param_types(desc);
+                        if ptypes.first().copied() == Some("Ljava/nio/file/Path;") {
+                            record_path(
+                                &mut facts.file_read_paths,
+                                args.first().and_then(|a| a.as_literal()),
+                            );
+                        }
+                        if ptypes.get(1).copied() == Some("Ljava/nio/file/Path;") {
+                            record_path(
+                                &mut facts.file_written_paths,
+                                args.get(1).and_then(|a| a.as_literal()),
+                            );
+                        }
+                    }
+                } else if owner == "java/io/File"
+                    && matches!(
+                        name,
+                        "createNewFile" | "mkdir" | "mkdirs" | "delete" | "renameTo"
+                    )
+                {
+                    let recv_p = receiver
+                        .as_ref()
+                        .and_then(|r| r.as_literal())
+                        .or_else(fallback_lit);
+                    record_path(&mut facts.file_written_paths, recv_p);
+                    if name == "renameTo" {
+                        record_path(
+                            &mut facts.file_written_paths,
+                            args.first().and_then(|a| a.as_literal()),
+                        );
+                    }
+                }
+
+                // 3. Read APIs
+                if matches!(owner, "java/io/FileInputStream" | "java/io/FileReader")
+                    && name == "<init>"
+                {
+                    let p = args.first().and_then(|a| a.as_literal()).or_else(fallback_lit);
+                    record_path(&mut facts.file_read_paths, p);
+                } else if owner == "java/nio/file/Files"
+                    && matches!(
+                        name,
+                        "readAllBytes"
+                            | "readString"
+                            | "readAllLines"
+                            | "lines"
+                            | "newInputStream"
+                            | "newBufferedReader"
+                            | "exists"
+                            | "size"
+                    )
+                {
+                    let p = args.first().and_then(|a| a.as_literal()).or_else(fallback_lit);
+                    record_path(&mut facts.file_read_paths, p);
+                } else if owner == "java/io/File"
+                    && matches!(name, "exists" | "length" | "list" | "listFiles")
+                {
+                    let p = receiver
+                        .as_ref()
+                        .and_then(|r| r.as_literal())
+                        .or_else(fallback_lit);
+                    record_path(&mut facts.file_read_paths, p);
+                }
+
+                if descriptor_return_type(desc) != "V" {
+                    stack.push(ret_val);
+                }
+                recent_literal = None;
+            }
+            0xba => {
+                if let Operand::InvokeDynamic { cp_index } = ins.operand {
+                    if let Ok(indy) = cv.cp.invoke_dynamic(cp_index) {
+                        for _ in 0..descriptor_param_count(&indy.descriptor) {
+                            let _ = stack.pop();
+                        }
+                        if descriptor_return_type(&indy.descriptor) != "V" {
+                            stack.push(TrackedVal::Other);
+                        }
+                    }
+                }
+                recent_literal = None;
+            }
+            0xbb => {
+                let id = next_alloc_id;
+                next_alloc_id += 1;
+                stack.push(TrackedVal::NewRef(id));
+            }
+            0xbc | 0xbe | 0xc1 => {
+                let _ = stack.pop();
+                stack.push(TrackedVal::Other);
+            }
+            0xbd => {
+                let _ = stack.pop();
+                let is_string_arr = cp_idx
+                    .and_then(|ix| cv.cp.class_name(ix).ok())
+                    .is_some_and(|c| c == "java/lang/String");
+                if is_string_arr && arrays.len() < 64 {
+                    let arr_id = arrays.len();
+                    arrays.push(Vec::new());
+                    stack.push(TrackedVal::StringArray(arr_id));
+                } else {
+                    stack.push(TrackedVal::Other);
+                }
+            }
+            0xc0 => {} // checkcast preserves top value
+            0xc5 => {
+                if let Operand::MultiANewArray { dimensions, .. } = ins.operand {
+                    for _ in 0..dimensions {
+                        let _ = stack.pop();
+                    }
+                }
+                stack.push(TrackedVal::Other);
+            }
+            _ => {}
         }
     }
 }
@@ -415,6 +1012,7 @@ fn compute_facts(
         let Ok(instrs) = code.decode_instructions() else {
             continue;
         };
+        analyze_file_paths_in_method(cv, code, &instrs, &mut facts);
         let in_clinit = m.name == "<clinit>";
         let mut pending_static_collection: Option<(String, usize)> = None;
         for (i, ins) in instrs.iter().enumerate() {
@@ -683,6 +1281,12 @@ impl ClassFactsTable {
             profile
                 .static_read_keys
                 .extend(f.static_read_keys.iter().cloned());
+            profile
+                .file_written_paths
+                .extend(f.file_written_paths.iter().cloned());
+            profile
+                .file_read_paths
+                .extend(f.file_read_paths.iter().cloned());
             let subtype_slice = if depth > 0 {
                 self.subtypes.get(&name).map(|v| v.as_slice()).unwrap_or(&[])
             } else {
@@ -1215,5 +1819,234 @@ mod tests {
             "runAsync",
             "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
         )
+    }
+
+    fn make_stored_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in entries {
+            let crc = crate::artifact_diff::crc32_ieee(data);
+            let size = data.len() as u32;
+            let lfh_offset = out.len() as u32;
+            let name_bytes = name.as_bytes();
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lfh_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn captures_literal_file_written_and_read_paths_into_test_risk_profile() {
+        // Test 1: Files.writeString(Path.of("/tmp/shared.txt"), "payload")
+        let mut writer_test = ClassBuilder::new("fx/WriterTest");
+        let lit_shared = writer_test.add_string("/tmp/shared.txt");
+        let lit_payload = writer_test.add_string("payload");
+        let str_cls = writer_test.add_class("java/lang/String");
+        let path_of = writer_test.add_interface_methodref(
+            "java/nio/file/Path",
+            "of",
+            "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
+        );
+        let open_opt_cls = writer_test.add_class("java/nio/file/OpenOption");
+        let write_str = writer_test.add_methodref(
+            "java/nio/file/Files",
+            "writeString",
+            "(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+        );
+        let fos_cls = writer_test.add_class("java/io/FileOutputStream");
+        let fos_init =
+            writer_test.add_methodref("java/io/FileOutputStream", "<init>", "(Ljava/lang/String;)V");
+        let lit_fos = writer_test.add_string("/tmp/fos.bin");
+
+        let mut w_code = Vec::new();
+        // Files.writeString(Path.of("/tmp/shared.txt"), "payload")
+        w_code.extend_from_slice(&[0x12, lit_shared as u8]); // ldc "/tmp/shared.txt"
+        w_code.push(0x03); // iconst_0
+        w_code.extend_from_slice(&op_u16(0xbd, str_cls)); // anewarray String
+        w_code.extend_from_slice(&op_u16(0xb9, path_of));
+        w_code.extend_from_slice(&[2, 0]);
+        w_code.extend_from_slice(&[0x12, lit_payload as u8]); // ldc "payload"
+        w_code.push(0x03); // iconst_0
+        w_code.extend_from_slice(&op_u16(0xbd, open_opt_cls)); // anewarray OpenOption
+        w_code.extend_from_slice(&op_u16(0xb8, write_str));
+        w_code.push(0x57); // pop
+        // new FileOutputStream("/tmp/fos.bin")
+        w_code.extend_from_slice(&op_u16(0xbb, fos_cls));
+        w_code.push(0x59); // dup
+        w_code.extend_from_slice(&[0x12, lit_fos as u8]);
+        w_code.extend_from_slice(&op_u16(0xb7, fos_init));
+        w_code.push(0x57); // pop
+        w_code.push(0xb1); // return
+
+        add_annotated_test_method(
+            &mut writer_test,
+            "writesFiles",
+            "Lorg/junit/jupiter/api/Test;",
+            w_code,
+        );
+
+        // Test 2: new FileInputStream(new File("/tmp/shared.txt")) + Files.readString(Paths.get("/tmp/fos.bin")) via helper
+        let mut reader_helper = ClassBuilder::new("fx/ReaderHelper");
+        let h_lit_shared = reader_helper.add_string("/tmp/shared.txt");
+        let file_cls = reader_helper.add_class("java/io/File");
+        let file_init =
+            reader_helper.add_methodref("java/io/File", "<init>", "(Ljava/lang/String;)V");
+        let fis_cls = reader_helper.add_class("java/io/FileInputStream");
+        let fis_init =
+            reader_helper.add_methodref("java/io/FileInputStream", "<init>", "(Ljava/io/File;)V");
+        let mut h_code = Vec::new();
+        h_code.extend_from_slice(&op_u16(0xbb, fis_cls));
+        h_code.push(0x59); // dup
+        h_code.extend_from_slice(&op_u16(0xbb, file_cls));
+        h_code.push(0x59); // dup
+        h_code.extend_from_slice(&[0x12, h_lit_shared as u8]);
+        h_code.extend_from_slice(&op_u16(0xb7, file_init));
+        h_code.extend_from_slice(&op_u16(0xb7, fis_init));
+        h_code.push(0x57); // pop
+        h_code.push(0xb1);
+        reader_helper.add_method(ACC_PUBLIC | ACC_STATIC, "read", "()V", Some(h_code));
+
+        let mut reader_test = ClassBuilder::new("fx/ReaderTest");
+        let call_helper = reader_test.add_methodref("fx/ReaderHelper", "read", "()V");
+        let r_lit_fos = reader_test.add_string("/tmp/fos.bin");
+        let r_str_cls = reader_test.add_class("java/lang/String");
+        let paths_get = reader_test.add_methodref(
+            "java/nio/file/Paths",
+            "get",
+            "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
+        );
+        let read_str = reader_test.add_methodref(
+            "java/nio/file/Files",
+            "readString",
+            "(Ljava/nio/file/Path;)Ljava/lang/String;",
+        );
+        let mut r_code = Vec::new();
+        r_code.extend_from_slice(&op_u16(0xb8, call_helper));
+        r_code.extend_from_slice(&[0x12, r_lit_fos as u8]);
+        r_code.push(0x03);
+        r_code.extend_from_slice(&op_u16(0xbd, r_str_cls));
+        r_code.extend_from_slice(&op_u16(0xb8, paths_get));
+        r_code.extend_from_slice(&op_u16(0xb8, read_str));
+        r_code.push(0x57); // pop
+        r_code.push(0xb1);
+        add_annotated_test_method(
+            &mut reader_test,
+            "readsFiles",
+            "Lorg/junit/jupiter/api/Test;",
+            r_code,
+        );
+
+        let mut idx = ClassIndex::default();
+        idx.insert_bytes("", writer_test.build());
+        idx.insert_bytes("", reader_helper.build());
+        idx.insert_bytes("", reader_test.build());
+
+        let table = ClassFactsTable::build(&idx);
+        let names: BTreeSet<String> = idx.class_names().cloned().collect();
+        let classes = enumerate_test_classes(&table, &names, "m");
+        let by_name: BTreeMap<&str, &TestClassInfo> =
+            classes.iter().map(|c| (c.class_name.as_str(), c)).collect();
+
+        let w = by_name["fx.WriterTest"];
+        assert_eq!(
+            w.profile.file_written_paths,
+            BTreeSet::from(["/tmp/fos.bin".to_string(), "/tmp/shared.txt".to_string()])
+        );
+        assert!(w.profile.file_read_paths.is_empty());
+
+        let r = by_name["fx.ReaderTest"];
+        assert_eq!(
+            r.profile.file_read_paths,
+            BTreeSet::from(["/tmp/fos.bin".to_string(), "/tmp/shared.txt".to_string()])
+        );
+        assert!(r.profile.file_written_paths.is_empty());
+
+        // Verify bipartite pollution detector links WriterTest -> ReaderTest over file paths.
+        let prune = prune_pure_tests(&[w.profile.clone(), r.profile.clone()]);
+        assert!(prune.pruned_pure_tests.is_empty());
+        assert!(prune
+            .pollution_edges
+            .iter()
+            .any(|e| e.writer_test == "fx.WriterTest"
+                && e.reader_test == "fx.ReaderTest"
+                && e.resource_key == "/tmp/shared.txt"));
+    }
+
+    #[test]
+    fn class_index_from_classpath_indexes_dirs_and_jars_and_skips_corrupt_jars() {
+        let dir = tempfile::tempdir().unwrap();
+        let classes_dir = dir.path().join("classes");
+        fs::create_dir_all(classes_dir.join("fx")).unwrap();
+
+        let mut dir_cls = ClassBuilder::new("fx/FromDirTest");
+        add_annotated_test_method(&mut dir_cls, "ok", "Lorg/junit/Test;", vec![0xb1]);
+        fs::write(classes_dir.join("fx/FromDirTest.class"), dir_cls.build()).unwrap();
+
+        let mut jar_cls = ClassBuilder::new("fx/FromJarHelper");
+        jar_cls.add_method(ACC_PUBLIC, "helper", "()V", Some(vec![0xb1]));
+        let jar_bytes = make_stored_jar(&[("fx/FromJarHelper.class", &jar_cls.build())]);
+        let valid_jar = dir.path().join("deps.jar");
+        fs::write(&valid_jar, &jar_bytes).unwrap();
+
+        let corrupt_jar = dir.path().join("broken.jar");
+        fs::write(&corrupt_jar, b"not-a-jar").unwrap();
+
+        // Direct insert_jar succeeds on valid JAR and returns Err on corrupt JAR.
+        let mut direct_idx = ClassIndex::default();
+        assert_eq!(direct_idx.insert_jar(&valid_jar).unwrap(), 1);
+        assert!(direct_idx.contains("fx/FromJarHelper"));
+        assert!(direct_idx.insert_jar(&corrupt_jar).is_err());
+
+        // from_classpath indexes both directory and valid JAR, while recording corrupt JAR non-fatally.
+        let cp_idx =
+            ClassIndex::from_classpath(&[classes_dir, valid_jar, corrupt_jar.clone()]).unwrap();
+        assert!(cp_idx.contains("fx/FromDirTest"));
+        assert!(cp_idx.contains("fx/FromJarHelper"));
+        assert_eq!(cp_idx.len(), 2);
+        assert!(cp_idx
+            .unparseable
+            .contains_key(corrupt_jar.to_string_lossy().as_ref()));
     }
 }

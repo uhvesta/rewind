@@ -137,6 +137,18 @@ public class RewindThread extends Thread {
     }
 
     @Override
+    public boolean isInterrupted() {
+        if (super.isInterrupted()) {
+            return true;
+        }
+        if (internalJvmBypass) {
+            return false;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null && sched.hasPendingSchedulerInterrupt(this);
+    }
+
+    @Override
     public void run() {
         if (Thread.currentThread() != this || bodyFrameDepth > 0) {
             // Not this thread's outermost body frame: a subclass override's super.run(), or a plain synchronous

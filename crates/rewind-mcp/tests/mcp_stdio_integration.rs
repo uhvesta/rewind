@@ -11,6 +11,45 @@ use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use tempfile::tempdir;
 
+fn absolutize_path(p: PathBuf) -> PathBuf {
+    if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&p))
+            .unwrap_or(p)
+    }
+}
+
+fn resolve_bin(env_keys: &[&str], compile_default: Option<&str>) -> PathBuf {
+    let raw = env_keys
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| compile_default.map(str::to_string))
+        .unwrap_or_else(|| panic!("none of {env_keys:?} set"));
+    let p = absolutize_path(PathBuf::from(raw));
+    // Keep sibling layout intact if `p` is already a file; canonicalize only if needed.
+    if p.is_file() {
+        std::fs::canonicalize(&p).unwrap_or(p)
+    } else {
+        p
+    }
+}
+
+fn mcp_bin() -> PathBuf {
+    resolve_bin(
+        &["CARGO_BIN_EXE_rewind-mcp", "CARGO_BIN_EXE_rewind_mcp"],
+        option_env!("CARGO_BIN_EXE_rewind-mcp"),
+    )
+}
+
+fn hermetic_test_python() -> Option<PathBuf> {
+    std::env::var("REWIND_TEST_PYTHON")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|raw| absolutize_path(PathBuf::from(raw)))
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -21,55 +60,11 @@ fn workspace_root() -> PathBuf {
 }
 
 fn ensure_sibling_rewindpy(mcp_bin: &Path) -> PathBuf {
-    let exe_dir = mcp_bin.parent().unwrap();
-    let bin_name = if cfg!(windows) {
-        "rewindpy.exe"
-    } else {
-        "rewindpy"
-    };
-    let sibling = exe_dir.join(bin_name);
-    if sibling.is_file() {
-        return sibling;
-    }
-
-    let status = Command::new("cargo")
-        .current_dir(workspace_root())
-        .args(["build", "--bin", "rewindpy"])
-        .status()
-        .expect("failed to build rewindpy binary for integration test");
-    assert!(status.success(), "cargo build --bin rewindpy failed");
-    assert!(
-        sibling.is_file(),
-        "expected rewindpy binary at {}",
-        sibling.display()
-    );
-    sibling
+    ensure_sibling_bin(mcp_bin, "rewindpy")
 }
 
 fn ensure_sibling_rewind(mcp_bin: &Path) -> PathBuf {
-    let exe_dir = mcp_bin.parent().unwrap();
-    let bin_name = if cfg!(windows) {
-        "rewind.exe"
-    } else {
-        "rewind"
-    };
-    let sibling = exe_dir.join(bin_name);
-    if sibling.is_file() {
-        return sibling;
-    }
-
-    let status = Command::new("cargo")
-        .current_dir(workspace_root())
-        .args(["build", "--bin", "rewind"])
-        .status()
-        .expect("failed to build rewind binary for integration test");
-    assert!(status.success(), "cargo build --bin rewind failed");
-    assert!(
-        sibling.is_file(),
-        "expected rewind binary at {}",
-        sibling.display()
-    );
-    sibling
+    ensure_sibling_bin(mcp_bin, "rewind")
 }
 
 fn send_rpc(stdin: &mut ChildStdin, stdout: &mut BufReader<ChildStdout>, req: Value) -> Value {
@@ -112,14 +107,82 @@ fn parse_tool_json(resp: &Value) -> Value {
 
 #[test]
 fn mcp_stdio_end_to_end_py_uv_project() {
-    let mcp_bin = PathBuf::from(env!("CARGO_BIN_EXE_rewind-mcp"));
-    let _rewindpy = ensure_sibling_rewindpy(&mcp_bin);
+    let mcp_bin = mcp_bin();
+    let rewindpy = ensure_sibling_rewindpy(&mcp_bin);
 
-    let root = workspace_root();
-    let py_example = root.join("examples/py-uv-project");
+    let py_example_tmp = tempdir().unwrap();
+    let hermetic_py = hermetic_test_python();
+    let example_proj = workspace_root().join("examples/py-uv-project");
+    let (py_example, maybe_venv) =
+        if hermetic_py.is_some() || !example_proj.join(".venv/bin/python").is_file() {
+            let proj = py_example_tmp.path().join("py-uv-project");
+            std::fs::create_dir_all(proj.join("tests")).unwrap();
+            std::fs::write(
+                proj.join("pyproject.toml"),
+                "[project]\nname = \"py-uv-project\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                proj.join("tests/test_counter.py"),
+                r#""""Counter example: lost-update race vs Lock-synchronized fix."""
+
+from __future__ import annotations
+
+import threading
+
+
+def test_counter_buggy() -> None:
+    state = {"count": 0}
+
+    def worker() -> None:
+        for _ in range(15):
+            current = state["count"]
+            state["count"] = current + 1
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert state["count"] == 30, f"Lost update: expected 30, got {state['count']}"
+
+
+def test_counter_fixed() -> None:
+    state = {"count": 0}
+    lock = threading.Lock()
+
+    def worker() -> None:
+        for _ in range(15):
+            with lock:
+                current = state["count"]
+                state["count"] = current + 1
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert state["count"] == 30
+"#,
+            )
+            .unwrap();
+            (proj, hermetic_py)
+        } else {
+            (example_proj, None)
+        };
     assert!(py_example.is_dir());
 
-    let mut child = Command::new(&mcp_bin)
+    let mut cmd = Command::new(&mcp_bin);
+    cmd.env("REWIND_PY_BIN", &rewindpy);
+    if let Some(ref py) = maybe_venv {
+        cmd.env("REWIND_VENV", py);
+        cmd.env("REWIND_FORK_SERVER", "0");
+    }
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -214,9 +277,9 @@ fn mcp_stdio_end_to_end_py_uv_project() {
         );
     }
 
-    // 4. tools/call(rewind_check) into a temporary store dir so we never depend on stale
-    // untracked artifacts in examples/py-uv-project.
-    let tmp_store = tempdir().unwrap();
+    // 4. tools/call(rewind_check) into a temporary store dir inside working_dir so we never
+    // depend on stale untracked artifacts while honoring workspace confinement.
+    let tmp_store = tempfile::tempdir_in(&py_example).unwrap();
     let tmp_store_str = tmp_store.path().to_string_lossy().into_owned();
     let check_resp = send_rpc(
         &mut stdin,
@@ -534,8 +597,8 @@ fn mcp_stdio_end_to_end_py_uv_project() {
 fn mcp_stdio_rewind_prove_and_build_verify_e2e() {
     use std::os::unix::fs::PermissionsExt;
 
-    let mcp_bin = PathBuf::from(env!("CARGO_BIN_EXE_rewind-mcp"));
-    let _rewind_bin = ensure_sibling_rewind(&mcp_bin);
+    let mcp_bin = mcp_bin();
+    let rewind_bin = ensure_sibling_rewind(&mcp_bin);
 
     // 1. Setup temporary Gradle project with mock ./gradlew
     let gradle_proj = tempdir().unwrap();
@@ -577,6 +640,9 @@ exit 0
     .unwrap();
     let rt_fixed_flag = rt_proj.path().join("fixed.flag");
     let mock_py = rt_proj.path().join("mock_py.sh");
+    let py_interp = hermetic_test_python()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "python3".to_string());
     std::fs::write(
         &mock_py,
         format!(
@@ -586,7 +652,7 @@ if [ "$1" = "-c" ]; then
   echo "1"
   exit 0
 fi
-exec python3 -c '
+exec "{py_interp}" -c '
 import json, os
 
 with open(os.environ["REWIND_CONFIG"]) as f:
@@ -671,6 +737,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
     json.dump(res, out)
 '
 "#,
+            py_interp = py_interp,
             flag_json = serde_json::to_string(&rt_fixed_flag.to_string_lossy().into_owned()).unwrap()
         ),
     )
@@ -829,6 +896,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
 
     // 3. Spawn rewind-mcp and run JSON-RPC initialize -> tools/list -> tools/call(rewind_prove)
     let mut child = Command::new(&mcp_bin)
+        .env("REWIND_BIN", &rewind_bin)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -998,7 +1066,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
 
 #[test]
 fn mcp_stdio_wave3_import_failure_and_classify_diff_roundtrip() {
-    let mcp_bin = PathBuf::from(env!("CARGO_BIN_EXE_rewind-mcp"));
+    let mcp_bin = mcp_bin();
     let rewind_bin = ensure_sibling_rewind(&mcp_bin);
     let work = tempdir().unwrap();
     let work_str = work.path().to_string_lossy().into_owned();
@@ -1149,20 +1217,38 @@ diff --git a/src/main/java/com/example/App.java b/src/main/java/com/example/App.
 }
 
 fn ensure_sibling_bin(mcp_bin: &Path, name: &str) -> PathBuf {
+    let env_key = format!("CARGO_BIN_EXE_{name}");
+    if let Some(raw) = std::env::var(&env_key)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let p = absolutize_path(PathBuf::from(raw));
+        if p.is_file() {
+            return std::fs::canonicalize(&p).unwrap_or(p);
+        }
+    }
+
     let file = if cfg!(windows) {
         format!("{name}.exe")
     } else {
         name.to_string()
     };
     let sibling = mcp_bin.parent().unwrap().join(file);
-    if !sibling.is_file() {
-        let status = Command::new("cargo")
-            .current_dir(workspace_root())
-            .args(["build", "--bin", name])
-            .status()
-            .expect("cargo build");
-        assert!(status.success(), "cargo build --bin {name} failed");
+    if sibling.is_file() {
+        return sibling;
     }
+
+    let status = Command::new("cargo")
+        .current_dir(workspace_root())
+        .args(["build", "--bin", name])
+        .status()
+        .unwrap_or_else(|e| panic!("failed to build {name} binary for integration test: {e}"));
+    assert!(status.success(), "cargo build --bin {name} failed");
+    assert!(
+        sibling.is_file(),
+        "expected {name} binary at {}",
+        sibling.display()
+    );
     sibling
 }
 
@@ -1176,7 +1262,7 @@ struct McpSession {
 
 impl McpSession {
     fn start(envs: &[(&str, &Path)], cwd: Option<&Path>) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rewind-mcp"));
+        let mut cmd = Command::new(mcp_bin());
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -1480,7 +1566,7 @@ fn synth_value(schema: &Value) -> Value {
 fn mcp_stdio_every_forwarded_option_exists_in_cli_help() {
     use std::os::unix::fs::PermissionsExt;
 
-    let mcp_bin = PathBuf::from(env!("CARGO_BIN_EXE_rewind-mcp"));
+    let mcp_bin = mcp_bin();
     let real: Vec<(&str, PathBuf)> = ["rewind", "rewindjvm", "rewindpy"]
         .into_iter()
         .map(|n| (n, ensure_sibling_bin(&mcp_bin, n)))
@@ -1531,10 +1617,20 @@ fn mcp_stdio_every_forwarded_option_exists_in_cli_help() {
     // (tool, overrides, removed properties, properties not forwarded in this route)
     let mut scenarios: Vec<(String, Value, Vec<&str>, Vec<&str>)> = vec![
         ("rewind_check".into(), json!({"runtime": "jvm"}),
-            vec!["expected_signature", "signature_file", "preempt_on"], vec!["runtime"]),
+            vec!["expected_signature", "signature_file", "preempt_on", "python", "venv", "runner"],
+            vec!["runtime"]),
         ("rewind_check".into(), json!({"runtime": "python"}),
-            vec!["expected_signature", "signature_file", "gradle_task", "cp", "junit"], vec!["runtime"]),
-        ("rewind_check".into(), json!({"runtime": "jvm"}), vec![], vec![]),
+            vec![
+                "expected_signature", "signature_file", "gradle_task", "gradle_args",
+                "include_packages", "exclude_packages", "jvm_args", "cp", "junit",
+                "agent_jar", "jdk_vendor", "jdk_version",
+            ],
+            vec!["runtime"]),
+        ("rewind_check".into(), json!({"runtime": "jvm"}), vec![], vec!["python", "venv", "runner"]),
+        ("rewind_check".into(), json!({"runtime": "python"}), vec![], vec![
+            "cp", "junit", "gradle_args", "include_packages", "exclude_packages",
+            "jvm_args", "agent_jar", "jdk_vendor", "jdk_version",
+        ]),
         ("rewind_replay".into(), json!({"run_id": "abcd1111", "store": store_str}), vec![], vec!["runtime"]),
         ("rewind_replay".into(), json!({"run_id": "abcd2222", "store": store_str, "runtime": "python"}),
             vec![], vec!["runtime"]),

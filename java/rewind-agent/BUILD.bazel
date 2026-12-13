@@ -270,6 +270,7 @@ _AGENT_TEST_CLASSES = [
     ("uuid_and_secure_random_determinism_test", "dev.rewind.agent.UuidAndSecureRandomDeterminismTest"),
     ("event_log_bounded_defer_test", "dev.rewind.agent.EventLogBoundedDeferTest"),
     ("wave_d_soundness_and_perf_test", "dev.rewind.agent.WaveDSoundnessAndPerfTest"),
+    ("wave_e_jvm_soundness_and_oss_fixes_test", "dev.rewind.agent.WaveEJvmSoundnessAndOssFixesTest"),
 ]
 
 [

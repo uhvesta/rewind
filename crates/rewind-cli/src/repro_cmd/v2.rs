@@ -16,9 +16,10 @@ use anyhow::{bail, Context, Result};
 use rewind_core::capsule::{
     hash_classpath_entry, load_capsule_file, normalize_os_name, CapsuleClasspathEntry,
     CapsuleExceptionEntry, CapsuleFailure, CapsuleHostInfo, CapsuleTestLaunch, CapsuleTestRun,
-    CapsuleV1, LoadedCapsule, CAPSULE_SCHEMA_VERSION,
+    CapsuleV1, LoadedCapsule, SyncSketchEvent, SyncSketchEventKind, SyncSketchV1,
+    CAPSULE_SCHEMA_VERSION, SYNC_SKETCH_SCHEMA_VERSION,
 };
-use rewind_core::capsule_v2::CapsuleV2;
+use rewind_core::capsule_v2::{CapsuleV2, SyncOpKind, SyncRingEntry};
 use rewind_core::prove::{prove_auto, CausalProof, FactorIntervention, ProofVerdict, ProveConfig};
 use rewind_core::repro::{
     extract_expected_signature_from_capsule, CulpritRange, FlakeKind, GuidedCheckOutcome,
@@ -34,7 +35,7 @@ use rewind_core::schema::{
     DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
 use rewind_core::store::{resolve_store_with_workdir, RunStore};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -46,6 +47,373 @@ const SYNTHETIC_TARGET: &str = "unknown_target";
 /// `profileTier` of a `CapsuleV1` synthesized from an imported anchor.
 pub const IMPORTED_PROFILE_TIER: &str = "imported";
 const IMPORTED_TASK_PATH: &str = ":imported";
+
+/// Explicit allowlist of safe JVM system properties accepted from `CapsuleV2` Slab 4.
+/// Matches `rewind_core::capsule::trust` and never admits code-loading, security, SSL,
+/// native-library, or `rewind.*` control-plane properties.
+const ALLOWED_JVM_V2_SYS_PROPS: &[&str] = &[
+    "user.timezone",
+    "user.language",
+    "user.country",
+    "user.variant",
+    "file.encoding",
+    "sun.jnu.encoding",
+    "java.util.concurrent.ForkJoinPool.common.parallelism",
+    "java.awt.headless",
+    "java.net.preferIPv4Stack",
+    "java.net.preferIPv6Addresses",
+];
+
+/// Explicit allowlist of safe environment variables accepted from `CapsuleV2` Slab 4.
+const ALLOWED_JVM_V2_ENV_VARS: &[&str] = &[
+    "TZ",
+    "LC_ALL",
+    "LANG",
+    "LC_CTYPE",
+    "LC_TIME",
+    "LC_NUMERIC",
+    "SALT32L",
+    "REWIND_SALT32L",
+];
+
+/// Priority synchronization / entropy site resolved from Slab 1/2 + Slab 6 (`SiteInternTable`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedSiteAnchor {
+    pub site_id: u32,
+    pub symbol: String,
+    pub op_count: usize,
+    pub thread_count: usize,
+}
+
+/// Safe, allowlisted JVM repro context extracted from `CapsuleV2` Slabs 1–4 + Slab 6.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct JvmCapsuleV2Context {
+    pub timezone: Option<String>,
+    pub locale: Option<String>,
+    pub virtual_clock_epoch_ns: Option<i64>,
+    pub salt32l: Option<i64>,
+    pub master_entropy_seed: Option<u64>,
+    pub allowlisted_sys_props: BTreeMap<String, String>,
+    pub allowlisted_env_vars: BTreeMap<String, String>,
+    pub resolved_site_anchors: Vec<ResolvedSiteAnchor>,
+    pub wire_frame_count: usize,
+    pub sync_event_count: usize,
+}
+
+fn is_safe_v2_prop_value(raw: &str) -> bool {
+    let v = raw.trim();
+    if v.is_empty() || v.len() > 128 {
+        return false;
+    }
+    if v.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if v.starts_with("[REDACTED")
+        || v.contains("[REDACTED")
+        || v.starts_with("sha256:")
+    {
+        return false;
+    }
+    true
+}
+
+/// Parse a BCP-47 (`tr-TR`, `en-US`, `zh-Hans-CN`) or POSIX (`en_US.UTF-8`, `tr_TR@euro`) locale
+/// tag into `(user.language, Option<user.country>)`.
+fn parse_locale_parts(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    if !is_safe_v2_prop_value(trimmed) {
+        return None;
+    }
+    let base = trimmed.split(['.', '@']).next().unwrap_or("").trim();
+    if base.is_empty()
+        || base.eq_ignore_ascii_case("C")
+        || base.eq_ignore_ascii_case("POSIX")
+    {
+        return None;
+    }
+    let mut parts = base.split(['-', '_']).filter(|s| !s.is_empty());
+    let lang = parts.next()?;
+    if !(2..=8).contains(&lang.len()) || !lang.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let is_region = |seg: &str| {
+        (seg.len() == 2 && seg.chars().all(|c| c.is_ascii_alphabetic()))
+            || (seg.len() == 3 && seg.chars().all(|c| c.is_ascii_digit()))
+    };
+    let country = match parts.next() {
+        Some(seg) if is_region(seg) => Some(seg.to_ascii_uppercase()),
+        Some(seg) if seg.len() == 4 && seg.chars().all(|c| c.is_ascii_alphabetic()) => parts
+            .next()
+            .filter(|next_seg| is_region(next_seg))
+            .map(|next_seg| next_seg.to_ascii_uppercase()),
+        _ => None,
+    };
+    Some((lang.to_ascii_lowercase(), country))
+}
+
+/// Extract safe, allowlisted JVM repro context from `CapsuleV2` Slabs 1–4 + Slab 6 (`SiteInternTable`).
+pub fn extract_jvm_v2_repro_context(cap: &CapsuleV2) -> JvmCapsuleV2Context {
+    let mut site_stats: BTreeMap<u32, (String, usize, BTreeSet<u64>)> = BTreeMap::new();
+    for entry in &cap.sync_ring {
+        if let Some(sym) = cap
+            .resolve_site(entry.site_id)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let rec = site_stats
+                .entry(entry.site_id)
+                .or_insert_with(|| (sym.to_string(), 0, BTreeSet::new()));
+            rec.1 += 1;
+            rec.2.insert(entry.thread_id);
+        }
+    }
+    for entry in &cap.clock_rng_entries {
+        if let Some(sym) = cap
+            .resolve_site(entry.site_id)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let rec = site_stats
+                .entry(entry.site_id)
+                .or_insert_with(|| (sym.to_string(), 0, BTreeSet::new()));
+            rec.1 += 1;
+            rec.2.insert(entry.thread_id);
+        }
+    }
+    for (&site_id, raw_sym) in &cap.site_table {
+        let sym = raw_sym.trim();
+        if !sym.is_empty() {
+            site_stats
+                .entry(site_id)
+                .or_insert_with(|| (sym.to_string(), 0, BTreeSet::new()));
+        }
+    }
+
+    let mut resolved_site_anchors: Vec<ResolvedSiteAnchor> = site_stats
+        .into_iter()
+        .map(|(site_id, (symbol, op_count, threads))| ResolvedSiteAnchor {
+            site_id,
+            symbol,
+            op_count,
+            thread_count: threads.len(),
+        })
+        .collect();
+    resolved_site_anchors.sort_by(|a, b| {
+        (b.thread_count > 1)
+            .cmp(&(a.thread_count > 1))
+            .then_with(|| b.thread_count.cmp(&a.thread_count))
+            .then_with(|| b.op_count.cmp(&a.op_count))
+            .then_with(|| a.site_id.cmp(&b.site_id))
+    });
+
+    let timezone = Some(cap.entropy_header.timezone.trim())
+        .filter(|v| is_safe_v2_prop_value(v))
+        .map(str::to_string);
+    let locale = Some(cap.entropy_header.locale.trim())
+        .filter(|v| is_safe_v2_prop_value(v))
+        .map(str::to_string);
+    let virtual_clock_epoch_ns = (cap.entropy_header.virtual_clock_epoch_ns != 0)
+        .then_some(cap.entropy_header.virtual_clock_epoch_ns);
+    let salt32l = cap.entropy_header.salt32l;
+    let master_entropy_seed = (cap.entropy_header.master_entropy_seed != 0)
+        .then_some(cap.entropy_header.master_entropy_seed);
+
+    let mut allowlisted_sys_props = BTreeMap::new();
+    for (k, v) in &cap.env_file_table.sys_props {
+        let key = k.trim();
+        if ALLOWED_JVM_V2_SYS_PROPS.contains(&key) && is_safe_v2_prop_value(v) {
+            allowlisted_sys_props.insert(key.to_string(), v.trim().to_string());
+        }
+    }
+
+    let mut allowlisted_env_vars = BTreeMap::new();
+    for (k, v) in &cap.env_file_table.env_vars {
+        let key = k.trim();
+        if ALLOWED_JVM_V2_ENV_VARS.contains(&key) && is_safe_v2_prop_value(v) {
+            allowlisted_env_vars.insert(key.to_string(), v.trim().to_string());
+        }
+    }
+
+    if let Some(ref tz) = timezone {
+        allowlisted_sys_props
+            .entry("user.timezone".to_string())
+            .or_insert_with(|| tz.clone());
+        allowlisted_env_vars
+            .entry("TZ".to_string())
+            .or_insert_with(|| tz.clone());
+    }
+    if let Some(ref loc) = locale {
+        if let Some((lang, country)) = parse_locale_parts(loc) {
+            allowlisted_sys_props
+                .entry("user.language".to_string())
+                .or_insert(lang);
+            if let Some(country) = country {
+                allowlisted_sys_props
+                    .entry("user.country".to_string())
+                    .or_insert(country);
+            }
+        }
+        allowlisted_env_vars
+            .entry("LANG".to_string())
+            .or_insert_with(|| loc.clone());
+    }
+    if let Some(salt) = salt32l {
+        allowlisted_env_vars
+            .entry("REWIND_SALT32L".to_string())
+            .or_insert_with(|| salt.to_string());
+    }
+
+    JvmCapsuleV2Context {
+        timezone,
+        locale,
+        virtual_clock_epoch_ns,
+        salt32l,
+        master_entropy_seed,
+        allowlisted_sys_props,
+        allowlisted_env_vars,
+        resolved_site_anchors,
+        wire_frame_count: cap.wire_frames.len(),
+        sync_event_count: cap.sync_ring.len(),
+    }
+}
+
+/// Synthesize a Tier-2 `SyncSketchV1` from `CapsuleV2` Slab 1 (`sync_ring`) + Slab 6 (`site_table`).
+pub fn synthesize_sync_sketch_from_v2(cap: &CapsuleV2, target: &str) -> Option<SyncSketchV1> {
+    if cap.sync_ring.is_empty() {
+        return None;
+    }
+    let mut ordered: Vec<&SyncRingEntry> = cap.sync_ring.iter().collect();
+    ordered.sort_by_key(|e| (e.lamport_clock, e.thread_id));
+
+    let events: Vec<SyncSketchEvent> = ordered
+        .into_iter()
+        .enumerate()
+        .map(|(idx, entry)| {
+            let kind = match entry.op_kind {
+                SyncOpKind::Lock
+                | SyncOpKind::Park
+                | SyncOpKind::VolatileRead
+                | SyncOpKind::AtomicRmw
+                | SyncOpKind::Await => SyncSketchEventKind::LockAcquire,
+                SyncOpKind::Unlock | SyncOpKind::Unpark | SyncOpKind::VolatileWrite => {
+                    SyncSketchEventKind::LockRelease
+                }
+                SyncOpKind::TaskSubmit => SyncSketchEventKind::ExecutorEnqueue,
+                SyncOpKind::TaskRun => SyncSketchEventKind::ExecutorDequeue,
+            };
+            let loc = cap
+                .resolve_site(entry.site_id)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            SyncSketchEvent {
+                seq: (idx + 1) as u64,
+                logical_clock: entry.lamport_clock,
+                tid: format!("T{}", entry.thread_id),
+                kind,
+                resource: Some(format!("res:0x{:016x}", entry.resource_id)),
+                loc,
+                peer_tid: None,
+                task_id: None,
+                detail: Some(format!("siteId={} op={:?}", entry.site_id, entry.op_kind)),
+            }
+        })
+        .collect();
+
+    let count = events.len() as u64;
+    Some(SyncSketchV1 {
+        schema_version: SYNC_SKETCH_SCHEMA_VERSION.to_string(),
+        target: Some(target.to_string()),
+        failure_seq: Some(count),
+        window_size: Some(count),
+        dropped_events: 0,
+        events,
+        edges: Vec::new(),
+    })
+}
+
+/// Build safe, parseable `rewind check` CLI flags for JVM Slab 2 entropy (seed, timezone, locale).
+pub fn build_jvm_v2_check_args(ctx: &JvmCapsuleV2Context) -> Vec<String> {
+    let mut flags = Vec::new();
+    if let Some(seed) = ctx.master_entropy_seed {
+        flags.push("--seed".to_string());
+        flags.push(seed.to_string());
+    }
+    if let Some(tz) = ctx
+        .timezone
+        .as_deref()
+        .or_else(|| ctx.allowlisted_sys_props.get("user.timezone").map(String::as_str))
+    {
+        flags.push("--jvm-arg".to_string());
+        flags.push(format!("-Duser.timezone={tz}"));
+    }
+    let locale_parts = ctx
+        .locale
+        .as_deref()
+        .and_then(parse_locale_parts)
+        .or_else(|| {
+            ctx.allowlisted_sys_props.get("user.language").map(|lang| {
+                (
+                    lang.clone(),
+                    ctx.allowlisted_sys_props.get("user.country").cloned(),
+                )
+            })
+        });
+    if let Some((lang, country)) = locale_parts {
+        flags.push("--jvm-arg".to_string());
+        flags.push(format!("-Duser.language={lang}"));
+        if let Some(country) = country {
+            flags.push("--jvm-arg".to_string());
+            flags.push(format!("-Duser.country={country}"));
+        }
+    }
+    flags
+}
+
+fn format_v2_slab_summary(ctx: &JvmCapsuleV2Context) -> String {
+    let mut parts = Vec::new();
+    parts.push(format!("syncEvents={}", ctx.sync_event_count));
+    if ctx.resolved_site_anchors.is_empty() {
+        parts.push("siteAnchors=0".to_string());
+    } else {
+        let preview = ctx
+            .resolved_site_anchors
+            .iter()
+            .take(3)
+            .map(|a| a.symbol.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!(
+            "siteAnchors={} [{preview}]",
+            ctx.resolved_site_anchors.len()
+        ));
+    }
+    parts.push(format!("wireFrames={}", ctx.wire_frame_count));
+    if let Some(ref tz) = ctx.timezone {
+        parts.push(format!("tz={tz}"));
+    }
+    if let Some(ref loc) = ctx.locale {
+        parts.push(format!("locale={loc}"));
+    }
+    if let Some(seed) = ctx.master_entropy_seed {
+        parts.push(format!("seed={seed}"));
+    }
+    if let Some(epoch_ns) = ctx.virtual_clock_epoch_ns {
+        parts.push(format!("clockEpochNs={epoch_ns}"));
+    }
+    if let Some(salt) = ctx.salt32l {
+        parts.push(format!("salt32l={salt}"));
+    }
+    parts.join(", ")
+}
+
+fn safe_capsule_stem(capsule_path: &Path) -> Option<String> {
+    let stem = capsule_path.file_stem()?.to_string_lossy().into_owned();
+    if stem.is_empty() || stem == "." || stem == ".." || stem.contains(['/', '\\']) {
+        return None;
+    }
+    Some(stem)
+}
 
 /// What `handle_repro` should do with the capsule at `CAPSULE_PATH`.
 #[derive(Debug)]
@@ -256,6 +624,7 @@ pub fn synthesize_capsule_v1(
         .unwrap_or(IMPORTED_TASK_PATH)
         .to_string();
 
+    let v2_ctx = extract_jvm_v2_repro_context(cap);
     let test_launches = launch
         .map(|l| {
             let jdk_home = l
@@ -287,8 +656,8 @@ pub fn synthesize_capsule_v1(
                         size_bytes: None,
                     })
                     .collect(),
-                system_properties: Default::default(),
-                env_vars: Default::default(),
+                system_properties: v2_ctx.allowlisted_sys_props.clone(),
+                env_vars: v2_ctx.allowlisted_env_vars.clone(),
                 working_dir: Some(l.work_dir.to_string_lossy().into_owned()),
                 max_parallel_forks: Some(1),
                 fork_every: None,
@@ -378,12 +747,15 @@ fn prepare_v2(
         .map(str::to_string)
         .or_else(|| anchor_usable.then(|| anchor_target.to_string()));
 
+    let v2_ctx = extract_jvm_v2_repro_context(cap);
+    let slab_summary = format_v2_slab_summary(&v2_ctx);
+
     let mut stages = vec![ReproStageRecord {
         stage: 0,
         name: "capsule_decode".to_string(),
         status: "ok".to_string(),
         detail: format!(
-            "rewind-capsule-v2 (RWCAP002) imported failure anchor: target={}, exception={}, stackFrames={}, workerPrefixTests={} (not replayed); the capsule records no launch inputs",
+            "rewind-capsule-v2 (RWCAP002) imported failure anchor: target={}, exception={}, stackFrames={}, workerPrefixTests={} (not replayed); slabs: {slab_summary}; the capsule records no launch inputs",
             if anchor_usable { anchor_target } else { "not recorded" },
             if anchor.exception_class.is_empty() { "not recorded" } else { anchor.exception_class.as_str() },
             anchor.stack_frames.len(),
@@ -466,9 +838,30 @@ fn prepare_v2(
                             args.dir.display()
                         ))
                     } else {
-                        let capsule = synthesize_capsule_v1(cap, t, Some(&launch), now_utc());
+                        let mut capsule = synthesize_capsule_v1(cap, t, Some(&launch), now_utc());
+                        let sketch_path =
+                            synthesize_sync_sketch_from_v2(cap, t).and_then(|sketch| {
+                                let stem = safe_capsule_stem(capsule_path)?;
+                                let imported_dir = resolve_store_with_workdir(
+                                    args.store.as_deref(),
+                                    Some(&args.dir),
+                                )
+                                .join("imported");
+                                std::fs::create_dir_all(&imported_dir).ok()?;
+                                let path = imported_dir.join(format!("{stem}.sync-sketch.json"));
+                                let json = serde_json::to_string_pretty(&sketch).ok()?;
+                                std::fs::write(&path, format!("{json}\n")).ok()?;
+                                Some(path)
+                            });
+                        if let Some(ref p) = sketch_path {
+                            capsule.tier2_sketch_path = Some(p.to_string_lossy().into_owned());
+                        }
+                        let sketch_note = sketch_path
+                            .as_ref()
+                            .map(|p| format!(", syncSketch={}", p.display()))
+                            .unwrap_or_default();
                         eprintln!(
-                            "repro: imported capsule-v2 anchor -> local launch for {t} (java={}, {} classpath entries, workDir={}); only the target id and failure text come from the capsule",
+                            "repro: imported capsule-v2 anchor -> local launch for {t} (java={}, {} classpath entries, workDir={}, {slab_summary}{sketch_note}); only validated anchor metadata and allowlisted env/entropy properties come from the capsule",
                             launch.java_exe.display(),
                             launch.classpath.len(),
                             launch.work_dir.display()
@@ -487,10 +880,7 @@ fn prepare_v2(
         String::new(),
     ));
     let sig_path = signature.as_ref().and_then(|sig| {
-        let stem = capsule_path.file_stem()?.to_string_lossy().into_owned();
-        if stem.is_empty() || stem == "." || stem == ".." || stem.contains(['/', '\\']) {
-            return None;
-        }
+        let stem = safe_capsule_stem(capsule_path)?;
         let imported_dir =
             resolve_store_with_workdir(args.store.as_deref(), Some(&args.dir)).join("imported");
         std::fs::create_dir_all(&imported_dir).ok()?;
@@ -522,6 +912,7 @@ fn prepare_v2(
         target.as_deref(),
         &missing,
         sig_path.as_deref(),
+        Some(&v2_ctx),
     );
     Ok(PreparedCapsule::DiagnosisOnly(Box::new(ReproReport {
         schema_version: REPRO_SCHEMA_VERSION.to_string(),
@@ -596,6 +987,7 @@ fn diagnosis_next(
     target: Option<&str>,
     missing: &Missing,
     sig_path: Option<&Path>,
+    v2_ctx: Option<&JvmCapsuleV2Context>,
 ) -> Vec<String> {
     let cap = shell_quote_arg(&capsule_path.to_string_lossy());
     let dir_flag = if dir == Path::new(".") {
@@ -607,6 +999,18 @@ fn diagnosis_next(
     let cap_cd = path_for_cd(dir, capsule_path);
     let sig_flag_cd = sig_path
         .map(|p| format!(" --signature-file {}", path_for_cd(dir, p)))
+        .unwrap_or_default();
+    let jvm_check_extra = v2_ctx
+        .map(build_jvm_v2_check_args)
+        .filter(|args| !args.is_empty())
+        .map(|args| {
+            let quoted = args
+                .iter()
+                .map(|a| shell_quote_arg(a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(" {quoted}")
+        })
         .unwrap_or_default();
     let placeholder = shell_quote_arg("<pkg.Class#method>");
     let mut next = Vec::new();
@@ -630,7 +1034,7 @@ fn diagnosis_next(
                 shell_quote_arg("<CLASSPATH>")
             ));
             next.push(format!(
-                "{cd_prefix}rewind check --seeds 200{sig_flag_cd} -- {t}"
+                "{cd_prefix}rewind check --seeds 200{jvm_check_extra}{sig_flag_cd} -- {t}"
             ));
         }
     }
@@ -1715,8 +2119,13 @@ pub fn run_python_v2_repro(
     report.culprit_ranges = build_python_culprit_ranges(plan, Some(&proof), allow_proven);
     report.guided_outcome = Some(guided_outcome);
     report.failing_run_id = Some(failing_run_id.clone());
+    let where_step = proof.pivot.as_ref().map(|p| p.step).or(deciding_step);
+    let where_cmd = match where_step {
+        Some(s) => format!("rewind where {failing_run_id} --step {s}{store_flag_str}"),
+        None => format!("rewind where {failing_run_id}{store_flag_str}"),
+    };
     report.next_commands = vec![
-        format!("rewind where {failing_run_id}{store_flag_str}"),
+        where_cmd,
         format!("rewind prove {failing_run_id}{store_flag_str}"),
         format!(
             "{cd_prefix}rewind check --seeds {}{store_flag_str} -- {quoted_target}",
@@ -1806,7 +2215,10 @@ pub(crate) fn assert_next_commands_parse(next: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rewind_core::capsule_v2::FailureAnchor;
+    use rewind_core::capsule_v2::{
+        ClockRngEntry, ClockRngKind, EntropyHeader, FailureAnchor, WireDirection, WireFrame,
+        WireProtocol,
+    };
     use std::fs;
     use tempfile::tempdir;
 
@@ -2110,6 +2522,7 @@ mod tests {
             Some("tests/test_x.py::test_y"),
             &Missing::PythonLaunch("missing pytest".into()),
             Some(sig),
+            None,
         );
         assert_eq!(next.len(), 2);
         assert!(next[0].starts_with("cd sub/py-proj && rewind check --seeds 200 --signature-file .rewind-rt/runs/imported/v2.expected-signature.json -- tests/test_x.py::test_y"), "{next:?}");
@@ -2121,6 +2534,7 @@ mod tests {
             Path::new("."),
             Some("tests/test_x.py::test_y"),
             &Missing::PythonLaunch("missing pytest".into()),
+            None,
             None,
         );
         assert!(local_next[0].starts_with("rewind check --seeds 200"), "{local_next:?}");
@@ -2144,5 +2558,513 @@ mod tests {
         );
         assert_eq!(v1.host.os, "darwin");
         assert_eq!(v1.host.jvm_version.as_deref(), Some("3.12.4"));
+    }
+
+    #[test]
+    fn jvm_v2_context_extracts_slabs_1_to_4_and_site_intern_table_with_strict_allowlist() {
+        let tmp = tempdir().unwrap();
+        let classes = tmp.path().join("classes");
+        fs::create_dir_all(classes.join("com/acme")).unwrap();
+        fs::write(classes.join("com/acme/CounterTest.class"), b"\xca\xfe\xba\xbe").unwrap();
+
+        let mut cap = CapsuleV2 {
+            sync_ring: vec![
+                // Site 10: single thread, 3 ops
+                SyncRingEntry {
+                    thread_id: 1,
+                    lamport_clock: 1,
+                    op_kind: SyncOpKind::Lock,
+                    resource_id: 0x1111,
+                    site_id: 10,
+                },
+                SyncRingEntry {
+                    thread_id: 1,
+                    lamport_clock: 2,
+                    op_kind: SyncOpKind::VolatileRead,
+                    resource_id: 0x1111,
+                    site_id: 10,
+                },
+                SyncRingEntry {
+                    thread_id: 1,
+                    lamport_clock: 3,
+                    op_kind: SyncOpKind::Unlock,
+                    resource_id: 0x1111,
+                    site_id: 10,
+                },
+                // Site 20: cross-thread contended (T1 & T2), 2 ops -> must rank first!
+                SyncRingEntry {
+                    thread_id: 1,
+                    lamport_clock: 4,
+                    op_kind: SyncOpKind::Lock,
+                    resource_id: 0xCAFE_BABE,
+                    site_id: 20,
+                },
+                SyncRingEntry {
+                    thread_id: 2,
+                    lamport_clock: 5,
+                    op_kind: SyncOpKind::Lock,
+                    resource_id: 0xCAFE_BABE,
+                    site_id: 20,
+                },
+                // Site 99: unresolved in site_table -> excluded from resolved_site_anchors
+                SyncRingEntry {
+                    thread_id: 2,
+                    lamport_clock: 6,
+                    op_kind: SyncOpKind::Await,
+                    resource_id: 0xDEAD,
+                    site_id: 99,
+                },
+            ],
+            entropy_header: EntropyHeader {
+                master_entropy_seed: 4242,
+                salt32l: Some(987_654_321),
+                python_hash_seed: None,
+                virtual_clock_epoch_ns: 1_700_000_000_000_000_000,
+                timezone: "America/New_York".into(),
+                locale: "tr-TR".into(),
+            },
+            clock_rng_entries: vec![ClockRngEntry {
+                seq: 1,
+                thread_id: 1,
+                kind: ClockRngKind::SystemClock,
+                site_id: 30,
+                value_u64: 123,
+                value_i64: 456,
+            }],
+            wire_frames: vec![
+                WireFrame {
+                    conn_id: 1,
+                    protocol: WireProtocol::Http,
+                    direction: WireDirection::Outbound,
+                    seq: 1,
+                    payload_bytes: b"GET /health HTTP/1.1\r\n\r\n".to_vec(),
+                },
+                WireFrame {
+                    conn_id: 1,
+                    protocol: WireProtocol::Http,
+                    direction: WireDirection::Inbound,
+                    seq: 2,
+                    payload_bytes: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
+                },
+            ],
+            failure_anchor: FailureAnchor {
+                target_id: "com.acme.CounterTest#testRace".into(),
+                exception_class: "java.lang.AssertionError".into(),
+                message: "race detected".into(),
+                stack_frames: vec!["com.acme.CounterTest.testRace(CounterTest.java:42)".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Slab 4 safe + unsafe + redacted sys_props
+        cap.env_file_table
+            .sys_props
+            .insert("file.encoding".into(), "UTF-8".into());
+        cap.env_file_table
+            .sys_props
+            .insert("java.awt.headless".into(), "true".into());
+        cap.env_file_table.sys_props.insert(
+            "java.util.concurrent.ForkJoinPool.common.parallelism".into(),
+            "4".into(),
+        );
+        cap.env_file_table
+            .sys_props
+            .insert("java.library.path".into(), "/evil".into());
+        cap.env_file_table
+            .sys_props
+            .insert("java.security.policy".into(), "/evil.policy".into());
+        cap.env_file_table
+            .sys_props
+            .insert("javax.net.ssl.trustStore".into(), "/evil.jks".into());
+        cap.env_file_table
+            .sys_props
+            .insert("rewind.agentJar".into(), "/evil.jar".into());
+        cap.env_file_table
+            .sys_props
+            .insert("user.variant".into(), "[REDACTED]".into());
+        cap.env_file_table
+            .sys_props
+            .insert("sun.jnu.encoding".into(), "bad whitespace".into());
+
+        // Slab 4 safe + unsafe + redacted env_vars
+        cap.env_file_table
+            .env_vars
+            .insert("TZ".into(), "Europe/Berlin".into());
+        cap.env_file_table
+            .env_vars
+            .insert("LC_TIME".into(), "C".into());
+        cap.env_file_table
+            .env_vars
+            .insert("API_TOKEN".into(), "[REDACTED]".into());
+        cap.env_file_table
+            .env_vars
+            .insert("LD_PRELOAD".into(), "/evil.so".into());
+        cap.env_file_table
+            .env_vars
+            .insert("LANG".into(), "[REDACTED:locale]".into());
+
+        // Slab 6 SiteInternTable
+        cap.site_table
+            .insert(10, "com.acme.Cache#get:31@8".into());
+        cap.site_table
+            .insert(20, "com.acme.Counter#inc:42@15".into());
+        cap.site_table
+            .insert(30, "com.acme.Clock#now:12@4".into());
+        cap.site_table
+            .insert(40, "com.acme.Idle#noop:5@0".into());
+
+        let ctx = extract_jvm_v2_repro_context(&cap);
+        assert_eq!(ctx.timezone.as_deref(), Some("America/New_York"));
+        assert_eq!(ctx.locale.as_deref(), Some("tr-TR"));
+        assert_eq!(ctx.virtual_clock_epoch_ns, Some(1_700_000_000_000_000_000));
+        assert_eq!(ctx.salt32l, Some(987_654_321));
+        assert_eq!(ctx.master_entropy_seed, Some(4242));
+        assert_eq!(ctx.wire_frame_count, 2);
+        assert_eq!(ctx.sync_event_count, 6);
+
+        // Allowlisted sys_props include safe Slab 4 + Slab 2 defaults; dangerous/redacted dropped.
+        assert_eq!(
+            ctx.allowlisted_sys_props.get("file.encoding").map(String::as_str),
+            Some("UTF-8")
+        );
+        assert_eq!(
+            ctx.allowlisted_sys_props.get("java.awt.headless").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            ctx.allowlisted_sys_props
+                .get("java.util.concurrent.ForkJoinPool.common.parallelism")
+                .map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            ctx.allowlisted_sys_props.get("user.timezone").map(String::as_str),
+            Some("America/New_York")
+        );
+        assert_eq!(
+            ctx.allowlisted_sys_props.get("user.language").map(String::as_str),
+            Some("tr")
+        );
+        assert_eq!(
+            ctx.allowlisted_sys_props.get("user.country").map(String::as_str),
+            Some("TR")
+        );
+        for forbidden in [
+            "java.library.path",
+            "java.security.policy",
+            "javax.net.ssl.trustStore",
+            "rewind.agentJar",
+            "user.variant",
+            "sun.jnu.encoding",
+        ] {
+            assert!(
+                !ctx.allowlisted_sys_props.contains_key(forbidden),
+                "forbidden property {forbidden} must not pass allowlist"
+            );
+        }
+
+        // Allowlisted env_vars preserve explicit Slab 4 TZ, drop redacted LANG so Slab 2 fills it,
+        // and drop non-allowlisted / redacted keys.
+        assert_eq!(
+            ctx.allowlisted_env_vars.get("TZ").map(String::as_str),
+            Some("Europe/Berlin")
+        );
+        assert_eq!(
+            ctx.allowlisted_env_vars.get("LC_TIME").map(String::as_str),
+            Some("C")
+        );
+        assert_eq!(
+            ctx.allowlisted_env_vars.get("LANG").map(String::as_str),
+            Some("tr-TR")
+        );
+        assert_eq!(
+            ctx.allowlisted_env_vars.get("REWIND_SALT32L").map(String::as_str),
+            Some("987654321")
+        );
+        assert!(!ctx.allowlisted_env_vars.contains_key("API_TOKEN"));
+        assert!(!ctx.allowlisted_env_vars.contains_key("LD_PRELOAD"));
+
+        // Contended cross-thread site (site_id=20) must rank first, ahead of single-thread site_id=10.
+        assert_eq!(
+            ctx.resolved_site_anchors,
+            vec![
+                ResolvedSiteAnchor {
+                    site_id: 20,
+                    symbol: "com.acme.Counter#inc:42@15".into(),
+                    op_count: 2,
+                    thread_count: 2,
+                },
+                ResolvedSiteAnchor {
+                    site_id: 10,
+                    symbol: "com.acme.Cache#get:31@8".into(),
+                    op_count: 3,
+                    thread_count: 1,
+                },
+                ResolvedSiteAnchor {
+                    site_id: 30,
+                    symbol: "com.acme.Clock#now:12@4".into(),
+                    op_count: 1,
+                    thread_count: 1,
+                },
+                ResolvedSiteAnchor {
+                    site_id: 40,
+                    symbol: "com.acme.Idle#noop:5@0".into(),
+                    op_count: 0,
+                    thread_count: 0,
+                },
+            ]
+        );
+
+        // Synthesized CapsuleV1 populates system_properties and env_vars cleanly and passes trust policy.
+        let launch = LocalJvmLaunch {
+            java_exe: PathBuf::from("/opt/jdk/bin/java"),
+            classpath: vec![classes],
+            jvm_args: Vec::new(),
+            work_dir: tmp.path().to_path_buf(),
+        };
+        let v1 = synthesize_capsule_v1(
+            &cap,
+            "com.acme.CounterTest#testRace",
+            Some(&launch),
+            "2026-12-13T00:00:00Z".into(),
+        );
+        assert_eq!(v1.test_launches[0].system_properties, ctx.allowlisted_sys_props);
+        assert_eq!(v1.test_launches[0].env_vars, ctx.allowlisted_env_vars);
+
+        use rewind_core::capsule::trust::{
+            sanitize_capsule, CapsuleTrustPolicy, TrustOptions, TrustRoots,
+        };
+        let policy = CapsuleTrustPolicy::with_roots(
+            tmp.path(),
+            TrustOptions::default(),
+            TrustRoots::default(),
+        );
+        let sanitized = sanitize_capsule(&v1, &policy);
+        let rejected_props: Vec<_> = sanitized
+            .report
+            .non_accepted()
+            .filter(|d| d.field.contains("systemProperties"))
+            .collect();
+        assert!(rejected_props.is_empty(), "{rejected_props:?}");
+        assert_eq!(
+            sanitized.capsule.test_launches[0].system_properties,
+            ctx.allowlisted_sys_props
+        );
+    }
+
+    #[test]
+    fn jvm_v2_prepare_writes_sync_sketch_with_resolved_site_anchors_and_check_hints() {
+        let tmp = tempdir().unwrap();
+        let classes = tmp.path().join("classes");
+        fs::create_dir_all(classes.join("com/acme")).unwrap();
+        fs::write(classes.join("com/acme/CounterTest.class"), b"\xca\xfe\xba\xbe").unwrap();
+
+        let mut cap = CapsuleV2 {
+            sync_ring: vec![
+                // Deliberately out of lamport_clock order to verify deterministic sorting.
+                SyncRingEntry {
+                    thread_id: 2,
+                    lamport_clock: 20,
+                    op_kind: SyncOpKind::Unlock,
+                    resource_id: 0x1234,
+                    site_id: 2,
+                },
+                SyncRingEntry {
+                    thread_id: 1,
+                    lamport_clock: 10,
+                    op_kind: SyncOpKind::Lock,
+                    resource_id: 0x1234,
+                    site_id: 1,
+                },
+                SyncRingEntry {
+                    thread_id: 1,
+                    lamport_clock: 30,
+                    op_kind: SyncOpKind::TaskSubmit,
+                    resource_id: 0x5678,
+                    site_id: 3,
+                },
+                SyncRingEntry {
+                    thread_id: 2,
+                    lamport_clock: 40,
+                    op_kind: SyncOpKind::TaskRun,
+                    resource_id: 0x5678,
+                    site_id: 3,
+                },
+            ],
+            entropy_header: EntropyHeader {
+                master_entropy_seed: 777,
+                salt32l: Some(-77),
+                python_hash_seed: None,
+                virtual_clock_epoch_ns: 1_700_000_000_000_000_000,
+                timezone: "America/New_York".into(),
+                locale: "tr-TR".into(),
+            },
+            failure_anchor: FailureAnchor {
+                target_id: "com.acme.CounterTest#testRace".into(),
+                exception_class: "java.lang.AssertionError".into(),
+                message: "expected:<2> but was:<1>".into(),
+                stack_frames: vec!["com.acme.CounterTest.testRace(CounterTest.java:42)".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cap.env_file_table
+            .sys_props
+            .insert("file.encoding".into(), "UTF-8".into());
+        cap.env_file_table
+            .sys_props
+            .insert("java.library.path".into(), "/blocked".into());
+        cap.site_table
+            .insert(1, "com.acme.Counter#inc:18@6".into());
+        cap.site_table
+            .insert(2, "com.acme.Counter#inc:22@14".into());
+        cap.site_table
+            .insert(3, "com.acme.Pool#submit:50@3".into());
+
+        let cap_path = tmp.path().join("race-v2.bin");
+        fs::write(&cap_path, cap.encode_binary()).unwrap();
+
+        let resolver = |a: &ReproArgs, _: &str| -> Result<LocalJvmLaunch> {
+            Ok(LocalJvmLaunch {
+                java_exe: PathBuf::from("/opt/jdk/bin/java"),
+                classpath: vec![classes.clone()],
+                jvm_args: Vec::new(),
+                work_dir: a.dir.clone(),
+            })
+        };
+        let prepared = prepare_with_resolver(&args(tmp.path(), None), &cap_path, &resolver).unwrap();
+        let PreparedCapsule::Run(capsule) = prepared else {
+            panic!("expected PreparedCapsule::Run");
+        };
+
+        let launch = &capsule.test_launches[0];
+        assert_eq!(
+            launch.system_properties.get("user.timezone").map(String::as_str),
+            Some("America/New_York")
+        );
+        assert_eq!(
+            launch.system_properties.get("user.language").map(String::as_str),
+            Some("tr")
+        );
+        assert_eq!(
+            launch.system_properties.get("user.country").map(String::as_str),
+            Some("TR")
+        );
+        assert_eq!(
+            launch.system_properties.get("file.encoding").map(String::as_str),
+            Some("UTF-8")
+        );
+        assert!(!launch.system_properties.contains_key("java.library.path"));
+
+        assert_eq!(
+            launch.env_vars.get("TZ").map(String::as_str),
+            Some("America/New_York")
+        );
+        assert_eq!(
+            launch.env_vars.get("LANG").map(String::as_str),
+            Some("tr-TR")
+        );
+        assert_eq!(
+            launch.env_vars.get("REWIND_SALT32L").map(String::as_str),
+            Some("-77")
+        );
+
+        let sketch_path_str = capsule
+            .tier2_sketch_path
+            .as_deref()
+            .expect("tier2_sketch_path written for Slab 1 sync_ring");
+        let sketch = SyncSketchV1::read_from_file(Path::new(sketch_path_str)).unwrap();
+        assert_eq!(sketch.schema_version, SYNC_SKETCH_SCHEMA_VERSION);
+        assert_eq!(sketch.target.as_deref(), Some("com.acme.CounterTest#testRace"));
+        assert_eq!(sketch.failure_seq, Some(4));
+        assert_eq!(sketch.window_size, Some(4));
+        assert_eq!(sketch.events.len(), 4);
+        assert_eq!(sketch.events[0].seq, 1);
+        assert_eq!(sketch.events[0].logical_clock, 10);
+        assert_eq!(sketch.events[0].tid, "T1");
+        assert_eq!(sketch.events[0].kind, SyncSketchEventKind::LockAcquire);
+        assert_eq!(
+            sketch.events[0].resource.as_deref(),
+            Some("res:0x0000000000001234")
+        );
+        assert_eq!(
+            sketch.events[0].loc.as_deref(),
+            Some("com.acme.Counter#inc:18@6")
+        );
+        assert_eq!(sketch.events[1].seq, 2);
+        assert_eq!(sketch.events[1].logical_clock, 20);
+        assert_eq!(sketch.events[1].tid, "T2");
+        assert_eq!(sketch.events[1].kind, SyncSketchEventKind::LockRelease);
+        assert_eq!(
+            sketch.events[1].loc.as_deref(),
+            Some("com.acme.Counter#inc:22@14")
+        );
+        assert_eq!(sketch.events[2].kind, SyncSketchEventKind::ExecutorEnqueue);
+        assert_eq!(
+            sketch.events[2].loc.as_deref(),
+            Some("com.acme.Pool#submit:50@3")
+        );
+        assert_eq!(sketch.events[3].kind, SyncSketchEventKind::ExecutorDequeue);
+        assert_eq!(
+            sketch.events[3].loc.as_deref(),
+            Some("com.acme.Pool#submit:50@3")
+        );
+
+        // Trust policy must accept both the allowlisted system properties and the imported sync sketch.
+        use rewind_core::capsule::trust::{
+            sanitize_capsule, CapsuleTrustPolicy, TrustOptions, TrustRoots,
+        };
+        let policy = CapsuleTrustPolicy::with_roots(
+            tmp.path(),
+            TrustOptions::default(),
+            TrustRoots::default(),
+        );
+        let sanitized = sanitize_capsule(&capsule, &policy);
+        assert!(
+            sanitized.capsule.tier2_sketch_path.is_some(),
+            "imported sync sketch under workspace store must pass trust policy: {:?}",
+            sanitized.report.decisions
+        );
+
+        // DiagnosisOnly path carries Stage 0 slab/anchor summary and parseable Slab 2 check hints.
+        let fail_resolver =
+            |_: &ReproArgs, _: &str| -> Result<LocalJvmLaunch> { bail!("no compiled classes") };
+        let report =
+            diagnosis(prepare_with_resolver(&args(tmp.path(), None), &cap_path, &fail_resolver).unwrap());
+        assert_eq!(report.stages[0].name, "capsule_decode");
+        assert!(
+            report.stages[0].detail.contains("syncEvents=4")
+                && report.stages[0].detail.contains("siteAnchors=3")
+                && report.stages[0].detail.contains("com.acme.Pool#submit:50@3")
+                && report.stages[0].detail.contains("tz=America/New_York")
+                && report.stages[0].detail.contains("locale=tr-TR")
+                && report.stages[0].detail.contains("seed=777"),
+            "unexpected stage 0 detail: {}",
+            report.stages[0].detail
+        );
+        let check_cmd = report
+            .next_commands
+            .iter()
+            .find(|c| c.contains("rewind check"))
+            .expect("rewind check command in diagnosis next_commands");
+        assert!(
+            check_cmd.contains("--seed 777")
+                && check_cmd.contains("-Duser.timezone=America/New_York")
+                && check_cmd.contains("-Duser.language=tr")
+                && check_cmd.contains("-Duser.country=TR"),
+            "unexpected check command: {check_cmd}"
+        );
+        assert_next_commands_parse(&report.next_commands);
+    }
+
+    #[test]
+    fn synthesize_sync_sketch_and_check_args_empty_for_default_v2() {
+        let cap = CapsuleV2::default();
+        assert!(synthesize_sync_sketch_from_v2(&cap, "com.acme.FooTest#bar").is_none());
+        let ctx = extract_jvm_v2_repro_context(&cap);
+        assert!(build_jvm_v2_check_args(&ctx).is_empty());
+        assert!(ctx.resolved_site_anchors.is_empty());
+        assert!(ctx.allowlisted_sys_props.is_empty());
+        assert!(ctx.allowlisted_env_vars.is_empty());
     }
 }

@@ -15,6 +15,8 @@ from typing import Any, BinaryIO, TextIO
 
 from . import _orig
 
+STARTUP_PYTHONHASHSEED: str | None = os.environ.get("PYTHONHASHSEED")
+
 SCHEDULE_MAGIC = b"RWND"
 SCHEDULE_VERSION = 1
 SCHEDULE_HEADER_FMT = "<4sHHQ"
@@ -1009,7 +1011,8 @@ class WorkerResult:
     target_entry: bool | None = None
     assertion_entry: bool | None = None
     causal_boundary_reached: bool | None = None
-    first_blocker: str | None = None
+    first_blocker: dict[str, Any] | None = None
+    python_hash_seed: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -1044,7 +1047,9 @@ class WorkerResult:
         if self.causal_boundary_reached is not None:
             out["causalBoundaryReached"] = self.causal_boundary_reached
         if self.first_blocker is not None:
-            out["firstBlocker"] = self.first_blocker
+            out["firstBlocker"] = dict(self.first_blocker)
+        if self.python_hash_seed is not None:
+            out["pythonHashSeed"] = self.python_hash_seed
         return out
 
 

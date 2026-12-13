@@ -23,7 +23,9 @@ CAPSULE_V2_MAGIC: bytes = b"RWCAP002"
 CAPSULE_V2_VERSION: int = 2
 CAPSULE_V2_SCHEMA_VERSION: str = "rewind-capsule/v2"
 
+SLAB_TAG_SITE_TABLE: int = 6
 SLAB_COUNT: int = 5
+MAX_SLAB_COUNT: int = 6
 HEADER_LEN: int = 16
 FOOTER_LEN: int = 32
 
@@ -427,6 +429,17 @@ def _decode_slab5(sr: _BinaryReader) -> FailureAnchor:
     )
 
 
+def _decode_slab6(sr: _BinaryReader) -> dict[int, str]:
+    count = sr.read_u32()
+    sr.check_count(count, 8, "site_table")
+    out: dict[int, str] = {}
+    for _ in range(count):
+        site_id = sr.read_u32()
+        symbol = sr.read_string()
+        out[site_id] = symbol
+    return out
+
+
 @dataclass
 class CapsuleV2:
     sync_ring: list[SyncRingEntry] = field(default_factory=list)
@@ -435,11 +448,16 @@ class CapsuleV2:
     wire_frames: list[WireFrame] = field(default_factory=list)
     env_file_table: EnvFileTable = field(default_factory=EnvFileTable)
     failure_anchor: FailureAnchor = field(default_factory=FailureAnchor)
+    site_table: dict[int, str] = field(default_factory=dict)
+
+    def resolve_site(self, site_id: int) -> str | None:
+        return self.site_table.get(site_id)
 
     def encode_binary(self) -> bytes:
+        slab_count = MAX_SLAB_COUNT if self.site_table else SLAB_COUNT
         out = bytearray()
         out.extend(CAPSULE_V2_MAGIC)
-        out.extend(_HEADER_STRUCT.pack(CAPSULE_V2_VERSION, SLAB_COUNT))
+        out.extend(_HEADER_STRUCT.pack(CAPSULE_V2_VERSION, slab_count))
 
         # Slab 1: SyncRing
         s1 = bytearray()
@@ -526,6 +544,17 @@ class CapsuleV2:
             _write_str_slice(s5, thread.stack_frames)
         _write_slab(out, 5, s5)
 
+        # Slab 6 (optional): SiteTable
+        if self.site_table:
+            s6 = bytearray()
+            _write_u32(s6, len(self.site_table))
+            for site_id, symbol in sorted(
+                self.site_table.items(), key=lambda kv: int(kv[0]) & _MASK32
+            ):
+                s6.extend(_U32_STRUCT.pack(int(site_id) & _MASK32))
+                _write_str(s6, symbol)
+            _write_slab(out, SLAB_TAG_SITE_TABLE, s6)
+
         out.extend(hashlib.sha256(out).digest())
         return bytes(out)
 
@@ -544,9 +573,9 @@ class CapsuleV2:
             raise ValueError(
                 f"unsupported capsule-v2 version: {version} (expected {CAPSULE_V2_VERSION})"
             )
-        if slab_count != SLAB_COUNT:
+        if slab_count not in (SLAB_COUNT, MAX_SLAB_COUNT):
             raise ValueError(
-                f"invalid capsule-v2 slab count: {slab_count} (expected {SLAB_COUNT})"
+                f"invalid capsule-v2 slab count: {slab_count} (expected {SLAB_COUNT} or {MAX_SLAB_COUNT})"
             )
 
         body_len = len(mv) - FOOTER_LEN
@@ -556,20 +585,21 @@ class CapsuleV2:
             raise ValueError("capsule-v2 SHA-256 footer mismatch")
 
         reader = _BinaryReader(body[HEADER_LEN:])
-        seen = [False] * SLAB_COUNT
+        seen = [False] * MAX_SLAB_COUNT
 
         sync_ring: list[SyncRingEntry] | None = None
         entropy_and_clocks: tuple[EntropyHeader, list[ClockRngEntry]] | None = None
         wire_frames: list[WireFrame] | None = None
         env_file_table: EnvFileTable | None = None
         failure_anchor: FailureAnchor | None = None
+        site_table: dict[int, str] | None = None
 
-        for _ in range(SLAB_COUNT):
+        for _ in range(slab_count):
             tag = reader.read_u8()
             payload_len = reader.read_u32()
             payload = reader.read_view(payload_len)
 
-            if tag < 1 or tag > SLAB_COUNT:
+            if tag < 1 or tag > MAX_SLAB_COUNT:
                 raise ValueError(f"unknown capsule-v2 slab tag: {tag}")
             idx = tag - 1
             if seen[idx]:
@@ -587,6 +617,8 @@ class CapsuleV2:
                 env_file_table = _decode_slab4(sr)
             elif tag == 5:
                 failure_anchor = _decode_slab5(sr)
+            elif tag == SLAB_TAG_SITE_TABLE:
+                site_table = _decode_slab6(sr)
             sr.finish(f"slab {tag}")
 
         reader.finish("capsule-v2 body")
@@ -608,6 +640,7 @@ class CapsuleV2:
             wire_frames=wire_frames,
             env_file_table=env_file_table,
             failure_anchor=failure_anchor,
+            site_table=site_table if site_table is not None else {},
         )
 
     def write_binary_file(self, path: str | Path) -> Path:
@@ -1184,7 +1217,9 @@ __all__ = [
     "FailureAnchor",
     "FOOTER_LEN",
     "HEADER_LEN",
+    "MAX_SLAB_COUNT",
     "SLAB_COUNT",
+    "SLAB_TAG_SITE_TABLE",
     "SampledThread",
     "SyncOpKind",
     "SyncRingEntry",

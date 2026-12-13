@@ -463,9 +463,15 @@ fn analyze_lines(
     worker_prefix_tests: Vec<String>,
 ) -> ImportedFailure {
     let mut env_vars = BTreeMap::new();
-    let mut sys_props = junit_override
+    let scrubber = crate::bazel_wrap::SecretScrubber::from_ambient_env();
+    let mut sys_props: BTreeMap<String, String> = junit_override
         .as_ref()
-        .map(|o| o.sys_props.clone())
+        .map(|o| {
+            o.sys_props
+                .iter()
+                .map(|(k, v)| (k.clone(), scrub_prop_value(&scrubber, k, v)))
+                .collect()
+        })
         .unwrap_or_default();
 
     let mut python_hash_seed: Option<u32> = None;
@@ -502,6 +508,7 @@ fn analyze_lines(
             }
         }
     }
+    message = scrub_token_patterns(&scrubber.scrub(&message));
 
     let target_id = if let Some(ref ov) = junit_override {
         ov.target_id.clone()
@@ -524,14 +531,16 @@ fn analyze_lines(
     let mut assertion_contains: Vec<String> = Vec::new();
     if let Some(ref ov) = junit_override {
         if let Some(outer_msg) = ov.outer_message.as_deref() {
-            push_unique_nonempty(&mut assertion_contains, &truncate_msg(outer_msg));
+            let scrubbed_outer = scrub_token_patterns(&scrubber.scrub(outer_msg));
+            push_unique_nonempty(&mut assertion_contains, &truncate_msg(&scrubbed_outer));
         }
     }
     if !message.is_empty() {
         push_unique_nonempty(&mut assertion_contains, &truncate_msg(&message));
     }
     for hint in assertion_hints {
-        push_unique_nonempty(&mut assertion_contains, &truncate_msg(&hint));
+        let scrubbed_hint = scrub_token_patterns(&scrubber.scrub(&hint));
+        push_unique_nonempty(&mut assertion_contains, &truncate_msg(&scrubbed_hint));
     }
 
     let stack_contains = select_stack_contains(&stack_frames);
@@ -574,6 +583,7 @@ fn analyze_lines(
             frozen_before_teardown: false,
             sampled_threads: Vec::new(),
         },
+        site_table: BTreeMap::new(),
     };
 
     let summary = build_summary(detected_format, &target_id, &exception_class, &message);
@@ -652,6 +662,54 @@ fn derive_master_seed(target_id: &str, exception_class: &str) -> u64 {
 // Environment variables & JVM system properties extraction
 // ---------------------------------------------------------------------------
 
+fn scrub_token_patterns(input: &str) -> String {
+    const PREFIXES: &[(&str, usize)] = &[
+        ("github_pat_", 12),
+        ("ghp_", 12),
+        ("gho_", 12),
+        ("AKIA", 12),
+        ("ASIA", 12),
+    ];
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut matched = None;
+        for &(prefix, min_tail) in PREFIXES {
+            if input[i..].starts_with(prefix) {
+                let tail_start = i + prefix.len();
+                let mut end = tail_start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if end - tail_start >= min_tail {
+                    matched = Some(end);
+                    break;
+                }
+            }
+        }
+        if let Some(end) = matched {
+            out.push_str(crate::bazel_wrap::REDACTED);
+            i = end;
+        } else {
+            let ch = input[i..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn scrub_prop_value(scrubber: &crate::bazel_wrap::SecretScrubber, key: &str, val: &str) -> String {
+    if crate::bazel_wrap::is_sensitive_name(key) {
+        crate::bazel_wrap::REDACTED.to_string()
+    } else {
+        scrub_token_patterns(&scrubber.scrub(val))
+    }
+}
+
 fn extract_env_and_sys_props(
     lines: &[String],
     env_vars: &mut BTreeMap<String, String>,
@@ -661,6 +719,7 @@ fn extract_env_and_sys_props(
     timezone: &mut String,
     locale: &mut String,
 ) {
+    let scrubber = crate::bazel_wrap::SecretScrubber::from_ambient_env();
     for line in lines {
         for raw_tok in line.split_whitespace() {
             let tok = raw_tok.trim_matches(|c: char| matches!(c, '\'' | '"' | ',' | ';' | ')'));
@@ -669,11 +728,12 @@ fn extract_env_and_sys_props(
                     let key = k.trim();
                     let val = v.trim();
                     if !key.is_empty() {
-                        sys_props.insert(key.to_string(), val.to_string());
-                        if key == "user.timezone" && !val.is_empty() {
-                            *timezone = val.to_string();
-                        } else if key == "user.language" && !val.is_empty() {
-                            *locale = val.to_string();
+                        let scrubbed_val = scrub_prop_value(&scrubber, key, val);
+                        sys_props.insert(key.to_string(), scrubbed_val.clone());
+                        if key == "user.timezone" && !scrubbed_val.is_empty() {
+                            *timezone = scrubbed_val;
+                        } else if key == "user.language" && !scrubbed_val.is_empty() {
+                            *locale = scrubbed_val;
                         }
                     }
                 }
@@ -696,18 +756,20 @@ fn extract_env_and_sys_props(
         }
         if let Some(val) = extract_key_val_from_line(line, "TZ") {
             if !val.is_empty() {
-                env_vars.insert("TZ".to_string(), val.clone());
+                let scrubbed = scrub_token_patterns(&scrubber.scrub(&val));
+                env_vars.insert("TZ".to_string(), scrubbed.clone());
                 if timezone == "UTC" {
-                    *timezone = val;
+                    *timezone = scrubbed;
                 }
             }
         }
         for key in ["LC_ALL", "LANG"] {
             if let Some(val) = extract_key_val_from_line(line, key) {
                 if !val.is_empty() {
-                    env_vars.insert(key.to_string(), val.clone());
+                    let scrubbed = scrub_token_patterns(&scrubber.scrub(&val));
+                    env_vars.insert(key.to_string(), scrubbed.clone());
                     if locale == "ROOT" {
-                        *locale = val;
+                        *locale = scrubbed;
                     }
                 }
             }
@@ -1453,8 +1515,9 @@ fn extract_best_authority_and_path(lines: &[String]) -> (Option<String>, Option<
                         Some(slash) => (&body[..slash], Some(&body[slash..])),
                         None => (body, None),
                     };
-                    if !auth.is_empty() && authority.is_none() {
-                        authority = Some(auth.to_string());
+                    let clean_auth = auth.rsplit_once('@').map_or(auth, |(_, host)| host);
+                    if !clean_auth.is_empty() && authority.is_none() {
+                        authority = Some(clean_auth.to_string());
                     }
                     if let Some(p_raw) = p {
                         let clean = p_raw.split(['?', '#']).next().unwrap_or("");
@@ -2379,5 +2442,58 @@ Caused by: java.lang.IllegalStateException: cache stale for key <42>
         let roundtrip: ImportedFailure =
             serde_json::from_str(&json).expect("deserialize ImportedFailure");
         assert_eq!(roundtrip, first);
+    }
+
+    #[test]
+    fn scrubs_sensitive_sys_props_env_vars_and_urls_while_preserving_normal_props() {
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var(self.0);
+            }
+        }
+        const ENV_KEY: &str = "REWIND_IMPORT_TEST_SECRET";
+        const AMBIENT_SECRET: &str = "ambient_ci_secret_value_42";
+        std::env::set_var(ENV_KEY, AMBIENT_SECRET);
+        let _guard = EnvGuard(ENV_KEY);
+
+        let log = format!(
+            "Command: java -Ddb.password=mysecret123 -Durl=https://user:pass123456@example.com/api \
+             -Dtoken=ghp_abcdefghijklmnopqrstuvwxyz0123456789 \
+             -Daws.id=AKIAIOSFODNN7EXAMPLE -Dambient.copy={AMBIENT_SECRET} \
+             -Duser.timezone=UTC -Dapp.mode=test\n\
+             TZ=UTC LANG=en_US.UTF-8\n\
+             com.acme.ClientTest > testApi() FAILED\n\
+             java.lang.RuntimeException: failed calling https://user:pass123456@example.com/api\n\
+             \tat com.acme.ClientTest.testApi(ClientTest.java:14)"
+        );
+
+        let imported = import_from_log(&log).expect("import log with secrets");
+        let props = &imported.capsule.env_file_table.sys_props;
+        assert_eq!(props.get("db.password").map(String::as_str), Some("[REDACTED]"));
+        assert_eq!(
+            props.get("url").map(String::as_str),
+            Some("https://user:[REDACTED]@example.com/api")
+        );
+        assert_eq!(props.get("token").map(String::as_str), Some("[REDACTED]"));
+        assert_eq!(props.get("aws.id").map(String::as_str), Some("[REDACTED]"));
+        assert_eq!(
+            props.get("ambient.copy").map(String::as_str),
+            Some("[REDACTED:REWIND_IMPORT_TEST_SECRET]")
+        );
+        assert_eq!(props.get("user.timezone").map(String::as_str), Some("UTC"));
+        assert_eq!(props.get("app.mode").map(String::as_str), Some("test"));
+
+        let env = &imported.capsule.env_file_table.env_vars;
+        assert_eq!(env.get("TZ").map(String::as_str), Some("UTC"));
+        assert_eq!(env.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
+
+        assert!(!imported.capsule.failure_anchor.message.contains("pass123456"));
+        assert!(imported
+            .capsule
+            .failure_anchor
+            .message
+            .contains("https://user:[REDACTED]@example.com/api"));
+        assert!(!imported.summary.contains("pass123456"));
     }
 }

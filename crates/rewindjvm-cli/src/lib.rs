@@ -242,11 +242,13 @@ fn warn_on_differing_classpath_duplicates(cp_entries: &[PathBuf]) {
 /// `--all-deterministic` enabled), and chaos flags a user `--jvm-arg` would silently override.
 fn check_jvm_perturbations(
     perturbations: &mut rewind_core::schema::PerturbationConfig,
+    port_isolation: bool,
     all_deterministic: bool,
     jvm_args: &[String],
 ) -> Result<()> {
-    rewind_core::prng::perturbation_caps::enforce_runtime_capabilities(
+    rewind_core::prng::perturbation_caps::enforce_request_capabilities(
         perturbations,
+        port_isolation,
         RuntimeKind::Jvm,
         all_deterministic,
     )?;
@@ -281,6 +283,7 @@ impl CliBackend for JvmBackend {
         let mut checked_perturbations = args.try_resolved_perturbations()?;
         check_jvm_perturbations(
             &mut checked_perturbations,
+            args.port_isolation,
             args.all_deterministic,
             &self.extra.jvm_args,
         )?;
@@ -430,15 +433,28 @@ impl CliBackend for JvmBackend {
                 None
             }
         });
+        let ambient_java_home_set = std::env::var_os("JAVA_HOME")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+        let recorded_java = recorded_java_executable(&record.command);
         // Resolve a requested JDK first so the Gradle probe runs under it too.
         let requested_java = if jdk_vendor.is_some() || jdk_version.is_some() {
             Some(resolve_cached_java_executable(jdk_vendor, jdk_version)?)
         } else {
             None
         };
+        let probe_java_home = requested_java
+            .as_deref()
+            .and_then(agent::java_home_of)
+            .or_else(|| {
+                if !ambient_java_home_set {
+                    recorded_java.as_deref().and_then(agent::java_home_of)
+                } else {
+                    None
+                }
+            });
         let ctx = agent::ProbeContext {
             task_required: self.extra.gradle_task.is_some(),
-            java_home: requested_java.as_deref().and_then(agent::java_home_of),
+            java_home: probe_java_home,
             gradle_args: self.extra.gradle_args.clone(),
             ..Default::default()
         };
@@ -464,16 +480,15 @@ impl CliBackend for JvmBackend {
         }
         let java_exe = if let Some(java) = requested_java {
             java
+        } else if !ambient_java_home_set {
+            recorded_java
+                .or_else(|| meta.java_executable.filter(|p| p.is_file()))
+                .map(Ok)
+                .unwrap_or_else(find_java_executable)?
         } else {
             meta.java_executable
                 .filter(|p| p.is_file())
-                .or_else(|| {
-                    record
-                        .command
-                        .first()
-                        .map(PathBuf::from)
-                        .filter(|p| p.is_file())
-                })
+                .or(recorded_java)
                 .map(Ok)
                 .unwrap_or_else(find_java_executable)?
         };
@@ -561,6 +576,13 @@ impl CliBackend for JvmBackend {
     }
 }
 
+pub(crate) fn recorded_java_executable(command: &[String]) -> Option<PathBuf> {
+    command
+        .first()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_file())
+}
+
 pub fn merge_recorded_and_cli_jvm_args(recorded: &[String], cli_extra: &[String]) -> Vec<String> {
     let mut merged: Vec<String> = recorded
         .iter()
@@ -570,7 +592,18 @@ pub fn merge_recorded_and_cli_jvm_args(recorded: &[String], cli_extra: &[String]
         .cloned()
         .collect();
 
-    for arg in cli_extra {
+    let mut idx = 0;
+    while idx < cli_extra.len() {
+        let arg = &cli_extra[idx];
+        if agent::is_two_token_jvm_flag(arg) && idx + 1 < cli_extra.len() {
+            let val = &cli_extra[idx + 1];
+            if !merged.windows(2).any(|w| w[0] == *arg && w[1] == *val) {
+                merged.push(arg.clone());
+                merged.push(val.clone());
+            }
+            idx += 2;
+            continue;
+        }
         if let Some(eq) = arg.starts_with("-D").then(|| arg.find('=')).flatten() {
             let key_prefix = &arg[..=eq];
             merged.retain(|existing| !existing.starts_with(key_prefix));
@@ -581,6 +614,7 @@ pub fn merge_recorded_and_cli_jvm_args(recorded: &[String], cli_extra: &[String]
             merged.retain(|existing| existing != arg);
         }
         merged.push(arg.clone());
+        idx += 1;
     }
 
     merged
@@ -1243,7 +1277,9 @@ mod tests {
             cancel_chaos: true,
             ..Default::default()
         };
-        let err = check_jvm_perturbations(&mut p, false, &[]).unwrap_err().to_string();
+        let err = check_jvm_perturbations(&mut p, false, false, &[])
+            .unwrap_err()
+            .to_string();
         assert_eq!(
             err,
             "--cancel-chaos is not implemented for the jvm runtime (implemented for: python)"
@@ -1255,17 +1291,17 @@ mod tests {
             check_obstruction_freedom: true,
             ..Default::default()
         };
-        check_jvm_perturbations(&mut p, true, &[]).unwrap();
+        check_jvm_perturbations(&mut p, false, true, &[]).unwrap();
         assert!(p.is_default());
         let mut p = PerturbationConfig {
             tz_chaos: true,
             locale_chaos: true,
             ..Default::default()
         };
-        check_jvm_perturbations(&mut p, false, &[]).unwrap();
+        check_jvm_perturbations(&mut p, true, false, &[]).unwrap();
         assert!(p.tz_chaos && p.locale_chaos);
         let pinned = vec!["-Duser.timezone=Asia/Tokyo".to_string()];
-        assert!(check_jvm_perturbations(&mut p, false, &pinned)
+        assert!(check_jvm_perturbations(&mut p, false, false, &pinned)
             .unwrap_err()
             .to_string()
             .contains("--tz-chaos conflicts with --jvm-arg -Duser.timezone=Asia/Tokyo"));
@@ -1461,6 +1497,113 @@ mod tests {
             vec![
                 "-Drewind.include=com.a,com.x,com.y",
                 "-Drewind.exclude=com.z",
+            ]
+        );
+    }
+
+    #[test]
+    fn recorded_java_executable_requires_absolute_existing_file() {
+        use crate::agent::tests::{write_fake_file, TestTempDir};
+
+        let dir = TestTempDir::new("recorded-java-exe");
+        let existing = dir.path().join("bin/java");
+        write_fake_file(&existing, b"java");
+        let missing = dir.path().join("bin/missing-java");
+
+        assert_eq!(
+            recorded_java_executable(&[existing.to_string_lossy().into_owned()]),
+            Some(existing)
+        );
+        assert_eq!(recorded_java_executable(&["java".to_string()]), None);
+        assert_eq!(
+            recorded_java_executable(&[missing.to_string_lossy().into_owned()]),
+            None
+        );
+        assert_eq!(recorded_java_executable(&[]), None);
+    }
+
+    #[test]
+    fn resolve_for_existing_detailed_recovers_recorded_java_when_ambient_java_home_is_unset() {
+        use crate::agent::tests::{
+            write_executable_java_stub, write_fake_file, EnvVarGuard, TestTempDir,
+        };
+
+        let env_guard = EnvVarGuard::acquire(&["JAVA_HOME"]);
+        env_guard.remove("JAVA_HOME");
+
+        let root = TestTempDir::new("existing-recover-java");
+        let recorded_java = root.path().join("jdk/bin/java");
+        write_executable_java_stub(&recorded_java, "21.0.5");
+
+        let agent_jar = root.path().join("agent.jar");
+        write_fake_file(&agent_jar, b"PK\x03\x04agent");
+
+        let record = dummy_run_record(&recorded_java, &agent_jar);
+        let ctx = JvmBackend {
+            extra: JvmCliExtra::default(),
+        }
+        .resolve_for_existing_detailed(&record)
+        .unwrap();
+        let cmd = ctx
+            .adapter
+            .build_command(&dummy_run_request(&record.target), root.path(), &root.path().join("cfg.json"))
+            .unwrap();
+        assert_eq!(cmd.program, recorded_java.to_string_lossy());
+    }
+
+    #[test]
+    fn jvm_arg_repeated_add_opens_parses_and_merges_without_dropping_pairs() {
+        use clap::Parser;
+        use rewind_cli_common::cli::RewindCli;
+
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--jvm-arg",
+            "--add-opens",
+            "--jvm-arg",
+            "java.base/java.lang=ALL-UNNAMED",
+            "--jvm-arg",
+            "--add-opens",
+            "--jvm-arg",
+            "java.base/java.util=ALL-UNNAMED",
+            "--",
+            "p.T#m",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.extra.jvm_args,
+            vec![
+                "--add-opens",
+                "java.base/java.lang=ALL-UNNAMED",
+                "--add-opens",
+                "java.base/java.util=ALL-UNNAMED",
+            ]
+        );
+
+        let merged_fresh = merge_recorded_and_cli_jvm_args(&[], &cli.extra.jvm_args);
+        assert_eq!(merged_fresh, cli.extra.jvm_args);
+
+        let recorded = vec![
+            "--add-opens".to_string(),
+            "java.base/java.lang=ALL-UNNAMED".to_string(),
+            "-Xmx512m".to_string(),
+        ];
+        let cli_with_dup = vec![
+            "--add-opens".to_string(),
+            "java.base/java.lang=ALL-UNNAMED".to_string(),
+            "--add-opens".to_string(),
+            "java.base/java.util=ALL-UNNAMED".to_string(),
+        ];
+        let merged = merge_recorded_and_cli_jvm_args(&recorded, &cli_with_dup);
+        assert_eq!(
+            merged,
+            vec![
+                "--add-opens",
+                "java.base/java.lang=ALL-UNNAMED",
+                "-Xmx512m",
+                "--add-opens",
+                "java.base/java.util=ALL-UNNAMED",
             ]
         );
     }

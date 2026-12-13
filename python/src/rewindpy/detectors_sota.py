@@ -422,6 +422,34 @@ class _ShufflingConnectionProxy:
     def close(self) -> Any:
         return self._conn.close()
 
+    @property
+    def row_factory(self) -> Any:
+        return self._conn.row_factory
+
+    @row_factory.setter
+    def row_factory(self, value: Any) -> None:
+        self._conn.row_factory = value
+
+    @property
+    def text_factory(self) -> Any:
+        return self._conn.text_factory
+
+    @text_factory.setter
+    def text_factory(self, value: Any) -> None:
+        self._conn.text_factory = value
+
+    @property
+    def isolation_level(self) -> Any:
+        return self._conn.isolation_level
+
+    @isolation_level.setter
+    def isolation_level(self, value: Any) -> None:
+        self._conn.isolation_level = value
+
+    def backup(self, target: Any, *args: Any, **kwargs: Any) -> Any:
+        raw_target = target._conn if isinstance(target, _ShufflingConnectionProxy) else target
+        return self._conn.backup(raw_target, *args, **kwargs)
+
     def __enter__(self) -> _ShufflingConnectionProxy:
         self._conn.__enter__()
         return self

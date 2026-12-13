@@ -217,8 +217,8 @@ pub fn clone_dir_cow(src: &Path, dst: &Path) -> Result<CowCloneOutcome> {
     })
 }
 
-/// Captured CoW snapshot of `build/` (and optional `.gradle/`) after executing a
-/// prefix of Gradle tasks.
+/// Captured CoW snapshot of `build/` (and optional `.gradle/` plus subproject
+/// `*/build/` directories) after executing a prefix of Gradle tasks.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildPrefixSnapshot {
@@ -226,7 +226,56 @@ pub struct BuildPrefixSnapshot {
     pub build_snapshot_dir: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gradle_snapshot_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subproject_build_snapshots: BTreeMap<String, PathBuf>,
     pub created_duration_ms: u64,
+}
+
+fn collect_subproject_build_dirs(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            ".git" | ".gradle" | ".rewind" | ".rewind-rt" | "node_modules" | "target"
+        ) {
+            continue;
+        }
+        let path = entry.path();
+        if name_str == "build" {
+            if dir == root {
+                continue;
+            }
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel_unix = rel.to_string_lossy().replace('\\', "/");
+                if !rel_unix.is_empty() {
+                    out.push((rel_unix, path));
+                }
+            }
+            continue;
+        }
+        collect_subproject_build_dirs(root, &path, out);
+    }
+}
+
+fn discover_subproject_build_dirs(project_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    collect_subproject_build_dirs(project_dir, project_dir, &mut out);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -371,10 +420,28 @@ impl BuildPrefixSnapshotCache {
             _ => None,
         };
 
+        let mut subproject_build_snapshots = BTreeMap::new();
+        if build_dir.file_name() == Some(std::ffi::OsStr::new("build")) {
+            if let Some(parent) = build_dir.parent() {
+                let project_dir = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                for (rel_path, sub_build_dir) in discover_subproject_build_dirs(project_dir) {
+                    let snap_dst = slot_dir.join("subprojects").join(&rel_path);
+                    let outcome = clone_dir_cow(&sub_build_dir, &snap_dst)?;
+                    total_ms += outcome.duration_ms;
+                    subproject_build_snapshots.insert(rel_path, snap_dst);
+                }
+            }
+        }
+
         let snap = BuildPrefixSnapshot {
             prefix_tasks: prefix_tasks.to_vec(),
             build_snapshot_dir: build_snap_dir,
             gradle_snapshot_dir: gradle_snap_dir,
+            subproject_build_snapshots,
             created_duration_ms: total_ms,
         };
         self.insert_entry(snap.clone(), None);
@@ -414,6 +481,19 @@ impl BuildPrefixSnapshotCache {
                 let target_gradle = target_project_dir.join(".gradle");
                 let gradle_outcome = clone_dir_cow(gradle_snap, &target_gradle)?;
                 total_ms += gradle_outcome.duration_ms;
+            }
+        }
+
+        for (rel_path, existing_sub_build) in discover_subproject_build_dirs(target_project_dir) {
+            if !snap.subproject_build_snapshots.contains_key(&rel_path) {
+                remove_existing_path(&existing_sub_build)?;
+            }
+        }
+        for (rel_path, snap_dir) in &snap.subproject_build_snapshots {
+            if snap_dir.is_dir() {
+                let target_sub_build = target_project_dir.join(rel_path);
+                let sub_outcome = clone_dir_cow(snap_dir, &target_sub_build)?;
+                total_ms += sub_outcome.duration_ms;
             }
         }
 
@@ -1763,6 +1843,8 @@ fn split_top_level_args(args_str: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut in_quotes = false;
     let mut escape = false;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
     for ch in args_str.chars() {
         if escape {
             cur.push(ch);
@@ -1779,10 +1861,19 @@ fn split_top_level_args(args_str: &str) -> Vec<String> {
             cur.push(ch);
             continue;
         }
-        if ch == ',' && !in_quotes {
-            parts.push(cur.trim().to_string());
-            cur.clear();
-            continue;
+        if !in_quotes {
+            match ch {
+                '{' => brace_depth += 1,
+                '}' => brace_depth = brace_depth.saturating_sub(1),
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                ',' if brace_depth == 0 && bracket_depth == 0 => {
+                    parts.push(cur.trim().to_string());
+                    cur.clear();
+                    continue;
+                }
+                _ => {}
+            }
         }
         cur.push(ch);
     }
@@ -1790,6 +1881,18 @@ fn split_top_level_args(args_str: &str) -> Vec<String> {
         parts.push(cur.trim().to_string());
     }
     parts
+}
+
+fn extract_angle_bracket_path(arg: &str) -> Option<String> {
+    let start = arg.find('<')?;
+    let rest = &arg[start + 1..];
+    let end = rest.rfind('>')?;
+    let inner = rest[..end].trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(unescape_trace_path(inner))
+    }
 }
 
 fn find_matching_close_paren(s: &str, open_idx: usize) -> Option<usize> {
@@ -1842,13 +1945,14 @@ fn parse_json_trace_array(raw: &str) -> Option<Vec<BuildSyscallEvent>> {
             "open_write" | "openwrite" | "write" => BuildSyscallOp::OpenWrite,
             "rename" | "renameat" | "renameat2" => BuildSyscallOp::Rename,
             "unlink" | "unlinkat" => BuildSyscallOp::Unlink,
-            "open" | "openat" | "open_nocancel" => {
+            "open" | "openat" | "openat2" | "open_nocancel" => {
                 if is_write_open_flags(flags) {
                     BuildSyscallOp::OpenWrite
                 } else {
                     BuildSyscallOp::OpenRead
                 }
             }
+            "statx" | "newfstatat" | "getdents64" | "execve" => BuildSyscallOp::OpenRead,
             _ => continue,
         };
         let Some(path) = obj
@@ -1882,6 +1986,7 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
     }
 
     const SYSCALLS: &[&str] = &[
+        "openat2(",
         "openat(",
         "open_nocancel(",
         "open(",
@@ -1890,6 +1995,10 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
         "rename(",
         "unlinkat(",
         "unlink(",
+        "statx(",
+        "newfstatat(",
+        "getdents64(",
+        "execve(",
     ];
 
     let mut matched: Option<(&str, usize)> = None;
@@ -1947,6 +2056,52 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
                 raw_line: trimmed.to_string(),
             })
         }
+        "openat2" => {
+            let path = quoted.first()?.clone();
+            let raw_how = parts.get(2).map(String::as_str).unwrap_or("");
+            let flags = if let Some(idx) = raw_how.find("flags=") {
+                let after = &raw_how[idx + "flags=".len()..];
+                after.split([',', '}']).next().unwrap_or(after).trim()
+            } else {
+                raw_how
+            };
+            let op = if is_write_open_flags(flags) {
+                BuildSyscallOp::OpenWrite
+            } else {
+                BuildSyscallOp::OpenRead
+            };
+            Some(BuildSyscallEvent {
+                op,
+                path,
+                dst_path: None,
+                raw_line: trimmed.to_string(),
+            })
+        }
+        "statx" | "newfstatat" | "execve" => {
+            let path = quoted.first()?.clone();
+            if path.is_empty() {
+                return None;
+            }
+            Some(BuildSyscallEvent {
+                op: BuildSyscallOp::OpenRead,
+                path,
+                dst_path: None,
+                raw_line: trimmed.to_string(),
+            })
+        }
+        "getdents64" => {
+            let path = parts
+                .first()
+                .and_then(|p| extract_angle_bracket_path(p))
+                .or_else(|| quoted.first().cloned())
+                .filter(|p| !p.is_empty())?;
+            Some(BuildSyscallEvent {
+                op: BuildSyscallOp::OpenRead,
+                path,
+                dst_path: None,
+                raw_line: trimmed.to_string(),
+            })
+        }
         "rename" | "renameat" | "renameat2" => {
             if quoted.len() < 2 {
                 return None;
@@ -1971,8 +2126,9 @@ fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
     }
 }
 
-/// Parse `strace` (`openat`, `open`, `rename`, `renameat`, `renameat2`, `unlink`,
-/// `unlinkat`), `dtruss`, or JSON syscall trace arrays into [`BuildSyscallEvent`]s.
+/// Parse `strace` (`openat`, `openat2`, `open`, `rename`, `renameat`, `renameat2`, `unlink`,
+/// `unlinkat`, `statx`, `newfstatat`, `getdents64`, `execve`), `dtruss`, or JSON syscall trace
+/// arrays into [`BuildSyscallEvent`]s.
 pub fn parse_build_syscall_trace(raw: &str) -> Vec<BuildSyscallEvent> {
     let trimmed = raw.trim();
     if trimmed.starts_with('[') {
@@ -2384,7 +2540,7 @@ pub fn audit_build_syscalls_from_trace(
 }
 
 /// Run `audit-build-syscalls`: reads `cfg.syscall_log` if provided, otherwise
-/// invokes `strace -f -e trace=openat,open,rename,renameat,renameat2,unlink,unlinkat`
+/// invokes `strace -f -e trace=openat,openat2,open,rename,renameat,renameat2,unlink,unlinkat,statx,newfstatat,getdents64,execve`
 /// natively on Linux or inside a bridged Linux VM on macOS.
 pub fn audit_build_syscalls(cfg: &AuditBuildSyscallsConfig) -> Result<AuditBuildSyscallsReport> {
     if let Some(log_path) = &cfg.syscall_log {
@@ -2405,7 +2561,7 @@ pub fn audit_build_syscalls(cfg: &AuditBuildSyscallsConfig) -> Result<AuditBuild
     }
 
     let gradlew = resolve_gradlew(&cfg.project_dir)?;
-    let trace_filter = "trace=openat,open,rename,renameat,renameat2,unlink,unlinkat";
+    let trace_filter = "trace=openat,openat2,open,rename,renameat,renameat2,unlink,unlinkat,statx,newfstatat,getdents64,execve";
     let prober = HostCapabilityProber;
 
     let mut gradle_cmd_args = cfg.tasks.clone();
@@ -3586,5 +3742,129 @@ mod tests {
                 init_script.display().to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn multiproject_prefix_snapshot_captures_restores_and_prunes_stale_subproject_builds() {
+        let proj = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+
+        // Populate root build/, sub-a/build/, nested/sub-c/build/, and buildSrc/build/.
+        fs::create_dir_all(proj.path().join("build")).unwrap();
+        fs::write(proj.path().join("build/root.marker"), "root-v1").unwrap();
+
+        fs::create_dir_all(proj.path().join("sub-a/build/libs")).unwrap();
+        fs::write(proj.path().join("sub-a/build/libs/a.jar"), "a-jar-v1").unwrap();
+
+        fs::create_dir_all(proj.path().join("nested/sub-c/build")).unwrap();
+        fs::write(proj.path().join("nested/sub-c/build/c.out"), "c-v1").unwrap();
+
+        fs::create_dir_all(proj.path().join("buildSrc/build")).unwrap();
+        fs::write(proj.path().join("buildSrc/build/plugin.jar"), "plugin-v1").unwrap();
+
+        // Ignored directories should never be captured as subproject builds.
+        fs::create_dir_all(proj.path().join(".gradle/build")).unwrap();
+        fs::write(proj.path().join(".gradle/build/ignored.txt"), "skip").unwrap();
+        fs::create_dir_all(proj.path().join("target/build")).unwrap();
+        fs::write(proj.path().join("target/build/ignored.txt"), "skip").unwrap();
+
+        let prefix = vec![":sub-a:compileJava".to_string()];
+        let snap = cache
+            .capture_prefix_snapshot(&prefix, &proj.path().join("build"), None)
+            .unwrap();
+
+        assert_eq!(
+            snap.subproject_build_snapshots.keys().cloned().collect::<Vec<_>>(),
+            vec![
+                "buildSrc/build".to_string(),
+                "nested/sub-c/build".to_string(),
+                "sub-a/build".to_string(),
+            ]
+        );
+
+        // Mutate existing subproject builds and create a stale sub-b/build after snapshot.
+        fs::write(proj.path().join("sub-a/build/libs/a.jar"), "corrupted").unwrap();
+        fs::write(proj.path().join("sub-a/build/extra-dirty.txt"), "dirty").unwrap();
+        fs::remove_dir_all(proj.path().join("buildSrc/build")).unwrap();
+        fs::create_dir_all(proj.path().join("sub-b/build")).unwrap();
+        fs::write(proj.path().join("sub-b/build/stale.txt"), "stale").unwrap();
+
+        cache.restore_prefix_snapshot(&snap, proj.path()).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(proj.path().join("build/root.marker")).unwrap(),
+            "root-v1"
+        );
+        assert_eq!(
+            fs::read_to_string(proj.path().join("sub-a/build/libs/a.jar")).unwrap(),
+            "a-jar-v1"
+        );
+        assert!(!proj.path().join("sub-a/build/extra-dirty.txt").exists());
+        assert_eq!(
+            fs::read_to_string(proj.path().join("nested/sub-c/build/c.out")).unwrap(),
+            "c-v1"
+        );
+        assert_eq!(
+            fs::read_to_string(proj.path().join("buildSrc/build/plugin.jar")).unwrap(),
+            "plugin-v1"
+        );
+        assert!(
+            !proj.path().join("sub-b/build").exists(),
+            "stale sub-b/build created after snapshot must be removed on restore"
+        );
+    }
+
+    #[test]
+    fn parse_build_syscall_trace_handles_expanded_linux_syscalls() {
+        let trace = r#"
+101 openat2(AT_FDCWD, "/workspace/src/Input.java", {flags=O_RDONLY|O_CLOEXEC, resolve=1}, 24) = 3
+101 openat2(AT_FDCWD, "/workspace/build/gen.txt", {flags=O_WRONLY|O_CREAT|O_TRUNC, mode=0644}, 24) = 4
+101 statx(AT_FDCWD, "/workspace/gradle.properties", AT_STATX_SYNC_AS_STAT, STATX_ALL, {stx_mask=0x7ff}) = 0
+101 statx(3, "", AT_EMPTY_PATH, STATX_BASIC_STATS, {stx_mask=0x7ff}) = 0
+101 newfstatat(AT_FDCWD, "/workspace/settings.gradle", {st_mode=S_IFREG|0644}, 0) = 0
+101 newfstatat(3, "", {st_mode=S_IFREG|0644}, AT_EMPTY_PATH) = 0
+101 getdents64(3</workspace/src/main/java>, [{d_ino=1, d_name="App.java"}], 32768) = 48
+101 getdents64(4, 0x7f1234, 32768) = 0
+101 execve("/usr/bin/javac", ["/usr/bin/javac", "App.java"], 0x7fff) = 0
+101 statx(AT_FDCWD, "/workspace/missing.txt", AT_STATX_SYNC_AS_STAT, STATX_ALL, 0x7fff) = -1 ENOENT (No such file or directory)
+"#;
+
+        let events = parse_build_syscall_trace(trace);
+        assert_eq!(events.len(), 6, "events: {events:#?}");
+
+        assert_eq!(events[0].op, BuildSyscallOp::OpenRead);
+        assert_eq!(events[0].path, "/workspace/src/Input.java");
+
+        assert_eq!(events[1].op, BuildSyscallOp::OpenWrite);
+        assert_eq!(events[1].path, "/workspace/build/gen.txt");
+
+        assert_eq!(events[2].op, BuildSyscallOp::OpenRead);
+        assert_eq!(events[2].path, "/workspace/gradle.properties");
+
+        assert_eq!(events[3].op, BuildSyscallOp::OpenRead);
+        assert_eq!(events[3].path, "/workspace/settings.gradle");
+
+        assert_eq!(events[4].op, BuildSyscallOp::OpenRead);
+        assert_eq!(events[4].path, "/workspace/src/main/java");
+
+        assert_eq!(events[5].op, BuildSyscallOp::OpenRead);
+        assert_eq!(events[5].path, "/usr/bin/javac");
+
+        let json_trace = serde_json::json!([
+            { "syscall": "openat2", "path": "build/out.bin", "flags": "O_WRONLY|O_CREAT" },
+            { "syscall": "statx", "path": "src/a.txt" },
+            { "syscall": "newfstatat", "path": "src/b.txt" },
+            { "syscall": "getdents64", "path": "src/dir" },
+            { "syscall": "execve", "path": "/bin/sh" }
+        ])
+        .to_string();
+        let json_events = parse_build_syscall_trace(&json_trace);
+        assert_eq!(json_events.len(), 5);
+        assert_eq!(json_events[0].op, BuildSyscallOp::OpenWrite);
+        assert_eq!(json_events[1].op, BuildSyscallOp::OpenRead);
+        assert_eq!(json_events[2].op, BuildSyscallOp::OpenRead);
+        assert_eq!(json_events[3].op, BuildSyscallOp::OpenRead);
+        assert_eq!(json_events[4].op, BuildSyscallOp::OpenRead);
     }
 }

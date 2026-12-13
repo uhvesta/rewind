@@ -1,6 +1,6 @@
 //! Build-cache relocatability verifier and dual-path relocatability audit.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -446,6 +446,22 @@ pub(crate) fn parse_from_cache_tasks(stdout: &str, stderr: &str) -> Vec<String> 
     tasks.into_iter().collect()
 }
 
+/// Parse per-task execution outcomes from `> Task :path [OUTCOME]` console lines.
+/// An empty string outcome (`""`) denotes `EXECUTED`.
+pub(crate) fn parse_gradle_task_outcomes(stdout: &str, stderr: &str) -> BTreeMap<String, String> {
+    let mut outcomes = BTreeMap::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("> Task ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if let Some(&task_path) = parts.first() {
+                outcomes.insert(task_path.to_string(), parts[1..].join(" "));
+            }
+        }
+    }
+    outcomes
+}
+
 fn build_cache_init_script(cache_dir: &Path) -> String {
     let escaped = cache_dir
         .to_string_lossy()
@@ -752,28 +768,148 @@ pub fn verify_build_cache(cfg: &VerifyCacheConfig) -> Result<VerifyCacheReport> 
     verify_build_cache_with_runner(cfg, run_gradlew_command)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SingletonGradleFlagGroup {
+    MaxWorkers,
+    Console,
+    Daemon,
+    ConfigCache,
+}
+
+fn singleton_flag_group(tok: &str) -> Option<SingletonGradleFlagGroup> {
+    if tok == "--max-workers"
+        || tok.starts_with("--max-workers=")
+        || tok.starts_with("-Dorg.gradle.workers.max=")
+    {
+        Some(SingletonGradleFlagGroup::MaxWorkers)
+    } else if tok == "--console" || tok.starts_with("--console=") {
+        Some(SingletonGradleFlagGroup::Console)
+    } else if tok == "--daemon"
+        || tok == "--no-daemon"
+        || tok.starts_with("-Dorg.gradle.daemon=")
+    {
+        Some(SingletonGradleFlagGroup::Daemon)
+    } else if tok == "--configuration-cache"
+        || tok == "--no-configuration-cache"
+        || tok.starts_with("-Dorg.gradle.configuration-cache=")
+    {
+        Some(SingletonGradleFlagGroup::ConfigCache)
+    } else {
+        None
+    }
+}
+
 fn append_hermetic_gradle_flags(args: &mut Vec<String>, user_args: &[String]) {
     if !user_args
         .iter()
         .chain(args.iter())
-        .any(|a| a == "--console" || a.starts_with("--console="))
+        .any(|a| singleton_flag_group(a) == Some(SingletonGradleFlagGroup::Console))
     {
         args.push("--console=plain".to_string());
     }
     if !user_args
         .iter()
         .chain(args.iter())
-        .any(|a| a == "--daemon" || a == "--no-daemon")
+        .any(|a| singleton_flag_group(a) == Some(SingletonGradleFlagGroup::Daemon))
     {
         args.push("--no-daemon".to_string());
     }
     if !user_args
         .iter()
         .chain(args.iter())
-        .any(|a| a == "--configuration-cache" || a == "--no-configuration-cache")
+        .any(|a| singleton_flag_group(a) == Some(SingletonGradleFlagGroup::ConfigCache))
     {
         args.push("--no-configuration-cache".to_string());
     }
+}
+
+/// Assemble Gradle CLI arguments for hermetic verification/audit runs, avoiding duplicate or
+/// conflicting `--max-workers`, `--console`, `--daemon`/`--no-daemon`,
+/// `--configuration-cache`/`--no-configuration-cache`, and mandatory cache/rerun flags when
+/// the caller also supplies `--gradle-arg`.
+pub(crate) fn assemble_gradle_args(
+    tasks: &[String],
+    mandatory_flags: &[String],
+    user_args: &[String],
+) -> Vec<String> {
+    let locks_cache_semantics = mandatory_flags.iter().any(|f| {
+        matches!(
+            f.as_str(),
+            "--build-cache" | "--no-build-cache" | "--rerun-tasks"
+        )
+    });
+
+    let mut parsed_user: Vec<(Option<SingletonGradleFlagGroup>, Vec<String>)> = Vec::new();
+    let mut i = 0;
+    while i < user_args.len() {
+        let tok = &user_args[i];
+        if locks_cache_semantics
+            && matches!(
+                tok.as_str(),
+                "--build-cache" | "--no-build-cache" | "--rerun-tasks"
+            )
+        {
+            i += 1;
+            continue;
+        }
+        if (tok == "--max-workers" || tok == "--console") && i + 1 < user_args.len() {
+            parsed_user.push((
+                singleton_flag_group(tok),
+                vec![tok.clone(), user_args[i + 1].clone()],
+            ));
+            i += 2;
+        } else {
+            parsed_user.push((singleton_flag_group(tok), vec![tok.clone()]));
+            i += 1;
+        }
+    }
+
+    let last_idx_for = |group: SingletonGradleFlagGroup| -> Option<usize> {
+        parsed_user.iter().rposition(|(g, _)| *g == Some(group))
+    };
+    let last_max_workers = last_idx_for(SingletonGradleFlagGroup::MaxWorkers);
+    let last_console = last_idx_for(SingletonGradleFlagGroup::Console);
+    let last_daemon = last_idx_for(SingletonGradleFlagGroup::Daemon);
+    let last_config_cache = last_idx_for(SingletonGradleFlagGroup::ConfigCache);
+
+    let mandatory_has = |group: SingletonGradleFlagGroup| -> bool {
+        mandatory_flags
+            .iter()
+            .any(|f| singleton_flag_group(f) == Some(group))
+    };
+    let mandatory_max_workers = mandatory_has(SingletonGradleFlagGroup::MaxWorkers);
+    let mandatory_console = mandatory_has(SingletonGradleFlagGroup::Console);
+    let mandatory_daemon = mandatory_has(SingletonGradleFlagGroup::Daemon);
+    let mandatory_config_cache = mandatory_has(SingletonGradleFlagGroup::ConfigCache);
+
+    let mut args = tasks.to_vec();
+    args.extend(mandatory_flags.iter().cloned());
+    if !mandatory_max_workers && last_max_workers.is_none() {
+        args.push("--max-workers=2".to_string());
+    }
+    append_hermetic_gradle_flags(&mut args, user_args);
+
+    for (idx, (group, tokens)) in parsed_user.into_iter().enumerate() {
+        let keep = match group {
+            None => true,
+            Some(SingletonGradleFlagGroup::MaxWorkers) => {
+                !mandatory_max_workers && last_max_workers == Some(idx)
+            }
+            Some(SingletonGradleFlagGroup::Console) => {
+                !mandatory_console && last_console == Some(idx)
+            }
+            Some(SingletonGradleFlagGroup::Daemon) => {
+                !mandatory_daemon && last_daemon == Some(idx)
+            }
+            Some(SingletonGradleFlagGroup::ConfigCache) => {
+                !mandatory_config_cache && last_config_cache == Some(idx)
+            }
+        };
+        if keep {
+            args.extend(tokens);
+        }
+    }
+    args
 }
 
 /// Run the 3-step build-cache relocatability proof using a custom/mock Gradle runner.
@@ -819,16 +955,16 @@ where
     copy_project_for_build(&cfg.project_dir, &dir_b_clean)?;
 
     // Run 1: populate isolated local Gradle cache from dirA.
-    let mut args_a = cfg.tasks.clone();
-    args_a.extend([
-        "--build-cache".to_string(),
-        "--rerun-tasks".to_string(),
-        "--max-workers=2".to_string(),
-        "--init-script".to_string(),
-        init_script_str.clone(),
-    ]);
-    append_hermetic_gradle_flags(&mut args_a, &cfg.gradle_args);
-    args_a.extend(cfg.gradle_args.iter().cloned());
+    let args_a = assemble_gradle_args(
+        &cfg.tasks,
+        &[
+            "--build-cache".to_string(),
+            "--rerun-tasks".to_string(),
+            "--init-script".to_string(),
+            init_script_str.clone(),
+        ],
+        &cfg.gradle_args,
+    );
 
     let out_a = runner(&GradleInvocation {
         work_dir: dir_a.clone(),
@@ -852,22 +988,24 @@ where
     let cache_entries_stored = count_build_cache_entries(&cache_dir);
 
     // Run 2: restore from isolated cache in longer path dirB.
-    let mut args_b = cfg.tasks.clone();
-    args_b.extend([
-        "--build-cache".to_string(),
-        "--max-workers=2".to_string(),
-        "--init-script".to_string(),
-        init_script_str,
-    ]);
-    append_hermetic_gradle_flags(&mut args_b, &cfg.gradle_args);
-    args_b.extend(cfg.gradle_args.iter().cloned());
+    let args_b = assemble_gradle_args(
+        &cfg.tasks,
+        &[
+            "--build-cache".to_string(),
+            "--init-script".to_string(),
+            init_script_str,
+        ],
+        &cfg.gradle_args,
+    );
 
     let out_b = runner(&GradleInvocation {
         work_dir: dir_b.clone(),
         args: args_b.clone(),
     })?;
     let from_cache_tasks = parse_from_cache_tasks(&out_b.stdout, &out_b.stderr);
+    let from_cache_tasks_len = from_cache_tasks.len();
     let from_cache_observed = !from_cache_tasks.is_empty();
+    let cache_entries_after_b = count_build_cache_entries(&cache_dir);
     let run_b_summary = CacheVerifyRunSummary {
         label: "restore_cache_dirB".to_string(),
         work_dir: dir_b.to_string_lossy().into_owned(),
@@ -877,14 +1015,14 @@ where
     };
 
     // Run 3: clean build without cache in dirB_clean.
-    let mut args_clean = cfg.tasks.clone();
-    args_clean.extend([
-        "--no-build-cache".to_string(),
-        "--rerun-tasks".to_string(),
-        "--max-workers=2".to_string(),
-    ]);
-    append_hermetic_gradle_flags(&mut args_clean, &cfg.gradle_args);
-    args_clean.extend(cfg.gradle_args.iter().cloned());
+    let args_clean = assemble_gradle_args(
+        &cfg.tasks,
+        &[
+            "--no-build-cache".to_string(),
+            "--rerun-tasks".to_string(),
+        ],
+        &cfg.gradle_args,
+    );
 
     let out_clean = runner(&GradleInvocation {
         work_dir: dir_b_clean.clone(),
@@ -988,6 +1126,26 @@ where
         "{compared_outputs} output(s) compared, {identical_outputs} identical, {timestamps} timestamp-only"
     );
 
+    let outcomes_a = parse_gradle_task_outcomes(&out_a.stdout, &out_a.stderr);
+    let outcomes_b = parse_gradle_task_outcomes(&out_b.stdout, &out_b.stderr);
+    let reexecuted_in_b: Vec<String> = outcomes_b
+        .iter()
+        .filter(|(task, out_b_status)| {
+            out_b_status.is_empty()
+                && outcomes_a
+                    .get(*task)
+                    .is_some_and(|out_a_status| out_a_status.is_empty())
+        })
+        .map(|(task, _)| task.clone())
+        .collect();
+    let all_b_up_to_date_or_skipped = !outcomes_b.is_empty()
+        && outcomes_b
+            .values()
+            .all(|o| matches!(o.as_str(), "UP-TO-DATE" | "NO-SOURCE" | "SKIPPED"));
+    let partial_cache_miss = from_cache_observed
+        && (from_cache_tasks_len < cache_entries_stored
+            || cache_entries_after_b > cache_entries_stored);
+
     let (verdict, verdict_reason, summary) = if !from_cache_observed && cache_entries_stored > 0 {
         let reason = format!(
             "dirA stored {cache_entries_stored} build-cache entr(ies) but dirB at a different path got no FROM-CACHE hit: cache keys are path-sensitive"
@@ -996,6 +1154,36 @@ where
             CacheRelocationVerdict::NotRelocatable,
             Some(reason.clone()),
             format!("Build cache is NOT relocatable: {reason} ({checked})."),
+        )
+    } else if partial_cache_miss {
+        let reexec_detail = if reexecuted_in_b.is_empty() {
+            String::new()
+        } else {
+            format!(" (re-executed tasks: {})", reexecuted_in_b.join(", "))
+        };
+        let reason = if from_cache_tasks_len < cache_entries_stored {
+            format!(
+                "dirA stored {cache_entries_stored} build-cache entr(ies) but dirB only restored {from_cache_tasks_len} FROM-CACHE task(s){reexec_detail}: cache keys are path-sensitive"
+            )
+        } else {
+            let extra = cache_entries_after_b.saturating_sub(cache_entries_stored);
+            format!(
+                "dirA stored {cache_entries_stored} build-cache entr(ies) and dirB restored {from_cache_tasks_len} FROM-CACHE task(s), but dirB missed cache and stored {extra} additional entr(ies){reexec_detail}: cache keys are path-sensitive"
+            )
+        };
+        (
+            CacheRelocationVerdict::NotRelocatable,
+            Some(reason.clone()),
+            format!("Build cache is NOT relocatable: {reason} ({checked})."),
+        )
+    } else if !from_cache_observed && compared_outputs == 0 && all_b_up_to_date_or_skipped {
+        (
+            CacheRelocationVerdict::Relocatable,
+            None,
+            format!(
+                "Build cache is relocatable across distinct workspace paths (all {} task(s) UP-TO-DATE/NO-SOURCE/SKIPPED with 0 cacheable outputs).",
+                outcomes_b.len()
+            ),
         )
     } else if !from_cache_observed {
         let reason = "no FROM-CACHE hit in dirB and dirA stored no build-cache entries (build cache disabled, or no cacheable task ran)".to_string();
@@ -1147,7 +1335,7 @@ fn report_from_vm_matrix(
         .unwrap_or_default();
     let exit_code_a = matrix.cells.first().map_or(0, |c| c.exit_code);
     let exit_code_b = matrix.cells.last().map_or(0, |c| c.exit_code);
-    let diffs: Vec<OutputArtifactDiff> = matrix
+    let all_diffs: Vec<OutputArtifactDiff> = matrix
         .diffs
         .iter()
         .map(|d| {
@@ -1180,6 +1368,8 @@ fn report_from_vm_matrix(
             }
         })
         .collect();
+    let compared_outputs = all_diffs.len();
+    let diffs: Vec<OutputArtifactDiff> = all_diffs.into_iter().filter(|d| !d.identical).collect();
 
     AuditRelocatabilityReport {
         relocatable: matrix.relocatable,
@@ -1189,7 +1379,7 @@ fn report_from_vm_matrix(
             CacheRelocationVerdict::NotRelocatable
         },
         verdict_reason: None,
-        compared_outputs: diffs.len(),
+        compared_outputs,
         embedded_absolute_path: matrix.embedded_absolute_path,
         dir_a,
         dir_b,
@@ -1260,14 +1450,14 @@ where
     copy_project_for_build(&cfg.project_dir, &dir_a)?;
     copy_project_for_build(&cfg.project_dir, &dir_b)?;
 
-    let mut args = cfg.tasks.clone();
-    args.extend([
-        "--no-build-cache".to_string(),
-        "--rerun-tasks".to_string(),
-        "--max-workers=2".to_string(),
-    ]);
-    append_hermetic_gradle_flags(&mut args, &cfg.gradle_args);
-    args.extend(cfg.gradle_args.iter().cloned());
+    let args = assemble_gradle_args(
+        &cfg.tasks,
+        &[
+            "--no-build-cache".to_string(),
+            "--rerun-tasks".to_string(),
+        ],
+        &cfg.gradle_args,
+    );
 
     let out_a = runner(&GradleInvocation {
         work_dir: dir_a.clone(),
@@ -1298,6 +1488,8 @@ where
     let cmp = compare_build_outputs(&dir_a, &dir_b, &cfg.output_paths, cfg.max_diff_entries)?;
     let (mismatched, timestamps) = cmp.relocation_counts();
     let compared_outputs = cmp.diffs.len();
+    let differing: Vec<OutputArtifactDiff> =
+        cmp.diffs.into_iter().filter(|d| !d.identical).collect();
     let (verdict, verdict_reason, summary) = if compared_outputs == 0 {
         let searched = if cfg.output_paths.is_empty() {
             format!(
@@ -1315,28 +1507,44 @@ where
             format!("Dual-path relocatability audit INCONCLUSIVE: {reason}; pass --output-path or a task that produces outputs."),
         )
     } else if mismatched > 0 {
-        let names: Vec<&str> = cmp
-            .diffs
+        let names: Vec<&str> = differing
             .iter()
             .filter(|d| {
-                !d.identical
-                    && !d
-                        .report
-                        .as_ref()
-                        .is_some_and(|r| r.kind == ArtifactDiffKind::TimestampOnly)
+                !d.report
+                    .as_ref()
+                    .is_some_and(|r| r.kind == ArtifactDiffKind::TimestampOnly)
             })
             .map(|d| d.relative_path.as_str())
             .collect();
-        let reason = format!(
-            "{mismatched} output(s) depend on the workspace path (embedded_absolute_path={}): {}",
-            cmp.embedded_absolute_path,
-            names.join(", ")
-        );
-        (
-            CacheRelocationVerdict::NotRelocatable,
-            Some(reason.clone()),
-            format!("Dual-path relocatability audit found {mismatched} differing output(s) out of {compared_outputs}: {reason}."),
-        )
+        let has_missing_output = differing.iter().any(|d| d.report.is_none());
+        let is_path_dependent = cmp.embedded_absolute_path || has_missing_output;
+        if is_path_dependent {
+            let reason = format!(
+                "{mismatched} output(s) depend on the workspace path (embedded_absolute_path={}): {}",
+                cmp.embedded_absolute_path,
+                names.join(", ")
+            );
+            (
+                CacheRelocationVerdict::NotRelocatable,
+                Some(reason.clone()),
+                format!("Dual-path relocatability audit found {mismatched} path-dependent output(s) out of {compared_outputs}: {reason}."),
+            )
+        } else {
+            let ts_note = if timestamps > 0 {
+                format!("; {timestamps} additional output(s) differ only in timestamps")
+            } else {
+                String::new()
+            };
+            let reason = format!(
+                "{mismatched} output(s) differ due to non-deterministic content rather than workspace path dependence (embedded_absolute_path=false{ts_note}): {}",
+                names.join(", ")
+            );
+            (
+                CacheRelocationVerdict::NotReproducible,
+                Some(reason.clone()),
+                format!("Dual-path relocatability audit found {mismatched} non-deterministic output(s) out of {compared_outputs} (no embedded workspace path): {reason}."),
+            )
+        }
     } else {
         (
             CacheRelocationVerdict::Relocatable,
@@ -1357,7 +1565,7 @@ where
         dir_b: dir_b.to_string_lossy().into_owned(),
         exit_code_a: out_a.exit_code,
         exit_code_b: out_b.exit_code,
-        diffs: cmp.diffs,
+        diffs: differing,
         categories: cmp.categories,
         remediations: cmp.remediations,
         summary,
@@ -1366,14 +1574,21 @@ where
 }
 
 fn excerpt(stdout: &str, stderr: &str) -> String {
-    let raw = if stderr.trim().is_empty() {
-        stdout
+    let mut lines: Vec<&str> = Vec::new();
+    if !stderr.trim().is_empty() {
+        lines.extend(stderr.lines().filter(|l| !l.trim().is_empty()));
+    }
+    if !stdout.trim().is_empty() {
+        lines.extend(stdout.lines().filter(|l| !l.trim().is_empty()));
+    }
+    if lines.len() <= 30 {
+        lines.join("\n")
     } else {
-        stderr
-    };
-    let lines: Vec<&str> = raw.lines().collect();
-    let start = lines.len().saturating_sub(20);
-    lines[start..].join("\n")
+        let omitted = lines.len() - 30;
+        let head = lines[..15].join("\n");
+        let tail = lines[lines.len() - 15..].join("\n");
+        format!("{head}\n... ({omitted} lines omitted) ...\n{tail}")
+    }
 }
 
 #[cfg(test)]
@@ -2474,5 +2689,221 @@ mod tests {
         assert!(!custom_args.contains(&"--console=plain".to_string()));
         assert!(!custom_args.contains(&"--no-daemon".to_string()));
         assert!(!custom_args.contains(&"--no-configuration-cache".to_string()));
+    }
+
+    #[test]
+    fn assemble_gradle_args_deduplicates_singleton_and_mandatory_flags() {
+        let tasks = vec!["build".to_string()];
+        let mandatory = vec![
+            "--build-cache".to_string(),
+            "--rerun-tasks".to_string(),
+            "--init-script".to_string(),
+            "/tmp/cache.init.gradle".to_string(),
+        ];
+        let user = vec![
+            "--no-build-cache".to_string(),
+            "--rerun-tasks".to_string(),
+            "--console=rich".to_string(),
+            "--console".to_string(),
+            "plain".to_string(),
+            "--max-workers=4".to_string(),
+            "--max-workers".to_string(),
+            "8".to_string(),
+            "-Dorg.gradle.daemon=true".to_string(),
+            "--no-daemon".to_string(),
+            "--configuration-cache".to_string(),
+            "-Dorg.gradle.configuration-cache=false".to_string(),
+            "--info".to_string(),
+        ];
+        let args = assemble_gradle_args(&tasks, &mandatory, &user);
+        assert_eq!(
+            args,
+            vec![
+                "build",
+                "--build-cache",
+                "--rerun-tasks",
+                "--init-script",
+                "/tmp/cache.init.gradle",
+                "--console",
+                "plain",
+                "--max-workers",
+                "8",
+                "--no-daemon",
+                "-Dorg.gradle.configuration-cache=false",
+                "--info",
+            ]
+        );
+
+        // When mandatory_flags specifies singleton flags, conflicting user_args must not duplicate them.
+        let mandatory_singletons = vec![
+            "--no-daemon".to_string(),
+            "--max-workers=4".to_string(),
+            "--console=plain".to_string(),
+            "--no-configuration-cache".to_string(),
+        ];
+        let conflicting_user = vec![
+            "--daemon".to_string(),
+            "--max-workers".to_string(),
+            "16".to_string(),
+            "--console".to_string(),
+            "rich".to_string(),
+            "--configuration-cache".to_string(),
+            "--stacktrace".to_string(),
+        ];
+        let strict_args = assemble_gradle_args(&tasks, &mandatory_singletons, &conflicting_user);
+        assert_eq!(
+            strict_args,
+            vec![
+                "build",
+                "--no-daemon",
+                "--max-workers=4",
+                "--console=plain",
+                "--no-configuration-cache",
+                "--stacktrace",
+            ]
+        );
+    }
+
+    #[test]
+    fn excerpt_preserves_head_and_tail_when_exceeding_30_lines() {
+        let short_stdout = (1..=10)
+            .map(|i| format!("out-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(excerpt(&short_stdout, ""), short_stdout);
+
+        let stderr_lines = (1..=20)
+            .map(|i| format!("err-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stdout_lines = (1..=20)
+            .map(|i| format!("out-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let combined = excerpt(&stdout_lines, &stderr_lines);
+        let lines: Vec<&str> = combined.lines().collect();
+        assert_eq!(lines.len(), 31);
+        assert_eq!(lines[0], "err-1");
+        assert_eq!(lines[14], "err-15");
+        assert_eq!(lines[15], "... (10 lines omitted) ...");
+        assert_eq!(lines[16], "out-6");
+        assert_eq!(lines[30], "out-20");
+    }
+
+    #[test]
+    fn audit_relocatability_omits_identical_diffs_and_uses_accurate_reasons() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+
+        let mut call = 0usize;
+        let report = audit_relocatability_with_runner(&audit_cfg(proj.path()), |inv| {
+            call += 1;
+            write_out(&inv.work_dir, "build/libs/same.txt", b"identical\n")?;
+            write_out(
+                &inv.work_dir,
+                "build/libs/nondet.txt",
+                format!("random={call}\n").as_bytes(),
+            )?;
+            Ok(GradleInvocationOutput::default())
+        })
+        .unwrap();
+
+        assert!(!report.relocatable);
+        assert_eq!(report.verdict, CacheRelocationVerdict::NotReproducible);
+        assert_eq!(report.compared_outputs, 2);
+        assert_eq!(report.diffs.len(), 1);
+        assert_eq!(report.diffs[0].relative_path, "build/libs/nondet.txt");
+        assert!(!report.diffs[0].identical);
+        let reason = report.verdict_reason.as_deref().unwrap();
+        assert!(
+            reason.contains("differ due to non-deterministic content rather than workspace path dependence"),
+            "{reason}"
+        );
+        assert!(!reason.contains("timestamps"), "{reason}");
+
+        // When an additional TimestampOnly diff exists alongside content nondeterminism, report it.
+        let mut call2 = 0u16;
+        let report_with_ts = audit_relocatability_with_runner(&audit_cfg(proj.path()), |inv| {
+            call2 += 1;
+            write_out(&inv.work_dir, "build/libs/same.txt", b"identical\n")?;
+            write_out(
+                &inv.work_dir,
+                "build/libs/nondet.txt",
+                format!("random={call2}\n").as_bytes(),
+            )?;
+            write_out(
+                &inv.work_dir,
+                "build/libs/ts.jar",
+                &build_test_stored_zip(&[("x", b"x", 0, call2, 33)]),
+            )?;
+            Ok(GradleInvocationOutput::default())
+        })
+        .unwrap();
+        assert_eq!(report_with_ts.verdict, CacheRelocationVerdict::NotReproducible);
+        assert_eq!(report_with_ts.compared_outputs, 3);
+        assert_eq!(report_with_ts.diffs.len(), 2);
+        let ts_reason = report_with_ts.verdict_reason.as_deref().unwrap();
+        assert!(
+            ts_reason.contains("1 additional output(s) differ only in timestamps"),
+            "{ts_reason}"
+        );
+    }
+
+    #[test]
+    fn verify_build_cache_partial_from_cache_miss_is_not_relocatable_and_names_task() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["build".to_string()],
+            output_paths: vec!["build/libs/app.txt".to_string()],
+            gradle_args: Vec::new(),
+            max_diff_entries: 32,
+        };
+
+        let mut call = 0usize;
+        let report = verify_build_cache_with_runner(&cfg, |inv| {
+            call += 1;
+            write_out(&inv.work_dir, "build/libs/app.txt", b"deterministic\n")?;
+            match call {
+                1 => {
+                    // dirA stores 2 cache entries (:compileJava and :codegen).
+                    let cache_dir = extract_init_cache_dir(&inv.args);
+                    fs::write(cache_dir.join("entry-compileJava"), b"c")?;
+                    fs::write(cache_dir.join("entry-codegen"), b"g")?;
+                    Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :compileJava\n> Task :codegen\nBUILD SUCCESSFUL\n"
+                            .to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                2 => {
+                    // dirB gets FROM-CACHE on :compileJava, but misses and re-executes :codegen.
+                    Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :compileJava FROM-CACHE\n> Task :codegen\nBUILD SUCCESSFUL\n"
+                            .to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                _ => Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :compileJava\n> Task :codegen\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                }),
+            }
+        })
+        .unwrap();
+
+        assert!(!report.relocatable);
+        assert_eq!(report.verdict, CacheRelocationVerdict::NotRelocatable);
+        assert!(report.from_cache_observed);
+        assert_eq!(report.cache_entries_stored, 2);
+        let reason = report.verdict_reason.as_deref().unwrap();
+        assert!(reason.contains(":codegen"), "{reason}");
+        assert!(report.summary.contains(":codegen"), "{}", report.summary);
+        assert!(report.summary.contains("NOT relocatable"), "{}", report.summary);
     }
 }

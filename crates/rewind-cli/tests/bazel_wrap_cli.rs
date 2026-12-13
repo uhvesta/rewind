@@ -7,8 +7,24 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use tempfile::tempdir;
 
+fn absolutize_path(p: PathBuf) -> PathBuf {
+    if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&p))
+            .unwrap_or(p)
+    }
+}
+
 fn rewind_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_rewind"))
+    let raw = std::env::var("CARGO_BIN_EXE_rewind")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| option_env!("CARGO_BIN_EXE_rewind").map(str::to_string))
+        .expect("CARGO_BIN_EXE_rewind not set");
+    let p = absolutize_path(PathBuf::from(raw));
+    std::fs::canonicalize(&p).unwrap_or(p)
 }
 
 /// Run `rewind bazel-wrap <args>` outside any Bazel test environment.
@@ -92,12 +108,38 @@ fn bazel_wrap_capsule_out_writes_capsule_outside_bazel() {
 }
 
 #[test]
-fn bazel_wrap_python_reports_not_supported_with_warning() {
+fn bazel_wrap_python_fails_closed_without_session_receipt() {
     let out = bazel_wrap(&["--runtime", "python", "--json", "--", "/bin/echo", "CHILD"]);
-    assert_eq!(out.status.code(), Some(0));
+    // Fail closed: wrapped command exited 0 without writing REWIND_SESSION_REPORT,
+    // so bazel-wrap refuses to report a false pass.
+    assert_eq!(out.status.code(), Some(1));
     let report = single_json(&out.stdout);
-    assert_eq!(report["instrumentation"]["schedulerActivation"], "not_supported");
+    assert_eq!(report["exitCode"], 1);
+    assert_eq!(report["wrappedExitCode"], 0);
+    assert_eq!(report["passed"], false);
+    let refusal = report["refusal"]
+        .as_str()
+        .expect("expected refusal message when session receipt is missing");
+    assert!(refusal.contains("refusing to report success"), "{refusal}");
+    assert_eq!(
+        report["instrumentation"]["schedulerActivation"],
+        "requested_unconfirmed"
+    );
+    let reason = report["instrumentation"]["reason"]
+        .as_str()
+        .expect("expected instrumentation reason");
+    assert!(reason.contains("REWINDPY_AUTO_PATCH=1"), "{reason}");
+    assert!(reason.contains("session receipt"), "{reason}");
+    assert!(
+        report["invocation"]["env"]["REWIND_SESSION_REPORT"].is_string(),
+        "expected REWIND_SESSION_REPORT in invocation env: {}",
+        report["invocation"]["env"]
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("CHILD"), "{stderr}");
-    assert!(stderr.contains("WITHOUT the Rewind scheduler"), "{stderr}");
+    assert!(stderr.contains("refusing to report success"), "{stderr}");
+    assert!(
+        stderr.contains("Python scheduler activation requested_unconfirmed"),
+        "{stderr}"
+    );
 }

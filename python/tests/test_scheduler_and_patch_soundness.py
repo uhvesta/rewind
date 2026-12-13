@@ -185,6 +185,7 @@ def test_managed_native_id_and_epochs(tmp_path):
         assert conflicts == ["x"]
 
 
+@pytest.mark.skipif(not hasattr(queue.Queue, "shutdown"), reason="queue.Queue.shutdown requires Python 3.13+")
 @pytest.mark.parametrize("immediate", [True, False])
 @pytest.mark.parametrize("put", [True, False])
 def test_shutdown(immediate, put):

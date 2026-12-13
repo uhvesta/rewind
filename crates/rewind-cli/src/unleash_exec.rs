@@ -43,6 +43,34 @@ const TIMEOUT_VIRTUAL: &str = "30s";
 // Real JVM executor
 // ---------------------------------------------------------------------------
 
+struct CwdGuard {
+    prev: PathBuf,
+}
+
+impl CwdGuard {
+    fn enter(dir: &Path) -> Result<Self> {
+        let prev = std::env::current_dir().context("failed to read the current directory")?;
+        std::env::set_current_dir(dir)
+            .with_context(|| format!("failed to enter {}", dir.display()))?;
+        Ok(Self { prev })
+    }
+}
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.prev);
+    }
+}
+
+fn apply_multi_worker_port_isolation(req: &mut RunRequest, jobs: usize, slot_idx: usize) {
+    if jobs > 1 {
+        req.port_isolation = true;
+        let slot_base = 20_000u16.saturating_add(((slot_idx % 256) as u16).saturating_mul(128));
+        req.port_range_base = Some(slot_base);
+        req.port_range_size = Some(64);
+    }
+}
+
 struct ModuleContext {
     adapter: Box<dyn WorkerAdapter>,
     base_req: RunRequest,
@@ -53,6 +81,7 @@ struct JvmProbeExecutor {
     modules: BTreeMap<String, ModuleContext>,
     jobs: usize,
     start: Instant,
+    time_budget_ms: u64,
 }
 
 fn build_probe_request(base: &RunRequest, spec: &ProbeSpec) -> RunRequest {
@@ -152,7 +181,19 @@ fn outcome_from_record(store: &RunStore, rec: &RunRecord, cost_ms: f64) -> Probe
 }
 
 impl JvmProbeExecutor {
-    fn run_one(&self, spec: &ProbeSpec) -> ProbeOutcome {
+    fn time_budget_exceeded(&self) -> bool {
+        self.time_budget_ms > 0 && self.elapsed_ms() >= self.time_budget_ms
+    }
+
+    fn remaining_budget_ms(&self) -> Option<u64> {
+        if self.time_budget_ms == 0 {
+            None
+        } else {
+            Some(self.time_budget_ms.saturating_sub(self.elapsed_ms()))
+        }
+    }
+
+    fn run_one(&self, spec: &ProbeSpec, slot_idx: usize) -> ProbeOutcome {
         let target = spec.target_string();
         let Some(ctx) = self.modules.get(&spec.module) else {
             return ProbeOutcome::harness_error(
@@ -160,7 +201,14 @@ impl JvmProbeExecutor {
                 &format!("no execution context for module {}", spec.module),
             );
         };
-        let req = build_probe_request(&ctx.base_req, spec);
+        let mut req = build_probe_request(&ctx.base_req, spec);
+        apply_multi_worker_port_isolation(&mut req, self.jobs, slot_idx);
+        if let Some(rem) = self.remaining_budget_ms() {
+            let cap = rem.max(1_000);
+            if req.wall_timeout_ms == 0 || cap < req.wall_timeout_ms {
+                req.wall_timeout_ms = cap;
+            }
+        }
         let t0 = Instant::now();
         let res = execute_single_run(&self.store, ctx.adapter.as_ref(), &req);
         let cost = t0.elapsed().as_secs_f64() * 1000.0;
@@ -181,11 +229,20 @@ impl ProbeExecutor for JvmProbeExecutor {
         let mut out: Vec<Option<ProbeOutcome>> = vec![None; specs.len()];
         for (chunk_idx, chunk) in specs.chunks(this.jobs.max(1)).enumerate() {
             let base = chunk_idx * this.jobs.max(1);
+            if this.time_budget_exceeded() {
+                for (i, spec) in specs[base..].iter().enumerate() {
+                    out[base + i] = Some(ProbeOutcome::harness_error(
+                        &spec.target_string(),
+                        "time budget exceeded",
+                    ));
+                }
+                break;
+            }
             std::thread::scope(|scope| {
                 let handles: Vec<_> = chunk
                     .iter()
                     .enumerate()
-                    .map(|(i, spec)| (base + i, spec, scope.spawn(move || this.run_one(spec))))
+                    .map(|(i, spec)| (base + i, spec, scope.spawn(move || this.run_one(spec, i))))
                     .collect();
                 for (i, spec, h) in handles {
                     out[i] = Some(h.join().unwrap_or_else(|_| {
@@ -810,6 +867,16 @@ pub(crate) fn run_unleash(args: &UnleashArgs) -> Result<i32> {
     if let Some(t) = &args.jvm.gradle_task {
         extra_flags.push_str(&format!(" --gradle-task {}", shell_quote_arg(t)));
     }
+    for pkg in &args.jvm.include_packages {
+        extra_flags.push_str(&format!(" --include-package {}", shell_quote_arg(pkg)));
+    }
+    for pkg in &args.jvm.exclude_packages {
+        extra_flags.push_str(&format!(" --exclude-package {}", shell_quote_arg(pkg)));
+    }
+    let max_steps = args.max_steps.max(1);
+    if max_steps != MAX_STEPS {
+        extra_flags.push_str(&format!(" --max-steps {max_steps}"));
+    }
     let repro = ReproContext {
         cd_prefix: if same_dir {
             String::new()
@@ -979,8 +1046,8 @@ pub(crate) fn run_unleash(args: &UnleashArgs) -> Result<i32> {
     }
 
     // ---- Phase 2: resolve one JVM execution context per module ----
-    std::env::set_current_dir(&dir)
-        .with_context(|| format!("failed to enter {}", dir.display()))?;
+    let phase2_start = Instant::now();
+    let cwd_guard = CwdGuard::enter(&dir)?;
     let cp_abs = args.jvm.cp.as_ref().map(|cp| {
         std::env::join_paths(split_cp(cp, &cwd))
             .map(|s| s.to_string_lossy().into_owned())
@@ -988,6 +1055,15 @@ pub(crate) fn run_unleash(args: &UnleashArgs) -> Result<i32> {
     });
     let mut contexts = BTreeMap::new();
     for m in &modules {
+        if time_budget_ms > 0
+            && u64::try_from(phase2_start.elapsed().as_millis()).unwrap_or(u64::MAX) >= time_budget_ms
+        {
+            report.not_executed.push((
+                m.key.clone(),
+                "time budget exceeded before classpath resolution".to_string(),
+            ));
+            break;
+        }
         let Some(first) = classes.iter().find(|c| c.module == m.key) else {
             continue;
         };
@@ -1000,20 +1076,21 @@ pub(crate) fn run_unleash(args: &UnleashArgs) -> Result<i32> {
             Some(store_dir.clone()),
             args.seed,
             CliStrategy::Pct,
-            MAX_STEPS,
+            max_steps,
             TIMEOUT_VIRTUAL.to_string(),
         );
         let timeout_ns = parse_duration_ns(TIMEOUT_VIRTUAL)?;
         match (JvmBackend { extra: jvm }).resolve_for_check(&check_args, timeout_ns) {
             Ok(ctx) => {
-                let (adapter, req) = build_run_request_from_ctx(
+                let (adapter, mut req) = build_run_request_from_ctx(
                     ctx,
                     StrategyKind::Pct,
                     args.seed,
-                    MAX_STEPS,
+                    max_steps,
                     timeout_ns,
                     true,
                 );
+                req.port_isolation = args.jobs.max(1) > 1;
                 contexts.insert(
                     m.key.clone(),
                     ModuleContext {
@@ -1033,6 +1110,7 @@ pub(crate) fn run_unleash(args: &UnleashArgs) -> Result<i32> {
         .filter(|c| contexts.contains_key(&c.module))
         .collect();
     if runnable.is_empty() {
+        drop(cwd_guard);
         report.verdict = Some(HuntVerdict::Inconclusive);
         report.inconclusive_reason =
             Some("no module's JVM classpath could be resolved (pass --cp)".to_string());
@@ -1043,7 +1121,8 @@ pub(crate) fn run_unleash(args: &UnleashArgs) -> Result<i32> {
         store: store.clone(),
         modules: contexts,
         jobs: args.jobs.max(1),
-        start: Instant::now(),
+        start: phase2_start,
+        time_budget_ms,
     };
     let result = run_hunt(&runnable, &cfg, &mut exec);
     let proof = build_verified_proof_report(
@@ -1066,9 +1145,8 @@ pub(crate) fn run_unleash(args: &UnleashArgs) -> Result<i32> {
     report.classes = runnable;
     report.hunt = Some(result);
     report.proof = Some(proof);
-    let code = emit(args, &manifest, &report, &repro, &store_dir);
-    let _ = std::env::set_current_dir(&cwd);
-    code
+    drop(cwd_guard);
+    emit(args, &manifest, &report, &repro, &store_dir)
 }
 
 #[cfg(test)]
@@ -1176,5 +1254,183 @@ mod tests {
         assert_eq!(req.timezone, "Asia/Kolkata");
         assert_eq!(req.locale, DEFAULT_LOCALE);
         assert!(req.no_cache && req.no_warm_pool);
+    }
+
+    #[test]
+    fn unleash_cli_parses_include_exclude_package_and_max_steps() {
+        use clap::Parser;
+
+        #[derive(clap::Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: UnleashArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "unleash",
+            "--include-package",
+            "org.apache.kafka",
+            "--include-package",
+            "io.netty",
+            "--exclude-package",
+            "org.slf4j",
+            "--max-steps",
+            "250000",
+        ])
+        .expect("parse UnleashArgs");
+
+        assert_eq!(
+            parsed.args.jvm.include_packages,
+            vec!["org.apache.kafka".to_string(), "io.netty".to_string()]
+        );
+        assert_eq!(
+            parsed.args.jvm.exclude_packages,
+            vec!["org.slf4j".to_string()]
+        );
+        assert_eq!(parsed.args.max_steps, 250_000);
+    }
+
+    #[test]
+    fn unleash_cwd_guard_restores_directory_on_drop_and_early_return() {
+        use std::sync::Mutex;
+        use tempfile::tempdir;
+
+        static CWD_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let orig = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let tmp = tempdir().unwrap();
+        let target = fs::canonicalize(tmp.path()).unwrap();
+
+        {
+            let _guard = CwdGuard::enter(&target).unwrap();
+            assert_eq!(
+                fs::canonicalize(std::env::current_dir().unwrap()).unwrap(),
+                target
+            );
+        }
+        assert_eq!(
+            fs::canonicalize(std::env::current_dir().unwrap()).unwrap(),
+            orig
+        );
+
+        let early_err = (|| -> Result<()> {
+            let _guard = CwdGuard::enter(&target)?;
+            anyhow::bail!("early failure")
+        })();
+        assert!(early_err.is_err());
+        assert_eq!(
+            fs::canonicalize(std::env::current_dir().unwrap()).unwrap(),
+            orig
+        );
+    }
+
+    #[test]
+    fn unleash_multi_worker_port_isolation_assigns_disjoint_ranges_for_jobs_gt_1() {
+        let base_req = RunRequest {
+            runtime: rewind_core::schema::RuntimeKind::Jvm,
+            target: "x".to_string(),
+            mode: rewind_core::runner::RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 1,
+            timeout_virtual_ns: 1,
+            debug: false,
+            inputs_hash: String::new(),
+            runtime_version: String::new(),
+            unmanaged_block_ms: 0,
+            target_kind: "junit".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: 4,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: Default::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: 0,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: Default::default(),
+            no_warm_pool: true,
+        };
+
+        let mut single = base_req.clone();
+        apply_multi_worker_port_isolation(&mut single, 1, 0);
+        assert!(!single.port_isolation);
+        assert_eq!(single.port_range_base, None);
+        assert_eq!(single.port_range_size, None);
+
+        let mut ranges: Vec<(u16, u16)> = Vec::new();
+        for slot in 0..4 {
+            let mut req = base_req.clone();
+            apply_multi_worker_port_isolation(&mut req, 4, slot);
+            assert!(req.port_isolation);
+            let base = req.port_range_base.expect("port_range_base");
+            let size = req.port_range_size.expect("port_range_size");
+            assert_eq!(size, 64);
+            // Reserve both primary [base, base + 64) and retry [base + 64, base + 128).
+            ranges.push((base, base + size * 2));
+        }
+        for i in 0..ranges.len() {
+            for j in (i + 1)..ranges.len() {
+                let (a_start, a_end) = ranges[i];
+                let (b_start, b_end) = ranges[j];
+                assert!(
+                    a_end <= b_start || b_end <= a_start,
+                    "overlapping port windows: {:?} vs {:?}",
+                    ranges[i],
+                    ranges[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unleash_run_batch_enforces_time_budget_during_phase2_baselines() {
+        use rewind_core::schema::OutcomeClass;
+        use std::time::Duration;
+        use tempfile::tempdir;
+
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let mut exec = JvmProbeExecutor {
+            store,
+            modules: BTreeMap::new(),
+            jobs: 2,
+            start: Instant::now() - Duration::from_millis(50),
+            time_budget_ms: 10,
+        };
+        let specs: Vec<ProbeSpec> = (0..3)
+            .map(|i| ProbeSpec {
+                module: "m".to_string(),
+                targets: vec![format!("p.Test{i}")],
+                seed: i as u64,
+                ..ProbeSpec::default()
+            })
+            .collect();
+
+        let outcomes = exec.run_batch(&specs);
+        assert_eq!(outcomes.len(), 3);
+        for outcome in outcomes {
+            assert_eq!(outcome.outcome, OutcomeClass::HarnessError);
+            assert_eq!(
+                outcome.failure_message.as_deref(),
+                Some("time budget exceeded")
+            );
+        }
     }
 }

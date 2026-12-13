@@ -56,7 +56,15 @@ crate.from_cargo(
     name = "crates",
     cargo_lockfile = "//:Cargo.lock",
     lockfile = "//:cargo-bazel-lock.json",
-    manifests = ["//:Cargo.toml"],
+    manifests = [
+        "//:Cargo.toml",
+        "//crates/rewind-core:Cargo.toml",
+        "//crates/rewind-cli-common:Cargo.toml",
+        "//crates/rewindjvm-cli:Cargo.toml",
+        "//crates/rewindpy-cli:Cargo.toml",
+        "//crates/rewind-mcp:Cargo.toml",
+        "//crates/rewind-cli:Cargo.toml",
+    ],
     # rules_rust matches crate selects on OS and CPU only, so the gnu triples
     # also cover the musl platforms.
     supported_platform_triples = [
@@ -112,7 +120,7 @@ gradle_dist_ext.distribution(
 )
 use_repo(gradle_dist_ext, "gradle_dist")
 
-# MARK: - Python (hermetic CPython 3.12 + pytest)
+# MARK: - Python (hermetic CPython 3.13 + pytest)
 rules_python_config = use_extension("@rules_python//python/extensions:config.bzl", "config")
 rules_python_config.explicit_init_py(default = True)
 

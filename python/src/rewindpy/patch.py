@@ -1179,21 +1179,23 @@ class RewindQueue:
         hb_snap = hb_vcs.popleft() if hb_vcs else None
         return item, hb_snap
 
-    def shutdown(self, immediate: bool = False) -> None:
-        with self.mutex:
-            self.is_shutdown = True
-            if immediate:
-                while self._qsize():
-                    self._get()
-                    if self.unfinished_tasks:
-                        self.unfinished_tasks -= 1
-                hb_vcs = getattr(self, "_hb_vcs", None)
-                if hb_vcs:
-                    hb_vcs.clear()
-                if not self.unfinished_tasks:
-                    self.all_tasks_done.notify_all()
-            self.not_empty.notify_all()
-            self.not_full.notify_all()
+    if hasattr(_orig.orig_Queue, "shutdown"):
+
+        def shutdown(self, immediate: bool = False) -> None:
+            with self.mutex:
+                self.is_shutdown = True
+                if immediate:
+                    while self._qsize():
+                        self._get()
+                        if self.unfinished_tasks:
+                            self.unfinished_tasks -= 1
+                    hb_vcs = getattr(self, "_hb_vcs", None)
+                    if hb_vcs:
+                        hb_vcs.clear()
+                    if not self.unfinished_tasks:
+                        self.all_tasks_done.notify_all()
+                self.not_empty.notify_all()
+                self.not_full.notify_all()
 
     def task_done(self) -> None:
         with self.all_tasks_done:
@@ -1792,6 +1794,34 @@ class _StatProxy:
         return bool(self._raw == other)
 
 
+_STAT_SEQUENCE_FIELDS = frozenset(
+    ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime")
+)
+_STAT_EXTRA_FIELDS: tuple[str, ...] = tuple(
+    k for k in dir(os.stat_result) if k.startswith("st_") and k not in _STAT_SEQUENCE_FIELDS
+)
+
+
+def _wrap_stat_result(raw: os.stat_result, tracked_mtime: _TrackedNativeMtimeFloat) -> Any:
+    try:
+        seq = (
+            raw[0],
+            raw[1],
+            raw[2],
+            raw[3],
+            raw[4],
+            raw[5],
+            raw[6],
+            raw.st_atime,
+            tracked_mtime,
+            raw.st_ctime,
+        )
+        extra = {k: getattr(raw, k) for k in _STAT_EXTRA_FIELDS if hasattr(raw, k)}
+        return os.stat_result(seq, extra)
+    except Exception:
+        return _StatProxy(raw, tracked_mtime)
+
+
 def _record_clock_manifest_only(sched: Any, api_name: str, *, start_depth: int = 3) -> None:
     if not getattr(sched, "record_manifest", False) or sched._should_bypass_sync():
         return
@@ -2109,7 +2139,7 @@ def _patched_os_stat(*args: Any, **kwargs: Any) -> Any:
     ):
         skip, _ = _inspect_user_caller(sched, wrapper_modules=("pathlib",), start_depth=2)
         if not skip:
-            return _StatProxy(raw, _TrackedNativeMtimeFloat(raw.st_mtime))
+            return _wrap_stat_result(raw, _TrackedNativeMtimeFloat(raw.st_mtime))
     return raw
 
 
@@ -2836,6 +2866,8 @@ def _get_coop_sqlite_conn_cls(base_cls: type) -> type:
             return _sqlite_cooperative_call(super().rollback)
 
         def backup(self, target: Any, *args: Any, **kwargs: Any) -> Any:
+            if hasattr(target, "_conn") and type(target).__name__ == "_ShufflingConnectionProxy":
+                target = target._conn
             sched = get_active_scheduler()
             if (
                 sched is None
@@ -3928,9 +3960,43 @@ def _maybe_record_env_read(key: Any, val_or_none: Any, *, start_depth: int = 3) 
     rec_env(key_str, val_str)
 
 
+def _is_env_hook_unsafe_reentrant(key: Any) -> bool:
+    if (
+        (isinstance(key, (str, bytes)) and key in ("TZ", b"TZ"))
+        or "time_machine" in sys.modules
+        or "_time_machine" in sys.modules
+    ):
+        try:
+            frame: Any = sys._getframe(2)
+        except ValueError:
+            return True
+        for _ in range(4):
+            if frame is None:
+                break
+            f_globals = frame.f_globals
+            mod_name = f_globals.get("__name__", "") if f_globals else ""
+            filename = frame.f_code.co_filename or ""
+            if (
+                mod_name.startswith("time_machine")
+                or mod_name.startswith("_time_machine")
+                or "time_machine" in filename
+            ):
+                return True
+            frame = frame.f_back
+    return False
+
+
 def _patched_os_getenv(key: Any, default: Any = None) -> Any:
     ident = _orig.orig_get_ident()
-    if ident in _IN_ENV_HOOK or ident in _IN_MANIFEST_HOOK:
+    sched = get_active_scheduler()
+    if (
+        sched is None
+        or not getattr(sched, "record_manifest", False)
+        or sched._should_bypass_sync()
+        or ident in _IN_ENV_HOOK
+        or ident in _IN_MANIFEST_HOOK
+        or _is_env_hook_unsafe_reentrant(key)
+    ):
         return _orig.orig_os_getenv(key, default)
     _IN_ENV_HOOK.add(ident)
     try:
@@ -3950,7 +4016,16 @@ def _patched_os_getenv(key: Any, default: Any = None) -> Any:
 
 def _patched_environ_getitem(self: Any, key: Any) -> Any:
     ident = _orig.orig_get_ident()
-    if ident in _IN_ENV_HOOK or ident in _IN_MANIFEST_HOOK:
+    sched = get_active_scheduler()
+    if (
+        sched is None
+        or not getattr(sched, "record_manifest", False)
+        or sched._should_bypass_sync()
+        or ident in _IN_ENV_HOOK
+        or ident in _IN_MANIFEST_HOOK
+        or self is not os.environ
+        or _is_env_hook_unsafe_reentrant(key)
+    ):
         return _orig.orig_environ_getitem(self, key)
     _IN_ENV_HOOK.add(ident)
     try:
@@ -3967,12 +4042,24 @@ def _patched_environ_getitem(self: Any, key: Any) -> Any:
 
 def _patched_environ_get(self: Any, key: Any, default: Any = None) -> Any:
     ident = _orig.orig_get_ident()
-    if ident in _IN_ENV_HOOK or ident in _IN_MANIFEST_HOOK:
-        return _orig.orig_environ_get(self, key, default)
+    sched = get_active_scheduler()
+    if (
+        sched is None
+        or not getattr(sched, "record_manifest", False)
+        or sched._should_bypass_sync()
+        or ident in _IN_ENV_HOOK
+        or ident in _IN_MANIFEST_HOOK
+        or self is not os.environ
+        or _is_env_hook_unsafe_reentrant(key)
+    ):
+        try:
+            return _orig.orig_environ_getitem(self, key)
+        except KeyError:
+            return default
     _IN_ENV_HOOK.add(ident)
     try:
         try:
-            env_val = self[key]
+            env_val = _orig.orig_environ_getitem(self, key)
             res = env_val
         except KeyError:
             env_val = None
@@ -3985,12 +4072,25 @@ def _patched_environ_get(self: Any, key: Any, default: Any = None) -> Any:
 
 def _patched_environ_contains(self: Any, key: Any) -> bool:
     ident = _orig.orig_get_ident()
-    if ident in _IN_ENV_HOOK or ident in _IN_MANIFEST_HOOK:
-        return _orig.orig_environ_contains(self, key)
+    sched = get_active_scheduler()
+    if (
+        sched is None
+        or not getattr(sched, "record_manifest", False)
+        or sched._should_bypass_sync()
+        or ident in _IN_ENV_HOOK
+        or ident in _IN_MANIFEST_HOOK
+        or self is not os.environ
+        or _is_env_hook_unsafe_reentrant(key)
+    ):
+        try:
+            _orig.orig_environ_getitem(self, key)
+            return True
+        except KeyError:
+            return False
     _IN_ENV_HOOK.add(ident)
     try:
         try:
-            env_val = self[key]
+            env_val = _orig.orig_environ_getitem(self, key)
             present = True
         except KeyError:
             env_val = None
@@ -4254,16 +4354,39 @@ def _patched_builtins_iter(obj: Any, sentinel: Any = _SENTINEL) -> Any:
     return _orig.orig_builtins_iter(_maybe_shuffle_raw_set(obj, start_depth=3))
 
 
-def _patched_weakref_finalize(obj: Any, func: Any, /, *args: Any, **kwargs: Any) -> Any:
-    fin = _orig.orig_weakref_finalize(obj, func, *args, **kwargs)
-    sched = get_active_scheduler()
-    if sched is not None and not sched._should_bypass_sync():
-        reg_fin = getattr(sched, "register_finalizer", None)
-        if reg_fin is not None:
-            skip, loc = _inspect_user_caller(sched, start_depth=2)
-            if not skip:
-                reg_fin(weakref.ref(obj), fin, loc=loc)
-    return fin
+class _RewindWeakrefFinalizeMeta(type):
+    def __call__(cls, obj: Any, func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        fin = _orig.orig_weakref_finalize(obj, func, *args, **kwargs)
+        sched = get_active_scheduler()
+        if sched is not None and not sched._should_bypass_sync():
+            reg_fin = getattr(sched, "register_finalizer", None)
+            if reg_fin is not None:
+                skip, loc = _inspect_user_caller(sched, start_depth=2)
+                if not skip:
+                    reg_fin(weakref.ref(obj), fin, loc=loc)
+        return fin
+
+    def __getattr__(cls, name: str) -> Any:
+        return getattr(_orig.orig_weakref_finalize, name)
+
+    def __setattr__(cls, name: str, value: Any) -> None:
+        setattr(_orig.orig_weakref_finalize, name, value)
+
+    def __delattr__(cls, name: str) -> None:
+        delattr(_orig.orig_weakref_finalize, name)
+
+    def __instancecheck__(cls, instance: Any) -> bool:
+        return isinstance(instance, _orig.orig_weakref_finalize)
+
+    def __subclasscheck__(cls, subclass: Any) -> bool:
+        return subclass is cls or issubclass(subclass, _orig.orig_weakref_finalize)
+
+
+class _RewindWeakrefFinalize(metaclass=_RewindWeakrefFinalizeMeta):
+    """Transparent proxy for weakref.finalize forwarding class attributes (incl. _registered_with_atexit)."""
+
+
+_patched_weakref_finalize = _RewindWeakrefFinalize
 
 
 class _RewindScandirIterator:
@@ -4377,49 +4500,81 @@ def _patched_glob_glob(pathname: Any, *args: Any, **kwargs: Any) -> list[Any]:
     return entries
 
 
+def _lazy_shuffled_fs_iter(
+    orig_iter_fn: Callable[[], Iterator[Any]],
+    path_label: str,
+    *,
+    sort_key: Callable[[Any], Any] | None = None,
+    start_depth: int = 2,
+) -> Iterator[Any]:
+    sched = get_active_scheduler()
+    if sched is None or not sched.listdir_shuffle or sched._should_bypass_sync():
+        return orig_iter_fn()
+    ident = _orig.orig_get_ident()
+    if ident in _IN_LISTDIR_SHUFFLE:
+        return orig_iter_fn()
+    skip, loc = _inspect_fs_caller(sched, _FS_WRAPPER_MODULES, _FS_INTERNAL_SKIP_PREFIXES, start_depth=start_depth)
+    if skip:
+        return orig_iter_fn()
+
+    def _gen() -> Iterator[Any]:
+        cur_sched = get_active_scheduler()
+        cur_ident = _orig.orig_get_ident()
+        if (
+            cur_sched is None
+            or not cur_sched.listdir_shuffle
+            or cur_sched._should_bypass_sync()
+            or cur_ident in _IN_LISTDIR_SHUFFLE
+        ):
+            yield from orig_iter_fn()
+            return
+        _IN_LISTDIR_SHUFFLE.add(cur_ident)
+        try:
+            entries = list(orig_iter_fn())
+        finally:
+            _IN_LISTDIR_SHUFFLE.discard(cur_ident)
+        if len(entries) > 1:
+            if sort_key is not None:
+                entries.sort(key=sort_key)
+            else:
+                entries.sort()
+            cur_sched.shuffle_fs_entries(entries, path_label, loc=loc)
+        yield from entries
+
+    return _gen()
+
+
 def _patched_glob_iglob(pathname: Any, *args: Any, **kwargs: Any) -> Any:
-    handled, entries = _run_shuffled_fs_listing(
-        lambda: list(_orig.orig_glob_iglob(pathname, *args, **kwargs)),
+    return _lazy_shuffled_fs_iter(
+        lambda: _orig.orig_glob_iglob(pathname, *args, **kwargs),
         _format_fs_path_for_event(pathname),
     )
-    if not handled:
-        return _orig.orig_glob_iglob(pathname, *args, **kwargs)
-    return iter(entries)
 
 
 def _patched_Path_iterdir(self: Any) -> Any:
-    handled, entries = _run_shuffled_fs_listing(
-        lambda: list(_orig.orig_Path_iterdir(self)),
+    return _lazy_shuffled_fs_iter(
+        lambda: _orig.orig_Path_iterdir(self),
         _format_fs_path_for_event(self),
         sort_key=lambda p: os.fspath(p),
     )
-    if not handled:
-        return _orig.orig_Path_iterdir(self)
-    return iter(entries)
 
 
 def _patched_Path_glob(self: Any, *args: Any, **kwargs: Any) -> Any:
     pattern = args[0] if args else kwargs.get("pattern", "")
-    handled, entries = _run_shuffled_fs_listing(
-        lambda: list(_orig.orig_Path_glob(self, *args, **kwargs)),
+    return _lazy_shuffled_fs_iter(
+        lambda: _orig.orig_Path_glob(self, *args, **kwargs),
         _format_fs_path_for_event(f"{self}/{pattern}"),
         sort_key=lambda p: os.fspath(p),
     )
-    if not handled:
-        return _orig.orig_Path_glob(self, *args, **kwargs)
-    return iter(entries)
 
 
 def _patched_Path_rglob(self: Any, *args: Any, **kwargs: Any) -> Any:
     pattern = args[0] if args else kwargs.get("pattern", "")
-    handled, entries = _run_shuffled_fs_listing(
-        lambda: list(_orig.orig_Path_rglob(self, *args, **kwargs)),
+    return _lazy_shuffled_fs_iter(
+        lambda: _orig.orig_Path_rglob(self, *args, **kwargs),
         _format_fs_path_for_event(f"{self}/**/{pattern}"),
         sort_key=lambda p: os.fspath(p),
     )
-    if not handled:
-        return _orig.orig_Path_rglob(self, *args, **kwargs)
-    return iter(entries)
 
 
 def _before_fs_op(path: Any, op: str, *, start_depth: int = 3) -> tuple[Any, bool]:
@@ -5594,6 +5749,34 @@ def _patched_BaseEventLoop_create_future(self: Any) -> Any:
     return _orig.orig_BaseEventLoop_create_future(self)
 
 
+def _wrap_asyncio_task_factory(factory: Any) -> Any:
+    if factory is None:
+        return None
+    if getattr(factory, "_rewind_wrapped_task_factory", False):
+        return factory
+
+    def _rewind_task_factory(loop: Any, coro: Any, **kwargs: Any) -> Any:
+        sched = get_active_scheduler()
+        pushed = sched.push_pending_task_creator_vc() if (sched is not None and not sched._should_bypass_sync()) else False
+        try:
+            task = factory(loop, coro, **kwargs)
+        finally:
+            if pushed and sched is not None:
+                sched.pop_pending_task_creator_vc(pushed)
+        if sched is not None and not sched._should_bypass_sync() and task is not None:
+            if hasattr(task, "done") and task.done():
+                sched.on_asyncio_task_completed(task)
+        return task
+
+    _rewind_task_factory._rewind_wrapped_task_factory = True  # type: ignore[attr-defined]
+    _rewind_task_factory._rewind_orig_factory = factory  # type: ignore[attr-defined]
+    return _rewind_task_factory
+
+
+def _patched_BaseEventLoop_set_task_factory(self: Any, factory: Any) -> None:
+    _orig.orig_BaseEventLoop_set_task_factory(self, _wrap_asyncio_task_factory(factory))
+
+
 def _patched_BaseEventLoop_create_task(
     self: Any,
     coro: Any,
@@ -5620,15 +5803,33 @@ def _patched_BaseEventLoop_create_task(
         except TypeError:
             task = None
     if task is None:
-        task = _orig.orig_BaseEventLoop_create_task(self, coro, name=name, **kwargs)
+        task_factory = getattr(self, "_task_factory", None)
+        if (
+            task_factory is not None
+            and not getattr(task_factory, "_rewind_wrapped_task_factory", False)
+            and sched is not None
+            and not sched._should_bypass_sync()
+        ):
+            pushed = sched.push_pending_task_creator_vc()
+            try:
+                task = _orig.orig_BaseEventLoop_create_task(self, coro, name=name, **kwargs)
+            finally:
+                sched.pop_pending_task_creator_vc(pushed)
+        else:
+            task = _orig.orig_BaseEventLoop_create_task(self, coro, name=name, **kwargs)
     if sched is not None and not sched._should_bypass_sync():
-        # O(1) per-loop bump; each loop turn re-counts its own tasks (completions) via set_active_asyncio_tasks.
-        sched.set_asyncio_loop_task_count(self, 1, delta=True)
+        already_done = bool(hasattr(task, "done") and task.done())
+        if not already_done:
+            # O(1) per-loop bump; each loop turn re-counts its own tasks (completions) via set_active_asyncio_tasks.
+            sched.set_asyncio_loop_task_count(self, 1, delta=True)
         sched.on_asyncio_task_created(
             task,
             explicit_context=context,
             loc=_external_caller_loc(sched),
         )
+        if already_done:
+            sched.on_asyncio_task_completed(task)
+            sched.on_asyncio_future_observed(task)
     return task
 
 
@@ -5796,7 +5997,7 @@ def _patched_asyncio_Condition_notify(self: Any, n: int) -> None:
     if not getattr(sched, "asyncio_order_chaos", False):
         candidates = _first_pending_waiters(self._waiters, n)
         if candidates:
-            sched.on_asyncio_sync_release(self, prefix="acond")
+            sched.on_asyncio_cond_notify(self, candidates)
         _asyncio_stdlib_wake(
             sched, self, candidates,
             lambda: _orig.orig_asyncio_Condition_notify(self, n), op="asyncio.cond_notify", prefix="acond",
@@ -5807,7 +6008,6 @@ def _patched_asyncio_Condition_notify(self: Any, n: int) -> None:
     pending = [fut for fut in self._waiters if not fut.done()]
     if not pending:
         return
-    sched.on_asyncio_sync_release(self, prefix="acond")
     ordered = sched.permute_asyncio_waiters(
         pending,
         op="asyncio.cond_notify",
@@ -5816,13 +6016,17 @@ def _patched_asyncio_Condition_notify(self: Any, n: int) -> None:
         loc=_external_caller_loc(sched),
         labels=[_asyncio_waiter_label(sched, fut) for fut in pending],
     )
-    woken = 0
+    woken_futs: list[Any] = []
     for fut in ordered:
-        if woken >= n:
+        if len(woken_futs) >= n:
             break
         if not fut.done():
-            woken += 1
-            fut.set_result(False)
+            woken_futs.append(fut)
+    if woken_futs:
+        sched.on_asyncio_cond_notify(self, woken_futs)
+        for fut in woken_futs:
+            if not fut.done():
+                fut.set_result(False)
 
 
 def _patched_asyncio_Condition_notify_public(self: Any, n: int = 1) -> None:
@@ -5859,7 +6063,7 @@ async def _patched_asyncio_Condition_wait(self: Any) -> bool:
     if res:
         sched = get_active_scheduler()
         if sched is not None and not sched._should_bypass_sync():
-            sched.on_asyncio_sync_acquire(self, prefix="acond")
+            sched.on_asyncio_cond_wait_done(self)
     return res
 
 
@@ -6783,14 +6987,114 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
     if ntodo:
         # F-PY-13: a turn that runs handles is one recorded scheduler step.
         sched.note_asyncio_turn_step(self, timers_fired=timers_fired)
-    ready = self._ready
-    for _ in range(ntodo):
-        handle = ready.popleft()
-        if handle._cancelled:
-            continue
-        _run_asyncio_handle(self, handle)
+        ready = self._ready
+        try:
+            for _ in range(ntodo):
+                handle = ready.popleft()
+                if handle._cancelled:
+                    continue
+                _run_asyncio_handle(self, handle)
+        finally:
+            sched.latch_asyncio_clock_read_seq(self)
     handle = None
     _register_loop_asyncgens(sched, self)
+
+
+_CANCEL_CHAOS_HARNESS_ANY_PREFIXES = ("_pytest", "pluggy")
+_CANCEL_CHAOS_ANYIO_PREFIXES = ("anyio._backends",)
+
+
+def _frame_or_code_matches_prefix(mod_name: str, filename: str, prefixes: tuple[str, ...]) -> bool:
+    if mod_name and _is_module_in(mod_name, prefixes):
+        return True
+    if filename:
+        norm_fn = filename.replace("\\", "/")
+        for prefix in prefixes:
+            pkg_path = prefix.replace(".", "/")
+            if (
+                f"/{pkg_path}/" in norm_fn
+                or norm_fn.endswith(f"/{pkg_path}.py")
+                or norm_fn.startswith(f"{pkg_path}/")
+                or norm_fn == f"{pkg_path}.py"
+            ):
+                return True
+    return False
+
+
+def _is_cancel_chaos_harness_task(task: Any) -> bool:
+    get_coro = getattr(task, "get_coro", None)
+    coro = get_coro() if callable(get_coro) else getattr(task, "_coro", None)
+    chain_entries: list[tuple[str, str]] = []
+    cur = coro
+    for _ in range(32):
+        if cur is None:
+            break
+        frame = (
+            getattr(cur, "cr_frame", None)
+            or getattr(cur, "gi_frame", None)
+            or getattr(cur, "ag_frame", None)
+        )
+        if frame is not None:
+            f_globals = getattr(frame, "f_globals", None)
+            mod_name = f_globals.get("__name__", "") if isinstance(f_globals, dict) else ""
+            code = getattr(frame, "f_code", None)
+            filename = (getattr(code, "co_filename", "") or "") if code is not None else ""
+            chain_entries.append((mod_name, filename))
+        else:
+            code = (
+                getattr(cur, "cr_code", None)
+                or getattr(cur, "gi_code", None)
+                or getattr(cur, "ag_code", None)
+            )
+            if code is not None:
+                filename = getattr(code, "co_filename", "") or ""
+                chain_entries.append(("", filename))
+        nxt = (
+            getattr(cur, "cr_await", None)
+            or getattr(cur, "ag_await", None)
+            or getattr(cur, "gi_yieldfrom", None)
+        )
+        if nxt is cur:
+            break
+        cur = nxt
+
+    stack_entries: list[tuple[str, str]] = []
+    get_stack = getattr(task, "get_stack", None)
+    if callable(get_stack):
+        try:
+            frames = get_stack()
+        except Exception:
+            frames = ()
+        for frame in frames or ():
+            f_globals = getattr(frame, "f_globals", None)
+            mod_name = f_globals.get("__name__", "") if isinstance(f_globals, dict) else ""
+            code = getattr(frame, "f_code", None)
+            filename = (getattr(code, "co_filename", "") or "") if code is not None else ""
+            stack_entries.append((mod_name, filename))
+
+    for mod_name, filename in chain_entries:
+        if _frame_or_code_matches_prefix(mod_name, filename, _CANCEL_CHAOS_HARNESS_ANY_PREFIXES):
+            return True
+    for mod_name, filename in stack_entries:
+        if _frame_or_code_matches_prefix(mod_name, filename, _CANCEL_CHAOS_HARNESS_ANY_PREFIXES):
+            return True
+
+    if chain_entries:
+        root_mod, root_fn = chain_entries[0]
+        if _frame_or_code_matches_prefix(root_mod, root_fn, _CANCEL_CHAOS_ANYIO_PREFIXES):
+            return True
+        inner_mod, inner_fn = chain_entries[-1]
+        if _frame_or_code_matches_prefix(inner_mod, inner_fn, _CANCEL_CHAOS_ANYIO_PREFIXES):
+            return True
+    elif stack_entries:
+        root_mod, root_fn = stack_entries[0]
+        if _frame_or_code_matches_prefix(root_mod, root_fn, _CANCEL_CHAOS_ANYIO_PREFIXES):
+            return True
+    if stack_entries:
+        inner_mod, inner_fn = stack_entries[-1]
+        if _frame_or_code_matches_prefix(inner_mod, inner_fn, _CANCEL_CHAOS_ANYIO_PREFIXES):
+            return True
+    return False
 
 
 def _maybe_asyncio_cancel_chaos(self: Any, sched: Any) -> None:
@@ -6808,6 +7112,7 @@ def _maybe_asyncio_cancel_chaos(self: Any, sched: Any) -> None:
             and not t.done()
             and not (hasattr(t, "cancelling") and t.cancelling() > 0)
             and _is_task_suspended_at_await(t)
+            and not _is_cancel_chaos_harness_task(t)
         ]
         if candidates:
             candidates.sort(key=lambda t: sched.get_asyncio_task_label(t))
@@ -6835,8 +7140,11 @@ def _run_once_dispatch_order_chaos(self: Any, sched: Any, *, timers_fired: bool 
     sched.note_asyncio_turn_step(self, timers_fired=timers_fired)  # F-PY-13
     if ready_len == 1:
         handle = self._ready.popleft()
-        if not handle._cancelled:
-            _run_asyncio_handle(self, handle)
+        try:
+            if not handle._cancelled:
+                _run_asyncio_handle(self, handle)
+        finally:
+            sched.latch_asyncio_clock_read_seq(self)
         handle = None
         _register_loop_asyncgens(sched, self)
         return
@@ -6849,8 +7157,11 @@ def _run_once_dispatch_order_chaos(self: Any, sched: Any, *, timers_fired: bool 
         self._ready.rotate(-idx)
         handle = self._ready.popleft()
         self._ready.rotate(idx)
-    if not handle._cancelled:
-        _run_asyncio_handle(self, handle)
+    try:
+        if not handle._cancelled:
+            _run_asyncio_handle(self, handle)
+    finally:
+        sched.latch_asyncio_clock_read_seq(self)
     handle = None
     _register_loop_asyncgens(sched, self)
 
@@ -7065,6 +7376,7 @@ def install_patches(
     asyncio.BaseEventLoop.run_until_complete = _patched_BaseEventLoop_run_until_complete  # type: ignore[method-assign]
     asyncio.BaseEventLoop.close = _patched_BaseEventLoop_close  # type: ignore[method-assign]
     asyncio.BaseEventLoop.create_task = _patched_BaseEventLoop_create_task  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.set_task_factory = _patched_BaseEventLoop_set_task_factory  # type: ignore[method-assign]
     asyncio.BaseEventLoop.create_future = _patched_BaseEventLoop_create_future  # type: ignore[method-assign]
     asyncio.BaseEventLoop.call_at = _patched_BaseEventLoop_call_at
     asyncio.BaseEventLoop.time = _patched_BaseEventLoop_time
@@ -7321,6 +7633,7 @@ def uninstall_patches() -> None:
     asyncio.BaseEventLoop.run_until_complete = _orig.orig_BaseEventLoop_run_until_complete  # type: ignore[method-assign]
     asyncio.BaseEventLoop.close = _orig.orig_BaseEventLoop_close  # type: ignore[method-assign]
     asyncio.BaseEventLoop.create_task = _orig.orig_BaseEventLoop_create_task  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.set_task_factory = _orig.orig_BaseEventLoop_set_task_factory  # type: ignore[method-assign]
     asyncio.BaseEventLoop.create_future = _orig.orig_BaseEventLoop_create_future  # type: ignore[method-assign]
     asyncio.BaseEventLoop.call_at = _orig.orig_BaseEventLoop_call_at
     asyncio.BaseEventLoop.time = _orig.orig_BaseEventLoop_time

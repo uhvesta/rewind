@@ -666,6 +666,7 @@ public final class RewindScheduler {
         final long[] recentClockDeltas = new long[8];
         int recentClockDeltaCursor = 0;
         int consecutiveSpuriousWakeups = 0;
+        long spuriousWakeupDeadlineNs = 0L;
         int tinyPollCount = 0;
         long tinyPollStartNs = 0L; int clockReadsSinceTinyPoll = 0; // A2:TIME-07
         long pctBand = 0L;
@@ -683,6 +684,7 @@ public final class RewindScheduler {
         int nonProgressDemoteMark = 0;
         volatile boolean waitingInScheduler = false;
         volatile boolean yieldedByWatchdog = false;
+        volatile boolean schedulerClearedInterrupt = false;
         /** Reactor wait key (RewindIoReactor Dir/Listener/SELECTORS_KEY) while virtually blocked in {@link #awaitIoReady}. */
         Object ioWaitKey;
         BooleanSupplier ioReadyPredicate = null;
@@ -702,6 +704,8 @@ public final class RewindScheduler {
         final String[] leaseOps = new String[64];
         final String[] leaseLocs = new String[64];
         final String[] leaseRes = new String[64];
+        final Object[] leaseReadTargets = new Object[64];
+        Object pendingReadTarget = null;
         final Condition turnCond;
 
         ThreadState(int id, Thread javaThread, Condition turnCond) {
@@ -939,74 +943,77 @@ public final class RewindScheduler {
     }
 
     public static boolean isExternalBoundaryActive() {
-        return active && externalBoundaryActive;
+        return isActive() && externalBoundaryActive;
     }
 
     public static boolean isSubprocessBoundaryActive() {
-        return active && subprocessBoundaryActive;
+        return isActive() && subprocessBoundaryActive;
     }
 
     public static boolean isHermeticFsActive() {
-        return active && hermeticFsBoundaryActive;
+        return isActive() && hermeticFsBoundaryActive;
     }
 
     public static boolean isListdirShuffleActive() {
-        return active && listdirShuffleBoundaryActive;
+        return isActive() && listdirShuffleBoundaryActive;
     }
 
     public static boolean isCheckResourceLeaksActive() {
-        return active && checkResourceLeaksBoundaryActive;
+        return isActive() && checkResourceLeaksBoundaryActive;
     }
 
     public static boolean isSeedEntropyActive() {
-        return active && seedEntropyBoundaryActive;
+        return isActive() && seedEntropyBoundaryActive;
     }
 
     public static boolean isDetectRacesActive() {
-        return active && detectRacesBoundaryActive;
+        return isActive() && detectRacesBoundaryActive;
     }
 
     public static boolean isStaleReadsActive() {
-        return active && staleReadsBoundaryActive;
+        return isActive() && staleReadsBoundaryActive;
     }
 
     public static boolean isCollectionShuffleActive() {
-        return active && COLLECTION_SHUFFLE_ACTIVE;
+        return isActive() && COLLECTION_SHUFFLE_ACTIVE;
     }
 
     public static boolean isCheckStaticMutationActive() {
-        return active && CHECK_STATIC_MUTATION_ACTIVE;
+        return isActive() && CHECK_STATIC_MUTATION_ACTIVE;
     }
 
     public static boolean isDetectPortLeaksActive() {
-        return active && DETECT_PORT_LEAKS_ACTIVE;
+        return isActive() && DETECT_PORT_LEAKS_ACTIVE;
     }
 
     public static boolean isDetectCheckThenActActive() {
-        return active && DETECT_CHECK_THEN_ACT_ACTIVE;
+        return isActive() && DETECT_CHECK_THEN_ACT_ACTIVE;
     }
 
     public static boolean isDetectFragileAssertsActive() {
-        return active && DETECT_FRAGILE_ASSERTS_ACTIVE;
+        return isActive() && DETECT_FRAGILE_ASSERTS_ACTIVE;
     }
 
     public static boolean isManifestActive() {
-        return active && MANIFEST_ACTIVE;
+        return isActive() && MANIFEST_ACTIVE;
     }
 
     public static boolean isFragileAssertsEnabled() {
-        return active && DETECT_FRAGILE_ASSERTS_ACTIVE;
+        return isActive() && DETECT_FRAGILE_ASSERTS_ACTIVE;
     }
 
     public static boolean isDetectCheckThenActEnabled() {
-        return active && DETECT_CHECK_THEN_ACT_ACTIVE;
+        return isActive() && DETECT_CHECK_THEN_ACT_ACTIVE;
     }
 
     public static boolean isDetectPortLeaksEnabled() {
-        return active && DETECT_PORT_LEAKS_ACTIVE;
+        return isActive() && DETECT_PORT_LEAKS_ACTIVE;
     }
 
     public static void touchHeartbeat() {
+        if (FOREIGN_ASYNC_THREADS.get() != 0 && inForeignAsyncWork()) {
+            return;
+        }
         RewindScheduler sched = currentInstance;
         if (sched != null) {
             sched.heartbeatSeq++;
@@ -1157,6 +1164,7 @@ public final class RewindScheduler {
     }
 
     private final IdentityHashMap<Thread, ThreadState> threadMap = new IdentityHashMap<>();
+    private volatile int pendingSchedulerInterruptCount = 0;
     private final TreeMap<Integer, ThreadState> threadsById = new TreeMap<>();
     private final TreeMap<Integer, ThreadState> liveThreadsById = new TreeMap<>();
     private final WeakIdentityMap<Object, VirtualMonitor> monitors = new WeakIdentityMap<>();
@@ -2889,6 +2897,15 @@ public final class RewindScheduler {
     }
 
     private static final long SHARED_FIELD_MASK = -1L;
+    private static final long FIELD_SEEN_READ = 1L << 56;
+    private static final long FIELD_SEEN_WRITE = 1L << 57;
+    private static final int FIELD_PROBE_SHIFT = 58;
+    private static final long FIELD_PROBE_MASK = 0xFL << FIELD_PROBE_SHIFT;
+    private static final long FIELD_OWNER_BITS_MASK = (1L << 56) - 1L;
+    private static final int MAX_SINGLE_OWNER_RMW_PROBES = 3;
+    private static final int FIELD_ACCESS_SKIP = 0;
+    private static final int FIELD_ACCESS_PROBE = 1;
+    private static final int FIELD_ACCESS_SHARED = 2;
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, Long>> sharedFieldOwners =
             new ConcurrentHashMap<>();
 
@@ -2907,7 +2924,7 @@ public final class RewindScheduler {
     }
 
     public boolean canFastSkipSingleThreadStep() {
-        if (!(active
+        if (!(isActive()
                 && !aborted
                 && !finished
                 && !spontaneousThreadAdopted
@@ -2923,7 +2940,7 @@ public final class RewindScheduler {
     }
 
     public boolean canFastSkipSingleThreadFieldAccess() {
-        if (!(active
+        if (!(isActive()
                 && !aborted
                 && !finished
                 && !spontaneousThreadAdopted
@@ -2944,7 +2961,7 @@ public final class RewindScheduler {
      * {@code iterations} back-edges, so the sample debits that many ticks (A2:TIME-02).
      */
     public boolean canFastSkipSingleThreadLoopBackEdge(int iterations, String loc) {
-        if (!(active
+        if (!(isActive()
                 && !aborted
                 && !finished
                 && !spontaneousThreadAdopted
@@ -3005,9 +3022,9 @@ public final class RewindScheduler {
         }
     }
 
-    private boolean shouldYieldForFieldAccess(int tid, String owner, String name) {
+    private int classifyFieldAccessForYield(int tid, String owner, String name, boolean isWrite) {
         if (!config.sharedFieldsOnly) {
-            return true;
+            return FIELD_ACCESS_SHARED;
         }
         String safeOwner = owner != null ? owner : "";
         String safeName = name != null ? name : "";
@@ -3019,29 +3036,47 @@ public final class RewindScheduler {
                 byField = prevMap;
             }
         }
-        long tidMask = (tid >= 0 && tid < 63) ? (1L << tid) : SHARED_FIELD_MASK;
+        long tidMask = (tid >= 0 && tid < 56) ? (1L << tid) : SHARED_FIELD_MASK;
         Long cur = byField.get(safeName);
         if (cur == null) {
-            Long prev = byField.putIfAbsent(safeName, Long.valueOf(tidMask));
+            long initial = (tidMask == SHARED_FIELD_MASK)
+                    ? SHARED_FIELD_MASK
+                    : (tidMask | (isWrite ? FIELD_SEEN_WRITE : FIELD_SEEN_READ));
+            Long prev = byField.putIfAbsent(safeName, Long.valueOf(initial));
             if (prev == null) {
-                return tidMask == SHARED_FIELD_MASK;
+                return tidMask == SHARED_FIELD_MASK ? FIELD_ACCESS_SHARED : FIELD_ACCESS_SKIP;
             }
             cur = prev;
         }
         long prevMask = cur.longValue();
         if (prevMask == SHARED_FIELD_MASK) {
-            return true;
+            return FIELD_ACCESS_SHARED;
         }
-        if (prevMask == tidMask) {
-            return false;
+        long prevOwner = prevMask & FIELD_OWNER_BITS_MASK;
+        if (prevOwner != tidMask) {
+            byField.put(safeName, Long.valueOf(SHARED_FIELD_MASK));
+            return FIELD_ACCESS_SHARED;
         }
-        byField.put(safeName, Long.valueOf(SHARED_FIELD_MASK));
-        return true;
+        if (liveThreadCount <= 1) {
+            return FIELD_ACCESS_SKIP;
+        }
+        if (isWrite || (prevMask & FIELD_SEEN_WRITE) != 0L) {
+            int probes = (int) ((prevMask & FIELD_PROBE_MASK) >>> FIELD_PROBE_SHIFT);
+            if (probes < MAX_SINGLE_OWNER_RMW_PROBES) {
+                long updated = (prevMask & ~FIELD_PROBE_MASK)
+                        | (isWrite ? FIELD_SEEN_WRITE : FIELD_SEEN_READ)
+                        | (((long) (probes + 1)) << FIELD_PROBE_SHIFT);
+                byField.put(safeName, Long.valueOf(updated));
+                return FIELD_ACCESS_PROBE;
+            }
+        }
+        return FIELD_ACCESS_SKIP;
     }
 
     public void checkStep(String loc, String op) {
+        if (FOREIGN_ASYNC_THREADS.get() != 0 && inForeignAsyncWork()) return;
         if (Thread.currentThread() == FAST_SINGLE_THREAD) return;
-        if (!active) return;
+        if (!isActive()) return;
         if (canFastSkipSingleThreadStep()) {
             if (config.gcChaos) {
                 maybeTriggerGcChaos(loc);
@@ -3067,6 +3102,7 @@ public final class RewindScheduler {
                     meFast.leaseOps[idx] = op != null ? op : "";
                     meFast.leaseLocs[idx] = loc != null ? loc : "";
                     meFast.leaseRes[idx] = "";
+                    meFast.leaseReadTargets[idx] = null;
                     heartbeatSeq++;
                     return;
                 }
@@ -3590,15 +3626,15 @@ public final class RewindScheduler {
     }
 
     public boolean isDetectRacesEnabled() {
-        return active && config.detectRaces;
+        return isActive() && config.detectRaces;
     }
 
     public boolean isStaleReadsEnabled() {
-        return active && config.staleReads;
+        return isActive() && config.staleReads;
     }
 
     public boolean isTimeoutChaosEnabled() {
-        return active && config.timeoutChaos;
+        return isActive() && config.timeoutChaos;
     }
 
     public boolean hasSpawnedMultipleThreads() {
@@ -3643,11 +3679,12 @@ public final class RewindScheduler {
     }
 
     private static <T> T withManagedThread(T fallback, Function<ThreadState, T> action) {
+        if (FOREIGN_ASYNC_THREADS.get() != 0 && inForeignAsyncWork()) return fallback;
         RewindScheduler sched = currentInstance;
         if (sched == null) return fallback;
         sched.schedLock.lock();
         try {
-            if (!active || sched != currentInstance) return fallback;
+            if (!isActive() || sched != currentInstance) return fallback;
             ThreadState me = sched.threadMap.get(Thread.currentThread());
             return me == null || me.exited ? fallback : action.apply(me);
         } finally {
@@ -3745,15 +3782,18 @@ public final class RewindScheduler {
     }
 
     public static boolean shouldInjectTimeoutChaosIfActive(String res, String loc) {
+        if (!isActive()) {
+            return false;
+        }
         RewindScheduler sched = currentInstance;
-        if (!active || sched == null || !sched.config.timeoutChaos) {
+        if (sched == null || !sched.config.timeoutChaos) {
             return false;
         }
         return sched.shouldInjectTimeoutChaos("", res, loc);
     }
 
     public boolean shouldInjectTimeoutChaos(String opDetail, String res, String loc) {
-        if (!active || !config.timeoutChaos) {
+        if (!isActive() || !config.timeoutChaos) {
             return false;
         }
         schedLock.lock();
@@ -3816,13 +3856,15 @@ public final class RewindScheduler {
     }
 
     public void onFieldAccess(Object target, String owner, String name, boolean isWrite, boolean isVolatile, String loc) {
+        if (FOREIGN_ASYNC_THREADS.get() != 0 && inForeignAsyncWork()) return;
         if (Thread.currentThread() == FAST_SINGLE_THREAD) return;
-        if (!active) {
+        if (!isActive()) {
             return;
         }
         if (canFastSkipSingleThreadFieldAccess()) {
             return;
         }
+        int filterAction = -1;
         if (config.sharedFieldsOnly
                 && !aborted
                 && !finished
@@ -3836,9 +3878,11 @@ public final class RewindScheduler {
                     && meFast.javaThread == curr
                     && curr == activeJavaThread
                     && !meFast.yieldedByWatchdog
-                    && meFast.clinitDepth == 0
-                    && !shouldYieldForFieldAccess(meFast.id, owner, name)) {
-                return;
+                    && meFast.clinitDepth == 0) {
+                filterAction = classifyFieldAccessForYield(meFast.id, owner, name, isWrite);
+                if (filterAction == FIELD_ACCESS_SKIP) {
+                    return;
+                }
             }
         }
         if (!isVolatile && !config.sharedFieldsOnly) {
@@ -3857,6 +3901,7 @@ public final class RewindScheduler {
                     meFast.leaseOps[idx] = isWrite ? "putfield" : "getfield";
                     meFast.leaseLocs[idx] = loc != null ? loc : "";
                     meFast.leaseRes[idx] = owner + "." + name;
+                    meFast.leaseReadTargets[idx] = isWrite ? null : target;
                     heartbeatSeq++;
                     return;
                 }
@@ -3872,14 +3917,37 @@ public final class RewindScheduler {
             if (!turbo && config.detectCheckThenAct && nextThreadId > 1 && target != null) {
                 recordFieldCheckThenActLocked(me, target, owner, name, isWrite, loc);
             }
-            if ((liveThreadCount > 1 && shouldYieldForFieldAccess(me.id, owner, name)) || config.stepCostNs > 0L) {
+            int action = FIELD_ACCESS_SKIP;
+            if (liveThreadCount > 1) {
+                action = (filterAction >= 0)
+                        ? filterAction
+                        : classifyFieldAccessForYield(me.id, owner, name, isWrite);
+            }
+            if (action == FIELD_ACCESS_SHARED || config.stepCostNs > 0L) {
+                me.pendingReadTarget = isWrite ? null : target;
+                try {
+                    yieldPointLocked(
+                            me,
+                            isWrite ? EventKind.MEM_WRITE : EventKind.MEM_READ,
+                            isWrite ? OP_PUTFIELD : OP_GETFIELD,
+                            null,
+                            loc,
+                            owner + "." + name,
+                            "",
+                            ScheduleCodec.KIND_YIELD,
+                            false
+                    );
+                } finally {
+                    me.pendingReadTarget = null;
+                }
+            } else if (action == FIELD_ACCESS_PROBE) {
                 yieldPointLocked(
                         me,
-                        isWrite ? EventKind.MEM_WRITE : EventKind.MEM_READ,
-                        isWrite ? OP_PUTFIELD : OP_GETFIELD,
-                        null,
+                        EventKind.STEP,
+                        OP_CUSTOM,
+                        "field.probe",
                         loc,
-                        owner + "." + name,
+                        "",
                         "",
                         ScheduleCodec.KIND_YIELD,
                         false
@@ -3888,7 +3956,8 @@ public final class RewindScheduler {
             // A2:JMM-01: commit volatile HB and race metadata after the last yield. No other managed thread
             // runs between here and the real access, so the bookkeeping is atomic with what the access observes.
             turbo = isInTurboPrefixLocked();
-            if (isVolatile && (config.staleReads || (!turbo && config.detectRaces)) && nextThreadId > 1 && target != null) {
+            if (isVolatile && (config.staleReads || config.detectRaces || config.detectCheckThenAct)
+                    && nextThreadId > 1 && target != null) {
                 recordVolatileHbLocked(me, target, owner, name, isWrite);
             }
             if (!turbo && config.detectRaces && nextThreadId > 1 && target != null && !isVolatile) {
@@ -4208,8 +4277,8 @@ public final class RewindScheduler {
             String loc,
             boolean staleHistory
     ) {
-        if (Thread.currentThread() == FAST_SINGLE_THREAD || !active || target == null
-                || !(config.staleReads || (establishHb && config.detectRaces))) {
+        if (Thread.currentThread() == FAST_SINGLE_THREAD || !isActive() || target == null
+                || !(config.staleReads || (establishHb && (config.detectRaces || config.detectCheckThenAct)))) {
             return;
         }
         schedLock.lock();
@@ -4301,8 +4370,8 @@ public final class RewindScheduler {
             String loc,
             boolean allowStale
     ) {
-        if (Thread.currentThread() == FAST_SINGLE_THREAD || !active || target == null
-                || !(config.staleReads || (establishHb && config.detectRaces))) {
+        if (Thread.currentThread() == FAST_SINGLE_THREAD || !isActive() || target == null
+                || !(config.staleReads || (establishHb && (config.detectRaces || config.detectCheckThenAct)))) {
             return actualVal;
         }
         schedLock.lock();
@@ -4319,6 +4388,7 @@ public final class RewindScheduler {
                 if (writeClock != null) {
                     me.hbClock = vcMerge(me.hbClock, writeClock);
                 }
+                return actualVal;
             }
             if (!config.staleReads || !allowStale) return actualVal;
             ArrayDeque<WriteRecord> history = staleFieldWrites.get(lookup);
@@ -4769,7 +4839,12 @@ public final class RewindScheduler {
                 || "getVolatile".equals(safeMethod)
                 || "getAcquire".equals(safeMethod)
                 || "getOpaque".equals(safeMethod)
-                || "getPlain".equals(safeMethod);
+                || "getPlain".equals(safeMethod)
+                || "sum".equals(safeMethod)
+                || "longValue".equals(safeMethod)
+                || "intValue".equals(safeMethod)
+                || "doubleValue".equals(safeMethod)
+                || "floatValue".equals(safeMethod);
         boolean isWrite = !isRead;
         schedLock.lock();
         try {
@@ -4835,13 +4910,21 @@ public final class RewindScheduler {
 
     public void onAtomicAfter(Object target, String methodName, boolean succeeded) {
         // A2:JMM-03: synchronization edges are needed by the race detector as well as by stale-read injection.
-        if (!active || !(config.staleReads || config.detectRaces) || target == null || methodName == null) {
+        if (!isActive() || !(config.staleReads || config.detectRaces || config.detectCheckThenAct)
+                || target == null || methodName == null) {
+            return;
+        }
+        if (target instanceof java.util.concurrent.atomic.LongAdder
+                || target instanceof java.util.concurrent.atomic.DoubleAdder
+                || target instanceof java.util.concurrent.atomic.LongAccumulator
+                || target instanceof java.util.concurrent.atomic.DoubleAccumulator) {
             return;
         }
         // A2:JMM-05/06: explicit access-mode table (java.lang.invoke.VarHandle / j.u.c.atomic docs).
         // `succeeded` is false only for a CAS / compareAndExchange that did not write.
         boolean doRead;
         boolean doWrite;
+        boolean pureStore = false;
         if ("getPlain".equals(methodName) || "setPlain".equals(methodName)
                 || "getOpaque".equals(methodName) || "setOpaque".equals(methodName)
                 || "weakCompareAndSetPlain".equals(methodName)
@@ -4855,6 +4938,7 @@ public final class RewindScheduler {
                 || "lazySet".equals(methodName) || "setRelease".equals(methodName)) {
             doRead = false;
             doWrite = true;
+            pureStore = true;
         } else if (methodName.endsWith("Acquire")) {
             // weakCompareAndSetAcquire, compareAndExchangeAcquire, getAndXAcquire: acquire only.
             doRead = true;
@@ -4884,7 +4968,98 @@ public final class RewindScheduler {
                 }
             }
             if (doWrite) {
-                atomicHb.put(target, vcClone(me.hbClock));
+                if (pureStore) {
+                    atomicHb.put(target, vcClone(me.hbClock));
+                } else {
+                    long[] prev = atomicHb.get(target);
+                    atomicHb.put(target, prev != null ? vcMerge(vcClone(prev), me.hbClock) : vcClone(me.hbClock));
+                }
+                me.hbClock = vcBump(me.hbClock, me.id);
+            }
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    private static final Object UNSAFE_STATIC_TARGET = new Object();
+
+    public void onUnsafeAccessBefore(Object target, long offset, String opName, String loc) {
+        if (!isActive() || Thread.currentThread() == FAST_SINGLE_THREAD || canFastSkipSingleThreadFieldAccess()) {
+            return;
+        }
+        boolean isRead = opName != null && opName.startsWith("get") && !opName.startsWith("getAnd");
+        schedLock.lock();
+        try {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null || me.clinitDepth > 0) return;
+            checkAbortedLocked();
+            if (liveThreadCount <= 1) return;
+            yieldPointLocked(
+                    me,
+                    isRead ? EventKind.MEM_READ : EventKind.MEM_WRITE,
+                    OP_CUSTOM,
+                    "unsafe." + (opName != null ? opName : "op"),
+                    loc,
+                    (target != null ? target.getClass().getName() : "static") + "@" + offset,
+                    "",
+                    ScheduleCodec.KIND_YIELD,
+                    false
+            );
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public void onUnsafeAccessAfter(Object target, long offset, String opName, boolean succeeded) {
+        if (!isActive() || !(config.staleReads || config.detectRaces || config.detectCheckThenAct) || opName == null) {
+            return;
+        }
+        boolean doRead = false;
+        boolean doWrite = false;
+        boolean isRmw = false;
+        if (opName.startsWith("getAndAdd") || opName.startsWith("getAndSet") || opName.startsWith("getAndBitwise")) {
+            doRead = !opName.endsWith("Release");
+            doWrite = !opName.endsWith("Acquire");
+            isRmw = true;
+        } else if (opName.startsWith("get") && (opName.endsWith("Volatile") || opName.endsWith("Acquire"))) {
+            doRead = true;
+            doWrite = false;
+        } else if ((opName.startsWith("put") && (opName.endsWith("Volatile") || opName.endsWith("Release")))
+                || opName.startsWith("putOrdered")) {
+            doRead = false;
+            doWrite = true;
+            isRmw = false;
+        } else if (opName.startsWith("compareAndSwap") || opName.startsWith("compareAndSet")
+                || opName.startsWith("weakCompareAndSet") || opName.startsWith("compareAndExchange")) {
+            doRead = !opName.endsWith("Release") && !opName.endsWith("Plain") && !opName.endsWith("Opaque");
+            doWrite = succeeded && !opName.endsWith("Acquire") && !opName.endsWith("Plain") && !opName.endsWith("Opaque");
+            isRmw = true;
+        }
+        if (!doRead && !doWrite) {
+            return;
+        }
+        schedLock.lock();
+        try {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null || me.clinitDepth > 0) return;
+            Object keyTarget = target != null ? target : UNSAFE_STATIC_TARGET;
+            String fieldId = "unsafe@" + offset;
+            expungeStaleVolatileHbLocked();
+            FieldKey lookup = new FieldKey(keyTarget, fieldId, null);
+            if (doRead) {
+                long[] prev = volatileHb.get(lookup);
+                if (prev != null) {
+                    me.hbClock = vcMerge(me.hbClock, prev);
+                }
+            }
+            if (doWrite) {
+                long[] prev = isRmw ? volatileHb.get(lookup) : null;
+                long[] snap = prev != null ? vcMerge(vcClone(prev), me.hbClock) : vcClone(me.hbClock);
+                if (volatileHb.containsKey(lookup)) {
+                    volatileHb.put(lookup, snap);
+                } else {
+                    volatileHb.put(new FieldKey(keyTarget, fieldId, volatileHbQueue), snap);
+                }
                 me.hbClock = vcBump(me.hbClock, me.id);
             }
         } finally {
@@ -5255,6 +5430,7 @@ public final class RewindScheduler {
                 throw new IllegalMonitorStateException("Current thread is not owner of monitor");
             }
             if (Thread.interrupted()) {
+                consumeInterruptHbLocked(me);
                 throw new InterruptedException();
             }
 
@@ -5271,18 +5447,22 @@ public final class RewindScheduler {
                 recordWakeupTargetsLocked(woken);
             }
 
+            boolean timed = (timeoutMs > 0 || nanos > 0);
+            long scaledTimeoutNs = timed ? scaleDurationNsForSite(satAdd(satMul(timeoutMs, 1_000_000L), nanos), loc) : 0L;
             if (config.spuriousWakeups && me.consecutiveSpuriousWakeups < 2
                     && spuriousWakeupRng.nextIntBound(100) < 40) {
                 me.consecutiveSpuriousWakeups++;
+                if (timed && scaledTimeoutNs > 0L && scaledTimeoutNs != SCALE_NEVER) {
+                    me.spuriousWakeupDeadlineNs = Math.max(me.spuriousWakeupDeadlineNs, satAdd(virtualTimeNs, scaledTimeoutNs));
+                }
                 yieldPointLocked(me, EventKind.STEP, "chaos.spurious_wakeup", loc, mon.id, "", ScheduleCodec.KIND_YIELD);
                 reacquireMonitorLocked(mon, me, savedRec, loc);
                 return true;
             }
             me.consecutiveSpuriousWakeups = 0;
 
-            boolean timed = (timeoutMs > 0 || nanos > 0);
-            long scaledTimeoutNs = timed ? scaleDurationNsForSite(satAdd(satMul(timeoutMs, 1_000_000L), nanos), loc) : 0L;
             if (timed && scaledTimeoutNs == 0L) {
+                me.spuriousWakeupDeadlineNs = 0L;
                 me.tinyPollCount = 0;
                 yieldPointLocked(me, EventKind.STEP, "object.wait.expired", loc, mon.id, "scale=0x", ScheduleCodec.KIND_YIELD);
                 reacquireMonitorLocked(mon, me, savedRec, loc);
@@ -5290,11 +5470,13 @@ public final class RewindScheduler {
             }
 
             if (timed && shouldInjectTimeoutChaosLocked(me, mon.id, loc)) {
+                me.spuriousWakeupDeadlineNs = 0L;
                 reacquireMonitorLocked(mon, me, savedRec, loc);
                 return true;
             }
 
             if (shouldInjectInterruptChaosLocked(me, mon.id, loc)) {
+                me.spuriousWakeupDeadlineNs = 0L;
                 reacquireMonitorLocked(mon, me, savedRec, loc);
                 throw new InterruptedException();
             }
@@ -5304,12 +5486,19 @@ public final class RewindScheduler {
             if (timed) {
                 me.hasTimeout = true;
                 if (scaledTimeoutNs == SCALE_NEVER) {
+                    me.spuriousWakeupDeadlineNs = 0L;
                     me.tinyPollCount = 0;
                     me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
                 } else {
                     me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, scaledTimeoutNs, Long.MAX_VALUE);
+                    if (me.spuriousWakeupDeadlineNs > me.wakeTimeNs
+                            && (me.spuriousWakeupDeadlineNs - me.wakeTimeNs) <= 1_000_000L) {
+                        me.wakeTimeNs = me.spuriousWakeupDeadlineNs;
+                    }
+                    me.spuriousWakeupDeadlineNs = 0L;
                 }
             } else {
+                me.spuriousWakeupDeadlineNs = 0L;
                 me.tinyPollCount = 0;
                 me.hasTimeout = false;
             }
@@ -5325,6 +5514,7 @@ public final class RewindScheduler {
 
             reacquireMonitorLocked(mon, me, savedRec, loc);
             if (!me.notifiedFromWait && Thread.interrupted()) {
+                consumeInterruptHbLocked(me);
                 throw new InterruptedException();
             }
             return true;
@@ -5692,6 +5882,7 @@ public final class RewindScheduler {
         try {
             while (!canAcquireLockLocked(lock, me)) {
                 if (interruptible && Thread.interrupted()) {
+                    consumeInterruptHbLocked(me);
                     throw new InterruptedException();
                 }
                 if (timeoutNs > 0L && scaledTimeoutNs != SCALE_NEVER && virtualTimeNs >= deadline) {
@@ -5715,6 +5906,7 @@ public final class RewindScheduler {
                 me.hasTimeout = false;
                 me.waitingForResource = null;
                 if (interruptible && Thread.interrupted()) {
+                    consumeInterruptHbLocked(me);
                     throw new InterruptedException();
                 }
             }
@@ -5769,14 +5961,20 @@ public final class RewindScheduler {
 
     public void lockAcquireInterruptibly(Object lockObj, boolean fair, String loc) throws InterruptedException {
         if (!active) return;
-        if (Thread.interrupted()) {
-            throw new InterruptedException();
-        }
         schedLock.lock();
         try {
             ThreadState me = requireManagedThreadLocked();
-            if (me == null) return;
+            if (me == null) {
+                if (Thread.interrupted()) {
+                    throw new InterruptedException();
+                }
+                return;
+            }
             checkAbortedLocked();
+            if (Thread.interrupted()) {
+                consumeInterruptHbLocked(me);
+                throw new InterruptedException();
+            }
             VirtualLock lock = getOrCreateVirtualLockLocked(lockObj, fair);
             if (lock.owner == me) {
                 lock.holdCount++;
@@ -5784,6 +5982,7 @@ public final class RewindScheduler {
             }
             yieldPointLocked(me, EventKind.SYNC_TRY, "lock.try", loc, lock.id, "", ScheduleCodec.KIND_YIELD);
             if (Thread.interrupted()) {
+                consumeInterruptHbLocked(me);
                 throw new InterruptedException();
             }
             if (!lock.internal && shouldInjectInterruptChaosLocked(me, lock.id, loc)) {
@@ -5829,14 +6028,20 @@ public final class RewindScheduler {
     public boolean tryLockInterruptibly(Object lockObj, boolean fair, long timeoutNs, String loc)
             throws InterruptedException {
         if (!active) return false;
-        if (Thread.interrupted()) {
-            throw new InterruptedException();
-        }
         schedLock.lock();
         try {
             ThreadState me = requireManagedThreadLocked();
-            if (me == null) return false;
+            if (me == null) {
+                if (Thread.interrupted()) {
+                    throw new InterruptedException();
+                }
+                return false;
+            }
             checkAbortedLocked();
+            if (Thread.interrupted()) {
+                consumeInterruptHbLocked(me);
+                throw new InterruptedException();
+            }
             VirtualLock lock = getOrCreateVirtualLockLocked(lockObj, fair);
             if (lock.owner == me) {
                 lock.holdCount++;
@@ -5844,6 +6049,7 @@ public final class RewindScheduler {
             }
             yieldPointLocked(me, EventKind.SYNC_TRY, "lock.try", loc, lock.id, "", ScheduleCodec.KIND_YIELD);
             if (Thread.interrupted()) {
+                consumeInterruptHbLocked(me);
                 throw new InterruptedException();
             }
             if (!lock.internal && shouldInjectInterruptChaosLocked(me, lock.id, loc)) {
@@ -6270,7 +6476,10 @@ public final class RewindScheduler {
             if (vc == null || vc.lock.owner != me) {
                 throw new IllegalMonitorStateException("Current thread does not hold lock for Condition.await");
             }
-            if (interruptible && Thread.interrupted()) throw new InterruptedException();
+            if (interruptible && Thread.interrupted()) {
+                consumeInterruptHbLocked(me);
+                throw new InterruptedException();
+            }
             if (timed && timeoutNs <= 0L) {
                 me.tinyPollCount = 0;
                 yieldPointLocked(me, EventKind.STEP, "cond.await.expired", loc, vc.id, "", ScheduleCodec.KIND_YIELD);
@@ -6295,17 +6504,21 @@ public final class RewindScheduler {
                 recordWakeupTargetsLocked(wokenOnAwait);
             }
 
+            long scaledTimeoutNs = (timed && timeoutNs > 0L) ? scaleDurationNsForSite(timeoutNs, loc) : timeoutNs;
             if (interruptible && !lock.internal && config.spuriousWakeups && me.consecutiveSpuriousWakeups < 2
                     && spuriousWakeupRng.nextIntBound(100) < 40) {
                 me.consecutiveSpuriousWakeups++;
+                if (timed && scaledTimeoutNs > 0L && scaledTimeoutNs != SCALE_NEVER) {
+                    me.spuriousWakeupDeadlineNs = Math.max(me.spuriousWakeupDeadlineNs, satAdd(virtualTimeNs, scaledTimeoutNs));
+                }
                 yieldPointLocked(me, EventKind.STEP, "chaos.spurious_wakeup", loc, vc.id, "", ScheduleCodec.KIND_YIELD);
                 reacquireLockAfterAwaitLocked(lock, me, savedHold, loc);
                 return true;
             }
             me.consecutiveSpuriousWakeups = 0;
 
-            long scaledTimeoutNs = (timed && timeoutNs > 0L) ? scaleDurationNsForSite(timeoutNs, loc) : timeoutNs;
             if (timed && timeoutNs > 0L && scaledTimeoutNs == 0L) {
+                me.spuriousWakeupDeadlineNs = 0L;
                 me.tinyPollCount = 0;
                 yieldPointLocked(me, EventKind.STEP, "cond.await.expired", loc, vc.id, "scale=0x", ScheduleCodec.KIND_YIELD);
                 reacquireLockAfterAwaitLocked(lock, me, savedHold, loc);
@@ -6314,11 +6527,13 @@ public final class RewindScheduler {
 
             if (!lock.internal && timed && timeoutNs > 0L
                     && shouldInjectTimeoutChaosLocked(me, vc.id, loc)) {
+                me.spuriousWakeupDeadlineNs = 0L;
                 reacquireLockAfterAwaitLocked(lock, me, savedHold, loc);
                 return false;
             }
 
             if (!lock.internal && interruptible && shouldInjectInterruptChaosLocked(me, vc.id, loc)) {
+                me.spuriousWakeupDeadlineNs = 0L;
                 reacquireLockAfterAwaitLocked(lock, me, savedHold, loc);
                 throw new InterruptedException();
             }
@@ -6331,13 +6546,20 @@ public final class RewindScheduler {
             if (timed) {
                 me.hasTimeout = true;
                 if (scaledTimeoutNs == SCALE_NEVER) {
+                    me.spuriousWakeupDeadlineNs = 0L;
                     me.tinyPollCount = 0;
                     me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
                 } else {
                     long outerDeadline = scaledTimeoutNs <= 100_000L ? Long.MAX_VALUE : deadline;
                     me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, scaledTimeoutNs, outerDeadline);
+                    if (me.spuriousWakeupDeadlineNs > me.wakeTimeNs
+                            && (me.spuriousWakeupDeadlineNs - me.wakeTimeNs) <= 1_000_000L) {
+                        me.wakeTimeNs = me.spuriousWakeupDeadlineNs;
+                    }
+                    me.spuriousWakeupDeadlineNs = 0L;
                 }
             } else {
+                me.spuriousWakeupDeadlineNs = 0L;
                 me.tinyPollCount = 0;
             }
             beginWaitLocked(me, vc.waiters, interruptible);
@@ -6352,6 +6574,7 @@ public final class RewindScheduler {
 
             reacquireLockAfterAwaitLocked(lock, me, savedHold, loc);
             if (interruptible && !me.notifiedFromWait && Thread.interrupted()) {
+                consumeInterruptHbLocked(me);
                 throw new InterruptedException();
             }
             return me.notifiedFromWait;
@@ -6546,6 +6769,7 @@ public final class RewindScheduler {
 
     private void markThreadExitedLocked(ThreadState me) {
         me.exited = true;
+        setSchedulerClearedInterruptLocked(me, false);
         liveThreadsById.remove(me.id);
         me.status = ThreadStatus.EXITED;
         if (!aborted && !finished) {
@@ -6655,6 +6879,7 @@ public final class RewindScheduler {
                         break;
                     }
                     if (Thread.interrupted()) {
+                        consumeInterruptHbLocked(me);
                         throw new InterruptedException();
                     }
                     me.status = ThreadStatus.BLOCKED;
@@ -6675,6 +6900,7 @@ public final class RewindScheduler {
                     me.hasTimeout = false;
                     me.waitingForResource = null;
                     if (Thread.interrupted()) {
+                        consumeInterruptHbLocked(me);
                         throw new InterruptedException();
                     }
                 }
@@ -6827,17 +7053,21 @@ public final class RewindScheduler {
             Thread.sleep(millis, nanos);
             return;
         }
-        if (Thread.interrupted()) {
-            throw new InterruptedException();
-        }
         boolean fallbackRealSleep = false;
         schedLock.lock();
         try {
             ThreadState me = requireManagedThreadLocked();
             if (me == null) {
+                if (Thread.interrupted()) {
+                    throw new InterruptedException();
+                }
                 fallbackRealSleep = !aborted && !finished;
             } else {
                 checkAbortedLocked();
+                if (Thread.interrupted()) {
+                    consumeInterruptHbLocked(me);
+                    throw new InterruptedException();
+                }
                 if (allowInterruptChaos && shouldInjectInterruptChaosLocked(me, "sleep", loc)) {
                     throw new InterruptedException();
                 }
@@ -6846,6 +7076,7 @@ public final class RewindScheduler {
                     me.tinyPollCount = 0;
                     yieldPointLocked(me, EventKind.SLEEP, "sleep", loc, "delta_ns=0", "", ScheduleCodec.KIND_YIELD);
                     if (Thread.interrupted()) {
+                        consumeInterruptHbLocked(me);
                         throw new InterruptedException();
                     }
                     return;
@@ -6855,6 +7086,7 @@ public final class RewindScheduler {
                     me.tinyPollCount = 0;
                     yieldPointLocked(me, EventKind.SLEEP, "sleep", loc, "delta_ns=0", "scale=0x", ScheduleCodec.KIND_YIELD);
                     if (Thread.interrupted()) {
+                        consumeInterruptHbLocked(me);
                         throw new InterruptedException();
                     }
                     return;
@@ -6911,11 +7143,73 @@ public final class RewindScheduler {
         }
     }
 
+    private void setSchedulerClearedInterruptLocked(ThreadState st, boolean value) {
+        if (st == null || st.schedulerClearedInterrupt == value) {
+            return;
+        }
+        st.schedulerClearedInterrupt = value;
+        if (value) {
+            pendingSchedulerInterruptCount++;
+        } else if (pendingSchedulerInterruptCount > 0) {
+            pendingSchedulerInterruptCount--;
+        }
+    }
+
+    public boolean hasPendingSchedulerInterrupt(Thread target) {
+        if (target == null || pendingSchedulerInterruptCount == 0 || !isActive()) {
+            return false;
+        }
+        schedLock.lock();
+        try {
+            ThreadState st = threadMap.get(target);
+            return st != null && !st.exited && st.schedulerClearedInterrupt;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public boolean isThreadInterrupted(Thread target, boolean clear) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (!isActive()) {
+            return clear ? Thread.interrupted() : target.isInterrupted();
+        }
+        schedLock.lock();
+        try {
+            if (clear) {
+                ThreadState me = threadMap.get(Thread.currentThread());
+                boolean was = Thread.interrupted();
+                if (me != null && !me.exited && me.schedulerClearedInterrupt) {
+                    was = true;
+                    setSchedulerClearedInterruptLocked(me, false);
+                }
+                if (was) {
+                    abortInterruptedThreads.remove(Thread.currentThread());
+                    if (me != null) {
+                        consumeInterruptHbLocked(me);
+                    }
+                }
+                return was;
+            }
+            ThreadState st = threadMap.get(target);
+            ThreadState me = threadMap.get(Thread.currentThread());
+            boolean was = target.isInterrupted() || (st != null && !st.exited && st.schedulerClearedInterrupt);
+            if (was && st != null && st.interruptHb != null && me != null) {
+                me.hbClock = vcMerge(me.hbClock, st.interruptHb);
+            }
+            return was;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
     public void onThreadInterrupted(Thread target) {
         if (!active || target == null) return;
         schedLock.lock();
         try {
             if (aborted || finished) return;
+            abortInterruptedThreads.remove(target);
             ThreadState ts = threadMap.get(target);
             ThreadState caller = threadMap.get(Thread.currentThread());
             if (ts != null && !ts.exited && caller != null && caller != ts) {
@@ -7389,7 +7683,17 @@ public final class RewindScheduler {
                 fallbackRealPark = !aborted && !finished;
             } else {
                 checkAbortedLocked();
-                if (Thread.currentThread().isInterrupted()) {
+                if (Thread.currentThread().isInterrupted() || me.schedulerClearedInterrupt) {
+                    if (me.unparkPermit) {
+                        me.unparkPermit = false;
+                        if (me.unparkHb != null) {
+                            me.hbClock = vcMerge(me.hbClock, me.unparkHb);
+                            me.unparkHb = null;
+                        }
+                    }
+                    if (me.interruptHb != null) {
+                        me.hbClock = vcMerge(me.hbClock, me.interruptHb);
+                    }
                     yieldPointLocked(me, EventKind.STEP, "park.interrupted", loc, "", "", ScheduleCodec.KIND_YIELD);
                     return;
                 }
@@ -7433,11 +7737,18 @@ public final class RewindScheduler {
                 if (config.spuriousWakeups && me.consecutiveSpuriousWakeups < 2
                         && spuriousWakeupRng.nextIntBound(100) < 40) {
                     me.consecutiveSpuriousWakeups++;
+                    if ((isDeadlineMs || timeoutNs > 0L) && scaledRemNs > 0L && scaledRemNs != SCALE_NEVER) {
+                        me.spuriousWakeupDeadlineNs = Math.max(me.spuriousWakeupDeadlineNs, satAdd(virtualTimeNs, scaledRemNs));
+                    }
                     yieldPointLocked(me, EventKind.STEP, "chaos.spurious_wakeup", loc, "park:" + me.tid, "", ScheduleCodec.KIND_YIELD);
                     return;
                 }
                 me.consecutiveSpuriousWakeups = 0;
                 if (shouldInjectInterruptChaosLocked(me, "park:" + me.tid, loc)) {
+                    me.spuriousWakeupDeadlineNs = 0L;
+                    if (!Thread.currentThread().isInterrupted()) {
+                        abortInterruptedThreads.add(Thread.currentThread());
+                    }
                     Thread.currentThread().interrupt();
                     return;
                 }
@@ -7446,15 +7757,27 @@ public final class RewindScheduler {
                 if (isDeadlineMs || timeoutNs > 0L) {
                     me.hasTimeout = true;
                     if (scaledRemNs == SCALE_NEVER) {
+                        me.spuriousWakeupDeadlineNs = 0L;
                         me.tinyPollCount = 0;
                         me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
                     } else if (isDeadlineMs) {
                         me.tinyPollCount = 0;
                         me.wakeTimeNs = satAdd(virtualTimeNs, scaledRemNs);
+                        if (me.spuriousWakeupDeadlineNs > me.wakeTimeNs
+                                && (me.spuriousWakeupDeadlineNs - me.wakeTimeNs) <= 1_000_000L) {
+                            me.wakeTimeNs = me.spuriousWakeupDeadlineNs;
+                        }
+                        me.spuriousWakeupDeadlineNs = 0L;
                     } else {
                         me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, scaledRemNs, Long.MAX_VALUE);
+                        if (me.spuriousWakeupDeadlineNs > me.wakeTimeNs
+                                && (me.spuriousWakeupDeadlineNs - me.wakeTimeNs) <= 1_000_000L) {
+                            me.wakeTimeNs = me.spuriousWakeupDeadlineNs;
+                        }
+                        me.spuriousWakeupDeadlineNs = 0L;
                     }
                 } else {
+                    me.spuriousWakeupDeadlineNs = 0L;
                     me.tinyPollCount = 0;
                 }
                 yieldPointLocked(me, EventKind.SYNC_BLOCK, "park", loc, me.tid, "", ScheduleCodec.KIND_YIELD);
@@ -7712,6 +8035,10 @@ public final class RewindScheduler {
                 }
             }
             if (st.exited || st.status == ThreadStatus.EXITED) {
+                ThreadState me = threadMap.get(Thread.currentThread());
+                if (me != null && st.exitHb != null) {
+                    me.hbClock = vcMerge(me.hbClock, st.exitHb);
+                }
                 return Thread.State.TERMINATED;
             }
             if (st.status == ThreadStatus.RUNNABLE) {
@@ -7802,8 +8129,17 @@ public final class RewindScheduler {
             return selectNowOutside(sel, action);
         }
         int ready = selectNowOutside(sel, action);
-        if (ready > 0 || !sel.isOpen()) {
+        if (ready > 0) {
+            RewindHooks.consumeSelectorWakeup(sel);
             return ready;
+        }
+        if (!sel.isOpen()) {
+            return ready;
+        }
+        if (action == null
+                && RewindIoReactor.hasAlreadySelectedReadyKey(sel)
+                && RewindIoReactor.isSelectorModelReady(this, sel)) {
+            return 0;
         }
         if (!active || !isIoManagedThread()) {
             return rawSelect(sel, action, timeoutMs);
@@ -7824,8 +8160,15 @@ public final class RewindScheduler {
                 }
                 if (RewindIoReactor.isSelectorModelReady(this, sel)) {
                     ready = selectNowOutside(sel, action);
-                    if (ready > 0 || !sel.isOpen()) {
+                    if (ready > 0) {
+                        RewindHooks.consumeSelectorWakeup(sel);
                         return ready;
+                    }
+                    if (!sel.isOpen()) {
+                        return ready;
+                    }
+                    if (action == null && RewindIoReactor.hasAlreadySelectedReadyKey(sel)) {
+                        return 0;
                     }
                     long lagDeadline = System.nanoTime() + 20_000_000L;
                     while (System.nanoTime() < lagDeadline && !aborted && !finished && sel.isOpen()) {
@@ -7836,7 +8179,11 @@ public final class RewindScheduler {
                             return selectNowOutside(sel, action);
                         }
                         ready = selectTimedOutside(sel, action, 1L);
-                        if (ready > 0 || !sel.isOpen()) {
+                        if (ready > 0) {
+                            RewindHooks.consumeSelectorWakeup(sel);
+                            return ready;
+                        }
+                        if (!sel.isOpen()) {
                             return ready;
                         }
                     }
@@ -7883,7 +8230,12 @@ public final class RewindScheduler {
                     ready = untracked
                             ? selectTimedOutside(sel, action, 20L)
                             : selectNowOutside(sel, action);
-                    if (ready > 0 || !sel.isOpen()) {
+                    if (ready > 0) {
+                        RewindHooks.consumeSelectorWakeup(sel);
+                        bumpIoRescueEpoch();
+                        return ready;
+                    }
+                    if (!sel.isOpen()) {
                         bumpIoRescueEpoch();
                         return ready;
                     }
@@ -7895,7 +8247,11 @@ public final class RewindScheduler {
                     continue;
                 }
                 ready = selectNowOutside(sel, action);
-                if (ready > 0 || !sel.isOpen()) {
+                if (ready > 0) {
+                    RewindHooks.consumeSelectorWakeup(sel);
+                    return ready;
+                }
+                if (!sel.isOpen()) {
                     return ready;
                 }
                 if (RewindHooks.consumeSelectorWakeup(sel)) {
@@ -7923,7 +8279,14 @@ public final class RewindScheduler {
         try {
             ThreadState st = threadMap.get(target);
             if (st != null) {
-                return !st.exited;
+                if (st.exited || st.status == ThreadStatus.EXITED) {
+                    ThreadState me = threadMap.get(Thread.currentThread());
+                    if (me != null && st.exitHb != null) {
+                        me.hbClock = vcMerge(me.hbClock, st.exitHb);
+                    }
+                    return false;
+                }
+                return true;
             }
             return target.isAlive();
         } finally {
@@ -10527,7 +10890,9 @@ public final class RewindScheduler {
 
         boolean isSpinOp = kind == EventKind.STEP && (opFlags & OP_FLAG_SPIN) != 0;
         boolean isAtomicRead = kind == EventKind.MEM_READ && (opFlags & OP_FLAG_ATOMIC_READ) != 0;
-        noteNonProgressLocked(me, kind, opCode, op, loc, res);
+        Object readTarget = me.pendingReadTarget;
+        me.pendingReadTarget = null;
+        noteNonProgressLocked(me, kind, opCode, op, loc, res, readTarget);
         if (me.status == ThreadStatus.BLOCKED) {
             me.consecutiveSteps = 0;
             me.consecutiveSyncSteps = 0;
@@ -10704,12 +11069,18 @@ public final class RewindScheduler {
                     wakeWaiterLocked(me, false);
                 }
                 wasInterrupted = true;
+                setSchedulerClearedInterruptLocked(me, true);
             } finally {
                 me.waitingInScheduler = false;
             }
         }
-        if (wasInterrupted && !aborted && !finished) {
-            Thread.currentThread().interrupt();
+        if (wasInterrupted) {
+            if (!aborted && !finished) {
+                Thread.currentThread().interrupt();
+            }
+            setSchedulerClearedInterruptLocked(me, false);
+        } else {
+            setSchedulerClearedInterruptLocked(me, false);
         }
         if (me.adopted && finished && cleanSessionEnd) {
             return;
@@ -10781,6 +11152,15 @@ public final class RewindScheduler {
     ) {
         // Handle FORK transition right before step K + 1
         if (config.mode == Mode.FORK && !forkSwitched && config.forkFromStep != null && step > config.forkFromStep) {
+            if (prefixValidator != null) {
+                FailureInfo mismatch = prefixValidator.verifyPrefixComplete();
+                prefixValidator.close();
+                prefixValidator = null;
+                if (mismatch != null) {
+                    abortLocked("divergence", mismatch);
+                    throw new RewindAbortError("divergence", mismatch.message);
+                }
+            }
             forkSwitched = true;
             reseedSessionRngsLocked(config.seed);
             forkBaseSyncStep = isSyncYield ? Math.max(0L, syncStep - 1L) : syncStep;
@@ -11041,6 +11421,7 @@ public final class RewindScheduler {
             // keep-alives) are never approached, so this cannot fabricate a virtual timeout. Recorded as KIND_CLOCK_JUMP.
             for (ThreadState ts : runnable) {
                 ts.nonProgress.restartWindow();
+                ts.nonProgressDemoteMark = 0;
             }
             long minWake = findCoalescedWakeTimeLocked();
             deltaNs = Math.min(Math.max(0L, minWake - virtualTimeNs), RewindNonProgress.ESCAPE_MAX_JUMP_NS);
@@ -11460,10 +11841,12 @@ public final class RewindScheduler {
                 String op = ts.leaseOps[i];
                 String loc = ts.leaseLocs[i];
                 String res = ts.leaseRes[i];
+                Object readTarget = ts.leaseReadTargets[i];
                 ts.leaseKinds[i] = null;
                 ts.leaseOps[i] = null;
                 ts.leaseLocs[i] = null;
                 ts.leaseRes[i] = null;
+                ts.leaseReadTargets[i] = null;
                 step++;
                 if (isSyncOrSharedMemYield(kind, opCode)) {
                     syncStep++;
@@ -11472,7 +11855,7 @@ public final class RewindScheduler {
                 if (kind == EventKind.MEM_WRITE && liveThreadCount > 1) {
                     ts.tinyPollCount = 0;
                 }
-                noteNonProgressLocked(ts, kind, opCode, op, loc, res);
+                noteNonProgressLocked(ts, kind, opCode, op, loc, res, readTarget);
                 ts.nonSpinSteps++;
                 if (ts.nonSpinSteps >= 8) {
                     ts.spinStepCount = 0;
@@ -11884,16 +12267,20 @@ public final class RewindScheduler {
     }
 
     /** A2:TIME-01/06: classify one of {@code me}'s steps for its per-thread non-progress window. */
-    private static void noteNonProgressLocked(ThreadState me, EventKind kind, int opCode, String op, String loc, String res) {
+    private static void noteNonProgressLocked(
+            ThreadState me, EventKind kind, int opCode, String op, String loc, String res, Object readTarget) {
         if (me.status == ThreadStatus.BLOCKED) {
             me.nonProgress.noteProgress();
         } else if (kind == EventKind.MEM_READ) {
-            me.nonProgress.noteRead(res, loc);
+            me.nonProgress.noteRead(res, loc, readTarget);
         } else if (kind == EventKind.STEP
                 && ((OP_FLAGS[opCode] & OP_FLAG_SPIN) != 0 || opCode == OP_LINE || "loop.backedge".equals(op) || "loop".equals(op))) {
             me.nonProgress.noteNeutral(loc);
         } else {
             me.nonProgress.noteProgress();
+        }
+        if (me.nonProgress.steps() == 0) {
+            me.nonProgressDemoteMark = 0;
         }
     }
 
@@ -12927,11 +13314,37 @@ public final class RewindScheduler {
                     }
                 }
 
-                // A2:REP-01 (F-SYNC-48): a prefix event mismatch found after the last decision.
+                // F-RTSOUND-20: after an abort the session thread's failure is real-time behaviour, and the abort
+                // finalizer (testFailure null) may end the session instead of it: not part of the event log.
+                if (testFailure != null && isAssertionThrowable(testFailure) && !this.assertionEntry && !abortedBeforeEnd) {
+                    this.assertionEntry = true;
+                    emitEventLocked(
+                            step,
+                            "T0",
+                            EventKind.STEP,
+                            "ASSERTION_ENTRY",
+                            "",
+                            config.currentTestId != null
+                                    ? config.currentTestId
+                                    : (this.targetName != null ? this.targetName : ""),
+                            testFailure.getClass().getName()
+                    );
+                }
+
+                String preValidatorStatus = (testFailure != null && abortFailure == null)
+                        ? classifyThrowableStatus(testFailure)
+                        : (abortFailure != null ? abortStatus : "pass");
+                boolean emittedTimingMargin = false;
+                if (!"pass".equals(preValidatorStatus) && stepCostExpiredWhileRunnable) {
+                    emittedTimingMargin = true;
+                    emitEventLocked(step, stepCostExpiredTid, EventKind.STEP, "diag.timing_margin",
+                            stepCostExpiredLoc, "timing_margin", stepCostExpiredDetail);
+                }
+
+                // A2:REP-01 (F-SYNC-48): check in-prefix mismatch first, then A2:REP-02 unconsumed schedule coverage,
+                // then unconsumed trailing parent events <= endStep (e.g. missing ASSERTION_ENTRY after last step).
                 if (prefixValidator != null) {
                     FailureInfo mismatch = prefixValidator.getMismatch();
-                    prefixValidator.close();
-                    prefixValidator = null; // events emitted from here on (RUN_END, ...) are not validated
                     if (mismatch != null && !(abortFailure != null && "divergence".equals(abortFailure.kind))) {
                         abortStatus = "divergence";
                         abortFailure = mismatch;
@@ -12952,27 +13365,19 @@ public final class RewindScheduler {
                         abortFailure = unconsumed;
                     }
                 }
+                if (prefixValidator != null) {
+                    FailureInfo trailingMismatch = prefixValidator.verifyPrefixComplete();
+                    prefixValidator.close();
+                    prefixValidator = null; // events emitted from here on (FIRST_BLOCKER, RUN_END, ...) are not validated
+                    if (trailingMismatch != null && !(abortFailure != null && "divergence".equals(abortFailure.kind))) {
+                        abortStatus = "divergence";
+                        abortFailure = trailingMismatch;
+                    }
+                }
 
                 String endStatus = (testFailure != null && abortFailure == null)
                         ? classifyThrowableStatus(testFailure)
                         : (abortFailure != null ? abortStatus : "pass");
-
-                // F-RTSOUND-20: after an abort the session thread's failure is real-time behaviour, and the abort
-                // finalizer (testFailure null) may end the session instead of it: not part of the event log.
-                if (testFailure != null && isAssertionThrowable(testFailure) && !this.assertionEntry && !abortedBeforeEnd) {
-                    this.assertionEntry = true;
-                    emitEventLocked(
-                            step,
-                            "T0",
-                            EventKind.STEP,
-                            "ASSERTION_ENTRY",
-                            "",
-                            config.currentTestId != null
-                                    ? config.currentTestId
-                                    : (this.targetName != null ? this.targetName : ""),
-                            testFailure.getClass().getName()
-                    );
-                }
 
                 boolean isAbortThrowable = (testFailure instanceof RewindAbortError);
                 boolean willBeValidCompletion = this.targetReached && this.abortFailure == null && !isAbortThrowable;
@@ -12984,7 +13389,7 @@ public final class RewindScheduler {
                     }
                 }
 
-                if (!"pass".equals(endStatus) && stepCostExpiredWhileRunnable) {
+                if (!emittedTimingMargin && !"pass".equals(endStatus) && stepCostExpiredWhileRunnable) {
                     emitEventLocked(step, stepCostExpiredTid, EventKind.STEP, "diag.timing_margin",
                             stepCostExpiredLoc, "timing_margin", stepCostExpiredDetail);
                 }

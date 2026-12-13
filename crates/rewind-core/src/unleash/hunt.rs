@@ -16,7 +16,6 @@ use super::{
     RunEvidence, TestRiskProfile, ThompsonBanditAllocator,
 };
 use crate::capsule_v2::FlakeAxis;
-use crate::prng::SplitMix64;
 use crate::schema::{ClockEpoch, OutcomeBreakdown, OutcomeClass, PerturbationConfig, StrategyKind};
 
 /// Arms `rewind unleash` schedules. `SurgicalSchedule` needs a crash trace (`slice-crash`)
@@ -740,19 +739,31 @@ fn unit_specs(
             })
             .map(|(_, c)| c.class_name.clone())
             .collect();
-        let mut reversed = members.clone();
-        reversed.reverse();
-        let mut shuffled = members;
-        let mut rng = SplitMix64::new(cfg.seed ^ 0x554e_4c45_4153_4831);
-        for i in (1..shuffled.len()).rev() {
-            let j = (rng.next_u64() % (i as u64 + 1)) as usize;
-            shuffled.swap(i, j);
+        if members.len() < 2 {
+            return Vec::new();
         }
-        let mut a = base_spec(&unit.module, reversed, &env);
-        a.variant = "cross-class order: reversed".to_string();
-        let mut b = base_spec(&unit.module, shuffled, &env);
-        b.variant = format!("cross-class order: shuffled (seed {})", cfg.seed);
-        return if a.targets == b.targets { vec![a] } else { vec![a, b] };
+        let max_rows = cfg.seeds_per_probe.max(members.len()).min(16);
+        let square = crate::tuscan::generate_tuscan_square(members.len());
+        let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
+        let mut orders: Vec<Vec<String>> = square
+            .into_iter()
+            .map(|row| row.into_iter().map(|idx| members[idx].clone()).collect())
+            .filter(|order: &Vec<String>| seen.insert(order.clone()))
+            .collect();
+        if orders.len() > 1 {
+            orders.retain(|o| o != &members);
+        }
+        orders.truncate(max_rows);
+        let total = orders.len();
+        return orders
+            .into_iter()
+            .enumerate()
+            .map(|(idx, targets)| {
+                let mut spec = base_spec(&unit.module, targets, &env);
+                spec.variant = format!("cross-class order: tuscan row {}/{}", idx + 1, total);
+                spec
+            })
+            .collect();
     }
     let Some(ci) = unit.class_idx else {
         return Vec::new();
@@ -871,7 +882,7 @@ fn unit_kind_name(kind: &UnitKind) -> String {
         UnitKind::OrderWithin => "within-class test_order_seed".to_string(),
         UnitKind::OrderTwice => "class twice in one JVM".to_string(),
         UnitKind::OrderIsolated => "each test alone in a fresh JVM".to_string(),
-        UnitKind::OrderCross => "cross-class order (reversed + shuffled)".to_string(),
+        UnitKind::OrderCross => "cross-class order (tuscan square)".to_string(),
         UnitKind::Clock(c) => format!("clock/time zone/locale variants chunk {}", c + 1),
         UnitKind::Pos => "strategy conflict (pos) seeds".to_string(),
         UnitKind::SyncP => "detect_races+detect_lock_cycles seeds".to_string(),
@@ -2385,5 +2396,85 @@ mod tests {
         assert!(planned.iter().any(|u| u.kind.starts_with("cross-class")));
         assert_eq!(parse_arm("nondex-shuffle"), Some(ProbeArm::NonDexShuffle));
         assert_eq!(parse_arm("bogus"), None);
+    }
+
+    #[test]
+    fn order_cross_uses_tuscan_square_covering_all_ordered_pairs() {
+        let classes = vec![
+            class("p.A", &["m"], RiskVector::default()),
+            class("p.B", &["m"], RiskVector::default()),
+            class("p.C", &["m"], RiskVector::default()),
+            class("p.D", &["m"], RiskVector::default()),
+        ];
+        let cfg = cfg_with(&[ProbeArm::TuscanOrder]);
+        let green: Vec<Option<ClassEnv>> = classes
+            .iter()
+            .map(|_| {
+                Some(ClassEnv {
+                    seed: cfg.seed,
+                    timezone: None,
+                    locale: None,
+                })
+            })
+            .collect();
+        let unit = WorkUnit {
+            arm: ProbeArm::TuscanOrder,
+            kind: UnitKind::OrderCross,
+            class_idx: None,
+            module: "m".to_string(),
+            label: "module m (4 classes)".to_string(),
+            priority: 50.0,
+            skip: 0,
+        };
+        let specs = unit_specs(&unit, &classes, &green, &cfg);
+        assert_eq!(specs.len(), 4);
+        assert_eq!(specs[0].variant, "cross-class order: tuscan row 1/4");
+        assert_eq!(specs[3].variant, "cross-class order: tuscan row 4/4");
+
+        // All 4 * 3 = 12 ordered adjacent pairs (u, v) must appear across the Tuscan rows.
+        let mut pairs = BTreeSet::new();
+        for s in &specs {
+            assert_eq!(s.targets.len(), 4);
+            for w in s.targets.windows(2) {
+                pairs.insert((w[0].clone(), w[1].clone()));
+            }
+        }
+        assert_eq!(pairs.len(), 12, "missing pairs: {pairs:?}");
+
+        // For 3 classes, identity [p.A, p.B, p.C] is skipped and the remaining 3 rows + baseline
+        // cover all 3 * 2 = 6 ordered adjacent pairs.
+        let classes_3 = classes[..3].to_vec();
+        let green_3 = green[..3].to_vec();
+        let specs_3 = unit_specs(&unit, &classes_3, &green_3, &cfg);
+        assert_eq!(specs_3.len(), 3);
+        let identity_3 = vec!["p.A".to_string(), "p.B".to_string(), "p.C".to_string()];
+        assert!(specs_3.iter().all(|s| s.targets != identity_3));
+        let mut pairs_3 = BTreeSet::new();
+        for w in identity_3.windows(2) {
+            pairs_3.insert((w[0].clone(), w[1].clone()));
+        }
+        for s in &specs_3 {
+            for w in s.targets.windows(2) {
+                pairs_3.insert((w[0].clone(), w[1].clone()));
+            }
+        }
+        assert_eq!(pairs_3.len(), 6);
+
+        // Large suites (> 16 classes) are capped at 16 rows.
+        let classes_20: Vec<TestClassInfo> = (0..20)
+            .map(|i| class(&format!("p.C{i:02}"), &["m"], RiskVector::default()))
+            .collect();
+        let green_20: Vec<Option<ClassEnv>> = classes_20
+            .iter()
+            .map(|_| {
+                Some(ClassEnv {
+                    seed: cfg.seed,
+                    timezone: None,
+                    locale: None,
+                })
+            })
+            .collect();
+        let specs_20 = unit_specs(&unit, &classes_20, &green_20, &cfg);
+        assert_eq!(specs_20.len(), 16);
     }
 }

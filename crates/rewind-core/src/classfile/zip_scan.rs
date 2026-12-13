@@ -203,7 +203,7 @@ fn classify_entry_path(raw_name: &str) -> Option<(u16, String)> {
     Some((version, internal_name))
 }
 
-fn extract_zip_entry(jar_bytes: &[u8], source_label: &str, cand: &CdCandidate) -> Result<LoadedClass> {
+fn extract_zip_payload(jar_bytes: &[u8], cand: &CdCandidate) -> Result<Vec<u8>> {
     if cand.uncompressed_size > MAX_INFLATE_BYTES as u64 {
         bail!(
             "JAR entry '{}' uncompressed size {} exceeds {} byte limit",
@@ -237,7 +237,7 @@ fn extract_zip_entry(jar_bytes: &[u8], source_label: &str, cand: &CdCandidate) -
     }
 
     let payload = &jar_bytes[payload_start..payload_end];
-    let bytes = match cand.compression_method {
+    match cand.compression_method {
         0 => {
             if payload.len() as u64 != cand.uncompressed_size {
                 bail!(
@@ -255,7 +255,7 @@ fn extract_zip_entry(jar_bytes: &[u8], source_label: &str, cand: &CdCandidate) -
                     cand.crc32
                 );
             }
-            payload.to_vec()
+            Ok(payload.to_vec())
         }
         8 => {
             let inflated = inflate_raw(payload)
@@ -276,7 +276,7 @@ fn extract_zip_entry(jar_bytes: &[u8], source_label: &str, cand: &CdCandidate) -
                     cand.crc32
                 );
             }
-            inflated
+            Ok(inflated)
         }
         method => {
             bail!(
@@ -284,13 +284,55 @@ fn extract_zip_entry(jar_bytes: &[u8], source_label: &str, cand: &CdCandidate) -
                 cand.raw_name
             );
         }
-    };
+    }
+}
 
+fn extract_zip_entry(jar_bytes: &[u8], source_label: &str, cand: &CdCandidate) -> Result<LoadedClass> {
+    let bytes = extract_zip_payload(jar_bytes, cand)?;
     Ok(LoadedClass {
         internal_name: cand.internal_name.clone(),
         source_origin: format!("{source_label}!/{}", cand.raw_name),
         bytes,
     })
+}
+
+fn is_manifest_path(raw_name: &str) -> bool {
+    let normalized = raw_name.replace('\\', "/");
+    normalized
+        .trim_start_matches('/')
+        .eq_ignore_ascii_case("META-INF/MANIFEST.MF")
+}
+
+/// Checks whether a JAR `META-INF/MANIFEST.MF` main section declares `Multi-Release: true`
+/// per JEP 238, handling CRLF/LF line endings and RFC-style continuation lines (single leading space).
+fn manifest_declares_multi_release(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let mut logical_lines: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        if raw_line.is_empty() {
+            if !logical_lines.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if let Some(cont) = raw_line.strip_prefix(' ') {
+            if let Some(last) = logical_lines.last_mut() {
+                last.push_str(cont);
+            }
+        } else {
+            logical_lines.push(raw_line.to_string());
+        }
+    }
+    for line in logical_lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("Multi-Release")
+                && value.trim().eq_ignore_ascii_case("true")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn scan_jar_class_entries(
@@ -336,8 +378,8 @@ pub fn scan_jar_class_entries(
     }
 
     let _ = total_entries;
-    let mut selected: BTreeMap<String, CdCandidate> = BTreeMap::new();
-    let mut skipped_multi_release = 0usize;
+    let mut manifest_cand: Option<CdCandidate> = None;
+    let mut class_candidates: Vec<CdCandidate> = Vec::new();
     let mut pos = cd_start;
 
     while pos < cd_end {
@@ -376,36 +418,68 @@ pub fn scan_jar_class_entries(
 
         pos = next_pos;
 
+        if manifest_cand.is_none() && is_manifest_path(&raw_name) {
+            manifest_cand = Some(CdCandidate {
+                raw_name,
+                internal_name: String::new(),
+                version: 0,
+                compression_method,
+                crc32,
+                compressed_size,
+                uncompressed_size,
+                local_header_offset,
+            });
+            continue;
+        }
+
         let Some((version, internal_name)) = classify_entry_path(&raw_name) else {
             continue;
         };
 
-        if version > target_release {
-            skipped_multi_release += 1;
-            continue;
-        }
-
-        let candidate = CdCandidate {
+        class_candidates.push(CdCandidate {
             raw_name,
-            internal_name: internal_name.clone(),
+            internal_name,
             version,
             compression_method,
             crc32,
             compressed_size,
             uncompressed_size,
             local_header_offset,
-        };
+        });
+    }
 
-        match selected.get(&internal_name) {
+    let is_multi_release = if let Some(mf) = manifest_cand.as_ref() {
+        let mf_bytes = extract_zip_payload(jar_bytes, mf)?;
+        manifest_declares_multi_release(&mf_bytes)
+    } else {
+        false
+    };
+
+    let mut selected: BTreeMap<String, CdCandidate> = BTreeMap::new();
+    let mut skipped_multi_release = 0usize;
+    for candidate in class_candidates {
+        if !is_multi_release && candidate.version > 0 {
+            skipped_multi_release += 1;
+            continue;
+        }
+        if candidate.version > target_release {
+            skipped_multi_release += 1;
+            continue;
+        }
+
+        let key = candidate.internal_name.clone();
+        match selected.get(&key) {
             Some(existing) if candidate.version > existing.version => {
-                selected.insert(internal_name, candidate);
+                selected.insert(key, candidate);
                 skipped_multi_release += 1;
             }
-            Some(_) => {
-                skipped_multi_release += 1;
+            Some(existing) => {
+                if candidate.version > 0 || existing.version > 0 {
+                    skipped_multi_release += 1;
+                }
             }
             None => {
-                selected.insert(internal_name, candidate);
+                selected.insert(key, candidate);
             }
         }
     }
@@ -440,7 +514,11 @@ fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
             continue;
         }
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("class") {
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("class"))
+        {
             continue;
         }
         let rel = path
@@ -449,11 +527,14 @@ fn scan_directory_classes(dir_path: &Path) -> Result<EntryScanOutput> {
             .to_string_lossy()
             .replace('\\', "/");
         let file_name = rel.rsplit('/').next().unwrap_or(&rel);
-        if file_name == "module-info.class" || file_name == "package-info.class" {
+        if file_name.eq_ignore_ascii_case("module-info.class")
+            || file_name.eq_ignore_ascii_case("package-info.class")
+        {
             continue;
         }
-        let Some(internal_name) = rel.strip_suffix(".class").map(ToString::to_string) else {
-            continue;
+        let internal_name = match rel.rsplit_once('.') {
+            Some((stem, suffix)) if suffix.eq_ignore_ascii_case("class") => stem.to_string(),
+            _ => continue,
         };
         if internal_name.is_empty() {
             continue;
@@ -582,7 +663,22 @@ fn scan_single_classpath_entry(
         fs::read(path).with_context(|| format!("reading JAR '{}'", path.display()))?;
     let label = path.to_string_lossy();
     let (raw_classes, skipped_multi_release) =
-        scan_jar_class_entries(&jar_bytes, &label, target_java_release)?;
+        match scan_jar_class_entries(&jar_bytes, &label, target_java_release) {
+            Ok(res) => res,
+            Err(e) => {
+                return Ok(EntryScanOutput {
+                    classes: Vec::new(),
+                    jar_count: 0,
+                    dir_count: 0,
+                    skipped_multi_release: 0,
+                    skipped_invalid: 1,
+                    invalid_classes: vec![InvalidClassFile {
+                        origin: label.into_owned(),
+                        reason: format!("{e:#}"),
+                    }],
+                });
+            }
+        };
 
     let mut classes = Vec::with_capacity(raw_classes.len());
     let mut invalid_classes = Vec::new();
@@ -1078,13 +1174,13 @@ mod tests {
         let foo = make_class_bytes("com/example/Foo", 61);
         fs::write(pkg.join("Foo.class"), &foo).unwrap();
         fs::write(pkg.join("Garbage.class"), b"not-a-class").unwrap();
-        // Valid magic but unsupported major version -> header passes, parse fails.
-        fs::write(pkg.join("Future.class"), make_class_bytes("com/example/Future", 999)).unwrap();
+        // Valid magic but unsupported major version (< 45) -> header passes, parse fails.
+        fs::write(pkg.join("Legacy.class"), make_class_bytes("com/example/Legacy", 44)).unwrap();
 
         let res = scan_classpath(&[
             pkg.join("Foo.class"),
             pkg.join("Garbage.class"),
-            pkg.join("Future.class"),
+            pkg.join("Legacy.class"),
         ])
         .unwrap();
         assert_eq!(
@@ -1095,7 +1191,7 @@ mod tests {
         assert_eq!(res.invalid_classes.len(), 2);
         assert!(res.invalid_classes[0].origin.ends_with("Garbage.class"));
         assert!(res.invalid_classes[0].reason.contains("not a class file"));
-        assert!(res.invalid_classes[1].origin.ends_with("Future.class"));
+        assert!(res.invalid_classes[1].origin.ends_with("Legacy.class"));
         assert!(res.invalid_classes[1].reason.contains("major version"));
 
         // Directory scans report unreadable class files too.
@@ -1119,5 +1215,156 @@ mod tests {
         let err = validate_classpath_entries(&[txt.clone()]).unwrap_err().to_string();
         assert!(err.contains("notes.txt") && err.contains("not a directory"));
         assert!(validate_classpath_entries(&[]).is_err());
+    }
+
+    #[test]
+    fn corrupt_or_empty_jar_is_recorded_as_invalid_without_aborting_classpath_scan() {
+        // Direct call on corrupt/empty JAR bytes still returns Err.
+        assert!(scan_jar_class_entries(&[], "empty.jar", None).is_err());
+        assert!(scan_jar_class_entries(b"not-a-zip", "corrupt.jar", None).is_err());
+
+        let dir = TempDir::new().unwrap();
+        let empty_jar = dir.path().join("empty.jar");
+        let corrupt_jar = dir.path().join("corrupt.jar");
+        let valid_jar = dir.path().join("valid.jar");
+        let classes_dir = dir.path().join("classes");
+        fs::create_dir_all(classes_dir.join("com/example")).unwrap();
+
+        fs::write(&empty_jar, &[]).unwrap();
+        fs::write(&corrupt_jar, b"PK\x03\x04truncated-junk").unwrap();
+
+        let from_jar = make_class_bytes("com/example/FromJar", 65);
+        let from_dir = make_class_bytes("com/example/FromDir", 65);
+        fs::write(
+            &valid_jar,
+            build_synthetic_zip(
+                &[ZipEntrySpec {
+                    name: "com/example/FromJar.class".to_string(),
+                    data: from_jar,
+                    deflate: false,
+                    use_zip64: false,
+                }],
+                false,
+            ),
+        )
+        .unwrap();
+        fs::write(classes_dir.join("com/example/FromDir.CLASS"), from_dir).unwrap();
+
+        let res = scan_classpath_with_release(
+            &[empty_jar.clone(), corrupt_jar.clone(), valid_jar, classes_dir],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            res.classes
+                .iter()
+                .map(|c| c.internal_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["com/example/FromDir", "com/example/FromJar"]
+        );
+        assert_eq!(res.jar_count, 1);
+        assert_eq!(res.dir_count, 1);
+        assert_eq!(res.invalid_classes.len(), 2);
+        assert_eq!(res.skipped_invalid, 2);
+        assert!(res
+            .invalid_classes
+            .iter()
+            .any(|i| i.origin == empty_jar.to_string_lossy()));
+        assert!(res
+            .invalid_classes
+            .iter()
+            .any(|i| i.origin == corrupt_jar.to_string_lossy()));
+    }
+
+    #[test]
+    fn jep238_manifest_gates_multi_release_and_duplicate_base_entries_are_not_counted() {
+        let base_foo = make_class_bytes("com/example/Foo", 52);
+        let v17_foo = make_class_bytes("com/example/Foo", 61);
+        let dup_base_foo = make_class_bytes("com/example/Foo", 55);
+
+        // 1. No Multi-Release: true in MANIFEST.MF -> selects base Foo, skips v17.
+        let no_mr_jar = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "META-INF/MANIFEST.MF".to_string(),
+                    data: b"Manifest-Version: 1.0\r\nCreated-By: test\r\n\r\nName: com/example/Foo.class\r\nMulti-Release: true\r\n".to_vec(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Foo.class".to_string(),
+                    data: base_foo.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "META-INF/versions/17/com/example/Foo.class".to_string(),
+                    data: v17_foo.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        let (classes_no_mr, skipped_no_mr) =
+            scan_jar_class_entries(&no_mr_jar, "no-mr.jar", Some(21)).unwrap();
+        assert_eq!(classes_no_mr.len(), 1);
+        assert_eq!(classes_no_mr[0].bytes, base_foo);
+        assert_eq!(skipped_no_mr, 1);
+
+        // 2. With folded/case-insensitive Multi-Release: true -> selects v17 Foo.
+        let mr_jar = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "META-INF/versions/17/com/example/Foo.class".to_string(),
+                    data: v17_foo.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Foo.class".to_string(),
+                    data: base_foo.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                // Manifest appears after versioned entry in CD and uses continuation line.
+                ZipEntrySpec {
+                    name: "META-INF/MANIFEST.MF".to_string(),
+                    data: b"Manifest-Version: 1.0\nmulti-release:\n  TRUE\n".to_vec(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        let (classes_mr, skipped_mr) =
+            scan_jar_class_entries(&mr_jar, "mr.jar", Some(21)).unwrap();
+        assert_eq!(classes_mr.len(), 1);
+        assert_eq!(classes_mr[0].bytes, v17_foo);
+        assert_eq!(skipped_mr, 1);
+
+        // 3. Duplicate base entries (shaded JAR) must NOT increment skipped_multi_release.
+        let shaded_jar = build_synthetic_zip(
+            &[
+                ZipEntrySpec {
+                    name: "com/example/Foo.class".to_string(),
+                    data: base_foo.clone(),
+                    deflate: false,
+                    use_zip64: false,
+                },
+                ZipEntrySpec {
+                    name: "com/example/Foo.class".to_string(),
+                    data: dup_base_foo,
+                    deflate: false,
+                    use_zip64: false,
+                },
+            ],
+            false,
+        );
+        let (classes_shaded, skipped_shaded) =
+            scan_jar_class_entries(&shaded_jar, "shaded.jar", None).unwrap();
+        assert_eq!(classes_shaded.len(), 1);
+        assert_eq!(classes_shaded[0].bytes, base_foo);
+        assert_eq!(skipped_shaded, 0);
     }
 }

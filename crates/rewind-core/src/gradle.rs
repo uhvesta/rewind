@@ -1668,23 +1668,13 @@ impl CheckBuildRunState {
     }
 }
 
-fn execute_single_gradle_run(
-    work_dir: &Path,
-    gradlew: &Path,
+fn build_single_gradle_run_args(
     params: &GradleCheckBuildParams,
     spec: &BuildRunSpec,
     turbo_cache_init: Option<&Path>,
-    state: &CheckBuildRunState,
-) -> Result<SeedBuildOutcome> {
-    let task_order_path = work_dir.join("build/reports/rewind/task-order.txt");
-    if task_order_path.exists() {
-        let _ = fs::remove_file(&task_order_path);
-    }
-    let audit_this_seed = state.audit_seed == Some(spec.seed);
-    if audit_this_seed {
-        let _ = fs::remove_file(work_dir.join(HERMETICITY_REPORT_REL));
-    }
-
+    audit_this_seed: bool,
+    is_ephemeral_clone: bool,
+) -> Vec<String> {
     let mut args = params.tasks.clone();
     args.push("--rerun-tasks".to_string());
     let has_cache_flag = params
@@ -1720,6 +1710,40 @@ fn execute_single_gradle_run(
             args.push(extra);
         }
     }
+    let has_daemon_flag = args.iter().any(|a| {
+        a == "--daemon" || a == "--no-daemon" || a.starts_with("-Dorg.gradle.daemon=")
+    });
+    if is_ephemeral_clone && !has_daemon_flag {
+        args.push("--no-daemon".to_string());
+    }
+    args
+}
+
+fn execute_single_gradle_run(
+    work_dir: &Path,
+    gradlew: &Path,
+    params: &GradleCheckBuildParams,
+    spec: &BuildRunSpec,
+    turbo_cache_init: Option<&Path>,
+    state: &CheckBuildRunState,
+) -> Result<SeedBuildOutcome> {
+    let task_order_path = work_dir.join("build/reports/rewind/task-order.txt");
+    if task_order_path.exists() {
+        let _ = fs::remove_file(&task_order_path);
+    }
+    let audit_this_seed = state.audit_seed == Some(spec.seed);
+    if audit_this_seed {
+        let _ = fs::remove_file(work_dir.join(HERMETICITY_REPORT_REL));
+    }
+
+    let is_ephemeral_clone = work_dir != state.project_dir;
+    let args = build_single_gradle_run_args(
+        params,
+        spec,
+        turbo_cache_init,
+        audit_this_seed,
+        is_ephemeral_clone,
+    );
 
     let toolchains_root = crate::jdk_toolchain::default_toolchains_root();
     let vm_bridges_linux_jdk = cfg!(target_os = "macos")
@@ -2486,6 +2510,7 @@ pub fn summarize_gradle_outcomes(
         failed_n,
         output_variants,
         task_order_verified,
+        unique_task_orders,
     );
     let status = match status {
         // A pass/fail split stays order_dependent; otherwise an output nobody produced means
@@ -3016,10 +3041,15 @@ fn classify_check_build_status(
     failed: usize,
     output_variants: usize,
     task_order_verified: bool,
+    unique_task_orders: usize,
 ) -> CheckBuildStatus {
     if total_seeds > 0 && failed == total_seeds {
         CheckBuildStatus::AllFailed
-    } else if !task_order_verified {
+    } else if total_seeds == 0
+        || passed == 0
+        || !task_order_verified
+        || (unique_task_orders == 0 && output_variants == 0)
+    {
         CheckBuildStatus::NotVerified
     } else if (passed > 0 && failed > 0) || output_variants > 1 {
         CheckBuildStatus::OrderDependent
@@ -7050,6 +7080,36 @@ fn cached_gradle_probes_valid(data: &[GradleTaskProbeMetadata]) -> bool {
         })
 }
 
+/// Redact secrets from probed `Test` task metadata before persisting it to the disk cache.
+pub(crate) fn scrub_gradle_task_probes_for_cache(
+    data: &[GradleTaskProbeMetadata],
+    scrubber: &crate::bazel_wrap::SecretScrubber,
+) -> Vec<GradleTaskProbeMetadata> {
+    let scrub_map = |entries: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(k, v)| {
+                let scrubbed = if crate::bazel_wrap::is_sensitive_name(k) {
+                    crate::bazel_wrap::REDACTED.to_string()
+                } else {
+                    scrubber.scrub(v)
+                };
+                (k.clone(), scrubbed)
+            })
+            .collect()
+    };
+
+    data.iter()
+        .map(|probe| {
+            let mut scrubbed = probe.clone();
+            scrubbed.jvm_args = scrubber.scrub_argv(&probe.jvm_args);
+            scrubbed.system_properties = scrub_map(&probe.system_properties);
+            scrubbed.environment = scrub_map(&probe.environment);
+            scrubbed
+        })
+        .collect()
+}
+
 /// [`probe_gradle_tasks`] with Gradle launched under `env`.
 /// Cache only task-specific environment overrides, never the inherited process environment.
 pub fn probe_gradle_tasks_with(
@@ -7082,20 +7142,23 @@ pub fn probe_gradle_tasks_with(
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let result = (|| -> Result<_> {
         options.open(&tmp)?.write_all(script.as_bytes())?;
+        let cli_props = props.to_gradle_cli_args();
         let mut cmd = Command::new(wrapper);
         if let Some(home) = &env.java_home {
             cmd.env("JAVA_HOME", home);
         }
+        cmd.current_dir(&root)
+            .args(["--quiet", "--console=plain", "--no-configuration-cache"]);
+        if !cli_props
+            .iter()
+            .any(|a| a.starts_with("-Dorg.gradle.unsafe.isolated-projects="))
+        {
+            cmd.arg("-Dorg.gradle.unsafe.isolated-projects=false");
+        }
         let output = cmd
-            .current_dir(&root)
-            .args([
-                "--quiet",
-                "--console=plain",
-                "--no-configuration-cache",
-                "--init-script",
-            ])
+            .arg("--init-script")
             .arg(&tmp)
-            .args(props.to_gradle_cli_args())
+            .args(cli_props)
             .arg("help")
             .output()?;
         if !output.status.success() {
@@ -7105,7 +7168,9 @@ pub fn probe_gradle_tasks_with(
             }
         }
         let data = parse_gradle_task_probes(&String::from_utf8(output.stdout)?)?;
-        fs::write(&tmp, serde_json::to_vec(&data)?)?;
+        let scrubber = crate::bazel_wrap::SecretScrubber::from_ambient_env();
+        let scrubbed = scrub_gradle_task_probes_for_cache(&data, &scrubber);
+        fs::write(&tmp, serde_json::to_vec(&scrubbed)?)?;
         fs::rename(&tmp, &dest)?;
         Ok(data)
     })();
@@ -10747,6 +10812,244 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
                 .iter()
                 .any(|p| p.ends_with("libexec/gradle/rewind-init.gradle.kts")),
             "{searched:?}"
+        );
+    }
+
+    #[test]
+    fn ephemeral_clone_gradle_run_appends_no_daemon_without_duplicating() {
+        let spec = BuildRunSpec {
+            seed: 42,
+            explicit_task_order: None,
+        };
+        let base_params = GradleCheckBuildParams {
+            project_dir: "/proj".to_string(),
+            tasks: vec!["build".to_string()],
+            ..Default::default()
+        };
+
+        let non_clone_args =
+            build_single_gradle_run_args(&base_params, &spec, None, false, false);
+        assert!(!non_clone_args.iter().any(|a| a == "--no-daemon"));
+
+        let clone_args = build_single_gradle_run_args(&base_params, &spec, None, false, true);
+        assert_eq!(
+            clone_args.iter().filter(|a| *a == "--no-daemon").count(),
+            1,
+            "{clone_args:?}"
+        );
+
+        for user_flag in ["--no-daemon", "--daemon", "-Dorg.gradle.daemon=false"] {
+            let custom = GradleCheckBuildParams {
+                gradle_args: vec![user_flag.to_string()],
+                ..base_params.clone()
+            };
+            let args = build_single_gradle_run_args(&custom, &spec, None, false, true);
+            assert_eq!(
+                args.iter()
+                    .filter(|a| *a == "--no-daemon"
+                        || *a == "--daemon"
+                        || a.starts_with("-Dorg.gradle.daemon="))
+                    .count(),
+                1,
+                "flag {user_flag} should not be duplicated: {args:?}"
+            );
+            assert!(args.contains(&user_flag.to_string()), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn scrub_gradle_task_probes_for_cache_redacts_secrets() {
+        let scrubber =
+            crate::bazel_wrap::SecretScrubber::new([("AMBIENT_TOKEN", "amb_secret_12345")]);
+        let input = vec![GradleTaskProbeMetadata {
+            test_classes_dirs: vec![PathBuf::from("/proj/build/classes/java/test")],
+            classpath: vec![PathBuf::from("/proj/libs/dep.jar")],
+            working_dir: Some(PathBuf::from("/proj")),
+            jvm_args: vec![
+                "-Xmx512m".to_string(),
+                "-Dapi.password=hunter2".to_string(),
+                "--token".to_string(),
+                "tok_value".to_string(),
+                "-Dcustom.prop=amb_secret_12345".to_string(),
+            ],
+            system_properties: BTreeMap::from([
+                ("file.encoding".to_string(), "UTF-8".to_string()),
+                ("db.password".to_string(), "s3cr3t".to_string()),
+                ("aws.secretAccessKey".to_string(), "ak_secret".to_string()),
+                ("api.token".to_string(), "tok".to_string()),
+                ("auth.header".to_string(), "Bearer xyz".to_string()),
+                ("private_key".to_string(), "pem".to_string()),
+                ("service.credential".to_string(), "cred".to_string()),
+                (
+                    "endpoint.url".to_string(),
+                    "https://user:pw@example.com?q=amb_secret_12345".to_string(),
+                ),
+            ]),
+            environment: BTreeMap::from([
+                ("LANG".to_string(), "C.UTF-8".to_string()),
+                ("API_TOKEN".to_string(), "tok999".to_string()),
+                ("AWS_SECRET_ACCESS_KEY".to_string(), "sec999".to_string()),
+                ("DB_PASSWORD".to_string(), "pw999".to_string()),
+                ("PRIVATE_KEY".to_string(), "pk999".to_string()),
+                ("AUTH_HEADER".to_string(), "auth999".to_string()),
+                ("MY_CREDENTIAL".to_string(), "cred999".to_string()),
+                ("LEAKED_COPY".to_string(), "val=amb_secret_12345".to_string()),
+            ]),
+            java_executable: None,
+            task_path: Some(":test".to_string()),
+            project_dir: Some(PathBuf::from("/proj")),
+        }];
+
+        let scrubbed = scrub_gradle_task_probes_for_cache(&input, &scrubber);
+        assert_eq!(scrubbed.len(), 1);
+        let p = &scrubbed[0];
+
+        assert_eq!(p.jvm_args[0], "-Xmx512m");
+        assert_eq!(p.jvm_args[1], "-Dapi.password=[REDACTED]");
+        assert_eq!(p.jvm_args[2], "--token");
+        assert_eq!(p.jvm_args[3], crate::bazel_wrap::REDACTED);
+        assert_eq!(p.jvm_args[4], "-Dcustom.prop=[REDACTED:AMBIENT_TOKEN]");
+
+        assert_eq!(p.system_properties["file.encoding"], "UTF-8");
+        for key in [
+            "db.password",
+            "aws.secretAccessKey",
+            "api.token",
+            "auth.header",
+            "private_key",
+            "service.credential",
+        ] {
+            assert_eq!(p.system_properties[key], crate::bazel_wrap::REDACTED, "{key}");
+        }
+        assert!(
+            !p.system_properties["endpoint.url"].contains("amb_secret_12345")
+                && !p.system_properties["endpoint.url"].contains(":pw@"),
+            "{}",
+            p.system_properties["endpoint.url"]
+        );
+
+        assert_eq!(p.environment["LANG"], "C.UTF-8");
+        for key in [
+            "API_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "DB_PASSWORD",
+            "PRIVATE_KEY",
+            "AUTH_HEADER",
+            "MY_CREDENTIAL",
+        ] {
+            assert_eq!(p.environment[key], crate::bazel_wrap::REDACTED, "{key}");
+        }
+        assert_eq!(p.environment["LEAKED_COPY"], "val=[REDACTED:AMBIENT_TOKEN]");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_gradle_tasks_with_passes_isolated_projects_false_and_scrubs_disk_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let jar = root.join("libs/dep.jar");
+        fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        fs::write(&jar, "jar").unwrap();
+
+        let wrapper = root.join("gradlew");
+        let args_log = root.join("probe-args.log");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n\
+                 echo \"$*\" >> \"{}\"\n\
+                 echo 'REWIND_TEST_TASK_PATH=:test'\n\
+                 echo 'REWIND_TEST_JVM_ARGS_JSON=[\"-Xmx256m\",\"-Ddb.password=live_pw\"]'\n\
+                 echo 'REWIND_TEST_SYSPROPS_JSON={{\"db.password\":\"live_pw\",\"file.encoding\":\"UTF-8\"}}'\n\
+                 echo 'REWIND_TEST_ENV_JSON={{\"API_TOKEN\":\"live_tok\",\"MODE\":\"test\"}}'\n\
+                 echo 'REWIND_TEST_CLASSPATH={}'\n",
+                args_log.display(),
+                jar.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let task = make_gradle_test_task_info("test");
+        let props = GradleForwardedProperties::default();
+        let env = GradleProbeEnv::default();
+        let live = probe_gradle_tasks_with(&root, &task, &props, &env).unwrap();
+        assert_eq!(live[0].system_properties["db.password"], "live_pw");
+        assert_eq!(live[0].environment["API_TOKEN"], "live_tok");
+
+        let logged_args = fs::read_to_string(&args_log).unwrap();
+        assert!(
+            logged_args.contains("-Dorg.gradle.unsafe.isolated-projects=false"),
+            "{logged_args}"
+        );
+
+        let cache_dir = root.join(".rewind-rt/cache/classpath");
+        let cache_files: Vec<_> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .collect();
+        assert_eq!(cache_files.len(), 1);
+        let disk_json = fs::read_to_string(&cache_files[0]).unwrap();
+        assert!(!disk_json.contains("live_pw"), "{disk_json}");
+        assert!(!disk_json.contains("live_tok"), "{disk_json}");
+        assert!(disk_json.contains(crate::bazel_wrap::REDACTED), "{disk_json}");
+        assert!(disk_json.contains("UTF-8"), "{disk_json}");
+
+        // Explicit -Dorg.gradle.unsafe.isolated-projects=true is not overridden.
+        let mut custom_props = GradleForwardedProperties::default();
+        custom_props
+            .system_properties
+            .insert("org.gradle.unsafe.isolated-projects".to_string(), "true".to_string());
+        let no_cache_env = GradleProbeEnv {
+            no_cache: true,
+            ..Default::default()
+        };
+        let _ = probe_gradle_tasks_with(&root, &task, &custom_props, &no_cache_env).unwrap();
+        let logged_lines: Vec<String> = fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(logged_lines.len(), 2);
+        assert!(logged_lines[1].contains("-Dorg.gradle.unsafe.isolated-projects=true"));
+        assert!(!logged_lines[1].contains("-Dorg.gradle.unsafe.isolated-projects=false"));
+    }
+
+    #[test]
+    fn classify_check_build_status_guards_against_false_clean() {
+        assert_eq!(
+            classify_check_build_status(0, 0, 0, 0, false, 0),
+            CheckBuildStatus::NotVerified
+        );
+        assert_eq!(
+            classify_check_build_status(0, 0, 0, 0, true, 0),
+            CheckBuildStatus::NotVerified
+        );
+        assert_eq!(
+            classify_check_build_status(2, 0, 1, 0, true, 1),
+            CheckBuildStatus::NotVerified
+        );
+        assert_eq!(
+            classify_check_build_status(3, 3, 0, 0, false, 0),
+            CheckBuildStatus::NotVerified
+        );
+        assert_eq!(
+            classify_check_build_status(3, 3, 0, 1, false, 0),
+            CheckBuildStatus::NotVerified
+        );
+        assert_eq!(
+            classify_check_build_status(3, 3, 0, 0, true, 0),
+            CheckBuildStatus::NotVerified
+        );
+        assert_eq!(
+            classify_check_build_status(2, 0, 2, 0, false, 0),
+            CheckBuildStatus::AllFailed
+        );
+        assert_eq!(
+            classify_check_build_status(3, 3, 0, 1, true, 1),
+            CheckBuildStatus::Clean
         );
     }
 }

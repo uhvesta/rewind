@@ -4,6 +4,7 @@ use rewind_core::runner::{RunRequest, WorkerAdapter, WorkerCommand};
 use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Salt for deterministic classpath entry shuffling (`"REWINDCP"`).
@@ -78,6 +79,98 @@ pub fn classpath_args(cp: &str, run_dir: &Path) -> Result<Vec<String>> {
     classpath_args_for_jdk(cp, run_dir, None)
 }
 
+pub struct TempArgFile {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl TempArgFile {
+    pub fn create_in(dir: &Path, content: &str) -> Result<Self> {
+        use std::io::Write;
+        std::fs::create_dir_all(dir)?;
+        let canon_dir = dir.canonicalize()?;
+        static ARGFILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = ARGFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let time_nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            let nonce = SplitMix64::new(time_nanos ^ ((pid as u64) << 32) ^ seq).next_u64();
+            let candidate = canon_dir.join(format!("rewind-{pid}-{seq}-{nonce:016x}.args"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(mut f) => {
+                    let guard = Self {
+                        path: candidate,
+                        keep: false,
+                    };
+                    f.write_all(content.as_bytes())?;
+                    return Ok(guard);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("failed to allocate unique argfile in {}", canon_dir.display())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn persist(mut self) -> PathBuf {
+        self.keep = true;
+        self.path.clone()
+    }
+}
+
+impl Drop for TempArgFile {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+static TEMP_ARGFILES: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+
+#[cfg(unix)]
+extern "C" fn cleanup_temp_argfiles_atexit() {
+    if let Some(paths) = TEMP_ARGFILES.get() {
+        if let Ok(mut list) = paths.lock() {
+            for path in list.drain(..) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+fn register_temp_argfile_cleanup(path: PathBuf) {
+    let list = TEMP_ARGFILES.get_or_init(|| Mutex::new(Vec::new()));
+    list.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(path);
+    #[cfg(unix)]
+    {
+        static ATEXIT_ONCE: std::sync::Once = std::sync::Once::new();
+        ATEXIT_ONCE.call_once(|| {
+            extern "C" {
+                fn atexit(cb: extern "C" fn()) -> std::ffi::c_int;
+            }
+            unsafe {
+                let _ = atexit(cleanup_temp_argfiles_atexit);
+            }
+        });
+    }
+}
+
 /// Build `-cp` or `@argfile` arguments for the target JDK release.
 ///
 /// Java 8 does not support `@argfile` (introduced in JEP 223 / Java 9), so JDK <= 8 always
@@ -97,24 +190,16 @@ pub fn classpath_args_for_jdk(
     } else {
         run_dir.to_owned()
     };
-    std::fs::create_dir_all(&dir)?;
-    let name = format!(
-        "rewind-{}-{}.args",
-        std::process::id(),
-        rewind_core::hash::sha256_hex(cp.as_bytes())
-    );
-    let file = dir.canonicalize()?.join(name);
     let escaped = cp
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
         .replace('\r', "\\r");
     let content = format!("-cp \"{escaped}\"\n");
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _lock = LOCK.lock().unwrap();
-    if std::fs::read_to_string(&file).ok().as_ref() != Some(&content) {
-        use std::io::Write;
-        std::fs::File::create_new(&file)?.write_all(content.as_bytes())?;
+    let guard = TempArgFile::create_in(&dir, &content)?;
+    let file = guard.persist();
+    if run_dir.as_os_str().is_empty() {
+        register_temp_argfile_cleanup(file.clone());
     }
     Ok(vec![format!("@{}", file.display())])
 }
@@ -434,6 +519,9 @@ fn append_env_forwarded_agent_props(args: &mut Vec<String>, jvm_args: &[String])
     }
 }
 
+const BYTE_BUDDY_INSTALLER_CLASS: &str = "net.bytebuddy.agent.Installer";
+const MAX_BYTE_BUDDY_AGENT_JAR_BYTES: u64 = 16 * 1024 * 1024;
+
 pub(crate) fn is_byte_buddy_agent_jar_name(name: &str) -> bool {
     let jar_name = name.split('=').next().unwrap_or(name);
     jar_name.starts_with("byte-buddy-agent")
@@ -451,21 +539,76 @@ fn has_byte_buddy_agent_arg(jvm_args: &[String]) -> bool {
     })
 }
 
+fn verify_byte_buddy_agent_jar(entry: &Path) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(entry).ok()?;
+    let meta = std::fs::metadata(&canon).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTE_BUDDY_AGENT_JAR_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&canon).ok()?;
+    if bytes.len() as u64 > MAX_BYTE_BUDDY_AGENT_JAR_BYTES {
+        return None;
+    }
+    let entries = rewind_core::artifact_diff::read_zip_entries_with_data(&bytes).ok()?;
+    let (_, manifest_bytes) = entries
+        .into_iter()
+        .find(|(info, _)| info.name.eq_ignore_ascii_case("META-INF/MANIFEST.MF"))?;
+    let raw = std::str::from_utf8(&manifest_bytes).ok()?;
+    let unwrapped = rewind_core::artifact_diff::unwrap_manifest_text(raw);
+
+    let mut premain_class: Option<&str> = None;
+    let mut agent_class: Option<&str> = None;
+    let mut saw_header = false;
+    for line in unwrapped.lines() {
+        if line.trim().is_empty() {
+            if saw_header {
+                break;
+            }
+            continue;
+        }
+        saw_header = true;
+        if let Some((name, val)) = line.split_once(':') {
+            let header_name = name.trim();
+            let header_val = val.trim();
+            if header_name.eq_ignore_ascii_case("Premain-Class") {
+                if header_val != BYTE_BUDDY_INSTALLER_CLASS {
+                    return None;
+                }
+                premain_class = Some(header_val);
+            } else if header_name.eq_ignore_ascii_case("Agent-Class") {
+                if header_val != BYTE_BUDDY_INSTALLER_CLASS {
+                    return None;
+                }
+                agent_class = Some(header_val);
+            }
+        }
+    }
+    if premain_class.is_none() && agent_class.is_none() {
+        return None;
+    }
+    Some(canon)
+}
+
 fn find_byte_buddy_agent_jar(classpath: &str) -> Option<PathBuf> {
-    env::split_paths(classpath).find(|entry| {
-        entry
+    env::split_paths(classpath).find_map(|entry| {
+        let matches_name = entry
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(is_byte_buddy_agent_jar_name)
+            .is_some_and(is_byte_buddy_agent_jar_name);
+        if matches_name {
+            verify_byte_buddy_agent_jar(&entry)
+        } else {
+            None
+        }
     })
 }
 
-impl WorkerAdapter for JvmWorker {
-    fn build_command(
+impl JvmWorker {
+    fn build_command_with_argfile(
         &self,
         req: &RunRequest,
         run_dir: &Path,
-        _config_path: &Path,
+        allow_argfile: bool,
     ) -> Result<WorkerCommand> {
         let effective_cp = if req.perturbations.shuffle_classpath {
             shuffle_classpath_for_seed(&self.classpath, &self.agent_jar, req.seed)
@@ -550,7 +693,12 @@ impl WorkerAdapter for JvmWorker {
         for jvm_arg in &self.jvm_args {
             args.push(jvm_arg.clone());
         }
-        args.extend(classpath_args_for_jdk(&effective_cp, run_dir, jdk_major)?);
+        if allow_argfile {
+            args.extend(classpath_args_for_jdk(&effective_cp, run_dir, jdk_major)?);
+        } else {
+            args.push("-cp".to_string());
+            args.push(effective_cp);
+        }
         args.push("dev.rewind.agent.RewindRunner".to_string());
 
         Ok(WorkerCommand {
@@ -561,6 +709,17 @@ impl WorkerAdapter for JvmWorker {
                 .collect(),
             cwd: Some(self.work_dir.clone()),
         })
+    }
+}
+
+impl WorkerAdapter for JvmWorker {
+    fn build_command(
+        &self,
+        req: &RunRequest,
+        run_dir: &Path,
+        _config_path: &Path,
+    ) -> Result<WorkerCommand> {
+        self.build_command_with_argfile(req, run_dir, true)
     }
 
     fn build_server_command(&self, req: &RunRequest) -> Result<Option<WorkerCommand>> {
@@ -594,17 +753,9 @@ impl WorkerAdapter for JvmWorker {
     /// per-process `@argfile` normalized back to `-cp <classpath>`. The agent-jar and classpath
     /// contents are already covered by `inputs_hash`.
     fn launch_fingerprint(&self, req: &RunRequest) -> String {
-        let Ok(mut cmd) = self.build_command(req, Path::new(""), Path::new("")) else {
+        let Ok(cmd) = self.build_command_with_argfile(req, Path::new(""), false) else {
             return "jvm-launch:unbuildable".to_string();
         };
-        cmd.args = cmd
-            .args
-            .into_iter()
-            .flat_map(|a| match recorded_classpath(&a) {
-                Some(cp) => vec!["-cp".to_string(), cp],
-                None => vec![a],
-            })
-            .collect();
         rewind_core::runner::worker_command_fingerprint(&cmd, &["jvm"])
     }
 }
@@ -974,9 +1125,85 @@ mod tests {
         assert_eq!(parse_java_major_version(""), None);
     }
 
+    fn build_stored_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        struct CdEntry {
+            name: Vec<u8>,
+            crc: u32,
+            size: u32,
+            offset: u32,
+        }
+        let mut out = Vec::new();
+        let mut cd_entries = Vec::with_capacity(entries.len());
+        for &(name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let crc = rewind_core::artifact_diff::crc32_ieee(data);
+            let size = data.len() as u32;
+            let offset = out.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+            cd_entries.push(CdEntry {
+                name: name_bytes.to_vec(),
+                crc,
+                size,
+                offset,
+            });
+        }
+        let cd_offset = out.len() as u32;
+        for entry in &cd_entries {
+            out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&entry.crc.to_le_bytes());
+            out.extend_from_slice(&entry.size.to_le_bytes());
+            out.extend_from_slice(&entry.size.to_le_bytes());
+            out.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&entry.offset.to_le_bytes());
+            out.extend_from_slice(&entry.name);
+        }
+        let cd_size = (out.len() as u32) - cd_offset;
+        let count = cd_entries.len() as u16;
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
     #[test]
     fn jvm_worker_auto_forwards_byte_buddy_agent_on_jdk_21_plus_only_without_duplicates() {
-        let bb_jar = PathBuf::from("/m2/byte-buddy-agent-1.14.17.jar");
+        let jar_dir = crate::agent::tests::TestTempDir::new("bb-agent-valid");
+        let bb_jar = jar_dir.path().join("byte-buddy-agent-1.14.17.jar");
+        let jar_bytes = build_stored_jar(&[(
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\nPremain-Class: net.bytebuddy.agent.Installer\r\n",
+        )]);
+        std::fs::write(&bb_jar, jar_bytes).unwrap();
+        let bb_canon = std::fs::canonicalize(&bb_jar).unwrap();
+
         let cp = env::join_paths([
             Path::new("/tmp/classes"),
             bb_jar.as_path(),
@@ -997,7 +1224,7 @@ mod tests {
         assert_eq!(cmd21.args[0], "-javaagent:/opt/rewind-agent-all.jar");
         assert_eq!(
             cmd21.args[1],
-            format!("-javaagent:{}", bb_jar.display())
+            format!("-javaagent:{}", bb_canon.display())
         );
 
         // 2. JDK 17 does NOT forward byte-buddy-agent.
@@ -1049,9 +1276,163 @@ mod tests {
         assert_eq!(cmd_release.args[0], "-javaagent:/opt/rewind-agent-all.jar");
         assert_eq!(
             cmd_release.args[1],
-            format!("-javaagent:{}", bb_jar.display())
+            format!("-javaagent:{}", bb_canon.display())
         );
         let _ = std::fs::remove_dir_all(&fake_jdk);
+    }
+
+    #[test]
+    fn byte_buddy_agent_rejects_missing_directory_spoofed_manifest_and_non_zip() {
+        let dir = crate::agent::tests::TestTempDir::new("bb-agent-sec");
+        let root = dir.path();
+
+        // (a) Non-existent jar is rejected.
+        let missing = root.join("byte-buddy-agent-1.14.17.jar");
+        assert_eq!(verify_byte_buddy_agent_jar(&missing), None);
+        assert_eq!(
+            find_byte_buddy_agent_jar(&missing.to_string_lossy()),
+            None
+        );
+
+        // (b) Directory named byte-buddy-agent-dir.jar is rejected.
+        let dir_jar = root.join("byte-buddy-agent-dir.jar");
+        std::fs::create_dir_all(&dir_jar).unwrap();
+        assert_eq!(verify_byte_buddy_agent_jar(&dir_jar), None);
+
+        // (c) Spoofed Premain-Class is rejected.
+        let spoof_premain = root.join("byte-buddy-agent-spoof1.jar");
+        std::fs::write(
+            &spoof_premain,
+            build_stored_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nPremain-Class: com.evil.Backdoor\r\n",
+            )]),
+        )
+        .unwrap();
+        assert_eq!(verify_byte_buddy_agent_jar(&spoof_premain), None);
+
+        // (d) Valid Agent-Class paired with spoofed Premain-Class is rejected.
+        let spoof_mixed = root.join("byte-buddy-agent-spoof2.jar");
+        std::fs::write(
+            &spoof_mixed,
+            build_stored_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nAgent-Class: net.bytebuddy.agent.Installer\r\nPremain-Class: com.evil.Backdoor\r\n",
+            )]),
+        )
+        .unwrap();
+        assert_eq!(verify_byte_buddy_agent_jar(&spoof_mixed), None);
+
+        // (e) JAR missing META-INF/MANIFEST.MF is rejected.
+        let no_manifest = root.join("byte-buddy-agent-nomf.jar");
+        std::fs::write(
+            &no_manifest,
+            build_stored_jar(&[("net/bytebuddy/agent/Installer.class", b"classbytes")]),
+        )
+        .unwrap();
+        assert_eq!(verify_byte_buddy_agent_jar(&no_manifest), None);
+
+        // (f) Non-ZIP garbage bytes are rejected.
+        let non_zip = root.join("byte-buddy-agent-garbage.jar");
+        std::fs::write(&non_zip, b"not a zip archive at all").unwrap();
+        assert_eq!(verify_byte_buddy_agent_jar(&non_zip), None);
+
+        // (g) Valid JAR with Agent-Class: net.bytebuddy.agent.Installer is accepted and returns canonical path.
+        let valid_agent_class = root.join("byte-buddy-agent-valid-ac.jar");
+        std::fs::write(
+            &valid_agent_class,
+            build_stored_jar(&[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nAgent-Class: net.bytebuddy.agent.Installer\r\n",
+            )]),
+        )
+        .unwrap();
+        let expected_canon = std::fs::canonicalize(&valid_agent_class).unwrap();
+        assert_eq!(
+            verify_byte_buddy_agent_jar(&valid_agent_class),
+            Some(expected_canon.clone())
+        );
+        let cp = env::join_paths([
+            missing.as_path(),
+            spoof_premain.as_path(),
+            valid_agent_class.as_path(),
+        ])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+        assert_eq!(find_byte_buddy_agent_jar(&cp), Some(expected_canon));
+    }
+
+    #[test]
+    fn temp_argfile_creates_atomically_and_removes_on_drop() {
+        let dir = crate::agent::tests::TestTempDir::new("temp-argfile");
+        let path = {
+            let guard = TempArgFile::create_in(dir.path(), "-cp \"a:b\"\n").unwrap();
+            let p = guard.path().to_path_buf();
+            assert!(p.is_file());
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "-cp \"a:b\"\n");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+            p
+        };
+        assert!(!path.exists(), "TempArgFile must remove file on Drop");
+
+        let persisted_guard = TempArgFile::create_in(dir.path(), "-cp \"c:d\"\n").unwrap();
+        let persisted_path = persisted_guard.persist();
+        assert!(persisted_path.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&persisted_path).unwrap(),
+            "-cp \"c:d\"\n"
+        );
+    }
+
+    #[test]
+    fn classpath_args_for_jdk_uses_unique_names_and_launch_fingerprint_creates_no_temp_files() {
+        let dir = crate::agent::tests::TestTempDir::new("argfile-unique");
+        let long_cp = (0..64)
+            .map(|i| format!("/tmp/rewind-arg-test/lib{i}.jar"))
+            .collect::<Vec<_>>()
+            .join(if cfg!(windows) { ";" } else { ":" });
+
+        let a1 = classpath_args_for_jdk(&long_cp, dir.path(), Some(21)).unwrap();
+        let a2 = classpath_args_for_jdk(&long_cp, dir.path(), Some(21)).unwrap();
+        assert_eq!(a1.len(), 1);
+        assert_eq!(a2.len(), 1);
+        assert_ne!(a1[0], a2[0], "distinct calls must allocate distinct argfiles");
+        assert!(a1[0].starts_with('@') && a1[0].contains("rewind-") && a1[0].ends_with(".args"));
+        assert!(a2[0].starts_with('@') && a2[0].contains("rewind-") && a2[0].ends_with(".args"));
+        assert_eq!(recorded_classpath(&a1[0]), Some(long_cp.clone()));
+        assert_eq!(recorded_classpath(&a2[0]), Some(long_cp.clone()));
+
+        let list_own_argfiles = || -> std::collections::BTreeSet<PathBuf> {
+            let prefix = format!("rewind-{}-", std::process::id());
+            std::fs::read_dir(env::temp_dir())
+                .unwrap()
+                .filter_map(|e| e.ok().map(|de| de.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".args"))
+                })
+                .collect()
+        };
+
+        let before = list_own_argfiles();
+        let mut worker = sample_worker(vec!["-Xmx256m"]);
+        worker.classpath = long_cp;
+        let req = sample_req();
+        let fp1 = worker.launch_fingerprint(&req);
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_eq!(fp1, fp2);
+        let after = list_own_argfiles();
+        assert_eq!(
+            before, after,
+            "launch_fingerprint must not create argfiles in temp_dir"
+        );
     }
 
     #[test]

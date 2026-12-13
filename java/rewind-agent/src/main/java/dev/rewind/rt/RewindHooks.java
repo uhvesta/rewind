@@ -550,6 +550,28 @@ public final class RewindHooks {
         sched.onFieldAccess(target, owner, "unsafe@" + offset, true, false, "");
     }
 
+    public static void onUnsafeAccessBefore(Object target, long offset, String opName, String sourceFile, int line) {
+        if (Thread.currentThread() == RewindScheduler.FAST_SINGLE_THREAD || !RewindScheduler.isActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return;
+        }
+        sched.onUnsafeAccessBefore(target, offset, opName, fileLoc(sourceFile, line));
+    }
+
+    public static void onUnsafeAccessAfter(Object target, long offset, String opName, boolean succeeded) {
+        if (Thread.currentThread() == RewindScheduler.FAST_SINGLE_THREAD || !RewindScheduler.isActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return;
+        }
+        sched.onUnsafeAccessAfter(target, offset, opName, succeeded);
+    }
+
     // --- Dense siteId table and fast hooks ---
 
     private static final class SiteInfo {
@@ -1481,6 +1503,25 @@ public final class RewindHooks {
         }
     }
 
+    public static boolean threadInterrupted() {
+        if (!RewindScheduler.isActive()) {
+            return Thread.interrupted();
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null ? sched.isThreadInterrupted(Thread.currentThread(), true) : Thread.interrupted();
+    }
+
+    public static boolean threadIsInterrupted(Thread target) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (!RewindScheduler.isActive()) {
+            return target.isInterrupted();
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null ? sched.isThreadInterrupted(target, false) : target.isInterrupted();
+    }
+
     public static boolean threadIsAlive(Thread target) {
         if (target == null) {
             throw new NullPointerException();
@@ -1832,6 +1873,40 @@ public final class RewindHooks {
         Instant inst = sched.currentInstant();
         sched.recordClockReadForFragileAndManifest("Instant.now", inst.toEpochMilli(), false, true);
         return inst;
+    }
+
+    private static boolean isJdkSystemClock(Clock clock) {
+        return clock != null && "java.time.Clock$SystemClock".equals(clock.getClass().getName());
+    }
+
+    public static Instant instantNow(Clock clock) {
+        if (clock == null) {
+            throw new NullPointerException("clock");
+        }
+        if (RewindScheduler.isActive() && isJdkSystemClock(clock)) {
+            return instantNow();
+        }
+        return Instant.now(clock);
+    }
+
+    public static Instant clockInstant(Clock clock) {
+        if (clock == null) {
+            throw new NullPointerException();
+        }
+        if (RewindScheduler.isActive() && isJdkSystemClock(clock)) {
+            return instantNow();
+        }
+        return clock.instant();
+    }
+
+    public static long clockMillis(Clock clock) {
+        if (clock == null) {
+            throw new NullPointerException();
+        }
+        if (RewindScheduler.isActive() && isJdkSystemClock(clock)) {
+            return currentTimeMillis();
+        }
+        return clock.millis();
     }
 
     public static int lcmp(long a, long b) {
@@ -2250,16 +2325,94 @@ public final class RewindHooks {
         }
     };
 
+    private static final ThreadLocal<IdentityHashMap<Object, Boolean>> HASH_IN_PROGRESS =
+            new ThreadLocal<>();
+
+    private static boolean isJdkContainerClass(Class<?> cls) {
+        return cls.getName().startsWith("java.util.");
+    }
+
+    private static int containerHashCode(Object obj) {
+        IdentityHashMap<Object, Boolean> inProgress = HASH_IN_PROGRESS.get();
+        boolean created = false;
+        if (inProgress == null) {
+            inProgress = new IdentityHashMap<>();
+            HASH_IN_PROGRESS.set(inProgress);
+            created = true;
+        }
+        if (inProgress.containsKey(obj)) {
+            return 0;
+        }
+        inProgress.put(obj, Boolean.TRUE);
+        try {
+            if (obj instanceof Map.Entry) {
+                Map.Entry<?, ?> e = (Map.Entry<?, ?>) obj;
+                return objectHashCode(e.getKey()) ^ objectHashCode(e.getValue());
+            }
+            if (obj instanceof List) {
+                int h = 1;
+                for (Object e : (List<?>) obj) {
+                    h = 31 * h + objectHashCode(e);
+                }
+                return h;
+            }
+            if (obj instanceof Set) {
+                int h = 0;
+                for (Object e : (Set<?>) obj) {
+                    h += objectHashCode(e);
+                }
+                return h;
+            }
+            if (obj instanceof IdentityHashMap) {
+                int h = 0;
+                for (Map.Entry<?, ?> e : ((Map<?, ?>) obj).entrySet()) {
+                    h += identityHashCode(e.getKey()) ^ identityHashCode(e.getValue());
+                }
+                return h;
+            }
+            if (obj instanceof Map) {
+                int h = 0;
+                for (Map.Entry<?, ?> e : ((Map<?, ?>) obj).entrySet()) {
+                    h += objectHashCode(e.getKey()) ^ objectHashCode(e.getValue());
+                }
+                return h;
+            }
+            return obj.hashCode();
+        } catch (ConcurrentModificationException | UnsupportedOperationException e) {
+            return obj.hashCode();
+        } finally {
+            inProgress.remove(obj);
+            if (created || inProgress.isEmpty()) {
+                HASH_IN_PROGRESS.remove();
+            }
+        }
+    }
+
     public static int objectHashCode(Object obj) {
         if (obj == null) return 0;
         if (obj instanceof String) {
             return obj.hashCode();
         }
-        if (FAST_PURE_HASH_CLASS.get(obj.getClass())) {
+        Class<?> cls = obj.getClass();
+        if (FAST_PURE_HASH_CLASS.get(cls)) {
             return obj.hashCode();
         }
-        if (RewindScheduler.isActive() && USES_OBJECT_HASH_CODE.get(obj.getClass())) {
-            return identityHashCode(obj);
+        if (RewindScheduler.isActive()) {
+            if (USES_OBJECT_HASH_CODE.get(cls)) {
+                return identityHashCode(obj);
+            }
+            if (isJdkContainerClass(cls)) {
+                if (obj instanceof Optional) {
+                    Optional<?> opt = (Optional<?>) obj;
+                    return opt.isPresent() ? objectHashCode(opt.get()) : 0;
+                }
+                if (obj instanceof Map.Entry
+                        || obj instanceof List
+                        || obj instanceof Set
+                        || obj instanceof Map) {
+                    return containerHashCode(obj);
+                }
+            }
         }
         return obj.hashCode();
     }
@@ -3828,13 +3981,24 @@ public final class RewindHooks {
      * loopback connection wait virtually, writes are counted, and the TCP partial-read fault caps read sizes.
      */
     public static InputStream socketGetInputStream(Socket socket, String sourceFile, int line) throws IOException {
+        if (socket == null) {
+            throw new NullPointerException();
+        }
         if (!RewindScheduler.isActive()) {
             return socket.getInputStream();
         }
-        InputStream raw = socket instanceof RewindSocket
-                ? ((RewindSocket) socket).rawInputStream()
-                : socket.getInputStream();
-        return RewindIoReactor.wrapInput(socket, raw, fileLoc(sourceFile, line));
+        Class<?> cls = socket.getClass();
+        if (cls == RewindSocket.class) {
+            return RewindIoReactor.wrapInput(socket, ((RewindSocket) socket).rawInputStream(), fileLoc(sourceFile, line));
+        }
+        if (cls != Socket.class) {
+            InputStream raw = socket.getInputStream();
+            if (!socket.isConnected() || raw instanceof RewindIoReactor.CoopInputStream) {
+                return raw;
+            }
+            return RewindIoReactor.wrapInput(socket, raw, fileLoc(sourceFile, line));
+        }
+        return RewindIoReactor.wrapInput(socket, socket.getInputStream(), fileLoc(sourceFile, line));
     }
 
     public static OutputStream socketGetOutputStream(Socket socket) throws IOException {
@@ -3842,13 +4006,24 @@ public final class RewindHooks {
     }
 
     public static OutputStream socketGetOutputStream(Socket socket, String sourceFile, int line) throws IOException {
+        if (socket == null) {
+            throw new NullPointerException();
+        }
         if (!RewindScheduler.isActive()) {
             return socket.getOutputStream();
         }
-        OutputStream raw = socket instanceof RewindSocket
-                ? ((RewindSocket) socket).rawOutputStream()
-                : socket.getOutputStream();
-        return RewindIoReactor.wrapOutput(socket, raw, fileLoc(sourceFile, line));
+        Class<?> cls = socket.getClass();
+        if (cls == RewindSocket.class) {
+            return RewindIoReactor.wrapOutput(socket, ((RewindSocket) socket).rawOutputStream(), fileLoc(sourceFile, line));
+        }
+        if (cls != Socket.class) {
+            OutputStream raw = socket.getOutputStream();
+            if (!socket.isConnected() || raw instanceof RewindIoReactor.CoopOutputStream) {
+                return raw;
+            }
+            return RewindIoReactor.wrapOutput(socket, raw, fileLoc(sourceFile, line));
+        }
+        return RewindIoReactor.wrapOutput(socket, socket.getOutputStream(), fileLoc(sourceFile, line));
     }
 
     public static void socketClose(Socket socket) throws IOException {

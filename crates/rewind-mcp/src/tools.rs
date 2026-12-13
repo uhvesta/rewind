@@ -228,7 +228,12 @@ impl CliValue for u64 {
 
 fn push_option(args: &mut Vec<String>, flag: &str, value: Option<impl ToString>) {
     if let Some(value) = value {
-        args.extend([flag.to_string(), value.to_string()]);
+        let s = value.to_string();
+        if s.starts_with('-') {
+            args.push(format!("{flag}={s}"));
+        } else {
+            args.extend([flag.to_string(), s]);
+        }
     }
 }
 
@@ -266,9 +271,8 @@ cli_tool!(VerifyCacheParams, "rewind_verify_cache", "verify-cache",
     options {
         #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir", "Gradle project directory (default `.` = working_dir).";
         max_entries: u64 => "--max-entries", "Max entry diffs per artifact comparison (default 64).";
-        criu_vm: String => "--criu-vm", "NOT supported by this tool (refused with an error): verify-cache has no VM path. Use `rewind audit-relocatability --vm-matrix --criu-vm <NAME>`.";
     }
-    switches { vm_matrix: "NOT supported by this tool (refused with an error): verify-cache has no VM path. Use `rewind audit-relocatability --vm-matrix`." }
+    switches {}
     repeated {
         #[serde(alias = "output_paths")] output_path => "--output-path" : "Output path(s), relative to the project, to byte-compare.",
         #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg" : "",
@@ -348,6 +352,7 @@ cli_tool!(UnleashParams, "rewind_unleash", "unleash",
         #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir", "Repository root to hunt in (default `.` = working_dir).";
         budget: u64 => "--budget", "Max probe executions; baselines, replays and twins are not counted (default 0 = auto).";
         seed: u64 => "--seed", "Seed for bandit allocation (default 0).";
+        #[serde(alias = "maxSteps")] max_steps: u64 => "--max-steps", "";
         profiles: String => "--profiles", "Path to a JSON `Vec<TestRiskProfile>` overriding static profiles.";
         candidates: String => "--candidates", "Offline mode: path to a JSON `Vec<FlakeCandidate>` gated against `store` only (no probes run).";
         out: String => "--out", "Path to write the full report JSON.";
@@ -358,6 +363,8 @@ cli_tool!(UnleashParams, "rewind_unleash", "unleash",
     switches { plan_only: "Enumerate and profile test classes and return the probe plan without running any JVM." }
     repeated {
         #[serde(alias = "testClasses")] test_classes => "--test-classes" : "Compiled test-class directory(ies) to hunt in.",
+        #[serde(alias = "includePackages", alias = "include_package", alias = "includePackage")] include_packages => "--include-package" : "",
+        #[serde(alias = "excludePackages", alias = "exclude_package", alias = "excludePackage")] exclude_packages => "--exclude-package" : "",
         include => "--include" : "Only hunt test classes matching these globs (`*`, `?`).",
         exclude => "--exclude" : "Skip test classes matching these globs.",
     }
@@ -475,6 +482,17 @@ const CHECK_SWITCH_DOCS: &[(&str, &str)] = &[
     ("detect_fragile_asserts", "Opt-in: detect fragile assertions sensitive to ordering, timing, or formatting."),
     ("shuffle_classpath", "Opt-in: deterministically shuffle classpath/module discovery order across seeds."),
     ("fail_on_unmanaged", "Opt-in: fail runs that encounter unmanaged blocking operations."),
+    ("no_warm_pool", "Disable the warm JVM/Python worker pool (`--no-warm-pool`)."),
+    ("sql_row_shuffle", "Opt-in: deterministically shuffle unordered SQL query result row ordering across seeds (Python only)."),
+    ("detect_fs_case_mismatch", "Opt-in: detect filesystem case-sensitivity mismatches across macOS/Windows and Linux (Python only)."),
+    ("check_obstruction_freedom", "Opt-in: check solo obstruction-freedom and multi-thread livelock progress."),
+    ("tz_chaos", "Opt-in: run each seed in a seeded non-default timezone (JVM only; excluded from --all-deterministic)."),
+    ("locale_chaos", "Opt-in: run each seed in a seeded non-default locale (JVM only; excluded from --all-deterministic)."),
+    ("fs_chaos", "Opt-in: inject deterministic filesystem latency and transient I/O errors (Python only; excluded from --all-deterministic)."),
+    ("dns_chaos", "Opt-in: perturb DNS resolution ordering and transient failures (Python only; excluded from --all-deterministic)."),
+    ("net_record", "Opt-in: record outbound/inbound network wire frames into run artifacts (Python only; excluded from --all-deterministic)."),
+    ("net_replay", "Opt-in: replay recorded network wire frames deterministically offline (Python only; excluded from --all-deterministic)."),
+    ("propagate_children", "Opt-in: propagate Rewind agent and deterministic seed into child subprocesses."),
     ("all_deterministic", "Opt-in: enable all zero-false-positive deterministic strategies (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and spec-legal detectors (`--seed-entropy`, `--spurious-wakeups`, `--stale-reads`, `--listdir-shuffle`, `--detect-lock-cycles`, `--detect-races`, `--check-state-leak`, `--collection-shuffle`, `--check-static-mutation`, `--detect-port-leaks`, `--detect-check-then-act`), excluding adversarial fault-injection modes."),
 ];
 
@@ -614,6 +632,21 @@ pub fn tool_definitions() -> Value {
         Value::Object(map) => map,
         _ => unreachable!(),
     };
+    if let Value::Object(extra) = json!({
+        "max_steps": {"type":"integer","minimum":1},
+        "timeout_virtual": {"type":"string"},
+        "granularity": {"type":"string"},
+        "unmanaged": {"type":"string"},
+        "executor_descriptors": {"type":"string"},
+        "python": {"type":"string"},
+        "venv": {"type":"string"},
+        "runner": {"type":"string"},
+        "agent_jar": {"type":"string"},
+        "jdk_vendor": {"type":"string"},
+        "jdk_version": {"type":"integer","minimum":1}
+    }) {
+        check_props.extend(extra);
+    }
     for (name, description) in CHECK_SWITCH_DOCS {
         check_props.insert(
             name.to_string(),
@@ -887,6 +920,38 @@ pub fn tool_definitions() -> Value {
                         "type": "boolean",
                         "default": false,
                         "description": "Keep outputs left by earlier seeds. By default every seed passes `-Prewind.cleanStaleOutputs=true` so stale outputs cannot hide a missing task dependency (default: false)."
+                    },
+                    "working_dir": {
+                        "type": "string"
+                    },
+                    "pairwise": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Use deterministic pairwise covering task-order generation (default: false)."
+                    },
+                    "parallel_clones": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Execute seeds concurrently in isolated copy-on-write workspace clones when `jobs > 1` (default: false)."
+                    },
+                    "jobs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Parallel worker job count when `parallel_clones` is enabled."
+                    },
+                    "targeted": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Prioritize task pairs with detected file/I/O overlaps from hermeticity / BuildFS reports (default: false)."
+                    },
+                    "vm_offline": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Drop non-loopback network in VM/netns after dependency warmup (default: false)."
+                    },
+                    "snapshot": {
+                        "type": "object",
+                        "description": "Optional keypoint snapshot configuration (`mode`, `criu_vm`, `threshold_steps`, `jdk_vendor`, `jdk_version`)."
                     }
                 },
                 "required": ["project_dir", "tasks"],
@@ -1262,6 +1327,34 @@ fn confine_mcp_dir_inner(
     Ok(canon)
 }
 
+static CLI_WORKSPACE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_workspace_root(root: PathBuf) -> std::result::Result<(), String> {
+    if !root.is_dir() {
+        return Err(format!(
+            "workspace root '{}' does not exist or is not a directory",
+            root.display()
+        ));
+    }
+    let canon = std::fs::canonicalize(&root).map_err(|e| {
+        format!(
+            "failed to canonicalize workspace root '{}': {e}",
+            root.display()
+        )
+    })?;
+    if CLI_WORKSPACE_ROOT.set(canon).is_err() {
+        return Err("workspace root has already been set".to_string());
+    }
+    Ok(())
+}
+
+fn effective_workspace_root() -> Option<String> {
+    CLI_WORKSPACE_ROOT
+        .get()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| std::env::var("REWIND_MCP_WORKSPACE_ROOT").ok())
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 fn confine_mcp_dir(
     field: &str,
@@ -1274,7 +1367,7 @@ fn confine_mcp_dir(
     let canonical_cwd = canonicalize_or_lex(&cwd)?;
     let canonical_base = canonicalize_or_lex(base)?;
     let explicit_wd = canonical_base != canonical_cwd;
-    let env_root = std::env::var("REWIND_MCP_WORKSPACE_ROOT").ok();
+    let env_root = effective_workspace_root();
     confine_mcp_dir_inner(
         field,
         raw,
@@ -1297,7 +1390,7 @@ fn absolutize_dirs(mut args: Value) -> std::result::Result<Value, ToolDispatchEr
     };
     let cwd = std::env::current_dir().map_err(err_exec)?;
     let canonical_cwd = canonicalize_or_lex(&cwd).map_err(ToolDispatchError::InvalidParams)?;
-    let env_root = std::env::var("REWIND_MCP_WORKSPACE_ROOT").ok();
+    let env_root = effective_workspace_root();
 
     let raw_wd = obj
         .get("working_dir")
@@ -1484,7 +1577,9 @@ pub fn execute_tool(name: &str, args: Value) -> std::result::Result<Value, ToolD
             // `init_script`, `no_init_script`, `keep_stale_outputs` live in CheckBuildOptions.
             let options: CheckBuildOptions = parse_params(args.clone())?;
             let p: GradleCheckBuildParams = parse_params(args)?;
+            check_in_process_cancelled("rewind_gradle_check_build").map_err(err_exec)?;
             let report = run_gradle_check_build_with_options(&p, &options).map_err(err_exec)?;
+            check_in_process_cancelled("rewind_gradle_check_build").map_err(err_exec)?;
             serde_json::to_value(report).map_err(err_exec)
         }
         "rewind_gradle_diagnose" => {
@@ -1510,8 +1605,10 @@ pub fn execute_tool(name: &str, args: Value) -> std::result::Result<Value, ToolD
                 (a, b) => a.or(b),
             };
             let p: GradleDiagnoseParams = parse_params(args)?;
+            check_in_process_cancelled("rewind_gradle_diagnose").map_err(err_exec)?;
             let report = rewind_core::gradle::run_gradle_diagnose_with_log(&p, log.as_deref())
                 .map_err(err_exec)?;
+            check_in_process_cancelled("rewind_gradle_diagnose").map_err(err_exec)?;
             serde_json::to_value(report).map_err(err_exec)
         }
         "rewind_prove" => {
@@ -1734,6 +1831,50 @@ struct CheckParams {
     jvm_args: Vec<String>,
     #[serde(default, alias = "targetBciSet")]
     target_bci_set: Option<String>,
+    #[serde(default, alias = "maxSteps")]
+    max_steps: Option<u64>,
+    #[serde(default, alias = "timeoutVirtual")]
+    timeout_virtual: Option<String>,
+    #[serde(default)]
+    granularity: Option<String>,
+    #[serde(default)]
+    unmanaged: Option<String>,
+    #[serde(default, alias = "executorDescriptors")]
+    executor_descriptors: Option<String>,
+    #[serde(default)]
+    python: Option<String>,
+    #[serde(default)]
+    venv: Option<String>,
+    #[serde(default)]
+    runner: Option<String>,
+    #[serde(default, alias = "agentJar")]
+    agent_jar: Option<String>,
+    #[serde(default, alias = "jdkVendor")]
+    jdk_vendor: Option<String>,
+    #[serde(default, alias = "jdkVersion")]
+    jdk_version: Option<u16>,
+    #[serde(default, alias = "noWarmPool")]
+    no_warm_pool: Option<bool>,
+    #[serde(default, alias = "sqlRowShuffle")]
+    sql_row_shuffle: Option<bool>,
+    #[serde(default, alias = "detectFsCaseMismatch")]
+    detect_fs_case_mismatch: Option<bool>,
+    #[serde(default, alias = "checkObstructionFreedom")]
+    check_obstruction_freedom: Option<bool>,
+    #[serde(default, alias = "tzChaos")]
+    tz_chaos: Option<bool>,
+    #[serde(default, alias = "localeChaos")]
+    locale_chaos: Option<bool>,
+    #[serde(default, alias = "fsChaos")]
+    fs_chaos: Option<bool>,
+    #[serde(default, alias = "dnsChaos")]
+    dns_chaos: Option<bool>,
+    #[serde(default, alias = "netRecord")]
+    net_record: Option<bool>,
+    #[serde(default, alias = "netReplay")]
+    net_replay: Option<bool>,
+    #[serde(default, alias = "propagateChildren")]
+    propagate_children: Option<bool>,
 }
 
 fn default_check_seeds() -> u64 {
@@ -1979,7 +2120,7 @@ fn validate_repro_trust(p: &ReproParams) -> std::result::Result<(), String> {
     let cwd = std::env::current_dir()
         .map_err(|e| format!("rewind_repro: failed to resolve current directory: {e}"))?;
     let canonical_cwd = canonicalize_or_lex(&cwd)?;
-    let env_root = std::env::var("REWIND_MCP_WORKSPACE_ROOT").ok();
+    let env_root = effective_workspace_root();
     if let Some(raw_wd) = p.working_dir.as_deref() {
         if raw_wd.chars().any(char::is_control) {
             return Err("rewind_repro: working_dir must not contain control characters".to_string());
@@ -2245,6 +2386,26 @@ impl std::fmt::Display for CliFailure {
 
 impl std::error::Error for CliFailure {}
 
+fn check_in_process_cancelled(tool: &str) -> Result<()> {
+    if let Some(stop) = crate::supervise::current_stop() {
+        let message = match stop {
+            crate::supervise::Stop::Timeout => {
+                format!("{tool} exceeded its deadline (timeout_s) and was cancelled")
+            }
+            crate::supervise::Stop::Cancelled => format!("{tool} was cancelled"),
+        };
+        return Err(cli_failure(
+            stop.kind(),
+            message,
+            None,
+            b"",
+            b"",
+            &[tool.to_string()],
+        ));
+    }
+    Ok(())
+}
+
 fn cli_failure(
     kind: &str,
     message: String,
@@ -2328,6 +2489,13 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
                 }
             }
         }
+        push_option(&mut args, "--agent-jar", non_empty(p.agent_jar.as_deref()));
+        push_option(&mut args, "--jdk-vendor", non_empty(p.jdk_vendor.as_deref()));
+        push_option(&mut args, "--jdk-version", p.jdk_version);
+    } else {
+        push_option(&mut args, "--python", non_empty(p.python.as_deref()));
+        push_option(&mut args, "--venv", non_empty(p.venv.as_deref()));
+        push_option(&mut args, "--runner", non_empty(p.runner.as_deref()));
     }
 
     args.push("--json".to_string());
@@ -2491,6 +2659,56 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
             args.push(trimmed.to_string());
         }
     }
+    push_option(&mut args, "--max-steps", p.max_steps);
+    push_option(
+        &mut args,
+        "--timeout-virtual",
+        non_empty(p.timeout_virtual.as_deref()),
+    );
+    push_option(
+        &mut args,
+        "--granularity",
+        non_empty(p.granularity.as_deref()),
+    );
+    push_option(&mut args, "--unmanaged", non_empty(p.unmanaged.as_deref()));
+    push_option(
+        &mut args,
+        "--executor-descriptors",
+        non_empty(p.executor_descriptors.as_deref()),
+    );
+    if p.no_warm_pool.unwrap_or(false) {
+        args.push("--no-warm-pool".to_string());
+    }
+    if p.sql_row_shuffle.unwrap_or(false) {
+        args.push("--sql-row-shuffle".to_string());
+    }
+    if p.detect_fs_case_mismatch.unwrap_or(false) {
+        args.push("--detect-fs-case-mismatch".to_string());
+    }
+    if p.check_obstruction_freedom.unwrap_or(false) {
+        args.push("--check-obstruction-freedom".to_string());
+    }
+    if p.tz_chaos.unwrap_or(false) {
+        args.push("--tz-chaos".to_string());
+    }
+    if p.locale_chaos.unwrap_or(false) {
+        args.push("--locale-chaos".to_string());
+    }
+    if p.fs_chaos.unwrap_or(false) {
+        args.push("--fs-chaos".to_string());
+    }
+    if p.dns_chaos.unwrap_or(false) {
+        args.push("--dns-chaos".to_string());
+    }
+    if p.net_record.unwrap_or(false) {
+        args.push("--net-record".to_string());
+    }
+    if p.net_replay.unwrap_or(false) {
+        args.push("--net-replay".to_string());
+    }
+    if p.propagate_children.unwrap_or(false) {
+        args.push("--propagate-children".to_string());
+    }
 
     if let Some(spec) = p
         .target_bci_set
@@ -2637,13 +2855,22 @@ fn run_rewind_check(p: CheckParams) -> Result<Value> {
     // Signature options and mixed runtime flags belong to the unified parser.
     let unified = !p.expected_signature.is_empty()
         || p.signature_file.is_some()
-        || (runtime == RuntimeKind::Jvm && p.preempt_on.is_some())
+        || (runtime == RuntimeKind::Jvm
+            && (p.preempt_on.is_some()
+                || p.python.is_some()
+                || p.venv.is_some()
+                || p.runner.is_some()))
         || (runtime == RuntimeKind::Python
             && (p.gradle_task.is_some()
                 || !p.gradle_args.is_empty()
                 || !p.include_packages.is_empty()
                 || !p.exclude_packages.is_empty()
-                || !p.jvm_args.is_empty()));
+                || !p.jvm_args.is_empty()
+                || p.cp.is_some()
+                || p.junit.unwrap_or(false)
+                || p.agent_jar.is_some()
+                || p.jdk_vendor.is_some()
+                || p.jdk_version.is_some()));
     let working_dir = p.working_dir.clone();
     let mut args = build_check_args(runtime, p)?;
     let bin = if unified {
@@ -3051,7 +3278,9 @@ fn verify_proof_in_process(
     out: Option<&str>,
     working_dir: Option<&str>,
 ) -> Result<Value> {
+    check_in_process_cancelled("rewind_prove")?;
     let verified = verify_proof(None, None, proof, None)?;
+    check_in_process_cancelled("rewind_prove")?;
     if let Some(out_path) = non_empty(out) {
         let resolved_out = resolve_path_with_working_dir(out_path, working_dir);
         verified.write_proof_file(&resolved_out)?;
@@ -3114,7 +3343,9 @@ fn run_rewind_prove(p: ProveParams) -> Result<Value> {
             },
             targeted: p.targeted,
         };
+        check_in_process_cancelled("rewind_prove")?;
         let proof = prove_build_causation(&cfg)?;
+        check_in_process_cancelled("rewind_prove")?;
         return Ok(serde_json::to_value(&proof)?);
     }
 
@@ -6009,6 +6240,274 @@ BUILD FAILED in 2s
         let row_str = rows[0].to_string();
         for secret in ["ls_pw_666", "ls_tok_777", "ls_msg_888"] {
             assert!(!row_str.contains(secret), "rewind_ls leaked {secret}: {row_str}");
+        }
+    }
+
+    #[test]
+    fn rewind_check_schema_accepts_max_steps_and_boundary_detector_params_and_forwards_them() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        let check_tool = tools
+            .iter()
+            .find(|t| t["name"] == "rewind_check")
+            .expect("rewind_check tool");
+        let props = &check_tool["inputSchema"]["properties"];
+
+        for key in [
+            "max_steps",
+            "timeout_virtual",
+            "granularity",
+            "unmanaged",
+            "executor_descriptors",
+            "python",
+            "venv",
+            "runner",
+            "agent_jar",
+            "jdk_vendor",
+            "jdk_version",
+            "no_warm_pool",
+            "sql_row_shuffle",
+            "detect_fs_case_mismatch",
+            "check_obstruction_freedom",
+            "tz_chaos",
+            "locale_chaos",
+            "fs_chaos",
+            "dns_chaos",
+            "net_record",
+            "net_replay",
+            "propagate_children",
+        ] {
+            assert!(props[key].is_object(), "missing rewind_check prop {key}");
+        }
+        assert_eq!(props["max_steps"]["minimum"], 1);
+        assert_eq!(props["jdk_version"]["minimum"], 1);
+        assert_eq!(props["granularity"]["enum"], json!(["full", "sync"]));
+        assert_eq!(props["unmanaged"]["enum"], json!(["adopt", "ignore", "fail"]));
+
+        let (jvm_prepared, _) = prepare_call(
+            "rewind_check",
+            json!({
+                "target": "com.example.AppTest#testRace",
+                "maxSteps": 5000,
+                "timeoutVirtual": "12s",
+                "granularity": "sync",
+                "unmanaged": "fail",
+                "executorDescriptors": "executors.json",
+                "agentJar": "agent.jar",
+                "jdkVendor": "temurin",
+                "jdkVersion": 21,
+                "noWarmPool": true,
+                "checkObstructionFreedom": true,
+                "tzChaos": true,
+                "localeChaos": true,
+                "propagateChildren": true
+            }),
+        )
+        .expect("prepare_call jvm rewind_check");
+        let jvm_params: CheckParams = parse_params(jvm_prepared).unwrap();
+        let jvm_args = build_check_args(RuntimeKind::Jvm, jvm_params).unwrap();
+        for expected in [
+            ["--agent-jar", "agent.jar"],
+            ["--jdk-vendor", "temurin"],
+            ["--jdk-version", "21"],
+            ["--max-steps", "5000"],
+            ["--timeout-virtual", "12s"],
+            ["--granularity", "sync"],
+            ["--unmanaged", "fail"],
+            ["--executor-descriptors", "executors.json"],
+        ] {
+            assert!(
+                jvm_args.windows(2).any(|w| w == expected),
+                "missing {expected:?} in {jvm_args:?}"
+            );
+        }
+        for flag in [
+            "--no-warm-pool",
+            "--check-obstruction-freedom",
+            "--tz-chaos",
+            "--locale-chaos",
+            "--propagate-children",
+        ] {
+            assert!(
+                jvm_args.iter().any(|a| a == flag),
+                "missing {flag} in {jvm_args:?}"
+            );
+        }
+
+        let (py_prepared, _) = prepare_call(
+            "rewind_check",
+            json!({
+                "target": "tests/test_app.py::test_race",
+                "python": "/usr/bin/python3",
+                "venv": ".venv",
+                "runner": "pytest",
+                "sqlRowShuffle": true,
+                "detectFsCaseMismatch": true,
+                "fsChaos": true,
+                "dnsChaos": true,
+                "netRecord": true,
+                "netReplay": true
+            }),
+        )
+        .expect("prepare_call python rewind_check");
+        let py_params: CheckParams = parse_params(py_prepared).unwrap();
+        let py_args = build_check_args(RuntimeKind::Python, py_params).unwrap();
+        for expected in [
+            ["--python", "/usr/bin/python3"],
+            ["--venv", ".venv"],
+            ["--runner", "pytest"],
+        ] {
+            assert!(
+                py_args.windows(2).any(|w| w == expected),
+                "missing {expected:?} in {py_args:?}"
+            );
+        }
+        for flag in [
+            "--sql-row-shuffle",
+            "--detect-fs-case-mismatch",
+            "--fs-chaos",
+            "--dns-chaos",
+            "--net-record",
+            "--net-replay",
+        ] {
+            assert!(
+                py_args.iter().any(|a| a == flag),
+                "missing {flag} in {py_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewind_gradle_check_build_schema_accepts_pairwise_parallel_clones_jobs_targeted_vm_offline_snapshot_and_working_dir() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == "rewind_gradle_check_build")
+            .expect("rewind_gradle_check_build tool");
+        let props = &tool["inputSchema"]["properties"];
+
+        for key in [
+            "working_dir",
+            "pairwise",
+            "parallel_clones",
+            "jobs",
+            "targeted",
+            "vm_offline",
+            "snapshot",
+        ] {
+            assert!(props[key].is_object(), "missing prop {key}");
+        }
+        assert_eq!(props["working_dir"]["type"], "string");
+        assert_eq!(props["pairwise"]["type"], "boolean");
+        assert_eq!(props["parallel_clones"]["type"], "boolean");
+        assert_eq!(props["jobs"]["type"], "integer");
+        assert_eq!(props["jobs"]["minimum"], 1);
+        assert_eq!(props["targeted"]["type"], "boolean");
+        assert_eq!(props["vm_offline"]["type"], "boolean");
+        assert_eq!(props["snapshot"]["type"], "object");
+
+        let dir = tempdir().unwrap();
+        let wd = dir.path().to_string_lossy().into_owned();
+        let (prepared, _) = prepare_call(
+            "rewind_gradle_check_build",
+            json!({
+                "working_dir": wd,
+                "project_dir": ".",
+                "tasks": [":check"],
+                "pairwise": true,
+                "parallel_clones": true,
+                "jobs": 4,
+                "targeted": true,
+                "vm_offline": true,
+                "snapshot": {
+                    "mode": "turbo",
+                    "thresholdSteps": 100
+                }
+            }),
+        )
+        .expect("prepare_call rewind_gradle_check_build");
+        let parsed: GradleCheckBuildParams = parse_params(prepared).unwrap();
+        assert!(parsed.pairwise);
+        assert!(parsed.parallel_clones);
+        assert_eq!(parsed.jobs, Some(4));
+        assert!(parsed.targeted);
+        assert!(parsed.vm_offline);
+        assert_eq!(parsed.snapshot.mode, SnapshotMode::Turbo);
+        assert_eq!(parsed.snapshot.threshold_steps, Some(100));
+    }
+
+    #[test]
+    fn rewind_verify_cache_rejects_unsupported_criu_vm_and_vm_matrix() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == "rewind_verify_cache")
+            .expect("rewind_verify_cache tool");
+        let props = tool["inputSchema"]["properties"].as_object().unwrap();
+        assert!(!props.contains_key("criu_vm"));
+        assert!(!props.contains_key("vm_matrix"));
+
+        match call_tool("rewind_verify_cache", json!({"criu_vm": "rewind-vm"})) {
+            Err(ToolDispatchError::InvalidParams(msg)) => {
+                assert!(msg.contains("criu_vm"), "{msg}");
+            }
+            other => panic!("expected InvalidParams for criu_vm, got {other:?}"),
+        }
+        match call_tool("rewind_verify_cache", json!({"vm_matrix": true})) {
+            Err(ToolDispatchError::InvalidParams(msg)) => {
+                assert!(msg.contains("vm_matrix"), "{msg}");
+            }
+            other => panic!("expected InvalidParams for vm_matrix, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn in_process_gradle_and_prove_tools_honor_cancel_token() {
+        let dir = tempdir().unwrap();
+        let wd = dir.path().to_string_lossy().into_owned();
+
+        let cases = [
+            (
+                "rewind_gradle_check_build",
+                json!({"project_dir": wd, "tasks": [":check"]}),
+            ),
+            ("rewind_gradle_diagnose", json!({"project_dir": wd})),
+            (
+                "rewind_prove",
+                json!({
+                    "mode": "build",
+                    "working_dir": wd,
+                    "tasks": [":produce", ":consume"]
+                }),
+            ),
+        ];
+
+        for (tool, args) in cases {
+            let token = crate::supervise::CancelToken::default();
+            token.stop(crate::supervise::Stop::Cancelled);
+            let res = crate::supervise::with_token(token, || execute_tool(tool, args.clone()));
+            match res {
+                Err(ToolDispatchError::ExecutionError(msg)) => {
+                    let parsed: Value = serde_json::from_str(&msg).unwrap_or_else(|e| {
+                        panic!("{tool}: expected JSON error payload, got {msg} ({e})")
+                    });
+                    assert_eq!(parsed["error"]["kind"], "cancelled", "{tool}: {parsed}");
+                }
+                other => panic!("{tool}: expected ExecutionError on cancel, got {other:?}"),
+            }
+
+            let timeout_token = crate::supervise::CancelToken::default();
+            timeout_token.stop(crate::supervise::Stop::Timeout);
+            let res = crate::supervise::with_token(timeout_token, || execute_tool(tool, args));
+            match res {
+                Err(ToolDispatchError::ExecutionError(msg)) => {
+                    let parsed: Value = serde_json::from_str(&msg).unwrap();
+                    assert_eq!(parsed["error"]["kind"], "timeout", "{tool}: {parsed}");
+                }
+                other => panic!("{tool}: expected ExecutionError on timeout, got {other:?}"),
+            }
         }
     }
 }

@@ -63,8 +63,13 @@ pub fn with_token<R>(token: CancelToken, f: impl FnOnce() -> R) -> R {
     out
 }
 
-fn current_token() -> Option<CancelToken> {
+pub(crate) fn current_token() -> Option<CancelToken> {
     TOKEN.with(|t| t.borrow().clone())
+}
+
+/// Return the active stop reason if the calling tool thread was cancelled or timed out.
+pub(crate) fn current_stop() -> Option<Stop> {
+    current_token().and_then(|t| t.stopped())
 }
 
 /// Largest stdout kept from a child (a JSON report); more is an invalid output.

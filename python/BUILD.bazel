@@ -2,6 +2,7 @@ load("@rules_cc//cc:defs.bzl", "cc_binary")
 load("@rules_python//python:defs.bzl", "py_library")
 load("//bazel/python:py_wheel.bzl", "rewind_py_wheel")
 load("//bazel/python:pytest.bzl", "pytest_test")
+load("//bazel/toolchains/cc:glibc_dso.bzl", "glibc_dso")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -66,7 +67,10 @@ cc_binary(
         "-O2",
         "-Wall",
         "-Wextra",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["-fPIC"],
+        "//conditions:default": [],
+    }),
     linkopts = select({
         "@platforms//os:macos": ["-Wl,-undefined,dynamic_lookup"],
         "//conditions:default": [],
@@ -74,6 +78,11 @@ cc_binary(
     linkshared = True,
     tags = ["manual"],
     deps = ["@rules_python//python/cc:current_py_cc_headers"],
+)
+
+glibc_dso(
+    name = "rewindpy_native",
+    src = ":rewindpy_native.so",
 )
 
 [

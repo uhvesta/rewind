@@ -322,6 +322,7 @@ pub(crate) fn admit_pass(
     let schedule_object = cache
         .put_object(&schedule)
         .map_err(|_| "object_write_failed")?;
+    let scrubber = crate::bazel_wrap::SecretScrubber::from_ambient_env();
     let entry = CachedPassResult {
         format_version: CACHE_FORMAT_VERSION,
         cache_key,
@@ -339,7 +340,7 @@ pub(crate) fn admit_pass(
         causal_boundary_reached: record.causal_boundary_reached,
         valid_completion: record.valid_completion,
         source_run_id: Some(record.run_id.clone()),
-        command: record.command.clone(),
+        command: scrubber.scrub_argv(&record.command),
         cached_at_utc: chrono::Utc::now().to_rfc3339(),
         schedule_object,
         events_object,
@@ -509,7 +510,10 @@ impl ResultCache {
             )
         })?;
 
-        let json = serde_json::to_vec_pretty(entry)
+        let scrubber = crate::bazel_wrap::SecretScrubber::from_ambient_env();
+        let mut sanitized = entry.clone();
+        sanitized.command = scrubber.scrub_argv(&entry.command);
+        let json = serde_json::to_vec_pretty(&sanitized)
             .context("failed to serialize cached pass result")?;
 
         let seq = TEMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1091,5 +1095,151 @@ mod tests {
             false,
             Some(false),
         ));
+    }
+
+    #[test]
+    fn put_and_admit_pass_scrub_secrets_from_command() {
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var(self.0);
+            }
+        }
+        const ENV_KEY: &str = "REWIND_CACHE_TEST_API_SECRET";
+        const AMBIENT_SECRET: &str = "ambient_super_secret_value_98765";
+        std::env::set_var(ENV_KEY, AMBIENT_SECRET);
+        let _guard = EnvGuard(ENV_KEY);
+
+        let dir = tempdir().unwrap();
+        let cache = ResultCache::new(dir.path().join("cache"));
+        let raw_command = vec![
+            "java".to_string(),
+            "--password".to_string(),
+            "supersecret".to_string(),
+            "-Dapi.token=ghp_1234567890abcdef1234567890abcdef1234".to_string(),
+            format!("-Dcustom.flag={AMBIENT_SECRET}"),
+            "-Duser.timezone=UTC".to_string(),
+        ];
+
+        // 1. Direct `ResultCache::put` sanitizes `command` before serializing JSON to disk.
+        let entry = CachedPassResult {
+            format_version: CACHE_FORMAT_VERSION,
+            cache_key: "scrub_put_key".to_string(),
+            event_hash: "sha256:deadbeef".to_string(),
+            event_count: 2,
+            steps: 1,
+            virtual_time_ns: 100,
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            conflict_sites: Vec::new(),
+            target_reached: Some(true),
+            target_name: Some("FooTest#bar".to_string()),
+            target_entry: Some(true),
+            assertion_entry: Some(true),
+            causal_boundary_reached: Some(true),
+            valid_completion: Some(true),
+            source_run_id: Some("run-1".to_string()),
+            command: raw_command.clone(),
+            cached_at_utc: "2026-12-13T00:00:00Z".to_string(),
+            schedule_object: "a".repeat(64),
+            events_object: None,
+        };
+        cache.put(&entry).unwrap();
+
+        let disk_json = fs::read_to_string(cache.entry_path("scrub_put_key")).unwrap();
+        assert!(!disk_json.contains("supersecret"), "{disk_json}");
+        assert!(
+            !disk_json.contains("ghp_1234567890abcdef1234567890abcdef1234"),
+            "{disk_json}"
+        );
+        assert!(!disk_json.contains(AMBIENT_SECRET), "{disk_json}");
+        assert!(disk_json.contains("-Duser.timezone=UTC"), "{disk_json}");
+
+        let loaded = cache.get("scrub_put_key").unwrap();
+        assert_eq!(
+            loaded.command,
+            vec![
+                "java".to_string(),
+                "--password".to_string(),
+                "[REDACTED]".to_string(),
+                "-Dapi.token=[REDACTED]".to_string(),
+                format!("-Dcustom.flag=[REDACTED:{ENV_KEY}]"),
+                "-Duser.timezone=UTC".to_string(),
+            ]
+        );
+
+        // 2. `admit_pass` also scrubs `record.command`.
+        let run_dir = dir.path().join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let events = vec![make_event(EventKind::RunStart), make_event(EventKind::Step)];
+        let events_bytes = b"{\"step\":1}\n";
+        fs::write(run_dir.join("events.jsonl"), events_bytes).unwrap();
+        fs::write(run_dir.join("schedule.bin"), b"sched-bytes").unwrap();
+        let event_hash = crate::events::compute_event_hash(events_bytes);
+
+        let record = RunRecord {
+            format_version: 1,
+            run_id: "run-admit-1".to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21".to_string(),
+            target: "FooTest#bar".to_string(),
+            command: raw_command,
+            inputs_hash: "sha256:in".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 7,
+            depth: 2,
+            max_steps: 1000,
+            timeout_virtual_ns: 1_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 10,
+            virtual_time_ns: 500,
+            event_count: 2,
+            event_hash,
+            failure: None,
+            started_at_utc: "2026-12-13T00:00:00Z".to_string(),
+            duration_ms: 12,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "sync".to_string(),
+            virtual_cpus: 2,
+            timezone: "UTC".to_string(),
+            locale: "ROOT".to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: Some("FooTest#bar".to_string()),
+            target_entry: Some(true),
+            assertion_entry: Some(true),
+            causal_boundary_reached: Some(true),
+            valid_completion: Some(true),
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        };
+        let ev = PassEvidence {
+            record: &record,
+            run_dir: &run_dir,
+            events: Some(&events),
+            worker_had_unmanaged: false,
+            worker_had_external_io: false,
+            instrumentation_complete: true,
+            fault_specs_empty: true,
+            pass_fast: false,
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            conflict_sites: &[],
+        };
+        admit_pass(&cache, "scrub_admit_key".to_string(), &ev).unwrap();
+        let admitted = cache.get("scrub_admit_key").unwrap();
+        assert_eq!(admitted.command, loaded.command);
     }
 }

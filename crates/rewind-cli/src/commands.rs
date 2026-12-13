@@ -947,11 +947,16 @@ fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Ve
     }
 
     if let Some(fail_rec) = sig_failures.expected {
-        let step = outcome
+        let matched_analysis = outcome
             .analysis
             .as_ref()
-            .filter(|a| a.failing_run_id == fail_rec.run_id)
-            .and_then(|a| a.deciding_step)
+            .filter(|a| a.failing_run_id == fail_rec.run_id);
+        let step = matched_analysis
+            .and_then(|a| {
+                a.deciding_step
+                    .or_else(|| a.deciding_range.map(|(lo, _)| lo))
+                    .or_else(|| a.first_divergence.as_ref().map(|d| d.step))
+            })
             .or_else(|| fail_rec.failure.as_ref().and_then(|f| f.step))
             .unwrap_or(fail_rec.steps);
         let from = step.saturating_sub(10);
@@ -967,6 +972,23 @@ fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Ve
             format!("rewind confirm {}{sflag}", fail_rec.run_id),
             format!("rewind cluster{sflag}"),
         ];
+        let retained_pass_id: Option<&str> = matched_analysis
+            .and_then(|a| a.first_divergence.as_ref().map(|d| d.passing_run_id.as_str()))
+            .filter(|id| {
+                matched_analysis.and_then(|a| a.passing_fork_run_id.as_deref()) == Some(*id)
+                    || outcome.batch.retained_passing.iter().any(|r| r.run_id == *id)
+            })
+            .or_else(|| matched_analysis.and_then(|a| a.passing_fork_run_id.as_deref()))
+            .or_else(|| {
+                outcome
+                    .batch
+                    .retained_passing
+                    .first()
+                    .map(|r| r.run_id.as_str())
+            });
+        if let Some(pass_id) = retained_pass_id {
+            next.push(format!("rewind diff-runs {pass_id} {}{sflag}", fail_rec.run_id));
+        }
         if outcome
             .batch
             .failed_runs
@@ -2338,10 +2360,13 @@ fn handle_events_unified_to(args: &EventsArgs, out: &mut impl Write) -> Result<i
     let total_events = apply_events_limit(&mut filtered, args.limit);
 
     let focus_step = filtered
-        .last()
+        .iter()
+        .rev()
+        .find(|ev| ev.kind != EventKind::RunEnd)
         .map(|ev| ev.step)
-        .or(args.from)
         .or_else(|| rec.failure.as_ref().and_then(|f| f.step))
+        .or(args.from)
+        .or_else(|| filtered.last().map(|ev| ev.step))
         .unwrap_or(rec.steps);
     let sflag = store_flag(args.store.as_deref());
     let next = vec![format!(
@@ -5364,5 +5389,173 @@ mod tests {
         assert_eq!(untrunc_val["count"], 12);
         assert!(untrunc_val.get("totalEvents").is_none());
         assert!(untrunc_val.get("truncated").is_none());
+    }
+
+    #[test]
+    fn build_check_next_pointers_uses_deciding_step_never_run_end_step() {
+        use rewind_core::analysis::AnalysisResult;
+        use rewind_core::runner::CheckBatchResult;
+        use rewind_core::schema::FailureInfo;
+
+        let mut fail_rec = make_test_record("fail0001", 0, RunStatus::Fail, 250);
+        fail_rec.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "boom".to_string(),
+            step: Some(249),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+
+        let make_outcome = |analysis: AnalysisResult| CheckOutcome {
+            batch: CheckBatchResult {
+                records: vec![fail_rec.clone()],
+                retained_passing: Vec::new(),
+                failed_runs: vec![fail_rec.clone()],
+            },
+            harness_error_runs: Vec::new(),
+            outcome_breakdown: OutcomeBreakdown {
+                target_failure: 1,
+                ..OutcomeBreakdown::default()
+            },
+            distinct_schedules: 1,
+            zero_step_runs: 0,
+            confidence_bound_95: None,
+            recommended_verify_seeds: None,
+            replayed_prior_failures: 0,
+            replayed_prior_seeds: Vec::new(),
+            provenance: Default::default(),
+            unmanaged_threads_observed: 0,
+            unmanaged_thread_names: Vec::new(),
+            analysis: Some(analysis),
+            exhaustive: None,
+            guided: None,
+            clustering: None,
+            why_no_repro: None,
+            target: "tests/test_app.py::test_fn".to_string(),
+        };
+
+        let outcome = make_outcome(AnalysisResult {
+            failing_run_id: "fail0001".to_string(),
+            deciding_step: Some(14),
+            deciding_range: Some((12, 18)),
+            deciding_event: None,
+            passing_fork_run_id: None,
+            passing_fork_step: None,
+            first_divergence: None,
+            samples_executed: 4,
+            confidence_warning: None,
+        });
+        let next = build_check_next_pointers(&outcome, None);
+        assert_eq!(next[0], "rewind where fail0001 --step 14");
+
+        let range_outcome = make_outcome(AnalysisResult {
+            failing_run_id: "fail0001".to_string(),
+            deciding_step: None,
+            deciding_range: Some((12, 18)),
+            deciding_event: None,
+            passing_fork_run_id: None,
+            passing_fork_step: None,
+            first_divergence: None,
+            samples_executed: 4,
+            confidence_warning: None,
+        });
+        let range_next = build_check_next_pointers(&range_outcome, None);
+        assert_eq!(range_next[0], "rewind where fail0001 --step 12");
+    }
+
+    #[test]
+    fn build_check_next_pointers_suggests_diff_runs_only_when_passing_baseline_retained() {
+        use rewind_core::analysis::{AnalysisResult, FirstDivergenceReport};
+        use rewind_core::runner::CheckBatchResult;
+        use rewind_core::schema::FailureInfo;
+
+        let mut fail_rec = make_test_record("fail0001", 0, RunStatus::Fail, 10);
+        fail_rec.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "boom".to_string(),
+            step: Some(9),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let pass_rec = make_test_record("pass0001", 1, RunStatus::Pass, 10);
+
+        let make_outcome = |retained_passing: Vec<RunRecord>,
+                            passing_fork_run_id: Option<&str>,
+                            div_pass_id: Option<&str>| {
+            let mut records = vec![fail_rec.clone()];
+            records.extend(retained_passing.iter().cloned());
+            CheckOutcome {
+                batch: CheckBatchResult {
+                    records,
+                    retained_passing,
+                    failed_runs: vec![fail_rec.clone()],
+                },
+                harness_error_runs: Vec::new(),
+                outcome_breakdown: OutcomeBreakdown {
+                    target_pass: 0,
+                    target_failure: 1,
+                    ..OutcomeBreakdown::default()
+                },
+                distinct_schedules: 1,
+                zero_step_runs: 0,
+                confidence_bound_95: None,
+                recommended_verify_seeds: None,
+                replayed_prior_failures: 0,
+                replayed_prior_seeds: Vec::new(),
+                provenance: Default::default(),
+                unmanaged_threads_observed: 0,
+                unmanaged_thread_names: Vec::new(),
+                analysis: Some(AnalysisResult {
+                    failing_run_id: "fail0001".to_string(),
+                    deciding_step: Some(4),
+                    deciding_range: None,
+                    deciding_event: None,
+                    passing_fork_run_id: passing_fork_run_id.map(str::to_string),
+                    passing_fork_step: None,
+                    first_divergence: div_pass_id.map(|id| FirstDivergenceReport {
+                        passing_run_id: id.to_string(),
+                        step: 4,
+                        expected: "a".to_string(),
+                        actual: "b".to_string(),
+                    }),
+                    samples_executed: 4,
+                    confidence_warning: None,
+                }),
+                exhaustive: None,
+                guided: None,
+                clustering: None,
+                why_no_repro: None,
+                target: "tests/test_app.py::test_fn".to_string(),
+            }
+        };
+
+        let with_retained = make_outcome(vec![pass_rec], None, None);
+        let next_with_retained = build_check_next_pointers(&with_retained, None);
+        assert!(
+            next_with_retained
+                .iter()
+                .any(|c| c == "rewind diff-runs pass0001 fail0001"),
+            "{next_with_retained:?}"
+        );
+
+        let pruned_div = make_outcome(Vec::new(), None, Some("pruned_pass"));
+        let next_pruned = build_check_next_pointers(&pruned_div, None);
+        assert!(
+            !next_pruned.iter().any(|c| c.contains("rewind diff-runs")),
+            "{next_pruned:?}"
+        );
+
+        let with_fork = make_outcome(Vec::new(), Some("forkpass"), None);
+        let next_with_fork = build_check_next_pointers(&with_fork, None);
+        assert!(
+            next_with_fork
+                .iter()
+                .any(|c| c == "rewind diff-runs forkpass fail0001"),
+            "{next_with_fork:?}"
+        );
     }
 }

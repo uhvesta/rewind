@@ -11,8 +11,24 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use tempfile::tempdir;
 
+fn absolutize_path(p: PathBuf) -> PathBuf {
+    if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&p))
+            .unwrap_or(p)
+    }
+}
+
 fn rewind_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_rewind"))
+    let raw = std::env::var("CARGO_BIN_EXE_rewind")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| option_env!("CARGO_BIN_EXE_rewind").map(str::to_string))
+        .expect("CARGO_BIN_EXE_rewind not set");
+    let p = absolutize_path(PathBuf::from(raw));
+    fs::canonicalize(&p).unwrap_or(p)
 }
 
 #[test]
@@ -3409,15 +3425,85 @@ fn why_no_repro_cli_supports_capsule_match_mismatch_and_seven_diagnostics() {
 
 #[test]
 fn check_real_python_passing_and_empty_selection_surface_why_no_repro_and_target_not_reached() {
-    let py_proj = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/py-uv-project");
-    let venv_python = py_proj.join(".venv/bin/python");
-    assert!(
-        venv_python.is_file(),
-        "expected example venv python at {}",
-        venv_python.display()
-    );
-
     let dir = tempdir().unwrap();
+    let env_test_python = std::env::var("REWIND_TEST_PYTHON")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let example_proj = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/py-uv-project");
+    let example_venv_python = example_proj.join(".venv/bin/python");
+
+    let (py_proj, venv_python) = if env_test_python.is_none() && example_venv_python.is_file() {
+        (example_proj, example_venv_python)
+    } else {
+        let proj = dir.path().join("py_proj");
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::write(
+            proj.join("pyproject.toml"),
+            "[project]\nname = \"py-uv-project\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("tests/test_counter.py"),
+            r#""""Counter example: lost-update race vs Lock-synchronized fix."""
+
+from __future__ import annotations
+
+import threading
+
+
+def test_counter_buggy() -> None:
+    state = {"count": 0}
+
+    def worker() -> None:
+        for _ in range(15):
+            current = state["count"]
+            state["count"] = current + 1
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert state["count"] == 30, f"Lost update: expected 30, got {state['count']}"
+
+
+def test_counter_fixed() -> None:
+    state = {"count": 0}
+    lock = threading.Lock()
+
+    def worker() -> None:
+        for _ in range(15):
+            with lock:
+                current = state["count"]
+                state["count"] = current + 1
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert state["count"] == 30
+"#,
+        )
+        .unwrap();
+        let py_bin = env_test_python
+            .as_ref()
+            .map(|raw| absolutize_path(PathBuf::from(raw)))
+            .unwrap_or_else(|| PathBuf::from("python3"));
+        (proj, py_bin)
+    };
+    if env_test_python.is_some() || venv_python.components().count() > 1 {
+        assert!(
+            venv_python.is_file(),
+            "expected example venv python at {}",
+            venv_python.display()
+        );
+    }
+
     let pass_store = dir.path().join("pass_runs");
     let empty_store = dir.path().join("empty_runs");
 

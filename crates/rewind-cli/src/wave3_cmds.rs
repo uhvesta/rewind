@@ -151,6 +151,10 @@ pub struct UnleashArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Maximum scheduler steps per probe execution.
+    #[arg(long = "max-steps", default_value_t = 100_000, value_name = "U64")]
+    pub max_steps: u64,
+
     #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 }
@@ -2128,6 +2132,7 @@ index 1111111..2222222 100644
             store: Some(root.join("store")),
             out: Some(out_path.clone()),
             json: true,
+            max_steps: 100_000,
             jvm: JvmCliExtra::default(),
         };
         // Nothing is compiled: unleash must not build the project, it reports inconclusive (2)

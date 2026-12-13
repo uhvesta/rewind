@@ -4,7 +4,8 @@ use crate::runner::{
 };
 use crate::schedule::{Schedule, ScheduleStep};
 use crate::schema::{
-    RunRecord, RunStatus, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    classify_outcome, OutcomeClass, RunRecord, RunStatus, StrategyKind, DEFAULT_LOCALE,
+    DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
 use crate::store::RunStore;
 use crate::warm_worker::WarmWorkerPool;
@@ -135,16 +136,146 @@ pub fn partition_thread_blocks(steps: &[ScheduleStep]) -> Vec<ScheduleBlock> {
     blocks
 }
 
-fn is_reproduced_failure(orig_status: RunStatus, cand: &RunRecord) -> bool {
-    match orig_status {
-        RunStatus::Divergence => cand.status == RunStatus::Divergence,
-        RunStatus::Error => !cand.status.is_pass() && cand.status != RunStatus::Divergence,
-        _ => {
-            !cand.status.is_pass()
-                && cand.status != RunStatus::Divergence
-                && cand.status != RunStatus::Error
+fn is_exception_simple_name(name: &str) -> bool {
+    let Some(first) = name.chars().next() else {
+        return false;
+    };
+    if !first.is_ascii_uppercase() {
+        return false;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    {
+        return false;
+    }
+    const SUFFIXES: &[&str] = &[
+        "Error",
+        "Exception",
+        "Throwable",
+        "Failure",
+        "Fault",
+        "Interrupt",
+        "Violation",
+    ];
+    SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
+fn is_valid_dotted_type(tok: &str) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    let mut last = "";
+    for seg in tok.split('.') {
+        if seg.is_empty() {
+            return false;
+        }
+        let mut chars = seg.chars();
+        let Some(c0) = chars.next() else {
+            return false;
+        };
+        if !(c0.is_ascii_alphabetic() || c0 == '_') {
+            return false;
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+            return false;
+        }
+        last = seg;
+    }
+    last.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+}
+
+fn is_exception_class_token(tok: &str, allow_any_qualified: bool) -> bool {
+    if !is_valid_dotted_type(tok) {
+        return false;
+    }
+    let simple = tok.rsplit('.').next().unwrap_or(tok);
+    if is_exception_simple_name(simple) {
+        return true;
+    }
+    allow_any_qualified && tok.contains('.')
+}
+
+/// Extract a Java/Python exception class name from a failure message if present
+/// (e.g. `java.lang.AssertionError`, `NullPointerException`, `AssertionError`, `ValueError`).
+pub(crate) fn extract_exception_class(message: &str) -> Option<String> {
+    let first_line = message.lines().map(str::trim).find(|l| !l.is_empty())?;
+    if let Some((head, _)) = first_line.split_once(':') {
+        let head = head.trim();
+        if is_exception_class_token(head, true) {
+            return Some(head.to_string());
+        }
+        for raw in head.split_whitespace().rev() {
+            let tok = raw.trim_matches(|c: char| {
+                !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '$'
+            });
+            if is_exception_class_token(tok, false) {
+                return Some(tok.to_string());
+            }
+        }
+    } else if is_exception_class_token(first_line, true) {
+        return Some(first_line.to_string());
+    }
+    for raw in first_line.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| {
+            !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '$'
+        });
+        if is_exception_class_token(tok, false) {
+            return Some(tok.to_string());
         }
     }
+    None
+}
+
+pub(crate) fn exception_classes_match(a: &str, b: &str) -> bool {
+    if a.contains('.') && b.contains('.') {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        let sa = a.rsplit('.').next().unwrap_or(a);
+        let sb = b.rsplit('.').next().unwrap_or(b);
+        sa.eq_ignore_ascii_case(sb)
+    }
+}
+
+/// Verify that `cand`'s failure signature (kind + extracted exception class, when present)
+/// matches `orig`.
+pub(crate) fn failure_signature_matches(orig: &RunRecord, cand: &RunRecord) -> bool {
+    let Some(orig_f) = orig.failure.as_ref() else {
+        return true;
+    };
+    let Some(cand_f) = cand.failure.as_ref() else {
+        return false;
+    };
+    let orig_kind = orig_f.kind.trim();
+    let cand_kind = cand_f.kind.trim();
+    if !orig_kind.is_empty()
+        && !cand_kind.is_empty()
+        && !orig_kind.eq_ignore_ascii_case(cand_kind)
+    {
+        return false;
+    }
+    if let (Some(orig_exc), Some(cand_exc)) = (
+        extract_exception_class(&orig_f.message),
+        extract_exception_class(&cand_f.message),
+    ) {
+        if !exception_classes_match(&orig_exc, &cand_exc) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_reproduced_failure(orig: &RunRecord, cand: &RunRecord) -> bool {
+    if orig.status == RunStatus::Divergence {
+        return cand.status == RunStatus::Divergence;
+    }
+    if classify_outcome(cand) != OutcomeClass::TargetFailure {
+        return false;
+    }
+    if orig.status.is_test_failure() && cand.status != orig.status {
+        return false;
+    }
+    failure_signature_matches(orig, cand)
 }
 
 struct ScratchDir {
@@ -410,7 +541,7 @@ impl<'a> MinimizeEvaluator<'a> {
             run_index,
             self.warm_pool.as_ref(),
         )?;
-        let reproduced = is_reproduced_failure(self.orig_record.status, &cand_record);
+        let reproduced = is_reproduced_failure(self.orig_record, &cand_record);
         let cand_eval = if reproduced {
             self.load_reproduced_schedule(&cand_record.run_id)
         } else {
@@ -509,7 +640,7 @@ impl<'a> MinimizeEvaluator<'a> {
             run_index,
             self.warm_pool.as_ref(),
         )?;
-        let reproduced = is_reproduced_failure(self.orig_record.status, &cand_record);
+        let reproduced = is_reproduced_failure(self.orig_record, &cand_record);
         let cand_eval = if reproduced {
             self.load_reproduced_schedule(&cand_record.run_id)
         } else {
@@ -1896,5 +2027,267 @@ done
         let log2 = fs::read_to_string(&pid_log2).unwrap();
         assert!(!log2.lines().any(|l| l.starts_with("warm:")));
         assert!(log2.lines().any(|l| l.starts_with("oneshot:")));
+    }
+
+    #[test]
+    fn is_reproduced_failure_rejects_non_target_outcomes_and_different_exceptions() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let steps = vec![step(0, DecisionKind::Run), step(1, DecisionKind::Run)];
+        let (mut orig, _) = seed_initial_run(&store, "origsig1", 1, RunStatus::Fail, &steps);
+        orig.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "java.lang.AssertionError: expected 1 got 2".to_string(),
+            step: Some(2),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+
+        let make_cand = |status: RunStatus, kind: &str, msg: &str| -> RunRecord {
+            let mut c = orig.clone();
+            c.run_id = "cand".to_string();
+            c.status = status;
+            c.exit_code = if status.is_pass() { 0 } else { 1 };
+            c.failure = if status.is_pass() {
+                None
+            } else {
+                Some(FailureInfo {
+                    kind: kind.to_string(),
+                    message: msg.to_string(),
+                    step: Some(2),
+                    thread: Some("T0".to_string()),
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                })
+            };
+            c
+        };
+
+        // Matching TargetFailure with different dynamic value succeeds.
+        let matching_full = make_cand(
+            RunStatus::Fail,
+            "assertion",
+            "java.lang.AssertionError: expected 1 got 3",
+        );
+        assert!(is_reproduced_failure(&orig, &matching_full));
+
+        // Unqualified matching exception class also succeeds.
+        let matching_simple = make_cand(
+            RunStatus::Fail,
+            "assertion",
+            "AssertionError: expected 1 got 99",
+        );
+        assert!(is_reproduced_failure(&orig, &matching_simple));
+
+        // TargetPass rejected.
+        let pass = make_cand(RunStatus::Pass, "", "");
+        assert!(!is_reproduced_failure(&orig, &pass));
+
+        // HarnessError rejected.
+        let harness = make_cand(RunStatus::HarnessError, "harness_error", "worker crashed");
+        assert!(!is_reproduced_failure(&orig, &harness));
+
+        // EnvironmentFailure (wall_timeout) rejected.
+        let wall_timeout = make_cand(RunStatus::Timeout, "wall_timeout", "exceeded 60000ms");
+        assert!(!is_reproduced_failure(&orig, &wall_timeout));
+
+        // InstrumentationAbort (UnmanagedError and Divergence) rejected.
+        let unmanaged = make_cand(RunStatus::UnmanagedError, "unmanaged", "unmanaged thread");
+        assert!(!is_reproduced_failure(&orig, &unmanaged));
+        let divergence = make_cand(RunStatus::Divergence, "divergence", "schedule diverged");
+        assert!(!is_reproduced_failure(&orig, &divergence));
+
+        // StepBudgetExhausted rejected.
+        let step_budget = make_cand(
+            RunStatus::Timeout,
+            "step_budget_exhausted",
+            "max_steps exceeded (1000)",
+        );
+        assert!(!is_reproduced_failure(&orig, &step_budget));
+
+        // TargetNotReached rejected.
+        let mut not_reached = matching_full.clone();
+        not_reached.target_reached = Some(false);
+        assert!(!is_reproduced_failure(&orig, &not_reached));
+        let no_tests = make_cand(RunStatus::Fail, "no_tests_executed", "0 tests executed");
+        assert!(!is_reproduced_failure(&orig, &no_tests));
+
+        // Different exception class (NullPointerException vs AssertionError) rejected.
+        let wrong_exc = make_cand(
+            RunStatus::Fail,
+            "assertion",
+            "java.lang.NullPointerException: null",
+        );
+        assert!(!is_reproduced_failure(&orig, &wrong_exc));
+        let wrong_exc_simple = make_cand(
+            RunStatus::Fail,
+            "assertion",
+            "NullPointerException: dereferenced null",
+        );
+        assert!(!is_reproduced_failure(&orig, &wrong_exc_simple));
+
+        // Different failure kind rejected.
+        let wrong_kind = make_cand(RunStatus::Fail, "exception", "ValueError: bad value");
+        assert!(!is_reproduced_failure(&orig, &wrong_kind));
+
+        // Missing failure info when original had failure info is rejected.
+        let mut missing_failure = matching_full.clone();
+        missing_failure.failure = None;
+        assert!(!is_reproduced_failure(&orig, &missing_failure));
+
+        // Different status (Deadlock vs Fail) rejected.
+        let deadlock = make_cand(RunStatus::Deadlock, "deadlock", "cycle T0 -> T1");
+        assert!(!is_reproduced_failure(&orig, &deadlock));
+
+        // Divergence original only accepts Divergence candidates.
+        let mut div_orig = orig.clone();
+        div_orig.status = RunStatus::Divergence;
+        assert!(is_reproduced_failure(&div_orig, &divergence));
+        assert!(!is_reproduced_failure(&div_orig, &matching_full));
+        assert!(!is_reproduced_failure(&div_orig, &unmanaged));
+
+        // Original with failure == None accepts TargetFailure but rejects invalid outcomes.
+        let mut no_fail_info_orig = orig.clone();
+        no_fail_info_orig.failure = None;
+        assert!(is_reproduced_failure(&no_fail_info_orig, &matching_full));
+        assert!(!is_reproduced_failure(&no_fail_info_orig, &harness));
+        assert!(!is_reproduced_failure(&no_fail_info_orig, &wall_timeout));
+    }
+
+    #[test]
+    fn minimize_run_rejects_unrelated_exception_and_invalid_outcomes() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+
+        // 4 blocks (3 switches): T0, T1, T0, T1
+        let orig_steps = vec![
+            step(0, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+        ];
+        let (mut orig_rec, orig_dir) =
+            seed_initial_run(&store, "sigmin01", 9, RunStatus::Fail, &orig_steps);
+        orig_rec.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "AssertionError: expected count 2".to_string(),
+            step: Some(4),
+            thread: Some("T1".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        store.write_run_record(&orig_dir, &orig_rec).unwrap();
+
+        struct CustomFailureWorker;
+        impl WorkerAdapter for CustomFailureWorker {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let cfg_text = fs::read_to_string(config_path)?;
+                let wcfg: WorkerConfig = serde_json::from_str(&cfg_text)?;
+                let parent_prefix = if let (Some(parent_path), Some(from_step)) =
+                    (&wcfg.parent_schedule_path, wcfg.fork_from_step)
+                {
+                    let parent_sched = Schedule::read_from_file(Path::new(parent_path))?;
+                    let take_len = (from_step as usize).min(parent_sched.steps.len());
+                    parent_sched.steps[..take_len].to_vec()
+                } else {
+                    Vec::new()
+                };
+
+                let out_steps = if parent_prefix.is_empty() {
+                    vec![step(0, DecisionKind::Run)]
+                } else {
+                    parent_prefix
+                };
+                let sw = count_context_switches(&out_steps);
+                let (status, kind, msg) = match sw {
+                    // 0 switches -> bogus NullPointerException (must be rejected!)
+                    0 => (
+                        RunStatus::Fail,
+                        "assertion",
+                        "NullPointerException: unrelated",
+                    ),
+                    // 1 switch -> bogus wall_timeout (must be rejected!)
+                    1 => (RunStatus::Timeout, "wall_timeout", "exceeded 60000ms"),
+                    // 2 switches -> matching AssertionError (must be accepted!)
+                    2 => (
+                        RunStatus::Fail,
+                        "assertion",
+                        "AssertionError: expected count 2 got 1",
+                    ),
+                    _ => (RunStatus::Pass, "", ""),
+                };
+
+                let sched = Schedule::new(wcfg.seed, out_steps.clone());
+                sched.write_to_file(&run_dir.join("schedule.bin"))?;
+                let events = build_events_for_steps(&out_steps);
+                fs::write(run_dir.join("events.jsonl"), serialize_events(&events)?)?;
+                let result = WorkerResult {
+                    status,
+                    exit_code: if status.is_pass() { 0 } else { 1 },
+                    steps: out_steps.len() as u64,
+                    virtual_time_ns: 0,
+                    event_count: Some(events.len() as u64),
+                    event_hash: None,
+                    failure: if status.is_pass() {
+                        None
+                    } else {
+                        Some(FailureInfo {
+                            kind: kind.to_string(),
+                            message: msg.to_string(),
+                            step: Some(out_steps.len() as u64),
+                            thread: Some("T0".to_string()),
+                            location: None,
+                            deadlock: None,
+                            divergence: None,
+                        })
+                    },
+                    first_concurrent_step: None,
+                    last_concurrent_step: None,
+                    had_unmanaged: false,
+                    had_external_io: false,
+                    replayable: Some(true),
+                    unmanaged_threads_observed: None,
+                    unmanaged_thread_names: None,
+                    target_reached: None,
+                    target_name: None,
+                    target_entry: None,
+                    assertion_entry: None,
+                    causal_boundary_reached: None,
+                    valid_completion: None,
+                    first_blocker: None,
+                    fault_telemetry: None,
+                    instrumentation_gaps: None,
+                };
+                fs::write(
+                    run_dir.join(".worker_result.json"),
+                    serde_json::to_string(&result)?,
+                )?;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), "true".to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let cfg = MinimizeConfig {
+            jobs: Some(1),
+            ..MinimizeConfig::default()
+        };
+        let report = minimize_run(&store, &CustomFailureWorker, &orig_rec, &orig_dir, &cfg).unwrap();
+        assert_eq!(report.status, "minimized");
+        assert_eq!(report.original_switches, 3);
+        // Must stop at 2 switches (matching AssertionError) and NOT accept 1-switch wall_timeout or 0-switch NPE!
+        assert_eq!(report.minimized_switches, 2);
     }
 }

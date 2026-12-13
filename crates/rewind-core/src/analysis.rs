@@ -196,7 +196,7 @@ fn compute_confidence_warning(
     }
     if divergence_aborted {
         return Some(format!(
-            "Aborted fork binary search early after >= 3 consecutive probe replay divergences ({samples_executed} probe(s) executed); uncaptured non-determinism prevented reliable bisection."
+            "Aborted fork binary search early after >= 3 probe replay divergences or invalid outcomes ({samples_executed} probe(s) executed); uncaptured non-determinism or harness/environment errors prevented reliable bisection."
         ));
     }
     if deciding_step == Some(0)
@@ -223,11 +223,23 @@ fn compute_confidence_warning(
     None
 }
 
+fn probe_matches_target_failure(baseline: &RunRecord, probe: &RunRecord) -> bool {
+    if classify_outcome(probe) != OutcomeClass::TargetFailure {
+        return false;
+    }
+    if baseline.status.is_test_failure() && probe.status != baseline.status {
+        return false;
+    }
+    crate::minimize::failure_signature_matches(baseline, probe)
+}
+
 #[derive(Clone, Debug)]
 struct ProbeSummary {
     all_failed: bool,
     passing_runs: Vec<RunRecord>,
     total_samples: usize,
+    confirmed_target_failures: usize,
+    invalid_or_non_matching: usize,
     all_run_ids: Vec<String>,
 }
 
@@ -355,14 +367,17 @@ pub fn analyze_failure(
     let mut probe_cleanup =
         ProbeCleanupGuard::new(store, !template_req.debug && !keep_probes_enabled());
     let mut consecutive_divergences = 0usize;
+    let mut invalid_probes = 0usize;
     let divergence_aborted = std::cell::Cell::new(false);
 
     let mut run_probe = |step: u64, target_samples: usize| -> Result<ProbeSummary> {
         if divergence_aborted.get() {
             return Ok(ProbeSummary {
-                all_failed: true,
+                all_failed: false,
                 passing_runs: Vec::new(),
                 total_samples: 0,
+                confirmed_target_failures: 0,
+                invalid_or_non_matching: 0,
                 all_run_ids: Vec::new(),
             });
         }
@@ -377,6 +392,14 @@ pub fn analyze_failure(
             .map(|p| p.all_run_ids.clone())
             .unwrap_or_default();
         let mut all_failed = existing.as_ref().map(|p| p.all_failed).unwrap_or(true);
+        let mut confirmed_target_failures = existing
+            .as_ref()
+            .map(|p| p.confirmed_target_failures)
+            .unwrap_or(0);
+        let mut invalid_or_non_matching = existing
+            .as_ref()
+            .map(|p| p.invalid_or_non_matching)
+            .unwrap_or(0);
         let mut total = already;
 
         let build_req = |i: usize| -> RunRequest {
@@ -475,26 +498,36 @@ pub fn analyze_failure(
                 all_run_ids.push(rec.run_id.clone());
                 probe_cleanup.push(rec.run_id.clone());
 
-                if rec.status == RunStatus::Divergence {
+                let outcome = classify_outcome(&rec);
+                if rec.status == RunStatus::Divergence || !outcome.is_valid_run() {
+                    all_failed = false;
+                    invalid_or_non_matching += 1;
+                    invalid_probes += 1;
                     consecutive_divergences += 1;
-                    if consecutive_divergences >= 3 {
+                    if invalid_probes >= 3 || consecutive_divergences >= 3 {
                         divergence_aborted.set(true);
                         break;
                     }
+                } else if outcome == OutcomeClass::TargetPass {
+                    consecutive_divergences = 0;
+                    // A pass is not a failure either way, but only an evidence-eligible
+                    // pass (complete, no blocker, target entered, replayable, managed) may
+                    // become the passing fork / bound the deciding step.
+                    all_failed = false;
+                    if crate::evidence::is_evidence_eligible(
+                        &rec,
+                        crate::evidence::EvidenceRole::PassingTwin,
+                    ) {
+                        passing_runs.push(rec.clone());
+                        passing_candidates.push(rec);
+                    }
                 } else {
                     consecutive_divergences = 0;
-                    if rec.status.is_pass() {
-                        // A pass is not a failure either way, but only an evidence-eligible
-                        // pass (complete, no blocker, target entered, replayable, managed) may
-                        // become the passing fork / bound the deciding step.
+                    if probe_matches_target_failure(failing_run, &rec) {
+                        confirmed_target_failures += 1;
+                    } else {
                         all_failed = false;
-                        if crate::evidence::is_evidence_eligible(
-                            &rec,
-                            crate::evidence::EvidenceRole::PassingTwin,
-                        ) {
-                            passing_runs.push(rec.clone());
-                            passing_candidates.push(rec);
-                        }
+                        invalid_or_non_matching += 1;
                     }
                 }
             }
@@ -507,9 +540,15 @@ pub fn analyze_failure(
         }
 
         let summary = ProbeSummary {
-            all_failed,
+            all_failed: all_failed
+                && !divergence_aborted.get()
+                && confirmed_target_failures > 0
+                && passing_runs.is_empty()
+                && invalid_or_non_matching == 0,
             passing_runs,
             total_samples: total,
+            confirmed_target_failures,
+            invalid_or_non_matching,
             all_run_ids,
         };
         probe_cache.insert(step, summary.clone());
@@ -537,7 +576,7 @@ pub fn analyze_failure(
             }
         }
 
-        if !divergence_aborted.get() && deciding_step.is_none() {
+        if !divergence_aborted.get() && deciding_step.is_none() && passing_fork.is_some() {
             let pn = run_probe(n_steps, SEARCH_SAMPLES)?;
             if !divergence_aborted.get() && pn.all_failed {
                 let mut lo: u64 = 0;
@@ -561,9 +600,11 @@ pub fn analyze_failure(
                         run_probe(hi, CONFIRM_HI_SAMPLES)?
                     } else {
                         ProbeSummary {
-                            all_failed: true,
+                            all_failed: false,
                             passing_runs: Vec::new(),
                             total_samples: 0,
+                            confirmed_target_failures: 0,
+                            invalid_or_non_matching: 0,
                             all_run_ids: Vec::new(),
                         }
                     };
@@ -2389,5 +2430,281 @@ done
         assert_eq!(analysis.deciding_step, None);
         assert_eq!(analysis.samples_executed, 0);
         assert!(analysis.confidence_warning.is_some());
+    }
+
+    #[test]
+    fn probe_matches_target_failure_validates_outcome_and_signature() {
+        let mut baseline = make_blocker_test_record("base-fail", 5);
+        baseline.status = RunStatus::Fail;
+        baseline.failure = Some(FailureInfo {
+            kind: "assertion".into(),
+            message: "java.lang.AssertionError: expected 1 got 2".into(),
+            step: Some(5),
+            thread: Some("T0".into()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+
+        let mut matching = baseline.clone();
+        matching.failure.as_mut().unwrap().message =
+            "AssertionError: expected 1 got 3".to_string();
+        assert!(probe_matches_target_failure(&baseline, &matching));
+
+        let mut wrong_exc = baseline.clone();
+        wrong_exc.failure.as_mut().unwrap().message =
+            "java.lang.NullPointerException: null".to_string();
+        assert!(!probe_matches_target_failure(&baseline, &wrong_exc));
+
+        let mut wrong_kind = baseline.clone();
+        wrong_kind.failure.as_mut().unwrap().kind = "exception".to_string();
+        assert!(!probe_matches_target_failure(&baseline, &wrong_kind));
+
+        let mut harness = baseline.clone();
+        harness.status = RunStatus::HarnessError;
+        assert!(!probe_matches_target_failure(&baseline, &harness));
+
+        let mut wall = baseline.clone();
+        wall.status = RunStatus::Timeout;
+        wall.failure.as_mut().unwrap().kind = "wall_timeout".to_string();
+        assert!(!probe_matches_target_failure(&baseline, &wall));
+
+        let mut unmanaged = baseline.clone();
+        unmanaged.status = RunStatus::UnmanagedError;
+        assert!(!probe_matches_target_failure(&baseline, &unmanaged));
+
+        let mut budget = baseline.clone();
+        budget.status = RunStatus::Timeout;
+        budget.failure.as_mut().unwrap().kind = "step_budget_exhausted".to_string();
+        assert!(!probe_matches_target_failure(&baseline, &budget));
+
+        let mut missing_fail = baseline.clone();
+        missing_fail.failure = None;
+        assert!(!probe_matches_target_failure(&baseline, &missing_fail));
+
+        let mut no_baseline_fail = baseline.clone();
+        no_baseline_fail.failure = None;
+        assert!(probe_matches_target_failure(&no_baseline_fail, &matching));
+    }
+
+    #[test]
+    fn analyze_failure_never_returns_deciding_step_zero_on_invalid_or_non_matching_probes() {
+        use crate::schema::WorkerResult;
+
+        #[derive(Clone, Copy)]
+        enum ProbeBehavior {
+            HarnessError,
+            WallTimeout,
+            UnmanagedError,
+            StepBudgetExhausted,
+            AlternatingDivergenceUnmanaged,
+            UnrelatedException,
+            MatchingTargetFailure,
+        }
+
+        struct ProbeBehaviorAdapter {
+            behavior: ProbeBehavior,
+            fork_calls: AtomicUsize,
+        }
+
+        impl WorkerAdapter for ProbeBehaviorAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let events = vec![
+                    CanonicalEvent {
+                        step: 0,
+                        t: 0,
+                        tid: "T0".into(),
+                        kind: EventKind::RunStart,
+                        op: "start".into(),
+                        loc: String::new(),
+                        res: String::new(),
+                        detail: String::new(),
+                    },
+                    CanonicalEvent {
+                        step: 1,
+                        t: 100,
+                        tid: "T0".into(),
+                        kind: EventKind::Step,
+                        op: "work".into(),
+                        loc: "App.java:10".into(),
+                        res: String::new(),
+                        detail: String::new(),
+                    },
+                    CanonicalEvent {
+                        step: 2,
+                        t: 200,
+                        tid: "T1".into(),
+                        kind: EventKind::Step,
+                        op: "work".into(),
+                        loc: "App.java:20".into(),
+                        res: String::new(),
+                        detail: String::new(),
+                    },
+                ];
+                std::fs::write(run_dir.join("events.jsonl"), serialize_events(&events)?)?;
+
+                let (status, kind, message) = match req.mode {
+                    RunMode::Fork { .. } => {
+                        let n = self.fork_calls.fetch_add(1, Ordering::SeqCst);
+                        match self.behavior {
+                            ProbeBehavior::HarnessError => (
+                                RunStatus::HarnessError,
+                                "harness_error",
+                                "worker crashed before target",
+                            ),
+                            ProbeBehavior::WallTimeout => (
+                                RunStatus::Timeout,
+                                "wall_timeout",
+                                "wall timeout exceeded 60000ms",
+                            ),
+                            ProbeBehavior::UnmanagedError => (
+                                RunStatus::UnmanagedError,
+                                "unmanaged",
+                                "unmanaged thread detected",
+                            ),
+                            ProbeBehavior::StepBudgetExhausted => (
+                                RunStatus::Timeout,
+                                "step_budget_exhausted",
+                                "max_steps exceeded (100)",
+                            ),
+                            ProbeBehavior::AlternatingDivergenceUnmanaged => {
+                                if n % 2 == 0 {
+                                    (
+                                        RunStatus::Divergence,
+                                        "divergence",
+                                        "replay schedule diverged",
+                                    )
+                                } else {
+                                    (
+                                        RunStatus::UnmanagedError,
+                                        "unmanaged",
+                                        "unmanaged thread detected",
+                                    )
+                                }
+                            }
+                            ProbeBehavior::UnrelatedException => (
+                                RunStatus::Fail,
+                                "assertion",
+                                "java.lang.NullPointerException: null dereference",
+                            ),
+                            ProbeBehavior::MatchingTargetFailure => (
+                                RunStatus::Fail,
+                                "assertion",
+                                "java.lang.AssertionError: expected 1 got 99",
+                            ),
+                        }
+                    }
+                    _ => (
+                        RunStatus::Fail,
+                        "assertion",
+                        "java.lang.AssertionError: expected 1 got 2",
+                    ),
+                };
+
+                let result = WorkerResult {
+                    status,
+                    exit_code: 1,
+                    steps: 2,
+                    virtual_time_ns: 200,
+                    event_count: Some(events.len() as u64),
+                    event_hash: None,
+                    failure: Some(FailureInfo {
+                        kind: kind.to_string(),
+                        message: message.to_string(),
+                        step: Some(2),
+                        thread: Some("T1".to_string()),
+                        location: None,
+                        deadlock: None,
+                        divergence: None,
+                    }),
+                    first_concurrent_step: None,
+                    last_concurrent_step: None,
+                    had_unmanaged: false,
+                    had_external_io: false,
+                    replayable: Some(true),
+                    unmanaged_threads_observed: None,
+                    unmanaged_thread_names: None,
+                    target_reached: Some(true),
+                    target_name: None,
+                    target_entry: Some(true),
+                    assertion_entry: None,
+                    causal_boundary_reached: None,
+                    valid_completion: None,
+                    first_blocker: None,
+                    fault_telemetry: None,
+                    instrumentation_gaps: None,
+                };
+                std::fs::write(
+                    run_dir.join(".worker_result.json"),
+                    serde_json::to_string(&result)?,
+                )?;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), "true".to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let _env_lock = crate::runner::KEEP_PROBES_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let run_case = |behavior: ProbeBehavior| -> AnalysisResult {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().join("runs"));
+            let adapter = ProbeBehaviorAdapter {
+                behavior,
+                fork_calls: AtomicUsize::new(0),
+            };
+            let base_req = make_blocker_template_req("com.example.ProbeTest#testIt");
+            let fail_rec = execute_single_run(&store, &adapter, &base_req).unwrap();
+            assert_eq!(fail_rec.status, RunStatus::Fail);
+            let (_, fail_dir) = store.resolve_run(&fail_rec.run_id).unwrap();
+            analyze_failure(&store, &adapter, &base_req, &fail_rec, &fail_dir, &[], Some(1))
+                .unwrap()
+        };
+
+        for (label, behavior) in [
+            ("harness_error", ProbeBehavior::HarnessError),
+            ("wall_timeout", ProbeBehavior::WallTimeout),
+            ("unmanaged_error", ProbeBehavior::UnmanagedError),
+            ("step_budget_exhausted", ProbeBehavior::StepBudgetExhausted),
+            (
+                "alternating_divergence_unmanaged",
+                ProbeBehavior::AlternatingDivergenceUnmanaged,
+            ),
+        ] {
+            let res = run_case(behavior);
+            assert_eq!(
+                res.deciding_step, None,
+                "{label} must never produce deciding_step == Some(0)"
+            );
+            assert_eq!(res.deciding_range, None, "{label}");
+            assert_eq!(res.samples_executed, 3, "{label} should abort after 3 invalid probes");
+            assert!(res.confidence_warning.is_some(), "{label}");
+        }
+
+        let unrelated = run_case(ProbeBehavior::UnrelatedException);
+        assert_eq!(
+            unrelated.deciding_step, None,
+            "unrelated exception probes must never produce deciding_step == Some(0)"
+        );
+        assert_eq!(unrelated.deciding_range, None);
+        assert!(unrelated.confidence_warning.is_some());
+
+        let matching = run_case(ProbeBehavior::MatchingTargetFailure);
+        assert_eq!(
+            matching.deciding_step,
+            Some(0),
+            "matching TargetFailure probes across 24 samples must produce deciding_step == Some(0)"
+        );
+        assert_eq!(matching.samples_executed, CONFIRM_LO_SAMPLES);
     }
 }

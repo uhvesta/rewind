@@ -10,9 +10,9 @@ import java.nio.file.Path;
 /**
  * A2:REP-01 (F-SYNC-48): the replay prefix must execute the recorded operations, not merely schedule the recorded
  * thread ids. Streams the parent's events.jsonl (constant memory) and compares each event the session emits with
- * step in [1, endStep] against the next parent event in that range, on the same tuple the Rust side compares
- * (step, tid, kind, op, loc, res; not t or detail). The first mismatch is kept; the scheduler turns it into a
- * divergence at its next decision (never inside event emission) or at session end.
+ * step in [0, endStep] (excluding session envelope events) against the next parent event in that range, on the same
+ * tuple the Rust side compares (step, tid, kind, op, loc, res; not t or detail). The first mismatch is kept; the
+ * scheduler turns it into a divergence at its next decision (never inside event emission) or at session end.
  */
 final class ReplayPrefixValidator {
     private final Path parentEvents;
@@ -45,7 +45,7 @@ final class ReplayPrefixValidator {
             // Same window as runner.rs: the forced decision itself is meant to differ.
             end = Math.min(end, config.forcedStep.longValue() - 1L);
         }
-        if (end < 1L) {
+        if (end < 0L) {
             return null;
         }
         try {
@@ -62,7 +62,8 @@ final class ReplayPrefixValidator {
 
     /** Called for every emitted event, in emission order. Never throws. */
     void onEvent(long step, String tid, EventLog.EventKind kind, String op, String loc, String res) {
-        if (mismatch != null || disabledReason != null || step < 1L || step > endStep) {
+        if (mismatch != null || disabledReason != null || step < 0L || step > endStep
+                || isSkippedEvent(kind, op)) {
             return;
         }
         EventLog.CanonicalEvent p = nextParent();
@@ -76,10 +77,32 @@ final class ReplayPrefixValidator {
         }
         if (p.step != step || !eq(p.tid, tid) || p.kind != kind || !eq(p.op, op) || !eq(p.loc, loc)
                 || !eq(p.res, res)) {
-            mismatch = failure(Math.max(1L, Math.min(step, p.step)),
+            mismatch = failure(Math.max(0L, Math.min(step, p.step)),
                     "step " + p.step + ": " + summary(p.tid, p.kind, p.op, p.loc, p.res),
                     "step " + step + ": " + actual);
         }
+    }
+
+    /**
+     * Verifies that no recorded parent events with {@code step <= endStep} remain unconsumed.
+     * Returns the existing mismatch, a newly created truncation mismatch, or {@code null} if complete.
+     */
+    RewindScheduler.FailureInfo verifyPrefixComplete() {
+        if (mismatch != null || disabledReason != null) {
+            return mismatch;
+        }
+        EventLog.CanonicalEvent leftover = nextParent();
+        if (disabledReason != null) {
+            return null;
+        }
+        if (leftover != null) {
+            mismatch = failure(
+                    Math.max(0L, leftover.step),
+                    "unconsumed step " + leftover.step + ": "
+                            + summary(leftover.tid, leftover.kind, leftover.op, leftover.loc, leftover.res),
+                    "<end of child prefix>");
+        }
+        return mismatch;
     }
 
     RewindScheduler.FailureInfo getMismatch() {
@@ -139,7 +162,7 @@ final class ReplayPrefixValidator {
                 disable("parse error: " + e);
                 return null;
             }
-            if (ev.step < 1L) {
+            if (ev.step < 0L || isSkippedEvent(ev.kind, ev.op)) {
                 continue;
             }
             if (ev.step > endStep) {
@@ -151,6 +174,30 @@ final class ReplayPrefixValidator {
             return pending;
         }
         return null;
+    }
+
+    private boolean isSkippedEvent(EventLog.EventKind kind, String op) {
+        if (isEnvelopeEvent(kind, op)) {
+            return true;
+        }
+        if (endStep < Long.MAX_VALUE) {
+            return "ASSERTION_ENTRY".equals(op)
+                    || "diag.timing_margin".equals(op)
+                    || "diag.fragile_assert".equals(op);
+        }
+        return false;
+    }
+
+    private static boolean isEnvelopeEvent(EventLog.EventKind kind, String op) {
+        return kind == EventLog.EventKind.RUN_START
+                || kind == EventLog.EventKind.RUN_END
+                || "replay.reseed".equals(op)
+                || "FIRST_BLOCKER".equals(op)
+                || "TARGET_ENTRY".equals(op)
+                || "TARGET_EXIT".equals(op)
+                || "TARGET_START".equals(op)
+                || "CAUSAL_BOUNDARY_REACHED".equals(op)
+                || "VALID_COMPLETION".equals(op);
     }
 
     private static boolean eq(String a, String b) {

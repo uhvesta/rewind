@@ -1,7 +1,10 @@
+load("@rules_python//python:defs.bzl", "py_binary")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
 
 _BUILD_SCRIPT_ENV = {
     "REWIND_EMBED_AGENT_JAR": "$(execpath //java/rewind-agent:rewind-agent-all.jar)",
@@ -64,6 +67,94 @@ rust_test(
     crate = ":rewind",
     compile_data = _COMPILE_DATA,
     deps = [
+        "@crates//:tempfile",
+    ],
+)
+
+genrule(
+    name = "gen_hermetic_test_python_main",
+    outs = ["_hermetic_test_python_main.py"],
+    cmd = """cat > $@ <<'PY'
+import os
+import sys
+
+abs_paths = [os.path.abspath(p) for p in sys.path if p]
+existing = os.environ.get("PYTHONPATH", "")
+if existing:
+    abs_paths.extend(existing.split(os.pathsep))
+os.environ["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(abs_paths))
+
+addopts = os.environ.get("PYTEST_ADDOPTS", "")
+if "rewindpy.pytest_plugin" not in addopts:
+    os.environ["PYTEST_ADDOPTS"] = (addopts + " -p rewindpy.pytest_plugin").strip()
+
+os.execv(sys.executable, [sys.executable] + sys.argv[1:])
+PY
+""",
+)
+
+py_binary(
+    name = "hermetic_test_python",
+    testonly = True,
+    srcs = [":_hermetic_test_python_main.py"],
+    main = "_hermetic_test_python_main.py",
+    deps = [
+        "//python:rewindpy",
+        "@pip//pytest",
+    ],
+)
+
+rust_test(
+    name = "bazel_wrap_cli_test",
+    size = "medium",
+    srcs = ["tests/bazel_wrap_cli.rs"],
+    data = [
+        ":rewind",
+    ],
+    edition = "2021",
+    env = {
+        "CARGO_BIN_EXE_rewind": "$(rootpath :rewind)",
+    },
+    rustc_env = {
+        "CARGO_BIN_EXE_rewind": "crates/rewind-cli/rewind",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "@crates//:serde_json",
+        "@crates//:tempfile",
+    ],
+)
+
+rust_test(
+    name = "cli_integration_test",
+    size = "large",
+    srcs = ["tests/cli_integration.rs"],
+    data = [
+        ":hermetic_test_python",
+        ":rewind",
+        "//crates/rewindjvm-cli:rewindjvm",
+        "//crates/rewindpy-cli:rewindpy",
+        "//java/rewind-agent:rewind-agent-all.jar",
+        "//java/rewind-diagnose-plugin:rewind-diagnose-plugin",
+        "//java/rewind-gradle-plugin:rewind-gradle-plugin",
+        "//python:rewindpy",
+    ],
+    edition = "2021",
+    env = {
+        "CARGO_BIN_EXE_rewind": "$(rootpath :rewind)",
+        "CARGO_BIN_EXE_rewindjvm": "$(rootpath //crates/rewindjvm-cli:rewindjvm)",
+        "CARGO_BIN_EXE_rewindpy": "$(rootpath //crates/rewindpy-cli:rewindpy)",
+        "REWIND_TEST_PYTHON": "$(rootpath :hermetic_test_python)",
+    },
+    rustc_env = {
+        "CARGO_BIN_EXE_rewind": "crates/rewind-cli/rewind",
+        "CARGO_BIN_EXE_rewindjvm": "crates/rewindjvm-cli/rewindjvm",
+        "CARGO_BIN_EXE_rewindpy": "crates/rewindpy-cli/rewindpy",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/rewind-core:rewind-core",
+        "@crates//:serde_json",
         "@crates//:tempfile",
     ],
 )

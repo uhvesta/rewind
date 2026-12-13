@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import collections
+import ctypes
 import dis
 import inspect
 import os
+import platform
 import sys
 import sysconfig
 import threading
@@ -338,6 +340,184 @@ def _is_pure_property_getter(fget: Any) -> bool:
         return False
 
 
+_PTR_SIZE = ctypes.sizeof(ctypes.c_void_p)
+
+
+def _rptr(addr: int) -> int:
+    return ctypes.c_size_t.from_address(addr).value
+
+
+_CODE_SLOT_CACHE: weakref.WeakKeyDictionary[types.CodeType, tuple[dict[str, int], int]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_code_slot_map(code: Any) -> tuple[dict[str, int], int]:
+    cached = _CODE_SLOT_CACHE.get(code)
+    if cached is not None:
+        return cached
+    name_to_slot: dict[str, int] = {}
+    varnames = code.co_varnames
+    nlocals = code.co_nlocals
+    for idx in range(min(nlocals, len(varnames))):
+        name_to_slot[varnames[idx]] = idx
+    slot = nlocals
+    for name in code.co_cellvars:
+        if name not in name_to_slot:
+            name_to_slot[name] = slot
+            slot += 1
+    for name in code.co_freevars:
+        if name not in name_to_slot:
+            name_to_slot[name] = slot
+            slot += 1
+    result = (name_to_slot, slot)
+    try:
+        _CODE_SLOT_CACHE[code] = result
+    except TypeError:
+        pass
+    return result
+
+
+def _calibrate_cpython_frame_layout() -> tuple[int, int, int, int | None] | None:
+    if (
+        platform.python_implementation() != "CPython"
+        or sys.version_info < (3, 11)
+        or not getattr(sys, "_is_gil_enabled", lambda: True)()
+    ):
+        return None
+    try:
+        ptr_size = _PTR_SIZE
+        f_frame_off = 3 * ptr_size
+        calibrated: list[tuple[int, int, int, int | None] | None] = [None]
+
+        def _verify(
+            f: Any,
+            arg0: Any,
+            loc: Any,
+            expected_cell: Any,
+        ) -> None:
+            ff = _rptr(id(f) + f_frame_off)
+            if not ff:
+                return
+            code = f.f_code
+            code_id = id(code)
+            code_off: int | None = None
+            for cand in (0, 4 * ptr_size):
+                if (_rptr(ff + cand) & ~3) == code_id:
+                    code_off = cand
+                    break
+            if code_off is None:
+                return
+
+            slot_map, _ = _get_code_slot_map(code)
+            arg0_slot = slot_map.get("arg0")
+            loc_slot = slot_map.get("loc")
+            cell_slot = slot_map.get("s_cell")
+            if arg0_slot is None or loc_slot is None or cell_slot is None:
+                return
+
+            lp_off: int | None = None
+            for cand in range(6 * ptr_size, 14 * ptr_size, ptr_size):
+                if (
+                    (_rptr(ff + cand + arg0_slot * ptr_size) & ~3) == id(arg0)
+                    and (_rptr(ff + cand + loc_slot * ptr_size) & ~3) == id(loc)
+                ):
+                    lp_off = cand
+                    break
+            if lp_off is None:
+                return
+
+            cell_addr = _rptr(ff + lp_off + cell_slot * ptr_size) & ~3
+            if cell_addr != id(expected_cell):
+                return
+
+            arg0_addr = _rptr(ff + lp_off + arg0_slot * ptr_size) & ~3
+            loc_addr = _rptr(ff + lp_off + loc_slot * ptr_size) & ~3
+            arg0_obj = ctypes.cast(arg0_addr, ctypes.py_object).value
+            loc_obj = ctypes.cast(loc_addr, ctypes.py_object).value
+            cell_obj = ctypes.cast(cell_addr, ctypes.py_object).value
+            if (
+                arg0_obj is not arg0
+                or loc_obj is not loc
+                or cell_obj is not expected_cell
+                or not isinstance(cell_obj, types.CellType)
+            ):
+                return
+
+            sp_ptr_off: int | None = None
+            if sys.version_info >= (3, 14):
+                cand_sp_off = lp_off - 2 * ptr_size
+                if cand_sp_off >= 0:
+                    sp_val = _rptr(ff + cand_sp_off)
+                    if (
+                        (ff + lp_off) <= sp_val <= (ff + lp_off + 256 * ptr_size)
+                        and (sp_val & (ptr_size - 1)) == 0
+                    ):
+                        sp_ptr_off = cand_sp_off
+
+            calibrated[0] = (f_frame_off, code_off, lp_off, sp_ptr_off)
+
+        def _probe() -> None:
+            s_cell = object()
+            s_local = object()
+
+            def _inner(arg0: Any, verify_fn: Any, expected_cell: Any) -> None:
+                nonlocal s_cell
+                loc = s_local
+                if s_cell is None:
+                    s_cell = object()
+                verify_fn(sys._getframe(), arg0, loc, expected_cell)
+
+            closure = _inner.__closure__
+            if not closure:
+                return
+            cell_idx = _inner.__code__.co_freevars.index("s_cell")
+            _inner(object(), _verify, closure[cell_idx])
+
+        _probe()
+        return calibrated[0]
+    except Exception:
+        return None
+
+
+_FRAME_LAYOUT: tuple[int, int, int, int | None] | None = _calibrate_cpython_frame_layout()
+
+
+def _read_frame_slot(frame: Any, slot: int, *, is_stack: bool = False) -> Any:
+    if _FRAME_LAYOUT is None or slot < 0 or not isinstance(frame, types.FrameType):
+        return _MISSING
+    f_frame_off, code_off, lp_off, sp_ptr_off = _FRAME_LAYOUT
+    ff = _rptr(id(frame) + f_frame_off)
+    if not ff:
+        return _MISSING
+    code = frame.f_code
+    if (_rptr(ff + code_off) & ~3) != id(code):
+        return _MISSING
+    _, nlocalsplus = _get_code_slot_map(code)
+    max_slot = nlocalsplus + code.co_stacksize if is_stack else nlocalsplus
+    if slot >= max_slot:
+        return _MISSING
+    if is_stack and sp_ptr_off is not None:
+        sp = _rptr(ff + sp_ptr_off)
+        if not (ff + lp_off + slot * _PTR_SIZE < sp):
+            return _MISSING
+    raw = _rptr(ff + lp_off + slot * _PTR_SIZE)
+    ptr = raw & ~3
+    if not ptr:
+        return _MISSING
+    return ctypes.cast(ptr, ctypes.py_object).value
+
+
+def _read_frame_cell(frame: Any, code: Any, varname: str) -> Any:
+    slot_map, _ = _get_code_slot_map(code)
+    slot = slot_map.get(varname)
+    if slot is not None:
+        val = _read_frame_slot(frame, slot)
+        if isinstance(val, types.CellType):
+            return val
+    return None
+
+
 def _eval_mem_expr(expr: Any, frame: Any) -> Any:
     if expr is None or not isinstance(expr, tuple):
         return _MISSING
@@ -346,8 +526,23 @@ def _eval_mem_expr(expr: Any, frame: Any) -> Any:
         return _MISSING
     if tag == "const":
         return expr[1]
+    if tag == "stack":
+        slot = expr[1]
+        return _read_frame_slot(frame, slot, is_stack=True)
     if tag == "local":
         name = expr[1]
+        if _FRAME_LAYOUT is not None and isinstance(frame, types.FrameType):
+            slot = _get_code_slot_map(frame.f_code)[0].get(name)
+            if slot is not None:
+                val = _read_frame_slot(frame, slot)
+                if val is _MISSING:
+                    return _MISSING
+                if isinstance(val, types.CellType):
+                    try:
+                        return val.cell_contents
+                    except ValueError:
+                        return _MISSING
+                return val
         f_locals = frame.f_locals
         if name in f_locals:
             return f_locals[name]
@@ -687,11 +882,20 @@ class RewindMonitor:
         except Exception:
             return mem_ops
 
-        block_stacks: dict[int, list[Any]] = {}
+        _, nlocalsplus = _get_code_slot_map(code)
+        block_stacks: dict[int, tuple[list[Any], bool]] = {}
         stack: list[Any] = []
+        depth_known = True
         scalar_locals: set[Any] = set()
         reachable = True
         kw_names_pending = False
+
+        def _resolve_stack_expr(expr: Any, depth_from_top: int) -> Any:
+            if expr is not _UNKNOWN_EXPR and expr != _UNKNOWN_EXPR:
+                return expr
+            if depth_known and len(stack) >= depth_from_top:
+                return ("stack", nlocalsplus + len(stack) - depth_from_top)
+            return _UNKNOWN_EXPR
 
         def _is_scalar(expr: Any) -> bool:
             if expr == ("scalar",):
@@ -727,15 +931,20 @@ class RewindMonitor:
         for instr in instrs:
             offset = instr.offset
             if offset in block_stacks:
-                saved = block_stacks[offset]
+                saved, saved_depth_known = block_stacks[offset]
                 if not reachable:
                     stack = list(saved)
+                    depth_known = saved_depth_known
                     reachable = True
                 elif len(stack) == len(saved):
                     stack = [a if a == b else _UNKNOWN_EXPR for a, b in zip(stack, saved)]
+                    depth_known = depth_known and saved_depth_known
+                else:
+                    depth_known = False
                 kw_names_pending = False
             elif not reachable:
                 stack = []
+                depth_known = False
                 reachable = True
                 kw_names_pending = False
 
@@ -747,7 +956,7 @@ class RewindMonitor:
             jump_eff = _safe_stack_effect(instr.opcode, arg, jump=True) if has_jump else fall_eff
 
             if opname in ("LOAD_ATTR", "LOAD_METHOD"):
-                base_expr = stack[-1] if stack else _UNKNOWN_EXPR
+                base_expr = _resolve_stack_expr(stack[-1] if stack else _UNKNOWN_EXPR, 1)
                 is_method = (opname == "LOAD_METHOD") or (
                     sys.version_info >= (3, 12) and ((arg or 0) & 1) != 0
                 )
@@ -763,6 +972,26 @@ class RewindMonitor:
                         mem_ops[offset] = ("container_read", base_expr, "*")
                 else:
                     mem_ops[offset] = ("attr_read", base_expr, argval)
+            elif opname in ("LOAD_SUPER_ATTR", "LOAD_ZERO_SUPER_ATTR"):
+                base_expr = _resolve_stack_expr(stack[-1] if stack else _UNKNOWN_EXPR, 1)
+                is_method = ((arg or 0) & 1) != 0
+                attr_name = argval[0] if isinstance(argval, tuple) and argval else argval
+                if is_method:
+                    if attr_name in _KEYED_CONTAINER_METHODS:
+                        fallback_op = (
+                            "container_read"
+                            if attr_name in _KEYED_READ_METHODS
+                            else "container_write"
+                        )
+                        mem_ops[offset] = (fallback_op, base_expr, "*")
+                    elif attr_name in _CONTAINER_WRITE_METHODS:
+                        mem_ops[offset] = ("container_write", base_expr, "*")
+                    elif attr_name in _CONTAINER_READ_METHODS:
+                        mem_ops[offset] = ("container_read", base_expr, "*")
+                    else:
+                        mem_ops[offset] = ("attr_read", base_expr, attr_name)
+                else:
+                    mem_ops[offset] = ("attr_read", base_expr, attr_name)
             elif opname in (
                 "CALL",
                 "CALL_METHOD",
@@ -782,68 +1011,97 @@ class RewindMonitor:
                         _, bm_base, mname, load_offset = cand
                         is_read = mname in _KEYED_READ_METHODS
                         argc = int(arg or 0)
-                        mem_ops.pop(load_offset, None)
-                        if (
-                            opname in ("CALL", "CALL_METHOD")
-                            and not kw_names_pending
-                            and argc in (1, 2)
-                            and len(stack) >= argc
-                        ):
-                            key_expr = stack[-argc]
-                            if key_expr != _UNKNOWN_EXPR:
-                                mem_ops[offset] = (
-                                    "subscr_read" if is_read else "subscr_write",
-                                    bm_base,
-                                    key_expr,
-                                )
+                        load_op = mem_ops.get(load_offset)
+                        has_stack_load = (
+                            (isinstance(bm_base, tuple) and bool(bm_base) and bm_base[0] == "stack")
+                            or (
+                                bm_base == _UNKNOWN_EXPR
+                                and load_op is not None
+                                and isinstance(load_op[1], tuple)
+                                and bool(load_op[1])
+                                and load_op[1][0] == "stack"
+                            )
+                        )
+                        if not has_stack_load:
+                            mem_ops.pop(load_offset, None)
+                            if (
+                                opname in ("CALL", "CALL_METHOD")
+                                and not kw_names_pending
+                                and argc in (1, 2)
+                                and len(stack) >= argc
+                            ):
+                                key_expr = _resolve_stack_expr(stack[-argc], argc)
+                                if key_expr != _UNKNOWN_EXPR:
+                                    mem_ops[offset] = (
+                                        "subscr_read" if is_read else "subscr_write",
+                                        bm_base,
+                                        key_expr,
+                                    )
+                                else:
+                                    mem_ops[offset] = (
+                                        "container_read" if is_read else "container_write",
+                                        bm_base,
+                                        "*",
+                                    )
                             else:
                                 mem_ops[offset] = (
                                     "container_read" if is_read else "container_write",
                                     bm_base,
                                     "*",
                                 )
-                        else:
-                            mem_ops[offset] = (
-                                "container_read" if is_read else "container_write",
-                                bm_base,
-                                "*",
-                            )
             elif opname in ("STORE_ATTR", "DELETE_ATTR"):
-                base_expr = stack[-1] if stack else _UNKNOWN_EXPR
+                base_expr = _resolve_stack_expr(stack[-1] if stack else _UNKNOWN_EXPR, 1)
                 mem_ops[offset] = ("attr_write", base_expr, argval)
             elif opname == "BINARY_SUBSCR" or (opname == "BINARY_OP" and arg == 26):
-                base_expr = stack[-2] if len(stack) >= 2 else _UNKNOWN_EXPR
-                key_expr = stack[-1] if len(stack) >= 1 else _UNKNOWN_EXPR
+                base_expr = _resolve_stack_expr(
+                    stack[-2] if len(stack) >= 2 else _UNKNOWN_EXPR, 2
+                )
+                key_expr = _resolve_stack_expr(
+                    stack[-1] if len(stack) >= 1 else _UNKNOWN_EXPR, 1
+                )
                 mem_ops[offset] = ("subscr_read", base_expr, key_expr)
             elif opname in ("STORE_SUBSCR", "DELETE_SUBSCR"):
-                base_expr = stack[-2] if len(stack) >= 2 else _UNKNOWN_EXPR
-                key_expr = stack[-1] if len(stack) >= 1 else _UNKNOWN_EXPR
+                base_expr = _resolve_stack_expr(
+                    stack[-2] if len(stack) >= 2 else _UNKNOWN_EXPR, 2
+                )
+                key_expr = _resolve_stack_expr(
+                    stack[-1] if len(stack) >= 1 else _UNKNOWN_EXPR, 1
+                )
                 mem_ops[offset] = ("subscr_write", base_expr, key_expr)
             elif opname == "CONTAINS_OP":
-                base_expr = stack[-1] if len(stack) >= 1 else _UNKNOWN_EXPR
-                key_expr = stack[-2] if len(stack) >= 2 else _UNKNOWN_EXPR
+                base_expr = _resolve_stack_expr(
+                    stack[-1] if len(stack) >= 1 else _UNKNOWN_EXPR, 1
+                )
+                key_expr = _resolve_stack_expr(
+                    stack[-2] if len(stack) >= 2 else _UNKNOWN_EXPR, 2
+                )
                 mem_ops[offset] = ("subscr_read", base_expr, key_expr)
             elif opname in ("BINARY_SLICE", "STORE_SLICE"):
-                base = stack[-3] if len(stack) >= 3 else _UNKNOWN_EXPR
+                base = _resolve_stack_expr(
+                    stack[-3] if len(stack) >= 3 else _UNKNOWN_EXPR, 3
+                )
                 kind = "container_read" if opname == "BINARY_SLICE" else "container_write"
                 mem_ops[offset] = (kind, base, "*")
             elif opname in ("LIST_EXTEND", "SET_UPDATE", "DICT_UPDATE", "DICT_MERGE"):
                 depth = (arg or 1) + 1
-                base = stack[-depth] if len(stack) >= depth else _UNKNOWN_EXPR
+                base = _resolve_stack_expr(
+                    stack[-depth] if len(stack) >= depth else _UNKNOWN_EXPR, depth
+                )
                 mem_ops[offset] = ("container_write", base, "*")
             elif opname.startswith("INPLACE_") or (opname == "BINARY_OP" and arg in range(13, 26)):
-                base = stack[-2] if len(stack) >= 2 else _UNKNOWN_EXPR
+                raw_base = stack[-2] if len(stack) >= 2 else _UNKNOWN_EXPR
+                base = _resolve_stack_expr(raw_base, 2)
                 rhs = stack[-1] if len(stack) >= 1 else _UNKNOWN_EXPR
-                if _is_scalar(base):
+                if _is_scalar(raw_base):
                     if fresh is not None:
                         fresh.add(offset)
                 else:
                     mem_ops[offset] = ("container_write", base, "*")
                     if (
                         inplace_bracketed is not None
-                        and isinstance(base, tuple)
-                        and base
-                        and base[0] in ("attr", "subscr", "global")
+                        and isinstance(raw_base, tuple)
+                        and raw_base
+                        and raw_base[0] in ("attr", "subscr", "global")
                         and _is_scalar(rhs)
                     ):
                         inplace_bracketed.add(offset)
@@ -853,7 +1111,7 @@ class RewindMonitor:
                 mem_ops[offset] = ("deref_write", argval, None)
             elif opname in ("STORE_GLOBAL", "DELETE_GLOBAL", "STORE_NAME", "DELETE_NAME"):
                 mem_ops[offset] = ("global_write", None, argval)
-            elif opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+            elif opname in ("LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS"):
                 mem_ops[offset] = ("global_read", None, argval)
 
             if fresh is not None and opname in ("LIST_APPEND", "SET_ADD", "MAP_ADD"):
@@ -864,7 +1122,7 @@ class RewindMonitor:
             if has_jump and isinstance(argval, int) and argval > offset and argval not in block_stacks:
                 j_stack = list(stack)
                 _apply_effect(j_stack, jump_eff, opname)
-                block_stacks[argval] = j_stack
+                block_stacks[argval] = (j_stack, depth_known)
 
             if opname in (
                 "LOAD_FAST",
@@ -983,6 +1241,25 @@ class RewindMonitor:
                 else:
                     base_expr = stack.pop() if stack else _UNKNOWN_EXPR
                     stack.append(("attr", base_expr, argval))
+            elif opname in ("LOAD_SUPER_ATTR", "LOAD_ZERO_SUPER_ATTR"):
+                base_expr = stack[-1] if stack else _UNKNOWN_EXPR
+                _pop_n(stack, 3)
+                is_method = ((arg or 0) & 1) != 0
+                attr_name = argval[0] if isinstance(argval, tuple) and argval else argval
+                if is_method:
+                    stack.append(_UNKNOWN_EXPR)
+                    if fall_eff == -1:
+                        stack.append(_UNKNOWN_EXPR)
+                else:
+                    stack.append(("attr", base_expr, attr_name))
+            elif opname == "LOAD_FROM_DICT_OR_GLOBALS":
+                if stack:
+                    stack.pop()
+                stack.append(("global", argval))
+            elif opname == "LOAD_FROM_DICT_OR_DEREF":
+                if stack:
+                    stack.pop()
+                stack.append(("local", argval))
             elif opname == "BINARY_SUBSCR" or (opname == "BINARY_OP" and arg == 26):
                 key_expr = stack.pop() if stack else _UNKNOWN_EXPR
                 base_expr = stack.pop() if stack else _UNKNOWN_EXPR
@@ -1270,16 +1547,22 @@ class RewindMonitor:
         op_kind, base_expr, attr_or_key_expr = mem_op
 
         if op_kind in ("deref_read", "deref_write"):
-            # Frames expose cell contents, which change on assignment. Use a
-            # conservative stable namespace shared by sibling closures.
-            module = self.scheduler.alloc_race_obj_id(frame.f_globals, "mod")
-            key = ("deref", module, code.co_filename, base_expr)
+            cell = _read_frame_cell(frame, code, base_expr) if isinstance(base_expr, str) else None
             loc = self._format_offset_loc(code, offset)
-            obj_label = f"cell:{base_expr}"
             is_write = op_kind == "deref_write"
+            if cell is not None:
+                cell_id = self.scheduler.alloc_race_obj_id(cell, "cell")
+                key = ("deref_cell", id(cell), base_expr)
+                obj_label = f"{cell_id}:{base_expr}"
+                ring_obj_addr = id(cell)
+            else:
+                module = self.scheduler.alloc_race_obj_id(frame.f_globals, "mod")
+                key = ("deref", module, code.co_filename, base_expr)
+                obj_label = f"cell:{base_expr}"
+                ring_obj_addr = id(code)
             self.scheduler.record_mem_access(key, obj_label, is_write, loc)
             self._record_ring_mem_event(
-                id(code),
+                ring_obj_addr,
                 stable_key_hash(base_expr),
                 code,
                 offset,

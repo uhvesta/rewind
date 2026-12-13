@@ -656,6 +656,22 @@ pub struct ProbeContext {
     pub gradle_args: Vec<String>,
 }
 
+/// Returns true if `arg` is a JVM option whose value is passed as the following token.
+pub(crate) fn is_two_token_jvm_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--add-opens"
+            | "--add-exports"
+            | "--add-reads"
+            | "--add-modules"
+            | "--patch-module"
+            | "--limit-modules"
+            | "--upgrade-module-path"
+            | "--module-path"
+            | "-p"
+    )
+}
+
 /// `JAVA_HOME` for a `<home>/bin/java` executable.
 pub(crate) fn java_home_of(java_exe: &Path) -> Option<PathBuf> {
     let bin = java_exe.parent()?;
@@ -798,10 +814,26 @@ pub(crate) fn resolve_launch(
         meta.jvm_args.push(format!("-Drewind.gradleTask={task}"));
     }
     meta.jvm_args.push(format!("-Drewind.classpathOrigin={origin}"));
-    for arg in args {
+    let mut arg_idx = 0;
+    while arg_idx < args.len() {
+        let arg = &args[arg_idx];
+        if is_two_token_jvm_flag(arg) && arg_idx + 1 < args.len() {
+            let val = &args[arg_idx + 1];
+            if !meta
+                .jvm_args
+                .windows(2)
+                .any(|w| w[0] == *arg && w[1] == *val)
+            {
+                meta.jvm_args.push(arg.clone());
+                meta.jvm_args.push(val.clone());
+            }
+            arg_idx += 2;
+            continue;
+        }
         if !arg.starts_with("-P") && !meta.jvm_args.contains(arg) {
             meta.jvm_args.push(arg.clone());
         }
+        arg_idx += 1;
     }
     Ok((entries, cp, meta))
 }
@@ -2003,5 +2035,50 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
         assert!(meta.jvm_args.contains(&"-Xmx256m".to_string()));
         assert!(!meta.jvm_args.iter().any(|a| a.contains("foo=bar")), "{:?}", meta.jvm_args);
         assert!(!meta.jvm_args.contains(&"--offline".to_string()), "{:?}", meta.jvm_args);
+    }
+
+    #[test]
+    fn resolve_launch_preserves_repeated_two_token_add_opens_and_dedups_exact_pairs() {
+        let env_guard = EnvVarGuard::acquire(&["CLASSPATH"]);
+        env_guard.remove("CLASSPATH");
+
+        let dir = TestTempDir::new("resolve-launch-add-opens");
+        let root = fs_canon(dir.path());
+        let agent_jar = root.join("agent.jar");
+        write_fake_file(&agent_jar, b"PK\x03\x04agent");
+
+        let args = vec![
+            "--add-opens".to_string(),
+            "java.base/java.lang=ALL-UNNAMED".to_string(),
+            "--add-opens".to_string(),
+            "java.base/java.util=ALL-UNNAMED".to_string(),
+            "--add-opens".to_string(),
+            "java.base/java.lang=ALL-UNNAMED".to_string(),
+        ];
+
+        let (_, _, meta) = resolve_launch(
+            Some("."),
+            &agent_jar,
+            &root,
+            None,
+            &args,
+            None,
+            &ProbeContext::default(),
+        )
+        .unwrap();
+
+        let pairs: Vec<(&str, &str)> = meta
+            .jvm_args
+            .windows(2)
+            .filter(|w| w[0] == "--add-opens")
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("--add-opens", "java.base/java.lang=ALL-UNNAMED"),
+                ("--add-opens", "java.base/java.util=ALL-UNNAMED"),
+            ]
+        );
     }
 }

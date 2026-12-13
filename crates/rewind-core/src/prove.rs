@@ -4515,6 +4515,25 @@ fn build_eval_diverges(outcome: &TaskOrderEval, clean_pass: &TaskOrderEval) -> b
             && outcome.output_hashes != clean_pass.output_hashes)
 }
 
+fn missing_expected_outputs(eval: &TaskOrderEval, expected_files: &[String]) -> Vec<String> {
+    let mut missing = BTreeSet::new();
+    for file in expected_files {
+        if eval
+            .output_hashes
+            .get(file)
+            .is_none_or(|hash| hash.trim().is_empty() || hash == "missing")
+        {
+            missing.insert(file.clone());
+        }
+    }
+    for (file, hash) in &eval.output_hashes {
+        if hash.trim().is_empty() || hash == "missing" {
+            missing.insert(file.clone());
+        }
+    }
+    missing.into_iter().collect()
+}
+
 /// Isolate and verify a single adjacent task swap `(TaskA, TaskB)` from `(passing_order, failing_order)`
 /// using a custom task-order evaluator (`PROVEN_BUILD_CAUSAL`, `PROVEN_DETERMINISTIC`, or `INCONCLUSIVE`).
 pub fn prove_build_causation_with_eval<F>(
@@ -4646,8 +4665,47 @@ where
             let f2 = verify(&order_fail)?;
             let probes = report.runs_executed + 4;
 
-            let pass_replayed_identical =
-                p1.passed && p2.passed && p1.output_hashes == p2.output_hashes;
+            let pass_missing: Vec<String> = missing_expected_outputs(&p1, &cfg.output_files)
+                .into_iter()
+                .chain(missing_expected_outputs(&p2, &cfg.output_files))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let fail_missing: Vec<String> = missing_expected_outputs(&f1, &cfg.output_files)
+                .into_iter()
+                .chain(missing_expected_outputs(&f2, &cfg.output_files))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+
+            if !pass_missing.is_empty()
+                && (!fail_missing.is_empty() || (f1.passed && f2.passed))
+            {
+                let all_missing: Vec<String> = pass_missing
+                    .into_iter()
+                    .chain(fail_missing)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let proof = build_inconclusive_proof(
+                    "missing_expected_outputs",
+                    format!(
+                        "Critical task swap ({task_a}, {task_b}) could not be confirmed because expected output file(s) were missing: {}.",
+                        all_missing.join(", ")
+                    ),
+                    None,
+                    (!cfg.tasks.is_empty()).then(|| cfg.tasks.join(" ")),
+                    cfg.task_order_seed,
+                    probes,
+                );
+                persist_if_requested(&proof, cfg.out_path.as_deref())?;
+                return Ok(proof);
+            }
+
+            let pass_replayed_identical = p1.passed
+                && p2.passed
+                && p1.output_hashes == p2.output_hashes
+                && pass_missing.is_empty();
             let fail_replayed_identical = build_eval_diverges(&f1, &p1)
                 && build_eval_diverges(&f2, &p1)
                 && f1.passed == f2.passed
@@ -5476,6 +5534,7 @@ const VERIFICATION_CAUSE_KINDS: &[&str] = &[
     "still_failing",
     "verification_unexpected_failure",
     "verification_incidental_failure",
+    "verification_missing_outputs",
 ];
 
 /// The proof kind `verify_proof` re-executes.
@@ -6395,18 +6454,31 @@ pub fn verify_proof(
                 .build_evidence
                 .as_ref()
                 .context("PROVEN_BUILD_CAUSAL proof missing buildEvidence")?;
-            let output_files: Vec<String> = evidence.pass_output_hashes.keys().cloned().collect();
+            let output_files: Vec<String> = evidence
+                .pass_output_hashes
+                .keys()
+                .chain(evidence.fail_output_hashes.keys())
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
 
             let mut default_eval = |order: &[String]| -> Result<TaskOrderEval> {
                 let project_dir = Path::new(&evidence.project_dir);
+                crate::bisect_tasks::clean_all_gradle_build_dirs(project_dir)?;
                 let gradlew = resolve_gradlew(project_dir)?;
+                let mut gradle_args = evidence.gradle_args.clone();
+                if !gradle_args.iter().any(|a| a == "--no-configuration-cache") {
+                    gradle_args.retain(|a| a != "--configuration-cache");
+                    gradle_args.push("--no-configuration-cache".to_string());
+                }
                 let bisect_cfg = BisectTasksConfig {
                     project_dir: evidence.project_dir.clone(),
                     tasks: evidence.tasks.clone(),
                     passing_order: None,
                     failing_order: None,
                     output_files: output_files.clone(),
-                    gradle_args: evidence.gradle_args.clone(),
+                    gradle_args,
                     check_seeds: 2,
                     base_seed: 0,
                     max_runs: 10,
@@ -6422,10 +6494,30 @@ pub fn verify_proof(
 
             let pass_eval = eval(&evidence.pass_order)?;
             let fail_eval = eval(&evidence.fail_order)?;
+            let pass_missing = missing_expected_outputs(&pass_eval, &output_files);
+            let fail_missing = missing_expected_outputs(&fail_eval, &output_files);
 
             let mut out = proof.clone();
             out.probes_executed = 2;
-            if pass_eval.passed && !build_eval_diverges(&fail_eval, &pass_eval) {
+            if !pass_eval.passed {
+                out.verdict = ProofVerdict::Inconclusive;
+                out.cause_kind = "verification_unexpected_failure".to_string();
+            } else if !pass_missing.is_empty()
+                || (!fail_missing.is_empty() && !build_eval_diverges(&fail_eval, &pass_eval))
+            {
+                let all_missing: Vec<String> = pass_missing
+                    .into_iter()
+                    .chain(fail_missing)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                out.verdict = ProofVerdict::Inconclusive;
+                out.cause_kind = "verification_missing_outputs".to_string();
+                out.explanation = format!(
+                    "Cannot certify build-order fix: expected output file(s) missing during verification ({}).",
+                    all_missing.join(", ")
+                );
+            } else if !build_eval_diverges(&fail_eval, &pass_eval) {
                 out.verdict = ProofVerdict::Fixed;
                 out.cause_kind = "fixed".to_string();
                 out.explanation = format!(
@@ -6433,14 +6525,11 @@ pub fn verify_proof(
                     evidence.pass_order.join(", "),
                     evidence.fail_order.join(", ")
                 );
-            } else if pass_eval.passed && build_eval_diverges(&fail_eval, &pass_eval) {
+            } else {
                 if !proof.verdict.is_proven() {
                     out.cause_kind = "single_adjacent_task_swap".to_string();
                 }
                 out.verdict = ProofVerdict::ProvenBuildCausal;
-            } else {
-                out.verdict = ProofVerdict::Inconclusive;
-                out.cause_kind = "verification_unexpected_failure".to_string();
             }
             Ok(out)
         }
@@ -6450,10 +6539,17 @@ pub fn verify_proof(
                     .build_evidence
                     .as_ref()
                     .context("deterministic build proof missing buildEvidence")?;
-                let output_files: Vec<String> =
-                    evidence.fail_output_hashes.keys().cloned().collect();
+                let output_files: Vec<String> = evidence
+                    .pass_output_hashes
+                    .keys()
+                    .chain(evidence.fail_output_hashes.keys())
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
                 let mut default_eval = |order: &[String]| -> Result<TaskOrderEval> {
                     let project_dir = Path::new(&evidence.project_dir);
+                    crate::bisect_tasks::clean_all_gradle_build_dirs(project_dir)?;
                     let gradlew = resolve_gradlew(project_dir)?;
                     let bisect_cfg = BisectTasksConfig {
                         project_dir: evidence.project_dir.clone(),
@@ -6474,9 +6570,17 @@ pub fn verify_proof(
                     None => &mut default_eval,
                 };
                 let ev = eval(&evidence.fail_order)?;
+                let missing = missing_expected_outputs(&ev, &output_files);
                 let mut out = proof.clone();
                 out.probes_executed = 1;
-                if ev.passed {
+                if ev.passed && !missing.is_empty() {
+                    out.verdict = ProofVerdict::Inconclusive;
+                    out.cause_kind = "verification_missing_outputs".to_string();
+                    out.explanation = format!(
+                        "Cannot certify deterministic build fix: expected output file(s) missing during verification ({}).",
+                        missing.join(", ")
+                    );
+                } else if ev.passed {
                     out.verdict = ProofVerdict::Fixed;
                     out.cause_kind = "fixed".to_string();
                 } else if !proof.verdict.is_proven() {
@@ -9269,5 +9373,306 @@ exit 0
             proof.snapshot_stats.as_ref().unwrap().independent_confirmations,
             4
         );
+    }
+
+    fn make_build_causal_proof_with_outputs(project_dir: &str, out_path: &str) -> CausalProof {
+        let mut pass_hashes = BTreeMap::new();
+        pass_hashes.insert(out_path.to_string(), "sha256:clean001".to_string());
+        let mut fail_hashes = BTreeMap::new();
+        fail_hashes.insert(out_path.to_string(), "sha256:dirty999".to_string());
+        let mut proof = build_inconclusive_proof(
+            "single_adjacent_task_swap",
+            "Swapping :gen and :use changes output hash.".to_string(),
+            None,
+            Some(":gen :use".to_string()),
+            None,
+            6,
+        );
+        proof.verdict = ProofVerdict::ProvenBuildCausal;
+        proof.minimal_diff_size = 1;
+        proof.necessity_proven = true;
+        proof.sufficiency_proven = true;
+        proof.build_evidence = Some(BuildCausalEvidence {
+            gradle_args: Vec::new(),
+            project_dir: project_dir.to_string(),
+            tasks: vec![":gen".to_string(), ":use".to_string()],
+            pass_order: vec![":gen".to_string(), ":use".to_string()],
+            fail_order: vec![":use".to_string(), ":gen".to_string()],
+            swapped_pair: (":gen".to_string(), ":use".to_string()),
+            pass_output_hashes: pass_hashes,
+            fail_output_hashes: fail_hashes,
+            ..Default::default()
+        });
+        proof
+    }
+
+    #[test]
+    fn verify_build_causal_never_returns_fixed_when_expected_outputs_missing() {
+        let proof = make_build_causal_proof_with_outputs("/tmp/proj", "build/libs/app.jar");
+
+        // Both orders pass, but both report "missing" for the tracked output -> INCONCLUSIVE, never FIXED.
+        let mut both_missing = |_order: &[String]| -> Result<TaskOrderEval> {
+            let mut hashes = BTreeMap::new();
+            hashes.insert("build/libs/app.jar".to_string(), "missing".to_string());
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: hashes,
+                excerpt: String::new(),
+            })
+        };
+        let res = verify_proof(None, None, &proof, Some(&mut both_missing)).unwrap();
+        assert_eq!(res.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(res.cause_kind, "verification_missing_outputs");
+        assert!(
+            res.explanation.contains("build/libs/app.jar"),
+            "expected missing file name in explanation: {}",
+            res.explanation
+        );
+
+        // Re-verifying the INCONCLUSIVE(verification_missing_outputs) proof once outputs are present -> FIXED.
+        let mut now_present = |_order: &[String]| -> Result<TaskOrderEval> {
+            let mut hashes = BTreeMap::new();
+            hashes.insert("build/libs/app.jar".to_string(), "sha256:fixed123".to_string());
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: hashes,
+                excerpt: String::new(),
+            })
+        };
+        let rechecked = verify_proof(None, None, &res, Some(&mut now_present)).unwrap();
+        assert_eq!(rechecked.verdict, ProofVerdict::Fixed);
+        assert_eq!(rechecked.cause_kind, "fixed");
+
+        // Omitting the tracked output key altogether also yields INCONCLUSIVE, never FIXED.
+        let mut omitted_keys = |_order: &[String]| -> Result<TaskOrderEval> {
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: BTreeMap::new(),
+                excerpt: String::new(),
+            })
+        };
+        let omitted = verify_proof(None, None, &proof, Some(&mut omitted_keys)).unwrap();
+        assert_eq!(omitted.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(omitted.cause_kind, "verification_missing_outputs");
+
+        // If pass_order produces the real artifact while fail_order is missing it -> still PROVEN_BUILD_CAUSAL.
+        let mut fail_only_missing = |order: &[String]| -> Result<TaskOrderEval> {
+            let mut hashes = BTreeMap::new();
+            let val = if order.first().map(String::as_str) == Some(":gen") {
+                "sha256:clean001"
+            } else {
+                "missing"
+            };
+            hashes.insert("build/libs/app.jar".to_string(), val.to_string());
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: hashes,
+                excerpt: String::new(),
+            })
+        };
+        let still_buggy = verify_proof(None, None, &proof, Some(&mut fail_only_missing)).unwrap();
+        assert_eq!(still_buggy.verdict, ProofVerdict::ProvenBuildCausal);
+    }
+
+    #[test]
+    fn verify_build_causal_fixed_on_matching_hashes_and_proven_on_divergence() {
+        let proof = make_build_causal_proof_with_outputs("/tmp/proj", "build/libs/app.jar");
+
+        let mut same_hashes = |_order: &[String]| -> Result<TaskOrderEval> {
+            let mut hashes = BTreeMap::new();
+            hashes.insert("build/libs/app.jar".to_string(), "sha256:fixed999".to_string());
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: hashes,
+                excerpt: String::new(),
+            })
+        };
+        let fixed = verify_proof(None, None, &proof, Some(&mut same_hashes)).unwrap();
+        assert_eq!(fixed.verdict, ProofVerdict::Fixed);
+        assert_eq!(fixed.cause_kind, "fixed");
+
+        let mut diverging_hashes = |order: &[String]| -> Result<TaskOrderEval> {
+            let mut hashes = BTreeMap::new();
+            let val = if order.first().map(String::as_str) == Some(":gen") {
+                "sha256:clean001"
+            } else {
+                "sha256:dirty999"
+            };
+            hashes.insert("build/libs/app.jar".to_string(), val.to_string());
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: hashes,
+                excerpt: String::new(),
+            })
+        };
+        let still_causal = verify_proof(None, None, &proof, Some(&mut diverging_hashes)).unwrap();
+        assert_eq!(still_causal.verdict, ProofVerdict::ProvenBuildCausal);
+    }
+
+    #[test]
+    fn verify_build_deterministic_returns_inconclusive_when_expected_outputs_missing() {
+        let mut fail_hashes = BTreeMap::new();
+        fail_hashes.insert("build/libs/app.jar".to_string(), "missing".to_string());
+        let mut proof = build_inconclusive_proof(
+            "deterministic_build_failure",
+            "Build failed deterministically.".to_string(),
+            None,
+            Some(":compile :jar".to_string()),
+            None,
+            2,
+        );
+        proof.verdict = ProofVerdict::ProvenDeterministic;
+        proof.necessity_proven = true;
+        proof.sufficiency_proven = true;
+        proof.build_evidence = Some(BuildCausalEvidence {
+            project_dir: "/tmp/proj".to_string(),
+            tasks: vec![":compile".to_string(), ":jar".to_string()],
+            pass_order: Vec::new(),
+            fail_order: vec![":compile".to_string(), ":jar".to_string()],
+            fail_output_hashes: fail_hashes,
+            ..Default::default()
+        });
+
+        let mut pass_but_missing = |_order: &[String]| -> Result<TaskOrderEval> {
+            let mut hashes = BTreeMap::new();
+            hashes.insert("build/libs/app.jar".to_string(), "missing".to_string());
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: hashes,
+                excerpt: String::new(),
+            })
+        };
+        let missing_res = verify_proof(None, None, &proof, Some(&mut pass_but_missing)).unwrap();
+        assert_eq!(missing_res.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(missing_res.cause_kind, "verification_missing_outputs");
+        assert!(missing_res.explanation.contains("build/libs/app.jar"));
+
+        let mut pass_with_output = |_order: &[String]| -> Result<TaskOrderEval> {
+            let mut hashes = BTreeMap::new();
+            hashes.insert("build/libs/app.jar".to_string(), "sha256:built123".to_string());
+            Ok(TaskOrderEval {
+                passed: true,
+                output_hashes: hashes,
+                excerpt: String::new(),
+            })
+        };
+        let fixed_res = verify_proof(None, None, &proof, Some(&mut pass_with_output)).unwrap();
+        assert_eq!(fixed_res.verdict, ProofVerdict::Fixed);
+        assert_eq!(fixed_res.cause_kind, "fixed");
+    }
+
+    #[test]
+    fn prove_build_causation_rejects_missing_expected_outputs_on_confirmation() {
+        let passing = vec![":gen".to_string(), ":use".to_string()];
+        let failing = vec![":use".to_string(), ":gen".to_string()];
+        let cfg = ProveBuildConfig {
+            project_dir: "/tmp/proj".to_string(),
+            tasks: passing.clone(),
+            output_files: vec!["build/libs/app.jar".to_string()],
+            ..Default::default()
+        };
+
+        // Discovery sees clean vs dirty, while confirmation sees "missing" on both orders.
+        let proof = prove_build_causation_with_eval_and_verify(
+            &passing,
+            &failing,
+            &cfg,
+            |order| {
+                let mut hashes = BTreeMap::new();
+                let val = if order.first().map(String::as_str) == Some(":gen") {
+                    "sha256:clean001"
+                } else {
+                    "sha256:dirty999"
+                };
+                hashes.insert("build/libs/app.jar".to_string(), val.to_string());
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: hashes,
+                    excerpt: String::new(),
+                })
+            },
+            |_order| {
+                let mut hashes = BTreeMap::new();
+                hashes.insert("build/libs/app.jar".to_string(), "missing".to_string());
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: hashes,
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(proof.cause_kind, "missing_expected_outputs");
+        assert!(proof.explanation.contains("build/libs/app.jar"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_build_causal_default_eval_cleans_subprojects_and_disables_cc() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let gradlew = proj.join("gradlew");
+        let args_log = proj.join("verify-args.log");
+
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        fs::create_dir_all(proj.join("build")).unwrap();
+        fs::write(proj.join("build/stale.txt"), "root-stale").unwrap();
+        fs::create_dir_all(proj.join("buildSrc/build")).unwrap();
+        fs::write(proj.join("buildSrc/build/stale.jar"), "buildsrc-stale").unwrap();
+        fs::create_dir_all(proj.join("sub-a/build")).unwrap();
+        fs::write(proj.join("sub-a/build/stale.txt"), "sub-a-stale").unwrap();
+
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> verify-args.log
+for stale in build/stale.txt buildSrc/build/stale.jar sub-a/build/stale.txt sub-a/build/out.txt; do
+  if [ -e "$stale" ]; then
+    echo "stale output not cleaned before verify run: $stale" >&2
+    exit 1
+  fi
+done
+order=""
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrder=*) order="${arg#-Prewind.taskOrder=}" ;;
+  esac
+done
+mkdir -p build/reports/rewind sub-a/build
+printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
+printf 'deterministic-fixed-output' > sub-a/build/out.txt
+exit 0
+"#;
+        fs::write(&gradlew, script).unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let mut proof = make_build_causal_proof_with_outputs(
+            &proj.to_string_lossy(),
+            "sub-a/build/out.txt",
+        );
+        proof.build_evidence.as_mut().unwrap().gradle_args =
+            vec!["--configuration-cache".to_string()];
+
+        let verified = verify_proof(None, None, &proof, None).unwrap();
+        assert_eq!(verified.verdict, ProofVerdict::Fixed);
+        assert_eq!(verified.cause_kind, "fixed");
+
+        let logged = fs::read_to_string(&args_log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "expected pass_order and fail_order runs: {logged}");
+        for line in lines {
+            assert!(
+                line.contains("--no-configuration-cache"),
+                "expected --no-configuration-cache in verify run: {line}"
+            );
+            assert!(
+                !line.split_whitespace().any(|t| t == "--configuration-cache"),
+                "verify run must not keep --configuration-cache: {line}"
+            );
+        }
     }
 }

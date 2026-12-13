@@ -3,7 +3,10 @@ use std::borrow::Cow;
 
 pub const CLASSFILE_MAGIC: u32 = 0xCAFE_BABE;
 pub const MIN_MAJOR_VERSION: u16 = 45;
-pub const MAX_MAJOR_VERSION: u16 = 69;
+/// Latest JDK classfile major version verified against the parser (Java 27 = 71).
+/// `parse_class` tolerates any `major_version >= MIN_MAJOR_VERSION` so Java 26+ classfiles
+/// continue to parse without requiring a constant bump on every JDK release.
+pub const MAX_MAJOR_VERSION: u16 = 71;
 
 pub const ACC_PUBLIC: u16 = 0x0001;
 pub const ACC_PRIVATE: u16 = 0x0002;
@@ -390,6 +393,13 @@ pub struct MethodView<'a> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordComponentView<'a> {
+    pub name: Cow<'a, str>,
+    pub descriptor: Cow<'a, str>,
+    pub annotations: Vec<AnnotationInfo>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClassView<'a> {
     pub minor_version: u16,
     pub major_version: u16,
@@ -403,6 +413,10 @@ pub struct ClassView<'a> {
     pub source_file: Option<Cow<'a, str>>,
     pub bootstrap_methods: Vec<BootstrapMethod>,
     pub annotations: Vec<AnnotationInfo>,
+    pub nest_host: Option<Cow<'a, str>>,
+    pub nest_members: Vec<Cow<'a, str>>,
+    pub record_components: Vec<RecordComponentView<'a>>,
+    pub permitted_subclasses: Vec<Cow<'a, str>>,
 }
 
 impl<'a> ClassView<'a> {
@@ -854,9 +868,9 @@ pub fn parse_class<'a>(bytes: &'a [u8]) -> Result<ClassView<'a>> {
 
     let minor_version = reader.read_u16()?;
     let major_version = reader.read_u16()?;
-    if !(MIN_MAJOR_VERSION..=MAX_MAJOR_VERSION).contains(&major_version) {
+    if major_version < MIN_MAJOR_VERSION {
         bail!(
-            "unsupported classfile major version {major_version} (supported {MIN_MAJOR_VERSION}..={MAX_MAJOR_VERSION})"
+            "unsupported classfile major version {major_version} (minimum supported {MIN_MAJOR_VERSION})"
         );
     }
 
@@ -970,6 +984,10 @@ pub fn parse_class<'a>(bytes: &'a [u8]) -> Result<ClassView<'a>> {
     let mut source_file = None;
     let mut bootstrap_methods = Vec::new();
     let mut annotations = Vec::new();
+    let mut nest_host = None;
+    let mut nest_members = Vec::new();
+    let mut record_components = Vec::new();
+    let mut permitted_subclasses = Vec::new();
     for _ in 0..class_attrs_count {
         let attr_name_idx = reader.read_u16()?;
         let attr_len = reader.read_u32()? as usize;
@@ -1004,6 +1022,62 @@ pub fn parse_class<'a>(bytes: &'a [u8]) -> Result<ClassView<'a>> {
             "RuntimeInvisibleAnnotations" => {
                 annotations.extend(parse_annotations_attr(payload, &cp, false)?);
             }
+            "NestHost" => {
+                let mut sub = Reader::new(payload);
+                let host_idx = sub.read_u16()?;
+                nest_host = Some(cp.class_name(host_idx)?);
+            }
+            "NestMembers" => {
+                let mut sub = Reader::new(payload);
+                let count = sub.read_u16()? as usize;
+                nest_members.reserve(count);
+                for _ in 0..count {
+                    let cls_idx = sub.read_u16()?;
+                    nest_members.push(cp.class_name(cls_idx)?);
+                }
+            }
+            "PermittedSubclasses" => {
+                let mut sub = Reader::new(payload);
+                let count = sub.read_u16()? as usize;
+                permitted_subclasses.reserve(count);
+                for _ in 0..count {
+                    let cls_idx = sub.read_u16()?;
+                    permitted_subclasses.push(cp.class_name(cls_idx)?);
+                }
+            }
+            "Record" => {
+                let mut sub = Reader::new(payload);
+                let components_count = sub.read_u16()? as usize;
+                record_components.reserve(components_count);
+                for _ in 0..components_count {
+                    let name_idx = sub.read_u16()?;
+                    let desc_idx = sub.read_u16()?;
+                    let attrs_count = sub.read_u16()?;
+                    let mut comp_annotations = Vec::new();
+                    for _ in 0..attrs_count {
+                        let c_attr_name_idx = sub.read_u16()?;
+                        let c_attr_len = sub.read_u32()? as usize;
+                        let c_payload = sub.read_slice(c_attr_len)?;
+                        let c_attr_name = cp.utf8(c_attr_name_idx)?;
+                        match c_attr_name.as_ref() {
+                            "RuntimeVisibleAnnotations" => {
+                                comp_annotations
+                                    .extend(parse_annotations_attr(c_payload, &cp, true)?);
+                            }
+                            "RuntimeInvisibleAnnotations" => {
+                                comp_annotations
+                                    .extend(parse_annotations_attr(c_payload, &cp, false)?);
+                            }
+                            _ => {}
+                        }
+                    }
+                    record_components.push(RecordComponentView {
+                        name: cp.utf8(name_idx)?,
+                        descriptor: cp.utf8(desc_idx)?,
+                        annotations: comp_annotations,
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -1021,6 +1095,10 @@ pub fn parse_class<'a>(bytes: &'a [u8]) -> Result<ClassView<'a>> {
         source_file,
         bootstrap_methods,
         annotations,
+        nest_host,
+        nest_members,
+        record_components,
+        permitted_subclasses,
     })
 }
 
@@ -1708,6 +1786,12 @@ pub(crate) mod test_builder {
         declared_exceptions: Vec<String>,
     }
 
+    struct BuiltRecordComponent {
+        name: String,
+        descriptor: String,
+        annotations: Vec<AnnotationInfo>,
+    }
+
     pub struct ClassBuilder {
         minor_version: u16,
         major_version: u16,
@@ -1723,6 +1807,10 @@ pub(crate) mod test_builder {
         bootstrap_methods: Vec<BootstrapMethod>,
         source_file: Option<String>,
         annotations: Vec<AnnotationInfo>,
+        nest_host: Option<String>,
+        nest_members: Vec<String>,
+        record_components: Vec<BuiltRecordComponent>,
+        permitted_subclasses: Vec<String>,
     }
 
     impl ClassBuilder {
@@ -1742,6 +1830,10 @@ pub(crate) mod test_builder {
                 bootstrap_methods: Vec::new(),
                 source_file: None,
                 annotations: Vec::new(),
+                nest_host: None,
+                nest_members: Vec::new(),
+                record_components: Vec::new(),
+                permitted_subclasses: Vec::new(),
             }
         }
 
@@ -1773,6 +1865,35 @@ pub(crate) mod test_builder {
 
         pub fn add_class_annotation(&mut self, ann: AnnotationInfo) -> &mut Self {
             self.annotations.push(ann);
+            self
+        }
+
+        pub fn set_nest_host(&mut self, host: &str) -> &mut Self {
+            self.nest_host = Some(host.to_string());
+            self
+        }
+
+        pub fn add_nest_member(&mut self, member: &str) -> &mut Self {
+            self.nest_members.push(member.to_string());
+            self
+        }
+
+        pub fn add_record_component(
+            &mut self,
+            name: &str,
+            descriptor: &str,
+            annotations: Vec<AnnotationInfo>,
+        ) -> &mut Self {
+            self.record_components.push(BuiltRecordComponent {
+                name: name.to_string(),
+                descriptor: descriptor.to_string(),
+                annotations,
+            });
+            self
+        }
+
+        pub fn add_permitted_subclass(&mut self, subclass: &str) -> &mut Self {
+            self.permitted_subclasses.push(subclass.to_string());
             self
         }
 
@@ -2027,8 +2148,25 @@ pub(crate) mod test_builder {
             let attr_bootstrap_methods = self.add_utf8("BootstrapMethods");
             let attr_rva = self.add_utf8("RuntimeVisibleAnnotations");
             let attr_riva = self.add_utf8("RuntimeInvisibleAnnotations");
+            let attr_nest_host = self.add_utf8("NestHost");
+            let attr_nest_members = self.add_utf8("NestMembers");
+            let attr_record = self.add_utf8("Record");
+            let attr_permitted_subclasses = self.add_utf8("PermittedSubclasses");
 
             let source_file_idx = self.source_file.clone().map(|s| self.add_utf8(&s));
+            let nest_host_idx = self.nest_host.clone().map(|s| self.add_class(&s));
+            let nest_member_indices: Vec<u16> = self
+                .nest_members
+                .clone()
+                .iter()
+                .map(|m| self.add_class(m))
+                .collect();
+            let permitted_subclass_indices: Vec<u16> = self
+                .permitted_subclasses
+                .clone()
+                .iter()
+                .map(|s| self.add_class(s))
+                .collect();
 
             // Pre-build fields section (which may add annotation UTF-8s to CP).
             let mut fields_buf = Vec::new();
@@ -2183,6 +2321,41 @@ pub(crate) mod test_builder {
             let (cls_vis, cls_invis) = self.encode_annotations(&anns);
             self.annotations = anns;
 
+            let rec_comps = std::mem::take(&mut self.record_components);
+            let rec_payload = if rec_comps.is_empty() {
+                None
+            } else {
+                let mut payload = Vec::new();
+                push_u16(&mut payload, rec_comps.len() as u16);
+                for comp in &rec_comps {
+                    let name_idx = self.add_utf8(&comp.name);
+                    let desc_idx = self.add_utf8(&comp.descriptor);
+                    let (vis, invis) = self.encode_annotations(&comp.annotations);
+                    let mut c_attr_count = 0u16;
+                    if vis.is_some() {
+                        c_attr_count += 1;
+                    }
+                    if invis.is_some() {
+                        c_attr_count += 1;
+                    }
+                    push_u16(&mut payload, name_idx);
+                    push_u16(&mut payload, desc_idx);
+                    push_u16(&mut payload, c_attr_count);
+                    if let Some(a_bytes) = vis {
+                        push_u16(&mut payload, attr_rva);
+                        push_u32(&mut payload, a_bytes.len() as u32);
+                        payload.extend_from_slice(&a_bytes);
+                    }
+                    if let Some(a_bytes) = invis {
+                        push_u16(&mut payload, attr_riva);
+                        push_u32(&mut payload, a_bytes.len() as u32);
+                        payload.extend_from_slice(&a_bytes);
+                    }
+                }
+                Some(payload)
+            };
+            self.record_components = rec_comps;
+
             let mut cls_attrs_buf = Vec::new();
             let mut cls_attr_count = 0u16;
             if source_file_idx.is_some() {
@@ -2195,6 +2368,18 @@ pub(crate) mod test_builder {
                 cls_attr_count += 1;
             }
             if cls_invis.is_some() {
+                cls_attr_count += 1;
+            }
+            if nest_host_idx.is_some() {
+                cls_attr_count += 1;
+            }
+            if !nest_member_indices.is_empty() {
+                cls_attr_count += 1;
+            }
+            if rec_payload.is_some() {
+                cls_attr_count += 1;
+            }
+            if !permitted_subclass_indices.is_empty() {
                 cls_attr_count += 1;
             }
             push_u16(&mut cls_attrs_buf, cls_attr_count);
@@ -2227,6 +2412,35 @@ pub(crate) mod test_builder {
                 push_u16(&mut cls_attrs_buf, attr_riva);
                 push_u32(&mut cls_attrs_buf, payload.len() as u32);
                 cls_attrs_buf.extend_from_slice(&payload);
+            }
+            if let Some(nh_idx) = nest_host_idx {
+                push_u16(&mut cls_attrs_buf, attr_nest_host);
+                push_u32(&mut cls_attrs_buf, 2);
+                push_u16(&mut cls_attrs_buf, nh_idx);
+            }
+            if !nest_member_indices.is_empty() {
+                push_u16(&mut cls_attrs_buf, attr_nest_members);
+                push_u32(&mut cls_attrs_buf, (2 + nest_member_indices.len() * 2) as u32);
+                push_u16(&mut cls_attrs_buf, nest_member_indices.len() as u16);
+                for idx in nest_member_indices {
+                    push_u16(&mut cls_attrs_buf, idx);
+                }
+            }
+            if let Some(payload) = rec_payload {
+                push_u16(&mut cls_attrs_buf, attr_record);
+                push_u32(&mut cls_attrs_buf, payload.len() as u32);
+                cls_attrs_buf.extend_from_slice(&payload);
+            }
+            if !permitted_subclass_indices.is_empty() {
+                push_u16(&mut cls_attrs_buf, attr_permitted_subclasses);
+                push_u32(
+                    &mut cls_attrs_buf,
+                    (2 + permitted_subclass_indices.len() * 2) as u32,
+                );
+                push_u16(&mut cls_attrs_buf, permitted_subclass_indices.len() as u16);
+                for idx in permitted_subclass_indices {
+                    push_u16(&mut cls_attrs_buf, idx);
+                }
             }
 
             // Emit final classfile bytes.
@@ -2669,10 +2883,97 @@ mod tests {
         assert!(parse_class(&bad_magic).is_err());
 
         bad_magic[0..4].copy_from_slice(&CLASSFILE_MAGIC.to_be_bytes());
-        bad_magic[6..8].copy_from_slice(&70u16.to_be_bytes());
-        assert!(parse_class(&bad_magic).is_err());
-
         bad_magic[6..8].copy_from_slice(&44u16.to_be_bytes());
         assert!(parse_class(&bad_magic).is_err());
+
+        let mut old_builder = ClassBuilder::new("com/example/Old");
+        old_builder.version(44, 0);
+        let err = parse_class(&old_builder.build()).unwrap_err().to_string();
+        assert!(err.contains("major version"), "{err}");
+    }
+
+    #[test]
+    fn tolerates_java_26_plus_major_versions() {
+        for major in [70u16, 71u16, 72u16, 80u16] {
+            let mut b = ClassBuilder::new("com/example/FutureJdk");
+            b.version(major, 0);
+            let bytes = b.build();
+            let cv = parse_class(&bytes).expect("Java 26+ classfile should parse");
+            assert_eq!(cv.major_version, major);
+            assert_eq!(cv.this_class, "com/example/FutureJdk");
+        }
+    }
+
+    #[test]
+    fn parses_nest_record_and_permitted_subclasses_attributes() {
+        let mut outer = ClassBuilder::new("com/example/Outer");
+        outer
+            .version(70, 0)
+            .add_nest_member("com/example/Outer$Inner")
+            .add_nest_member("com/example/Outer$Helper")
+            .add_permitted_subclass("com/example/Outer$Inner")
+            .add_permitted_subclass("com/example/Outer$Leaf");
+        let outer_bytes = outer.build();
+        let outer_cv = parse_class(&outer_bytes).unwrap();
+        assert_eq!(outer_cv.nest_host, None);
+        assert_eq!(
+            outer_cv.nest_members,
+            vec![
+                Cow::Borrowed("com/example/Outer$Inner"),
+                Cow::Borrowed("com/example/Outer$Helper"),
+            ]
+        );
+        assert_eq!(
+            outer_cv.permitted_subclasses,
+            vec![
+                Cow::Borrowed("com/example/Outer$Inner"),
+                Cow::Borrowed("com/example/Outer$Leaf"),
+            ]
+        );
+
+        let mut rec = ClassBuilder::new("com/example/Point");
+        rec.version(71, 0)
+            .super_class(Some("java/lang/Record"))
+            .set_nest_host("com/example/Outer")
+            .add_record_component(
+                "x",
+                "I",
+                vec![AnnotationInfo {
+                    descriptor: "Lcom/example/NonNull;".to_string(),
+                    visible: true,
+                    elements: vec![],
+                }],
+            )
+            .add_record_component(
+                "label",
+                "Ljava/lang/String;",
+                vec![AnnotationInfo {
+                    descriptor: "Lcom/example/InternalTag;".to_string(),
+                    visible: false,
+                    elements: vec![("note".to_string(), "ok".to_string())],
+                }],
+            );
+        let rec_bytes = rec.build();
+        let rec_cv = parse_class(&rec_bytes).unwrap();
+        assert_eq!(rec_cv.nest_host.as_deref(), Some("com/example/Outer"));
+        assert!(rec_cv.nest_members.is_empty());
+        assert!(rec_cv.permitted_subclasses.is_empty());
+        assert_eq!(rec_cv.record_components.len(), 2);
+        assert_eq!(rec_cv.record_components[0].name, "x");
+        assert_eq!(rec_cv.record_components[0].descriptor, "I");
+        assert_eq!(rec_cv.record_components[0].annotations.len(), 1);
+        assert!(rec_cv.record_components[0].annotations[0].visible);
+        assert_eq!(
+            rec_cv.record_components[0].annotations[0].descriptor,
+            "Lcom/example/NonNull;"
+        );
+        assert_eq!(rec_cv.record_components[1].name, "label");
+        assert_eq!(rec_cv.record_components[1].descriptor, "Ljava/lang/String;");
+        assert_eq!(rec_cv.record_components[1].annotations.len(), 1);
+        assert!(!rec_cv.record_components[1].annotations[0].visible);
+        assert_eq!(
+            rec_cv.record_components[1].annotations[0].elements,
+            vec![("note".to_string(), "ok".to_string())]
+        );
     }
 }

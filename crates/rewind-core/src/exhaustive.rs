@@ -98,18 +98,29 @@ fn is_non_preemptive_switch_source(kind: EventKind) -> bool {
     )
 }
 
-/// Count non-exit/non-blocking context switches across threads.
-///
-/// Inspects consecutive thread-execution `events` (ignoring `RunStart`, `RunEnd`, and
-/// empty-`tid` meta events) and counts transitions where `tid` changes and the previous
-/// event is not `ThreadEnd`, `SyncBlock`, `Sleep`, `Timeout`, or a fairness-quota demotion
-/// (`>= SCHEDULER_FAIRNESS_QUOTA` consecutive steps by the same thread). Falls back to
-/// `schedule` steps when fewer than two thread-execution events are available.
-pub fn count_preemptions(events: &[CanonicalEvent], schedule: Option<&Schedule>) -> u32 {
+fn combine_preemption_steps(trace_steps: &[u64], injected_steps: &[u64]) -> u32 {
+    let mut injected_unique: BTreeSet<u64> = injected_steps.iter().copied().collect();
+    let mut total = injected_unique.len() as u32;
+    for &step in trace_steps {
+        if !injected_unique.remove(&step) {
+            total = total.saturating_add(1);
+        }
+    }
+    total
+}
+
+/// Count total preemptions in a trace, combining search-injected preemption steps with
+/// any unforced preemptive thread switches observed in `events` (or `schedule` fallback)
+/// without double-counting an injected switch that also appears in the trace.
+pub fn count_total_preemptions_with_injected(
+    events: &[CanonicalEvent],
+    schedule: Option<&Schedule>,
+    injected_steps: &[u64],
+) -> u32 {
     let exec_events: Vec<&CanonicalEvent> = events.iter().filter(|ev| is_exec_event(ev)).collect();
 
     if exec_events.len() >= 2 {
-        let mut count = 0u32;
+        let mut trace_steps = Vec::new();
         let mut consecutive_same_tid = 1usize;
         for w in exec_events.windows(2) {
             let prev = w[0];
@@ -120,45 +131,64 @@ pub fn count_preemptions(events: &[CanonicalEvent], schedule: Option<&Schedule>)
                 if consecutive_same_tid < SCHEDULER_FAIRNESS_QUOTA
                     && !is_non_preemptive_switch_source(prev.kind)
                 {
-                    count = count.saturating_add(1);
+                    trace_steps.push(curr.step);
                 }
                 consecutive_same_tid = 1;
             }
         }
-        return count;
+        return combine_preemption_steps(&trace_steps, injected_steps);
     }
 
     if let Some(sched) = schedule {
         if sched.steps.len() >= 2 {
-            let mut count = 0u32;
+            let mut sched_steps = Vec::new();
             let mut consecutive_same_tid = 1usize;
-            for w in sched.steps.windows(2) {
+            for (idx, w) in sched.steps.windows(2).enumerate() {
                 if w[0].thread_id == w[1].thread_id {
                     consecutive_same_tid += 1;
                 } else {
                     if consecutive_same_tid < SCHEDULER_FAIRNESS_QUOTA
                         && w[0].kind != DecisionKind::ThreadExit
                     {
-                        count = count.saturating_add(1);
+                        sched_steps.push((idx + 2) as u64);
                     }
                     consecutive_same_tid = 1;
                 }
             }
-            return count;
+            return combine_preemption_steps(&sched_steps, injected_steps);
         }
     }
 
-    0
+    injected_steps
+        .iter()
+        .copied()
+        .collect::<BTreeSet<u64>>()
+        .len() as u32
 }
 
-fn count_preemptions_up_to(events: &[CanonicalEvent], max_step: u64) -> u32 {
-    let mut prev: Option<&CanonicalEvent> = None;
-    let mut consecutive_same_tid = 0usize;
-    let mut count = 0u32;
-    for ev in events
+/// Count non-exit/non-blocking context switches across threads.
+///
+/// Inspects consecutive thread-execution `events` (ignoring `RunStart`, `RunEnd`, and
+/// empty-`tid` meta events) and counts transitions where `tid` changes and the previous
+/// event is not `ThreadEnd`, `SyncBlock`, `Sleep`, `Timeout`, or a fairness-quota demotion
+/// (`>= SCHEDULER_FAIRNESS_QUOTA` consecutive steps by the same thread). Falls back to
+/// `schedule` steps when fewer than two thread-execution events are available.
+pub fn count_preemptions(events: &[CanonicalEvent], schedule: Option<&Schedule>) -> u32 {
+    count_total_preemptions_with_injected(events, schedule, &[])
+}
+
+fn preemptive_switch_steps_up_to(events: &[CanonicalEvent], max_step: u64) -> Vec<u64> {
+    let mut filtered: Vec<&CanonicalEvent> = events
         .iter()
         .filter(|ev| ev.step <= max_step && is_exec_event(ev))
-    {
+        .collect();
+    if !filtered.windows(2).all(|w| w[0].step <= w[1].step) {
+        filtered.sort_by_key(|ev| ev.step);
+    }
+    let mut prev: Option<&CanonicalEvent> = None;
+    let mut consecutive_same_tid = 0usize;
+    let mut steps = Vec::new();
+    for ev in filtered {
         match prev {
             None => {
                 prev = Some(ev);
@@ -171,7 +201,7 @@ fn count_preemptions_up_to(events: &[CanonicalEvent], max_step: u64) -> u32 {
                     if consecutive_same_tid < SCHEDULER_FAIRNESS_QUOTA
                         && !is_non_preemptive_switch_source(p.kind)
                     {
-                        count = count.saturating_add(1);
+                        steps.push(ev.step);
                     }
                     consecutive_same_tid = 1;
                 }
@@ -179,7 +209,11 @@ fn count_preemptions_up_to(events: &[CanonicalEvent], max_step: u64) -> u32 {
             }
         }
     }
-    count
+    steps
+}
+
+fn count_preemptions_up_to(events: &[CanonicalEvent], max_step: u64) -> u32 {
+    preemptive_switch_steps_up_to(events, max_step).len() as u32
 }
 
 fn hash_canonical_event(hasher: &mut Sha256, ev: &CanonicalEvent) {
@@ -377,6 +411,71 @@ impl<'a> TidPresence<'a> {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum TidPresenceOwned {
+    #[default]
+    None,
+    One(String),
+    Multiple,
+}
+
+impl TidPresenceOwned {
+    fn record(&mut self, tid: &str) {
+        match self {
+            Self::None => *self = Self::One(tid.to_string()),
+            Self::One(existing) if existing == tid => {}
+            Self::One(_) | Self::Multiple => *self = Self::Multiple,
+        }
+    }
+
+    fn has_other_tid(&self, tid: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(existing) => existing != tid,
+            Self::Multiple => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct OwnedResAccessSummary {
+    any_access: TidPresenceOwned,
+    write_or_sync: TidPresenceOwned,
+    read: TidPresenceOwned,
+}
+
+/// Cross-trace summary of resource accesses observed across all explored schedules.
+///
+/// Tracks per-resource thread presence (`any_access`, `write_or_sync`, `read`) across
+/// every trace observed during BFS exploration so DPOR never prunes a step as
+/// thread-local once any explored trace reveals cross-thread sharing on that resource.
+#[derive(Clone, Debug, Default)]
+struct GlobalSharedMemory {
+    res_summary: HashMap<String, OwnedResAccessSummary>,
+}
+
+impl GlobalSharedMemory {
+    fn record_events(&mut self, events: &[CanonicalEvent]) {
+        for ev in events {
+            if matches!(ev.kind, EventKind::RunStart | EventKind::RunEnd) || ev.res.is_empty() {
+                continue;
+            }
+            let tid = ev.tid.as_str();
+            let summary = self.res_summary.entry(ev.res.clone()).or_default();
+            summary.any_access.record(tid);
+            if ev.kind == EventKind::MemWrite || is_sync_kind(ev.kind) {
+                summary.write_or_sync.record(tid);
+            } else if ev.kind == EventKind::MemRead {
+                summary.read.record(tid);
+            }
+        }
+    }
+
+    fn summary(&self, res: &str) -> Option<&OwnedResAccessSummary> {
+        self.res_summary.get(res)
+    }
+}
+
 #[derive(Default)]
 struct ResAccessSummary<'a> {
     any_access: TidPresence<'a>,
@@ -391,10 +490,27 @@ struct IndependenceIndex<'a> {
     max_tc_top2: Option<(u64, &'a str)>,
     max_write_step_by_tid_res: HashMap<(&'a str, &'a str), u64>,
     res_summary: HashMap<&'a str, ResAccessSummary<'a>>,
+    global_shared: Option<&'a GlobalSharedMemory>,
+    merged_shared: GlobalSharedMemory,
 }
 
 impl<'a> IndependenceIndex<'a> {
+    #[cfg(test)]
     fn new(parent_events: &'a [CanonicalEvent]) -> Self {
+        Self::new_inner(parent_events, None)
+    }
+
+    fn new_with_global(
+        parent_events: &'a [CanonicalEvent],
+        global_shared: &'a GlobalSharedMemory,
+    ) -> Self {
+        Self::new_inner(parent_events, Some(global_shared))
+    }
+
+    fn new_inner(
+        parent_events: &'a [CanonicalEvent],
+        global_shared: Option<&'a GlobalSharedMemory>,
+    ) -> Self {
         let mut events_by_step: HashMap<u64, Vec<&'a CanonicalEvent>> = HashMap::new();
         let mut unknown_res_tids = TidPresence::None;
         let mut max_tc_by_tid: HashMap<&'a str, u64> = HashMap::new();
@@ -471,7 +587,14 @@ impl<'a> IndependenceIndex<'a> {
             max_tc_top2,
             max_write_step_by_tid_res,
             res_summary,
+            global_shared,
+            merged_shared: GlobalSharedMemory::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn merge_trace_events(&mut self, events: &[CanonicalEvent]) {
+        self.merged_shared.record_events(events);
     }
 
     fn has_other_thread_create_after(&self, tid: &str, step: u64) -> bool {
@@ -503,6 +626,12 @@ impl<'a> IndependenceIndex<'a> {
             if self.has_other_thread_create_after(&ev.tid, ev.step) {
                 return false;
             }
+            let same_thread_writes_res = ev.kind == EventKind::MemRead
+                && self
+                    .max_write_step_by_tid_res
+                    .get(&(ev.tid.as_str(), ev.res.as_str()))
+                    .is_some_and(|&s| s > ev.step);
+
             if let Some(summary) = self.res_summary.get(ev.res.as_str()) {
                 match ev.kind {
                     EventKind::MemWrite => {
@@ -511,10 +640,6 @@ impl<'a> IndependenceIndex<'a> {
                         }
                     }
                     EventKind::MemRead => {
-                        let same_thread_writes_res = self
-                            .max_write_step_by_tid_res
-                            .get(&(ev.tid.as_str(), ev.res.as_str()))
-                            .is_some_and(|&s| s > ev.step);
                         if summary.write_or_sync.has_other_tid(&ev.tid)
                             || (same_thread_writes_res && summary.read.has_other_tid(&ev.tid))
                         {
@@ -522,6 +647,29 @@ impl<'a> IndependenceIndex<'a> {
                         }
                     }
                     _ => return false,
+                }
+            }
+
+            for shared in [self.global_shared, Some(&self.merged_shared)]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(summary) = shared.summary(ev.res.as_str()) {
+                    match ev.kind {
+                        EventKind::MemWrite => {
+                            if summary.any_access.has_other_tid(&ev.tid) {
+                                return false;
+                            }
+                        }
+                        EventKind::MemRead => {
+                            if summary.write_or_sync.has_other_tid(&ev.tid)
+                                || (same_thread_writes_res && summary.read.has_other_tid(&ev.tid))
+                            {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
                 }
             }
         }
@@ -538,7 +686,7 @@ struct ParentPrefixScanner<'a> {
     preempt_idx: usize,
     prev_exec: Option<&'a CanonicalEvent>,
     consecutive_same_tid: usize,
-    preemptions: u32,
+    preempt_steps: Vec<u64>,
     next_idx: usize,
     last_pos_idx: usize,
     last_pos_exec: Option<&'a CanonicalEvent>,
@@ -555,7 +703,7 @@ impl<'a> ParentPrefixScanner<'a> {
             preempt_idx: 0,
             prev_exec: None,
             consecutive_same_tid: 0,
-            preemptions: 0,
+            preempt_steps: Vec::new(),
             next_idx: 0,
             last_pos_idx: 0,
             last_pos_exec: None,
@@ -576,10 +724,7 @@ impl<'a> ParentPrefixScanner<'a> {
         hex::encode(self.hasher.clone().finalize())
     }
 
-    fn count_preemptions_up_to(&mut self, fork_step: u64) -> u32 {
-        if !self.monotonic {
-            return count_preemptions_up_to(self.events, fork_step);
-        }
+    fn advance_preemptions_up_to(&mut self, fork_step: u64) {
         while self.preempt_idx < self.events.len()
             && self.events[self.preempt_idx].step <= fork_step
         {
@@ -598,7 +743,7 @@ impl<'a> ParentPrefixScanner<'a> {
                             if self.consecutive_same_tid < SCHEDULER_FAIRNESS_QUOTA
                                 && !is_non_preemptive_switch_source(prev.kind)
                             {
-                                self.preemptions = self.preemptions.saturating_add(1);
+                                self.preempt_steps.push(ev.step);
                             }
                             self.consecutive_same_tid = 1;
                         }
@@ -607,7 +752,27 @@ impl<'a> ParentPrefixScanner<'a> {
                 }
             }
         }
-        self.preemptions
+    }
+
+    fn count_preemptions_up_to(&mut self, fork_step: u64) -> u32 {
+        if !self.monotonic {
+            return count_preemptions_up_to(self.events, fork_step);
+        }
+        self.advance_preemptions_up_to(fork_step);
+        self.preempt_steps.len() as u32
+    }
+
+    fn count_preemptions_with_injected_up_to(
+        &mut self,
+        fork_step: u64,
+        prefix_injected: &[u64],
+    ) -> u32 {
+        if !self.monotonic {
+            let trace_steps = preemptive_switch_steps_up_to(self.events, fork_step);
+            return combine_preemption_steps(&trace_steps, prefix_injected);
+        }
+        self.advance_preemptions_up_to(fork_step);
+        combine_preemption_steps(&self.preempt_steps, prefix_injected)
     }
 
     fn next_tid_after(&mut self, fork_step: u64) -> &'a str {
@@ -692,6 +857,33 @@ pub fn canonical_trace_digest(events: &[CanonicalEvent]) -> String {
         }
     }
     hex::encode(Sha256::digest(digest))
+}
+
+/// Record `key` with remaining preemption budget `rem`.
+///
+/// Returns `true` if `key` is unseen or arrived with strictly higher remaining budget
+/// (`rem > visited_max_rem`), updating the stored maximum and allowing exploration.
+/// Returns `false` if a previous arrival already explored `key` with `visited_max_rem >= rem`.
+fn record_if_higher_budget<K: Ord>(map: &mut BTreeMap<K, u32>, key: K, rem: u32) -> bool {
+    match map.get_mut(&key) {
+        Some(visited_max_rem) if *visited_max_rem >= rem => false,
+        Some(visited_max_rem) => {
+            *visited_max_rem = rem;
+            true
+        }
+        None => {
+            map.insert(key, rem);
+            true
+        }
+    }
+}
+
+/// Record an observed remaining preemption budget `rem` for `key` without ever decreasing
+/// an already-recorded `visited_max_rem`.
+fn record_observed_budget<K: Ord>(map: &mut BTreeMap<K, u32>, key: K, rem: u32) {
+    map.entry(key)
+        .and_modify(|visited_max_rem| *visited_max_rem = (*visited_max_rem).max(rem))
+        .or_insert(rem);
 }
 
 struct ProbeTask {
@@ -793,7 +985,7 @@ pub fn execute_exhaustive_check(
     root_req.no_cache = true;
 
     let root_rec = execute_single_run(store, adapter, &root_req)?;
-    let (root_dir_opt, root_events, _root_sched) = load_run_artifacts(store, &root_rec.run_id);
+    let (root_dir_opt, root_events, root_sched) = load_run_artifacts(store, &root_rec.run_id);
 
     let mut explored = 1usize;
     let mut pruned_equivalent = 0usize;
@@ -801,15 +993,22 @@ pub fn execute_exhaustive_check(
     let mut pruned_preemption_bound = 0usize;
     let mut budget_exhausted = false;
 
+    let mut global_shared = GlobalSharedMemory::default();
+    global_shared.record_events(&root_events);
+
+    let root_used_preemptions =
+        count_total_preemptions_with_injected(&root_events, root_sched.as_ref(), &[]);
+    let root_rem = cfg.max_preemptions.saturating_sub(root_used_preemptions);
+
     let mut records = vec![root_rec.clone()];
-    let mut visited_event_hashes: BTreeSet<String> = BTreeSet::new();
-    visited_event_hashes.insert(root_rec.event_hash.clone());
-    let mut visited_canonical_traces: BTreeSet<String> = BTreeSet::new();
+    let mut visited_event_hashes: BTreeMap<String, u32> = BTreeMap::new();
+    visited_event_hashes.insert(root_rec.event_hash.clone(), root_rem);
+    let mut visited_canonical_traces: BTreeMap<String, u32> = BTreeMap::new();
     if !root_events.is_empty() {
-        visited_canonical_traces.insert(canonical_trace_digest(&root_events));
+        visited_canonical_traces.insert(canonical_trace_digest(&root_events), root_rem);
     }
-    let mut visited_branch_keys: BTreeSet<(String, u64, String)> = BTreeSet::new();
-    let mut probed_prefix_forks: BTreeSet<(String, u64)> = BTreeSet::new();
+    let mut visited_branch_keys: BTreeMap<(String, u64, String), u32> = BTreeMap::new();
+    let mut probed_prefix_forks: BTreeMap<(String, u64), u32> = BTreeMap::new();
     let mut uncovered = BTreeSet::new();
     let mut complete = !root_events.is_empty() && root_dir_opt.is_some();
     let mut coverage_gaps: Vec<String> = Vec::new();
@@ -895,7 +1094,10 @@ pub fn execute_exhaustive_check(
         }
         let mut scanner = ParentPrefixScanner::new(&parent_events);
         let independence = if !recorded {
-            Some(IndependenceIndex::new(&parent_events))
+            Some(IndependenceIndex::new_with_global(
+                &parent_events,
+                &global_shared,
+            ))
         } else {
             None
         };
@@ -912,7 +1114,7 @@ pub fn execute_exhaustive_check(
                 Vec::new()
             };
             let preemptions = if recorded {
-                prefix_injected.len() as u32
+                scanner.count_preemptions_with_injected_up_to(fork_step, &prefix_injected)
             } else {
                 scanner.count_preemptions_up_to(fork_step)
             };
@@ -929,20 +1131,26 @@ pub fn execute_exhaustive_check(
                 continue;
             }
 
-            let parent_next = scanner.next_tid_after(fork_step);
-            let parent_next = crate::prove::parse_tid_str(parent_next)
+            let parent_next_raw = scanner.next_tid_after(fork_step);
+            let parent_next_tid = crate::prove::parse_tid_str(parent_next_raw);
+            let parent_next = parent_next_tid
                 .map(|tid| format!("T{tid}"))
-                .unwrap_or_else(|| parent_next.to_string());
+                .unwrap_or_else(|| parent_next_raw.to_string());
+            let parent_next_preemptive = parent_next_tid
+                .is_some_and(|tid| scanner.is_preemptive_forced_switch(fork_step, tid));
+            let parent_next_rem = cfg
+                .max_preemptions
+                .saturating_sub(preemptions.saturating_add(u32::from(parent_next_preemptive)));
             let key = |tid| (prefix_digest.clone(), fork_step, tid);
-            visited_branch_keys.insert(key(parent_next));
+            record_observed_budget(&mut visited_branch_keys, key(parent_next), parent_next_rem);
             let alternatives_unknown = alternatives.is_empty();
             let mut probes: Vec<(Option<u32>, Vec<u64>)> = Vec::new();
             for tid in alternatives {
+                let is_preemptive = scanner.is_preemptive_forced_switch(fork_step, tid);
+                let next_preemptions = preemptions.saturating_add(u32::from(is_preemptive));
                 let child_injected = if recorded {
                     // A switch away from a still-runnable thread consumes one
                     // preemption. Blocked or finished threads yield for free.
-                    let is_preemptive = scanner.is_preemptive_forced_switch(fork_step, tid);
-                    let next_preemptions = preemptions + u32::from(is_preemptive);
                     if next_preemptions > cfg.max_preemptions {
                         pruned_preemption_bound += 1;
                         continue;
@@ -955,8 +1163,9 @@ pub fn execute_exhaustive_check(
                 } else {
                     Vec::new()
                 };
+                let branch_rem = cfg.max_preemptions.saturating_sub(next_preemptions);
                 let branch = key(format!("T{tid}"));
-                if !visited_branch_keys.insert(branch.clone()) {
+                if !record_if_higher_budget(&mut visited_branch_keys, branch.clone(), branch_rem) {
                     pruned_equivalent += 1;
                     continue;
                 }
@@ -964,7 +1173,12 @@ pub fn execute_exhaustive_check(
                 probes.push((Some(tid), child_injected));
             }
             if !recorded && (alternatives_unknown || !probes.is_empty()) {
-                if !probed_prefix_forks.insert((prefix_digest.clone(), fork_step)) {
+                let prefix_rem = cfg.max_preemptions.saturating_sub(preemptions);
+                if !record_if_higher_budget(
+                    &mut probed_prefix_forks,
+                    (prefix_digest.clone(), fork_step),
+                    prefix_rem,
+                ) {
                     pruned_equivalent += 1;
                     continue;
                 }
@@ -977,8 +1191,8 @@ pub fn execute_exhaustive_check(
                     budget_exhausted = true;
                     break 'choices;
                 }
-                let strategy = PROBE_STRATEGIES[(probe_idx as usize) % PROBE_STRATEGIES.len()];
-                let seed = derive_seed(template_req.seed, fork_step, probe_idx as usize);
+                let strategy = PROBE_STRATEGIES[probe_idx % PROBE_STRATEGIES.len()];
+                let seed = derive_seed(template_req.seed, fork_step, probe_idx);
                 let mut req = template_req.clone();
                 req.mode = RunMode::Fork {
                     parent_run_id: parent_rec.run_id.clone(),
@@ -1003,6 +1217,7 @@ pub fn execute_exhaustive_check(
                 });
             }
         }
+        drop(independence);
 
         if pending_tasks.is_empty() {
             if budget_exhausted {
@@ -1018,6 +1233,15 @@ pub fn execute_exhaustive_check(
         {
             let (child_dir_opt, child_events, child_sched) =
                 load_run_artifacts(store, &child_rec.run_id);
+            global_shared.record_events(&child_events);
+
+            let child_used_preemptions = count_total_preemptions_with_injected(
+                &child_events,
+                child_sched.as_ref(),
+                &child_injected_steps,
+            );
+            let child_rem = cfg.max_preemptions.saturating_sub(child_used_preemptions);
+
             let chosen_next_tid = next_tid_after(&child_events, fork_step);
             if child_events.is_empty() || child_dir_opt.is_none() {
                 complete = false;
@@ -1026,24 +1250,30 @@ pub fn execute_exhaustive_check(
                 .map(|tid| format!("T{tid}"))
                 .unwrap_or(chosen_next_tid);
             let branch = (prefix_digest, fork_step, chosen_next_tid);
-            visited_branch_keys.insert(branch.clone());
+            record_observed_budget(&mut visited_branch_keys, branch.clone(), child_rem);
 
             records.push(child_rec.clone());
 
-            if !recorded_probe
-                && count_preemptions(&child_events, child_sched.as_ref()) > cfg.max_preemptions
-            {
+            if !recorded_probe && child_used_preemptions > cfg.max_preemptions {
                 pruned_preemption_bound += 1;
                 continue;
             }
 
             uncovered.remove(&branch);
-            if !visited_event_hashes.insert(child_rec.event_hash.clone()) {
+            if !record_if_higher_budget(
+                &mut visited_event_hashes,
+                child_rec.event_hash.clone(),
+                child_rem,
+            ) {
                 pruned_equivalent += 1;
                 continue;
             }
             if !child_events.is_empty()
-                && !visited_canonical_traces.insert(canonical_trace_digest(&child_events))
+                && !record_if_higher_budget(
+                    &mut visited_canonical_traces,
+                    canonical_trace_digest(&child_events),
+                    child_rem,
+                )
             {
                 // Equivalent interleavings can have different remaining budgets.
                 // Still account for recorded choices on this distinct prefix.
@@ -2539,11 +2769,12 @@ def ev(step, tid, kind, loc, res="", detail=""):
     return {"step": step, "t": step * 10, "tid": tid, "kind": kind, "op": "op", "loc": loc, "res": res, "detail": detail}
 
 if mode == "fork" and parent_had_p1 and forced_step == 5 and forced_tid == 1:
-    # Level-2 fork (2 search-injected preemptions): triggers torn-read / RMW bug.
+    # Level-2 fork (2 search-injected preemptions; step 2->3 is a non-preemptive SyncBlock yield):
+    # triggers torn-read / RMW bug.
     events = [
         ev(0, "T0", "RUN_START", ""),
         ev(1, "T0", "THREAD_CREATE", "App.java:10", "T1"),
-        ev(2, "T1", "MEM_READ", "App.java:20", "x", "p1"),
+        ev(2, "T1", "SYNC_BLOCK", "App.java:20", "L1", "p1"),
         ev(3, "T0", "MEM_READ", "App.java:11", "y"),
         ev(4, "T0", "MEM_READ", "App.java:12", "x"),
         ev(5, "T1", "MEM_WRITE", "App.java:21", "x", "p2"),
@@ -2560,11 +2791,12 @@ if mode == "fork" and parent_had_p1 and forced_step == 5 and forced_tid == 1:
                        "location": None, "deadlock": None, "divergence": None}}
     code = 1
 elif mode == "fork" and forced_step == 2 and forced_tid == 1:
-    # Level-1 fork: 1 search-injected preemption plus > 2 total post-fork switches.
+    # Level-1 fork: 1 search-injected preemption (step 2, then non-preemptive SyncBlock yield to T0)
+    # plus > 2 total post-fork switches (steps 6 and 7).
     events = [
         ev(0, "T0", "RUN_START", ""),
         ev(1, "T0", "THREAD_CREATE", "App.java:10", "T1"),
-        ev(2, "T1", "MEM_READ", "App.java:20", "x", "p1"),
+        ev(2, "T1", "SYNC_BLOCK", "App.java:20", "L1", "p1"),
         ev(3, "T0", "MEM_READ", "App.java:11", "y"),
         ev(4, "T0", "MEM_READ", "App.java:12", "x"),
         ev(5, "T0", "MEM_WRITE", "App.java:13", "x"),
@@ -2831,5 +3063,602 @@ sys.exit(code)
             }
             assert!(!idx.is_step_provably_independent(1));
         }
+    }
+
+    #[test]
+    fn budget_monotone_pruning_preserves_higher_remaining_budget_and_finds_bug() {
+        // 1. Direct unit checks on budget-monotone visited_event_hashes and visited_branch_keys.
+        let mut visited_hashes: BTreeMap<String, u32> = BTreeMap::new();
+        assert!(record_if_higher_budget(&mut visited_hashes, "h1".to_string(), 0));
+        assert!(
+            !record_if_higher_budget(&mut visited_hashes, "h1".to_string(), 0),
+            "equal remaining budget must be pruned"
+        );
+        assert!(
+            record_if_higher_budget(&mut visited_hashes, "h1".to_string(), 1),
+            "0-remaining-budget visit must NOT prune a later >=1-remaining-budget arrival"
+        );
+        assert_eq!(visited_hashes.get("h1"), Some(&1));
+        assert!(
+            !record_if_higher_budget(&mut visited_hashes, "h1".to_string(), 1),
+            "equal remaining budget after upgrade must be pruned"
+        );
+        assert!(
+            !record_if_higher_budget(&mut visited_hashes, "h1".to_string(), 0),
+            "lower remaining budget after higher-budget visit must be pruned"
+        );
+        assert!(record_if_higher_budget(&mut visited_hashes, "h1".to_string(), 2));
+        assert_eq!(visited_hashes.get("h1"), Some(&2));
+
+        let mut visited_branches: BTreeMap<(String, u64, String), u32> = BTreeMap::new();
+        let bkey = ("p".to_string(), 1u64, "T1".to_string());
+        assert!(record_if_higher_budget(&mut visited_branches, bkey.clone(), 0));
+        assert!(
+            record_if_higher_budget(&mut visited_branches, bkey.clone(), 1),
+            "0-budget branch must NOT prune a later 1-budget branch arrival"
+        );
+        record_observed_budget(&mut visited_branches, bkey.clone(), 0);
+        assert_eq!(
+            visited_branches.get(&bkey),
+            Some(&1),
+            "record_observed_budget must never decrease visited_max_rem"
+        );
+        assert!(!record_if_higher_budget(&mut visited_branches, bkey.clone(), 1));
+        assert!(!record_if_higher_budget(&mut visited_branches, bkey, 0));
+
+        // 2. End-to-end: Root visits a Mazurkiewicz equivalence class with 3 preemptions
+        //    (rem = 0 at K=2). Fork produces an equivalent interleaving with only 1 preemption
+        //    (rem = 1 > 0). Budget-monotone pruning must NOT prune it so its child catches the bug.
+        struct BudgetMonotoneAdapter;
+        impl WorkerAdapter for BudgetMonotoneAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+mode = cfg["mode"]
+fork_step = cfg.get("forkFromStep")
+strategy = cfg.get("strategy")
+parent_events_path = cfg.get("parentEventsPath")
+
+parent_is_low_preempt = False
+if parent_events_path and os.path.isfile(parent_events_path):
+    with open(parent_events_path) as pf:
+        txt = pf.read()
+        parent_is_low_preempt = '"step":3,"t":30,"tid":"T0","kind":"MEM_WRITE","op":"w2"' in txt
+
+def ev(step, tid, kind, op, loc, res=""):
+    return {"step": step, "t": step * 10, "tid": tid, "kind": kind, "op": op, "loc": loc, "res": res, "detail": ""}
+
+if mode == "fork" and parent_is_low_preempt and fork_step == 3 and strategy == "starve":
+    # 2-preemption failing schedule discovered only if the higher-budget equivalent trace was enqueued.
+    events = [
+        ev(0, "T0", "RUN_START", "start", ""),
+        ev(1, "T0", "THREAD_CREATE", "spawn", "App.java:1", "T1"),
+        ev(2, "T0", "MEM_WRITE", "w1", "App.java:10", "a"),
+        ev(3, "T0", "MEM_WRITE", "w2", "App.java:11", "a"),
+        ev(4, "T1", "MEM_WRITE", "w1", "App.java:20", "b"),
+        ev(5, "T1", "MEM_WRITE", "w4", "App.java:21", "x"),
+        ev(6, "T0", "MEM_WRITE", "w3", "App.java:12", "x"),
+        ev(7, "T0", "RUN_END", "end", ""),
+    ]
+    res = {"status": "fail", "exitCode": 1, "steps": 7, "virtualTimeNs": 70,
+           "failure": {"kind": "assertion", "message": "higher-budget equivalent uncovered bug",
+                       "step": 6, "thread": "T0", "location": None, "deadlock": None, "divergence": None}}
+    code = 1
+elif mode == "fork" and not parent_is_low_preempt and fork_step == 0 and strategy == "starve":
+    # Mazurkiewicz-equivalent to root, but uses only 1 preemption (rem = 1 at K=2).
+    events = [
+        ev(0, "T0", "RUN_START", "start", ""),
+        ev(1, "T0", "THREAD_CREATE", "spawn", "App.java:1", "T1"),
+        ev(2, "T0", "MEM_WRITE", "w1", "App.java:10", "a"),
+        ev(3, "T0", "MEM_WRITE", "w2", "App.java:11", "a"),
+        ev(4, "T0", "MEM_WRITE", "w3", "App.java:12", "x"),
+        ev(5, "T1", "MEM_WRITE", "w1", "App.java:20", "b"),
+        ev(6, "T1", "MEM_WRITE", "w4", "App.java:21", "x"),
+        ev(7, "T0", "RUN_END", "end", ""),
+    ]
+    res = {"status": "pass", "exitCode": 0, "steps": 7, "virtualTimeNs": 70, "failure": None}
+    code = 0
+else:
+    # Root (3 preemptions -> rem = 0 at K=2), Mazurkiewicz-equivalent to the 1-preemption child.
+    events = [
+        ev(0, "T0", "RUN_START", "start", ""),
+        ev(1, "T0", "THREAD_CREATE", "spawn", "App.java:1", "T1"),
+        ev(2, "T0", "MEM_WRITE", "w1", "App.java:10", "a"),
+        ev(3, "T1", "MEM_WRITE", "w1", "App.java:20", "b"),
+        ev(4, "T0", "MEM_WRITE", "w2", "App.java:11", "a"),
+        ev(5, "T0", "MEM_WRITE", "w3", "App.java:12", "x"),
+        ev(6, "T1", "MEM_WRITE", "w4", "App.java:21", "x"),
+        ev(7, "T0", "RUN_END", "end", ""),
+    ]
+    res = {"status": "pass", "exitCode": 0, "steps": 7, "virtualTimeNs": 70, "failure": None}
+    code = 0
+
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for e in events:
+        out.write(json.dumps(e, separators=(",", ":")) + "\n")
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+sys.exit(code)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let report = execute_exhaustive_check(
+            &store,
+            &BudgetMonotoneAdapter,
+            &base_req(0),
+            &ExhaustiveConfig {
+                max_preemptions: 2,
+                max_runs: 32,
+                keep_passing: 4,
+                jobs: Some(1),
+                branch_probe_seeds: 2,
+            },
+        )
+        .unwrap();
+
+        assert!(
+            report.failed >= 1,
+            "higher-remaining-budget equivalent trace must not be pruned by 0-budget root: {report:?}"
+        );
+    }
+
+    #[test]
+    fn unforced_preemptions_counted_with_branch_points_and_no_double_counting() {
+        // 1. Direct unit checks on ParentPrefixScanner & count_total_preemptions_with_injected.
+        let trace = vec![
+            make_ev(0, "T0", EventKind::RunStart, "", ""),
+            make_ev(1, "T0", EventKind::ThreadCreate, "App.java:1", "T1"),
+            make_ev(2, "T1", EventKind::MemRead, "App.java:2", "x"), // injected switch at step 2
+            make_ev(3, "T0", EventKind::MemRead, "App.java:3", "y"), // unforced switch at step 3
+            make_ev(4, "T0", EventKind::SyncBlock, "App.java:4", "L1"),
+            make_ev(5, "T1", EventKind::MemRead, "App.java:5", "z"), // non-preemptive from SyncBlock
+            make_ev(6, "T0", EventKind::MemWrite, "App.java:6", "x"), // unforced switch at step 6
+            make_ev(7, "T0", EventKind::RunEnd, "", ""),
+        ];
+        let mut scanner = ParentPrefixScanner::new(&trace);
+        assert_eq!(scanner.count_preemptions_with_injected_up_to(1, &[]), 0);
+        assert_eq!(
+            scanner.count_preemptions_with_injected_up_to(2, &[2]),
+            1,
+            "injected switch appearing in trace must not be double-counted"
+        );
+        assert_eq!(
+            scanner.count_preemptions_with_injected_up_to(3, &[2]),
+            2,
+            "unforced trace switch at step 3 must be counted alongside injected step 2"
+        );
+        assert_eq!(
+            scanner.count_preemptions_with_injected_up_to(5, &[2]),
+            2,
+            "non-preemptive switch from SyncBlock must not be counted"
+        );
+        assert_eq!(scanner.count_preemptions_with_injected_up_to(6, &[2]), 3);
+        assert_eq!(count_total_preemptions_with_injected(&trace, None, &[2]), 3);
+        assert_eq!(
+            count_total_preemptions_with_injected(&trace, None, &[2, 99]),
+            4,
+            "injected step absent from trace switches must still be counted"
+        );
+
+        // Unsorted-step defensive fallback must match.
+        let unsorted = vec![
+            make_ev(0, "T0", EventKind::RunStart, "", ""),
+            make_ev(3, "T0", EventKind::MemRead, "App.java:3", "y"),
+            make_ev(1, "T0", EventKind::ThreadCreate, "App.java:1", "T1"),
+            make_ev(2, "T1", EventKind::MemRead, "App.java:2", "x"),
+            make_ev(4, "T0", EventKind::RunEnd, "", ""),
+        ];
+        let mut unsorted_scanner = ParentPrefixScanner::new(&unsorted);
+        assert!(!unsorted_scanner.monotonic);
+        assert_eq!(
+            unsorted_scanner.count_preemptions_with_injected_up_to(3, &[2]),
+            2
+        );
+
+        // 2. End-to-end with branch_points.json present (recorded == true) and max_preemptions = 1:
+        //    Root already has 1 unforced preemption at step 2 (T0 -> T1). Forcing T0 at step 4
+        //    would be a 2nd preemption (> max_preemptions = 1) and MUST be pruned.
+        struct UnforcedPreemptRecordedAdapter;
+        impl WorkerAdapter for UnforcedPreemptRecordedAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+mode = cfg["mode"]
+
+def ev(step, tid, kind, loc, res=""):
+    return {"step": step, "t": step * 10, "tid": tid, "kind": kind, "op": "op", "loc": loc, "res": res, "detail": ""}
+
+if mode == "fork":
+    raise SystemExit("fork must not be spawned when unforced prefix preemption already consumed K=1")
+
+events = [
+    ev(0, "T0", "RUN_START", ""),
+    ev(1, "T0", "THREAD_CREATE", "App.java:1", "T1"),
+    ev(2, "T1", "MEM_READ", "App.java:2", "x"),
+    ev(3, "T1", "MEM_READ", "App.java:3", "y"),
+    ev(4, "T1", "MEM_WRITE", "App.java:4", "x"),
+    ev(5, "T1", "THREAD_END", "App.java:5"),
+    ev(6, "T0", "THREAD_END", "App.java:6"),
+    ev(7, "T0", "RUN_END", ""),
+]
+bp = {"schemaVersion": "rewind-branch-points/v1", "totalBranchPoints": 1, "truncated": False,
+      "branchPoints": [{"step": 4, "chosenTid": 1, "alternatives": [0]}]}
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for e in events:
+        out.write(json.dumps(e, separators=(",", ":")) + "\n")
+with open(os.path.join(run_dir, "branch_points.json"), "w") as out:
+    json.dump(bp, out)
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump({"status": "pass", "exitCode": 0, "steps": 7, "virtualTimeNs": 70, "failure": None}, out)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        let dir1 = tempdir().unwrap();
+        let store1 = RunStore::new(dir1.path().join("runs"));
+        let rep1 = execute_exhaustive_check(
+            &store1,
+            &UnforcedPreemptRecordedAdapter,
+            &base_req(0),
+            &ExhaustiveConfig {
+                max_preemptions: 1,
+                max_runs: 16,
+                keep_passing: 1,
+                jobs: Some(1),
+                branch_probe_seeds: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep1.explored, 1, "over-budget fork must be pruned: {rep1:?}");
+        assert_eq!(rep1.pruned_preemption_bound, 1);
+        assert!(rep1.exhaustive_proven, "{rep1:?}");
+
+        // 3. End-to-end no double-counting with branch_points.json present and max_preemptions = 2:
+        //    Child 1 has 1 injected preemption at step 2 (also visible as trace switch at step 2),
+        //    then yields non-preemptively via SyncBlock, then forks at step 4 (2nd preemption).
+        //    If step 2 were double-counted (2 + 1 = 3 > 2), Child 2 would be wrongly pruned.
+        struct NoDoubleCountRecordedAdapter;
+        impl WorkerAdapter for NoDoubleCountRecordedAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+mode = cfg["mode"]
+forced_step = cfg.get("forcedStep")
+forced_tid = cfg.get("forcedTid")
+
+def ev(step, tid, kind, loc, res="", detail=""):
+    return {"step": step, "t": step * 10, "tid": tid, "kind": kind, "op": "op", "loc": loc, "res": res, "detail": detail}
+
+if mode == "fork" and forced_step == 4 and forced_tid == 1:
+    events = [
+        ev(0, "T0", "RUN_START", ""),
+        ev(1, "T0", "THREAD_CREATE", "App.java:1", "T1"),
+        ev(2, "T1", "SYNC_BLOCK", "App.java:2", "L1", "p1"),
+        ev(3, "T0", "MEM_READ", "App.java:3", "x"),
+        ev(4, "T1", "MEM_WRITE", "App.java:4", "x", "p2"),
+        ev(5, "T1", "THREAD_END", "App.java:5"),
+        ev(6, "T0", "THREAD_END", "App.java:6"),
+        ev(7, "T0", "RUN_END", ""),
+    ]
+    bp = {"schemaVersion": "rewind-branch-points/v1", "totalBranchPoints": 2, "truncated": False,
+          "branchPoints": [{"step": 2, "chosenTid": 1, "alternatives": [0]},
+                           {"step": 4, "chosenTid": 1, "alternatives": [0]}]}
+    res = {"status": "fail", "exitCode": 1, "steps": 7, "virtualTimeNs": 70,
+           "failure": {"kind": "assertion", "message": "2-preemption bug", "step": 4, "thread": "T1",
+                       "location": None, "deadlock": None, "divergence": None}}
+    code = 1
+elif mode == "fork" and forced_step == 2 and forced_tid == 1:
+    events = [
+        ev(0, "T0", "RUN_START", ""),
+        ev(1, "T0", "THREAD_CREATE", "App.java:1", "T1"),
+        ev(2, "T1", "SYNC_BLOCK", "App.java:2", "L1", "p1"),
+        ev(3, "T0", "MEM_READ", "App.java:3", "x"),
+        ev(4, "T0", "MEM_WRITE", "App.java:4", "x"),
+        ev(5, "T0", "THREAD_END", "App.java:5"),
+        ev(6, "T1", "THREAD_END", "App.java:6"),
+        ev(7, "T0", "RUN_END", ""),
+    ]
+    bp = {"schemaVersion": "rewind-branch-points/v1", "totalBranchPoints": 2, "truncated": False,
+          "branchPoints": [{"step": 2, "chosenTid": 1, "alternatives": [0]},
+                           {"step": 4, "chosenTid": 0, "alternatives": [1]}]}
+    res = {"status": "pass", "exitCode": 0, "steps": 7, "virtualTimeNs": 70, "failure": None}
+    code = 0
+else:
+    events = [
+        ev(0, "T0", "RUN_START", ""),
+        ev(1, "T0", "THREAD_CREATE", "App.java:1", "T1"),
+        ev(2, "T0", "MEM_READ", "App.java:3", "x"),
+        ev(3, "T0", "THREAD_END", "App.java:5"),
+        ev(4, "T1", "THREAD_END", "App.java:6"),
+        ev(5, "T0", "RUN_END", ""),
+    ]
+    bp = {"schemaVersion": "rewind-branch-points/v1", "totalBranchPoints": 1, "truncated": False,
+          "branchPoints": [{"step": 2, "chosenTid": 0, "alternatives": [1]}]}
+    res = {"status": "pass", "exitCode": 0, "steps": 5, "virtualTimeNs": 50, "failure": None}
+    code = 0
+
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for e in events:
+        out.write(json.dumps(e, separators=(",", ":")) + "\n")
+with open(os.path.join(run_dir, "branch_points.json"), "w") as out:
+    json.dump(bp, out)
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+sys.exit(code)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        let dir2 = tempdir().unwrap();
+        let store2 = RunStore::new(dir2.path().join("runs"));
+        let rep2 = execute_exhaustive_check(
+            &store2,
+            &NoDoubleCountRecordedAdapter,
+            &base_req(0),
+            &ExhaustiveConfig {
+                max_preemptions: 2,
+                max_runs: 16,
+                keep_passing: 1,
+                jobs: Some(1),
+                branch_probe_seeds: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep2.failed, 1, "injected switch must not be double-counted: {rep2:?}");
+        assert_eq!(rep2.explored, 3, "{rep2:?}");
+    }
+
+    #[test]
+    fn independence_index_merges_cross_thread_shared_memory_dynamically() {
+        // 1. Direct unit checks: trace 1 looks T0-only on every resource, then trace 2 reveals
+        //    cross-thread accesses on dyn_w, dyn_r, dyn_rmw, and dyn_sync_r.
+        let trace1 = vec![
+            make_ev(0, "T0", EventKind::RunStart, "", ""),
+            make_ev(1, "T0", EventKind::MemWrite, "A.java:1", "dyn_w"),
+            make_ev(2, "T0", EventKind::MemRead, "A.java:2", "dyn_r"),
+            make_ev(3, "T0", EventKind::MemRead, "A.java:3", "dyn_rmw"),
+            make_ev(4, "T0", EventKind::MemWrite, "A.java:4", "dyn_rmw"),
+            make_ev(5, "T0", EventKind::MemWrite, "A.java:5", "truly_local"),
+            make_ev(6, "T0", EventKind::MemRead, "A.java:6", "ro_shared"),
+            make_ev(7, "T0", EventKind::MemRead, "A.java:7", "dyn_sync_r"),
+            make_ev(8, "T0", EventKind::RunEnd, "", ""),
+        ];
+        let mut idx = IndependenceIndex::new(&trace1);
+        for step in 1..=7 {
+            assert!(
+                idx.is_step_provably_independent(step),
+                "before merging trace2, step {step} looks T0-only"
+            );
+        }
+
+        let trace2 = vec![
+            make_ev(0, "T0", EventKind::RunStart, "", ""),
+            make_ev(1, "T1", EventKind::MemRead, "B.java:1", "dyn_w"),
+            make_ev(2, "T1", EventKind::MemWrite, "B.java:2", "dyn_r"),
+            make_ev(3, "T1", EventKind::MemRead, "B.java:3", "dyn_rmw"),
+            make_ev(4, "T1", EventKind::MemRead, "B.java:4", "ro_shared"),
+            make_ev(5, "T1", EventKind::MemWrite, "B.java:5", "t1_only"),
+            make_ev(6, "T1", EventKind::SyncAcquire, "B.java:6", "dyn_sync_r"),
+            make_ev(7, "T0", EventKind::RunEnd, "", ""),
+        ];
+        idx.merge_trace_events(&trace2);
+        assert!(!idx.is_step_provably_independent(1), "T1 read on dyn_w conflicts with T0 write");
+        assert!(!idx.is_step_provably_independent(2), "T1 write on dyn_r conflicts with T0 read");
+        assert!(
+            !idx.is_step_provably_independent(3),
+            "T1 read on dyn_rmw conflicts with T0 RMW read half"
+        );
+        assert!(
+            !idx.is_step_provably_independent(4),
+            "T1 read on dyn_rmw conflicts with T0 RMW write half"
+        );
+        assert!(
+            idx.is_step_provably_independent(5),
+            "truly_local remains independent across merged traces"
+        );
+        assert!(
+            idx.is_step_provably_independent(6),
+            "read-only ro_shared remains independent across merged traces"
+        );
+        assert!(
+            !idx.is_step_provably_independent(7),
+            "T1 SyncAcquire on dyn_sync_r conflicts with T0 read"
+        );
+
+        // Same check via GlobalSharedMemory + IndependenceIndex::new_with_global.
+        let mut global = GlobalSharedMemory::default();
+        global.record_events(&trace1);
+        global.record_events(&trace2);
+        let idx_global = IndependenceIndex::new_with_global(&trace1, &global);
+        assert!(!idx_global.is_step_provably_independent(1));
+        assert!(!idx_global.is_step_provably_independent(2));
+        assert!(!idx_global.is_step_provably_independent(3));
+        assert!(!idx_global.is_step_provably_independent(4));
+        assert!(idx_global.is_step_provably_independent(5));
+        assert!(idx_global.is_step_provably_independent(6));
+        assert!(!idx_global.is_step_provably_independent(7));
+
+        // 2. End-to-end: Root sees `late_shared` accessed only by T0. Probe A reveals T1 also
+        //    writes `late_shared`. When sibling Probe B (whose own trace still has only T0
+        //    accessing `late_shared`) is expanded, GlobalSharedMemory prevents DPOR from pruning
+        //    step 2 so the fork catches the race bug.
+        struct DynamicSharedMemAdapter;
+        impl WorkerAdapter for DynamicSharedMemAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+mode = cfg["mode"]
+fork_step = cfg.get("forkFromStep")
+strategy = cfg.get("strategy")
+parent_events_path = cfg.get("parentEventsPath")
+
+parent_is_branch_b = False
+if parent_events_path and os.path.isfile(parent_events_path):
+    with open(parent_events_path) as pf:
+        parent_is_branch_b = '"detail":"branch_b"' in pf.read()
+
+def ev(step, tid, kind, loc, res="", detail=""):
+    return {"step": step, "t": step * 10, "tid": tid, "kind": kind, "op": "op", "loc": loc, "res": res, "detail": detail}
+
+if mode == "fork" and parent_is_branch_b and fork_step == 1:
+    # Only reached if GlobalSharedMemory stopped DPOR from pruning Probe B's step 2 (late_shared).
+    events = [
+        ev(0, "T0", "RUN_START", ""),
+        ev(1, "T0", "THREAD_CREATE", "App.java:1", "T1", "branch_b"),
+        ev(2, "T1", "MEM_WRITE", "App.java:20", "late_shared"),
+        ev(3, "T1", "THREAD_END", "App.java:21"),
+        ev(4, "T0", "MEM_WRITE", "App.java:2", "late_shared"),
+        ev(5, "T0", "THREAD_END", "App.java:3"),
+        ev(6, "T0", "RUN_END", ""),
+    ]
+    res = {"status": "fail", "exitCode": 1, "steps": 6, "virtualTimeNs": 60,
+           "failure": {"kind": "assertion", "message": "dynamic shared resource race",
+                       "step": 4, "thread": "T0", "location": None, "deadlock": None, "divergence": None}}
+    code = 1
+elif mode == "fork" and not parent_is_branch_b and fork_step == 0 and strategy == "starve":
+    # Probe A: T1 writes `late_shared`, revealing cross-thread sharing dynamically.
+    events = [
+        ev(0, "T0", "RUN_START", ""),
+        ev(1, "T0", "THREAD_CREATE", "App.java:1", "T1"),
+        ev(2, "T1", "MEM_WRITE", "App.java:20", "late_shared"),
+        ev(3, "T1", "THREAD_END", "App.java:21"),
+        ev(4, "T0", "MEM_WRITE", "App.java:4", "t0_other"),
+        ev(5, "T0", "THREAD_END", "App.java:3"),
+        ev(6, "T0", "RUN_END", ""),
+    ]
+    res = {"status": "pass", "exitCode": 0, "steps": 6, "virtualTimeNs": 60, "failure": None}
+    code = 0
+elif mode == "fork" and not parent_is_branch_b and fork_step == 0 and strategy == "wakeup":
+    # Probe B: own trace still has only T0 touching `late_shared` (T1 touches `t1_priv`).
+    events = [
+        ev(0, "T0", "RUN_START", ""),
+        ev(1, "T0", "THREAD_CREATE", "App.java:1", "T1", "branch_b"),
+        ev(2, "T0", "MEM_WRITE", "App.java:2", "late_shared"),
+        ev(3, "T0", "THREAD_END", "App.java:3"),
+        ev(4, "T1", "MEM_WRITE", "App.java:22", "t1_priv"),
+        ev(5, "T1", "THREAD_END", "App.java:23"),
+        ev(6, "T0", "RUN_END", ""),
+    ]
+    res = {"status": "pass", "exitCode": 0, "steps": 6, "virtualTimeNs": 60, "failure": None}
+    code = 0
+else:
+    # Root: only T0 touches `late_shared`; T1 touches `t1_priv`.
+    events = [
+        ev(0, "T0", "RUN_START", ""),
+        ev(1, "T0", "THREAD_CREATE", "App.java:1", "T1"),
+        ev(2, "T0", "MEM_WRITE", "App.java:2", "late_shared"),
+        ev(3, "T0", "THREAD_END", "App.java:3"),
+        ev(4, "T1", "MEM_WRITE", "App.java:22", "t1_priv"),
+        ev(5, "T1", "THREAD_END", "App.java:23"),
+        ev(6, "T0", "RUN_END", ""),
+    ]
+    res = {"status": "pass", "exitCode": 0, "steps": 6, "virtualTimeNs": 60, "failure": None}
+    code = 0
+
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for e in events:
+        out.write(json.dumps(e, separators=(",", ":")) + "\n")
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+sys.exit(code)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let report = execute_exhaustive_check(
+            &store,
+            &DynamicSharedMemAdapter,
+            &base_req(0),
+            &ExhaustiveConfig {
+                max_preemptions: 1,
+                max_runs: 32,
+                keep_passing: 1,
+                jobs: Some(1),
+                branch_probe_seeds: 2,
+            },
+        )
+        .unwrap();
+
+        assert!(
+            report.failed >= 1,
+            "dynamically discovered shared resource must disable DPOR pruning and catch race: {report:?}"
+        );
     }
 }

@@ -58,6 +58,8 @@ public final class RewindExecutor extends AbstractExecutorService {
     private boolean shutdownNow = false;
     private boolean terminatedInvoked = false;
     private int activeWorkers = 0;
+    private final java.util.concurrent.atomic.AtomicInteger executingTasks =
+            new java.util.concurrent.atomic.AtomicInteger(0);
     private volatile boolean removeOnCancel = false;
     private volatile boolean sessionRegistered = false;
     private volatile boolean internalPool = false;
@@ -342,29 +344,34 @@ public final class RewindExecutor extends AbstractExecutorService {
                     }
                 }
                 if (task != null) {
-                    RewindHooks.onWorkerTaskBegin();
+                    executingTasks.incrementAndGet();
                     try {
-                        if (owner != null) {
-                            Throwable thrown = null;
-                            owner.invokeBeforeExecute(Thread.currentThread(), task);
-                            try {
-                                task.run();
-                            } catch (RewindAbortError err) {
-                                thrown = err;
-                                throw err;
-                            } catch (Throwable t) {
-                                thrown = t;
-                                throw t;
-                            } finally {
-                                if (!(thrown instanceof RewindAbortError)) {
-                                    owner.invokeAfterExecute(task, thrown);
+                        RewindHooks.onWorkerTaskBegin();
+                        try {
+                            if (owner != null) {
+                                Throwable thrown = null;
+                                owner.invokeBeforeExecute(Thread.currentThread(), task);
+                                try {
+                                    task.run();
+                                } catch (RewindAbortError err) {
+                                    thrown = err;
+                                    throw err;
+                                } catch (Throwable t) {
+                                    thrown = t;
+                                    throw t;
+                                } finally {
+                                    if (!(thrown instanceof RewindAbortError)) {
+                                        owner.invokeAfterExecute(task, thrown);
+                                    }
                                 }
+                            } else {
+                                task.run();
                             }
-                        } else {
-                            task.run();
+                        } finally {
+                            RewindHooks.onWorkerTaskEnd();
                         }
                     } finally {
-                        RewindHooks.onWorkerTaskEnd();
+                        executingTasks.decrementAndGet();
                     }
                     if (threadPerTask) {
                         return; // the task's thread ends with the task (A2:CON-03)
@@ -534,14 +541,7 @@ public final class RewindExecutor extends AbstractExecutorService {
     }
 
     public int getActiveWorkerCount() {
-        lock.lock();
-        try {
-            return activeWorkers;
-        } finally {
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
-            }
-        }
+        return executingTasks.get();
     }
 
     public int getQueuedTaskCount() {

@@ -324,10 +324,10 @@ else
   fail "rewind-mcp did not answer initialize (see $LOGS/mcp.out / .err)"
 fi
 ntools="$(grep '"id":2,' "$LOGS/mcp.out" | grep -o '"name":"rewind_[a-z_]*"' | sort -u | wc -l | tr -d ' ')"
-if [[ "${ntools:-0}" -ge 11 ]] && grep '"id":2,' "$LOGS/mcp.out" | grep -q '"name":"rewind_check"'; then
+if [[ "${ntools:-0}" -ge 24 ]] && grep '"id":2,' "$LOGS/mcp.out" | grep -q '"name":"rewind_check"'; then
   pass "rewind-mcp tools/list returns $ntools tools including rewind_check"
 else
-  fail "rewind-mcp tools/list returned ${ntools:-0} tools"
+  fail "rewind-mcp tools/list returned ${ntools:-0} tools (expected >= 24)"
 fi
 call_line="$(grep '"id":3,' "$LOGS/mcp.out" || true)"
 if printf '%s' "$call_line" | grep -q 'classesScanned' && ! printf '%s' "$call_line" | grep -q '"isError":true'; then

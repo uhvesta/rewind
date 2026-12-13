@@ -23,6 +23,7 @@ from .manifest import (
 from .monitor import RewindMonitor
 from .patch import apply_session_timezone, install_patches, restore_session_timezone
 from .protocol import (
+    STARTUP_PYTHONHASHSEED,
     VALID_STRATEGIES,
     EventWriter,
     ProbeOutcome,
@@ -503,6 +504,7 @@ class RewindSession:
         self.scheduler: RewindScheduler | None = None
         self.monitor: RewindMonitor | None = None
         self.result: WorkerResult | None = None
+        self.python_hash_seed: str | None = STARTUP_PYTHONHASHSEED
         self._tz_state: tuple[bool, str | None] | None = None
         self._tz_chaos_ctrl: Any = None
         self._locale_chaos_ctrl: Any = None
@@ -840,16 +842,31 @@ class RewindSession:
                 if self.scheduler is not None:
                     status, exit_code, failure, event_hash, event_count = self.scheduler.finish(exc_val)
                     had_ext_io = bool(getattr(self.scheduler, "had_external_io", False))
-                    valid_comp = (status == "pass") and (self.target_reached is not False)
+                    valid_comp = (status in ("pass", "fail")) and (self.target_reached is not False)
                     target_ent = self.target_reached
-                    assertion_ent = (
-                        True if valid_comp else (failure is not None and failure.kind == "assertion")
+                    assertion_ent = (status == "pass" and valid_comp) or (
+                        failure is not None and failure.kind == "assertion"
                     )
                     causal_reached = bool(
                         self.scheduler.first_concurrent_step is not None
                         or self.scheduler.current_step > 0
                     )
-                    first_blk = failure.message if failure is not None else None
+                    first_blk: dict[str, Any] | None = None
+                    if self.target_reached is False and failure is not None:
+                        exc_type_name = type(exc_val).__name__ if exc_val is not None else failure.kind
+                        first_blk = {
+                            "phase": "setup",
+                            "exceptionType": exc_type_name,
+                            "message": failure.message,
+                        }
+                        if failure.location is not None:
+                            loc_norm = (
+                                f"{failure.location.file}:{failure.location.line}"
+                                if hasattr(failure.location, "file") and hasattr(failure.location, "line")
+                                else str(failure.location)
+                            )
+                            if loc_norm:
+                                first_blk["stackTop"] = loc_norm
                     self.result = WorkerResult(
                         status=status,
                         exit_code=exit_code,
@@ -876,6 +893,7 @@ class RewindSession:
                         assertion_entry=assertion_ent,
                         causal_boundary_reached=causal_reached,
                         first_blocker=first_blk,
+                        python_hash_seed=self.python_hash_seed,
                     )
         finally:
             if self._gc_was_enabled:

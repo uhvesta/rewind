@@ -700,9 +700,10 @@ pub fn execute_check_with_backend_for_signature(
         Vec::new()
     };
     ctx.perturbations = resolved_perturbations;
-    // Never run (and report "passed") with a perturbation the runtime does not implement.
-    rewind_core::prng::perturbation_caps::enforce_runtime_capabilities(
+    // Never run (and report "passed") with a perturbation or flag the runtime does not implement.
+    rewind_core::prng::perturbation_caps::enforce_request_capabilities(
         &mut ctx.perturbations,
+        effective_args.port_isolation,
         ctx.runtime,
         effective_args.all_deterministic,
     )?;
@@ -768,7 +769,7 @@ pub fn execute_check_with_backend_for_signature(
         no_warm_pool: effective_args.no_warm_pool,
     };
 
-    let (batch, exhaustive, guided, replayed_prior_failures, replayed_prior_seeds, provenance) =
+    let (mut batch, exhaustive, guided, replayed_prior_failures, replayed_prior_seeds, provenance) =
         if matches!(
             effective_args.strategy,
             CliStrategy::Exhaustive
@@ -860,8 +861,36 @@ pub fn execute_check_with_backend_for_signature(
         Some(sig) => batch.failed_runs.iter().find(|r| {
             classify_outcome(r) == OutcomeClass::TargetFailure && sig.matches_run(r)
         }),
-        None => batch.failed_runs.first(),
+        None => batch
+            .failed_runs
+            .iter()
+            .find(|r| classify_outcome(r) == OutcomeClass::TargetFailure)
+            .or_else(|| batch.failed_runs.first()),
     };
+    if effective_args.keep_passing >= 1
+        && analysis_run.is_some()
+        && !batch.retained_passing.is_empty()
+    {
+        let has_retained_events = batch.retained_passing.iter().any(|r| {
+            store.resolve_run(&r.run_id).is_ok_and(|(_, dir)| {
+                let ev = dir.join("events.jsonl");
+                ev.is_file() && std::fs::metadata(&ev).is_ok_and(|m| m.len() > 0)
+            })
+        });
+        if !has_retained_events {
+            let first_pass = batch.retained_passing[0].clone();
+            let mut baseline_req = template_req.clone();
+            baseline_req.seed = first_pass.seed;
+            baseline_req.strategy = first_pass.strategy;
+            baseline_req.pass_fast = false;
+            baseline_req.no_cache = true;
+            if let Ok(re_rec) = execute_single_run(&store, ctx.adapter.as_ref(), &baseline_req) {
+                if classify_outcome(&re_rec) == OutcomeClass::TargetPass {
+                    batch.retained_passing[0] = re_rec;
+                }
+            }
+        }
+    }
     let analysis = if !args.no_analyze {
         if let Some(fail_rec) = analysis_run {
             let skip_schedule_analysis = matches!(
@@ -888,6 +917,27 @@ pub fn execute_check_with_backend_for_signature(
     } else {
         None
     };
+    if effective_args.keep_passing >= 1 {
+        if let Some(ref an) = analysis {
+            let pass_ids: [&str; 2] = [
+                an.first_divergence
+                    .as_ref()
+                    .map(|d| d.passing_run_id.as_str())
+                    .unwrap_or(""),
+                an.passing_fork_run_id.as_deref().unwrap_or(""),
+            ];
+            for pass_id in pass_ids {
+                if pass_id.is_empty()
+                    || batch.retained_passing.iter().any(|r| r.run_id == pass_id)
+                {
+                    continue;
+                }
+                if let Ok((pass_rec, _)) = store.read_run_record(pass_id) {
+                    batch.retained_passing.push(pass_rec);
+                }
+            }
+        }
+    }
 
     let clustering = if !batch.failed_runs.is_empty() {
         let mut deciding_locs = BTreeMap::new();
@@ -6867,5 +6917,262 @@ EOF
         write_fork_output("parent01", 2, &rec, None, true, &mut fork_buf).unwrap();
         let fork_val: serde_json::Value = serde_json::from_slice(&fork_buf).unwrap();
         assert!(fork_val.get("command").is_none());
+    }
+
+    #[test]
+    fn execute_check_rejects_port_isolation_on_python_runtime() {
+        use crate::cli::{CliGranularity, CliStrategy, PerturbationArgs};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct RejectWorkerAdapter {
+            invocations: Arc<AtomicUsize>,
+        }
+        impl WorkerAdapter for RejectWorkerAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<rewind_core::runner::WorkerCommand> {
+                self.invocations.fetch_add(1, Ordering::SeqCst);
+                panic!("worker must not be invoked when capability validation fails")
+            }
+        }
+
+        struct PyPortBackend {
+            invocations: Arc<AtomicUsize>,
+        }
+        impl CliBackend for PyPortBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindpy"
+            }
+            fn resolve_for_check(
+                &self,
+                args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                Ok(ResolvedRunContext {
+                    runtime: RuntimeKind::Python,
+                    runtime_version: "3.12.0".to_string(),
+                    target: "tests/test_ports.py::test_bind".to_string(),
+                    target_kind: "pytest".to_string(),
+                    preempt_on: "line".to_string(),
+                    inputs_hash: "sha256:pyport".to_string(),
+                    virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                    timezone: DEFAULT_TIMEZONE.to_string(),
+                    locale: DEFAULT_LOCALE.to_string(),
+                    perturbations: args.resolved_perturbations(),
+                    adapter: Box::new(RejectWorkerAdapter {
+                        invocations: Arc::clone(&self.invocations),
+                    }),
+                })
+            }
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                unreachable!()
+            }
+        }
+
+        let dir = TempDir::new();
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let backend = PyPortBackend {
+            invocations: Arc::clone(&invocations),
+        };
+        let args = CheckArgs {
+            seeds: 2,
+            seed: 0,
+            strategy: CliStrategy::Pct,
+            depth: 3,
+            max_preemptions: 2,
+            max_steps: 100,
+            timeout_virtual: "10s".to_string(),
+            wall_timeout: None,
+            granularity: CliGranularity::Full,
+            keep_passing: 1,
+            jobs: Some(1),
+            debug: false,
+            store: Some(dir.path().join("runs")),
+            json: false,
+            junit_xml: None,
+            no_analyze: true,
+            no_cache: true,
+            replay_failures_first: None,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            all_deterministic: false,
+            port_isolation: true,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            no_warm_pool: false,
+            perturbations: PerturbationArgs::default(),
+            target: vec!["tests/test_ports.py::test_bind".to_string()],
+        };
+
+        let err = execute_check_with_backend(&args, &backend)
+            .err()
+            .expect("--port-isolation on Python must fail fast")
+            .to_string();
+        assert!(err.contains("--port-isolation"), "{err}");
+        assert!(err.contains("python"), "{err}");
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_check_keep_passing_retains_passing_baseline_with_events_when_first_seed_fails() {
+        use crate::cli::{CliGranularity, CliStrategy, PerturbationArgs};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct Seed0FailThenPassFastAdapter {
+            invocations: Arc<AtomicUsize>,
+        }
+        impl WorkerAdapter for Seed0FailThenPassFastAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<rewind_core::runner::WorkerCommand> {
+                self.invocations.fetch_add(1, Ordering::SeqCst);
+                let is_fail = req.seed == 0;
+                let write_events = is_fail || !req.pass_fast;
+                let script = if is_fail {
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":1,"tid":"T0","kind":"MEM_READ","op":"read","loc":"App.java:10","res":"x","detail":""}
+{"step":2,"t":2,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":"fail"}
+EOF
+printf 'RWSCHED-fake' > "$run_dir/schedule.bin"
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":2,"virtualTimeNs":2,"failure":{"kind":"assertion","message":"boom","step":2,"thread":"T0","location":null,"deadlock":null,"divergence":null},"targetReached":true,"targetEntry":true,"validCompletion":false}
+EOF
+"#
+                } else if write_events {
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":1,"tid":"T0","kind":"MEM_READ","op":"read","loc":"App.java:10","res":"x","detail":""}
+{"step":2,"t":2,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":"ok"}
+EOF
+printf 'RWSCHED-fake' > "$run_dir/schedule.bin"
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":2,"virtualTimeNs":2,"failure":null,"targetReached":true,"targetEntry":true,"validCompletion":true}
+EOF
+"#
+                } else {
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":2,"virtualTimeNs":2,"eventCount":3,"eventHash":"sha256:0000000000000000000000000000000000000000000000000000000000000000","failure":null,"targetReached":true,"targetEntry":true,"validCompletion":true}
+EOF
+"#
+                };
+                Ok(rewind_core::runner::WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        struct KeepPassingBackend {
+            invocations: Arc<AtomicUsize>,
+        }
+        impl CliBackend for KeepPassingBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindjvm"
+            }
+            fn resolve_for_check(
+                &self,
+                args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                Ok(ResolvedRunContext {
+                    runtime: RuntimeKind::Jvm,
+                    runtime_version: "21".to_string(),
+                    target: "com.acme.RaceTest".to_string(),
+                    target_kind: "junit".to_string(),
+                    preempt_on: "line".to_string(),
+                    inputs_hash: "sha256:kp".to_string(),
+                    virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                    timezone: DEFAULT_TIMEZONE.to_string(),
+                    locale: DEFAULT_LOCALE.to_string(),
+                    perturbations: args.resolved_perturbations(),
+                    adapter: Box::new(Seed0FailThenPassFastAdapter {
+                        invocations: Arc::clone(&self.invocations),
+                    }),
+                })
+            }
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                unreachable!()
+            }
+        }
+
+        let dir = TempDir::new();
+        let store_path = dir.path().join("runs");
+        let store = RunStore::new(store_path.clone());
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let backend = KeepPassingBackend {
+            invocations: Arc::clone(&invocations),
+        };
+        let args = CheckArgs {
+            seeds: 2,
+            seed: 0,
+            strategy: CliStrategy::Pct,
+            depth: 3,
+            max_preemptions: 2,
+            max_steps: 100,
+            timeout_virtual: "10s".to_string(),
+            wall_timeout: None,
+            granularity: CliGranularity::Full,
+            keep_passing: 1,
+            jobs: Some(1),
+            debug: false,
+            store: Some(store_path),
+            json: false,
+            junit_xml: None,
+            no_analyze: true,
+            no_cache: true,
+            replay_failures_first: None,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            all_deterministic: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            no_warm_pool: false,
+            perturbations: PerturbationArgs::default(),
+            target: vec!["com.acme.RaceTest".to_string()],
+        };
+
+        let outcome = execute_check_with_backend(&args, &backend).unwrap();
+        assert_eq!(outcome.batch.failed_runs.len(), 1);
+        assert_eq!(outcome.batch.retained_passing.len(), 1);
+        let pass_rec = &outcome.batch.retained_passing[0];
+        assert_eq!(classify_outcome(pass_rec), OutcomeClass::TargetPass);
+        let (_, pass_dir) = store.resolve_run(&pass_rec.run_id).unwrap();
+        let ev_path = pass_dir.join("events.jsonl");
+        assert!(ev_path.is_file(), "retained passing run must have events.jsonl on disk");
+        assert!(std::fs::metadata(&ev_path).unwrap().len() > 0);
+        // Seed 0 fail + seed 1 pass_fast + seed 1 baseline rerun with pass_fast=false.
+        assert_eq!(invocations.load(Ordering::SeqCst), 3);
     }
 }

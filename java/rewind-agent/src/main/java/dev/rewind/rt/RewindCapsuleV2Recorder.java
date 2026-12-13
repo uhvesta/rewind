@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.TimeZone;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -64,6 +65,7 @@ public final class RewindCapsuleV2Recorder {
     private static final int SLAB_TAG_WIRE = 3;
     private static final int SLAB_TAG_ENV_FILE = 4;
     private static final int SLAB_TAG_FAILURE = 5;
+    public static final int SLAB_TAG_SITE_TABLE = 6;
 
     public enum SyncOpKind {
         LOCK(1),
@@ -403,8 +405,14 @@ public final class RewindCapsuleV2Recorder {
     private static final TreeSet<String> WORKSPACE_FILES_READ = new TreeSet<String>();
     private static final List<String> WORKER_PREFIX_TESTS = new ArrayList<String>();
 
+    private static final ConcurrentHashMap<Integer, String> SITE_ID_TO_SYMBOL =
+            new ConcurrentHashMap<Integer, String>();
+    private static final ConcurrentHashMap<String, Integer> SYMBOL_TO_SITE_ID =
+            new ConcurrentHashMap<String, Integer>();
+
     private static volatile boolean enabled = false;
     private static volatile Path outputFile = null;
+    private static volatile String currentTargetId = "";
     private static volatile EntropyHeader entropyHeader = defaultEntropyHeader();
     private static volatile FailureAnchor failureAnchor = FailureAnchor.empty();
 
@@ -464,6 +472,77 @@ public final class RewindCapsuleV2Recorder {
 
     public static boolean isFrozen() {
         return FROZEN.get();
+    }
+
+    public static void registerSite(int siteId, String symbol) {
+        if (symbol == null || symbol.isEmpty()) {
+            return;
+        }
+        Integer boxed = Integer.valueOf(siteId);
+        SITE_ID_TO_SYMBOL.put(boxed, symbol);
+        SYMBOL_TO_SITE_ID.putIfAbsent(symbol, boxed);
+    }
+
+    public static int internSite(String className, String methodName, int line, int bci) {
+        String cls = className != null ? className.replace('/', '.') : "";
+        String mtd = methodName != null ? methodName : "";
+        String symbol = cls + "#" + mtd + ":" + line + "@" + bci;
+        Integer existing = SYMBOL_TO_SITE_ID.get(symbol);
+        if (existing != null) {
+            return existing.intValue();
+        }
+        byte[] bytes = symbol.getBytes(StandardCharsets.UTF_8);
+        int h = 0x811c9dc5;
+        for (int i = 0; i < bytes.length; i++) {
+            h ^= (bytes[i] & 0xFF);
+            h *= 0x01000193;
+        }
+        if (h == 0) {
+            h = 1;
+        }
+        int candidate = h;
+        while (true) {
+            Integer boxed = Integer.valueOf(candidate);
+            String prev = SITE_ID_TO_SYMBOL.putIfAbsent(boxed, symbol);
+            if (prev == null || symbol.equals(prev)) {
+                SYMBOL_TO_SITE_ID.putIfAbsent(symbol, boxed);
+                return candidate;
+            }
+            candidate = (candidate == -1) ? 1 : (candidate + 1);
+            if (candidate == 0) {
+                candidate = 1;
+            }
+        }
+    }
+
+    public static String resolveSite(int siteId) {
+        return SITE_ID_TO_SYMBOL.get(Integer.valueOf(siteId));
+    }
+
+    public static Map<Integer, String> snapshotSiteTable() {
+        TreeMap<Integer, String> sorted = new TreeMap<Integer, String>(new Comparator<Integer>() {
+            @Override
+            public int compare(Integer a, Integer b) {
+                return Integer.compareUnsigned(a.intValue(), b.intValue());
+            }
+        });
+        sorted.putAll(SITE_ID_TO_SYMBOL);
+        return sorted;
+    }
+
+    public static void beginTest(String targetId) {
+        if (!enabled) {
+            return;
+        }
+        currentTargetId = targetId != null ? targetId : "";
+        if (!FROZEN.get()) {
+            resetOnPass();
+        }
+    }
+
+    public static Path flushOnFailure(String targetId, Throwable cause) {
+        String effective = (targetId != null && !targetId.isEmpty()) ? targetId : currentTargetId;
+        return freezeOnFailure(effective, cause, true);
     }
 
     public static long recordSync(SyncOpKind opKind, long resourceId, int siteId) {
@@ -704,6 +783,9 @@ public final class RewindCapsuleV2Recorder {
             WORKSPACE_FILES_READ.clear();
             WORKER_PREFIX_TESTS.clear();
         }
+        SITE_ID_TO_SYMBOL.clear();
+        SYMBOL_TO_SITE_ID.clear();
+        currentTargetId = "";
     }
 
     public static Path freezeOnFailure(String targetId, Throwable cause) {
@@ -793,10 +875,12 @@ public final class RewindCapsuleV2Recorder {
     }
 
     public static byte[] encodeBinary() {
+        Map<Integer, String> siteTable = snapshotSiteTable();
+        int slabCount = siteTable.isEmpty() ? SLAB_COUNT : (SLAB_COUNT + 1);
         ByteArrayOutputStream out = new ByteArrayOutputStream(512);
         out.write(MAGIC, 0, MAGIC.length);
         writeU32LE(out, VERSION);
-        writeU32LE(out, SLAB_COUNT);
+        writeU32LE(out, slabCount);
 
         // Slab 1: SyncRing
         List<SyncRingEntry> syncEntries = snapshotSyncEntries();
@@ -893,6 +977,17 @@ public final class RewindCapsuleV2Recorder {
             writeStringList(s5, thread.stackFrames);
         }
         writeSlab(out, SLAB_TAG_FAILURE, s5.toByteArray());
+
+        // Slab 6 (optional): SiteInternTable
+        if (!siteTable.isEmpty()) {
+            ByteArrayOutputStream s6 = new ByteArrayOutputStream(4 + siteTable.size() * 32);
+            writeU32LE(s6, siteTable.size());
+            for (Map.Entry<Integer, String> e : siteTable.entrySet()) {
+                writeU32LE(s6, e.getKey().intValue());
+                writeString(s6, e.getValue());
+            }
+            writeSlab(out, SLAB_TAG_SITE_TABLE, s6.toByteArray());
+        }
 
         byte[] body = out.toByteArray();
         byte[] digest = sha256(body);

@@ -1021,7 +1021,7 @@ abstract class RewindPlugin @Inject constructor(
 
         rootProject.tasks.register("rewindStateMatrix", RewindStateMatrixTask::class.java) {
             group = "verification"
-            description = "Runs target build tasks across a 6-cell state matrix (clean/incremental, cache, daemon, configuration cache)."
+            description = "Runs target build tasks across a 7-cell orthogonal state matrix (clean/incremental, cache, daemon, configuration cache)."
             buildTasks.set(localOrGradleProperty(rootProject, "rewind.buildTasks"))
             defaultAssembleAvailable.set(defaultAssembleAvailableProvider)
             defaultClassesAvailable.set(defaultClassesAvailableProvider)

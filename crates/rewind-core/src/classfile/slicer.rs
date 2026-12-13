@@ -5,8 +5,8 @@ use std::fs;
 use std::path::Path;
 
 use super::parser::{
-    descriptor_param_count, descriptor_param_slots, ACC_FINAL, ACC_STATIC, ClassView, CodeView,
-    Instruction, MethodView, Operand,
+    descriptor_param_count, descriptor_param_slots, parse_descriptor_param_types, ACC_FINAL,
+    ACC_STATIC, ClassView, CodeView, Instruction, MethodView, Operand,
 };
 
 // ---------------------------------------------------------------------------
@@ -512,6 +512,8 @@ struct ExceptionBlock {
     message: Option<String>,
     frame_start_idx: usize,
     frame_end_idx: usize,
+    is_caused_by: bool,
+    is_suppressed: bool,
 }
 
 fn parse_npe_hint(message: &str) -> Option<HelpfulNpeHint> {
@@ -699,15 +701,15 @@ fn looks_like_exception_type(token: &str) -> bool {
     (has_dot || ends_exc) && token.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '$')
 }
 
-fn parse_exception_header(line: &str) -> Option<(bool, String, Option<String>)> {
+fn parse_exception_header(line: &str) -> Option<(bool, bool, String, Option<String>)> {
     let trimmed = line.trim();
     if trimmed.starts_with("at ") || trimmed.starts_with("... ") {
         return None;
     }
-    let (is_caused_by, rest) = if let Some(r) = trimmed.strip_prefix("Caused by:") {
-        (true, r.trim())
+    let (is_caused_by, is_suppressed, rest) = if let Some(r) = trimmed.strip_prefix("Caused by:") {
+        (true, false, r.trim())
     } else if let Some(r) = trimmed.strip_prefix("Suppressed:") {
-        (false, r.trim())
+        (false, true, r.trim())
     } else if let Some(r) = trimmed.strip_prefix("Exception in thread ") {
         // Skip thread name `"main" `
         let after_quote = if let Some(q1) = r.find('"') {
@@ -720,9 +722,9 @@ fn parse_exception_header(line: &str) -> Option<(bool, String, Option<String>)> 
         } else {
             r.trim()
         };
-        (false, after_quote)
+        (false, false, after_quote)
     } else {
-        (false, trimmed)
+        (false, false, trimmed)
     };
 
     if let Some(colon_idx) = rest.find(':') {
@@ -731,6 +733,7 @@ fn parse_exception_header(line: &str) -> Option<(bool, String, Option<String>)> 
             let msg = rest[colon_idx + 1..].trim();
             return Some((
                 is_caused_by,
+                is_suppressed,
                 ex_type.to_string(),
                 if msg.is_empty() {
                     None
@@ -740,20 +743,22 @@ fn parse_exception_header(line: &str) -> Option<(bool, String, Option<String>)> 
             ));
         }
     } else if looks_like_exception_type(rest) {
-        return Some((is_caused_by, rest.to_string(), None));
+        return Some((is_caused_by, is_suppressed, rest.to_string(), None));
     }
 
     None
 }
 
-fn parse_jvm_stack_trace_internal(trace_text: &str) -> (ParsedCrashTrace, usize) {
+fn parse_jvm_stack_trace_internal(trace_text: &str) -> (ParsedCrashTrace, std::ops::Range<usize>) {
     let mut frames = Vec::new();
     let mut blocks: Vec<ExceptionBlock> = Vec::new();
     let mut active_block: Option<ExceptionBlock> = None;
-    let mut deepest_cause_block_idx: Option<usize> = None;
     let mut in_message_continuation = false;
+    let mut active_root_indent: Option<usize> = None;
+    let mut suppressed_indent: Option<usize> = None;
 
     for raw_line in trace_text.lines() {
+        let indent = raw_line.len().saturating_sub(raw_line.trim_start().len());
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             in_message_continuation = false;
@@ -768,6 +773,8 @@ fn parse_jvm_stack_trace_internal(trace_text: &str) -> (ParsedCrashTrace, usize)
                     message: None,
                     frame_start_idx: frames.len(),
                     frame_end_idx: frames.len(),
+                    is_caused_by: false,
+                    is_suppressed: false,
                 });
             }
             frames.push(frame);
@@ -782,19 +789,39 @@ fn parse_jvm_stack_trace_internal(trace_text: &str) -> (ParsedCrashTrace, usize)
             continue;
         }
 
-        if let Some((is_caused_by, ex_type, msg)) = parse_exception_header(trimmed) {
+        if let Some((is_caused_by, header_suppressed, ex_type, msg)) =
+            parse_exception_header(trimmed)
+        {
             if let Some(prev) = active_block.take() {
                 blocks.push(prev);
             }
-            let block_idx = blocks.len();
-            if is_caused_by {
-                deepest_cause_block_idx = Some(block_idx);
+            let eff_suppressed = if header_suppressed {
+                suppressed_indent = Some(indent);
+                true
+            } else if is_caused_by {
+                if suppressed_indent
+                    .map_or(false, |si| indent >= si && active_root_indent.map_or(true, |ri| si > ri))
+                {
+                    true
+                } else {
+                    suppressed_indent = None;
+                    false
+                }
+            } else {
+                suppressed_indent = None;
+                active_root_indent = Some(indent);
+                false
+            };
+            if active_root_indent.is_none() && !eff_suppressed {
+                active_root_indent = Some(indent);
             }
             active_block = Some(ExceptionBlock {
                 exception_type: Some(ex_type),
                 message: msg,
                 frame_start_idx: frames.len(),
                 frame_end_idx: frames.len(),
+                is_caused_by,
+                is_suppressed: eff_suppressed,
             });
             in_message_continuation = true;
             continue;
@@ -817,22 +844,29 @@ fn parse_jvm_stack_trace_internal(trace_text: &str) -> (ParsedCrashTrace, usize)
         blocks.push(last);
     }
 
-    let chosen_idx = deepest_cause_block_idx.unwrap_or(0);
-    let chosen = blocks.get(chosen_idx);
+    // Select the active exception chain (root cause + outer Caused by: wrappers),
+    // excluding Suppressed: blocks and stopping before any subsequent independent trace.
+    let chosen = blocks.iter().position(|b| !b.is_suppressed).map(|start| {
+        let has_header = blocks[start].exception_type.is_some();
+        let mut best_idx = start;
+        for (offset, b) in blocks[start..].iter().enumerate().skip(1) {
+            if !b.is_caused_by && !b.is_suppressed && has_header {
+                break;
+            }
+            if !b.is_suppressed && b.is_caused_by {
+                best_idx = start + offset;
+            }
+        }
+        &blocks[best_idx]
+    });
 
     let exception_type = chosen.and_then(|b| b.exception_type.clone());
     let message = chosen.and_then(|b| b.message.clone());
     let npe_hint = message.as_deref().and_then(parse_npe_hint);
     let assertion_actual = message.as_deref().and_then(parse_assertion_actual);
-    let root_frame_idx = chosen
-        .map(|b| {
-            if b.frame_start_idx < frames.len() {
-                b.frame_start_idx
-            } else {
-                0
-            }
-        })
-        .unwrap_or(0);
+    let frame_range = chosen
+        .map(|b| b.frame_start_idx..b.frame_end_idx)
+        .unwrap_or(0..0);
 
     (
         ParsedCrashTrace {
@@ -842,7 +876,7 @@ fn parse_jvm_stack_trace_internal(trace_text: &str) -> (ParsedCrashTrace, usize)
             assertion_actual,
             frames,
         },
-        root_frame_idx,
+        frame_range,
     )
 }
 
@@ -858,6 +892,7 @@ pub fn parse_jvm_stack_trace(trace_text: &str) -> ParsedCrashTrace {
 struct BasicBlock {
     start_idx: usize,
     end_idx: usize,
+    normal_succs: Vec<usize>,
     succs: Vec<usize>,
 }
 
@@ -874,6 +909,8 @@ struct MethodAnalysis {
     is_unmodified_param_load: Vec<bool>,
     /// Producers per argument slot at each instruction index (for inter-frame callsite slicing).
     call_arg_producers: HashMap<u32, Vec<BTreeSet<u32>>>,
+    /// Producers for the arrayref operand at each `*ALOAD` / `*ASTORE` BCI.
+    array_ref_producers: HashMap<u32, BTreeSet<u32>>,
 }
 
 fn branch_target_bci(insn: &Instruction) -> Option<u32> {
@@ -978,6 +1015,7 @@ fn build_cfg(
         blocks.push(BasicBlock {
             start_idx: start,
             end_idx: end,
+            normal_succs: Vec::new(),
             succs: Vec::new(),
         });
         start = end + 1;
@@ -989,38 +1027,39 @@ fn build_cfg(
         let last = &insns[end_idx];
         let op = last.opcode;
 
-        let mut succs = BTreeSet::new();
+        let mut normal_succs = BTreeSet::new();
         if is_cond_branch(op) {
             if let Some(target_bci) = branch_target_bci(last) {
                 if let Some(&t_idx) = bci_to_idx.get(&target_bci) {
-                    succs.insert(insn_to_block[t_idx]);
+                    normal_succs.insert(insn_to_block[t_idx]);
                 }
             }
             if end_idx + 1 < n {
-                succs.insert(insn_to_block[end_idx + 1]);
+                normal_succs.insert(insn_to_block[end_idx + 1]);
             } else {
-                succs.insert(exit_block);
+                normal_succs.insert(exit_block);
             }
         } else if is_uncond_branch(op) {
             if let Some(target_bci) = branch_target_bci(last) {
                 if let Some(&t_idx) = bci_to_idx.get(&target_bci) {
-                    succs.insert(insn_to_block[t_idx]);
+                    normal_succs.insert(insn_to_block[t_idx]);
                 }
             }
         } else if is_switch(op) {
             for target_bci in switch_targets_bci(last) {
                 if let Some(&t_idx) = bci_to_idx.get(&target_bci) {
-                    succs.insert(insn_to_block[t_idx]);
+                    normal_succs.insert(insn_to_block[t_idx]);
                 }
             }
         } else if is_return_or_throw(op) {
-            succs.insert(exit_block);
+            normal_succs.insert(exit_block);
         } else if end_idx + 1 < n {
-            succs.insert(insn_to_block[end_idx + 1]);
+            normal_succs.insert(insn_to_block[end_idx + 1]);
         } else {
-            succs.insert(exit_block);
+            normal_succs.insert(exit_block);
         }
 
+        let mut succs = normal_succs.clone();
         for eh in &code.exception_table {
             let blk_start_bci = insns[blocks[b_id].start_idx].bci;
             let blk_end_bci = insns[end_idx].bci;
@@ -1031,6 +1070,7 @@ fn build_cfg(
             }
         }
 
+        blocks[b_id].normal_succs = normal_succs.into_iter().collect();
         blocks[b_id].succs = succs.into_iter().collect();
     }
 
@@ -1044,98 +1084,235 @@ fn build_cfg(
     (blocks, insn_to_block, handler_blocks)
 }
 
+struct PostDomTree {
+    ipdom: Vec<usize>,
+    tin: Vec<usize>,
+    tout: Vec<usize>,
+}
+
+fn chk_intersect(
+    mut f1: usize,
+    mut f2: usize,
+    ipdom: &[usize],
+    rpo_num: &[usize],
+) -> usize {
+    let limit = ipdom.len() + 2;
+    let mut steps = 0usize;
+    while f1 != f2 && steps < limit {
+        while rpo_num[f1] > rpo_num[f2] {
+            let next = ipdom[f1];
+            if next == usize::MAX || next == f1 {
+                return f2;
+            }
+            f1 = next;
+            steps += 1;
+            if steps >= limit {
+                return f1;
+            }
+        }
+        while rpo_num[f2] > rpo_num[f1] {
+            let next = ipdom[f2];
+            if next == usize::MAX || next == f2 {
+                return f1;
+            }
+            f2 = next;
+            steps += 1;
+            if steps >= limit {
+                return f2;
+            }
+        }
+    }
+    f1
+}
+
+impl PostDomTree {
+    /// Cooper-Harvey-Kennedy iterative immediate post-dominator tree over the reversed CFG
+    /// (rooted at virtual exit `exit_id = blocks.len()`), plus Euler tour `[tin, tout]`
+    /// for O(1) post-dominance queries and O(B) space.
+    fn build(blocks: &[BasicBlock]) -> Self {
+        let num_blocks = blocks.len();
+        let exit_id = num_blocks;
+        let total_nodes = num_blocks + 1;
+
+        let mut fwd_succs: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
+        let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
+        for (b_id, blk) in blocks.iter().enumerate() {
+            for &s_id in &blk.normal_succs {
+                if s_id < total_nodes && !fwd_succs[b_id].contains(&s_id) {
+                    fwd_succs[b_id].push(s_id);
+                    rev_adj[s_id].push(b_id);
+                }
+            }
+        }
+
+        let mut can_reach_exit = vec![false; total_nodes];
+        let mut q = VecDeque::new();
+        can_reach_exit[exit_id] = true;
+        q.push_back(exit_id);
+        while let Some(u) = q.pop_front() {
+            for &p in &rev_adj[u] {
+                if !can_reach_exit[p] {
+                    can_reach_exit[p] = true;
+                    q.push_back(p);
+                }
+            }
+        }
+
+        // Connect any exitless SCC / infinite-loop tail gracefully to exit_id so every block
+        // is reachable from exit_id in the reversed CFG.
+        for u in (0..num_blocks).rev() {
+            if !can_reach_exit[u] {
+                fwd_succs[u].push(exit_id);
+                rev_adj[exit_id].push(u);
+                can_reach_exit[u] = true;
+                q.push_back(u);
+                while let Some(curr) = q.pop_front() {
+                    for &p in &rev_adj[curr] {
+                        if !can_reach_exit[p] {
+                            can_reach_exit[p] = true;
+                            q.push_back(p);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Iterative postorder DFS on rev_adj from exit_id; reverse for RPO.
+        let mut visited = vec![false; total_nodes];
+        let mut postorder = Vec::with_capacity(total_nodes);
+        let mut dfs_stack: Vec<(usize, usize)> = Vec::with_capacity(total_nodes);
+        visited[exit_id] = true;
+        dfs_stack.push((exit_id, 0));
+        while let Some((node, next_idx)) = dfs_stack.last_mut() {
+            let u = *node;
+            let idx = *next_idx;
+            if idx < rev_adj[u].len() {
+                *next_idx += 1;
+                let v = rev_adj[u][idx];
+                if !visited[v] {
+                    visited[v] = true;
+                    dfs_stack.push((v, 0));
+                }
+            } else {
+                postorder.push(u);
+                dfs_stack.pop();
+            }
+        }
+        postorder.reverse();
+        let rpo = postorder;
+        let mut rpo_num = vec![usize::MAX; total_nodes];
+        for (idx, &node) in rpo.iter().enumerate() {
+            rpo_num[node] = idx;
+        }
+
+        const UNDEF: usize = usize::MAX;
+        let mut ipdom = vec![UNDEF; total_nodes];
+        ipdom[exit_id] = exit_id;
+
+        let mut changed = true;
+        let mut iters = 0usize;
+        let max_iters = total_nodes + 16;
+        while changed && iters < max_iters {
+            changed = false;
+            iters += 1;
+            for &b in rpo.iter().skip(1) {
+                let mut new_ipdom = UNDEF;
+                for &p in &fwd_succs[b] {
+                    if ipdom[p] != UNDEF {
+                        if new_ipdom == UNDEF {
+                            new_ipdom = p;
+                        } else {
+                            new_ipdom = chk_intersect(p, new_ipdom, &ipdom, &rpo_num);
+                        }
+                    }
+                }
+                if new_ipdom != UNDEF && ipdom[b] != new_ipdom {
+                    ipdom[b] = new_ipdom;
+                    changed = true;
+                }
+            }
+        }
+
+        let mut children = vec![Vec::new(); total_nodes];
+        for b in 0..num_blocks {
+            let parent = ipdom[b];
+            if parent < total_nodes && parent != b {
+                children[parent].push(b);
+            }
+        }
+
+        let mut tin = vec![0usize; total_nodes];
+        let mut tout = vec![0usize; total_nodes];
+        let mut timer = 0usize;
+        let mut tour_stack: Vec<(usize, usize)> = Vec::with_capacity(total_nodes);
+        tin[exit_id] = timer;
+        timer += 1;
+        tour_stack.push((exit_id, 0));
+        while let Some((node, next_idx)) = tour_stack.last_mut() {
+            let u = *node;
+            let idx = *next_idx;
+            if idx < children[u].len() {
+                *next_idx += 1;
+                let child = children[u][idx];
+                tin[child] = timer;
+                timer += 1;
+                tour_stack.push((child, 0));
+            } else {
+                tout[u] = timer;
+                timer += 1;
+                tour_stack.pop();
+            }
+        }
+
+        Self { ipdom, tin, tout }
+    }
+
+    /// Returns true iff `dom` post-dominates `node` (inclusive).
+    fn post_dominates(&self, dom: usize, node: usize) -> bool {
+        if dom >= self.tin.len() || node >= self.tin.len() {
+            return false;
+        }
+        if self.tout[dom] == 0 || self.tout[node] == 0 {
+            return dom == node;
+        }
+        self.tin[dom] <= self.tin[node] && self.tout[node] <= self.tout[dom]
+    }
+}
+
 fn compute_cdg(insns: &[Instruction], blocks: &[BasicBlock]) -> Vec<Vec<u32>> {
     let num_blocks = blocks.len();
     if num_blocks == 0 {
         return Vec::new();
     }
-    let exit_block = num_blocks;
-    let total_nodes = num_blocks + 1;
 
-    // Reverse graph edges from exit_block to find nodes that can reach EXIT.
-    let mut rev_adj = vec![Vec::new(); total_nodes];
-    for (b_id, blk) in blocks.iter().enumerate() {
-        for &s_id in &blk.succs {
-            if s_id < total_nodes {
-                rev_adj[s_id].push(b_id);
-            }
-        }
-    }
+    let pdom_tree = PostDomTree::build(blocks);
 
-    let mut can_reach_exit = vec![false; total_nodes];
-    let mut q = VecDeque::new();
-    can_reach_exit[exit_block] = true;
-    q.push_back(exit_block);
-    while let Some(u) = q.pop_front() {
-        for &p in &rev_adj[u] {
-            if !can_reach_exit[p] {
-                can_reach_exit[p] = true;
-                q.push_back(p);
-            }
-        }
-    }
-
-    // pdom[node][dom] == true iff `dom` post-dominates `node`.
-    let mut pdom = vec![vec![false; total_nodes]; total_nodes];
-    for (node, row) in pdom.iter_mut().enumerate() {
-        if node == exit_block {
-            row[exit_block] = true;
-        } else if can_reach_exit[node] {
-            for (d, bit) in row.iter_mut().enumerate() {
-                *bit = can_reach_exit[d];
-            }
-        }
-    }
-
-    let mut changed = true;
-    let mut iters = 0usize;
-    while changed && iters < 256 {
-        changed = false;
-        iters += 1;
-        for b_id in (0..num_blocks).rev() {
-            if !can_reach_exit[b_id] {
-                continue;
-            }
-            let valid_succs: Vec<usize> = blocks[b_id]
-                .succs
-                .iter()
-                .copied()
-                .filter(|&s_id| can_reach_exit[s_id])
-                .collect();
-            if valid_succs.is_empty() {
-                continue;
-            }
-            let mut new_row = vec![true; total_nodes];
-            for &s_id in &valid_succs {
-                for (d, bit) in new_row.iter_mut().enumerate() {
-                    *bit &= pdom[s_id][d];
-                }
-            }
-            new_row[b_id] = true;
-            if new_row != pdom[b_id] {
-                pdom[b_id] = new_row;
-                changed = true;
-            }
-        }
-    }
-
-    // Block y is control-dependent on block x iff:
-    // there exists edge x -> s such that y in pdom[s], and !(y in pdom[x] && y != x).
+    // Block y is control-dependent on branch block x iff:
+    // there exists normal edge x -> s such that y post-dominates s, and !(y post-dominates x && y != x).
     let mut cdg_preds = vec![BTreeSet::new(); num_blocks];
     for (x, x_blk) in blocks.iter().enumerate() {
         let term_op = insns[x_blk.end_idx].opcode;
-        if x_blk.succs.len() <= 1 || (!is_cond_branch(term_op) && !is_switch(term_op)) {
+        if x_blk.normal_succs.len() <= 1 || (!is_cond_branch(term_op) && !is_switch(term_op)) {
             continue;
         }
         let term_bci = insns[x_blk.end_idx].bci;
-        for &s_id in &x_blk.succs {
-            if !can_reach_exit[s_id] {
+        let stop = pdom_tree.ipdom[x];
+        for &s_id in &x_blk.normal_succs {
+            if s_id >= num_blocks {
                 continue;
             }
-            for y in 0..num_blocks {
-                if pdom[s_id][y] && (!pdom[x][y] || y == x) {
-                    cdg_preds[y].insert(term_bci);
+            let mut runner = s_id;
+            while runner < num_blocks && runner != stop {
+                if runner == x || !pdom_tree.post_dominates(runner, x) {
+                    cdg_preds[runner].insert(term_bci);
+                } else {
+                    break;
                 }
+                let next = pdom_tree.ipdom[runner];
+                if next == runner || next == usize::MAX {
+                    break;
+                }
+                runner = next;
             }
         }
     }
@@ -1262,6 +1439,7 @@ fn step_instruction(
     deps_out: &mut BTreeSet<u32>,
     is_unmodified_param: &mut bool,
     call_args_out: &mut Option<Vec<BTreeSet<u32>>>,
+    array_ref_out: &mut Option<BTreeSet<u32>>,
 ) {
     let op = insn.opcode;
     let bci = insn.bci;
@@ -1299,12 +1477,27 @@ fn step_instruction(
         OP_LDC | OP_LDC_W => stack.push(StackVal::from_bci(bci, false)),
         OP_LDC2_W => stack.push(StackVal::from_bci(bci, true)),
         op if is_array_load(op) => {
-            pop_n_deps(stack, 2, deps_out);
+            if let Some(idx_val) = stack.pop() {
+                deps_out.extend(idx_val.producers);
+            }
+            if let Some(arr_val) = stack.pop() {
+                deps_out.extend(&arr_val.producers);
+                *array_ref_out = Some(arr_val.producers);
+            }
             let is_cat2 = op == OP_LALOAD || op == OP_DALOAD;
             stack.push(StackVal::from_bci(bci, is_cat2));
         }
         op if is_array_store(op) => {
-            pop_n_deps(stack, 3, deps_out);
+            if let Some(val) = stack.pop() {
+                deps_out.extend(val.producers);
+            }
+            if let Some(idx_val) = stack.pop() {
+                deps_out.extend(idx_val.producers);
+            }
+            if let Some(arr_val) = stack.pop() {
+                deps_out.extend(&arr_val.producers);
+                *array_ref_out = Some(arr_val.producers);
+            }
         }
         OP_POP => {
             let _ = stack.pop();
@@ -1628,6 +1821,7 @@ fn analyze_method(cv: &ClassView<'_>, method: &MethodView<'_>, code: &CodeView<'
     let mut data_deps_sets = vec![BTreeSet::new(); insns.len()];
     let mut is_unmodified_param_load = vec![false; insns.len()];
     let mut call_arg_producers = HashMap::new();
+    let mut array_ref_producers: HashMap<u32, BTreeSet<u32>> = HashMap::new();
 
     if !blocks.is_empty() {
         let mut block_in: Vec<Option<DataflowState>> = vec![None; blocks.len()];
@@ -1651,6 +1845,7 @@ fn analyze_method(cv: &ClassView<'_>, method: &MethodView<'_>, code: &CodeView<'
             let blk = &blocks[b_id];
             for idx in blk.start_idx..=blk.end_idx {
                 let mut call_args = None;
+                let mut array_ref = None;
                 step_instruction(
                     &insns[idx],
                     cv,
@@ -1659,6 +1854,7 @@ fn analyze_method(cv: &ClassView<'_>, method: &MethodView<'_>, code: &CodeView<'
                     &mut data_deps_sets[idx],
                     &mut is_unmodified_param_load[idx],
                     &mut call_args,
+                    &mut array_ref,
                 );
                 if let Some(args) = call_args {
                     let entry = call_arg_producers
@@ -1670,6 +1866,12 @@ fn analyze_method(cv: &ClassView<'_>, method: &MethodView<'_>, code: &CodeView<'
                     for (slot, set) in args.into_iter().enumerate() {
                         entry[slot].extend(set);
                     }
+                }
+                if let Some(arr_prods) = array_ref {
+                    array_ref_producers
+                        .entry(insns[idx].bci)
+                        .or_default()
+                        .extend(arr_prods);
                 }
             }
 
@@ -1713,6 +1915,7 @@ fn analyze_method(cv: &ClassView<'_>, method: &MethodView<'_>, code: &CodeView<'
         data_deps,
         is_unmodified_param_load,
         call_arg_producers,
+        array_ref_producers,
     })
 }
 
@@ -2079,6 +2282,103 @@ enum SharedReadTarget {
         method: String,
         field_key: Option<(String, String, String)>,
     },
+    ArrayElement {
+        field_key: Option<(String, String, String)>,
+    },
+}
+
+fn trace_producers_to_field(
+    cv: &ClassView<'_>,
+    analysis: &MethodAnalysis,
+    initial_prods: &BTreeSet<u32>,
+) -> Option<(String, String, String)> {
+    let mut queue: VecDeque<u32> = initial_prods.iter().copied().collect();
+    let mut visited = BTreeSet::new();
+    while let Some(p_bci) = queue.pop_front() {
+        if !visited.insert(p_bci) {
+            continue;
+        }
+        let Some(&p_idx) = analysis.bci_to_idx.get(&p_bci) else {
+            continue;
+        };
+        let p_insn = &analysis.insns[p_idx];
+        if p_insn.opcode == OP_GETFIELD || p_insn.opcode == OP_GETSTATIC {
+            if let Some(target) = field_ref_target(cv, p_insn) {
+                return Some(target);
+            }
+        } else if local_load_slot(p_insn).is_some()
+            || local_store_slot(p_insn).is_some()
+            || p_insn.opcode == OP_CHECKCAST
+        {
+            for &dep_bci in &analysis.data_deps[p_idx] {
+                if !visited.contains(&dep_bci) {
+                    queue.push_back(dep_bci);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn callee_slot_to_arg_idx(method: &MethodView<'_>) -> HashMap<u16, usize> {
+    let mut map = HashMap::new();
+    let is_static = (method.access_flags & ACC_STATIC) != 0;
+    let mut slot: u16 = 0;
+    let mut arg_idx: usize = 0;
+    if !is_static {
+        map.insert(slot, arg_idx);
+        slot += 1;
+        arg_idx += 1;
+    }
+    for ty in parse_descriptor_param_types(s(&method.descriptor)) {
+        map.insert(slot, arg_idx);
+        slot += if ty == "J" || ty == "D" { 2 } else { 1 };
+        arg_idx += 1;
+    }
+    map
+}
+
+fn caller_seeds_for_tainted_params(
+    caller_entry: &ResolvedEntry<'_>,
+    caller_seed: u32,
+    tainted_params: &BTreeSet<usize>,
+) -> Vec<u32> {
+    if tainted_params.is_empty() {
+        return vec![caller_seed];
+    }
+    let Some(arg_prods) = caller_entry.analysis.call_arg_producers.get(&caller_seed) else {
+        return vec![caller_seed];
+    };
+    let mut seeds = BTreeSet::new();
+    for &param_idx in tainted_params {
+        if let Some(prods) = arg_prods.get(param_idx) {
+            seeds.extend(prods.iter().copied());
+        }
+    }
+    if seeds.is_empty() {
+        return vec![caller_seed];
+    }
+    if let Some(&seed_idx) = caller_entry.analysis.bci_to_idx.get(&caller_seed) {
+        let b_id = caller_entry.analysis.insn_to_block[seed_idx];
+        seeds.extend(caller_entry.analysis.cdg_block_preds[b_id].iter().copied());
+    }
+    seeds.into_iter().collect()
+}
+
+fn field_matches_target(
+    class_map: &HashMap<&str, &ClassView<'_>>,
+    a_owner: &str,
+    a_name: &str,
+    a_desc: &str,
+    b_owner: &str,
+    b_name: &str,
+    b_desc: &str,
+) -> bool {
+    a_name == b_name
+        && a_desc == b_desc
+        && (a_owner == b_owner
+            || class_hierarchy_matches(class_map, a_owner, b_owner)
+            || class_hierarchy_matches(class_map, b_owner, a_owner))
 }
 
 struct ResolvedEntry<'a> {
@@ -2091,12 +2391,14 @@ struct ResolvedEntry<'a> {
 
 fn resolve_frames<'a>(
     trace: &ParsedCrashTrace,
-    root_frame_idx: usize,
+    frame_range: std::ops::Range<usize>,
     classes: &'a [ClassView<'a>],
     class_map: &HashMap<&'a str, &'a ClassView<'a>>,
 ) -> Result<Vec<ResolvedEntry<'a>>> {
     let mut resolved = Vec::new();
-    let frame_slice = &trace.frames[root_frame_idx.min(trace.frames.len())..];
+    let start = frame_range.start.min(trace.frames.len());
+    let end = frame_range.end.min(trace.frames.len()).max(start);
+    let frame_slice = &trace.frames[start..end];
 
     // Pre-extract caller invoke targets per frame line to support call-chain continuity.
     let mut caller_invokes: Vec<Vec<(String, String, String)>> = vec![Vec::new(); frame_slice.len()];
@@ -2219,28 +2521,42 @@ fn resolve_frames<'a>(
     Ok(resolved)
 }
 
-fn backward_slice_entry(
+fn backward_slice_entry_seeds(
     entry: &ResolvedEntry<'_>,
-    seed_bci: u32,
+    seed_bcis: &[u32],
     field_flags: &HashMap<(String, String, String), u16>,
     ef_fields: &BTreeSet<(String, String, String)>,
-) -> (Vec<u32>, bool, BTreeSet<SharedReadTarget>, Vec<SurgicalBreakpoint>) {
+) -> (
+    Vec<u32>,
+    bool,
+    BTreeSet<usize>,
+    BTreeSet<SharedReadTarget>,
+    Vec<SurgicalBreakpoint>,
+) {
     let analysis = &entry.analysis;
     let mut visited_bcis = BTreeSet::new();
     let mut queue = VecDeque::new();
 
-    if analysis.bci_to_idx.contains_key(&seed_bci) {
-        visited_bcis.insert(seed_bci);
-        queue.push_back(seed_bci);
+    for &seed_bci in seed_bcis {
+        if analysis.bci_to_idx.contains_key(&seed_bci) && visited_bcis.insert(seed_bci) {
+            queue.push_back(seed_bci);
+        }
     }
 
+    let slot_to_arg = callee_slot_to_arg_idx(entry.method);
     let mut hit_unmodified_param = false;
+    let mut tainted_params = BTreeSet::new();
     while let Some(bci) = queue.pop_front() {
         let Some(&idx) = analysis.bci_to_idx.get(&bci) else {
             continue;
         };
         if analysis.is_unmodified_param_load[idx] {
             hit_unmodified_param = true;
+            if let Some((slot, _)) = local_load_slot(&analysis.insns[idx]) {
+                if let Some(&arg_idx) = slot_to_arg.get(&slot) {
+                    tainted_params.insert(arg_idx);
+                }
+            }
         }
         for &dep_bci in &analysis.data_deps[idx] {
             if visited_bcis.insert(dep_bci) {
@@ -2290,6 +2606,15 @@ fn backward_slice_entry(
                 }
             }
             op if is_array_load(op) => {
+                let field_key = analysis
+                    .array_ref_producers
+                    .get(&bci)
+                    .and_then(|prods| trace_producers_to_field(entry.cv, analysis, prods));
+                let ref_str = field_key
+                    .as_ref()
+                    .map(|(o, n, d)| format!("{o}.{n}:{d}[]"))
+                    .unwrap_or_else(|| "array_element".to_string());
+                reads.insert(SharedReadTarget::ArrayElement { field_key });
                 bps.push(SurgicalBreakpoint {
                     class_name: class_dot.clone(),
                     method_name: method_name.clone(),
@@ -2297,30 +2622,18 @@ fn backward_slice_entry(
                     bci,
                     role: BreakpointRole::WindowOpenAfter,
                     line: entry.code.line_for_bci(bci),
-                    field_ref: Some("array_element".to_string()),
+                    field_ref: Some(ref_str),
                 });
             }
             op if is_invoke(op) => {
                 if let Some((owner, mname, desc)) = invoke_target(entry.cv, insn) {
                     if is_shared_collection_or_atomic_read(&owner, &mname) {
-                        // Try to trace receiver field if available.
                         let recv_field = analysis
                             .call_arg_producers
                             .get(&bci)
                             .and_then(|args| args.first())
                             .and_then(|recv_prods| {
-                                recv_prods.iter().find_map(|&p_bci| {
-                                    analysis.bci_to_idx.get(&p_bci).and_then(|&p_idx| {
-                                        let p_insn = &analysis.insns[p_idx];
-                                        if p_insn.opcode == OP_GETFIELD
-                                            || p_insn.opcode == OP_GETSTATIC
-                                        {
-                                            field_ref_target(entry.cv, p_insn)
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                })
+                                trace_producers_to_field(entry.cv, analysis, recv_prods)
                             });
                         let ref_str = format!("{owner}#{mname}{desc}");
                         reads.insert(SharedReadTarget::CollectionOrAtomic {
@@ -2347,6 +2660,7 @@ fn backward_slice_entry(
     (
         visited_bcis.into_iter().collect(),
         hit_unmodified_param,
+        tainted_params,
         reads,
         bps,
     )
@@ -2361,7 +2675,9 @@ pub fn slice_crash_trace_with_summary(
     classes: &[ClassView<'_>],
     summary: Option<&super::cha_summary::ClasspathSummary>,
 ) -> Result<SliceResult> {
-    let (parsed_trace, root_frame_idx) = parse_jvm_stack_trace_internal(trace_text);
+    const MAX_UNTYPED_ARRAY_MUTATORS: usize = 64;
+
+    let (parsed_trace, frame_range) = parse_jvm_stack_trace_internal(trace_text);
 
     let ef_fields: BTreeSet<(String, String, String)> = summary
         .map(|s_info| {
@@ -2373,6 +2689,7 @@ pub fn slice_crash_trace_with_summary(
         })
         .unwrap_or_default();
 
+    // First-entry-wins class_map (matching JVM classpath precedence).
     let mut class_map: HashMap<&str, &ClassView<'_>> = HashMap::new();
     let mut field_flags: HashMap<(String, String, String), u16> = HashMap::new();
     for cv in classes {
@@ -2392,7 +2709,7 @@ pub fn slice_crash_trace_with_summary(
         }
     }
 
-    let resolved_entries = resolve_frames(&parsed_trace, root_frame_idx, classes, &class_map)?;
+    let resolved_entries = resolve_frames(&parsed_trace, frame_range, classes, &class_map)?;
     let resolved_frames: Vec<ResolvedFrame> =
         resolved_entries.iter().map(|e| e.frame.clone()).collect();
 
@@ -2426,19 +2743,26 @@ pub fn slice_crash_trace_with_summary(
             field_ref: seed_field_ref,
         });
 
-        let (_, mut need_caller, reads0, bps0) =
-            backward_slice_entry(crash_entry, seed_bci, &field_flags, &ef_fields);
+        let (_, mut need_caller, mut tainted_params, reads0, bps0) =
+            backward_slice_entry_seeds(crash_entry, &[seed_bci], &field_flags, &ef_fields);
         causal_read_targets.extend(reads0);
         breakpoints.extend(bps0);
 
         if (need_caller || causal_read_targets.is_empty()) && resolved_entries.len() > 1 {
             for caller_entry in resolved_entries.iter().skip(1) {
                 let caller_seed = caller_entry.frame.seed_bci;
-                let (_, hit_param, reads_c, bps_c) =
-                    backward_slice_entry(caller_entry, caller_seed, &field_flags, &ef_fields);
+                let caller_seeds =
+                    caller_seeds_for_tainted_params(caller_entry, caller_seed, &tainted_params);
+                let (_, hit_param, next_tainted, reads_c, bps_c) = backward_slice_entry_seeds(
+                    caller_entry,
+                    &caller_seeds,
+                    &field_flags,
+                    &ef_fields,
+                );
                 causal_read_targets.extend(reads_c);
                 breakpoints.extend(bps_c);
                 need_caller = hit_param;
+                tainted_params = next_tainted;
                 if !need_caller && !causal_read_targets.is_empty() {
                     break;
                 }
@@ -2454,12 +2778,30 @@ pub fn slice_crash_trace_with_summary(
             SharedReadTarget::CollectionOrAtomic { owner, method, .. } => {
                 causal_shared_reads.insert(format!("{owner}#{method}"));
             }
+            SharedReadTarget::ArrayElement { field_key } => {
+                if let Some((owner, name, desc)) = field_key {
+                    causal_shared_reads.insert(format!("{owner}.{name}:{desc}[]"));
+                } else {
+                    causal_shared_reads.insert("array_element".to_string());
+                }
+            }
         }
     }
 
-    // Whole-program mutator discovery across all classes (excluding <init> and <clinit>).
+    // Whole-program mutator discovery across all winning classes (excluding <init> and <clinit>).
     if !causal_read_targets.is_empty() {
+        let has_array_reads = causal_read_targets
+            .iter()
+            .any(|rt| matches!(rt, SharedReadTarget::ArrayElement { .. }));
+        let mut untyped_array_mutators = 0usize;
+
         for cv in classes {
+            if class_map
+                .get(s(&cv.this_class))
+                .map_or(false, |&winner| !std::ptr::eq(winner, cv))
+            {
+                continue;
+            }
             let class_dot = s(&cv.this_class).replace('/', ".");
             for method in &cv.methods {
                 let mname = s(&method.name);
@@ -2473,6 +2815,8 @@ pub fn slice_crash_trace_with_summary(
                     continue;
                 };
                 let mdesc = s(&method.descriptor);
+                let mut method_analysis: Option<Option<MethodAnalysis>> = None;
+
                 for insn in &insns {
                     match insn.opcode {
                         OP_PUTFIELD | OP_PUTSTATIC => {
@@ -2486,15 +2830,10 @@ pub fn slice_crash_trace_with_summary(
                                 }
                                 let matches = causal_read_targets.iter().any(|rt| match rt {
                                     SharedReadTarget::Field { owner, name, desc } => {
-                                        w_name == *name
-                                            && w_desc == *desc
-                                            && (w_owner == *owner
-                                                || class_hierarchy_matches(
-                                                    &class_map, &w_owner, owner,
-                                                )
-                                                || class_hierarchy_matches(
-                                                    &class_map, owner, &w_owner,
-                                                ))
+                                        field_matches_target(
+                                            &class_map, &w_owner, &w_name, &w_desc, owner, name,
+                                            desc,
+                                        )
                                     }
                                     SharedReadTarget::CollectionOrAtomic {
                                         field_key: Some((fo, fnm, fds)),
@@ -2520,32 +2859,155 @@ pub fn slice_crash_trace_with_summary(
                                 }
                             }
                         }
+                        op if is_array_store(op) && has_array_reads => {
+                            let needs_field_trace = causal_read_targets.iter().any(|rt| {
+                                matches!(
+                                    rt,
+                                    SharedReadTarget::ArrayElement {
+                                        field_key: Some(_)
+                                    }
+                                )
+                            });
+                            let traced_field = if needs_field_trace {
+                                method_analysis
+                                    .get_or_insert_with(|| analyze_method(cv, method, code).ok())
+                                    .as_ref()
+                                    .and_then(|a| {
+                                        a.array_ref_producers
+                                            .get(&insn.bci)
+                                            .and_then(|prods| trace_producers_to_field(cv, a, prods))
+                                    })
+                            } else {
+                                None
+                            };
+
+                            let mut matched_ref: Option<String> = None;
+                            let mut matched_untyped = false;
+                            for rt in &causal_read_targets {
+                                match rt {
+                                    SharedReadTarget::ArrayElement {
+                                        field_key: Some((fo, fnm, fds)),
+                                    } => {
+                                        if let Some((ref ao, ref anm, ref ads)) = traced_field {
+                                            if field_matches_target(
+                                                &class_map, ao, anm, ads, fo, fnm, fds,
+                                            ) {
+                                                matched_ref = Some(format!("{ao}.{anm}:{ads}[]"));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    SharedReadTarget::ArrayElement { field_key: None } => {
+                                        if untyped_array_mutators < MAX_UNTYPED_ARRAY_MUTATORS {
+                                            matched_ref = Some("array_element".to_string());
+                                            matched_untyped = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+
+                            if let Some(a_ref) = matched_ref {
+                                if matched_untyped {
+                                    untyped_array_mutators += 1;
+                                }
+                                causal_mutators.insert(format!(
+                                    "{class_dot}#{mname}:{mdesc}@{}:{a_ref}",
+                                    insn.bci
+                                ));
+                                breakpoints.insert(SurgicalBreakpoint {
+                                    class_name: class_dot.clone(),
+                                    method_name: mname.to_string(),
+                                    descriptor: mdesc.to_string(),
+                                    bci: insn.bci,
+                                    role: BreakpointRole::ConflictWrite,
+                                    line: code.line_for_bci(insn.bci),
+                                    field_ref: Some(a_ref),
+                                });
+                            }
+                        }
                         op if is_invoke(op) => {
                             if let Some((w_owner, w_mname, w_desc)) = invoke_target(cv, insn) {
                                 if is_shared_collection_or_atomic_write(&w_owner, &w_mname) {
+                                    let needs_recv_trace = causal_read_targets.iter().any(|rt| {
+                                        matches!(
+                                            rt,
+                                            SharedReadTarget::CollectionOrAtomic {
+                                                field_key: Some(_),
+                                                ..
+                                            } | SharedReadTarget::Field { .. }
+                                        )
+                                    });
+                                    let recv_field = if needs_recv_trace {
+                                        method_analysis
+                                            .get_or_insert_with(|| {
+                                                analyze_method(cv, method, code).ok()
+                                            })
+                                            .as_ref()
+                                            .and_then(|a| {
+                                                a.call_arg_producers
+                                                    .get(&insn.bci)
+                                                    .and_then(|args| args.first())
+                                                    .and_then(|prods| {
+                                                        trace_producers_to_field(cv, a, prods)
+                                                    })
+                                            })
+                                    } else {
+                                        None
+                                    };
+
                                     let matches = causal_read_targets.iter().any(|rt| match rt {
-                                        SharedReadTarget::CollectionOrAtomic { owner, .. } => {
-                                            w_owner == *owner
+                                        SharedReadTarget::CollectionOrAtomic {
+                                            owner,
+                                            field_key,
+                                            ..
+                                        } => {
+                                            let owner_ok = w_owner == *owner
                                                 || class_hierarchy_matches(
                                                     &class_map, &w_owner, owner,
                                                 )
                                                 || class_hierarchy_matches(
                                                     &class_map, owner, &w_owner,
-                                                )
+                                                );
+                                            if !owner_ok {
+                                                return false;
+                                            }
+                                            match field_key {
+                                                Some((fo, fnm, fds)) => recv_field
+                                                    .as_ref()
+                                                    .map_or(false, |(ro, rnm, rds)| {
+                                                        field_matches_target(
+                                                            &class_map, ro, rnm, rds, fo, fnm, fds,
+                                                        )
+                                                    }),
+                                                None => true,
+                                            }
                                         }
-                                        SharedReadTarget::Field { desc, .. } => {
+                                        SharedReadTarget::Field { owner, name, desc } => {
                                             let internal_field_type = desc
                                                 .strip_prefix('L')
                                                 .and_then(|d| d.strip_suffix(';'))
                                                 .unwrap_or("");
-                                            !internal_field_type.is_empty()
+                                            let type_ok = !internal_field_type.is_empty()
                                                 && (internal_field_type == w_owner
                                                     || class_hierarchy_matches(
                                                         &class_map,
                                                         internal_field_type,
                                                         &w_owner,
-                                                    ))
+                                                    ));
+                                            type_ok
+                                                && recv_field.as_ref().map_or(
+                                                    false,
+                                                    |(ro, rnm, rds)| {
+                                                        field_matches_target(
+                                                            &class_map, ro, rnm, rds, owner, name,
+                                                            desc,
+                                                        )
+                                                    },
+                                                )
                                         }
+                                        SharedReadTarget::ArrayElement { .. } => false,
                                     });
                                     if matches {
                                         let m_ref = format!("{w_owner}#{w_mname}{w_desc}");
@@ -3416,7 +3878,17 @@ Caused by: org.opentest4j.AssertionFailedError: expected: <10> but was: <7>
         let mut deps = BTreeSet::new();
         let mut unmod = false;
         let mut call_args = None;
-        step_instruction(&dup_insn, &cv, &mut state, 1, &mut deps, &mut unmod, &mut call_args);
+        let mut arr_ref = None;
+        step_instruction(
+            &dup_insn,
+            &cv,
+            &mut state,
+            1,
+            &mut deps,
+            &mut unmod,
+            &mut call_args,
+            &mut arr_ref,
+        );
 
         assert_eq!(state.stack.len(), 5);
         let prods: Vec<Vec<u32>> = state
@@ -3448,6 +3920,7 @@ Caused by: org.opentest4j.AssertionFailedError: expected: <10> but was: <7>
             &mut lneg_deps,
             &mut unmod,
             &mut call_args,
+            &mut arr_ref,
         );
         assert_eq!(lneg_state.stack.len(), 1);
         assert!(lneg_state.stack[0].is_cat2);
@@ -3472,6 +3945,7 @@ Caused by: org.opentest4j.AssertionFailedError: expected: <10> but was: <7>
             &mut lshl_deps,
             &mut unmod,
             &mut call_args,
+            &mut arr_ref,
         );
         assert_eq!(lshl_state.stack.len(), 1);
         assert!(lshl_state.stack[0].is_cat2);
@@ -3627,6 +4101,759 @@ Caused by: org.opentest4j.AssertionFailedError: expected: <10> but was: <7>
         }));
         assert!(bps.iter().any(|bp| {
             bp.role == BreakpointRole::ConflictWrite && bp.bci == 7
+        }));
+    }
+
+    #[test]
+    fn post_dom_tree_chk_handles_diamond_loop_and_infinite_loop() {
+        let mk_insn = |bci: u32, opcode: u8| Instruction {
+            bci,
+            opcode,
+            len: 1,
+            wide: false,
+            operand: Operand::None,
+        };
+
+        // 1. Diamond: 0 -> {1, 2}, 1 -> 3, 2 -> 3, 3 -> exit(4)
+        let diamond_insns = vec![
+            mk_insn(0, OP_IFEQ),
+            mk_insn(3, OP_GOTO),
+            mk_insn(6, OP_NOP),
+            mk_insn(7, OP_RETURN),
+        ];
+        let diamond_blocks = vec![
+            BasicBlock {
+                start_idx: 0,
+                end_idx: 0,
+                normal_succs: vec![1, 2],
+                succs: vec![1, 2],
+            },
+            BasicBlock {
+                start_idx: 1,
+                end_idx: 1,
+                normal_succs: vec![3],
+                succs: vec![3],
+            },
+            BasicBlock {
+                start_idx: 2,
+                end_idx: 2,
+                normal_succs: vec![3],
+                succs: vec![3],
+            },
+            BasicBlock {
+                start_idx: 3,
+                end_idx: 3,
+                normal_succs: vec![4],
+                succs: vec![4],
+            },
+        ];
+        let pdom = PostDomTree::build(&diamond_blocks);
+        assert_eq!(pdom.ipdom[3], 4);
+        assert_eq!(pdom.ipdom[1], 3);
+        assert_eq!(pdom.ipdom[2], 3);
+        assert_eq!(pdom.ipdom[0], 3);
+        assert!(pdom.post_dominates(3, 0));
+        assert!(!pdom.post_dominates(1, 0));
+        assert!(!pdom.post_dominates(0, 3));
+        let cdg = compute_cdg(&diamond_insns, &diamond_blocks);
+        assert_eq!(cdg, vec![vec![], vec![0], vec![0], vec![]]);
+
+        // 2. While loop: 0 -> 1, 1 -> {2, 3}, 2 -> 1, 3 -> exit(4)
+        let loop_insns = vec![
+            mk_insn(0, OP_NOP),
+            mk_insn(1, OP_IFEQ),
+            mk_insn(4, OP_GOTO),
+            mk_insn(7, OP_RETURN),
+        ];
+        let loop_blocks = vec![
+            BasicBlock {
+                start_idx: 0,
+                end_idx: 0,
+                normal_succs: vec![1],
+                succs: vec![1],
+            },
+            BasicBlock {
+                start_idx: 1,
+                end_idx: 1,
+                normal_succs: vec![2, 3],
+                succs: vec![2, 3],
+            },
+            BasicBlock {
+                start_idx: 2,
+                end_idx: 2,
+                normal_succs: vec![1],
+                succs: vec![1],
+            },
+            BasicBlock {
+                start_idx: 3,
+                end_idx: 3,
+                normal_succs: vec![4],
+                succs: vec![4],
+            },
+        ];
+        let loop_pdom = PostDomTree::build(&loop_blocks);
+        assert_eq!(loop_pdom.ipdom[3], 4);
+        assert_eq!(loop_pdom.ipdom[1], 3);
+        assert_eq!(loop_pdom.ipdom[2], 1);
+        assert_eq!(loop_pdom.ipdom[0], 1);
+        let loop_cdg = compute_cdg(&loop_insns, &loop_blocks);
+        assert_eq!(loop_cdg, vec![vec![], vec![1], vec![1], vec![]]);
+
+        // 3. Infinite loop branch: 0 -> {1, 2}, 1 -> exit(4), 2 -> 3, 3 -> 2
+        let inf_insns = vec![
+            mk_insn(0, OP_IFEQ),
+            mk_insn(3, OP_RETURN),
+            mk_insn(4, OP_NOP),
+            mk_insn(5, OP_GOTO),
+        ];
+        let inf_blocks = vec![
+            BasicBlock {
+                start_idx: 0,
+                end_idx: 0,
+                normal_succs: vec![1, 2],
+                succs: vec![1, 2],
+            },
+            BasicBlock {
+                start_idx: 1,
+                end_idx: 1,
+                normal_succs: vec![4],
+                succs: vec![4],
+            },
+            BasicBlock {
+                start_idx: 2,
+                end_idx: 2,
+                normal_succs: vec![3],
+                succs: vec![3],
+            },
+            BasicBlock {
+                start_idx: 3,
+                end_idx: 3,
+                normal_succs: vec![2],
+                succs: vec![2],
+            },
+        ];
+        let inf_pdom = PostDomTree::build(&inf_blocks);
+        assert_eq!(inf_pdom.ipdom[0], 4);
+        let inf_cdg = compute_cdg(&inf_insns, &inf_blocks);
+        assert_eq!(inf_cdg, vec![vec![], vec![0], vec![0], vec![0]]);
+    }
+
+    #[test]
+    fn try_catch_blocks_do_not_create_spurious_cdg_edges() {
+        use super::super::parser::test_builder::ClassBuilder;
+        use super::super::parser::{ExceptionHandler, LineNumberEntry, ACC_PUBLIC};
+
+        let mut cb = ClassBuilder::new("com/example/TryBox");
+        cb.add_field(0x0002, "flag", "Z");
+        cb.add_field(0x0002, "msg", "Ljava/lang/String;");
+        let f_flag = cb.add_fieldref("com/example/TryBox", "flag", "Z");
+        let f_msg = cb.add_fieldref("com/example/TryBox", "msg", "Ljava/lang/String;");
+        let m_helper = cb.add_methodref("com/example/TryBox", "helper", "()V");
+        let m_len = cb.add_methodref("java/lang/String", "length", "()I");
+
+        cb.add_method_full(
+            ACC_PUBLIC,
+            "helper",
+            "()V",
+            1,
+            1,
+            Some(vec![OP_RETURN]),
+            Vec::new(),
+            vec![LineNumberEntry {
+                start_pc: 0,
+                line_number: 5,
+            }],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        // try { if (flag) { helper(); } return msg.length(); } catch (Exception e) { return 0; }
+        // 0: aload_0; 1: getfield flag; 4: ifeq +7 (->11);
+        // 7: aload_0; 8: invokevirtual helper;
+        // 11: aload_0; 12: getfield msg; 15: invokevirtual length; 18: ireturn;
+        // 19: astore_1; 20: iconst_0; 21: ireturn
+        let mut run_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        run_code.extend_from_slice(&u16_be(f_flag));
+        run_code.push(OP_IFEQ);
+        run_code.extend_from_slice(&7i16.to_be_bytes());
+        run_code.extend_from_slice(&[OP_ALOAD_0, OP_INVOKEVIRTUAL]);
+        run_code.extend_from_slice(&u16_be(m_helper));
+        run_code.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        run_code.extend_from_slice(&u16_be(f_msg));
+        run_code.push(OP_INVOKEVIRTUAL);
+        run_code.extend_from_slice(&u16_be(m_len));
+        run_code.extend_from_slice(&[OP_IRETURN, OP_ASTORE_1, 0x03, OP_IRETURN]);
+
+        cb.add_method_full(
+            ACC_PUBLIC,
+            "run",
+            "()I",
+            2,
+            2,
+            Some(run_code),
+            vec![ExceptionHandler {
+                start_pc: 0,
+                end_pc: 19,
+                handler_pc: 19,
+                catch_type: Some("java/lang/Exception".to_string()),
+            }],
+            vec![
+                LineNumberEntry {
+                    start_pc: 0,
+                    line_number: 10,
+                },
+                LineNumberEntry {
+                    start_pc: 7,
+                    line_number: 11,
+                },
+                LineNumberEntry {
+                    start_pc: 11,
+                    line_number: 13,
+                },
+                LineNumberEntry {
+                    start_pc: 19,
+                    line_number: 15,
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        let bytes = cb.build();
+        let cv = parse_class(&bytes).unwrap();
+        let run_method = cv.methods.iter().find(|m| m.name == "run").unwrap();
+        let analysis = analyze_method(&cv, run_method, run_method.code.as_ref().unwrap()).unwrap();
+
+        let b_helper = analysis.insn_to_block[analysis.bci_to_idx[&8]];
+        let b_msg = analysis.insn_to_block[analysis.bci_to_idx[&12]];
+        let b_catch = analysis.insn_to_block[analysis.bci_to_idx[&19]];
+
+        assert_eq!(analysis.cdg_block_preds[b_helper], vec![4]);
+        assert!(
+            analysis.cdg_block_preds[b_msg].is_empty(),
+            "post-if block inside try must not inherit spurious CDG edge via catch handler"
+        );
+        assert!(
+            analysis.cdg_block_preds[b_catch].is_empty(),
+            "catch handler must not be control-dependent on try-region blocks"
+        );
+
+        let trace = r#"java.lang.NullPointerException: Cannot invoke "java.lang.String.length()" because "this.msg" is null
+	at com.example.TryBox.run(TryBox.java:13)"#;
+        let res = slice_crash_trace(trace, &[cv]).unwrap();
+        assert!(!res
+            .target_bci_set
+            .causal_shared_reads
+            .iter()
+            .any(|r| r.contains("flag")));
+        assert!(res
+            .target_bci_set
+            .causal_shared_reads
+            .iter()
+            .any(|r| r == "com/example/TryBox.msg:Ljava/lang/String;"));
+    }
+
+    #[test]
+    fn slices_array_element_read_and_discovers_field_scoped_astore_mutators() {
+        let mut b = MiniClassBuilder::new("com/example/ArrBox", "java/lang/Object");
+        b.add_field(0x0002, "arrA", "[Ljava/lang/Object;");
+        b.add_field(0x0002, "arrB", "[Ljava/lang/Object;");
+        let f_arr_a = b.fieldref("com/example/ArrBox", "arrA", "[Ljava/lang/Object;");
+        let f_arr_b = b.fieldref("com/example/ArrBox", "arrB", "[Ljava/lang/Object;");
+        let m_tostr = b.methodref("java/lang/Object", "toString", "()Ljava/lang/String;");
+        let m_len = b.methodref("java/lang/String", "length", "()I");
+
+        // readA(): 0: aload_0; 1: getfield arrA; 4: iconst_0; 5: aaload; 6: invokevirtual toString; 9: invokevirtual length; 12: ireturn
+        let mut read_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        read_code.extend_from_slice(&u16_be(f_arr_a));
+        read_code.extend_from_slice(&[0x03, 0x32, OP_INVOKEVIRTUAL]); // iconst_0, aaload
+        read_code.extend_from_slice(&u16_be(m_tostr));
+        read_code.push(OP_INVOKEVIRTUAL);
+        read_code.extend_from_slice(&u16_be(m_len));
+        read_code.push(OP_IRETURN);
+        b.add_method(0x0001, "readA", "()I", 3, 1, read_code, vec![(0, 10), (5, 11)]);
+
+        // writeA(Object v): 0: aload_0; 1: getfield arrA; 4: iconst_0; 5: aload_1; 6: aastore; 7: return
+        let mut write_a = vec![OP_ALOAD_0, OP_GETFIELD];
+        write_a.extend_from_slice(&u16_be(f_arr_a));
+        write_a.extend_from_slice(&[0x03, OP_ALOAD_1, 0x53, OP_RETURN]);
+        b.add_method(
+            0x0001,
+            "writeA",
+            "(Ljava/lang/Object;)V",
+            3,
+            2,
+            write_a,
+            vec![(0, 20)],
+        );
+
+        // writeB(Object v): mutates arrB, should NOT match arrA read!
+        let mut write_b = vec![OP_ALOAD_0, OP_GETFIELD];
+        write_b.extend_from_slice(&u16_be(f_arr_b));
+        write_b.extend_from_slice(&[0x03, OP_ALOAD_1, 0x53, OP_RETURN]);
+        b.add_method(
+            0x0001,
+            "writeB",
+            "(Ljava/lang/Object;)V",
+            3,
+            2,
+            write_b,
+            vec![(0, 30)],
+        );
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let trace = r#"java.lang.NullPointerException: Cannot invoke "java.lang.Object.toString()" because "this.arrA[0]" is null
+	at com.example.ArrBox.readA(ArrBox.java:11)"#;
+
+        let res = slice_crash_trace(trace, &[cv]).unwrap();
+        assert!(res
+            .target_bci_set
+            .causal_shared_reads
+            .iter()
+            .any(|r| r == "com/example/ArrBox.arrA:[Ljava/lang/Object;[]"));
+        assert!(res.target_bci_set.breakpoints.iter().any(|bp| {
+            bp.role == BreakpointRole::WindowOpenAfter
+                && bp.method_name == "readA"
+                && bp.bci == 5
+        }));
+        assert!(res.target_bci_set.breakpoints.iter().any(|bp| {
+            bp.role == BreakpointRole::ConflictWrite
+                && bp.method_name == "writeA"
+                && bp.bci == 6
+        }));
+        assert!(!res.target_bci_set.breakpoints.iter().any(|bp| {
+            bp.role == BreakpointRole::ConflictWrite && bp.method_name == "writeB"
+        }));
+    }
+
+    #[test]
+    fn slices_untyped_array_parameter_read_discovers_astore_mutator() {
+        let mut b = MiniClassBuilder::new("com/example/ParamArr", "java/lang/Object");
+
+        // static readParam(int[] xs): 0: aload_0; 1: iconst_0; 2: iaload; 3: ireturn
+        b.add_method(
+            0x0009,
+            "readParam",
+            "([I)I",
+            2,
+            1,
+            vec![OP_ALOAD_0, 0x03, OP_IALOAD, OP_IRETURN],
+            vec![(0, 10)],
+        );
+        // static writeParam(int[] xs): 0: aload_0; 1: iconst_0; 2: iconst_1; 3: iastore; 4: return
+        b.add_method(
+            0x0009,
+            "writeParam",
+            "([I)V",
+            3,
+            1,
+            vec![OP_ALOAD_0, 0x03, 0x04, 0x4F, OP_RETURN],
+            vec![(0, 20)],
+        );
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let trace = r#"java.lang.NullPointerException: Cannot load from int array because "xs" is null
+	at com.example.ParamArr.readParam(ParamArr.java:10)"#;
+
+        let res = slice_crash_trace(trace, &[cv]).unwrap();
+        assert!(res
+            .target_bci_set
+            .causal_shared_reads
+            .iter()
+            .any(|r| r == "array_element"));
+        assert!(res.target_bci_set.breakpoints.iter().any(|bp| {
+            bp.role == BreakpointRole::WindowOpenAfter
+                && bp.method_name == "readParam"
+                && bp.bci == 2
+        }));
+        assert!(res.target_bci_set.breakpoints.iter().any(|bp| {
+            bp.role == BreakpointRole::ConflictWrite
+                && bp.method_name == "writeParam"
+                && bp.bci == 3
+        }));
+    }
+
+    #[test]
+    fn collection_or_atomic_filters_mutators_by_field_key() {
+        let mut b = MiniClassBuilder::new("com/example/AtomicBox", "java/lang/Object");
+        b.add_field(
+            0x0002,
+            "counterA",
+            "Ljava/util/concurrent/atomic/AtomicInteger;",
+        );
+        b.add_field(
+            0x0002,
+            "counterB",
+            "Ljava/util/concurrent/atomic/AtomicInteger;",
+        );
+        b.add_field(0x0002, "msg", "Ljava/lang/String;");
+
+        let f_ca = b.fieldref(
+            "com/example/AtomicBox",
+            "counterA",
+            "Ljava/util/concurrent/atomic/AtomicInteger;",
+        );
+        let f_cb = b.fieldref(
+            "com/example/AtomicBox",
+            "counterB",
+            "Ljava/util/concurrent/atomic/AtomicInteger;",
+        );
+        let f_msg = b.fieldref("com/example/AtomicBox", "msg", "Ljava/lang/String;");
+        let m_get = b.methodref("java/util/concurrent/atomic/AtomicInteger", "get", "()I");
+        let m_inc = b.methodref(
+            "java/util/concurrent/atomic/AtomicInteger",
+            "incrementAndGet",
+            "()I",
+        );
+        let m_len = b.methodref("java/lang/String", "length", "()I");
+
+        // readA(): 0: aload_0; 1: getfield counterA; 4: invokevirtual get; 7: ifeq +11 (->18);
+        // 10: aload_0; 11: getfield msg; 14: invokevirtual length; 17: ireturn;
+        // 18: iconst_0; 19: ireturn
+        let mut read_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        read_code.extend_from_slice(&u16_be(f_ca));
+        read_code.push(OP_INVOKEVIRTUAL);
+        read_code.extend_from_slice(&u16_be(m_get));
+        read_code.push(OP_IFEQ);
+        read_code.extend_from_slice(&11i16.to_be_bytes());
+        read_code.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        read_code.extend_from_slice(&u16_be(f_msg));
+        read_code.push(OP_INVOKEVIRTUAL);
+        read_code.extend_from_slice(&u16_be(m_len));
+        read_code.extend_from_slice(&[OP_IRETURN, 0x03, OP_IRETURN]);
+        b.add_method(
+            0x0001,
+            "readA",
+            "()I",
+            2,
+            1,
+            read_code,
+            vec![(0, 10), (10, 11), (18, 12)],
+        );
+
+        let mut inc_a = vec![OP_ALOAD_0, OP_GETFIELD];
+        inc_a.extend_from_slice(&u16_be(f_ca));
+        inc_a.push(OP_INVOKEVIRTUAL);
+        inc_a.extend_from_slice(&u16_be(m_inc));
+        inc_a.extend_from_slice(&[OP_POP, OP_RETURN]);
+        b.add_method(0x0001, "incA", "()V", 2, 1, inc_a, vec![(0, 20)]);
+
+        let mut inc_b = vec![OP_ALOAD_0, OP_GETFIELD];
+        inc_b.extend_from_slice(&u16_be(f_cb));
+        inc_b.push(OP_INVOKEVIRTUAL);
+        inc_b.extend_from_slice(&u16_be(m_inc));
+        inc_b.extend_from_slice(&[OP_POP, OP_RETURN]);
+        b.add_method(0x0001, "incB", "()V", 2, 1, inc_b, vec![(0, 30)]);
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let trace = r#"java.lang.NullPointerException: Cannot invoke "java.lang.String.length()" because "this.msg" is null
+	at com.example.AtomicBox.readA(AtomicBox.java:11)"#;
+
+        let res = slice_crash_trace(trace, &[cv]).unwrap();
+        let bps = &res.target_bci_set.breakpoints;
+        assert!(bps.iter().any(|bp| {
+            bp.role == BreakpointRole::WindowOpenAfter
+                && bp.method_name == "readA"
+                && bp.bci == 4
+        }));
+        assert!(bps.iter().any(|bp| {
+            bp.role == BreakpointRole::ConflictWrite
+                && bp.method_name == "incA"
+                && bp.bci == 4
+        }));
+        assert!(!bps.iter().any(|bp| {
+            bp.role == BreakpointRole::ConflictWrite && bp.method_name == "incB"
+        }));
+    }
+
+    #[test]
+    fn excludes_suppressed_frames_and_bounds_multi_exception_logs() {
+        let mut b = MiniClassBuilder::new("com/example/Box", "java/lang/Object");
+        b.add_field(0x0002, "fieldRun", "Ljava/lang/String;");
+        b.add_field(0x0002, "fieldClose", "Ljava/lang/String;");
+        b.add_field(0x0002, "fieldSecond", "Ljava/lang/String;");
+        let f_run = b.fieldref("com/example/Box", "fieldRun", "Ljava/lang/String;");
+        let f_close = b.fieldref("com/example/Box", "fieldClose", "Ljava/lang/String;");
+        let f_sec = b.fieldref("com/example/Box", "fieldSecond", "Ljava/lang/String;");
+        let m_len = b.methodref("java/lang/String", "length", "()I");
+
+        for (mname, fref, line) in [("run", f_run, 11u16), ("close", f_close, 20), ("second", f_sec, 30)] {
+            let mut code = vec![OP_ALOAD_0, OP_GETFIELD];
+            code.extend_from_slice(&u16_be(fref));
+            code.push(OP_INVOKEVIRTUAL);
+            code.extend_from_slice(&u16_be(m_len));
+            code.push(OP_IRETURN);
+            b.add_method(0x0001, mname, "()I", 2, 1, code, vec![(0, line)]);
+        }
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+
+        // 1. Active exception followed by Suppressed: (and nested Caused by: inside Suppressed:)
+        let trace_sup = r#"java.lang.NullPointerException: Cannot invoke "java.lang.String.length()" because "this.fieldRun" is null
+	at com.example.Box.run(Box.java:11)
+	Suppressed: java.io.IOException: close failed
+		at com.example.Box.close(Box.java:20)
+	Caused by: java.lang.IllegalStateException: nested suppressed cause
+		at com.example.Box.second(Box.java:30)"#;
+        let res_sup = slice_crash_trace(trace_sup, std::slice::from_ref(&cv)).unwrap();
+        assert_eq!(
+            res_sup.parsed_trace.exception_type.as_deref(),
+            Some("java.lang.NullPointerException")
+        );
+        assert_eq!(res_sup.resolved_frames.len(), 1);
+        assert_eq!(res_sup.resolved_frames[0].method_name, "run");
+        assert!(!res_sup
+            .target_bci_set
+            .causal_shared_reads
+            .iter()
+            .any(|r| r.contains("fieldClose") || r.contains("fieldSecond")));
+
+        // 2. Wrapper -> Suppressed -> Caused by -> Suppressed
+        let trace_chain = r#"java.lang.RuntimeException: outer
+	at com.example.Box.second(Box.java:30)
+	Suppressed: java.io.IOException: sup1
+		at com.example.Box.close(Box.java:20)
+Caused by: java.lang.NullPointerException: Cannot invoke "java.lang.String.length()" because "this.fieldRun" is null
+	at com.example.Box.run(Box.java:11)
+	Suppressed: java.io.IOException: sup2
+		at com.example.Box.close(Box.java:20)"#;
+        let res_chain = slice_crash_trace(trace_chain, std::slice::from_ref(&cv)).unwrap();
+        assert_eq!(
+            res_chain.parsed_trace.exception_type.as_deref(),
+            Some("java.lang.NullPointerException")
+        );
+        assert_eq!(res_chain.resolved_frames.len(), 1);
+        assert_eq!(res_chain.resolved_frames[0].method_name, "run");
+
+        // 3. Multi-exception log stops at first exception block's frame_end_idx
+        let trace_multi = r#"java.lang.NullPointerException: Cannot invoke "java.lang.String.length()" because "this.fieldRun" is null
+	at com.example.Box.run(Box.java:11)
+
+java.lang.IllegalStateException: second unrelated failure
+	at com.example.Box.second(Box.java:30)
+Caused by: java.lang.RuntimeException: second cause
+	at com.example.Box.close(Box.java:20)"#;
+        let res_multi = slice_crash_trace(trace_multi, &[cv]).unwrap();
+        assert_eq!(
+            res_multi.parsed_trace.exception_type.as_deref(),
+            Some("java.lang.NullPointerException")
+        );
+        assert_eq!(res_multi.resolved_frames.len(), 1);
+        assert_eq!(res_multi.resolved_frames[0].method_name, "run");
+    }
+
+    #[test]
+    fn inter_frame_tainted_param_filtering_excludes_untainted_arg_fields() {
+        let mut b = MiniClassBuilder::new("com/example/ParamFilter", "java/lang/Object");
+        b.add_field(0x0002, "fieldA", "Ljava/lang/String;");
+        b.add_field(0x0002, "fieldB", "Ljava/lang/String;");
+        let f_a = b.fieldref("com/example/ParamFilter", "fieldA", "Ljava/lang/String;");
+        let f_b = b.fieldref("com/example/ParamFilter", "fieldB", "Ljava/lang/String;");
+        let m_check = b.methodref(
+            "com/example/ParamFilter",
+            "check",
+            "(Ljava/lang/String;Ljava/lang/String;)I",
+        );
+        let m_len = b.methodref("java/lang/String", "length", "()I");
+
+        // check(String a, String b): 0: aload_2; 1: invokevirtual length; 4: ireturn
+        // Only parameter 2 (b) is tainted; parameter 1 (a) is never read!
+        let mut check_code = vec![OP_ALOAD_2, OP_INVOKEVIRTUAL];
+        check_code.extend_from_slice(&u16_be(m_len));
+        check_code.push(OP_IRETURN);
+        b.add_method(
+            0x0001,
+            "check",
+            "(Ljava/lang/String;Ljava/lang/String;)I",
+            1,
+            3,
+            check_code,
+            vec![(0, 10)],
+        );
+
+        // entry(): 0: aload_0; 1: aload_0; 2: getfield fieldA; 5: aload_0; 6: getfield fieldB;
+        // 9: invokevirtual check; 12: ireturn
+        let mut entry_code = vec![OP_ALOAD_0, OP_ALOAD_0, OP_GETFIELD];
+        entry_code.extend_from_slice(&u16_be(f_a));
+        entry_code.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        entry_code.extend_from_slice(&u16_be(f_b));
+        entry_code.push(OP_INVOKEVIRTUAL);
+        entry_code.extend_from_slice(&u16_be(m_check));
+        entry_code.push(OP_IRETURN);
+        b.add_method(0x0001, "entry", "()I", 3, 1, entry_code, vec![(0, 20)]);
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let trace = r#"java.lang.NullPointerException: Cannot invoke "java.lang.String.length()" because "b" is null
+	at com.example.ParamFilter.check(ParamFilter.java:10)
+	at com.example.ParamFilter.entry(ParamFilter.java:20)"#;
+
+        let res = slice_crash_trace(trace, &[cv]).unwrap();
+        assert!(res
+            .target_bci_set
+            .causal_shared_reads
+            .iter()
+            .any(|r| r == "com/example/ParamFilter.fieldB:Ljava/lang/String;"));
+        assert!(!res
+            .target_bci_set
+            .causal_shared_reads
+            .iter()
+            .any(|r| r == "com/example/ParamFilter.fieldA:Ljava/lang/String;"));
+        assert!(res.target_bci_set.breakpoints.iter().any(|bp| {
+            bp.role == BreakpointRole::WindowOpenAfter
+                && bp.method_name == "entry"
+                && bp.bci == 6
+        }));
+        assert!(!res.target_bci_set.breakpoints.iter().any(|bp| {
+            bp.role == BreakpointRole::WindowOpenAfter
+                && bp.method_name == "entry"
+                && bp.bci == 2
+        }));
+    }
+
+    #[test]
+    fn class_map_first_wins_uses_first_classview() {
+        let build_dup = |field_name: &str, with_mutator: bool| -> Vec<u8> {
+            let mut b = MiniClassBuilder::new("com/example/DupClass", "java/lang/Object");
+            b.add_field(0x0002, field_name, "Ljava/lang/String;");
+            let f_ref = b.fieldref("com/example/DupClass", field_name, "Ljava/lang/String;");
+            let m_len = b.methodref("java/lang/String", "length", "()I");
+
+            let mut read_code = vec![OP_ALOAD_0, OP_GETFIELD];
+            read_code.extend_from_slice(&u16_be(f_ref));
+            read_code.push(OP_INVOKEVIRTUAL);
+            read_code.extend_from_slice(&u16_be(m_len));
+            read_code.push(OP_IRETURN);
+            b.add_method(0x0001, "readVal", "()I", 2, 1, read_code, vec![(0, 10)]);
+
+            if with_mutator {
+                let mut mut_code = vec![OP_ALOAD_0, OP_ACONST_NULL, OP_PUTFIELD];
+                mut_code.extend_from_slice(&u16_be(f_ref));
+                mut_code.push(OP_RETURN);
+                b.add_method(
+                    0x0001,
+                    "mutateShadowed",
+                    "()V",
+                    2,
+                    1,
+                    mut_code,
+                    vec![(0, 20)],
+                );
+            }
+            b.build()
+        };
+
+        let bytes1 = build_dup("primary", false);
+        let bytes2 = build_dup("shadowed", true);
+        let cv1 = parse_class(&bytes1).unwrap();
+        let cv2 = parse_class(&bytes2).unwrap();
+
+        let trace = r#"java.lang.NullPointerException: Cannot invoke "java.lang.String.length()" because "s" is null
+	at com.example.DupClass.readVal(DupClass.java:10)"#;
+
+        let res = slice_crash_trace(trace, &[cv1, cv2]).unwrap();
+        assert!(res
+            .target_bci_set
+            .causal_shared_reads
+            .iter()
+            .any(|r| r == "com/example/DupClass.primary:Ljava/lang/String;"));
+        assert!(!res
+            .target_bci_set
+            .causal_shared_reads
+            .iter()
+            .any(|r| r == "com/example/DupClass.shadowed:Ljava/lang/String;"));
+        assert!(!res
+            .target_bci_set
+            .breakpoints
+            .iter()
+            .any(|bp| bp.method_name == "mutateShadowed"));
+    }
+
+    #[test]
+    fn varhandle_filters_mutators_by_field_key_and_supports_acquire_release() {
+        let mut b = MiniClassBuilder::new("com/example/VhPair", "java/lang/Object");
+        b.add_field(0x0018, "VH_A", "Ljava/lang/invoke/VarHandle;");
+        b.add_field(0x0018, "VH_B", "Ljava/lang/invoke/VarHandle;");
+        let f_vha = b.fieldref("com/example/VhPair", "VH_A", "Ljava/lang/invoke/VarHandle;");
+        let f_vhb = b.fieldref("com/example/VhPair", "VH_B", "Ljava/lang/invoke/VarHandle;");
+        let m_acq = b.methodref(
+            "java/lang/invoke/VarHandle",
+            "getAcquire",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let m_rel = b.methodref(
+            "java/lang/invoke/VarHandle",
+            "setRelease",
+            "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        );
+        let m_tostr = b.methodref("java/lang/Object", "toString", "()Ljava/lang/String;");
+        let m_len = b.methodref("java/lang/String", "length", "()I");
+
+        let mut read_a = vec![OP_GETSTATIC];
+        read_a.extend_from_slice(&u16_be(f_vha));
+        read_a.extend_from_slice(&[OP_ALOAD_0, OP_INVOKEVIRTUAL]);
+        read_a.extend_from_slice(&u16_be(m_acq));
+        read_a.push(OP_INVOKEVIRTUAL);
+        read_a.extend_from_slice(&u16_be(m_tostr));
+        read_a.push(OP_INVOKEVIRTUAL);
+        read_a.extend_from_slice(&u16_be(m_len));
+        read_a.push(OP_IRETURN);
+        b.add_method(0x0001, "readA", "()I", 3, 1, read_a, vec![(0, 10), (7, 11)]);
+
+        let mut write_a = vec![OP_GETSTATIC];
+        write_a.extend_from_slice(&u16_be(f_vha));
+        write_a.extend_from_slice(&[OP_ALOAD_0, OP_ALOAD_1, OP_INVOKEVIRTUAL]);
+        write_a.extend_from_slice(&u16_be(m_rel));
+        write_a.push(OP_RETURN);
+        b.add_method(
+            0x0001,
+            "writeA",
+            "(Ljava/lang/Object;)V",
+            3,
+            2,
+            write_a,
+            vec![(0, 20)],
+        );
+
+        let mut write_b = vec![OP_GETSTATIC];
+        write_b.extend_from_slice(&u16_be(f_vhb));
+        write_b.extend_from_slice(&[OP_ALOAD_0, OP_ALOAD_1, OP_INVOKEVIRTUAL]);
+        write_b.extend_from_slice(&u16_be(m_rel));
+        write_b.push(OP_RETURN);
+        b.add_method(
+            0x0001,
+            "writeB",
+            "(Ljava/lang/Object;)V",
+            3,
+            2,
+            write_b,
+            vec![(0, 30)],
+        );
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let trace = r#"java.lang.NullPointerException: Cannot invoke "java.lang.Object.toString()" because "v" is null
+	at com.example.VhPair.readA(VhPair.java:11)"#;
+
+        let res = slice_crash_trace(trace, &[cv]).unwrap();
+        assert!(res
+            .target_bci_set
+            .causal_shared_reads
+            .iter()
+            .any(|r| r == "java/lang/invoke/VarHandle#getAcquire"));
+        assert!(res.target_bci_set.breakpoints.iter().any(|bp| {
+            bp.role == BreakpointRole::ConflictWrite
+                && bp.method_name == "writeA"
+                && bp.bci == 5
+        }));
+        assert!(!res.target_bci_set.breakpoints.iter().any(|bp| {
+            bp.role == BreakpointRole::ConflictWrite && bp.method_name == "writeB"
         }));
     }
 }

@@ -335,17 +335,36 @@ where
     let pid = std::process::id();
     let tmp_out = cache_dir.join(format!("{cache_key}.cp.{pid}.{seq}.tmp"));
 
-    let invocation = MavenClasspathInvocation {
-        work_dir: project_dir.to_path_buf(),
-        executable: resolve_maven_executable(project_dir),
-        args: vec![
+    let root_pom = project_dir.join("pom.xml");
+    let is_submodule =
+        module.relative_path != "." && !module.relative_path.is_empty() && root_pom.is_file();
+    let args = if is_submodule {
+        vec![
+            "-f".to_string(),
+            root_pom.display().to_string(),
+            "-pl".to_string(),
+            module.relative_path.clone(),
+            "-am".to_string(),
+            "dependency:build-classpath".to_string(),
+            format!("-DincludeScope={scope}"),
+            format!("-Dmdep.outputFile={}", tmp_out.display()),
+            "-q".to_string(),
+        ]
+    } else {
+        vec![
             "-f".to_string(),
             module.pom_path.display().to_string(),
             "dependency:build-classpath".to_string(),
             format!("-DincludeScope={scope}"),
             format!("-Dmdep.outputFile={}", tmp_out.display()),
             "-q".to_string(),
-        ],
+        ]
+    };
+
+    let invocation = MavenClasspathInvocation {
+        work_dir: project_dir.to_path_buf(),
+        executable: resolve_maven_executable(project_dir),
+        args,
         output_file: tmp_out.clone(),
     };
 
@@ -1903,5 +1922,87 @@ mod tests {
             Some(repo.path())
         );
         assert!(maven_install_status(dir.path()).unwrap().resolvable);
+    }
+
+    #[test]
+    fn submodule_classpath_resolution_uses_reactor_root_pl_am_while_root_stays_direct() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("pom.xml"),
+            "<project>\
+             <modelVersion>4.0.0</modelVersion>\
+             <groupId>com.acme</groupId><artifactId>reactor</artifactId><version>1.0</version>\
+             <packaging>pom</packaging>\
+             <modules><module>common-lib</module><module>service-a</module></modules>\
+             </project>\n",
+        )
+        .unwrap();
+        for sub in ["common-lib", "service-a"] {
+            let sub_dir = dir.path().join(sub);
+            fs::create_dir_all(&sub_dir).unwrap();
+            fs::write(
+                sub_dir.join("pom.xml"),
+                format!(
+                    "<project><modelVersion>4.0.0</modelVersion><artifactId>{sub}</artifactId></project>\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let modules = discover_maven_modules(dir.path()).unwrap();
+        let root_mod = modules.iter().find(|m| m.relative_path == ".").unwrap();
+        let sub_mod = modules
+            .iter()
+            .find(|m| m.relative_path == "service-a")
+            .unwrap();
+
+        let root_pom_str = dir.path().join("pom.xml").display().to_string();
+
+        // 1. Submodule uses reactor root `-f <root>/pom.xml -pl service-a -am`.
+        let mut sub_inv_args = Vec::new();
+        let mut sub_work_dir = PathBuf::new();
+        let sub_res = resolve_maven_classpath_with(dir.path(), sub_mod, "test", |inv| {
+            sub_inv_args = inv.args.clone();
+            sub_work_dir = inv.work_dir.clone();
+            fs::write(&inv.output_file, "/repo/sibling.jar\n").unwrap();
+            Ok(MavenCommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(sub_work_dir, dir.path());
+        assert_eq!(sub_inv_args[0..6], [
+            "-f",
+            root_pom_str.as_str(),
+            "-pl",
+            "service-a",
+            "-am",
+            "dependency:build-classpath",
+        ]);
+        assert!(sub_inv_args.contains(&"-DincludeScope=test".to_string()));
+        assert!(sub_inv_args.iter().any(|a| a.starts_with("-Dmdep.outputFile=")));
+        assert_eq!(sub_inv_args.last().map(String::as_str), Some("-q"));
+        assert!(sub_res.entries.contains(&"/repo/sibling.jar".to_string()));
+
+        // 2. Root module continues to use `-f <root>/pom.xml dependency:build-classpath` without `-pl`/`-am`.
+        let mut root_inv_args = Vec::new();
+        let _root_res = resolve_maven_classpath_with(dir.path(), root_mod, "test", |inv| {
+            root_inv_args = inv.args.clone();
+            fs::write(&inv.output_file, "/repo/root.jar\n").unwrap();
+            Ok(MavenCommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            root_inv_args[0..3],
+            ["-f", root_pom_str.as_str(), "dependency:build-classpath"]
+        );
+        assert!(!root_inv_args.contains(&"-pl".to_string()));
+        assert!(!root_inv_args.contains(&"-am".to_string()));
     }
 }

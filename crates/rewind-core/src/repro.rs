@@ -1068,11 +1068,58 @@ fn evaluate_signature_counts(
 }
 
 /// Runs of one order needed before it counts as a confirmed failing / passing order.
-const ORDER_CONFIRM_RUNS: usize = 2;
+/// With 5/5 failing-order runs vs 5/5 isolated passes, one-sided Fisher's exact test yields
+/// `p = 1 / C(10, 5) = 1/252 ≈ 0.00397 < ORDER_FISHER_ALPHA`.
+const ORDER_CONFIRM_RUNS: usize = 5;
+/// Maximum one-sided Fisher's exact test p-value required to prove order dependence.
+const ORDER_FISHER_ALPHA: f64 = 0.01;
 /// Upper bound on `[P, V]` pair probes spent confirming a polluter.
 const MAX_POLLUTER_PAIR_PROBES: usize = 6;
 /// Stack frames kept per uninstrumented failure.
 const STACK_EXCERPT_LINES: usize = 12;
+
+fn ln_factorial(n: usize) -> f64 {
+    (2..=n).map(|k| (k as f64).ln()).sum()
+}
+
+fn ln_comb(n: usize, k: usize) -> f64 {
+    if k > n {
+        return f64::NEG_INFINITY;
+    }
+    if k == 0 || k == n {
+        return 0.0;
+    }
+    ln_factorial(n) - ln_factorial(k) - ln_factorial(n - k)
+}
+
+/// Exact one-sided Fisher's exact test p-value testing whether the failure rate in the
+/// non-isolated order (`order_fail / (order_fail + order_pass)`) exceeds the isolated
+/// failure rate (`iso_fail / (iso_fail + iso_pass)`).
+fn fisher_exact_one_sided_p(
+    order_fail: usize,
+    order_pass: usize,
+    iso_fail: usize,
+    iso_pass: usize,
+) -> f64 {
+    let r1 = order_fail + order_pass;
+    let r2 = iso_fail + iso_pass;
+    let c1 = order_fail + iso_fail;
+    let n = r1 + r2;
+    if r1 == 0 || r2 == 0 || n == 0 {
+        return 1.0;
+    }
+    let denom = ln_comb(n, c1);
+    let max_k = r1.min(c1);
+    let mut p = 0.0f64;
+    for k in order_fail..=max_k {
+        let c1_minus_k = c1 - k;
+        if c1_minus_k > r2 {
+            continue;
+        }
+        p += (ln_comb(r1, k) + ln_comb(r2, c1_minus_k) - denom).exp();
+    }
+    p.clamp(0.0, 1.0)
+}
 
 fn normalize_test_id(id: &str) -> &str {
     let id = id.trim();
@@ -1395,9 +1442,10 @@ impl OrderProber<'_> {
 
 /// Measure order dependence of the victim with uninstrumented launches and the same victim-specific
 /// oracle as Stage 2. `FlakeProven { Order }` needs the victim to fail with the matching failure in
-/// one order at least twice (and never pass there) and to pass alone at least twice (never failing
-/// alone). A polluter is named only after `[P, V]` fails, `[V]` passes and the other predecessors
-/// without `P` pass; otherwise it stays `None`.
+/// one order at least `ORDER_CONFIRM_RUNS` (5) times (never passing there), pass alone at least
+/// `ORDER_CONFIRM_RUNS` (5) times (never failing alone), and achieve statistical separation under a
+/// one-sided Fisher's exact test (`p < ORDER_FISHER_ALPHA`). A polluter is named only after `[P, V]`
+/// fails, `[V]` passes and the other predecessors without `P` pass; otherwise it stays `None`.
 fn measure_order_dependence(
     executor: &dyn ReproExecutor,
     plan: &ReproLaunchPlan,
@@ -1470,14 +1518,22 @@ fn measure_order_dependence(
     };
 
     let purpose = if fo == recorded { "recorded_confirm" } else { "shuffled" };
+    let iso_failed = |prober: &OrderProber<'_>| {
+        prober.count(&iso_order, true, VictimOutcome::FailedMatching)
+            + prober.count(&iso_order, true, VictimOutcome::FailedUnmatched)
+    };
     let mut extra = 0usize;
     while prober.count(&fo, false, VictimOutcome::FailedMatching) < ORDER_CONFIRM_RUNS
+        && prober.count(&fo, false, VictimOutcome::Passed) == 0
+        && iso_failed(&prober) == 0
         && extra < ORDER_CONFIRM_RUNS
     {
         prober.launch(fo.clone(), purpose)?;
         extra += 1;
     }
-    while prober.runs.iter().filter(|r| r.purpose == "isolated").count() < ORDER_CONFIRM_RUNS {
+    while prober.runs.iter().filter(|r| r.purpose == "isolated").count() < ORDER_CONFIRM_RUNS
+        && iso_failed(&prober) == 0
+    {
         prober.launch(iso_order.clone(), "isolated")?;
     }
 
@@ -1490,8 +1546,8 @@ fn measure_order_dependence(
         .count();
     let iso_runs = prober.runs.iter().filter(|r| r.purpose == "isolated").count();
     let iso_pass = prober.count(&iso_order, true, VictimOutcome::Passed);
-    let iso_fail = prober.count(&iso_order, true, VictimOutcome::FailedMatching)
-        + prober.count(&iso_order, true, VictimOutcome::FailedUnmatched);
+    let iso_fail = iso_failed(&prober);
+    let fisher_p = fisher_exact_one_sided_p(order_fail, order_pass, iso_fail, iso_pass);
 
     res.failing_order = fo.clone();
     res.shuffled_failures = order_fail;
@@ -1502,9 +1558,10 @@ fn measure_order_dependence(
     res.order_dependent = order_fail >= ORDER_CONFIRM_RUNS
         && order_pass == 0
         && iso_pass >= ORDER_CONFIRM_RUNS
-        && iso_fail == 0;
+        && iso_fail == 0
+        && fisher_p < ORDER_FISHER_ALPHA;
     let measured = format!(
-        "victim {victim} failed with the capsule failure in {order_fail}/{order_total} run(s) of order [{}] and passed alone {iso_pass}/{iso_runs}",
+        "victim {victim} failed with the capsule failure in {order_fail}/{order_total} run(s) of order [{}] and passed alone {iso_pass}/{iso_runs} (Fisher exact one-sided p={fisher_p:.4})",
         fo.join(", ")
     );
 
@@ -2672,10 +2729,15 @@ pub fn execute_repro_with_local_env(
         .filter_map(|r| victim_failure(r, &victim))
         .map(uninstrumented_failure_fingerprint)
         .collect();
+    let mut victim_passed_alone = false;
     // (b) Every rerun failed the victim with the matching failure (and, without a signature to
-    // compare against, with one identical failure fingerprint).
-    if matching == reruns && (sig.is_some() || victim_fingerprints.len() <= 1) {
-        let mut victim_passed_alone = false;
+    // compare against, with one identical failure fingerprint). Run one isolated check as an
+    // order-dependence hint, but NEVER short-circuit to `DeterministicFailure`: a high-frequency
+    // concurrency/perturbation flake can fail every uninstrumented rerun and still pass under
+    // Stage 3 schedule/perturbation exploration.
+    let all_matching_consistent =
+        matching == reruns && (sig.is_some() || victim_fingerprints.len() <= 1);
+    if all_matching_consistent {
         let victim_entry = plan
             .test_order
             .iter()
@@ -2689,29 +2751,8 @@ pub fn execute_repro_with_local_env(
                 classify_victim_outcome(&iso, &victim, sig) == VictimOutcome::Passed;
             prior_isolated.push(iso);
         }
-        if !victim_passed_alone {
-            let fp = victim_fingerprints.iter().next().cloned().unwrap_or_default();
-            let alone = if prior_isolated.is_empty() {
-                String::new()
-            } else {
-                "; the victim alone did not pass either".to_string()
-            };
-            report.stages.push(ReproStageRecord {
-                stage: 2,
-                name: "deterministic_reruns".to_string(),
-                status: "deterministic_failure".to_string(),
-                detail: format!(
-                    "failed {matching}/{reruns} uninstrumented reruns with a matching failure of {victim} ({fp}){alone}. Repeated matching failures, not a proof of invariance."
-                ),
-            });
-            report.verdict = ReproVerdict::DeterministicFailure;
-            report.culprit_ranges =
-                compute_culprit_ranges(capsule, sketch.as_ref(), None, &[], sig.is_some());
-            report.uninstrumented_runs = uninstrumented_runs;
-            return finish(report);
-        }
-        // The victim passed alone once: only a hint. The measured order probe below decides.
     }
+    let all_uninstrumented_failed = all_matching_consistent && !victim_passed_alone;
 
     // (c) Every rerun that ran the victim failed it with a different failure: the capsule failure
     // was not reproduced; the incidental failures are listed, never certified as the capsule's bug.
@@ -2735,31 +2776,46 @@ pub fn execute_repro_with_local_env(
     }
 
     let partial_uninstrumented_failure = matching > 0 && matching < reruns;
-    report.stages.push(ReproStageRecord {
-        stage: 2,
-        name: "deterministic_reruns".to_string(),
-        status: if matching == reruns {
-            if prior_isolated.is_empty() {
-                "differing_failures"
-            } else {
-                "order_hint"
-            }
-        } else if partial_uninstrumented_failure {
-            "intermittent"
-        } else if passes == reruns {
-            "all_passed"
+    let stage2_status = if all_uninstrumented_failed {
+        "all_failed"
+    } else if matching == reruns {
+        if victim_passed_alone {
+            "order_hint"
         } else {
-            "not_reproduced"
+            "differing_failures"
         }
-        .to_string(),
-        detail: format!(
+    } else if partial_uninstrumented_failure {
+        "intermittent"
+    } else if passes == reruns {
+        "all_passed"
+    } else {
+        "not_reproduced"
+    };
+    let stage2_detail = if all_uninstrumented_failed {
+        let fp = victim_fingerprints.iter().next().cloned().unwrap_or_default();
+        let alone = if prior_isolated.is_empty() {
+            String::new()
+        } else {
+            "; the victim alone did not pass either".to_string()
+        };
+        format!(
+            "failed {matching}/{reruns} uninstrumented reruns with a matching failure of {victim} ({fp}){alone}; continuing to Stage 3 schedule/perturbation exploration before ruling out flakiness ({counts})"
+        )
+    } else {
+        format!(
             "{matching}/{reruns} uninstrumented reruns failed with a matching failure ({counts}){}",
             if incidental_list.is_empty() {
                 String::new()
             } else {
                 format!("; incidental: {incidental_list}")
             }
-        ),
+        )
+    };
+    report.stages.push(ReproStageRecord {
+        stage: 2,
+        name: "deterministic_reruns".to_string(),
+        status: stage2_status.to_string(),
+        detail: stage2_detail,
     });
 
     // Stage 3: measured order probes, then sketch-guided schedule exploration.
@@ -2814,6 +2870,10 @@ pub fn execute_repro_with_local_env(
     let seeds = if cfg.seeds == 0 { 200 } else { cfg.seeds };
     let guided_outcome =
         executor.run_guided_check(&plan, sketch.as_ref(), seeds, cfg.jobs)?;
+    let guided_passed_runs = guided_outcome
+        .passed
+        .max(guided_outcome.outcome_breakdown.target_pass);
+    let guided_saw_pass = guided_passed_runs > 0;
 
     if guided_outcome.failed == 0 || guided_outcome.failing_run_ids.is_empty() {
         report.stages.push(ReproStageRecord {
@@ -2831,10 +2891,24 @@ pub fn execute_repro_with_local_env(
         } else {
             format!(" Environment mismatches: {}", env_mismatches.join("; "))
         };
-        report.verdict = if partial_uninstrumented_failure || order_suspected {
+        report.verdict = if matching > 0 && guided_saw_pass {
+            ReproVerdict::FlakeSuspected {
+                reason: format!(
+                    "Uninstrumented reruns failed with a matching failure {matching}/{reruns} times, while instrumented schedule/perturbation variation produced {guided_passed_runs} passing run(s) across {seeds} schedule(s) without reproducing the failure.{order_note}{env_suffix}"
+                ),
+            }
+        } else if partial_uninstrumented_failure || order_suspected {
             ReproVerdict::FlakeSuspected {
                 reason: format!(
                     "Uninstrumented reruns failed with a matching failure {matching}/{reruns} times, but {seeds} instrumented schedule(s) did not reproduce the failure.{order_note}{env_suffix}"
+                ),
+            }
+        } else if all_uninstrumented_failed {
+            ReproVerdict::Inconclusive {
+                reason: format!(
+                    "Uninstrumented reruns failed with a matching failure {matching}/{reruns} times, but Stage 3 executed {} guided schedule(s) with 0 passing and 0 failing target runs (valid={}), so determinism vs. flakiness could not be confirmed.{order_note}{env_suffix}",
+                    guided_outcome.total_schedules,
+                    guided_outcome.outcome_breakdown.valid_runs()
                 ),
             }
         } else {
@@ -2870,7 +2944,18 @@ pub fn execute_repro_with_local_env(
             status: "incidental_only".to_string(),
             detail: reason.clone(),
         });
-        report.verdict = ReproVerdict::Inconclusive { reason };
+        report.verdict = if (matching > 0 && guided_saw_pass)
+            || partial_uninstrumented_failure
+            || order_suspected
+        {
+            ReproVerdict::FlakeSuspected {
+                reason: format!(
+                    "Uninstrumented reruns failed with a matching failure {matching}/{reruns} times while Stage 3 observed {guided_passed_runs} passing schedule(s) without reproducing the capsule failure; {reason}"
+                ),
+            }
+        } else {
+            ReproVerdict::Inconclusive { reason }
+        };
         report.culprit_ranges =
             compute_culprit_ranges(capsule, sketch.as_ref(), None, &[], sig.is_some());
         report.guided_outcome = Some(guided_outcome);
@@ -2892,12 +2977,22 @@ pub fn execute_repro_with_local_env(
 
     // Stage 4: Run counterfactual causal proof on the failing run and map ProofVerdict.
     let proof = executor.run_prove(&plan, &failing_run_id)?;
-    report.verdict = map_proof_to_verdict(&proof);
+    let mut verdict = map_proof_to_verdict(&proof);
+    let mut stage4_detail = proof.explanation.clone();
+    if guided_saw_pass && verdict == ReproVerdict::DeterministicFailure {
+        let reason = format!(
+            "Stage 4 returned ProvenDeterministic on {failing_run_id}, but Stage 3 already observed {guided_passed_runs} passing run(s) under schedule/perturbation variation; downgrading from deterministic_failure to flake_suspected ({})",
+            proof.explanation
+        );
+        stage4_detail = reason.clone();
+        verdict = ReproVerdict::FlakeSuspected { reason };
+    }
+    report.verdict = verdict;
     report.stages.push(ReproStageRecord {
         stage: 4,
         name: "causal_proof".to_string(),
         status: proof.verdict.as_str().to_string(),
-        detail: proof.explanation.clone(),
+        detail: stage4_detail,
     });
 
     // Stage 5: Compute proven culprit ranges + ranked unproven candidates.
@@ -3321,15 +3416,44 @@ mod tests {
         let dir = tempdir().unwrap();
         let (cap, cap_path) = sample_capsule(dir.path());
         // Every launch, the victim alone included, fails with the capsule's failure.
-        let exec = ScriptedExecutor::new(|order| victim_fail_run(order));
+        // Stage 2 must NOT short-circuit; Stage 3 (guided check) and Stage 4 (proof) confirm
+        // DeterministicFailure with 0 passing schedules and a ProvenDeterministic proof.
+        let mut exec = ScriptedExecutor::new(|order| victim_fail_run(order));
+        exec.guided = GuidedCheckOutcome {
+            total_schedules: 5,
+            passed: 0,
+            failed: 5,
+            failing_run_ids: vec!["fail-det".to_string()],
+            outcome_breakdown: OutcomeBreakdown {
+                target_pass: 0,
+                target_failure: 5,
+                ..Default::default()
+            },
+            incidental_failing_run_ids: vec![],
+        };
+        exec.records.insert(
+            "fail-det".to_string(),
+            guided_fail_record("fail-det", VICTIM_FAILURE),
+        );
+        let mut det_proof = sample_proof(ProofVerdict::ProvenDeterministic, None);
+        det_proof.pivot = None;
+        det_proof.flipped_order = None;
+        det_proof.signature_matched = Some(true);
+        exec.proof = Some(det_proof);
+
         let cfg = repro_cfg(dir.path(), cap_path.clone());
         let report =
             execute_repro_with_local_env(&cap, &cfg, &matching_local_env(), true, &exec).unwrap();
 
         assert_eq!(report.verdict, ReproVerdict::DeterministicFailure);
         assert_eq!(report.uninstrumented_runs.len(), 3);
-        assert!(report.order_probe.is_none());
+        assert_eq!(*exec.guided_calls.borrow(), 1);
+        assert_eq!(*exec.proved.borrow(), vec!["fail-det".to_string()]);
+        assert!(report.order_probe.is_some());
+        assert!(report.guided_outcome.is_some());
+        assert!(report.proof.is_some());
         let stage2 = report.stages.iter().find(|s| s.stage == 2).unwrap();
+        assert_eq!(stage2.status, "all_failed");
         assert!(
             stage2
                 .detail
@@ -3337,14 +3461,13 @@ mod tests {
             "{}",
             stage2.detail
         );
-        assert!(stage2.detail.contains("not a proof of invariance"));
         assert!(report
             .culprit_ranges
             .iter()
             .any(|c| c.file == "RaceTest.java" && c.start_line == 88 && !c.proven));
 
         // Same failures but the victim passes alone: only a hint, decided by the measured probe
-        // (recorded order fails 3/3, alone passes 2/2, single predecessor => confirmed polluter).
+        // (recorded order fails 5/5, alone passes 5/5, Fisher p=1/252 < 0.01, single predecessor => confirmed polluter).
         let exec = ScriptedExecutor::new(|order| {
             if order.len() > 1 {
                 victim_fail_run(order)
@@ -3361,7 +3484,8 @@ mod tests {
             }
         );
         let op = victim.order_probe.as_ref().unwrap();
-        assert_eq!((op.shuffled_failures, op.isolated_passes), (3, 2));
+        assert_eq!((op.shuffled_failures, op.isolated_passes), (5, 5));
+        assert!(op.detail.contains("Fisher exact"), "{}", op.detail);
         assert_eq!(op.polluter.as_deref(), Some("com.example.AlphaTest#testOk"));
         assert!(victim.next_commands.iter().all(|c| !c.contains("--target")));
     }
@@ -4133,6 +4257,7 @@ mod tests {
         uninstrumented: Box<dyn Fn(&[String]) -> UninstrumentedRunResult>,
         launches: RefCell<Vec<Vec<String>>>,
         guided: GuidedCheckOutcome,
+        guided_calls: RefCell<usize>,
         records: BTreeMap<String, RunRecord>,
         proof: Option<CausalProof>,
         proved: RefCell<Vec<String>>,
@@ -4144,6 +4269,7 @@ mod tests {
                 uninstrumented: Box::new(f),
                 launches: RefCell::new(Vec::new()),
                 guided: GuidedCheckOutcome::default(),
+                guided_calls: RefCell::new(0),
                 records: BTreeMap::new(),
                 proof: None,
                 proved: RefCell::new(Vec::new()),
@@ -4168,6 +4294,7 @@ mod tests {
             _seeds: u64,
             _jobs: Option<usize>,
         ) -> Result<GuidedCheckOutcome> {
+            *self.guided_calls.borrow_mut() += 1;
             Ok(self.guided.clone())
         }
         fn run_prove(&self, _plan: &ReproLaunchPlan, failing_run_id: &str) -> Result<CausalProof> {
@@ -4640,5 +4767,333 @@ mod tests {
         proof_none.signature_matched = None;
         let ranges_none = compute_culprit_ranges(&cap, None, Some(&proof_none), &events, true);
         assert!(ranges_none.iter().all(|c| !c.proven && c.label == "candidate"), "ranges: {ranges_none:#?}");
+    }
+
+    #[test]
+    fn stage2_all_failing_runs_stage3_and_classifies_flake_when_guided_sees_pass() {
+        let dir = tempdir().unwrap();
+        let (cap, cap_path) = sample_capsule(dir.path());
+        let cfg = repro_cfg(dir.path(), cap_path);
+
+        // (a) 3/3 uninstrumented reruns fail + 1 isolated rerun fails, but Stage 3 observes passing
+        // schedules with 0 failures -> Stage 3 MUST run and classify as FlakeSuspected (never DeterministicFailure).
+        let mut exec_pass_only = ScriptedExecutor::new(|order| victim_fail_run(order));
+        exec_pass_only.guided = GuidedCheckOutcome {
+            total_schedules: 5,
+            passed: 5,
+            failed: 0,
+            failing_run_ids: vec![],
+            outcome_breakdown: OutcomeBreakdown {
+                target_pass: 5,
+                ..Default::default()
+            },
+            incidental_failing_run_ids: vec![],
+        };
+        let report_suspected = execute_repro_with_local_env(
+            &cap,
+            &cfg,
+            &matching_local_env(),
+            true,
+            &exec_pass_only,
+        )
+        .unwrap();
+        assert_eq!(*exec_pass_only.guided_calls.borrow(), 1);
+        assert_eq!(
+            report_suspected
+                .stages
+                .iter()
+                .find(|s| s.stage == 2)
+                .unwrap()
+                .status,
+            "all_failed"
+        );
+        match &report_suspected.verdict {
+            ReproVerdict::FlakeSuspected { reason } => {
+                assert!(reason.contains("3/3"), "{reason}");
+                assert!(reason.contains("5 passing run(s)"), "{reason}");
+            }
+            other => panic!("expected FlakeSuspected, got {other:?}"),
+        }
+
+        // (b) 3/3 uninstrumented reruns fail + 1 isolated fails, Stage 3 observes both passing and
+        // matching failing schedules, and Stage 4 proves schedule causality -> FlakeProven(Schedule).
+        let mut exec_proven = ScriptedExecutor::new(|order| victim_fail_run(order));
+        exec_proven.guided = GuidedCheckOutcome {
+            total_schedules: 5,
+            passed: 2,
+            failed: 3,
+            failing_run_ids: vec!["fail-race".to_string()],
+            outcome_breakdown: OutcomeBreakdown {
+                target_pass: 2,
+                target_failure: 3,
+                ..Default::default()
+            },
+            incidental_failing_run_ids: vec![],
+        };
+        exec_proven.records.insert(
+            "fail-race".to_string(),
+            guided_fail_record("fail-race", VICTIM_FAILURE),
+        );
+        let mut causal_proof = sample_proof(ProofVerdict::ProvenCausal, None);
+        causal_proof.signature_matched = Some(true);
+        exec_proven.proof = Some(causal_proof);
+        let report_proven = execute_repro_with_local_env(
+            &cap,
+            &cfg,
+            &matching_local_env(),
+            true,
+            &exec_proven,
+        )
+        .unwrap();
+        assert_eq!(*exec_proven.guided_calls.borrow(), 1);
+        assert_eq!(*exec_proven.proved.borrow(), vec!["fail-race".to_string()]);
+        assert_eq!(
+            report_proven.verdict,
+            ReproVerdict::FlakeProven {
+                kind: FlakeKind::Schedule
+            }
+        );
+
+        // (c) 3/3 uninstrumented reruns fail + 1 isolated fails, but Stage 3 executes with 0 passes
+        // and 0 failures -> Inconclusive (never DeterministicFailure without Stage 3/4 confirmation).
+        let exec_empty = ScriptedExecutor::new(|order| victim_fail_run(order));
+        let report_inconclusive = execute_repro_with_local_env(
+            &cap,
+            &cfg,
+            &matching_local_env(),
+            true,
+            &exec_empty,
+        )
+        .unwrap();
+        assert_eq!(*exec_empty.guided_calls.borrow(), 1);
+        assert!(
+            matches!(report_inconclusive.verdict, ReproVerdict::Inconclusive { .. }),
+            "expected Inconclusive, got {:?}",
+            report_inconclusive.verdict
+        );
+    }
+
+    #[test]
+    fn stage2_all_failing_downgrades_proven_deterministic_when_stage3_saw_pass() {
+        let dir = tempdir().unwrap();
+        let (cap, cap_path) = sample_capsule(dir.path());
+        let cfg = repro_cfg(dir.path(), cap_path);
+
+        for (passed_field, target_pass_field) in [(2usize, 2usize), (0usize, 1usize)] {
+            let mut exec = ScriptedExecutor::new(|order| victim_fail_run(order));
+            exec.guided = GuidedCheckOutcome {
+                total_schedules: 5,
+                passed: passed_field,
+                failed: 3,
+                failing_run_ids: vec!["fail-1".to_string()],
+                outcome_breakdown: OutcomeBreakdown {
+                    target_pass: target_pass_field,
+                    target_failure: 3,
+                    ..Default::default()
+                },
+                incidental_failing_run_ids: vec![],
+            };
+            exec.records.insert(
+                "fail-1".to_string(),
+                guided_fail_record("fail-1", VICTIM_FAILURE),
+            );
+            let mut det_proof = sample_proof(ProofVerdict::ProvenDeterministic, None);
+            det_proof.pivot = None;
+            det_proof.flipped_order = None;
+            det_proof.signature_matched = Some(true);
+            exec.proof = Some(det_proof);
+
+            let report =
+                execute_repro_with_local_env(&cap, &cfg, &matching_local_env(), true, &exec)
+                    .unwrap();
+            assert_eq!(*exec.guided_calls.borrow(), 1);
+            assert_eq!(*exec.proved.borrow(), vec!["fail-1".to_string()]);
+            match &report.verdict {
+                ReproVerdict::FlakeSuspected { reason } => {
+                    assert!(
+                        reason.contains("Stage 3 already observed"),
+                        "expected Stage 3 pass downgrade reason, got: {reason}"
+                    );
+                }
+                other => panic!(
+                    "expected FlakeSuspected downgrade when passed={passed_field}/target_pass={target_pass_field}, got {other:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn stage2_all_failing_confirms_deterministic_only_after_stage3_and_stage4() {
+        let dir = tempdir().unwrap();
+        let (cap, cap_path) = sample_capsule(dir.path());
+        let cfg = repro_cfg(dir.path(), cap_path);
+
+        let mut exec = ScriptedExecutor::new(|order| victim_fail_run(order));
+        exec.guided = GuidedCheckOutcome {
+            total_schedules: 5,
+            passed: 0,
+            failed: 5,
+            failing_run_ids: vec!["fail-det".to_string()],
+            outcome_breakdown: OutcomeBreakdown {
+                target_pass: 0,
+                target_failure: 5,
+                ..Default::default()
+            },
+            incidental_failing_run_ids: vec![],
+        };
+        exec.records.insert(
+            "fail-det".to_string(),
+            guided_fail_record("fail-det", VICTIM_FAILURE),
+        );
+        let mut det_proof = sample_proof(ProofVerdict::ProvenDeterministic, None);
+        det_proof.pivot = None;
+        det_proof.flipped_order = None;
+        det_proof.signature_matched = Some(true);
+        exec.proof = Some(det_proof);
+
+        let report =
+            execute_repro_with_local_env(&cap, &cfg, &matching_local_env(), true, &exec).unwrap();
+        assert_eq!(*exec.guided_calls.borrow(), 1);
+        assert_eq!(*exec.proved.borrow(), vec!["fail-det".to_string()]);
+        assert_eq!(
+            report.stages.iter().find(|s| s.stage == 2).unwrap().status,
+            "all_failed"
+        );
+        assert!(report.stages.iter().any(|s| s.stage == 4));
+        assert_eq!(report.verdict, ReproVerdict::DeterministicFailure);
+    }
+
+    #[test]
+    fn order_probe_requires_statistical_separation_before_flake_proven() {
+        // Direct Fisher exact test verification:
+        // 2/2 vs 2/2 => p = 1 / C(4,2) = 1/6 ≈ 0.1667 > 0.05 (NOT statistically significant).
+        let p_2_2 = fisher_exact_one_sided_p(2, 0, 0, 2);
+        assert!(p_2_2 > 0.05, "expected p(2,0,0,2) > 0.05, got {p_2_2}");
+        assert!((p_2_2 - (1.0 / 6.0)).abs() < 1e-9, "got {p_2_2}");
+
+        // 4/4 vs 4/4 => p = 1 / C(8,4) = 1/70 ≈ 0.0143 > 0.01.
+        let p_4_4 = fisher_exact_one_sided_p(4, 0, 0, 4);
+        assert!(
+            p_4_4 > ORDER_FISHER_ALPHA,
+            "expected p(4,0,0,4) > {ORDER_FISHER_ALPHA}, got {p_4_4}"
+        );
+
+        // 5/5 vs 5/5 => p = 1 / C(10,5) = 1/252 ≈ 0.00397 < 0.01 (statistically significant).
+        let p_5_5 = fisher_exact_one_sided_p(5, 0, 0, 5);
+        assert!(
+            p_5_5 < ORDER_FISHER_ALPHA,
+            "expected p(5,0,0,5) < {ORDER_FISHER_ALPHA}, got {p_5_5}"
+        );
+        assert!((p_5_5 - (1.0 / 252.0)).abs() < 1e-9, "got {p_5_5}");
+
+        // Partial separation (5/5 fail vs 1/5 fail in isolation): p = 5/210 = 1/42 ≈ 0.0238 > 0.01.
+        let p_partial = fisher_exact_one_sided_p(5, 0, 1, 4);
+        assert!(p_partial > ORDER_FISHER_ALPHA, "got {p_partial}");
+
+        // Degenerate zero-count group yields 1.0.
+        assert_eq!(fisher_exact_one_sided_p(0, 0, 0, 5), 1.0);
+        assert_eq!(ORDER_CONFIRM_RUNS, 5);
+
+        let dir = tempdir().unwrap();
+        let (cap, cap_path) = sample_capsule(dir.path());
+        let cfg = repro_cfg(dir.path(), cap_path);
+        let plan = build_launch_plan(&cap, &cfg.capsule_path).unwrap();
+        let sig = extract_expected_signature_from_capsule(&cap);
+
+        // 1. Clean 5/5 failing-order vs 5/5 isolated pass -> order_dependent == true and FlakeProven(Order).
+        let exec_clean = ScriptedExecutor::new(|order| {
+            if order.len() > 1 {
+                victim_fail_run(order)
+            } else {
+                victim_pass_run(order)
+            }
+        });
+        let report_clean = execute_repro_with_local_env(
+            &cap,
+            &cfg,
+            &matching_local_env(),
+            true,
+            &exec_clean,
+        )
+        .unwrap();
+        assert_eq!(
+            report_clean.verdict,
+            ReproVerdict::FlakeProven {
+                kind: FlakeKind::Order
+            }
+        );
+        let op_clean = report_clean.order_probe.as_ref().unwrap();
+        assert!(op_clean.order_dependent);
+        assert_eq!(op_clean.shuffled_failures, ORDER_CONFIRM_RUNS);
+        assert_eq!(op_clean.shuffled_passes, 0);
+        assert_eq!(op_clean.isolated_passes, ORDER_CONFIRM_RUNS);
+        assert_eq!(op_clean.isolated_failures, 0);
+        assert!(op_clean.detail.contains("p=0.0040"), "{}", op_clean.detail);
+
+        // 2. Partial separation: 1 pass in failing order on the 4th run (after 3 Stage 2 failures)
+        // must stop confirmation early and yield order_dependent == false.
+        let recorded = plan.test_order.clone();
+        let recorded_runs = vec![
+            victim_fail_run(&recorded),
+            victim_fail_run(&recorded),
+            victim_fail_run(&recorded),
+        ];
+        let fo_calls = std::rc::Rc::new(RefCell::new(0usize));
+        let fo_calls_ref = fo_calls.clone();
+        let exec_fo_pass = ScriptedExecutor::new(move |order| {
+            if order.len() > 1 {
+                let mut c = fo_calls_ref.borrow_mut();
+                *c += 1;
+                // First confirmation run passes -> breaks separation immediately.
+                victim_pass_run(order)
+            } else {
+                victim_pass_run(order)
+            }
+        });
+        let probe_fo_pass = measure_order_dependence(
+            &exec_fo_pass,
+            &plan,
+            sig.as_ref(),
+            &recorded_runs,
+            &[],
+            3,
+        )
+        .unwrap();
+        assert!(!probe_fo_pass.order_dependent);
+        assert_eq!(*fo_calls.borrow(), 1, "should stop early once fo passes");
+        assert_eq!(probe_fo_pass.shuffled_failures, 3);
+        assert_eq!(probe_fo_pass.shuffled_passes, 1);
+
+        // 3. Partial separation: failing order fails 5/5, but isolated fails on its 3rd run ->
+        // must stop isolated probing early and yield order_dependent == false.
+        let iso_calls = std::rc::Rc::new(RefCell::new(0usize));
+        let iso_calls_ref = iso_calls.clone();
+        let exec_iso_fail = ScriptedExecutor::new(move |order| {
+            if order.len() > 1 {
+                victim_fail_run(order)
+            } else {
+                let mut c = iso_calls_ref.borrow_mut();
+                *c += 1;
+                if *c == 3 {
+                    victim_fail_run(order)
+                } else {
+                    victim_pass_run(order)
+                }
+            }
+        });
+        let probe_iso_fail = measure_order_dependence(
+            &exec_iso_fail,
+            &plan,
+            sig.as_ref(),
+            &recorded_runs,
+            &[],
+            3,
+        )
+        .unwrap();
+        assert!(!probe_iso_fail.order_dependent);
+        assert_eq!(*iso_calls.borrow(), 3, "should stop early once isolated fails");
+        assert_eq!(probe_iso_fail.shuffled_failures, 5);
+        assert_eq!(probe_iso_fail.isolated_passes, 2);
+        assert_eq!(probe_iso_fail.isolated_failures, 1);
     }
 }

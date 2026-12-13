@@ -119,6 +119,7 @@ const OP_I2S: u8 = 0x93;
 const OP_LCMP: u8 = 0x94;
 const OP_DCMPG: u8 = 0x98;
 const OP_IFEQ: u8 = 0x99;
+const OP_IFNE: u8 = 0x9A;
 const OP_IFLE: u8 = 0x9E;
 const OP_IF_ICMPEQ: u8 = 0x9F;
 const OP_IF_ACMPNE: u8 = 0xA6;
@@ -447,8 +448,92 @@ fn is_cas_call(owner: &str, name: &str) -> bool {
 // Program index
 // ---------------------------------------------------------------------------
 
+fn canonical_nest_host<'a>(cv: &'a ClassView<'_>) -> &'a str {
+    cv.nest_host.as_deref().unwrap_or_else(|| {
+        let cls = s(&cv.this_class);
+        cls.split('$').next().unwrap_or(cls)
+    })
+}
+
+/// Trace the value operand of a `PUTFIELD`/`PUTSTATIC` inside `<init>`/`<clinit>` backwards
+/// through `OP_CHECKCAST`, `OP_DUP`, and `ASTORE`/`ALOAD` local spills (Kotlin/javac patterns)
+/// to recover candidate runtime types.
+fn trace_init_value_types(cv: &ClassView<'_>, insns: &[Instruction], put_idx: usize) -> Vec<String> {
+    let mut types = Vec::new();
+    let Some(mut cur) = put_idx.checked_sub(1) else {
+        return types;
+    };
+    let mut steps = 0usize;
+    while steps < 16 {
+        steps += 1;
+        let op = insns[cur].opcode;
+        if is_invoke(op) {
+            if op == OP_INVOKEDYNAMIC {
+                if let Some(c_desc) = invoke_dynamic_descriptor(cv, &insns[cur]) {
+                    let ret = c_desc.rsplit(')').next().unwrap_or("V");
+                    let ty = ret.trim_start_matches('L').trim_end_matches(';').to_string();
+                    if !ty.is_empty() && ty != "V" {
+                        types.push(ty);
+                    }
+                }
+            } else if let Some((c_owner, c_name, c_desc)) = invoke_target(cv, &insns[cur]) {
+                let ty = if c_name == "<init>" {
+                    c_owner
+                } else {
+                    let ret = c_desc.rsplit(')').next().unwrap_or("V");
+                    ret.trim_start_matches('L').trim_end_matches(';').to_string()
+                };
+                if !ty.is_empty() && ty != "V" {
+                    types.push(ty);
+                }
+            }
+            break;
+        } else if op == OP_CHECKCAST {
+            if let Operand::CpIndex(cp_idx) = insns[cur].operand {
+                if let Ok(cast_ty) = cv.cp.class_name(cp_idx) {
+                    types.push(cast_ty.into_owned());
+                }
+            }
+            let Some(prev) = cur.checked_sub(1) else {
+                break;
+            };
+            cur = prev;
+        } else if op == OP_DUP {
+            let Some(prev) = cur.checked_sub(1) else {
+                break;
+            };
+            cur = prev;
+        } else if let Some((slot, false)) = local_load_slot(&insns[cur]) {
+            let mut found_store = None;
+            for j in (0..cur).rev() {
+                if local_store_slot(&insns[j]) == Some(slot) {
+                    found_store = Some(j);
+                    break;
+                }
+            }
+            let Some(store_idx) = found_store.and_then(|j| j.checked_sub(1)) else {
+                break;
+            };
+            cur = store_idx;
+        } else if local_store_slot(&insns[cur]).is_some()
+            && cur > 0
+            && insns[cur - 1].opcode == OP_DUP
+        {
+            // Pattern: `<producer>; dup; astore_k; putfield` leaves the dup'd value on stack.
+            let Some(prev) = cur.checked_sub(2) else {
+                break;
+            };
+            cur = prev;
+        } else {
+            break;
+        }
+    }
+    types
+}
+
 struct ProgramIndex<'a> {
     class_map: HashMap<String, &'a ClassView<'a>>,
+    nest_host_by_class: HashMap<String, String>,
     subclasses: HashMap<String, Vec<String>>,
     field_flags: HashMap<(String, String), (u16, String)>,
     fields_written_outside_init: HashSet<(String, String)>,
@@ -465,12 +550,14 @@ struct ProgramIndex<'a> {
 impl<'a> ProgramIndex<'a> {
     fn build(classes: &'a [ClassView<'a>]) -> Self {
         let mut class_map = HashMap::new();
+        let mut nest_host_by_class = HashMap::new();
         let mut subclasses: HashMap<String, Vec<String>> = HashMap::new();
         let mut field_flags = HashMap::new();
         let mut guarded_by_fields = HashSet::new();
 
         for cv in classes {
             let cls = s(&cv.this_class).to_string();
+            nest_host_by_class.insert(cls.clone(), canonical_nest_host(cv).to_string());
             class_map.insert(cls.clone(), cv);
             if let Some(sup) = cv.super_class.as_deref() {
                 subclasses.entry(sup.to_string()).or_default().push(cls.clone());
@@ -516,27 +603,12 @@ impl<'a> ProgramIndex<'a> {
                         fields_written_outside_init.insert((owner, name));
                         continue;
                     }
-                    // `this.f = new T(..)` / `F = factory(..)`: the value comes straight from the
-                    // preceding constructor or factory call (javac shape).
-                    if owner != cls || idx == 0 || !is_invoke(insns[idx - 1].opcode) {
+                    if owner != cls {
                         continue;
                     }
-                    if insns[idx - 1].opcode == OP_INVOKEDYNAMIC {
-                        if let Some(c_desc) = invoke_dynamic_descriptor(cv, &insns[idx - 1]) {
-                            let ret = c_desc.rsplit(')').next().unwrap_or("V");
-                            let ty = ret.trim_start_matches('L').trim_end_matches(';').to_string();
-                            field_init_types.entry((owner, name)).or_default().push(ty);
-                        }
-                    } else if let Some((c_owner, c_name, c_desc)) =
-                        invoke_target(cv, &insns[idx - 1])
-                    {
-                        let ty = if c_name == "<init>" {
-                            c_owner
-                        } else {
-                            let ret = c_desc.rsplit(')').next().unwrap_or("V");
-                            ret.trim_start_matches('L').trim_end_matches(';').to_string()
-                        };
-                        field_init_types.entry((owner, name)).or_default().push(ty);
+                    let tys = trace_init_value_types(cv, &insns, idx);
+                    if !tys.is_empty() {
+                        field_init_types.entry((owner, name)).or_default().extend(tys);
                     }
                 }
             }
@@ -555,6 +627,7 @@ impl<'a> ProgramIndex<'a> {
 
         Self {
             class_map,
+            nest_host_by_class,
             subclasses,
             field_flags,
             fields_written_outside_init,
@@ -562,6 +635,14 @@ impl<'a> ProgramIndex<'a> {
             guarded_by_fields,
             lock_types,
         }
+    }
+
+    #[allow(dead_code)]
+    fn nest_host<'s>(&'s self, cls: &'s str) -> &'s str {
+        self.nest_host_by_class
+            .get(cls)
+            .map(String::as_str)
+            .unwrap_or_else(|| cls.split('$').next().unwrap_or(cls))
     }
 
     fn is_lock_type(&self, owner: &str) -> bool {
@@ -992,6 +1073,266 @@ struct LockAcquireEvent {
     held_before: Vec<LockId>,
 }
 
+struct DomTree {
+    #[allow(dead_code)]
+    ipdom: Vec<usize>,
+    tin: Vec<u32>,
+    tout: Vec<u32>,
+}
+
+impl DomTree {
+    fn contains(&self, b: usize) -> bool {
+        b < self.tin.len() && self.tin[b] != 0
+    }
+
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        self.contains(a)
+            && self.contains(b)
+            && self.tin[a] <= self.tin[b]
+            && self.tout[b] <= self.tout[a]
+    }
+}
+
+fn compute_chk_dom_tree(
+    num_nodes: usize,
+    root: usize,
+    graph_succs: &[Vec<usize>],
+    graph_preds: &[Vec<usize>],
+) -> DomTree {
+    if num_nodes == 0 || root >= num_nodes {
+        return DomTree {
+            ipdom: Vec::new(),
+            tin: Vec::new(),
+            tout: Vec::new(),
+        };
+    }
+
+    // Iterative DFS for reverse postorder from `root`.
+    let mut visited = vec![false; num_nodes];
+    let mut postorder = Vec::with_capacity(num_nodes);
+    let mut dfs_stack = vec![(root, 0usize)];
+    visited[root] = true;
+    while let Some(&mut (u, ref mut si)) = dfs_stack.last_mut() {
+        if *si < graph_succs[u].len() {
+            let v = graph_succs[u][*si];
+            *si += 1;
+            if !visited[v] {
+                visited[v] = true;
+                dfs_stack.push((v, 0));
+            }
+        } else {
+            postorder.push(u);
+            dfs_stack.pop();
+        }
+    }
+    postorder.reverse();
+    let rpo_order = postorder;
+    let mut rpo_num = vec![usize::MAX; num_nodes];
+    for (pos, &node) in rpo_order.iter().enumerate() {
+        rpo_num[node] = pos;
+    }
+
+    let mut ipdom = vec![usize::MAX; num_nodes];
+    ipdom[root] = root;
+
+    fn intersect(mut f1: usize, mut f2: usize, ipdom: &[usize], rpo_num: &[usize]) -> usize {
+        while f1 != f2 {
+            while rpo_num[f1] > rpo_num[f2] {
+                f1 = ipdom[f1];
+            }
+            while rpo_num[f2] > rpo_num[f1] {
+                f2 = ipdom[f2];
+            }
+        }
+        f1
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo_order.iter().skip(1) {
+            let mut new_idom = usize::MAX;
+            for &p in &graph_preds[b] {
+                if ipdom[p] != usize::MAX {
+                    if new_idom == usize::MAX {
+                        new_idom = p;
+                    } else {
+                        new_idom = intersect(p, new_idom, &ipdom, &rpo_num);
+                    }
+                }
+            }
+            if new_idom != usize::MAX && ipdom[b] != new_idom {
+                ipdom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+
+    let mut children = vec![Vec::new(); num_nodes];
+    for b in 0..num_nodes {
+        if b != root && ipdom[b] != usize::MAX {
+            children[ipdom[b]].push(b);
+        }
+    }
+
+    let mut tin = vec![0u32; num_nodes];
+    let mut tout = vec![0u32; num_nodes];
+    let mut timer = 1u32;
+    tin[root] = timer;
+    let mut euler_stack = vec![(root, 0usize)];
+    while let Some(&mut (u, ref mut ci)) = euler_stack.last_mut() {
+        if *ci < children[u].len() {
+            let v = children[u][*ci];
+            *ci += 1;
+            timer += 1;
+            tin[v] = timer;
+            euler_stack.push((v, 0));
+        } else {
+            tout[u] = timer;
+            euler_stack.pop();
+        }
+    }
+
+    DomTree { ipdom, tin, tout }
+}
+
+#[inline]
+fn bitset_contains(row: &[u64], bit: usize) -> bool {
+    let w = bit >> 6;
+    w < row.len() && (row[w] & (1u64 << (bit & 63))) != 0
+}
+
+fn compute_reach_bitsets(blocks: &[BasicBlock], pass: &[bool]) -> Vec<Vec<u64>> {
+    let b_cnt = blocks.len();
+    let words = b_cnt.div_ceil(64);
+    let mut reach = vec![vec![0u64; words]; b_cnt];
+    if b_cnt == 0 {
+        return reach;
+    }
+    for (u, blk) in blocks.iter().enumerate() {
+        for &s in &blk.succs {
+            reach[u][s >> 6] |= 1u64 << (s & 63);
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for u in (0..b_cnt).rev() {
+            for &s in &blocks[u].succs {
+                if s != u && pass[s] {
+                    let (u_row, s_row) = if u < s {
+                        let (left, right) = reach.split_at_mut(s);
+                        (&mut left[u], &right[0])
+                    } else {
+                        let (left, right) = reach.split_at_mut(u);
+                        (&mut right[0], &left[s])
+                    };
+                    for w in 0..words {
+                        let before = u_row[w];
+                        let after = before | s_row[w];
+                        if after != before {
+                            u_row[w] = after;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    reach
+}
+
+struct CfgAnalysis {
+    reach_any: Vec<Vec<u64>>,
+    reach_unlocked: Vec<Vec<u64>>,
+    reach_locked: Vec<Vec<u64>>,
+    dom: DomTree,
+    pdom: DomTree,
+}
+
+impl CfgAnalysis {
+    fn build(insns: &[Instruction], blocks: &[BasicBlock], min_lock_depth: &[usize]) -> Self {
+        let b_cnt = blocks.len();
+        if b_cnt == 0 {
+            return Self {
+                reach_any: Vec::new(),
+                reach_unlocked: Vec::new(),
+                reach_locked: Vec::new(),
+                dom: DomTree {
+                    ipdom: Vec::new(),
+                    tin: Vec::new(),
+                    tout: Vec::new(),
+                },
+                pdom: DomTree {
+                    ipdom: Vec::new(),
+                    tin: Vec::new(),
+                    tout: Vec::new(),
+                },
+            };
+        }
+
+        let mut preds = vec![Vec::new(); b_cnt];
+        let mut succs = vec![Vec::new(); b_cnt];
+        for (u, blk) in blocks.iter().enumerate() {
+            succs[u] = blk.succs.clone();
+            for &v in &blk.succs {
+                preds[v].push(u);
+            }
+        }
+
+        let dom = compute_chk_dom_tree(b_cnt, 0, &succs, &preds);
+
+        let v_exit = b_cnt;
+        let mut rev_succs = vec![Vec::new(); b_cnt + 1];
+        let mut rev_preds = vec![Vec::new(); b_cnt + 1];
+        for (u, blk) in blocks.iter().enumerate() {
+            rev_succs[u] = preds[u].clone();
+            rev_preds[u] = succs[u].clone();
+            if is_return_or_throw(insns[blk.end_idx].opcode) {
+                rev_succs[v_exit].push(u);
+                rev_preds[u].push(v_exit);
+            }
+        }
+        let pdom = compute_chk_dom_tree(b_cnt + 1, v_exit, &rev_succs, &rev_preds);
+
+        let pass_all = vec![true; b_cnt];
+        let pass_unlocked: Vec<bool> = blocks
+            .iter()
+            .map(|b| (b.start_idx..=b.end_idx).all(|idx| min_lock_depth[idx] == 0))
+            .collect();
+        let pass_locked: Vec<bool> = blocks
+            .iter()
+            .map(|b| (b.start_idx..=b.end_idx).all(|idx| min_lock_depth[idx] > 0))
+            .collect();
+
+        let reach_any = compute_reach_bitsets(blocks, &pass_all);
+        let reach_unlocked = compute_reach_bitsets(blocks, &pass_unlocked);
+        let reach_locked = compute_reach_bitsets(blocks, &pass_locked);
+
+        Self {
+            reach_any,
+            reach_unlocked,
+            reach_locked,
+            dom,
+            pdom,
+        }
+    }
+
+    /// Update lock-filtered reachability after `inherit_caller_entry_locks` increments every
+    /// instruction's `min_lock_depth` by 1 (so no instruction remains unlocked).
+    fn mark_all_locked(&mut self, blocks: &[BasicBlock]) {
+        let b_cnt = blocks.len();
+        let words = b_cnt.div_ceil(64);
+        self.reach_unlocked = vec![vec![0u64; words]; b_cnt];
+        for (u, blk) in blocks.iter().enumerate() {
+            for &s in &blk.succs {
+                self.reach_unlocked[u][s >> 6] |= 1u64 << (s & 63);
+            }
+        }
+        self.reach_locked = self.reach_any.clone();
+    }
+}
+
 struct AnalyzedMethod<'a> {
     cv: &'a ClassView<'a>,
     method: &'a MethodView<'a>,
@@ -1006,10 +1347,16 @@ struct AnalyzedMethod<'a> {
     consumed_producers: Vec<BTreeSet<u32>>,
     /// Top/stored value origin consumed by conditional branch, PUTFIELD/PUTSTATIC, or call.
     operand_origins: Vec<Vec<ValOrigin>>,
+    /// Objectref/receiver producer BCIs for GETFIELD, PUTFIELD, and instance invoke instructions.
+    receiver_producers: HashMap<usize, BTreeSet<u32>>,
+    /// Non-receiver call arguments `(origin, producers)` in left-to-right order per invoke idx.
+    call_args: HashMap<usize, Vec<(ValOrigin, BTreeSet<u32>)>>,
     /// Lock acquisitions recorded with their held-locks context.
     lock_acquires: Vec<LockAcquireEvent>,
     /// Call sites recorded with receiver origin and held-locks context.
     calls: Vec<CallEvent>,
+    /// Precomputed CFG reachability bitsets, forward dominators, and post-dominators.
+    cfg_analysis: CfgAnalysis,
 }
 
 fn analyze_method_for_detectors<'a>(
@@ -1050,6 +1397,8 @@ fn analyze_method_for_detectors<'a>(
     let mut min_lock_depth = vec![usize::MAX; insns.len()];
     let mut consumed_producers = vec![BTreeSet::new(); insns.len()];
     let mut operand_origins = vec![Vec::new(); insns.len()];
+    let mut receiver_producers: HashMap<usize, BTreeSet<u32>> = HashMap::new();
+    let mut call_args: HashMap<usize, Vec<(ValOrigin, BTreeSet<u32>)>> = HashMap::new();
     let mut lock_acquires = Vec::new();
     let mut calls = Vec::new();
     let mut recorded_acquires: HashSet<(u32, LockId, Vec<LockId>)> = HashSet::new();
@@ -1404,7 +1753,11 @@ fn analyze_method_for_detectors<'a>(
                     }
                     OP_GETFIELD => {
                         if let Some(obj) = st.stack.pop() {
-                            consumed_producers[idx].extend(obj.producers);
+                            consumed_producers[idx].extend(&obj.producers);
+                            receiver_producers
+                                .entry(idx)
+                                .or_default()
+                                .extend(obj.producers);
                             operand_origins[idx].push(obj.origin);
                         }
                         if let Some((owner, name, desc)) = field_ref_target(cv, insn) {
@@ -1425,7 +1778,11 @@ fn analyze_method_for_detectors<'a>(
                             operand_origins[idx].push(v.origin);
                         }
                         if let Some(o) = obj_pop {
-                            consumed_producers[idx].extend(o.producers);
+                            consumed_producers[idx].extend(&o.producers);
+                            receiver_producers
+                                .entry(idx)
+                                .or_default()
+                                .extend(o.producers);
                             operand_origins[idx].push(o.origin);
                         }
                     }
@@ -1450,12 +1807,41 @@ fn analyze_method_for_detectors<'a>(
                         }
                         popped.reverse();
                         let recv_origin = if has_receiver {
-                            popped.first().map(|v| v.origin.clone())
+                            if let Some(first) = popped.first() {
+                                receiver_producers
+                                    .entry(idx)
+                                    .or_default()
+                                    .extend(&first.producers);
+                                Some(first.origin.clone())
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         };
                         if let Some(ro) = &recv_origin {
                             operand_origins[idx].push(ro.clone());
+                        }
+                        let args: Vec<(ValOrigin, BTreeSet<u32>)> = popped
+                            .iter()
+                            .skip(usize::from(has_receiver))
+                            .map(|v| (v.origin.clone(), v.producers.clone()))
+                            .collect();
+                        match call_args.get_mut(&idx) {
+                            None => {
+                                call_args.insert(idx, args);
+                            }
+                            Some(existing) if existing.len() == args.len() => {
+                                for (e, a) in existing.iter_mut().zip(args) {
+                                    e.1.extend(a.1);
+                                    if e.0 != a.0 && e.0 != ValOrigin::Other {
+                                        e.0 = ValOrigin::Other;
+                                    }
+                                }
+                            }
+                            Some(existing) => {
+                                *existing = args;
+                            }
                         }
 
                         if let Some((owner, name, desc)) = &target {
@@ -1646,6 +2032,8 @@ fn analyze_method_for_detectors<'a>(
         }
     }
 
+    let cfg_analysis = CfgAnalysis::build(&insns, &blocks, &min_lock_depth);
+
     Ok(AnalyzedMethod {
         cv,
         method,
@@ -1657,8 +2045,11 @@ fn analyze_method_for_detectors<'a>(
         min_lock_depth,
         consumed_producers,
         operand_origins,
+        receiver_producers,
+        call_args,
         lock_acquires,
         calls,
+        cfg_analysis,
     })
 }
 
@@ -1672,6 +2063,9 @@ fn cfg_reachable_between(
 ) -> bool {
     if start_idx == target_idx {
         return true;
+    }
+    if require_unlocked && require_locked {
+        return false;
     }
     let start_blk = am.insn_to_block[start_idx];
     let target_blk = am.insn_to_block[target_idx];
@@ -1692,96 +2086,107 @@ fn cfg_reachable_between(
         }
     }
 
+    // Any path entering target_blk from outside must traverse start_idx..=target_idx.
+    for idx in am.blocks[target_blk].start_idx..=target_idx {
+        if stop_idx == Some(idx) {
+            return false;
+        }
+        if require_unlocked && am.min_lock_depth[idx] > 0 {
+            return false;
+        }
+        if require_locked && am.min_lock_depth[idx] == 0 {
+            return false;
+        }
+    }
+
+    let reach = if require_unlocked {
+        &am.cfg_analysis.reach_unlocked
+    } else if require_locked {
+        &am.cfg_analysis.reach_locked
+    } else {
+        &am.cfg_analysis.reach_any
+    };
+    if !bitset_contains(&reach[start_blk], target_blk) {
+        return false;
+    }
+
+    let Some(stop) = stop_idx else {
+        return true;
+    };
+    let stop_blk = am.insn_to_block[stop];
+    if stop_blk == target_blk {
+        // `stop` was already confirmed not to be in `target_blk.start_idx..=target_idx`.
+        return true;
+    }
+    if !(bitset_contains(&reach[start_blk], stop_blk)
+        && bitset_contains(&reach[stop_blk], target_blk))
+    {
+        return true;
+    }
+
+    // Rare fallback: `stop_blk` lies on some path between `start_blk` and `target_blk`.
     let mut visited = vec![false; am.blocks.len()];
     let mut queue = VecDeque::new();
     for &s_blk in &am.blocks[start_blk].succs {
-        if !visited[s_blk] {
+        if s_blk != stop_blk && !visited[s_blk] {
             visited[s_blk] = true;
             queue.push_back(s_blk);
         }
     }
-
     while let Some(b_id) = queue.pop_front() {
-        let blk = &am.blocks[b_id];
-        let mut blocked = false;
-        for idx in blk.start_idx..=blk.end_idx {
-            if stop_idx == Some(idx) {
-                blocked = true;
-                break;
-            }
-            if require_unlocked && am.min_lock_depth[idx] > 0 {
-                blocked = true;
-                break;
-            }
-            if require_locked && am.min_lock_depth[idx] == 0 {
-                blocked = true;
-                break;
-            }
-            if b_id == target_blk && idx == target_idx {
-                return true;
-            }
+        if b_id == target_blk {
+            return true;
         }
+        let blk = &am.blocks[b_id];
+        let blocked = (require_unlocked
+            && (blk.start_idx..=blk.end_idx).any(|i| am.min_lock_depth[i] > 0))
+            || (require_locked
+                && (blk.start_idx..=blk.end_idx).any(|i| am.min_lock_depth[i] == 0));
         if !blocked {
             for &s_blk in &blk.succs {
-                if !visited[s_blk] {
+                if s_blk != stop_blk && !visited[s_blk] {
                     visited[s_blk] = true;
                     queue.push_back(s_blk);
                 }
             }
         }
     }
-
     false
 }
 
 /// True when a return/throw is reachable from `from_idx` without passing `avoid_idx`, i.e.
 /// `avoid_idx` does not post-dominate `from_idx` (exception edges are not modeled).
 fn can_exit_avoiding(am: &AnalyzedMethod<'_>, from_idx: usize, avoid_idx: usize) -> bool {
-    let scan = |range: std::ops::RangeInclusive<usize>| -> Option<bool> {
-        for idx in range {
-            if idx == avoid_idx {
-                return Some(false);
-            }
-            if is_return_or_throw(am.insns[idx].opcode) {
-                return Some(true);
-            }
+    let from_blk = am.insn_to_block[from_idx];
+    let avoid_blk = am.insn_to_block[avoid_idx];
+    let pdom = &am.cfg_analysis.pdom;
+
+    if from_blk == avoid_blk {
+        if from_idx < avoid_idx {
+            return false;
         }
-        None
-    };
-    let start_blk = am.insn_to_block[from_idx];
-    if let Some(found) = scan((from_idx + 1)..=am.blocks[start_blk].end_idx) {
-        return found;
-    }
-    let mut visited = vec![false; am.blocks.len()];
-    let mut queue: VecDeque<usize> = VecDeque::new();
-    for &b in &am.blocks[start_blk].succs {
-        if !visited[b] {
-            visited[b] = true;
-            queue.push_back(b);
+        if from_idx < am.blocks[from_blk].end_idx
+            && is_return_or_throw(am.insns[am.blocks[from_blk].end_idx].opcode)
+        {
+            return true;
         }
+        return am.blocks[from_blk]
+            .succs
+            .iter()
+            .any(|&s| s != avoid_blk && pdom.contains(s) && !pdom.dominates(avoid_blk, s));
     }
-    while let Some(b) = queue.pop_front() {
-        let blk = &am.blocks[b];
-        match scan(blk.start_idx..=blk.end_idx) {
-            Some(true) => return true,
-            Some(false) => continue,
-            None => {
-                for &s_blk in &blk.succs {
-                    if !visited[s_blk] {
-                        visited[s_blk] = true;
-                        queue.push_back(s_blk);
-                    }
-                }
-            }
-        }
-    }
-    false
+
+    pdom.contains(from_blk) && !pdom.dominates(avoid_blk, from_blk)
 }
 
-/// True when the value consumed at `idx` is (transitively, through operand producers and
-/// locals) computed from the value produced at `src_bci`.
-fn value_depends_on(am: &AnalyzedMethod<'_>, idx: usize, src_bci: u32) -> bool {
-    let mut stack: Vec<u32> = am.consumed_producers[idx].iter().copied().collect();
+/// True when any producer BCI in `initial_prods` is (transitively, through `consumed_producers`)
+/// derived from `src_bci`.
+fn producers_depend_on(
+    am: &AnalyzedMethod<'_>,
+    initial_prods: &BTreeSet<u32>,
+    src_bci: u32,
+) -> bool {
+    let mut stack: Vec<u32> = initial_prods.iter().copied().collect();
     let mut seen = HashSet::new();
     while let Some(bci) = stack.pop() {
         if bci == src_bci {
@@ -1791,19 +2196,39 @@ fn value_depends_on(am: &AnalyzedMethod<'_>, idx: usize, src_bci: u32) -> bool {
             continue;
         }
         if let Some(&p_idx) = am.bci_to_idx.get(&bci) {
-            if p_idx != idx {
-                stack.extend(am.consumed_producers[p_idx].iter().copied());
-            }
+            stack.extend(am.consumed_producers[p_idx].iter().copied());
         }
     }
     false
 }
 
+/// True when the value consumed at `idx` is (transitively, through operand producers and
+/// locals) computed from the value produced at `src_bci`.
+fn value_depends_on(am: &AnalyzedMethod<'_>, idx: usize, src_bci: u32) -> bool {
+    producers_depend_on(am, &am.consumed_producers[idx], src_bci)
+}
+
 /// True when every path from method entry to `r_idx` passes an atomic CAS (or `tryLock`) whose
 /// result feeds a branch: only the thread that won the CAS reaches the window.
 fn cas_guard_dominates(am: &AnalyzedMethod<'_>, prog: &ProgramIndex<'_>, r_idx: usize) -> bool {
-    for (i, insn) in am.insns.iter().enumerate().take(r_idx) {
-        if !is_invoke(insn.opcode) {
+    if am.insns.is_empty() {
+        return false;
+    }
+    let r_blk = am.insn_to_block[r_idx];
+    if !am.cfg_analysis.dom.contains(r_blk) {
+        return true;
+    }
+    for (i, insn) in am.insns.iter().enumerate() {
+        if i == r_idx || !is_invoke(insn.opcode) {
+            continue;
+        }
+        let i_blk = am.insn_to_block[i];
+        let doms = if i_blk == r_blk {
+            i < r_idx && i > 0
+        } else {
+            am.cfg_analysis.dom.dominates(i_blk, r_blk)
+        };
+        if !doms {
             continue;
         }
         let Some((owner, name, _)) = invoke_target(am.cv, insn) else {
@@ -1815,7 +2240,7 @@ fn cas_guard_dominates(am: &AnalyzedMethod<'_>, prog: &ProgramIndex<'_>, r_idx: 
         let feeds_branch = am.insns.iter().enumerate().any(|(c, ci)| {
             is_cond_branch(ci.opcode) && am.consumed_producers[c].contains(&insn.bci)
         });
-        if feeds_branch && !cfg_reachable_between(am, 0, r_idx, false, false, Some(i)) {
+        if feeds_branch {
             return true;
         }
     }
@@ -2081,6 +2506,25 @@ fn detect_missing_volatile_spin_loops(
 // Detector 2: Broken Double-Checked Locking
 // ---------------------------------------------------------------------------
 
+/// Given a conditional branch `c_idx` (testing a reference via `IFNULL`/`IFNONNULL` or a boolean
+/// flag via `IFEQ`/`IFNE`), returns `(uninit_arm_idx, init_arm_idx)` — the entry instruction
+/// indices of the uninitialized (`null`/`false`) and initialized (`non-null`/`true`) arms.
+fn dcl_branch_arms(
+    am: &AnalyzedMethod<'_>,
+    c_idx: usize,
+    is_bool: bool,
+) -> Option<(usize, usize)> {
+    let c_insn = &am.insns[c_idx];
+    let target_bci = branch_target_bci(c_insn)?;
+    let target_idx = *am.bci_to_idx.get(&target_bci)?;
+    let fallthrough_idx = (c_idx + 1 < am.insns.len()).then_some(c_idx + 1)?;
+    match (is_bool, c_insn.opcode) {
+        (false, OP_IFNONNULL) | (true, OP_IFNE) => Some((fallthrough_idx, target_idx)),
+        (false, OP_IFNULL) | (true, OP_IFEQ) => Some((target_idx, fallthrough_idx)),
+        _ => None,
+    }
+}
+
 fn detect_broken_dcl(
     am: &AnalyzedMethod<'_>,
     prog: &ProgramIndex<'_>,
@@ -2109,7 +2553,8 @@ fn detect_broken_dcl(
         let Some((owner, fname, fdesc)) = field_ref_target(am.cv, r1_insn) else {
             continue;
         };
-        if !fdesc.starts_with('L') && !fdesc.starts_with('[') {
+        let is_bool = fdesc == "Z";
+        if !fdesc.starts_with('L') && !fdesc.starts_with('[') && !is_bool {
             continue;
         }
         let Some((_, flags)) = prog.resolve_field_flags(&owner, &fname) else {
@@ -2118,55 +2563,6 @@ fn detect_broken_dcl(
         if (flags & ACC_VOLATILE) != 0 || (flags & ACC_FINAL) != 0 {
             continue;
         }
-
-        // Find IFNULL / IFNONNULL consuming r1_bci.
-        let Some((c1_idx, c1_insn)) = am.insns.iter().enumerate().find(|&(idx, insn)| {
-            idx > r1_idx
-                && (insn.opcode == OP_IFNULL || insn.opcode == OP_IFNONNULL)
-                && am.min_lock_depth[idx] == 0
-                && am.consumed_producers[idx].contains(&r1_insn.bci)
-        }) else {
-            continue;
-        };
-
-        // Find lock acquisition reachable from c1_idx.
-        let Some(acq) = am.lock_acquires.iter().find(|acq| {
-            am.bci_to_idx
-                .get(&acq.bci)
-                .map(|&l_idx| cfg_reachable_between(am, c1_idx, l_idx, false, false, None))
-                .unwrap_or(false)
-        }) else {
-            continue;
-        };
-        let l_idx = am.bci_to_idx[&acq.bci];
-
-        // Inside locked region: second read of same field followed by write to same field.
-        let r2_match = am.insns.iter().enumerate().find(|&(idx, insn)| {
-            idx > l_idx
-                && am.min_lock_depth[idx] > 0
-                && (insn.opcode == OP_GETFIELD || insn.opcode == OP_GETSTATIC)
-                && field_ref_target(am.cv, insn)
-                    .map(|(o, n, _)| o == owner && n == fname)
-                    .unwrap_or(false)
-                && cfg_reachable_between(am, l_idx, idx, false, false, None)
-        });
-        let Some((r2_idx, r2_insn)) = r2_match else {
-            continue;
-        };
-
-        let w_match = am.insns.iter().enumerate().find(|&(idx, insn)| {
-            idx > r2_idx
-                && am.min_lock_depth[idx] > 0
-                && (insn.opcode == OP_PUTFIELD || insn.opcode == OP_PUTSTATIC)
-                && field_ref_target(am.cv, insn)
-                    .map(|(o, n, _)| o == owner && n == fname)
-                    .unwrap_or(false)
-                && cfg_reachable_between(am, r2_idx, idx, false, true, None)
-        });
-        let Some((_, w_insn)) = w_match else {
-            continue;
-        };
-
         let key = (
             cls.clone(),
             mname.clone(),
@@ -2174,7 +2570,95 @@ fn detect_broken_dcl(
             owner.clone(),
             fname.clone(),
         );
+        if dcl_reported.contains(&key) {
+            continue;
+        }
+
+        // Collect all candidate c1, r2, c2, w for this field using CFG reachability rather than
+        // raw instruction-index order (so outlined slow paths at lower BCIs work too).
+        let mut hit = None;
+        'dcl: for (c1_idx, _) in am.insns.iter().enumerate() {
+            if am.min_lock_depth[c1_idx] > 0
+                || !am.consumed_producers[c1_idx].contains(&r1_insn.bci)
+            {
+                continue;
+            }
+            let Some((c1_uninit_idx, _)) = dcl_branch_arms(am, c1_idx, is_bool) else {
+                continue;
+            };
+            if !cfg_reachable_between(am, r1_idx, c1_idx, true, false, None) {
+                continue;
+            }
+
+            for acq in &am.lock_acquires {
+                let Some(&l_idx) = am.bci_to_idx.get(&acq.bci) else {
+                    continue;
+                };
+                if !cfg_reachable_between(am, c1_uninit_idx, l_idx, false, false, None) {
+                    continue;
+                }
+
+                for (r2_idx, r2_insn) in am.insns.iter().enumerate() {
+                    if am.min_lock_depth[r2_idx] == 0
+                        || (r2_insn.opcode != OP_GETFIELD && r2_insn.opcode != OP_GETSTATIC)
+                    {
+                        continue;
+                    }
+                    if !field_ref_target(am.cv, r2_insn)
+                        .is_some_and(|(o, n, _)| o == owner && n == fname)
+                    {
+                        continue;
+                    }
+                    if !cfg_reachable_between(am, l_idx, r2_idx, false, false, None) {
+                        continue;
+                    }
+
+                    for (c2_idx, _) in am.insns.iter().enumerate() {
+                        if am.min_lock_depth[c2_idx] == 0
+                            || !am.consumed_producers[c2_idx].contains(&r2_insn.bci)
+                        {
+                            continue;
+                        }
+                        let Some((c2_uninit_idx, c2_init_idx)) =
+                            dcl_branch_arms(am, c2_idx, is_bool)
+                        else {
+                            continue;
+                        };
+                        if !cfg_reachable_between(am, r2_idx, c2_idx, false, true, None) {
+                            continue;
+                        }
+
+                        for (w_idx, w_insn) in am.insns.iter().enumerate() {
+                            if am.min_lock_depth[w_idx] == 0
+                                || (w_insn.opcode != OP_PUTFIELD && w_insn.opcode != OP_PUTSTATIC)
+                            {
+                                continue;
+                            }
+                            if !field_ref_target(am.cv, w_insn)
+                                .is_some_and(|(o, n, _)| o == owner && n == fname)
+                            {
+                                continue;
+                            }
+                            if cfg_reachable_between(am, c2_uninit_idx, w_idx, false, true, None)
+                                && c2_init_idx != w_idx
+                                && (is_return_or_throw(am.insns[c2_init_idx].opcode)
+                                    || can_exit_avoiding(am, c2_init_idx, w_idx))
+                            {
+                                hit = Some((c1_idx, acq, r2_idx, w_idx));
+                                break 'dcl;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some((c1_idx, acq, r2_idx, w_idx)) = hit else {
+            continue;
+        };
         if dcl_reported.insert(key) {
+            let (c1_insn, r2_insn, w_insn) =
+                (&am.insns[c1_idx], &am.insns[r2_idx], &am.insns[w_idx]);
             let fq = format!("{}.{}:{}", owner.replace('/', "."), fname, fdesc);
             out.push(make_finding(
                 am,
@@ -2203,6 +2687,72 @@ fn detect_broken_dcl(
 // ---------------------------------------------------------------------------
 // Detector 4: Non-Atomic volatile RMW
 // ---------------------------------------------------------------------------
+
+fn receivers_provably_distinct(
+    am: &AnalyzedMethod<'_>,
+    r_orig: Option<&ValOrigin>,
+    w_orig: Option<&ValOrigin>,
+    r_prods: Option<&BTreeSet<u32>>,
+    w_prods: Option<&BTreeSet<u32>>,
+) -> bool {
+    let has_new = |prods: Option<&BTreeSet<u32>>| {
+        prods.is_some_and(|ps| {
+            ps.iter().any(|&bci| {
+                am.bci_to_idx
+                    .get(&bci)
+                    .is_some_and(|&pi| am.insns[pi].opcode == OP_NEW)
+            })
+        })
+    };
+    if has_new(w_prods) || has_new(r_prods) {
+        return true;
+    }
+    match (r_orig, w_orig) {
+        (Some(ValOrigin::This(c1)), Some(ValOrigin::This(c2))) => c1 != c2,
+        (Some(ValOrigin::Param(_, i)), Some(ValOrigin::Param(_, j))) => i != j,
+        (Some(ValOrigin::Field(o1, f1)), Some(ValOrigin::Field(o2, f2))) => (o1, f1) != (o2, f2),
+        (Some(ValOrigin::ClassObj(c1)), Some(ValOrigin::ClassObj(c2))) => c1 != c2,
+        (Some(ValOrigin::This(_)), Some(ValOrigin::Param(..)))
+        | (Some(ValOrigin::Param(..)), Some(ValOrigin::This(_)))
+        | (Some(ValOrigin::This(_)), Some(ValOrigin::Field(..)))
+        | (Some(ValOrigin::Field(..)), Some(ValOrigin::This(_)))
+        | (Some(ValOrigin::Param(..)), Some(ValOrigin::Field(..)))
+        | (Some(ValOrigin::Field(..)), Some(ValOrigin::Param(..))) => true,
+        (Some(ValOrigin::Other), Some(ValOrigin::Other)) => match (r_prods, w_prods) {
+            (Some(rp), Some(wp)) if !rp.is_empty() && !wp.is_empty() => rp.is_disjoint(wp),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_varhandle_read(owner: &str, name: &str) -> bool {
+    owner == "java/lang/invoke/VarHandle"
+        && matches!(name, "get" | "getVolatile" | "getAcquire" | "getOpaque")
+}
+
+fn is_varhandle_write(owner: &str, name: &str) -> bool {
+    owner == "java/lang/invoke/VarHandle"
+        && matches!(name, "set" | "setVolatile" | "setRelease" | "setOpaque")
+}
+
+fn same_varhandle_origin(
+    r_orig: Option<&ValOrigin>,
+    w_orig: Option<&ValOrigin>,
+    r_prods: Option<&BTreeSet<u32>>,
+    w_prods: Option<&BTreeSet<u32>>,
+) -> bool {
+    match (r_orig, w_orig) {
+        (Some(ValOrigin::Field(o1, f1)), Some(ValOrigin::Field(o2, f2))) => o1 == o2 && f1 == f2,
+        (Some(ValOrigin::Param(_, i)), Some(ValOrigin::Param(_, j))) => i == j,
+        (Some(ValOrigin::This(c1)), Some(ValOrigin::This(c2))) => c1 == c2,
+        (Some(ValOrigin::Other), Some(ValOrigin::Other)) => match (r_prods, w_prods) {
+            (Some(rp), Some(wp)) if !rp.is_empty() && !wp.is_empty() => !rp.is_disjoint(wp),
+            _ => false,
+        },
+        _ => false,
+    }
+}
 
 fn detect_non_atomic_volatile_rmw(
     am: &AnalyzedMethod<'_>,
@@ -2273,7 +2823,6 @@ fn detect_non_atomic_volatile_rmw(
             .unwrap_or(false);
 
         if !is_arith_of_same_field {
-            // Also check consumed_producers for an arith/IINC op and same-field GETFIELD/GETSTATIC.
             let has_arith_prod = am.consumed_producers[w_idx].iter().any(|&p_bci| {
                 am.bci_to_idx
                     .get(&p_bci)
@@ -2283,22 +2832,42 @@ fn detect_non_atomic_volatile_rmw(
                     })
                     .unwrap_or(false)
             });
-            let has_same_read = am.consumed_producers[w_idx].iter().any(|&p_bci| {
-                am.bci_to_idx
-                    .get(&p_bci)
-                    .map(|&p_idx| {
-                        let insn = &am.insns[p_idx];
-                        (insn.opcode == OP_GETFIELD || insn.opcode == OP_GETSTATIC)
-                            && field_ref_target(am.cv, insn)
-                                .map(|(o, n, _)| o == owner && n == fname)
-                                .unwrap_or(false)
-                    })
-                    .unwrap_or(false)
-            });
-            if !(has_arith_prod && has_same_read) {
+            if !has_arith_prod {
                 continue;
             }
         }
+
+        let w_recv_orig = am.operand_origins[w_idx].get(1);
+        let w_recv_prods = am.receiver_producers.get(&w_idx);
+        let Some(read_bci) = am.consumed_producers[w_idx].iter().copied().find(|&p_bci| {
+            let Some(&p_idx) = am.bci_to_idx.get(&p_bci) else {
+                return false;
+            };
+            let r_insn = &am.insns[p_idx];
+            let same_field = (r_insn.opcode == OP_GETFIELD || r_insn.opcode == OP_GETSTATIC)
+                && field_ref_target(am.cv, r_insn)
+                    .map(|(o, n, _)| o == owner && n == fname)
+                    .unwrap_or(false);
+            if !same_field {
+                return false;
+            }
+            if w_insn.opcode == OP_PUTFIELD && r_insn.opcode == OP_GETFIELD {
+                let r_recv_orig = am.operand_origins[p_idx].first();
+                let r_recv_prods = am.receiver_producers.get(&p_idx);
+                if receivers_provably_distinct(
+                    am,
+                    r_recv_orig,
+                    w_recv_orig,
+                    r_recv_prods,
+                    w_recv_prods,
+                ) {
+                    return false;
+                }
+            }
+            true
+        }) else {
+            continue;
+        };
 
         let key = (
             cls.clone(),
@@ -2308,23 +2877,6 @@ fn detect_non_atomic_volatile_rmw(
             fname.clone(),
         );
         if rmw_reported.insert(key) {
-            let read_bci = am.consumed_producers[w_idx]
-                .iter()
-                .copied()
-                .find(|&p_bci| {
-                    am.bci_to_idx
-                        .get(&p_bci)
-                        .map(|&p_idx| {
-                            let insn = &am.insns[p_idx];
-                            (insn.opcode == OP_GETFIELD || insn.opcode == OP_GETSTATIC)
-                                && field_ref_target(am.cv, insn)
-                                    .map(|(o, n, _)| o == owner && n == fname)
-                                    .unwrap_or(false)
-                        })
-                        .unwrap_or(false)
-                })
-                .unwrap_or(w_insn.bci);
-
             let fq = format!("{}.{}:{}", owner.replace('/', "."), fname, fdesc);
             out.push(make_finding(
                 am,
@@ -2345,6 +2897,121 @@ fn detect_non_atomic_volatile_rmw(
             ));
         }
     }
+
+    // VarHandle non-atomic RMW: get/getVolatile/getAcquire/getOpaque feeding
+    // set/setVolatile/setRelease/setOpaque on the same VarHandle and compatible target object.
+    let mut vh_reads: Vec<(usize, Option<ValOrigin>, Option<&BTreeSet<u32>>, &[(ValOrigin, BTreeSet<u32>)], String)> =
+        Vec::new();
+    for (r_idx, r_insn) in am.insns.iter().enumerate() {
+        if !is_invoke(r_insn.opcode) || am.min_lock_depth[r_idx] > 0 {
+            continue;
+        }
+        let Some((owner, name, _)) = invoke_target(am.cv, r_insn) else {
+            continue;
+        };
+        if !is_varhandle_read(&owner, &name) {
+            continue;
+        }
+        let r_args = am.call_args.get(&r_idx).map(Vec::as_slice).unwrap_or(&[]);
+        vh_reads.push((
+            r_idx,
+            am.operand_origins[r_idx].first().cloned(),
+            am.receiver_producers.get(&r_idx),
+            r_args,
+            name,
+        ));
+    }
+    if vh_reads.is_empty() {
+        return;
+    }
+
+    for (w_idx, w_insn) in am.insns.iter().enumerate() {
+        if !is_invoke(w_insn.opcode) || am.min_lock_depth[w_idx] > 0 {
+            continue;
+        }
+        let Some((w_owner, w_name, _)) = invoke_target(am.cv, w_insn) else {
+            continue;
+        };
+        if !is_varhandle_write(&w_owner, &w_name) {
+            continue;
+        }
+        let Some(w_args) = am.call_args.get(&w_idx) else {
+            continue;
+        };
+        let Some(new_val) = w_args.last() else {
+            continue;
+        };
+        let w_vh_orig = am.operand_origins[w_idx].first();
+        let w_vh_prods = am.receiver_producers.get(&w_idx);
+
+        for (r_idx, r_vh_orig, r_vh_prods, r_args, r_name) in &vh_reads {
+            if *r_idx == w_idx || w_args.len() != r_args.len() + 1 {
+                continue;
+            }
+            if !same_varhandle_origin(r_vh_orig.as_ref(), w_vh_orig, *r_vh_prods, w_vh_prods) {
+                continue;
+            }
+            let targets_compatible = r_args.iter().zip(&w_args[..r_args.len()]).all(|(ra, wa)| {
+                !receivers_provably_distinct(
+                    am,
+                    Some(&ra.0),
+                    Some(&wa.0),
+                    Some(&ra.1),
+                    Some(&wa.1),
+                )
+            });
+            if !targets_compatible {
+                continue;
+            }
+            let r_bci = am.insns[*r_idx].bci;
+            if !producers_depend_on(am, &new_val.1, r_bci) {
+                continue;
+            }
+            if !cfg_reachable_between(am, *r_idx, w_idx, true, false, None)
+                || cas_guard_dominates(am, prog, *r_idx)
+            {
+                continue;
+            }
+
+            let (vh_owner, vh_field, label) = match w_vh_orig {
+                Some(ValOrigin::Field(o, f)) => {
+                    (o.clone(), f.clone(), format!("{}.{}", o.replace('/', "."), f))
+                }
+                _ => (
+                    format!("VarHandle@{r_bci}"),
+                    w_name.clone(),
+                    format!("VarHandle@{r_bci}:{w_name}"),
+                ),
+            };
+            let key = (
+                cls.clone(),
+                mname.to_string(),
+                mdesc.clone(),
+                vh_owner,
+                vh_field,
+            );
+            if rmw_reported.insert(key) {
+                out.push(make_finding(
+                    am,
+                    ConcurrencyBugKind::NonAtomicVolatileRmw,
+                    "high",
+                    w_insn.bci,
+                    label.clone(),
+                    format!(
+                        "Non-atomic compound read-modify-write via VarHandle `{r_name}` -> `{w_name}` on {label}: lost updates under concurrent execution"
+                    ),
+                    format!(
+                        "Use `VarHandle.getAndAdd` / `compareAndSet` loop instead of `{r_name}` followed by `{w_name}`."
+                    ),
+                    vec![
+                        format!("varhandle_read@{r_bci}:{r_name}"),
+                        format!("varhandle_write@{}:{w_name}", w_insn.bci),
+                    ],
+                ));
+                break;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2353,8 +3020,8 @@ fn detect_non_atomic_volatile_rmw(
 
 /// Program-wide facts the check-then-act detector needs as evidence of concurrent use.
 struct CtaEvidence {
-    /// `(accessing class, declaring class, field)` read or written somewhere in the accessing
-    /// class while a lock is held (outside constructors / static initializers).
+    /// `(canonical nest host, declaring class, field)` read or written somewhere in the nest
+    /// while a lock is held (outside constructors / static initializers).
     locked_field_access: HashSet<(String, String, String)>,
 }
 
@@ -2366,7 +3033,7 @@ impl CtaEvidence {
             if mname == "<init>" || mname == "<clinit>" {
                 continue;
             }
-            let cls = s(&am.cv.this_class);
+            let nest_host = canonical_nest_host(am.cv);
             for (idx, insn) in am.insns.iter().enumerate() {
                 if am.min_lock_depth[idx] == 0
                     || !matches!(insn.opcode, OP_GETFIELD | OP_PUTFIELD | OP_GETSTATIC | OP_PUTSTATIC)
@@ -2378,7 +3045,7 @@ impl CtaEvidence {
                         .resolve_field_flags(&owner, &name)
                         .map(|(d, _)| d)
                         .unwrap_or(owner);
-                    locked_field_access.insert((cls.to_string(), decl, name));
+                    locked_field_access.insert((nest_host.to_string(), decl, name));
                 }
             }
         }
@@ -2504,9 +3171,10 @@ fn detect_unsynchronized_cta(
         if dcl_reported.contains(&key) || rmw_reported.contains(&key) {
             continue;
         }
+        let nest_host = canonical_nest_host(am.cv).to_string();
         let lock_evidence = ev
             .locked_field_access
-            .contains(&(cls.clone(), decl.clone(), fname.clone()))
+            .contains(&(nest_host, decl.clone(), fname.clone()))
             || prog.guarded_by_fields.contains(&(decl.clone(), fname.clone()));
         let volatile_flag = (flags & ACC_VOLATILE) != 0 && prog.is_state_flag_type(&fdesc);
         let severity = if lock_evidence {
@@ -2689,43 +3357,174 @@ fn detect_unsynchronized_cta(
 // Detector 5: Interprocedural Lock-Acquisition Order Graph (LAOG) Cycle
 // ---------------------------------------------------------------------------
 
-fn method_has_lock_order_tiebreaker(am: &AnalyzedMethod<'_>) -> bool {
-    let has_hash_or_compare_call = am.calls.iter().any(|c| {
-        (c.owner == "java/lang/System" && c.name == "identityHashCode")
-            || (c.owner == "java/util/Objects" && c.name == "hashCode")
-            || (c.owner == "java/lang/Integer" && c.name == "compare")
-            || (c.owner == "java/lang/Long" && c.name == "compare")
-    });
-    if has_hash_or_compare_call {
-        return true;
+struct SymmetricSite {
+    site_idx: usize,
+    outer_idx: Option<usize>,
+    self_ty: String,
+    outer: LockId,
+    inner: LockId,
+    has_tie_lock: bool,
+}
+
+fn is_tiebreaker_branch(am: &AnalyzedMethod<'_>, c_idx: usize) -> bool {
+    if !is_cond_branch(am.insns[c_idx].opcode) {
+        return false;
     }
+    let mut hash_call_bcis: HashSet<u32> = HashSet::new();
+    let mut id_field_reads: Vec<(String, String, Option<&ValOrigin>, Option<&BTreeSet<u32>>)> =
+        Vec::new();
+    let mut int_getter_calls: Vec<(String, String, String, Option<&ValOrigin>, Option<&BTreeSet<u32>>)> =
+        Vec::new();
 
-    // Check if an integer/long field or id getter feeds into an ordering branch before lock acquire.
-    let first_acq_idx = am
-        .lock_acquires
-        .iter()
-        .filter_map(|a| am.bci_to_idx.get(&a.bci).copied())
-        .min()
-        .unwrap_or(am.insns.len());
-
-    for (idx, insn) in am.insns.iter().enumerate() {
-        if idx >= first_acq_idx {
-            break;
+    for &p_bci in &am.consumed_producers[c_idx] {
+        let Some(&p_idx) = am.bci_to_idx.get(&p_bci) else {
+            continue;
+        };
+        let p_insn = &am.insns[p_idx];
+        if is_invoke(p_insn.opcode) {
+            if let Some((owner, name, desc)) = invoke_target(am.cv, p_insn) {
+                if (owner == "java/lang/Integer" && name == "compare")
+                    || (owner == "java/lang/Long" && name == "compare")
+                    || name == "compareTo"
+                {
+                    return true;
+                }
+                if (owner == "java/lang/System" && name == "identityHashCode")
+                    || (owner == "java/util/Objects" && name == "hashCode")
+                    || (name == "hashCode" && desc == "()I")
+                {
+                    hash_call_bcis.insert(p_bci);
+                    if hash_call_bcis.len() >= 2 {
+                        return true;
+                    }
+                }
+                if p_insn.opcode != OP_INVOKESTATIC
+                    && p_insn.opcode != OP_INVOKEDYNAMIC
+                    && (desc == "()I" || desc == "()J")
+                {
+                    let recv_orig = am.operand_origins[p_idx].first();
+                    let recv_prods = am.receiver_producers.get(&p_idx);
+                    for (o2, n2, d2, ro2, rp2) in &int_getter_calls {
+                        if o2 == &owner
+                            && n2 == &name
+                            && d2 == &desc
+                            && receivers_provably_distinct(am, *ro2, recv_orig, *rp2, recv_prods)
+                        {
+                            return true;
+                        }
+                    }
+                    int_getter_calls.push((owner, name, desc, recv_orig, recv_prods));
+                }
+            }
+        } else if p_insn.opcode == OP_GETFIELD {
+            if let Some((owner, name, desc)) = field_ref_target(am.cv, p_insn) {
+                if desc == "I" || desc == "J" {
+                    let recv_orig = am.operand_origins[p_idx].first();
+                    let recv_prods = am.receiver_producers.get(&p_idx);
+                    for (o2, n2, ro2, rp2) in &id_field_reads {
+                        if o2 == &owner
+                            && n2 == &name
+                            && receivers_provably_distinct(am, *ro2, recv_orig, *rp2, recv_prods)
+                        {
+                            return true;
+                        }
+                    }
+                    id_field_reads.push((owner, name, recv_orig, recv_prods));
+                }
+            }
         }
-        if is_cond_branch(insn.opcode) || insn.opcode == OP_LCMP {
-            let reads_id_field = am.consumed_producers[idx].iter().any(|&p_bci| {
-                am.bci_to_idx
-                    .get(&p_bci)
-                    .map(|&p_idx| {
-                        let pi = &am.insns[p_idx];
-                        (pi.opcode == OP_GETFIELD || pi.opcode == OP_GETSTATIC)
-                            && field_ref_target(am.cv, pi)
-                                .map(|(_, _, d)| d == "I" || d == "J")
-                                .unwrap_or(false)
-                    })
-                    .unwrap_or(false)
+    }
+    false
+}
+
+fn collect_tiebreaker_branches(am: &AnalyzedMethod<'_>) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    for (c_idx, insn) in am.insns.iter().enumerate() {
+        if !is_tiebreaker_branch(am, c_idx) {
+            continue;
+        }
+        let Some(arm0) = (c_idx + 1 < am.insns.len()).then_some(c_idx + 1) else {
+            continue;
+        };
+        let Some(arm1) = branch_target_bci(insn).and_then(|bci| am.bci_to_idx.get(&bci).copied())
+        else {
+            continue;
+        };
+        if arm0 != arm1 {
+            out.push((c_idx, arm0, arm1));
+        }
+    }
+    out
+}
+
+fn find_outer_acquire_idx(
+    am: &AnalyzedMethod<'_>,
+    outer: &LockId,
+    site_idx: usize,
+) -> Option<usize> {
+    am.lock_acquires
+        .iter()
+        .filter(|oa| &oa.lock == outer)
+        .filter_map(|oa| am.bci_to_idx.get(&oa.bci).copied())
+        .find(|&oi| oi != site_idx && cfg_reachable_between(am, oi, site_idx, false, false, None))
+}
+
+fn tiebreaker_controls_site(
+    am: &AnalyzedMethod<'_>,
+    site: &SymmetricSite,
+    all_sites: &[SymmetricSite],
+    tie_branches: &[(usize, usize, usize)],
+) -> bool {
+    if tie_branches.is_empty() {
+        return false;
+    }
+    let Some(outer_idx) = site.outer_idx else {
+        // Outer lock came from ACC_SYNCHRONIZED at method entry before any branch in the body.
+        return false;
+    };
+
+    for &(br_idx, arm0, arm1) in tie_branches {
+        let arm0_reaches = cfg_reachable_between(am, arm0, site.site_idx, false, false, None);
+        let arm1_reaches = cfg_reachable_between(am, arm1, site.site_idx, false, false, None);
+        if arm0_reaches ^ arm1_reaches {
+            let (arm_this, arm_other) = if arm0_reaches {
+                (arm0, arm1)
+            } else {
+                (arm1, arm0)
+            };
+            if !cfg_reachable_between(am, arm_this, outer_idx, false, false, None) {
+                continue;
+            }
+            let other_has_opposite_or_tie = all_sites.iter().any(|other| {
+                other.self_ty == site.self_ty
+                    && cfg_reachable_between(am, arm_other, other.site_idx, false, false, None)
+                    && !cfg_reachable_between(am, arm_this, other.site_idx, false, false, None)
+                    && ((other.outer == site.inner && other.inner == site.outer)
+                        || other.has_tie_lock)
             });
-            if reads_id_field {
+            if other_has_opposite_or_tie {
+                return true;
+            }
+        }
+
+        // Ternary/local selection: branch dominates site and both arms contribute producers
+        // to the outer lock operand (and neither arm exits immediately without reaching site).
+        let br_blk = am.insn_to_block[br_idx];
+        let site_blk = am.insn_to_block[site.site_idx];
+        if am.cfg_analysis.dom.dominates(br_blk, site_blk) && arm0_reaches && arm1_reaches {
+            let arm0_prod = am.consumed_producers[outer_idx].iter().any(|&p_bci| {
+                am.bci_to_idx.get(&p_bci).is_some_and(|&pi| {
+                    cfg_reachable_between(am, arm0, pi, false, false, None)
+                        && !cfg_reachable_between(am, arm1, pi, false, false, None)
+                })
+            });
+            let arm1_prod = am.consumed_producers[outer_idx].iter().any(|&p_bci| {
+                am.bci_to_idx.get(&p_bci).is_some_and(|&pi| {
+                    cfg_reachable_between(am, arm1, pi, false, false, None)
+                        && !cfg_reachable_between(am, arm0, pi, false, false, None)
+                })
+            });
+            if arm0_prod && arm1_prod {
                 return true;
             }
         }
@@ -3130,7 +3929,93 @@ fn detect_laog_cycles(
             s(&am.method.name).to_string(),
             s(&am.method.descriptor).to_string(),
         );
-        let has_tiebreaker = method_has_lock_order_tiebreaker(am);
+        let tie_branches = collect_tiebreaker_branches(am);
+        let mut sym_sites: Vec<SymmetricSite> = Vec::new();
+        if !tie_branches.is_empty() {
+            for acq in &am.lock_acquires {
+                if acq.held_before.is_empty() {
+                    continue;
+                }
+                let Some(&site_idx) = am.bci_to_idx.get(&acq.bci) else {
+                    continue;
+                };
+                let inner_id = interner.intern(&acq.lock);
+                let held_ids: Vec<u32> = acq.held_before.iter().map(|l| interner.intern(l)).collect();
+                if held_ids.contains(&inner_id) {
+                    continue;
+                }
+                for outer in &acq.held_before {
+                    if let Some(self_ty) = is_symmetric_self_type(outer, &acq.lock) {
+                        let has_tie_lock = acq.held_before.iter().any(|h| {
+                            h != outer
+                                && is_symmetric_self_type(h, &acq.lock).as_deref()
+                                    != Some(self_ty.as_str())
+                                && is_symmetric_self_type(h, outer).as_deref()
+                                    != Some(self_ty.as_str())
+                        });
+                        sym_sites.push(SymmetricSite {
+                            site_idx,
+                            outer_idx: find_outer_acquire_idx(am, outer, site_idx),
+                            self_ty,
+                            outer: outer.clone(),
+                            inner: acq.lock.clone(),
+                            has_tie_lock,
+                        });
+                    }
+                }
+            }
+            for (ci, call) in am.calls.iter().enumerate() {
+                if call.held_locks.is_empty() {
+                    continue;
+                }
+                let Some(&site_idx) = am.bci_to_idx.get(&call.bci) else {
+                    continue;
+                };
+                let (targets, recv) = &sites[i][ci];
+                if targets.is_empty() {
+                    continue;
+                }
+                let outer_ids: Vec<u32> = call.held_locks.iter().map(|l| interner.intern(l)).collect();
+                for &t in targets {
+                    for &raw in &trans[t] {
+                        let inner_id = if matches!(interner.get(raw), LockId::This(_)) {
+                            match recv {
+                                Some(r) => *r,
+                                None => continue,
+                            }
+                        } else {
+                            raw
+                        };
+                        if outer_ids.contains(&inner_id) {
+                            continue;
+                        }
+                        let inner = interner.get(inner_id);
+                        for (outer, &outer_id) in call.held_locks.iter().zip(&outer_ids) {
+                            if outer_id == inner_id {
+                                continue;
+                            }
+                            if let Some(self_ty) = is_symmetric_self_type(outer, inner) {
+                                let has_tie_lock = call.held_locks.iter().any(|h| {
+                                    h != outer
+                                        && is_symmetric_self_type(h, inner).as_deref()
+                                            != Some(self_ty.as_str())
+                                        && is_symmetric_self_type(h, outer).as_deref()
+                                            != Some(self_ty.as_str())
+                                });
+                                sym_sites.push(SymmetricSite {
+                                    site_idx,
+                                    outer_idx: find_outer_acquire_idx(am, outer, site_idx),
+                                    self_ty,
+                                    outer: outer.clone(),
+                                    inner: inner.clone(),
+                                    has_tie_lock,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Intra-method nested locks.
         for acq in &am.lock_acquires {
@@ -3143,9 +4028,28 @@ fn detect_laog_cycles(
             if held_ids.contains(&inner_id) {
                 continue;
             }
+            let site_idx_opt = am.bci_to_idx.get(&acq.bci).copied();
             for (outer, &outer_id) in acq.held_before.iter().zip(&held_ids) {
                 if let Some(self_ty) = is_symmetric_self_type(outer, &acq.lock) {
-                    if !has_tiebreaker && reported_symmetric.insert((i, self_ty.clone())) {
+                    let controlled = site_idx_opt.is_some_and(|site_idx| {
+                        let has_tie_lock = acq.held_before.iter().any(|h| {
+                            h != outer
+                                && is_symmetric_self_type(h, &acq.lock).as_deref()
+                                    != Some(self_ty.as_str())
+                                && is_symmetric_self_type(h, outer).as_deref()
+                                    != Some(self_ty.as_str())
+                        });
+                        let site = SymmetricSite {
+                            site_idx,
+                            outer_idx: find_outer_acquire_idx(am, outer, site_idx),
+                            self_ty: self_ty.clone(),
+                            outer: outer.clone(),
+                            inner: acq.lock.clone(),
+                            has_tie_lock,
+                        };
+                        tiebreaker_controls_site(am, &site, &sym_sites, &tie_branches)
+                    });
+                    if !controlled && reported_symmetric.insert((i, self_ty.clone())) {
                         let ty_dot = self_ty.replace('/', ".");
                         out.push(make_finding(
                             am,
@@ -3193,6 +4097,7 @@ fn detect_laog_cycles(
             if targets.is_empty() {
                 continue;
             }
+            let site_idx_opt = am.bci_to_idx.get(&call.bci).copied();
             let outer_ids: Vec<u32> = call.held_locks.iter().map(|l| interner.intern(l)).collect();
             for &t in targets {
                 let callee_name = s(&methods[t].method.name);
@@ -3225,7 +4130,25 @@ fn detect_laog_cycles(
                             continue;
                         }
                         if let Some(self_ty) = is_symmetric_self_type(outer, inner) {
-                            if !has_tiebreaker && reported_symmetric.insert((i, self_ty.clone())) {
+                            let controlled = site_idx_opt.is_some_and(|site_idx| {
+                                let has_tie_lock = call.held_locks.iter().any(|h| {
+                                    h != outer
+                                        && is_symmetric_self_type(h, inner).as_deref()
+                                            != Some(self_ty.as_str())
+                                        && is_symmetric_self_type(h, outer).as_deref()
+                                            != Some(self_ty.as_str())
+                                });
+                                let site = SymmetricSite {
+                                    site_idx,
+                                    outer_idx: find_outer_acquire_idx(am, outer, site_idx),
+                                    self_ty: self_ty.clone(),
+                                    outer: outer.clone(),
+                                    inner: inner.clone(),
+                                    has_tie_lock,
+                                };
+                                tiebreaker_controls_site(am, &site, &sym_sites, &tie_branches)
+                            });
+                            if !controlled && reported_symmetric.insert((i, self_ty.clone())) {
                                 let ty_dot = self_ty.replace('/', ".");
                                 out.push(make_finding(
                                     am,
@@ -3511,6 +4434,7 @@ fn inherit_caller_entry_locks(methods: &mut [AnalyzedMethod<'_>]) {
             for d in &mut am.min_lock_depth {
                 *d += 1;
             }
+            am.cfg_analysis.mark_all_locked(&am.blocks);
         }
     }
 }
@@ -3627,13 +4551,22 @@ mod tests {
     use super::super::parser::parse_class;
 
     const OP_ILOAD_1: u8 = 0x1B;
+    const OP_ILOAD_2: u8 = 0x1C;
+    const OP_ILOAD_3: u8 = 0x1D;
     const OP_ALOAD_1: u8 = 0x2B;
     const OP_ALOAD_2: u8 = 0x2C;
-    const OP_IFNE: u8 = 0x9A;
+    const OP_ISTORE_1: u8 = 0x3C;
+    const OP_ISTORE_2: u8 = 0x3D;
+    const OP_ISTORE_3: u8 = 0x3E;
+    const OP_ASTORE_1: u8 = 0x4C;
+    const OP_IFGE: u8 = 0x9C;
+    const OP_IF_ICMPGE: u8 = 0xA2;
+    const OP_ARETURN: u8 = 0xB0;
 
     struct MiniClassBuilder {
         this_class: String,
         super_class: String,
+        nest_host: Option<String>,
         cp: Vec<CpItem>,
         fields: Vec<(u16, String, String)>,
         methods: Vec<MiniMethod>,
@@ -3669,11 +4602,16 @@ mod tests {
             Self {
                 this_class: this_class.to_string(),
                 super_class: super_class.to_string(),
+                nest_host: None,
                 cp: Vec::new(),
                 fields: Vec::new(),
                 methods: Vec::new(),
                 bootstrap_methods: Vec::new(),
             }
+        }
+
+        fn set_nest_host(&mut self, host: &str) {
+            self.nest_host = Some(host.to_string());
         }
 
         fn add_cp(&mut self, item: CpItem) -> u16 {
@@ -3801,6 +4739,10 @@ mod tests {
             } else {
                 None
             };
+            let nest_host_attr = self
+                .nest_host
+                .clone()
+                .map(|host| (self.utf8("NestHost"), self.class(&host)));
 
             let mut field_cp_indices = Vec::new();
             for (_, name, desc) in self.fields.clone() {
@@ -3931,8 +4873,10 @@ mod tests {
                 }
             }
 
+            let class_attrs =
+                u16::from(bsm_attr_name.is_some()) + u16::from(nest_host_attr.is_some());
+            out.extend_from_slice(&class_attrs.to_be_bytes());
             if let Some(bsm_attr_name) = bsm_attr_name {
-                out.extend_from_slice(&1u16.to_be_bytes());
                 let bsm_len: usize = 2
                     + self
                         .bootstrap_methods
@@ -3949,8 +4893,11 @@ mod tests {
                         out.extend_from_slice(&arg.to_be_bytes());
                     }
                 }
-            } else {
-                out.extend_from_slice(&0u16.to_be_bytes());
+            }
+            if let Some((nh_name_idx, nh_host_idx)) = nest_host_attr {
+                out.extend_from_slice(&nh_name_idx.to_be_bytes());
+                out.extend_from_slice(&2u32.to_be_bytes());
+                out.extend_from_slice(&nh_host_idx.to_be_bytes());
             }
             out
         }
@@ -4373,7 +5320,7 @@ mod tests {
             ConcurrencyBugKind::LockAcquisitionOrderCycle
         );
 
-        // Negative 1: Account.transfer with System.identityHashCode tiebreaker -> 0 findings
+        // Negative 1: Account.transfer with System.identityHashCode tiebreaker ordering both arms -> 0 findings
         let mut ba_safe = MiniClassBuilder::new("com/example/SafeAccount", "java/lang/Object");
         let m_idhash = ba_safe.methodref(
             "java/lang/System",
@@ -4384,8 +5331,8 @@ mod tests {
         safe_code.extend_from_slice(&u16_be(m_idhash));
         safe_code.extend_from_slice(&[OP_ALOAD_1, OP_INVOKESTATIC]);
         safe_code.extend_from_slice(&u16_be(m_idhash));
-        safe_code.push(OP_IF_ICMPEQ);
-        safe_code.extend_from_slice(&11i16.to_be_bytes());
+        safe_code.push(OP_IF_ICMPGE);
+        safe_code.extend_from_slice(&14i16.to_be_bytes()); // 8 + 14 = 22
         safe_code.extend_from_slice(&[
             OP_ALOAD_0,
             OP_MONITORENTER,
@@ -4394,6 +5341,18 @@ mod tests {
             OP_ALOAD_1,
             OP_MONITOREXIT,
             OP_ALOAD_0,
+            OP_MONITOREXIT,
+            OP_GOTO,
+        ]);
+        safe_code.extend_from_slice(&11i16.to_be_bytes()); // 19 + 11 = 30
+        safe_code.extend_from_slice(&[
+            OP_ALOAD_1,
+            OP_MONITORENTER,
+            OP_ALOAD_0,
+            OP_MONITORENTER,
+            OP_ALOAD_0,
+            OP_MONITOREXIT,
+            OP_ALOAD_1,
             OP_MONITOREXIT,
             OP_RETURN,
         ]);
@@ -4881,5 +5840,611 @@ mod tests {
         assert_eq!(with_summary.len(), 1, "{with_summary:#?}");
         assert_eq!(with_summary[0].kind, ConcurrencyBugKind::MissingVolatileSpinLoop);
         assert_eq!(with_summary[0].method_name, "awaitWithHelper");
+    }
+
+    #[test]
+    fn det06_tiebreaker_control_dependence() {
+        // Positive 1: unrelated `if (this.balance < amount) throw` must NOT suppress self-type deadlock.
+        let mut b_guard = MiniClassBuilder::new("com/example/GuardAcct", "java/lang/Object");
+        b_guard.add_field(0x0002, "balance", "I");
+        let f_bal = b_guard.fieldref("com/example/GuardAcct", "balance", "I");
+        let mut guard_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        guard_code.extend_from_slice(&u16_be(f_bal));
+        guard_code.push(OP_ILOAD_2);
+        guard_code.push(OP_IF_ICMPGE);
+        guard_code.extend_from_slice(&5i16.to_be_bytes()); // 5 + 5 = 10
+        guard_code.extend_from_slice(&[
+            OP_ACONST_NULL,
+            OP_ATHROW,
+            OP_ALOAD_0,
+            OP_MONITORENTER,
+            OP_ALOAD_1,
+            OP_MONITORENTER,
+            OP_ALOAD_1,
+            OP_MONITOREXIT,
+            OP_ALOAD_0,
+            OP_MONITOREXIT,
+            OP_RETURN,
+        ]);
+        b_guard.add_method(
+            0x0001,
+            "transfer",
+            "(Lcom/example/GuardAcct;I)V".into(),
+            3,
+            3,
+            guard_code,
+            vec![],
+        );
+        let guard_bytes = b_guard.build();
+        let guard_cv = parse_class(&guard_bytes).unwrap();
+        let guard_findings = run_concurrency_detectors(&[guard_cv]).unwrap();
+        assert_eq!(guard_findings.len(), 1, "{guard_findings:#?}");
+        assert_eq!(
+            guard_findings[0].kind,
+            ConcurrencyBugKind::LockAcquisitionOrderCycle
+        );
+
+        // Positive 2: early-return `if (identityHashCode(this) == identityHashCode(other)) return;`
+        // does not order the two locks and must NOT suppress the deadlock.
+        let mut b_early = MiniClassBuilder::new("com/example/EarlyRetAcct", "java/lang/Object");
+        let m_idhash = b_early.methodref(
+            "java/lang/System",
+            "identityHashCode",
+            "(Ljava/lang/Object;)I",
+        );
+        let mut early_code = vec![OP_ALOAD_0, OP_INVOKESTATIC];
+        early_code.extend_from_slice(&u16_be(m_idhash));
+        early_code.extend_from_slice(&[OP_ALOAD_1, OP_INVOKESTATIC]);
+        early_code.extend_from_slice(&u16_be(m_idhash));
+        early_code.push(OP_IF_ICMPEQ);
+        early_code.extend_from_slice(&11i16.to_be_bytes()); // 8 + 11 = 19
+        early_code.extend_from_slice(&[
+            OP_ALOAD_0,
+            OP_MONITORENTER,
+            OP_ALOAD_1,
+            OP_MONITORENTER,
+            OP_ALOAD_1,
+            OP_MONITOREXIT,
+            OP_ALOAD_0,
+            OP_MONITOREXIT,
+            OP_RETURN,
+        ]);
+        b_early.add_method(
+            0x0001,
+            "transfer",
+            "(Lcom/example/EarlyRetAcct;)V".into(),
+            3,
+            2,
+            early_code,
+            vec![],
+        );
+        let early_bytes = b_early.build();
+        let early_cv = parse_class(&early_bytes).unwrap();
+        let early_findings = run_concurrency_detectors(&[early_cv]).unwrap();
+        assert_eq!(early_findings.len(), 1, "{early_findings:#?}");
+        assert_eq!(
+            early_findings[0].kind,
+            ConcurrencyBugKind::LockAcquisitionOrderCycle
+        );
+
+        // Negative 1: `if (this.id < other.id) { sync(this){sync(other){}} } else { sync(other){sync(this){}} }`
+        let mut b_id = MiniClassBuilder::new("com/example/IdOrderAcct", "java/lang/Object");
+        b_id.add_field(0x0002 | ACC_FINAL, "id", "J");
+        let f_id = b_id.fieldref("com/example/IdOrderAcct", "id", "J");
+        let mut id_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        id_code.extend_from_slice(&u16_be(f_id));
+        id_code.extend_from_slice(&[OP_ALOAD_1, OP_GETFIELD]);
+        id_code.extend_from_slice(&u16_be(f_id));
+        id_code.extend_from_slice(&[OP_LCMP, OP_IFGE]);
+        id_code.extend_from_slice(&14i16.to_be_bytes()); // 9 + 14 = 23
+        id_code.extend_from_slice(&[
+            OP_ALOAD_0,
+            OP_MONITORENTER,
+            OP_ALOAD_1,
+            OP_MONITORENTER,
+            OP_ALOAD_1,
+            OP_MONITOREXIT,
+            OP_ALOAD_0,
+            OP_MONITOREXIT,
+            OP_GOTO,
+        ]);
+        id_code.extend_from_slice(&11i16.to_be_bytes()); // 20 + 11 = 31
+        id_code.extend_from_slice(&[
+            OP_ALOAD_1,
+            OP_MONITORENTER,
+            OP_ALOAD_0,
+            OP_MONITORENTER,
+            OP_ALOAD_0,
+            OP_MONITOREXIT,
+            OP_ALOAD_1,
+            OP_MONITOREXIT,
+            OP_RETURN,
+        ]);
+        b_id.add_method(
+            0x0001,
+            "transfer",
+            "(Lcom/example/IdOrderAcct;)V".into(),
+            4,
+            2,
+            id_code.clone(),
+            vec![],
+        );
+        let id_bytes = b_id.build();
+        let id_cv = parse_class(&id_bytes).unwrap();
+        assert!(run_concurrency_detectors(&[id_cv]).unwrap().is_empty());
+
+        // Negative 2: ternary locals `first = idA < idB ? a : b; second = idA < idB ? b : a;`
+        let mut b_tern = MiniClassBuilder::new("com/example/TernaryAcct", "java/lang/Object");
+        let m_tid = b_tern.methodref(
+            "java/lang/System",
+            "identityHashCode",
+            "(Ljava/lang/Object;)I",
+        );
+        let mut tern_code = vec![OP_ALOAD_0, OP_INVOKESTATIC];
+        tern_code.extend_from_slice(&u16_be(m_tid));
+        tern_code.extend_from_slice(&[OP_ISTORE_2, OP_ALOAD_1, OP_INVOKESTATIC]);
+        tern_code.extend_from_slice(&u16_be(m_tid));
+        tern_code.extend_from_slice(&[
+            OP_ISTORE_3,
+            OP_ILOAD_2,
+            OP_ILOAD_3,
+            OP_IF_ICMPGE,
+        ]);
+        tern_code.extend_from_slice(&7i16.to_be_bytes()); // 12 + 7 = 19
+        tern_code.extend_from_slice(&[OP_ALOAD_0, OP_GOTO]);
+        tern_code.extend_from_slice(&4i16.to_be_bytes()); // 16 + 4 = 20
+        tern_code.extend_from_slice(&[OP_ALOAD_1, OP_ASTORE, 4, OP_ILOAD_2, OP_ILOAD_3, OP_IF_ICMPGE]);
+        tern_code.extend_from_slice(&7i16.to_be_bytes()); // 24 + 7 = 31
+        tern_code.extend_from_slice(&[OP_ALOAD_1, OP_GOTO]);
+        tern_code.extend_from_slice(&4i16.to_be_bytes()); // 28 + 4 = 32
+        tern_code.extend_from_slice(&[
+            OP_ALOAD_0,
+            OP_ASTORE,
+            5,
+            OP_ALOAD,
+            4,
+            OP_MONITORENTER,
+            OP_ALOAD,
+            5,
+            OP_MONITORENTER,
+            OP_ALOAD,
+            5,
+            OP_MONITOREXIT,
+            OP_ALOAD,
+            4,
+            OP_MONITOREXIT,
+            OP_RETURN,
+        ]);
+        b_tern.add_method(
+            0x0001,
+            "transfer",
+            "(Lcom/example/TernaryAcct;)V".into(),
+            4,
+            6,
+            tern_code,
+            vec![],
+        );
+        let tern_bytes = b_tern.build();
+        let tern_cv = parse_class(&tern_bytes).unwrap();
+        assert!(run_concurrency_detectors(&[tern_cv]).unwrap().is_empty());
+
+        // Positive 3: per-site control dependence — tie-broken block followed by an unguarded
+        // symmetric pair in the same method must still report the unguarded site.
+        let mut b_mixed = MiniClassBuilder::new("com/example/MixedAcct", "java/lang/Object");
+        b_mixed.add_field(0x0002 | ACC_FINAL, "id", "J");
+        let fm_id = b_mixed.fieldref("com/example/MixedAcct", "id", "J");
+        let mut mixed_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        mixed_code.extend_from_slice(&u16_be(fm_id));
+        mixed_code.extend_from_slice(&[OP_ALOAD_1, OP_GETFIELD]);
+        mixed_code.extend_from_slice(&u16_be(fm_id));
+        mixed_code.extend_from_slice(&[OP_LCMP, OP_IFGE]);
+        mixed_code.extend_from_slice(&14i16.to_be_bytes());
+        mixed_code.extend_from_slice(&[
+            OP_ALOAD_0,
+            OP_MONITORENTER,
+            OP_ALOAD_1,
+            OP_MONITORENTER,
+            OP_ALOAD_1,
+            OP_MONITOREXIT,
+            OP_ALOAD_0,
+            OP_MONITOREXIT,
+            OP_GOTO,
+        ]);
+        mixed_code.extend_from_slice(&11i16.to_be_bytes());
+        mixed_code.extend_from_slice(&[
+            OP_ALOAD_1,
+            OP_MONITORENTER,
+            OP_ALOAD_0,
+            OP_MONITORENTER,
+            OP_ALOAD_0,
+            OP_MONITOREXIT,
+            OP_ALOAD_1,
+            OP_MONITOREXIT,
+            // Unguarded second pair at bci 31:
+            OP_ALOAD_0,
+            OP_MONITORENTER,
+            OP_ALOAD_1,
+            OP_MONITORENTER,
+            OP_ALOAD_1,
+            OP_MONITOREXIT,
+            OP_ALOAD_0,
+            OP_MONITOREXIT,
+            OP_RETURN,
+        ]);
+        b_mixed.add_method(
+            0x0001,
+            "transfer",
+            "(Lcom/example/MixedAcct;)V".into(),
+            4,
+            2,
+            mixed_code,
+            vec![],
+        );
+        let mixed_bytes = b_mixed.build();
+        let mixed_cv = parse_class(&mixed_bytes).unwrap();
+        let mixed_findings = run_concurrency_detectors(&[mixed_cv]).unwrap();
+        assert_eq!(mixed_findings.len(), 1, "{mixed_findings:#?}");
+        assert_eq!(mixed_findings[0].bci, 34);
+    }
+
+    #[test]
+    fn det07_dcl_branch_polarity_and_outlined_slow_path() {
+        // Negative 1: `if (this.h == null) return; synchronized(this) { H cur = this.h; this.h = cur; }`
+        let mut b_ret = MiniClassBuilder::new("com/example/DclFastNullRet", "java/lang/Object");
+        b_ret.add_field(0x0002, "h", "Ljava/lang/Object;");
+        let f_h = b_ret.fieldref("com/example/DclFastNullRet", "h", "Ljava/lang/Object;");
+        let mut ret_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        ret_code.extend_from_slice(&u16_be(f_h));
+        ret_code.push(OP_IFNONNULL);
+        ret_code.extend_from_slice(&4i16.to_be_bytes()); // 4 + 4 = 8
+        ret_code.extend_from_slice(&[OP_RETURN, OP_ALOAD_0, OP_MONITORENTER, OP_ALOAD_0, OP_GETFIELD]);
+        ret_code.extend_from_slice(&u16_be(f_h));
+        ret_code.extend_from_slice(&[OP_ASTORE_1, OP_ALOAD_0, OP_ALOAD_1, OP_PUTFIELD]);
+        ret_code.extend_from_slice(&u16_be(f_h));
+        ret_code.extend_from_slice(&[OP_ALOAD_0, OP_MONITOREXIT, OP_RETURN]);
+        b_ret.add_method(0x0001, "update", "()V".into(), 2, 2, ret_code, vec![]);
+        let ret_bytes = b_ret.build();
+        let ret_cv = parse_class(&ret_bytes).unwrap();
+        assert!(run_concurrency_detectors(&[ret_cv]).unwrap().is_empty());
+
+        // Negative 2: missing second conditional null check inside synchronized block.
+        let mut b_noc2 = MiniClassBuilder::new("com/example/DclNoInnerCheck", "java/lang/Object");
+        b_noc2.add_field(0x0002, "h", "Ljava/lang/Object;");
+        let f_h2 = b_noc2.fieldref("com/example/DclNoInnerCheck", "h", "Ljava/lang/Object;");
+        let mut noc2_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        noc2_code.extend_from_slice(&u16_be(f_h2));
+        noc2_code.push(OP_IFNONNULL);
+        noc2_code.extend_from_slice(&17i16.to_be_bytes()); // 4 + 17 = 21
+        noc2_code.extend_from_slice(&[OP_ALOAD_0, OP_MONITORENTER, OP_ALOAD_0, OP_GETFIELD]);
+        noc2_code.extend_from_slice(&u16_be(f_h2));
+        noc2_code.extend_from_slice(&[OP_ASTORE_1, OP_ALOAD_0, OP_ALOAD_1, OP_PUTFIELD]);
+        noc2_code.extend_from_slice(&u16_be(f_h2));
+        noc2_code.extend_from_slice(&[OP_ALOAD_0, OP_MONITOREXIT, OP_RETURN]);
+        b_noc2.add_method(0x0001, "init", "()V".into(), 2, 2, noc2_code, vec![]);
+        let noc2_bytes = b_noc2.build();
+        let noc2_cv = parse_class(&noc2_bytes).unwrap();
+        assert!(run_concurrency_detectors(&[noc2_cv]).unwrap().is_empty());
+
+        // Positive: outlined slow path at lower BCI (bci 3) reached from check at bci 31.
+        let mut b_out = MiniClassBuilder::new("com/example/DclOutlined", "java/lang/Object");
+        b_out.add_field(0x0002, "inst", "Ljava/lang/Object;");
+        let f_inst = b_out.fieldref("com/example/DclOutlined", "inst", "Ljava/lang/Object;");
+        let obj_cls = b_out.class("java/lang/Object");
+        let m_obj_init = b_out.methodref("java/lang/Object", "<init>", "()V");
+        let mut out_code = vec![OP_GOTO];
+        out_code.extend_from_slice(&27i16.to_be_bytes()); // 0 -> 27
+        out_code.extend_from_slice(&[OP_ALOAD_0, OP_MONITORENTER, OP_ALOAD_0, OP_GETFIELD]);
+        out_code.extend_from_slice(&u16_be(f_inst));
+        out_code.push(OP_IFNONNULL);
+        out_code.extend_from_slice(&14i16.to_be_bytes()); // 9 + 14 = 23
+        out_code.extend_from_slice(&[OP_ALOAD_0, OP_NEW]);
+        out_code.extend_from_slice(&u16_be(obj_cls));
+        out_code.extend_from_slice(&[OP_DUP, OP_INVOKESPECIAL]);
+        out_code.extend_from_slice(&u16_be(m_obj_init));
+        out_code.push(OP_PUTFIELD);
+        out_code.extend_from_slice(&u16_be(f_inst));
+        out_code.extend_from_slice(&[
+            OP_ALOAD_0,
+            OP_MONITOREXIT,
+            OP_ACONST_NULL,
+            OP_ARETURN,
+            OP_ALOAD_0,
+            OP_GETFIELD,
+        ]);
+        out_code.extend_from_slice(&u16_be(f_inst));
+        out_code.push(OP_IFNULL);
+        out_code.extend_from_slice(&(-28i16).to_be_bytes()); // 31 - 28 = 3
+        out_code.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        out_code.extend_from_slice(&u16_be(f_inst));
+        out_code.push(OP_ARETURN);
+        b_out.add_method(
+            0x0001,
+            "get",
+            "()Ljava/lang/Object;".into(),
+            3,
+            1,
+            out_code,
+            vec![],
+        );
+        let out_bytes = b_out.build();
+        let out_cv = parse_class(&out_bytes).unwrap();
+        let out_findings = run_concurrency_detectors(&[out_cv]).unwrap();
+        assert_eq!(out_findings.len(), 1, "{out_findings:#?}");
+        assert_eq!(
+            out_findings[0].kind,
+            ConcurrencyBugKind::BrokenDoubleCheckedLocking
+        );
+    }
+
+    #[test]
+    fn det08_receiver_identity_and_varhandle_rmw() {
+        // Negative 1: `Node n = new Node(); n.gen = this.gen + 1;` (fresh allocation receiver).
+        let mut b_fresh = MiniClassBuilder::new("com/example/NodeFresh", "java/lang/Object");
+        b_fresh.add_field(0x0002 | ACC_VOLATILE, "gen", "I");
+        let f_gen = b_fresh.fieldref("com/example/NodeFresh", "gen", "I");
+        let cls_node = b_fresh.class("com/example/NodeFresh");
+        let m_node_init = b_fresh.methodref("com/example/NodeFresh", "<init>", "()V");
+        let mut fresh_code = vec![OP_NEW];
+        fresh_code.extend_from_slice(&u16_be(cls_node));
+        fresh_code.extend_from_slice(&[OP_DUP, OP_INVOKESPECIAL]);
+        fresh_code.extend_from_slice(&u16_be(m_node_init));
+        fresh_code.extend_from_slice(&[OP_ASTORE_1, OP_ALOAD_1, OP_ALOAD_0, OP_GETFIELD]);
+        fresh_code.extend_from_slice(&u16_be(f_gen));
+        fresh_code.extend_from_slice(&[0x04, OP_IADD, OP_PUTFIELD]);
+        fresh_code.extend_from_slice(&u16_be(f_gen));
+        fresh_code.push(OP_RETURN);
+        b_fresh.add_method(0x0001, "spawn", "()V".into(), 3, 2, fresh_code, vec![]);
+        let fresh_bytes = b_fresh.build();
+        let fresh_cv = parse_class(&fresh_bytes).unwrap();
+        assert!(run_concurrency_detectors(&[fresh_cv]).unwrap().is_empty());
+
+        // Negative 2: distinct receiver `other.gen = this.gen + 1;` and `this.tail.gen = this.head.gen + 1;`.
+        let mut b_dist = MiniClassBuilder::new("com/example/NodeDist", "java/lang/Object");
+        b_dist.add_field(0x0002 | ACC_VOLATILE, "gen", "I");
+        b_dist.add_field(0x0002, "head", "Lcom/example/NodeDist;");
+        b_dist.add_field(0x0002, "tail", "Lcom/example/NodeDist;");
+        let fd_gen = b_dist.fieldref("com/example/NodeDist", "gen", "I");
+        let fd_head = b_dist.fieldref("com/example/NodeDist", "head", "Lcom/example/NodeDist;");
+        let fd_tail = b_dist.fieldref("com/example/NodeDist", "tail", "Lcom/example/NodeDist;");
+        let mut p_code = vec![OP_ALOAD_1, OP_ALOAD_0, OP_GETFIELD];
+        p_code.extend_from_slice(&u16_be(fd_gen));
+        p_code.extend_from_slice(&[0x04, OP_IADD, OP_PUTFIELD]);
+        p_code.extend_from_slice(&u16_be(fd_gen));
+        p_code.push(OP_RETURN);
+        b_dist.add_method(
+            0x0001,
+            "copyNext",
+            "(Lcom/example/NodeDist;)V".into(),
+            3,
+            2,
+            p_code,
+            vec![],
+        );
+        let mut f_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        f_code.extend_from_slice(&u16_be(fd_tail));
+        f_code.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        f_code.extend_from_slice(&u16_be(fd_head));
+        f_code.push(OP_GETFIELD);
+        f_code.extend_from_slice(&u16_be(fd_gen));
+        f_code.extend_from_slice(&[0x04, OP_IADD, OP_PUTFIELD]);
+        f_code.extend_from_slice(&u16_be(fd_gen));
+        f_code.push(OP_RETURN);
+        b_dist.add_method(0x0001, "advanceTail", "()V".into(), 3, 1, f_code, vec![]);
+        let dist_bytes = b_dist.build();
+        let dist_cv = parse_class(&dist_bytes).unwrap();
+        assert!(run_concurrency_detectors(&[dist_cv]).unwrap().is_empty());
+
+        // Positive: `VarHandle` RMW `VH.setVolatile(this, (int) VH.getVolatile(this) + 1)`.
+        let mut b_vh = MiniClassBuilder::new("com/example/VhCounter", "java/lang/Object");
+        b_vh.add_field(
+            0x0008 | ACC_FINAL,
+            "VH",
+            "Ljava/lang/invoke/VarHandle;",
+        );
+        let f_vh = b_vh.fieldref("com/example/VhCounter", "VH", "Ljava/lang/invoke/VarHandle;");
+        let m_vh_get = b_vh.methodref(
+            "java/lang/invoke/VarHandle",
+            "getVolatile",
+            "(Lcom/example/VhCounter;)I",
+        );
+        let m_vh_set = b_vh.methodref(
+            "java/lang/invoke/VarHandle",
+            "setVolatile",
+            "(Lcom/example/VhCounter;I)V",
+        );
+        let m_vh_cas = b_vh.methodref(
+            "java/lang/invoke/VarHandle",
+            "compareAndSet",
+            "(Lcom/example/VhCounter;II)Z",
+        );
+        let mut vh_bad = vec![OP_GETSTATIC];
+        vh_bad.extend_from_slice(&u16_be(f_vh));
+        vh_bad.extend_from_slice(&[OP_ALOAD_0, OP_INVOKEVIRTUAL]);
+        vh_bad.extend_from_slice(&u16_be(m_vh_get));
+        vh_bad.extend_from_slice(&[0x04, OP_IADD, OP_ISTORE_1, OP_GETSTATIC]);
+        vh_bad.extend_from_slice(&u16_be(f_vh));
+        vh_bad.extend_from_slice(&[OP_ALOAD_0, OP_ILOAD_1, OP_INVOKEVIRTUAL]);
+        vh_bad.extend_from_slice(&u16_be(m_vh_set));
+        vh_bad.push(OP_RETURN);
+        b_vh.add_method(0x0001, "incBad", "()V".into(), 4, 2, vh_bad, vec![]);
+
+        // Negative: `VarHandle` write to a distinct target object `other`.
+        let mut vh_dist = vec![OP_GETSTATIC];
+        vh_dist.extend_from_slice(&u16_be(f_vh));
+        vh_dist.extend_from_slice(&[OP_ALOAD_0, OP_INVOKEVIRTUAL]);
+        vh_dist.extend_from_slice(&u16_be(m_vh_get));
+        vh_dist.extend_from_slice(&[0x04, OP_IADD, OP_ISTORE_2, OP_GETSTATIC]);
+        vh_dist.extend_from_slice(&u16_be(f_vh));
+        vh_dist.extend_from_slice(&[OP_ALOAD_1, OP_ILOAD_2, OP_INVOKEVIRTUAL]);
+        vh_dist.extend_from_slice(&u16_be(m_vh_set));
+        vh_dist.push(OP_RETURN);
+        b_vh.add_method(
+            0x0001,
+            "copyToOther",
+            "(Lcom/example/VhCounter;)V".into(),
+            4,
+            3,
+            vh_dist,
+            vec![],
+        );
+
+        // Negative: `VarHandle.compareAndSet` is atomic.
+        let mut vh_cas = vec![OP_GETSTATIC];
+        vh_cas.extend_from_slice(&u16_be(f_vh));
+        vh_cas.extend_from_slice(&[OP_ALOAD_0, OP_INVOKEVIRTUAL]);
+        vh_cas.extend_from_slice(&u16_be(m_vh_get));
+        vh_cas.extend_from_slice(&[OP_ISTORE_1, OP_GETSTATIC]);
+        vh_cas.extend_from_slice(&u16_be(f_vh));
+        vh_cas.extend_from_slice(&[OP_ALOAD_0, OP_ILOAD_1, OP_ILOAD_1, 0x04, OP_IADD, OP_INVOKEVIRTUAL]);
+        vh_cas.extend_from_slice(&u16_be(m_vh_cas));
+        vh_cas.extend_from_slice(&[OP_POP, OP_RETURN]);
+        b_vh.add_method(0x0001, "incCas", "()V".into(), 5, 2, vh_cas, vec![]);
+
+        let vh_bytes = b_vh.build();
+        let vh_cv = parse_class(&vh_bytes).unwrap();
+        let vh_findings = run_concurrency_detectors(&[vh_cv]).unwrap();
+        assert_eq!(vh_findings.len(), 1, "{vh_findings:#?}");
+        assert_eq!(vh_findings[0].kind, ConcurrencyBugKind::NonAtomicVolatileRmw);
+        assert_eq!(vh_findings[0].method_name, "incBad");
+    }
+
+    #[test]
+    fn det09_nestmate_canonicalization_kotlin_init_and_chk_pdom() {
+        // 1. Nestmate canonicalization (`Outer` + `Outer$Inner` + explicit `NestHost`).
+        let mut b_outer = MiniClassBuilder::new("com/example/NestOuter", "java/lang/Object");
+        b_outer.add_field(0x0001, "state", "I");
+        let f_state_o = b_outer.fieldref("com/example/NestOuter", "state", "I");
+        let mut reset_code = vec![OP_ALOAD_0, 0x03, OP_PUTFIELD];
+        reset_code.extend_from_slice(&u16_be(f_state_o));
+        reset_code.push(OP_RETURN);
+        b_outer.add_method(
+            0x0001 | ACC_SYNCHRONIZED,
+            "reset",
+            "()V".into(),
+            2,
+            1,
+            reset_code,
+            vec![],
+        );
+
+        let mut b_inner =
+            MiniClassBuilder::new("com/example/NestOuter$Inner", "java/lang/Object");
+        b_inner.set_nest_host("com/example/NestOuter");
+        let f_state_i = b_inner.fieldref("com/example/NestOuter", "state", "I");
+        let mut step_code = vec![OP_ALOAD_1, OP_GETFIELD];
+        step_code.extend_from_slice(&u16_be(f_state_i));
+        step_code.push(OP_IFNE);
+        step_code.extend_from_slice(&8i16.to_be_bytes());
+        step_code.extend_from_slice(&[OP_ALOAD_1, 0x04, OP_PUTFIELD]);
+        step_code.extend_from_slice(&u16_be(f_state_i));
+        step_code.push(OP_RETURN);
+        b_inner.add_method(
+            0x0001,
+            "step",
+            "(Lcom/example/NestOuter;)V".into(),
+            2,
+            2,
+            step_code,
+            vec![],
+        );
+
+        let outer_bytes = b_outer.build();
+        let inner_bytes = b_inner.build();
+        let outer_cv = parse_class(&outer_bytes).unwrap();
+        let inner_cv = parse_class(&inner_bytes).unwrap();
+        assert_eq!(inner_cv.nest_host.as_deref(), Some("com/example/NestOuter"));
+        let nest_findings = run_concurrency_detectors(&[outer_cv, inner_cv]).unwrap();
+        assert_eq!(nest_findings.len(), 1, "{nest_findings:#?}");
+        assert_eq!(
+            nest_findings[0].kind,
+            ConcurrencyBugKind::UnsynchronizedCheckThenAct
+        );
+        assert_eq!(nest_findings[0].class_name, "com.example.NestOuter$Inner");
+
+        // 2. Kotlin-compiled field initializer (`new ConcurrentHashMap(); checkcast Map; astore_1; aload_0; aload_1; putfield`).
+        let mut b_kt = MiniClassBuilder::new("com/example/KtInitMap", "java/lang/Object");
+        b_kt.add_field(0x0002 | ACC_FINAL, "cache", "Ljava/util/Map;");
+        let f_cache = b_kt.fieldref("com/example/KtInitMap", "cache", "Ljava/util/Map;");
+        let cls_chm = b_kt.class("java/util/concurrent/ConcurrentHashMap");
+        let cls_map = b_kt.class("java/util/Map");
+        let m_chm_init =
+            b_kt.methodref("java/util/concurrent/ConcurrentHashMap", "<init>", "()V");
+        let m_obj_init = b_kt.methodref("java/lang/Object", "<init>", "()V");
+        let mut init_code = vec![OP_ALOAD_0, OP_INVOKESPECIAL];
+        init_code.extend_from_slice(&u16_be(m_obj_init));
+        init_code.push(OP_NEW);
+        init_code.extend_from_slice(&u16_be(cls_chm));
+        init_code.extend_from_slice(&[OP_DUP, OP_INVOKESPECIAL]);
+        init_code.extend_from_slice(&u16_be(m_chm_init));
+        init_code.push(OP_CHECKCAST);
+        init_code.extend_from_slice(&u16_be(cls_map));
+        init_code.extend_from_slice(&[OP_ASTORE_1, OP_ALOAD_0, OP_ALOAD_1, OP_PUTFIELD]);
+        init_code.extend_from_slice(&u16_be(f_cache));
+        init_code.push(OP_RETURN);
+        b_kt.add_method(0x0001, "<init>", "()V".into(), 3, 2, init_code, vec![]);
+
+        let m_ck = b_kt.iface_methodref("java/util/Map", "containsKey", "(Ljava/lang/Object;)Z");
+        let m_put = b_kt.iface_methodref(
+            "java/util/Map",
+            "put",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let mut kt_cta = vec![OP_ALOAD_0, OP_GETFIELD];
+        kt_cta.extend_from_slice(&u16_be(f_cache));
+        kt_cta.extend_from_slice(&[OP_ALOAD_1, OP_INVOKEINTERFACE]);
+        kt_cta.extend_from_slice(&u16_be(m_ck));
+        kt_cta.extend_from_slice(&[2, 0, OP_IFNE]);
+        kt_cta.extend_from_slice(&15i16.to_be_bytes());
+        kt_cta.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        kt_cta.extend_from_slice(&u16_be(f_cache));
+        kt_cta.extend_from_slice(&[OP_ALOAD_1, OP_ALOAD_2, OP_INVOKEINTERFACE]);
+        kt_cta.extend_from_slice(&u16_be(m_put));
+        kt_cta.extend_from_slice(&[3, 0, OP_POP, OP_RETURN]);
+        b_kt.add_method(
+            0x0001,
+            "putIfMissing",
+            "(Ljava/lang/Object;Ljava/lang/Object;)V".into(),
+            3,
+            3,
+            kt_cta,
+            vec![],
+        );
+        let kt_bytes = b_kt.build();
+        let kt_cv = parse_class(&kt_bytes).unwrap();
+        let kt_findings = run_concurrency_detectors(&[kt_cv]).unwrap();
+        assert_eq!(kt_findings.len(), 1, "{kt_findings:#?}");
+        assert_eq!(
+            kt_findings[0].kind,
+            ConcurrencyBugKind::UnsynchronizedCheckThenAct
+        );
+
+        // 3. Precomputed CHK post-dominators and reachability bitsets: diamond join vs early exit.
+        let mut b_cfg = MiniClassBuilder::new("com/example/CfgSmoke", "java/lang/Object");
+        b_cfg.add_field(0x0002, "x", "I");
+        let fx = b_cfg.fieldref("com/example/CfgSmoke", "x", "I");
+        // 0: aload_0; 1: getfield x; 4: ifne +4 (-> 8); 7: return; 8: aload_0; 9: iconst_1; 10: putfield x; 13: return
+        let mut join_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        join_code.extend_from_slice(&u16_be(fx));
+        join_code.push(OP_IFNE);
+        join_code.extend_from_slice(&4i16.to_be_bytes());
+        join_code.extend_from_slice(&[OP_RETURN, OP_ALOAD_0, 0x04, OP_PUTFIELD]);
+        join_code.extend_from_slice(&u16_be(fx));
+        join_code.push(OP_RETURN);
+        b_cfg.add_method(0x0001, "diamond", "()V".into(), 2, 1, join_code, vec![]);
+        let cfg_bytes = b_cfg.build();
+        let cfg_cv = parse_class(&cfg_bytes).unwrap();
+        let classes = [cfg_cv];
+        let prog = ProgramIndex::build(&classes);
+        let m = &classes[0].methods[0];
+        let am = analyze_method_for_detectors(&prog, &classes[0], m, m.code.as_ref().unwrap())
+            .unwrap();
+        let br_idx = 2; // ifne at bci 4
+        let put_idx = 6; // putfield at bci 10
+        assert!(can_exit_avoiding(&am, br_idx, put_idx));
+        assert!(cfg_reachable_between(&am, br_idx, put_idx, true, false, None));
+        assert!(!am.cfg_analysis.pdom.dominates(
+            am.insn_to_block[put_idx],
+            am.insn_to_block[br_idx]
+        ));
     }
 }

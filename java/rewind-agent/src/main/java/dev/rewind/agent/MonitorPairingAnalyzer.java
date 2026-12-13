@@ -259,12 +259,14 @@ final class MonitorPairingAnalyzer {
                 int s = ordinalOf(tcb.start);
                 int e = ordinalOf(tcb.end);
                 int h = ordinalOf(tcb.handler);
-                if (h >= n) {
+                if (h < 0 || h >= n) {
                     throw new Fail("handler_out_of_range");
                 }
                 int catchAll = tcb.type == null ? 1 : 0;
                 for (int i = Math.max(0, s); i < Math.min(e, n); i++) {
-                    covered[i] = true;
+                    if (catchAll != 0) {
+                        covered[i] = true;
+                    }
                     int[] cur = handlers[i];
                     if (cur == null) {
                         handlers[i] = new int[] {h, catchAll};
@@ -766,7 +768,11 @@ final class MonitorPairingAnalyzer {
                     if (monTop >= MAX_MONITOR_DEPTH) {
                         throw new Fail("monitor_depth_limit");
                     }
-                    int lock = ref(KIND_LOCK, enterSite[ord]);
+                    int site = enterSite[ord];
+                    if (site < 0) {
+                        throw new Fail("missing_enter_site");
+                    }
+                    int lock = ref(KIND_LOCK, site);
                     replaceAll(v, lock);
                     mon[monTop++] = lock;
                     return true;

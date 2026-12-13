@@ -8,8 +8,10 @@ use std::path::Path;
 pub const CAPSULE_V2_MAGIC: &[u8; 8] = b"RWCAP002";
 pub const CAPSULE_V2_VERSION: u32 = 2;
 pub const CAPSULE_V2_SCHEMA_VERSION: &str = "rewind-capsule/v2";
+pub const SLAB_TAG_SITE_TABLE: u8 = 6;
 
 const SLAB_COUNT: u32 = 5;
+const MAX_SLAB_COUNT: u32 = 6;
 const HEADER_LEN: usize = 16;
 const FOOTER_LEN: usize = 32;
 const STAGE3_RNG_SALT: u64 = 0xA1B2_C3D4;
@@ -256,14 +258,25 @@ pub struct CapsuleV2 {
     pub wire_frames: Vec<WireFrame>,
     pub env_file_table: EnvFileTable,
     pub failure_anchor: FailureAnchor,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub site_table: BTreeMap<u32, String>,
 }
 
 impl CapsuleV2 {
+    pub fn resolve_site(&self, site_id: u32) -> Option<&str> {
+        self.site_table.get(&site_id).map(String::as_str)
+    }
+
     pub fn encode_binary(&self) -> Vec<u8> {
+        let slab_count: u32 = if self.site_table.is_empty() {
+            SLAB_COUNT
+        } else {
+            MAX_SLAB_COUNT
+        };
         let mut out = Vec::with_capacity(512);
         out.extend_from_slice(CAPSULE_V2_MAGIC);
         out.extend_from_slice(&CAPSULE_V2_VERSION.to_le_bytes());
-        out.extend_from_slice(&SLAB_COUNT.to_le_bytes());
+        out.extend_from_slice(&slab_count.to_le_bytes());
 
         // Slab 1: SyncRing
         let mut s1 = Vec::with_capacity(4 + self.sync_ring.len() * 29);
@@ -344,6 +357,17 @@ impl CapsuleV2 {
         }
         write_slab(&mut out, 5, &s5);
 
+        // Slab 6 (optional): SiteTable
+        if !self.site_table.is_empty() {
+            let mut s6 = Vec::with_capacity(4 + self.site_table.len() * 24);
+            write_u32(&mut s6, self.site_table.len());
+            for (&site_id, symbol) in &self.site_table {
+                s6.extend_from_slice(&site_id.to_le_bytes());
+                write_str(&mut s6, symbol);
+            }
+            write_slab(&mut out, SLAB_TAG_SITE_TABLE, &s6);
+        }
+
         let digest: [u8; 32] = Sha256::digest(&out).into();
         out.extend_from_slice(&digest);
         out
@@ -375,8 +399,10 @@ impl CapsuleV2 {
                 .try_into()
                 .expect("slice length is 4 bytes"),
         );
-        if slab_count != SLAB_COUNT {
-            bail!("invalid capsule-v2 slab count: {slab_count} (expected {SLAB_COUNT})");
+        if slab_count != SLAB_COUNT && slab_count != MAX_SLAB_COUNT {
+            bail!(
+                "invalid capsule-v2 slab count: {slab_count} (expected {SLAB_COUNT} or {MAX_SLAB_COUNT})"
+            );
         }
 
         let body_len = bytes.len() - FOOTER_LEN;
@@ -388,21 +414,22 @@ impl CapsuleV2 {
         }
 
         let mut reader = BinaryReader::new(&body[HEADER_LEN..]);
-        let mut seen = [false; SLAB_COUNT as usize];
+        let mut seen = [false; MAX_SLAB_COUNT as usize];
 
         let mut sync_ring = None;
         let mut entropy_and_clocks = None;
         let mut wire_frames = None;
         let mut env_file_table = None;
         let mut failure_anchor = None;
+        let mut site_table: Option<BTreeMap<u32, String>> = None;
 
-        for _ in 0..SLAB_COUNT {
+        for _ in 0..slab_count {
             let tag = reader.read_u8()?;
             let payload_len = reader.read_u32()? as usize;
             let payload = reader.read_bytes(payload_len)?;
 
             let idx = match tag {
-                1..=5 => (tag - 1) as usize,
+                1..=6 => (tag - 1) as usize,
                 other => bail!("unknown capsule-v2 slab tag: {other}"),
             };
             if seen[idx] {
@@ -417,6 +444,7 @@ impl CapsuleV2 {
                 3 => wire_frames = Some(decode_slab3(&mut sr)?),
                 4 => env_file_table = Some(decode_slab4(&mut sr)?),
                 5 => failure_anchor = Some(decode_slab5(&mut sr)?),
+                SLAB_TAG_SITE_TABLE => site_table = Some(decode_slab6(&mut sr)?),
                 _ => unreachable!(),
             }
             sr.finish().with_context(|| format!("slab {tag}"))?;
@@ -433,6 +461,7 @@ impl CapsuleV2 {
             wire_frames: wire_frames.context("missing slab 3")?,
             env_file_table: env_file_table.context("missing slab 4")?,
             failure_anchor: failure_anchor.context("missing slab 5")?,
+            site_table: site_table.unwrap_or_default(),
         })
     }
 
@@ -767,6 +796,18 @@ fn decode_slab5(sr: &mut BinaryReader<'_>) -> Result<FailureAnchor> {
         frozen_before_teardown,
         sampled_threads,
     })
+}
+
+fn decode_slab6(sr: &mut BinaryReader<'_>) -> Result<BTreeMap<u32, String>> {
+    let count = sr.read_u32()? as usize;
+    sr.check_count(count, 8, "site_table")?;
+    let mut out = BTreeMap::new();
+    for _ in 0..count {
+        let site_id = sr.read_u32()?;
+        let symbol = sr.read_string()?;
+        out.insert(site_id, symbol);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2111,6 +2152,7 @@ mod tests {
                     stack_frames: vec!["OrderTest.java:42".to_owned()],
                 }],
             },
+            site_table: BTreeMap::new(),
         }
     }
 
@@ -2230,6 +2272,194 @@ mod tests {
         assert!(
             slab_err.contains("slab tag"),
             "expected unknown slab tag error, got: {slab_err}"
+        );
+    }
+
+    #[test]
+    fn site_table_slab6_encode_decode_roundtrip_and_resolve_site() {
+        let mut cap = sample_capsule();
+        // Insert out of order to verify deterministic ascending u32 serialization.
+        cap.site_table.insert(
+            303,
+            "com.example.OrderService.awaitReady(OrderService.java:88)".to_owned(),
+        );
+        cap.site_table.insert(
+            101,
+            "com.example.OrderService.lockOrder(OrderService.java:42)".to_owned(),
+        );
+        cap.site_table.insert(
+            202,
+            "com.example.OrderService.writeState(OrderService.java:64)".to_owned(),
+        );
+
+        let b1 = cap.encode_binary();
+        let b2 = cap.encode_binary();
+        assert_eq!(b1, b2, "6-slab encoding must be deterministic");
+
+        let slab_count = u32::from_le_bytes(b1[12..16].try_into().unwrap());
+        assert_eq!(slab_count, MAX_SLAB_COUNT);
+
+        // Inspect raw slabs to verify Slab 6 tag and ascending u32 site_id wire order.
+        let body = &b1[HEADER_LEN..b1.len() - FOOTER_LEN];
+        let mut off = 0usize;
+        let mut tags = Vec::new();
+        let mut slab6_payload: Option<&[u8]> = None;
+        while off < body.len() {
+            let tag = body[off];
+            let len = u32::from_le_bytes(body[off + 1..off + 5].try_into().unwrap()) as usize;
+            let payload = &body[off + 5..off + 5 + len];
+            tags.push(tag);
+            if tag == SLAB_TAG_SITE_TABLE {
+                slab6_payload = Some(payload);
+            }
+            off += 5 + len;
+        }
+        assert_eq!(tags, vec![1, 2, 3, 4, 5, SLAB_TAG_SITE_TABLE]);
+
+        let s6 = slab6_payload.expect("slab 6 payload present");
+        let mut sr = BinaryReader::new(s6);
+        let entry_count = sr.read_u32().expect("site_table count");
+        assert_eq!(entry_count, 3);
+        let mut wire_ids = Vec::new();
+        for _ in 0..entry_count {
+            wire_ids.push(sr.read_u32().expect("site_id"));
+            let _ = sr.read_string().expect("symbol");
+        }
+        sr.finish().expect("slab 6 consumed cleanly");
+        assert_eq!(wire_ids, vec![101, 202, 303]);
+
+        let decoded = CapsuleV2::decode_binary(&b1).expect("decode 6-slab capsule");
+        assert_eq!(decoded, cap);
+        assert_eq!(decoded.content_sha256(), cap.content_sha256());
+        assert_eq!(
+            decoded.resolve_site(101),
+            Some("com.example.OrderService.lockOrder(OrderService.java:42)")
+        );
+        assert_eq!(
+            decoded.resolve_site(202),
+            Some("com.example.OrderService.writeState(OrderService.java:64)")
+        );
+        assert_eq!(
+            decoded.resolve_site(303),
+            Some("com.example.OrderService.awaitReady(OrderService.java:88)")
+        );
+        assert_eq!(decoded.resolve_site(999), None);
+
+        // JSON serde round-trip preserves site_table.
+        let json = serde_json::to_string(&cap).expect("serialize json");
+        assert!(json.contains("siteTable"));
+        let from_json: CapsuleV2 = serde_json::from_str(&json).expect("deserialize json");
+        assert_eq!(from_json, cap);
+    }
+
+    #[test]
+    fn five_slab_capsule_without_site_table_remains_backward_compatible() {
+        let cap = sample_capsule();
+        assert!(cap.site_table.is_empty());
+
+        let encoded = cap.encode_binary();
+        let slab_count = u32::from_le_bytes(encoded[12..16].try_into().unwrap());
+        assert_eq!(slab_count, SLAB_COUNT);
+
+        let body = &encoded[HEADER_LEN..encoded.len() - FOOTER_LEN];
+        let mut off = 0usize;
+        let mut tags = Vec::new();
+        while off < body.len() {
+            let tag = body[off];
+            let len = u32::from_le_bytes(body[off + 1..off + 5].try_into().unwrap()) as usize;
+            tags.push(tag);
+            off += 5 + len;
+        }
+        assert_eq!(tags, vec![1, 2, 3, 4, 5]);
+
+        let decoded = CapsuleV2::decode_binary(&encoded).expect("decode 5-slab capsule");
+        assert_eq!(decoded, cap);
+        assert!(decoded.site_table.is_empty());
+        assert_eq!(decoded.resolve_site(101), None);
+
+        // Empty site_table is omitted from JSON and defaults cleanly on deserialize.
+        let json = serde_json::to_string(&cap).expect("serialize json");
+        assert!(!json.contains("siteTable"));
+        let from_json: CapsuleV2 = serde_json::from_str(&json).expect("deserialize json");
+        assert_eq!(from_json, cap);
+    }
+
+    #[test]
+    fn slab6_rejects_duplicate_tag_and_invalid_slab_count() {
+        let mut cap = sample_capsule();
+        cap.site_table
+            .insert(101, "com.example.OrderTest.testRace(OrderTest.java:42)".to_owned());
+        let valid6 = cap.encode_binary();
+
+        let rehash = |buf: &mut [u8]| {
+            let body_len = buf.len() - FOOTER_LEN;
+            let digest: [u8; 32] = Sha256::digest(&buf[..body_len]).into();
+            buf[body_len..].copy_from_slice(&digest);
+        };
+
+        // 1. slab_count == 7 rejected
+        let mut count7 = valid6.clone();
+        count7[12..16].copy_from_slice(&7u32.to_le_bytes());
+        rehash(&mut count7);
+        let err7 = CapsuleV2::decode_binary(&count7).unwrap_err().to_string();
+        assert!(err7.contains("slab count"), "unexpected error: {err7}");
+
+        // 2. slab_count == 4 rejected
+        let mut count4 = valid6.clone();
+        count4[12..16].copy_from_slice(&4u32.to_le_bytes());
+        rehash(&mut count4);
+        let err4 = CapsuleV2::decode_binary(&count4).unwrap_err().to_string();
+        assert!(err4.contains("slab count"), "unexpected error: {err4}");
+
+        // Extract raw slab slices from valid6 to craft duplicate/unknown/missing slab cases.
+        let body = &valid6[HEADER_LEN..valid6.len() - FOOTER_LEN];
+        let mut off = 0usize;
+        let mut slabs: Vec<&[u8]> = Vec::new();
+        while off < body.len() {
+            let len = u32::from_le_bytes(body[off + 1..off + 5].try_into().unwrap()) as usize;
+            let end = off + 5 + len;
+            slabs.push(&body[off..end]);
+            off = end;
+        }
+        assert_eq!(slabs.len(), 6);
+
+        let build_raw = |slab_count: u32, chosen: &[&[u8]]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(CAPSULE_V2_MAGIC);
+            out.extend_from_slice(&CAPSULE_V2_VERSION.to_le_bytes());
+            out.extend_from_slice(&slab_count.to_le_bytes());
+            for s in chosen {
+                out.extend_from_slice(s);
+            }
+            let digest: [u8; 32] = Sha256::digest(&out).into();
+            out.extend_from_slice(&digest);
+            out
+        };
+
+        // 3. Duplicate tag 6 rejected
+        let dup6 = build_raw(6, &[slabs[0], slabs[1], slabs[2], slabs[3], slabs[5], slabs[5]]);
+        let dup_err = CapsuleV2::decode_binary(&dup6).unwrap_err().to_string();
+        assert!(
+            dup_err.contains("duplicate capsule-v2 slab tag: 6"),
+            "unexpected error: {dup_err}"
+        );
+
+        // 4. Unknown tag 7 rejected
+        let mut tag7 = slabs[5].to_vec();
+        tag7[0] = 7;
+        let bad_tag7 = build_raw(6, &[slabs[0], slabs[1], slabs[2], slabs[3], slabs[4], &tag7]);
+        let tag7_err = CapsuleV2::decode_binary(&bad_tag7).unwrap_err().to_string();
+        assert!(
+            tag7_err.contains("unknown capsule-v2 slab tag: 7"),
+            "unexpected error: {tag7_err}"
+        );
+
+        // 5. slab_count == 5 with tag 6 substituting for required slab 5 rejected
+        let missing5 = build_raw(5, &[slabs[0], slabs[1], slabs[2], slabs[3], slabs[5]]);
+        let miss_err = CapsuleV2::decode_binary(&missing5).unwrap_err().to_string();
+        assert!(
+            miss_err.contains("missing slab 5"),
+            "unexpected error: {miss_err}"
         );
     }
 

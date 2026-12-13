@@ -31,6 +31,7 @@ import java.nio.file.spi.FileSystemProvider;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -96,6 +97,16 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
 
     public static void recordSysPropRead(String key) {
         recordKey(recordedSysPropReads, key);
+    }
+
+    public static Set<String> snapshotRecordedReadsForTesting() {
+        return Collections.unmodifiableSet(new LinkedHashSet<String>(recordedReads));
+    }
+
+    public static void clearRecordedStateForTesting() {
+        recordedReads.clear();
+        recordedEnvReads.clear();
+        recordedSysPropReads.clear();
     }
 
     private static void recordKey(Set<String> keys, String key) {
@@ -232,6 +243,22 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         return hasWriteOrAppend && !hasRead;
     }
 
+    private static boolean isWriteOnlyAccess(AccessMode... modes) {
+        if (modes == null || modes.length == 0) {
+            return false;
+        }
+        boolean hasWrite = false;
+        boolean hasReadOrExecute = false;
+        for (AccessMode mode : modes) {
+            if (mode == AccessMode.WRITE) {
+                hasWrite = true;
+            } else if (mode == AccessMode.READ || mode == AccessMode.EXECUTE) {
+                hasReadOrExecute = true;
+            }
+        }
+        return hasWrite && !hasReadOrExecute;
+    }
+
     private TracingFileSystem wrapFs(FileSystem fs) {
         if (fs == null) {
             return null;
@@ -345,6 +372,7 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
             }
             return filter.accept(wrapPath(entry));
         });
+        recordReadPath(dir);
         return new DirectoryStream<Path>() {
             @Override
             public Iterator<Path> iterator() {
@@ -396,12 +424,15 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
 
     @Override
     public Path readSymbolicLink(Path link) throws IOException {
-        return wrapPath(delegate.readSymbolicLink(unwrap(link)));
+        Path target = delegate.readSymbolicLink(unwrap(link));
+        recordReadPath(link);
+        return wrapPath(target);
     }
 
     @Override
     public void copy(Path source, Path target, CopyOption... options) throws IOException {
         delegate.copy(unwrap(source), unwrap(target), options);
+        recordReadPath(source);
     }
 
     @Override
@@ -416,7 +447,9 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
 
     @Override
     public boolean isHidden(Path path) throws IOException {
-        return delegate.isHidden(unwrap(path));
+        boolean hidden = delegate.isHidden(unwrap(path));
+        recordReadPath(path);
+        return hidden;
     }
 
     @Override
@@ -427,6 +460,9 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
     @Override
     public void checkAccess(Path path, AccessMode... modes) throws IOException {
         delegate.checkAccess(unwrap(path), modes);
+        if (!isWriteOnlyAccess(modes)) {
+            recordReadPath(path);
+        }
     }
 
     @Override
@@ -444,7 +480,9 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         Class<A> type,
         LinkOption... options
     ) throws IOException {
-        return delegate.readAttributes(unwrap(path), type, options);
+        A attrs = delegate.readAttributes(unwrap(path), type, options);
+        recordReadPath(path);
+        return attrs;
     }
 
     @Override
@@ -453,7 +491,9 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
         String attributes,
         LinkOption... options
     ) throws IOException {
-        return delegate.readAttributes(unwrap(path), attributes, options);
+        Map<String, Object> attrs = delegate.readAttributes(unwrap(path), attributes, options);
+        recordReadPath(path);
+        return attrs;
     }
 
     @Override
@@ -471,6 +511,10 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
 
         TracingFileSystem(FileSystem delegateFs) {
             this.delegateFs = delegateFs;
+        }
+
+        void recordRead(Path p) {
+            RewindTaskIoFileSystemProvider.this.recordReadPath(p);
         }
 
         @Override
@@ -654,7 +698,14 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
 
         @Override
         public Path toRealPath(LinkOption... options) throws IOException {
-            return new TracingPath(delegate.toRealPath(options), fs);
+            Path real = delegate.toRealPath(options);
+            if (fs != null) {
+                fs.recordRead(delegate);
+                if (real != null) {
+                    fs.recordRead(real);
+                }
+            }
+            return new TracingPath(real, fs);
         }
 
         @Override

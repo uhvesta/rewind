@@ -24,6 +24,39 @@ struct Pending {
     name: String,
     args: Value,
     timeout_s: u64,
+    enqueued_at: Instant,
+}
+
+struct DoneOnDrop {
+    tx: Sender<Event>,
+    id: Value,
+    sent: bool,
+}
+
+impl Drop for DoneOnDrop {
+    fn drop(&mut self) {
+        if !self.sent {
+            let panic_resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": self.id,
+                "result": {
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::json!({
+                            "error": {
+                                "kind": "tool_error",
+                                "message": "tool worker panicked"
+                            },
+                            "next": []
+                        }).to_string()
+                    }],
+                    "isError": true
+                }
+            })
+            .to_string();
+            let _ = self.tx.send(Event::Done(self.id.clone(), panic_resp));
+        }
+    }
 }
 
 struct Running {
@@ -107,9 +140,15 @@ where
     let tx = tx.clone();
     let id = p.id.clone();
     std::thread::spawn(move || {
+        let mut guard = DoneOnDrop {
+            tx: tx.clone(),
+            id: p.id.clone(),
+            sent: false,
+        };
         let resp = supervise::with_token(worker_token, || {
             exec(p.id.clone(), p.name, p.args, exec_token)
         });
+        guard.sent = true;
         let _ = tx.send(Event::Done(p.id, resp));
     });
     Running {
@@ -121,10 +160,10 @@ where
     }
 }
 
-fn stop(r: &mut Running, why: Stop) {
+fn stop(r: &mut Running, why: Stop, grace: Duration) {
     if r.stopping.is_none() {
         r.token.stop(why);
-        r.stopping = Some((why, Instant::now() + stop_grace()));
+        r.stopping = Some((why, Instant::now() + grace));
     }
 }
 
@@ -135,8 +174,19 @@ pub fn serve(input: impl Read + Send + 'static, out: impl Write) {
     });
 }
 
-fn serve_with<F>(input: impl Read + Send + 'static, mut out: impl Write, exec: F)
+fn serve_with<F>(input: impl Read + Send + 'static, out: impl Write, exec: F)
 where
+    F: Fn(Value, String, Value, CancelToken) -> String + Send + Sync + 'static,
+{
+    serve_with_grace(input, out, stop_grace(), exec);
+}
+
+fn serve_with_grace<F>(
+    input: impl Read + Send + 'static,
+    mut out: impl Write,
+    grace: Duration,
+    exec: F,
+) where
     F: Fn(Value, String, Value, CancelToken) -> String + Send + Sync + 'static,
 {
     let exec = Arc::new(exec);
@@ -163,6 +213,7 @@ where
     });
 
     let mut running: Option<Running> = None;
+    let mut draining_ids: Vec<Value> = Vec::new();
     let mut queue: VecDeque<Pending> = VecDeque::new();
     let mut eof = false;
     let mut write = |line: String| -> bool {
@@ -173,40 +224,67 @@ where
 
     loop {
         if running.is_none() {
-            if let Some(next) = queue.pop_front() {
-                running = Some(start_with(next, &tx, &exec));
+            if draining_ids.is_empty() {
+                if let Some(next) = queue.pop_front() {
+                    running = Some(start_with(next, &tx, &exec));
+                } else if eof {
+                    break;
+                }
             } else if eof {
                 break;
             }
         }
-        let event = match &running {
-            Some(r) => {
-                let wake = r.stopping.map_or(r.deadline, |(_, until)| until);
+        let event = if let Some(r) = &running {
+            let wake = r.stopping.map_or(r.deadline, |(_, until)| until);
+            match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
+                Ok(ev) => Some(ev),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else if !draining_ids.is_empty() {
+            if let Some(front) = queue.front() {
+                let wake = front.enqueued_at + Duration::from_secs(front.timeout_s);
                 match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
                     Ok(ev) => Some(ev),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
+            } else {
+                match rx.recv() {
+                    Ok(ev) => Some(ev),
+                    Err(_) => break,
+                }
             }
-            None => match rx.recv() {
+        } else {
+            match rx.recv() {
                 Ok(ev) => Some(ev),
                 Err(_) => break,
-            },
+            }
         };
         let ok = match event {
             None => {
-                // Deadline reached, or a stopped call did not unwind in time.
-                let r = running.as_mut().expect("timer only runs with a call");
-                let stopping = r.stopping;
-                match stopping {
-                    None => {
-                        stop(r, Stop::Timeout);
+                if let Some(r) = running.as_mut() {
+                    // Deadline reached, or a stopped call did not unwind in time.
+                    let stopping = r.stopping;
+                    match stopping {
+                        None => {
+                            stop(r, Stop::Timeout, grace);
+                            true
+                        }
+                        Some((why, _)) => {
+                            let r = running.take().unwrap();
+                            draining_ids.push(r.id.clone());
+                            write(protocol::stopped_response(r.id, why.kind(), r.timeout_s))
+                        }
+                    }
+                } else if !draining_ids.is_empty() {
+                    if let Some(p) = queue.pop_front() {
+                        write(protocol::stopped_response(p.id, "timeout", p.timeout_s))
+                    } else {
                         true
                     }
-                    Some((why, _)) => {
-                        let r = running.take().unwrap();
-                        write(protocol::stopped_response(r.id, why.kind(), r.timeout_s))
-                    }
+                } else {
+                    unreachable!("timer only runs with a running or queued call");
                 }
             }
             Some(Event::Line(line)) => match protocol::classify(&line) {
@@ -214,7 +292,7 @@ where
                 Incoming::Nothing => true,
                 Incoming::Cancel(rid) => {
                     if let Some(r) = running.as_mut().filter(|r| r.id == rid) {
-                        stop(r, Stop::Cancelled);
+                        stop(r, Stop::Cancelled, grace);
                         true
                     } else if let Some(pos) = queue.iter().position(|p| p.id == rid) {
                         let p = queue.remove(pos).unwrap();
@@ -224,7 +302,13 @@ where
                     }
                 }
                 Incoming::Call { id, name, args, timeout_s } => {
-                    queue.push_back(Pending { id, name, args, timeout_s });
+                    queue.push_back(Pending {
+                        id,
+                        name,
+                        args,
+                        timeout_s,
+                        enqueued_at: Instant::now(),
+                    });
                     true
                 }
             },
@@ -233,16 +317,19 @@ where
                 eof = true;
                 queue.clear();
                 if let Some(r) = running.as_mut() {
-                    stop(r, Stop::Cancelled);
+                    stop(r, Stop::Cancelled, grace);
                 }
                 true
             }
             Some(Event::Done(id, resp)) => {
-                // A worker abandoned after its stop grace reports late: drop it.
+                // A worker abandoned after its stop grace reports late: release its drain slot.
                 if running.as_ref().map_or(false, |r| r.id == id) {
                     running = None;
                     write(resp)
                 } else {
+                    if let Some(pos) = draining_ids.iter().position(|d| d == &id) {
+                        draining_ids.remove(pos);
+                    }
                     true
                 }
             }
@@ -414,5 +501,173 @@ mod tests {
 
         assert_eq!(*call1_stopped.lock().unwrap(), Some(Stop::Cancelled));
         assert_eq!(*started_ids.lock().unwrap(), vec![serde_json::json!(1)]);
+    }
+
+    #[test]
+    fn serve_waits_for_draining_abandoned_worker_before_starting_next_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let (call1_started_tx, call1_started_rx) = mpsc::channel::<()>();
+        let (call2_started_tx, call2_started_rx) = mpsc::channel::<()>();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let gate_rx = Arc::new(Mutex::new(gate_rx));
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let max_active_workers = Arc::new(AtomicUsize::new(0));
+
+        let active_w = Arc::clone(&active_workers);
+        let max_active_w = Arc::clone(&max_active_workers);
+        let srv = std::thread::spawn(move || {
+            serve_with_grace(
+                ChannelReader::new(in_rx),
+                LineWriter::new(out_tx),
+                Duration::from_millis(30),
+                move |id, _name, _args, _token| {
+                    let prev = active_w.fetch_add(1, Ordering::SeqCst);
+                    let cur = prev + 1;
+                    max_active_w.fetch_max(cur, Ordering::SeqCst);
+                    if id == 1 {
+                        let _ = call1_started_tx.send(());
+                        let _ = gate_rx.lock().unwrap().recv();
+                    } else {
+                        let _ = call2_started_tx.send(());
+                    }
+                    active_w.fetch_sub(1, Ordering::SeqCst);
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"content": [], "isError": false}
+                    })
+                    .to_string()
+                },
+            );
+        });
+
+        in_tx
+            .send(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"rewind_where\",\"arguments\":{\"run_id\":\"aaaa0001\"}}}\n"
+                    .to_vec(),
+            )
+            .unwrap();
+        call1_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("call 1 did not start");
+
+        // Queue call 2, then cancel call 1 while call 1 ignores its token until gated.
+        in_tx
+            .send(
+                concat!(
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"rewind_where\",\"arguments\":{\"run_id\":\"aaaa0002\"}}}\n",
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            )
+            .unwrap();
+
+        // After stop_grace expires, call 1 gets an abandoned/cancelled response.
+        let line1 = out_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stopped response for call 1 missing");
+        let resp1: Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(resp1["id"], 1);
+        assert_eq!(resp1["result"]["isError"], true);
+
+        // Call 2 must NOT start while call 1 is still draining.
+        assert!(
+            call2_started_rx
+                .recv_timeout(Duration::from_millis(60))
+                .is_err(),
+            "call 2 started while call 1 was still draining"
+        );
+        assert_eq!(max_active_workers.load(Ordering::SeqCst), 1);
+
+        // Release call 1's gate: call 2 now starts and completes cleanly.
+        gate_tx.send(()).unwrap();
+        call2_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("call 2 did not start after call 1 drained");
+        let line2 = out_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("response for call 2 missing");
+        let resp2: Value = serde_json::from_str(&line2).unwrap();
+        assert_eq!(resp2["id"], 2);
+        assert_eq!(resp2["result"]["isError"], false);
+
+        drop(in_tx);
+        srv.join().unwrap();
+        assert_eq!(max_active_workers.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn serve_releases_drain_guard_if_worker_panics() {
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let (call1_started_tx, call1_started_rx) = mpsc::channel::<()>();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let gate_rx = Arc::new(Mutex::new(gate_rx));
+
+        let srv = std::thread::spawn(move || {
+            serve_with_grace(
+                ChannelReader::new(in_rx),
+                LineWriter::new(out_tx),
+                Duration::from_millis(30),
+                move |id, _name, _args, _token| {
+                    if id == 1 {
+                        let _ = call1_started_tx.send(());
+                        let _ = gate_rx.lock().unwrap().recv();
+                        panic!("simulated worker panic");
+                    }
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"content": [], "isError": false}
+                    })
+                    .to_string()
+                },
+            );
+        });
+
+        in_tx
+            .send(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"rewind_where\",\"arguments\":{\"run_id\":\"aaaa0001\"}}}\n"
+                    .to_vec(),
+            )
+            .unwrap();
+        call1_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("call 1 did not start");
+
+        // Queue call 2 and cancel call 1 so call 1 moves into draining_ids after grace expires.
+        in_tx
+            .send(
+                concat!(
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"rewind_where\",\"arguments\":{\"run_id\":\"aaaa0002\"}}}\n",
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            )
+            .unwrap();
+
+        let line1 = out_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stopped response for call 1 missing");
+        let resp1: Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(resp1["id"], 1);
+        assert_eq!(resp1["result"]["isError"], true);
+
+        // Unblock call 1 so it panics while draining; DoneOnDrop must release draining_ids.
+        gate_tx.send(()).unwrap();
+        let line2 = out_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("call 2 did not complete after panicked worker");
+        let resp2: Value = serde_json::from_str(&line2).unwrap();
+        assert_eq!(resp2["id"], 2);
+        assert_eq!(resp2["result"]["isError"], false);
+
+        drop(in_tx);
+        srv.join().unwrap();
     }
 }

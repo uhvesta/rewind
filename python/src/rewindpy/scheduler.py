@@ -22,7 +22,7 @@ import traceback
 import warnings
 import weakref
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -783,6 +783,7 @@ class ConditionState:
     res_id: str
     waiters: deque[int] = field(default_factory=deque)
     notify_vc: list[int] = field(default_factory=list)
+    wakeup_vcs: dict[int, list[int]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -1434,6 +1435,15 @@ class RewindScheduler:
         self._next_asyncio_hb_id: int = 0
         self._asyncio_future_done_vcs: dict[
             int, tuple[list[int], dict[tuple[int, int], int]]
+        ] = {}
+        self._pending_task_creator_vcs: dict[
+            int, list[tuple[list[int], dict[tuple[int, int], int]]]
+        ] = {}
+        self._asyncio_cond_waiter_tickets: dict[
+            tuple[int, int], tuple[list[int], dict[tuple[int, int], int]]
+        ] = {}
+        self._asyncio_cond_fallback_tickets: dict[
+            int, deque[tuple[list[int], dict[tuple[int, int], int]]]
         ] = {}
         self.had_external_io: bool = False
         self._chaos_cancelled_tasks: set[str] = set()
@@ -2582,6 +2592,9 @@ class RewindScheduler:
         self._asyncio_lock_owner.clear()
         self._asyncio_hb_res_ids.clear()
         self._asyncio_future_done_vcs.clear()
+        self._pending_task_creator_vcs.clear()
+        self._asyncio_cond_waiter_tickets.clear()
+        self._asyncio_cond_fallback_tickets.clear()
 
     def _should_write_branch_points(self, status: str) -> bool:
         return bool(
@@ -3619,16 +3632,19 @@ class RewindScheduler:
             if self._abort_requested or self._finished:
                 return 0
             self._asyncio_loop_turns += 1
-            # state: [spin turns, clock at last turn, quantum ns, clock-read seq at last turn step]
+            # state: [spin turns, clock at last turn, quantum ns, latched clock-read seq,
+            #         clock-poll advances, saw user clock read since last turn]
             state = self._asyncio_spin_state.get(loop)
             if state is None:
-                state = [0, None, self.ASYNCIO_SPIN_QUANTUM_NS, self._clock_read_seq]
+                state = [0, None, self.ASYNCIO_SPIN_QUANTUM_NS, self._clock_read_seq, 0, False]
                 self._asyncio_spin_state[loop] = state
             now = self.virtual_time_ns
             if not ready_spin:
                 state[0] = 0
                 state[1] = None
                 state[2] = self.ASYNCIO_SPIN_QUANTUM_NS
+                state[4] = 0
+                state[5] = False
                 return 0
             # Step-cost charges made by this turn do not count as progress.
             if state[1] is not None and now == state[1] + step_cost_charged_ns:
@@ -3636,11 +3652,19 @@ class RewindScheduler:
             else:
                 state[0] = 1
                 state[2] = self.ASYNCIO_SPIN_QUANTUM_NS
+                state[4] = 0
+                state[5] = False
             state[1] = now
+            had_clock_read = bool(state[5]) or (state[3] != self._clock_read_seq)
             if state[3] != self._clock_read_seq:
-                # The program read the clock since the last turn: keep the 1 ms resolution.
-                state[2] = self.ASYNCIO_SPIN_QUANTUM_NS
                 state[3] = self._clock_read_seq
+            if had_clock_read:
+                # Keep 1 ms resolution for short (< 64 ms) clock-polling loops; after 64
+                # consecutive clock-polling advances without progress, allow geometric backoff.
+                if state[4] < 64:
+                    state[2] = self.ASYNCIO_SPIN_QUANTUM_NS
+            else:
+                state[4] = 0
             if state[0] < self.ASYNCIO_SPIN_TURNS:
                 return 0
             state[0] = 0
@@ -3659,8 +3683,12 @@ class RewindScheduler:
                 return 0
             quantum = state[2]
             delta = max(1, min(target - now, quantum))
-            # The same spin continues: the next advance may cover twice the distance.
-            state[2] = quantum * 2
+            if had_clock_read:
+                state[4] += 1
+            state[5] = False
+            if not had_clock_read or state[4] >= 64:
+                # The same spin continues: the next advance may cover twice the distance.
+                state[2] = quantum * 2
             self._emit_event_locked(
                 step=self.current_step,
                 t=now,
@@ -3681,6 +3709,8 @@ class RewindScheduler:
             woken_sleep, woken_timed = self._wake_expired_timers_locked()
             if woken_sleep or woken_timed:
                 state[2] = self.ASYNCIO_SPIN_QUANTUM_NS  # a thread woke: progress
+                state[4] = 0
+                state[5] = False
                 self._asyncio_spin_yield_locked(caller)
             return delta
 
@@ -3716,6 +3746,8 @@ class RewindScheduler:
             if state is not None and timers_fired:
                 state[0] = 0
                 state[2] = self.ASYNCIO_SPIN_QUANTUM_NS
+                state[4] = 0
+                state[5] = False
             self._schedule_decision_locked(
                 caller=caller,
                 decision_kind=DECISION_YIELD,
@@ -3726,6 +3758,21 @@ class RewindScheduler:
             if state is not None:
                 # Clock reads up to here were the loop's own (run_once's timeout/end time).
                 state[3] = self._clock_read_seq
+
+    def latch_asyncio_clock_read_seq(self, loop: Any) -> None:
+        """Latch post-handle clock read sequence to detect user clock polling in callbacks."""
+        if self._cleanup_only_ident is not None and self._cleanup_only_ident == _orig.orig_get_ident():
+            return
+        if self._should_bypass_sync():
+            return
+        with self._sched_lock:
+            state = self._asyncio_spin_state.get(loop)
+            if state is not None:
+                if self._clock_read_seq != state[3]:
+                    state[5] = True
+                    state[3] = self._clock_read_seq
+                else:
+                    state[5] = False
 
     def note_timing_margin_asyncio(self, label: str = "asyncio") -> None:
         """Record that step-cost advancement woke an asyncio timer while other tasks were ready."""
@@ -4511,6 +4558,7 @@ class RewindScheduler:
         try:
             proc = _orig.orig_Popen(
                 argv,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
@@ -5094,6 +5142,47 @@ class RewindScheduler:
                 location=self._parse_loc_info(first_loc),
             )
 
+    @staticmethod
+    def _is_macos_resolver_fd_name(name: str) -> bool:
+        return "/var/run/mDNSResponder" in name or "com.apple.netsrc" in name
+
+    def _filter_macos_resolver_fds(self, fds: set[int]) -> set[int]:
+        """Exclude macOS system resolver FDs (mDNSResponder / com.apple.netsrc) from leak checks."""
+        if not fds or sys.platform != "darwin":
+            return fds
+        fd_spec = ",".join(str(fd) for fd in sorted(fds))
+        lsof_bin = (
+            "/usr/sbin/lsof"
+            if os.path.exists("/usr/sbin/lsof")
+            else ("/usr/bin/lsof" if os.path.exists("/usr/bin/lsof") else "lsof")
+        )
+        try:
+            with _orig.suspend_blockbuster():
+                _, stdout = self._run_unpatched_command(
+                    [lsof_bin, "-nP", "-a", "-p", str(os.getpid()), "-d", fd_spec, "-F", "fn"],
+                    timeout_s=2.0,
+                )
+        except (OSError, subprocess.SubprocessError):
+            return fds
+        if not stdout:
+            return fds
+        excluded: set[int] = set()
+        current_fd: int | None = None
+        for line in stdout.splitlines():
+            if not line:
+                continue
+            tag = line[0]
+            val = line[1:]
+            if tag == "f":
+                try:
+                    current_fd = int(val)
+                except ValueError:
+                    current_fd = None
+            elif tag == "n" and current_fd is not None:
+                if self._is_macos_resolver_fd_name(val):
+                    excluded.add(current_fd)
+        return fds - excluded
+
     def _check_and_cleanup_resource_leaks(self) -> None:
         if not self.check_resource_leaks:
             return
@@ -5152,6 +5241,8 @@ class RewindScheduler:
         after_fds = self._snapshot_open_fds()
         extra_fds = after_fds - self._baseline_fds - sock_fds
         if extra_fds:
+            extra_fds = self._filter_macos_resolver_fds(extra_fds)
+        if extra_fds:
             self.event_writer.emit(
                 step=self.current_step,
                 t=self.virtual_time_ns,
@@ -5188,8 +5279,6 @@ class RewindScheduler:
             )
 
     def register_asyncio_loop(self, loop: Any) -> None:
-        if not self.cancel_chaos:
-            return
         with self._sched_lock:
             loop_id = id(loop)
             if loop_id not in self._tracked_asyncio_loops:
@@ -5221,6 +5310,90 @@ class RewindScheduler:
         get_name = getattr(task, "get_name", None)
         return str(get_name()) if callable(get_name) else type(task).__name__
 
+    @staticmethod
+    def _match_module_or_path(mod_name: str, filename: str, prefixes: tuple[str, ...]) -> bool:
+        for prefix in prefixes:
+            if mod_name == prefix or mod_name.startswith(prefix + "."):
+                return True
+        if filename:
+            norm = filename.replace("\\", "/")
+            for prefix in prefixes:
+                marker = "/" + prefix.replace(".", "/") + "/"
+                if marker in norm:
+                    return True
+        return False
+
+    @staticmethod
+    def _is_cancel_chaos_excluded_task(task: Any) -> bool:
+        """Exclude pytest/pluggy runner tasks and anyio._backends root/innermost tasks from cancel_chaos."""
+        get_coro = getattr(task, "get_coro", None)
+        coro = get_coro() if callable(get_coro) else getattr(task, "_coro", None)
+        seen_coros: set[int] = set()
+        cur = coro
+        innermost_mod = ""
+        innermost_file = ""
+        is_root = True
+        while cur is not None and id(cur) not in seen_coros:
+            seen_coros.add(id(cur))
+            frame = (
+                getattr(cur, "cr_frame", None)
+                or getattr(cur, "gi_frame", None)
+                or getattr(cur, "ag_frame", None)
+            )
+            code = (
+                getattr(cur, "cr_code", None)
+                or getattr(cur, "gi_code", None)
+                or getattr(cur, "ag_code", None)
+            )
+            mod = ""
+            if frame is not None:
+                f_globals = getattr(frame, "f_globals", None)
+                if isinstance(f_globals, dict):
+                    mod = str(f_globals.get("__name__", "") or "")
+                if code is None:
+                    code = getattr(frame, "f_code", None)
+            filename = str(getattr(code, "co_filename", "") or "") if code is not None else ""
+            if mod or filename:
+                if RewindScheduler._match_module_or_path(mod, filename, ("_pytest", "pluggy")):
+                    return True
+                if is_root and RewindScheduler._match_module_or_path(mod, filename, ("anyio._backends",)):
+                    return True
+                innermost_mod = mod
+                innermost_file = filename
+            is_root = False
+            cur = (
+                getattr(cur, "cr_await", None)
+                or getattr(cur, "gi_yieldfrom", None)
+                or getattr(cur, "ag_await", None)
+            )
+
+        get_stack = getattr(task, "get_stack", None)
+        stack: list[Any] = []
+        if callable(get_stack):
+            try:
+                stack = list(get_stack())
+            except Exception:
+                stack = []
+        for idx, frame in enumerate(stack):
+            f_globals = getattr(frame, "f_globals", None)
+            mod = str(f_globals.get("__name__", "") or "") if isinstance(f_globals, dict) else ""
+            f_code = getattr(frame, "f_code", None)
+            filename = str(getattr(f_code, "co_filename", "") or "") if f_code is not None else ""
+            if RewindScheduler._match_module_or_path(mod, filename, ("_pytest", "pluggy")):
+                return True
+            if idx == 0 and RewindScheduler._match_module_or_path(mod, filename, ("anyio._backends",)):
+                return True
+        if stack:
+            inner_frame = stack[-1]
+            f_globals = getattr(inner_frame, "f_globals", None)
+            innermost_mod = str(f_globals.get("__name__", "") or "") if isinstance(f_globals, dict) else ""
+            f_code = getattr(inner_frame, "f_code", None)
+            innermost_file = str(getattr(f_code, "co_filename", "") or "") if f_code is not None else ""
+        if innermost_mod or innermost_file:
+            if RewindScheduler._match_module_or_path(innermost_mod, innermost_file, ("anyio._backends",)):
+                return True
+        return False
+
     def maybe_asyncio_cancel_chaos(self, loop: Any, candidates: list[Any], loc: str = "") -> None:
         if not self.cancel_chaos or not candidates:
             return
@@ -5235,6 +5408,8 @@ class RewindScheduler:
                 return
             eligible: list[tuple[Any, str]] = []
             for task in candidates:
+                if self._is_cancel_chaos_excluded_task(task):
+                    continue
                 label = self._get_asyncio_task_label_locked(task)
                 if not task.done() and label not in self._chaos_cancelled_tasks:
                     eligible.append((task, label))
@@ -5660,7 +5835,11 @@ class RewindScheduler:
                     creator_vc[creator_actor] = creator_vc.get(creator_actor, 0) + 1
                     if creator_task_num == 0:
                         self._vc_inc(caller.vc, caller.tid)
-                    self._actor_vcs[child_actor] = child_vc
+                    existing_child_vc = self._actor_vcs.get(child_actor)
+                    if existing_child_vc is not None:
+                        self._merge_actor_vc(existing_child_vc, child_vc)
+                    else:
+                        self._actor_vcs[child_actor] = child_vc
         if not self.check_resource_leaks:
             return
         ctx = task.get_context() if hasattr(task, "get_context") else explicit_context
@@ -5809,11 +5988,28 @@ class RewindScheduler:
         actor_key = (caller.tid, task_num)
         actor_vc = self._actor_vcs.get(actor_key)
         if actor_vc is None:
-            actor_vc = {}
-            for tid_idx, val in enumerate(caller.vc):
-                if val > 0:
-                    actor_vc[(tid_idx, 0)] = val
-            actor_vc[actor_key] = 1
+            actor_vc = {actor_key: 1}
+            if task_num > 0:
+                pending = self._pending_task_creator_vcs.get(_orig.orig_get_ident())
+                if pending:
+                    t_vc, a_vc = pending[-1]
+                    if t_vc:
+                        self._merge_vc(caller.vc, t_vc)
+                        for tid_idx, val in enumerate(t_vc):
+                            if val > 0:
+                                k = (tid_idx, 0)
+                                if val > actor_vc.get(k, 0):
+                                    actor_vc[k] = val
+                    if a_vc:
+                        self._merge_actor_vc(actor_vc, a_vc)
+                else:
+                    for tid_idx, val in enumerate(caller.vc):
+                        if val > 0:
+                            actor_vc[(tid_idx, 0)] = val
+            else:
+                for tid_idx, val in enumerate(caller.vc):
+                    if val > 0:
+                        actor_vc[(tid_idx, 0)] = val
             self._actor_vcs[actor_key] = actor_vc
         return actor_vc
 
@@ -6047,6 +6243,108 @@ class RewindScheduler:
                 return
             task_num = self._get_or_alloc_asyncio_task_num_locked(task)
             self._merge_future_vc_tree_locked(caller, fut, task_num_override=task_num)
+
+    def push_pending_task_creator_vc(self) -> bool:
+        """Snapshot creator VC onto per-OS-thread stack for eager_task_factory task startup."""
+        if (
+            (not self.detect_races and not self.detect_check_then_act)
+            or self._in_turbo_prefix
+            or self._should_bypass_sync()
+        ):
+            return False
+        with self._sched_lock:
+            if self._abort_requested or self._finished or self._in_turbo_prefix:
+                return False
+            caller = self.get_managed_thread()
+            if caller is None:
+                return False
+            snap = self._snapshot_current_actor_vc_locked(caller)
+            self._pending_task_creator_vcs.setdefault(_orig.orig_get_ident(), []).append(snap)
+            return True
+
+    def pop_pending_task_creator_vc(self, pushed: bool = True) -> None:
+        """Pop the creator VC snapshot pushed around create_task / eager_task_factory."""
+        if not pushed:
+            return
+        with self._sched_lock:
+            ident = _orig.orig_get_ident()
+            stack = self._pending_task_creator_vcs.get(ident)
+            if stack:
+                stack.pop()
+                if not stack:
+                    self._pending_task_creator_vcs.pop(ident, None)
+
+    def on_asyncio_cond_notify(self, cond_obj: Any, woken_futs: Sequence[Any]) -> None:
+        """Issue per-waiter VC tickets for futures woken by asyncio.Condition.notify()."""
+        if (
+            cond_obj is None
+            or not woken_futs
+            or (not self.detect_races and not self.detect_check_then_act)
+            or self._in_turbo_prefix
+            or self._should_bypass_sync()
+        ):
+            return
+        import asyncio as _asyncio
+
+        with self._sched_lock:
+            if self._abort_requested or self._finished or self._in_turbo_prefix:
+                return
+            caller = self.get_managed_thread()
+            if caller is None:
+                return
+            snap = self._snapshot_current_actor_vc_locked(caller)
+            cond_id = id(cond_obj)
+            for fut in woken_futs:
+                owner_task: Any = None
+                callbacks = getattr(fut, "_callbacks", ()) or ()
+                for entry in callbacks:
+                    cb = entry[0] if isinstance(entry, tuple) and entry else entry
+                    owner = getattr(cb, "__self__", None)
+                    if owner is not None and (
+                        isinstance(owner, _asyncio.Task) or hasattr(owner, "get_coro")
+                    ):
+                        owner_task = owner
+                        break
+                if owner_task is not None:
+                    self._asyncio_cond_waiter_tickets[(cond_id, id(owner_task))] = snap
+                else:
+                    self._asyncio_cond_fallback_tickets.setdefault(cond_id, deque()).append(snap)
+
+    def on_asyncio_cond_wait_done(self, cond_obj: Any) -> None:
+        """Merge the per-waiter VC ticket issued by the notifier that woke this waiter."""
+        if (
+            cond_obj is None
+            or (not self.detect_races and not self.detect_check_then_act)
+            or self._in_turbo_prefix
+            or self._should_bypass_sync()
+        ):
+            return
+        import asyncio as _asyncio
+
+        with self._sched_lock:
+            if self._abort_requested or self._finished or self._in_turbo_prefix:
+                return
+            caller = self.get_managed_thread()
+            if caller is None:
+                return
+            try:
+                cur_task = _asyncio.current_task()
+            except RuntimeError:
+                cur_task = None
+            cond_id = id(cond_obj)
+            snap = (
+                self._asyncio_cond_waiter_tickets.pop((cond_id, id(cur_task)), None)
+                if cur_task is not None
+                else None
+            )
+            if snap is None:
+                fb_queue = self._asyncio_cond_fallback_tickets.get(cond_id)
+                if fb_queue:
+                    snap = fb_queue.popleft()
+                    if not fb_queue:
+                        self._asyncio_cond_fallback_tickets.pop(cond_id, None)
+            if snap is not None:
+                self._merge_actor_vc_snapshot_locked(caller, snap)
 
     def on_asyncio_future_observed(self, fut: Any) -> None:
         if (
@@ -7340,11 +7638,17 @@ class RewindScheduler:
                     caller.timed_out = False
                     if caller.tid in cst.waiters:
                         cst.waiters.remove(caller.tid)
+                    cst.wakeup_vcs.pop(caller.tid, None)
                     notified = False
                 else:
                     notified = True
-                    if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix and cst.notify_vc:
-                        self._merge_vc(caller.vc, cst.notify_vc)
+                    ticket = cst.wakeup_vcs.pop(caller.tid, None)
+                    if (
+                        (self.detect_races or self.detect_check_then_act)
+                        and not self._in_turbo_prefix
+                        and ticket
+                    ):
+                        self._merge_vc(caller.vc, ticket)
         finally:
             if hasattr(lock_obj, "_acquire_restore") and saved_state is not None:
                 lock_obj._acquire_restore(saved_state)
@@ -7385,7 +7689,9 @@ class RewindScheduler:
             )
             if woke:
                 if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
-                    self._merge_vc(cst.notify_vc, caller.vc)
+                    snap = list(caller.vc)
+                    for wtid in woken_tids:
+                        cst.wakeup_vcs[wtid] = list(snap)
                     self._vc_inc(caller.vc, caller.tid)
                 self._record_wakeup_locked(woken_tids)
                 did_yield = True

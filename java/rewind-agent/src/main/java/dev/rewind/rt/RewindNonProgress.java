@@ -26,6 +26,7 @@ final class RewindNonProgress {
     static final long ESCAPE_MAX_JUMP_NS = 10_000_000L;
 
     private final int[] readKeys = new int[READ_SET];
+    private final Object[] readTargets = new Object[READ_SET];
     private int readCount = 0;
     private int steps = 0;
     private String loc = "";
@@ -46,20 +47,29 @@ final class RewindNonProgress {
 
     /** A memory read. Re-reading a known location is non-progress; a new location beyond the set is progress. */
     void noteRead(String res, String site) {
+        noteRead(res, site, null);
+    }
+
+    /** A memory read qualified by target object identity. */
+    void noteRead(String res, String site, Object target) {
         int key = (res != null ? res.hashCode() : 0) * 31 + (site != null ? site.hashCode() : 0);
         for (int i = 0; i < readCount; i++) {
-            if (readKeys[i] == key) {
+            if (readKeys[i] == key && readTargets[i] == target) {
                 bump(site);
                 return;
             }
         }
         if (readCount < READ_SET) {
-            readKeys[readCount++] = key;
+            readKeys[readCount] = key;
+            readTargets[readCount] = target;
+            readCount++;
             bump(site);
             return;
         }
         steps = 0;
+        java.util.Arrays.fill(readTargets, null);
         readKeys[0] = key;
+        readTargets[0] = target;
         readCount = 1;
     }
 
@@ -72,6 +82,7 @@ final class RewindNonProgress {
     void noteProgress() {
         steps = 0;
         readCount = 0;
+        java.util.Arrays.fill(readTargets, null);
     }
 
     /** After a clock escape the thread must accumulate a fresh window before the next escape. */

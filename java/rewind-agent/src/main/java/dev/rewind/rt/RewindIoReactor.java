@@ -131,11 +131,33 @@ public final class RewindIoReactor {
         }
 
         boolean isOutputShutdown() {
-            return channel != null ? !channel.isOpen() : (socket != null && (socket.isClosed() || socket.isOutputShutdown()));
+            if (channel != null) {
+                if (!channel.isOpen()) {
+                    return true;
+                }
+                try {
+                    Socket s = channel.socket();
+                    return s != null && (s.isClosed() || s.isOutputShutdown());
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            }
+            return socket != null && (socket.isClosed() || socket.isOutputShutdown());
         }
 
         boolean isInputShutdown() {
-            return channel != null ? !channel.isOpen() : (socket != null && (socket.isClosed() || socket.isInputShutdown()));
+            if (channel != null) {
+                if (!channel.isOpen()) {
+                    return true;
+                }
+                try {
+                    Socket s = channel.socket();
+                    return s != null && (s.isClosed() || s.isInputShutdown());
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            }
+            return socket != null && (socket.isClosed() || socket.isInputShutdown());
         }
 
         Closeable closeable() {
@@ -1820,6 +1842,25 @@ public final class RewindIoReactor {
 
     // ------------------------------------------------------------------------------------------
     // Selector readiness & drift helpers (used by RewindScheduler.cooperativeSelect)
+
+    static boolean hasAlreadySelectedReadyKey(Selector sel) {
+        if (sel == null) {
+            return false;
+        }
+        try {
+            if (!sel.isOpen()) {
+                return false;
+            }
+            for (SelectionKey key : sel.selectedKeys()) {
+                if (key != null && key.isValid() && (key.readyOps() & key.interestOps()) != 0) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
 
     static boolean isSelectorModelReady(RewindScheduler sched, Selector sel) {
         if (sched == null || sel == null) {

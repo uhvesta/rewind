@@ -22,7 +22,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 
 /**
- * Executes target build tasks across a 6-cell state matrix covering:
+ * Executes target build tasks across a 7-cell orthogonal state matrix covering:
  * 1) clean vs incremental, 2) build cache off vs store vs hit,
  * 3) no-daemon vs daemon, 4) configuration cache off vs store vs reuse.
  */
@@ -83,7 +83,7 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
     @get:OutputFile
     abstract val reportJson: RegularFileProperty
 
-    private data class MatrixCellSpec(
+    internal data class MatrixCellSpec(
         val cellId: String,
         val clean: Boolean,
         val buildCache: Boolean,
@@ -92,7 +92,7 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
         val clearConfigurationCache: Boolean
     )
 
-    private data class MatrixCellResult(
+    internal data class MatrixCellResult(
         val spec: MatrixCellSpec,
         val passed: Boolean,
         val exitCode: Int,
@@ -111,7 +111,7 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
         val files: Map<String, String>
     )
 
-    private data class AxisFlip(
+    internal data class AxisFlip(
         val axis: String,
         val baselineCell: String,
         val comparedCell: String,
@@ -167,56 +167,7 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
                 """.trimIndent() + "\n"
             )
 
-            val cellSpecs = listOf(
-                MatrixCellSpec(
-                    cellId = "clean_nocache_nodaemon_nocc",
-                    clean = true,
-                    buildCache = false,
-                    daemon = false,
-                    configurationCache = false,
-                    clearConfigurationCache = false
-                ),
-                MatrixCellSpec(
-                    cellId = "incremental_nocache_nodaemon_nocc",
-                    clean = false,
-                    buildCache = false,
-                    daemon = false,
-                    configurationCache = false,
-                    clearConfigurationCache = false
-                ),
-                MatrixCellSpec(
-                    cellId = "clean_cache_store_daemon_nocc",
-                    clean = true,
-                    buildCache = true,
-                    daemon = true,
-                    configurationCache = false,
-                    clearConfigurationCache = false
-                ),
-                MatrixCellSpec(
-                    cellId = "clean_cache_hit_daemon_nocc",
-                    clean = true,
-                    buildCache = true,
-                    daemon = true,
-                    configurationCache = false,
-                    clearConfigurationCache = false
-                ),
-                MatrixCellSpec(
-                    cellId = "clean_nocache_daemon_cc_store",
-                    clean = true,
-                    buildCache = false,
-                    daemon = true,
-                    configurationCache = true,
-                    clearConfigurationCache = true
-                ),
-                MatrixCellSpec(
-                    cellId = "clean_nocache_daemon_cc_reuse",
-                    clean = true,
-                    buildCache = false,
-                    daemon = true,
-                    configurationCache = true,
-                    clearConfigurationCache = false
-                )
-            )
+            val cellSpecs = defaultCellSpecs()
 
             val allInitScripts = initScripts.getOrElse(emptyList()) + listOf(cacheInitScript.absolutePath)
             val cellResults = mutableListOf<MatrixCellResult>()
@@ -309,29 +260,7 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
             }
             val outputVariants = variantsBySig.values.toList()
 
-            val byId = cellResults.associateBy { it.spec.cellId }
-            val axisFlips = listOf(
-                computeAxisFlip(
-                    axis = "clean_vs_incremental",
-                    baseline = byId.getValue("clean_nocache_nodaemon_nocc"),
-                    compared = byId.getValue("incremental_nocache_nodaemon_nocc")
-                ),
-                computeAxisFlip(
-                    axis = "build_cache",
-                    baseline = byId.getValue("clean_cache_store_daemon_nocc"),
-                    compared = byId.getValue("clean_cache_hit_daemon_nocc")
-                ),
-                computeAxisFlip(
-                    axis = "daemon",
-                    baseline = byId.getValue("clean_nocache_nodaemon_nocc"),
-                    compared = byId.getValue("clean_cache_store_daemon_nocc")
-                ),
-                computeConfigCacheAxisFlip(
-                    noCcCell = byId.getValue("clean_cache_store_daemon_nocc"),
-                    ccStoreCell = byId.getValue("clean_nocache_daemon_cc_store"),
-                    ccReuseCell = byId.getValue("clean_nocache_daemon_cc_reuse")
-                )
-            )
+            val axisFlips = computeAxisFlips(cellResults)
 
             val anyCellFailed = cellResults.any { !it.passed }
             val status = when {
@@ -407,42 +336,145 @@ abstract class RewindStateMatrixTask : DefaultTask(), RewindNestedBuildTask {
         }
     }
 
-    private fun computeAxisFlip(
-        axis: String,
-        baseline: MatrixCellResult,
-        compared: MatrixCellResult
-    ): AxisFlip {
-        val diffArtifacts = diffFileMaps(baseline.outputFilesMap, compared.outputFilesMap)
-        return AxisFlip(
-            axis = axis,
-            baselineCell = baseline.spec.cellId,
-            comparedCell = compared.spec.cellId,
-            passFailFlipped = baseline.passed != compared.passed,
-            outputHashFlipped = baseline.outputsSignatureSha256 != compared.outputsSignatureSha256,
-            differingArtifacts = diffArtifacts
+    companion object {
+        internal fun defaultCellSpecs(): List<MatrixCellSpec> = listOf(
+            MatrixCellSpec(
+                cellId = "clean_nocache_nodaemon_nocc",
+                clean = true,
+                buildCache = false,
+                daemon = false,
+                configurationCache = false,
+                clearConfigurationCache = false
+            ),
+            MatrixCellSpec(
+                cellId = "incremental_nocache_nodaemon_nocc",
+                clean = false,
+                buildCache = false,
+                daemon = false,
+                configurationCache = false,
+                clearConfigurationCache = false
+            ),
+            MatrixCellSpec(
+                cellId = "clean_nocache_daemon_nocc",
+                clean = true,
+                buildCache = false,
+                daemon = true,
+                configurationCache = false,
+                clearConfigurationCache = false
+            ),
+            MatrixCellSpec(
+                cellId = "clean_cache_store_daemon_nocc",
+                clean = true,
+                buildCache = true,
+                daemon = true,
+                configurationCache = false,
+                clearConfigurationCache = false
+            ),
+            MatrixCellSpec(
+                cellId = "clean_cache_hit_daemon_nocc",
+                clean = true,
+                buildCache = true,
+                daemon = true,
+                configurationCache = false,
+                clearConfigurationCache = false
+            ),
+            MatrixCellSpec(
+                cellId = "clean_nocache_daemon_cc_store",
+                clean = true,
+                buildCache = false,
+                daemon = true,
+                configurationCache = true,
+                clearConfigurationCache = true
+            ),
+            MatrixCellSpec(
+                cellId = "clean_nocache_daemon_cc_reuse",
+                clean = true,
+                buildCache = false,
+                daemon = true,
+                configurationCache = true,
+                clearConfigurationCache = false
+            )
         )
-    }
 
-    private fun computeConfigCacheAxisFlip(
-        noCcCell: MatrixCellResult,
-        ccStoreCell: MatrixCellResult,
-        ccReuseCell: MatrixCellResult
-    ): AxisFlip {
-        val storeVsReuse = computeAxisFlip("configuration_cache", ccStoreCell, ccReuseCell)
-        if (storeVsReuse.passFailFlipped || storeVsReuse.outputHashFlipped) {
-            return storeVsReuse
+        internal fun computeAxisFlips(cellResults: List<MatrixCellResult>): List<AxisFlip> {
+            val byId = cellResults.associateBy { it.spec.cellId }
+            return listOf(
+                computeAxisFlip(
+                    axis = "clean_vs_incremental",
+                    baseline = byId.getValue("clean_nocache_nodaemon_nocc"),
+                    compared = byId.getValue("incremental_nocache_nodaemon_nocc")
+                ),
+                computeBuildCacheAxisFlip(
+                    noCacheCell = byId.getValue("clean_nocache_daemon_nocc"),
+                    cacheStoreCell = byId.getValue("clean_cache_store_daemon_nocc"),
+                    cacheHitCell = byId.getValue("clean_cache_hit_daemon_nocc")
+                ),
+                computeAxisFlip(
+                    axis = "daemon",
+                    baseline = byId.getValue("clean_nocache_nodaemon_nocc"),
+                    compared = byId.getValue("clean_nocache_daemon_nocc")
+                ),
+                computeConfigCacheAxisFlip(
+                    noCcCell = byId.getValue("clean_nocache_daemon_nocc"),
+                    ccStoreCell = byId.getValue("clean_nocache_daemon_cc_store"),
+                    ccReuseCell = byId.getValue("clean_nocache_daemon_cc_reuse")
+                )
+            )
         }
-        val noCcVsStore = computeAxisFlip("configuration_cache", noCcCell, ccStoreCell)
-        if (noCcVsStore.passFailFlipped || noCcVsStore.outputHashFlipped) {
-            return noCcVsStore
-        }
-        return storeVsReuse
-    }
 
-    private fun diffFileMaps(a: Map<String, String>, b: Map<String, String>): List<String> {
-        return (a.keys + b.keys)
-            .toSortedSet()
-            .filter { k -> a[k] != b[k] }
+        private fun computeAxisFlip(
+            axis: String,
+            baseline: MatrixCellResult,
+            compared: MatrixCellResult
+        ): AxisFlip {
+            val diffArtifacts = diffFileMaps(baseline.outputFilesMap, compared.outputFilesMap)
+            return AxisFlip(
+                axis = axis,
+                baselineCell = baseline.spec.cellId,
+                comparedCell = compared.spec.cellId,
+                passFailFlipped = baseline.passed != compared.passed,
+                outputHashFlipped = baseline.outputsSignatureSha256 != compared.outputsSignatureSha256,
+                differingArtifacts = diffArtifacts
+            )
+        }
+
+        private fun computeBuildCacheAxisFlip(
+            noCacheCell: MatrixCellResult,
+            cacheStoreCell: MatrixCellResult,
+            cacheHitCell: MatrixCellResult
+        ): AxisFlip {
+            val storeVsHit = computeAxisFlip("build_cache", cacheStoreCell, cacheHitCell)
+            if (storeVsHit.passFailFlipped || storeVsHit.outputHashFlipped) {
+                return storeVsHit
+            }
+            val noCacheVsStore = computeAxisFlip("build_cache", noCacheCell, cacheStoreCell)
+            if (noCacheVsStore.passFailFlipped || noCacheVsStore.outputHashFlipped) {
+                return noCacheVsStore
+            }
+            return computeAxisFlip("build_cache", noCacheCell, cacheHitCell)
+        }
+
+        private fun computeConfigCacheAxisFlip(
+            noCcCell: MatrixCellResult,
+            ccStoreCell: MatrixCellResult,
+            ccReuseCell: MatrixCellResult
+        ): AxisFlip {
+            val storeVsReuse = computeAxisFlip("configuration_cache", ccStoreCell, ccReuseCell)
+            if (storeVsReuse.passFailFlipped || storeVsReuse.outputHashFlipped) {
+                return storeVsReuse
+            }
+            val noCcVsStore = computeAxisFlip("configuration_cache", noCcCell, ccStoreCell)
+            if (noCcVsStore.passFailFlipped || noCcVsStore.outputHashFlipped) {
+                return noCcVsStore
+            }
+            return computeAxisFlip("configuration_cache", noCcCell, ccReuseCell)
+        }
+
+        private fun diffFileMaps(a: Map<String, String>, b: Map<String, String>): List<String> {
+            return (a.keys + b.keys)
+                .toSortedSet()
+                .filter { k -> a[k] != b[k] }
+        }
     }
 
     private fun parseCcOutcome(ccEnabled: Boolean, output: String): String {

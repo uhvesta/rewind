@@ -386,7 +386,7 @@ public class RewindReentrantLock extends ReentrantLock {
                 fallback.await();
                 return;
             }
-            if (Thread.interrupted()) throw new InterruptedException();
+            if (sched.isThreadInterrupted(Thread.currentThread(), true)) throw new InterruptedException();
             sched.conditionAwait(this, false, -1L, callerLoc());
         }
 
@@ -412,18 +412,17 @@ public class RewindReentrantLock extends ReentrantLock {
                 lock.checkDetachedAwait();
                 return fallback.awaitNanos(nanosTimeout);
             }
-            if (Thread.interrupted()) throw new InterruptedException();
+            if (sched.isThreadInterrupted(Thread.currentThread(), true)) throw new InterruptedException();
             if (nanosTimeout <= 0L) {
                 sched.conditionAwait(this, true, 0L, callerLoc());
                 return 0L;
             }
-            long start = sched.nanoTime();
+            long start = sched.getVirtualTimeNs();
             boolean signaled = sched.conditionAwait(this, true, nanosTimeout, callerLoc());
-
             if (!signaled) {
                 return 0L;
             }
-            long elapsed = sched.nanoTime() - start;
+            long elapsed = sched.getVirtualTimeNs() - start;
             return nanosTimeout - elapsed;
         }
 
@@ -434,7 +433,7 @@ public class RewindReentrantLock extends ReentrantLock {
                 lock.checkDetachedAwait();
                 return fallback.await(time, unit);
             }
-            if (Thread.interrupted()) throw new InterruptedException();
+            if (sched.isThreadInterrupted(Thread.currentThread(), true)) throw new InterruptedException();
             long ns = unit.toNanos(time);
             return sched.conditionAwait(this, true, ns, callerLoc());
         }
@@ -446,7 +445,7 @@ public class RewindReentrantLock extends ReentrantLock {
                 lock.checkDetachedAwait();
                 return fallback.awaitUntil(deadline);
             }
-            if (Thread.interrupted()) throw new InterruptedException();
+            if (sched.isThreadInterrupted(Thread.currentThread(), true)) throw new InterruptedException();
             long remainingMs = deadline.getTime() - sched.currentTimeMillis();
             long ns = remainingMs <= 0L ? 0L : RewindScheduler.satMul(remainingMs, 1_000_000L);
             return sched.conditionAwait(this, true, ns, callerLoc());

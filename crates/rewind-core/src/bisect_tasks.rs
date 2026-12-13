@@ -15,6 +15,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1018,6 +1019,57 @@ fn has_max_workers_arg(gradle_args: &[String]) -> bool {
         .any(|a| a == "--max-workers" || a.starts_with("--max-workers="))
 }
 
+fn clean_gradle_build_dirs_inner(dir: &Path, removed: &mut usize) -> Result<()> {
+    let entries = fs::read_dir(dir).with_context(|| {
+        format!(
+            "failed to read directory '{}' while cleaning build dirs",
+            dir.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!("failed to read directory entry in '{}'", dir.display())
+        })?;
+        let ft = entry.file_type().with_context(|| {
+            format!(
+                "failed to inspect file type of '{}'",
+                entry.path().display()
+            )
+        })?;
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name == OsStr::new("build") {
+            let path = entry.path();
+            fs::remove_dir_all(&path)
+                .with_context(|| format!("failed to clean build dir '{}'", path.display()))?;
+            *removed += 1;
+            continue;
+        }
+        if matches!(
+            name.to_str(),
+            Some(".git" | ".gradle" | ".rewind" | ".rewind-rt" | "node_modules" | "target")
+        ) {
+            continue;
+        }
+        clean_gradle_build_dirs_inner(&entry.path(), removed)?;
+    }
+    Ok(())
+}
+
+/// Recursively remove `<project_dir>/build`, `buildSrc/build`, and all subproject `**/build`
+/// directories (skipping `.git`, `.gradle`, `.rewind`, `.rewind-rt`, `node_modules`, `target`,
+/// and directory symlinks) so stale outputs from a prior task order can never leak into the next run.
+pub(crate) fn clean_all_gradle_build_dirs(project_dir: &Path) -> Result<usize> {
+    if !project_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    clean_gradle_build_dirs_inner(project_dir, &mut removed)?;
+    Ok(removed)
+}
+
 fn is_real_gradle_project_dir(project_dir: &Path) -> bool {
     project_dir.join("settings.gradle.kts").is_file()
         || project_dir.join("settings.gradle").is_file()
@@ -1102,6 +1154,10 @@ fn execute_gradle_with_task_control_roots(
     }
 
     let run_once = |cc_mode: bool, no_daemon_flag: bool, force_no_cc: bool| -> Result<std::process::Output> {
+        // Always clean stale outputs across root, buildSrc, and all subprojects before spawning
+        // Gradle (including CC mode, where Configuration Cache hits bypass taskGraph.whenReady).
+        clean_all_gradle_build_dirs(project_dir)?;
+
         let mut cmd = Command::new(gradlew);
         cmd.current_dir(project_dir);
         if let Some(script) = &injected_init {
@@ -1363,12 +1419,7 @@ pub fn execute_gradle_task_order_with_snapshot_control(
 
     let run_once = |no_daemon_flag: bool| -> Result<std::process::Output> {
         if reset_clean_before_run {
-            let build_dir = project_dir.join("build");
-            if build_dir.exists() {
-                fs::remove_dir_all(&build_dir).with_context(|| {
-                    format!("failed to clean build dir '{}'", build_dir.display())
-                })?;
-            }
+            clean_all_gradle_build_dirs(project_dir)?;
         }
 
         let mut args = Vec::new();
@@ -2871,5 +2922,172 @@ exit 0
         // The build applies the plugin itself.
         fs::write(proj.join("build.gradle.kts"), "plugins { id(\"dev.rewind.jvm\") }\n").unwrap();
         assert_eq!(count_i(&run(&[])), 0);
+    }
+
+    #[test]
+    fn clean_all_gradle_build_dirs_removes_root_buildsrc_and_subproject_builds_only() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(proj.join("build/outputs")).unwrap();
+        fs::write(proj.join("build/outputs/root.jar"), "stale").unwrap();
+        fs::create_dir_all(proj.join("buildSrc/build/libs")).unwrap();
+        fs::write(proj.join("buildSrc/build/libs/buildSrc.jar"), "stale").unwrap();
+        fs::create_dir_all(proj.join("buildSrc/src/main/kotlin")).unwrap();
+        fs::write(proj.join("buildSrc/src/main/kotlin/Plugin.kt"), "class P").unwrap();
+        fs::create_dir_all(proj.join("sub-a/build")).unwrap();
+        fs::write(proj.join("sub-a/build/gen.txt"), "stale").unwrap();
+        fs::create_dir_all(proj.join("nested/sub-b/build/classes")).unwrap();
+        fs::write(proj.join("nested/sub-b/build/classes/App.class"), "stale").unwrap();
+
+        // Protected directories and source trees must never be touched.
+        fs::create_dir_all(proj.join(".gradle/build")).unwrap();
+        fs::write(proj.join(".gradle/build/cache.bin"), "keep").unwrap();
+        fs::create_dir_all(proj.join(".git/build")).unwrap();
+        fs::write(proj.join(".git/build/ref"), "keep").unwrap();
+        fs::create_dir_all(proj.join(".rewind/build")).unwrap();
+        fs::write(proj.join(".rewind/build/order.bin"), "keep").unwrap();
+        fs::create_dir_all(proj.join(".rewind-rt/build")).unwrap();
+        fs::write(proj.join(".rewind-rt/build/state.json"), "keep").unwrap();
+        fs::create_dir_all(proj.join("node_modules/pkg/build")).unwrap();
+        fs::write(proj.join("node_modules/pkg/build/index.js"), "keep").unwrap();
+        fs::create_dir_all(proj.join("target/build")).unwrap();
+        fs::write(proj.join("target/build/artifact"), "keep").unwrap();
+        fs::create_dir_all(proj.join("src/main/java")).unwrap();
+        fs::write(proj.join("src/main/java/App.java"), "class App {}").unwrap();
+
+        #[cfg(unix)]
+        let external_build = {
+            let ext = dir.path().join("external");
+            fs::create_dir_all(ext.join("build")).unwrap();
+            fs::write(ext.join("build/keep.txt"), "external").unwrap();
+            std::os::unix::fs::symlink(&ext, proj.join("linked-sub")).unwrap();
+            let ext_build = dir.path().join("external-build");
+            fs::create_dir_all(&ext_build).unwrap();
+            fs::write(ext_build.join("keep.txt"), "external-build").unwrap();
+            fs::create_dir_all(proj.join("linked-build-holder")).unwrap();
+            std::os::unix::fs::symlink(&ext_build, proj.join("linked-build-holder/build"))
+                .unwrap();
+            (ext.join("build/keep.txt"), ext_build.join("keep.txt"))
+        };
+
+        let removed = clean_all_gradle_build_dirs(&proj).unwrap();
+        assert_eq!(removed, 4);
+        assert!(!proj.join("build").exists());
+        assert!(!proj.join("buildSrc/build").exists());
+        assert!(!proj.join("sub-a/build").exists());
+        assert!(!proj.join("nested/sub-b/build").exists());
+
+        assert!(proj.join("buildSrc/src/main/kotlin/Plugin.kt").is_file());
+        assert!(proj.join(".gradle/build/cache.bin").is_file());
+        assert!(proj.join(".git/build/ref").is_file());
+        assert!(proj.join(".rewind/build/order.bin").is_file());
+        assert!(proj.join(".rewind-rt/build/state.json").is_file());
+        assert!(proj.join("node_modules/pkg/build/index.js").is_file());
+        assert!(proj.join("target/build/artifact").is_file());
+        assert!(proj.join("src/main/java/App.java").is_file());
+
+        #[cfg(unix)]
+        {
+            assert!(external_build.0.is_file());
+            assert!(external_build.1.is_file());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_cache_mode_cleans_subproject_and_buildsrc_stale_outputs_before_exec() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let gradlew = proj.join("gradlew");
+        let args_log = proj.join("gradlew-args.log");
+
+        fs::write(
+            proj.join("settings.gradle.kts"),
+            "rootProject.name = \"multi\"\ninclude(\":sub-a\", \":nested:sub-b\")\n",
+        )
+        .unwrap();
+
+        // Seed stale outputs in root, buildSrc, and nested subprojects before CC-mode execution.
+        fs::create_dir_all(proj.join("build")).unwrap();
+        fs::write(proj.join("build/stale.txt"), "root-stale").unwrap();
+        fs::create_dir_all(proj.join("buildSrc/build")).unwrap();
+        fs::write(proj.join("buildSrc/build/stale.jar"), "buildsrc-stale").unwrap();
+        fs::create_dir_all(proj.join("sub-a/build")).unwrap();
+        fs::write(proj.join("sub-a/build/stale.txt"), "sub-a-stale").unwrap();
+        fs::create_dir_all(proj.join("nested/sub-b/build")).unwrap();
+        fs::write(proj.join("nested/sub-b/build/stale.txt"), "sub-b-stale").unwrap();
+
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> gradlew-args.log
+for stale in build/stale.txt buildSrc/build/stale.jar sub-a/build/stale.txt nested/sub-b/build/stale.txt sub-a/build/from-prior-run.txt; do
+  if [ -e "$stale" ]; then
+    echo "stale output survived into Gradle run: $stale" >&2
+    exit 1
+  fi
+done
+if [ ! -f .rewind/active-task-order.bin ]; then
+  echo "missing .rewind/active-task-order.bin" >&2
+  exit 1
+fi
+mkdir -p build/reports/rewind sub-a/build
+printf ':sub-a:gen\tSUCCESS\n:nested:sub-b:use\tSUCCESS\n' > build/reports/rewind/task-order.txt
+printf 'produced' > sub-a/build/from-prior-run.txt
+exit 0
+"#;
+        fs::write(&gradlew, script).unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let order = s(&[":sub-a:gen", ":nested:sub-b:use"]);
+        let opts = TaskControlOptions {
+            configuration_cache: Some(true),
+            ..Default::default()
+        };
+
+        let first = execute_gradle_with_task_control_options(
+            proj,
+            &gradlew,
+            &order,
+            &[],
+            &[],
+            Some(&order),
+            Some(1),
+            None,
+            opts,
+        )
+        .unwrap();
+        assert!(first.passed, "first CC run failed: {}", first.excerpt);
+        assert!(proj.join("sub-a/build/from-prior-run.txt").is_file());
+
+        // Second CC-mode run must also clean outputs left by the first run before invoking Gradle.
+        let second = execute_gradle_with_task_control_options(
+            proj,
+            &gradlew,
+            &order,
+            &[],
+            &[],
+            Some(&order),
+            Some(2),
+            None,
+            opts,
+        )
+        .unwrap();
+        assert!(second.passed, "second CC run failed: {}", second.excerpt);
+
+        let logged = fs::read_to_string(&args_log).unwrap();
+        assert_eq!(logged.lines().count(), 2);
+        for line in logged.lines() {
+            assert!(
+                line.contains("--configuration-cache"),
+                "expected --configuration-cache in CC mode: {line}"
+            );
+        }
     }
 }

@@ -32,6 +32,10 @@ val tracerSourceSet by sourceSets.creating {
     java.srcDir("src/tracer/java")
 }
 
+dependencies {
+    testImplementation(tracerSourceSet.output)
+}
+
 tasks.named<JavaCompile>(tracerSourceSet.compileJavaTaskName) {
     options.release.set(8)
 }

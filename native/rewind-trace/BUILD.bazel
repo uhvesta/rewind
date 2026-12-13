@@ -1,4 +1,5 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+load("//bazel/toolchains/cc:glibc_dso.bzl", "glibc_dso")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -31,14 +32,21 @@ cc_binary(
     srcs = ["rewind_trace.c"],
     copts = _COMMON_COPTS + ["-fPIC"],
     linkshared = True,
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
     deps = [":rewind_trace_ring"],
 )
 
 alias(
-    name = "rewind_trace",
+    name = "rewind_trace_raw",
     actual = select({
         "@platforms//os:macos": ":librewind_trace.dylib",
         "@platforms//os:linux": ":librewind_trace.so",
     }),
+    tags = ["manual"],
+)
+
+glibc_dso(
+    name = "rewind_trace",
+    src = ":rewind_trace_raw",
 )

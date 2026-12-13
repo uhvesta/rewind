@@ -27,12 +27,14 @@ const INPUT_FILE_DESCS: &[&str] = &[
     "Lorg/gradle/api/tasks/InputDirectory;",
     "Lorg/gradle/api/tasks/InputFiles;",
 ];
-const OTHER_DECLARED_IO_DESCS: &[&str] = &[
-    "Lorg/gradle/api/tasks/Input;",
+const OUTPUT_FILE_DESCS: &[&str] = &[
     "Lorg/gradle/api/tasks/OutputFile;",
     "Lorg/gradle/api/tasks/OutputFiles;",
     "Lorg/gradle/api/tasks/OutputDirectory;",
     "Lorg/gradle/api/tasks/OutputDirectories;",
+];
+const OTHER_DECLARED_IO_DESCS: &[&str] = &[
+    "Lorg/gradle/api/tasks/Input;",
     "Lorg/gradle/api/tasks/Classpath;",
     "Lorg/gradle/api/tasks/CompileClasspath;",
     "Lorg/gradle/api/tasks/Nested;",
@@ -61,6 +63,8 @@ pub enum GradleStaticFindingKind {
     ExternalProcessExecution,
     HostIdentityRead,
     InternalPropertyReadInTaskAction,
+    NetworkAccess,
+    ConfigurationCacheViolation,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -101,8 +105,21 @@ struct EntryPoint {
 enum StackVal {
     Other,
     ClassLiteral(String),
+    ClassInstance(String),
     TrackedInputFile,
-    Uninitialized(u32),
+    TrackedOutputFile,
+    Uninitialized(u32, String),
+    Lambda {
+        bci: u32,
+        class_idx: usize,
+        method_idx: usize,
+        sam_arg_start: usize,
+        sam_arg_count: usize,
+    },
+    ExternalLambda {
+        owner: String,
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -115,6 +132,10 @@ struct ClassPropertyMeta {
     input_file_props: HashSet<String>,
     /// Getter method names corresponding to `input_file_props`.
     input_file_getters: HashSet<String>,
+    /// Normalized property names annotated with `@OutputFile`/`@OutputFiles`/`@OutputDirectory`/`@OutputDirectories`.
+    output_file_props: HashSet<String>,
+    /// Getter method names corresponding to `output_file_props`.
+    output_file_getters: HashSet<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -201,15 +222,60 @@ fn dir_has_class_files(dir: &Path) -> bool {
         })
 }
 
+fn is_gradle_language_dir(name: &str) -> bool {
+    matches!(name, "java" | "kotlin" | "groovy" | "scala")
+}
+
+/// Resolve leaf language/source-set directories under a Gradle `build/classes` directory
+/// (e.g., `build/classes/java/main`, `build/classes/kotlin/main`) when present, falling back
+/// to `classes_dir` itself if no language subdirectories exist.
+fn expand_classes_root(classes_dir: &Path) -> Vec<PathBuf> {
+    let mut leaves = BTreeSet::new();
+    if let Ok(entries) = fs::read_dir(classes_dir) {
+        for entry in entries.flatten() {
+            let lang_path = entry.path();
+            if !lang_path.is_dir() {
+                continue;
+            }
+            let Some(lang_name) = lang_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_gradle_language_dir(lang_name) {
+                continue;
+            }
+            let mut found_source_set = false;
+            if let Ok(sub_entries) = fs::read_dir(&lang_path) {
+                for sub in sub_entries.flatten() {
+                    let sub_path = sub.path();
+                    if sub_path.is_dir() {
+                        leaves.insert(sub_path);
+                        found_source_set = true;
+                    }
+                }
+            }
+            if !found_source_set {
+                leaves.insert(lang_path);
+            }
+        }
+    }
+    if leaves.is_empty() {
+        vec![classes_dir.to_path_buf()]
+    } else {
+        leaves.into_iter().collect()
+    }
+}
+
 /// Discover compiled Gradle bytecode roots (`buildSrc`, `build-logic`, plugin JARs,
-/// Kotlin-DSL script classes, and relevant `build/classes` directories) under `project_dir`.
+/// Kotlin-DSL script classes, and relevant `build/classes` leaf directories) under `project_dir`.
 pub fn discover_gradle_bytecode_roots(project_dir: &Path) -> Vec<PathBuf> {
     let mut roots = BTreeSet::new();
 
     // 1. buildSrc/build/classes (plus buildSrc/build/libs/*.jar only if classes dir has no .class files)
     let build_src_classes = project_dir.join("buildSrc/build/classes");
     if build_src_classes.is_dir() {
-        roots.insert(build_src_classes.clone());
+        for leaf in expand_classes_root(&build_src_classes) {
+            roots.insert(leaf);
+        }
     }
     if !build_src_classes.is_dir() || !dir_has_class_files(&build_src_classes) {
         collect_jar_files(&project_dir.join("buildSrc/build/libs"), &mut roots);
@@ -231,7 +297,9 @@ pub fn discover_gradle_bytecode_roots(project_dir: &Path) -> Vec<PathBuf> {
             if p.file_name().and_then(|n| n.to_str()) == Some("build") {
                 let classes = p.join("classes");
                 if classes.is_dir() {
-                    roots.insert(classes.clone());
+                    for leaf in expand_classes_root(&classes) {
+                        roots.insert(leaf);
+                    }
                 }
                 if !classes.is_dir() || !dir_has_class_files(&classes) {
                     collect_jar_files(&p.join("libs"), &mut roots);
@@ -243,7 +311,9 @@ pub fn discover_gradle_bytecode_roots(project_dir: &Path) -> Vec<PathBuf> {
     // 3. Root build/classes and subproject build/classes containing Gradle task/plugin/script bytecode
     let root_build_classes = project_dir.join("build/classes");
     if root_build_classes.is_dir() {
-        roots.insert(root_build_classes);
+        for leaf in expand_classes_root(&root_build_classes) {
+            roots.insert(leaf);
+        }
     }
     let mut all_subproject_classes = Vec::new();
     for entry in WalkDir::new(project_dir)
@@ -262,16 +332,20 @@ pub fn discover_gradle_bytecode_roots(project_dir: &Path) -> Vec<PathBuf> {
             continue;
         }
         let p = entry.path();
-        if p.file_name().and_then(|n| n.to_str()) == Some("classes")
+        if p != root_build_classes
+            && p.file_name().and_then(|n| n.to_str()) == Some("classes")
             && p.parent()
                 .and_then(|par| par.file_name())
                 .and_then(|n| n.to_str())
                 == Some("build")
-            && !roots.contains(p)
         {
-            all_subproject_classes.push(p.to_path_buf());
-            if dir_contains_gradle_bytecode(p) {
-                roots.insert(p.to_path_buf());
+            for leaf in expand_classes_root(p) {
+                if !roots.contains(&leaf) {
+                    all_subproject_classes.push(leaf.clone());
+                    if dir_contains_gradle_bytecode(&leaf) {
+                        roots.insert(leaf);
+                    }
+                }
             }
         }
     }
@@ -379,12 +453,13 @@ fn has_any_annotation(anns: &[AnnotationInfo], descs: &[&str]) -> bool {
         .any(|a| descs.iter().any(|d| a.descriptor == *d))
 }
 
-fn collect_property_metadata(classes: &[ClassView<'_>]) -> Vec<ClassPropertyMeta> {
+fn collect_property_metadata(classes: &[&ClassView<'_>]) -> Vec<ClassPropertyMeta> {
     classes
         .iter()
         .map(|cv| {
             let mut internal_props = HashSet::new();
             let mut input_file_props = HashSet::new();
+            let mut output_file_props = HashSet::new();
             let mut declared_io_props = HashSet::new();
             let mut prop_to_getters: HashMap<String, Vec<String>> = HashMap::new();
 
@@ -398,6 +473,9 @@ fn collect_property_metadata(classes: &[ClassView<'_>]) -> Vec<ClassPropertyMeta
 
                 if has_any_annotation(&field.annotations, INPUT_FILE_DESCS) {
                     input_file_props.insert(prop.clone());
+                    declared_io_props.insert(prop.clone());
+                } else if has_any_annotation(&field.annotations, OUTPUT_FILE_DESCS) {
+                    output_file_props.insert(prop.clone());
                     declared_io_props.insert(prop.clone());
                 } else if has_any_annotation(&field.annotations, OTHER_DECLARED_IO_DESCS) {
                     declared_io_props.insert(prop.clone());
@@ -426,6 +504,9 @@ fn collect_property_metadata(classes: &[ClassView<'_>]) -> Vec<ClassPropertyMeta
 
                     if has_any_annotation(&method.annotations, INPUT_FILE_DESCS) {
                         input_file_props.insert(prop.clone());
+                        declared_io_props.insert(prop.clone());
+                    } else if has_any_annotation(&method.annotations, OUTPUT_FILE_DESCS) {
+                        output_file_props.insert(prop.clone());
                         declared_io_props.insert(prop.clone());
                     } else if has_any_annotation(&method.annotations, OTHER_DECLARED_IO_DESCS) {
                         declared_io_props.insert(prop.clone());
@@ -461,11 +542,24 @@ fn collect_property_metadata(classes: &[ClassView<'_>]) -> Vec<ClassPropertyMeta
                 }
             }
 
+            let mut output_file_getters = HashSet::new();
+            for prop in &output_file_props {
+                if let Some(getters) = prop_to_getters.get(prop) {
+                    for g in getters {
+                        output_file_getters.insert(g.clone());
+                    }
+                } else {
+                    output_file_getters.insert(format!("get{}", upper_first_char(prop)));
+                }
+            }
+
             ClassPropertyMeta {
                 internal_props,
                 internal_getters,
                 input_file_props,
                 input_file_getters,
+                output_file_props,
+                output_file_getters,
             }
         })
         .collect()
@@ -475,7 +569,7 @@ fn class_inherits_or_implements(
     start_name: &str,
     target_internal: &str,
     class_index: &HashMap<&str, usize>,
-    classes: &[ClassView<'_>],
+    classes: &[&ClassView<'_>],
 ) -> bool {
     let mut visited: HashSet<&str> = HashSet::new();
     let mut queue: VecDeque<&str> = VecDeque::new();
@@ -489,7 +583,7 @@ fn class_inherits_or_implements(
             continue;
         }
         if let Some(&idx) = class_index.get(curr) {
-            let cv = &classes[idx];
+            let cv = classes[idx];
             if let Some(super_cls) = cv.super_class.as_deref() {
                 if super_cls == target_internal {
                     return true;
@@ -510,7 +604,7 @@ fn class_inherits_or_implements(
 fn is_kotlin_dsl_script_class(
     cv: &ClassView<'_>,
     class_index: &HashMap<&str, usize>,
-    classes: &[ClassView<'_>],
+    classes: &[&ClassView<'_>],
 ) -> bool {
     let this_cls = cv.this_class.as_ref();
     let simple = this_cls.rsplit('/').next().unwrap_or(this_cls);
@@ -529,7 +623,7 @@ fn find_internal_property_for_field(
     owner: &str,
     field_name: &str,
     class_index: &HashMap<&str, usize>,
-    classes: &[ClassView<'_>],
+    classes: &[&ClassView<'_>],
     prop_meta: &[ClassPropertyMeta],
 ) -> Option<String> {
     let mut visited: HashSet<&str> = HashSet::new();
@@ -556,7 +650,7 @@ fn find_internal_property_for_getter(
     owner: &str,
     getter_name: &str,
     class_index: &HashMap<&str, usize>,
-    classes: &[ClassView<'_>],
+    classes: &[&ClassView<'_>],
     prop_meta: &[ClassPropertyMeta],
 ) -> Option<String> {
     let mut visited: HashSet<&str> = HashSet::new();
@@ -586,7 +680,7 @@ fn is_input_file_field(
     owner: &str,
     field_name: &str,
     class_index: &HashMap<&str, usize>,
-    classes: &[ClassView<'_>],
+    classes: &[&ClassView<'_>],
     prop_meta: &[ClassPropertyMeta],
 ) -> bool {
     let mut visited: HashSet<&str> = HashSet::new();
@@ -613,7 +707,7 @@ fn is_input_file_getter(
     owner: &str,
     getter_name: &str,
     class_index: &HashMap<&str, usize>,
-    classes: &[ClassView<'_>],
+    classes: &[&ClassView<'_>],
     prop_meta: &[ClassPropertyMeta],
 ) -> bool {
     let mut visited: HashSet<&str> = HashSet::new();
@@ -626,6 +720,63 @@ fn is_input_file_getter(
         }
         if let Some(&idx) = class_index.get(curr) {
             if prop_meta[idx].input_file_getters.contains(getter_name) {
+                return true;
+            }
+            if let Some(sup) = classes[idx].super_class.as_deref() {
+                queue.push_back(sup);
+            }
+            for iface in &classes[idx].interfaces {
+                queue.push_back(iface.as_ref());
+            }
+        }
+    }
+    false
+}
+
+fn is_output_file_field(
+    owner: &str,
+    field_name: &str,
+    class_index: &HashMap<&str, usize>,
+    classes: &[&ClassView<'_>],
+    prop_meta: &[ClassPropertyMeta],
+) -> bool {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    queue.push_back(owner);
+
+    while let Some(curr) = queue.pop_front() {
+        if !visited.insert(curr) {
+            continue;
+        }
+        if let Some(&idx) = class_index.get(curr) {
+            if prop_meta[idx].output_file_props.contains(field_name) {
+                return true;
+            }
+            if let Some(sup) = classes[idx].super_class.as_deref() {
+                queue.push_back(sup);
+            }
+        }
+    }
+    false
+}
+
+fn is_output_file_getter(
+    owner: &str,
+    getter_name: &str,
+    class_index: &HashMap<&str, usize>,
+    classes: &[&ClassView<'_>],
+    prop_meta: &[ClassPropertyMeta],
+) -> bool {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    queue.push_back(owner);
+
+    while let Some(curr) = queue.pop_front() {
+        if !visited.insert(curr) {
+            continue;
+        }
+        if let Some(&idx) = class_index.get(curr) {
+            if prop_meta[idx].output_file_getters.contains(getter_name) {
                 return true;
             }
             if let Some(sup) = classes[idx].super_class.as_deref() {
@@ -747,31 +898,127 @@ fn merge_stack_val(a: &StackVal, b: &StackVal) -> StackVal {
     }
 }
 
-fn record_branch_state(
-    states: &mut HashMap<u32, (Vec<StackVal>, Vec<StackVal>)>,
-    target_bci: u32,
-    stack: &[StackVal],
+const MAX_BLOCK_VISITS: usize = 16;
+
+struct DeferredLambda {
+    state: VisitState,
+    sam_tracked_mask: u64,
+}
+
+fn join_block_state(
+    block_in: &mut [Option<(Vec<StackVal>, Vec<StackVal>)>],
+    visit_counts: &[usize],
+    worklist: &mut VecDeque<usize>,
+    target_bb: usize,
+    out_stack: &[StackVal],
+    out_locals: &[StackVal],
+) {
+    if target_bb >= block_in.len() || visit_counts[target_bb] >= MAX_BLOCK_VISITS {
+        return;
+    }
+    match &mut block_in[target_bb] {
+        None => {
+            block_in[target_bb] = Some((out_stack.to_vec(), out_locals.to_vec()));
+            worklist.push_back(target_bb);
+        }
+        Some((existing_stack, existing_locals)) => {
+            let mut changed = false;
+            let min_s = existing_stack.len().min(out_stack.len());
+            if existing_stack.len() != min_s {
+                existing_stack.truncate(min_s);
+                changed = true;
+            }
+            for i in 0..min_s {
+                let merged = merge_stack_val(&existing_stack[i], &out_stack[i]);
+                if existing_stack[i] != merged {
+                    existing_stack[i] = merged;
+                    changed = true;
+                }
+            }
+
+            let max_l = existing_locals.len().max(out_locals.len());
+            for i in 0..max_l {
+                let lhs = existing_locals.get(i).unwrap_or(&StackVal::Other);
+                let rhs = out_locals.get(i).unwrap_or(&StackVal::Other);
+                let merged = merge_stack_val(lhs, rhs);
+                if *lhs != merged {
+                    if i >= existing_locals.len() {
+                        existing_locals.resize(i + 1, StackVal::Other);
+                    }
+                    existing_locals[i] = merged;
+                    changed = true;
+                }
+            }
+
+            if changed {
+                worklist.push_back(target_bb);
+            }
+        }
+    }
+}
+
+fn propagate_exception_edges(
+    bci: u32,
+    exception_table: &[super::parser::ExceptionHandler],
+    bci_to_bb: &HashMap<u32, usize>,
+    block_in: &mut [Option<(Vec<StackVal>, Vec<StackVal>)>],
+    visit_counts: &[usize],
+    worklist: &mut VecDeque<usize>,
     locals: &[StackVal],
 ) {
-    states
-        .entry(target_bci)
-        .and_modify(|(existing_stack, existing_locals)| {
-            let min_s = existing_stack.len().min(stack.len());
-            for i in 0..min_s {
-                existing_stack[i] = merge_stack_val(&existing_stack[i], &stack[i]);
+    if exception_table.is_empty() {
+        return;
+    }
+    for h in exception_table {
+        if bci >= u32::from(h.start_pc) && bci < u32::from(h.end_pc) {
+            if let Some(&handler_bb) = bci_to_bb.get(&u32::from(h.handler_pc)) {
+                let exc_stack = [StackVal::Other];
+                join_block_state(
+                    block_in,
+                    visit_counts,
+                    worklist,
+                    handler_bb,
+                    &exc_stack,
+                    locals,
+                );
             }
-            existing_stack.truncate(min_s);
-            let max_l = existing_locals.len().max(locals.len());
-            existing_locals.resize(max_l, StackVal::Other);
-            for (i, slot) in existing_locals.iter_mut().enumerate() {
-                let rhs = locals.get(i).unwrap_or(&StackVal::Other);
-                *slot = merge_stack_val(slot, rhs);
+        }
+    }
+}
+
+fn resolve_groovy_indy_name(cv: &ClassView<'_>, bsm_idx: u16, indy_name: &str) -> Option<String> {
+    let bsm = cv.bootstrap_methods.get(bsm_idx as usize)?;
+    let bsm_mh = cv.cp.method_handle(bsm.method_ref).ok()?;
+    let bsm_target = bsm_mh.target?;
+    if bsm_target.owner != "org/codehaus/groovy/vmplugin/v8/IndyInterface" {
+        return None;
+    }
+    if indy_name == "invoke" {
+        if let Some(&arg0) = bsm.arguments.first() {
+            if let Ok(s) = cv.cp.string_const(arg0) {
+                return Some(s.into_owned());
             }
-        })
-        .or_insert_with(|| (stack.to_vec(), locals.to_vec()));
+        }
+    } else if indy_name == "getProperty" && !bsm.arguments.is_empty() {
+        if let Ok(s) = cv.cp.string_const(bsm.arguments[0]) {
+            if s == "project" {
+                return Some("getProject".to_string());
+            }
+            return None;
+        }
+    }
+    Some(indy_name.to_string())
 }
 
 fn is_tracked_file_propagator(owner: &str, name: &str) -> bool {
+    if owner.starts_with("kotlin/io/FilesKt")
+        && matches!(
+            name.strip_suffix("$default").unwrap_or(name),
+            "walk" | "walkTopDown" | "walkBottomUp" | "bufferedReader" | "inputStream"
+        )
+    {
+        return true;
+    }
     matches!(
         (owner, name),
         ("org/gradle/api/provider/Provider", "get" | "getOrNull")
@@ -781,16 +1028,91 @@ fn is_tracked_file_propagator(owner: &str, name: &str) -> bool {
             | ("org/gradle/api/file/FileSystemLocation", "getAsFile")
             | ("org/gradle/api/file/RegularFile", "getAsFile")
             | ("org/gradle/api/file/Directory", "getAsFile" | "file" | "dir")
-            | ("org/gradle/api/file/FileCollection", "getSingleFile" | "getFiles" | "iterator")
-            | ("org/gradle/api/file/ConfigurableFileCollection", "getSingleFile" | "getFiles" | "iterator")
-            | ("java/io/File", "toPath" | "getAbsoluteFile" | "getCanonicalFile")
+            | (
+                "org/gradle/api/file/FileCollection",
+                "getSingleFile" | "getFiles" | "iterator"
+            )
+            | (
+                "org/gradle/api/file/ConfigurableFileCollection",
+                "getSingleFile" | "getFiles" | "iterator"
+            )
+            | ("org/gradle/api/file/FileTree", "getFiles" | "iterator")
+            | (
+                "java/io/File",
+                "toPath" | "getAbsoluteFile" | "getCanonicalFile" | "listFiles"
+            )
             | ("java/nio/file/Path", "toFile" | "resolve" | "normalize" | "toAbsolutePath")
-            | ("java/lang/Iterable", "iterator")
-            | ("java/util/Collection", "iterator")
-            | ("java/util/Set", "iterator")
-            | ("java/util/List", "iterator" | "get")
+            | ("java/nio/file/Files", "walk" | "list" | "newDirectoryStream")
+            | ("java/lang/Iterable", "iterator" | "spliterator")
+            | ("java/util/Collection", "iterator" | "stream" | "parallelStream" | "spliterator")
+            | ("java/util/Set", "iterator" | "stream" | "parallelStream" | "spliterator")
+            | ("java/util/List", "iterator" | "get" | "stream" | "parallelStream" | "spliterator")
+            | ("java/util/Arrays", "stream")
             | ("java/util/Iterator", "next")
+            | ("java/util/Optional", "get" | "orElse" | "orElseGet")
+            | (
+                "java/util/stream/Stream",
+                "map"
+                    | "filter"
+                    | "flatMap"
+                    | "peek"
+                    | "sorted"
+                    | "distinct"
+                    | "limit"
+                    | "skip"
+                    | "collect"
+                    | "toList"
+                    | "iterator"
+                    | "findFirst"
+                    | "findAny"
+            )
     )
+}
+
+fn is_tracked_stream_lambda_consumer(owner: &str, name: &str) -> bool {
+    owner == "java/util/stream/Stream"
+        && matches!(
+            name,
+            "map"
+                | "filter"
+                | "flatMap"
+                | "peek"
+                | "sorted"
+                | "forEach"
+                | "forEachOrdered"
+                | "mapToInt"
+                | "mapToLong"
+                | "mapToDouble"
+                | "anyMatch"
+                | "allMatch"
+                | "noneMatch"
+        )
+}
+
+fn is_gradle_task_action_registrar(
+    owner: &str,
+    name: &str,
+    class_index: &HashMap<&str, usize>,
+    classes: &[&ClassView<'_>],
+) -> bool {
+    match name {
+        "doLast" | "doFirst" => {
+            owner == "org/gradle/api/Task"
+                || owner == "org/gradle/api/DefaultTask"
+                || owner == "org/gradle/kotlin/dsl/TaskExtensionsKt"
+                || class_inherits_or_implements(owner, "org/gradle/api/Task", class_index, classes)
+        }
+        "register" | "named" => {
+            owner == "org/gradle/api/tasks/TaskContainer"
+                || owner == "org/gradle/api/NamedDomainObjectContainer"
+                || owner == "org/gradle/api/tasks/TaskCollection"
+        }
+        "configure" => {
+            owner == "org/gradle/api/tasks/TaskProvider"
+                || owner == "org/gradle/api/NamedDomainObjectProvider"
+        }
+        _ => false,
+    }
 }
 
 fn is_std_library_owner(owner: &str) -> bool {
@@ -809,7 +1131,7 @@ fn resolve_call_targets(
     descriptor: &str,
     is_virtual_or_iface: bool,
     class_index: &HashMap<&str, usize>,
-    classes: &[ClassView<'_>],
+    classes: &[&ClassView<'_>],
     subclasses: &HashMap<&str, Vec<usize>>,
 ) -> Vec<(usize, usize)> {
     let mut targets = Vec::new();
@@ -851,7 +1173,7 @@ fn resolve_call_targets(
             }
             if let Some(children) = subclasses.get(cls_name) {
                 for &child_idx in children {
-                    let child_cv = &classes[child_idx];
+                    let child_cv = classes[child_idx];
                     if let Some(m_idx) = child_cv.methods.iter().position(|m| {
                         m.name == name && m.descriptor == descriptor && m.code.is_some()
                     }) {
@@ -868,11 +1190,115 @@ fn resolve_call_targets(
     targets
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_flagged_api_call(
     owner: &str,
     name: &str,
-    first_arg_is_tracked_file: bool,
+    desc: &str,
+    receiver_val: &StackVal,
+    first_arg_val: &StackVal,
+    from_task_action: bool,
+    class_index: &HashMap<&str, usize>,
+    classes: &[&ClassView<'_>],
 ) -> Option<(GradleStaticFindingKind, &'static str, String, String)> {
+    let first_arg_is_tracked_file = *first_arg_val == StackVal::TrackedInputFile;
+    let first_arg_is_tracked_io = matches!(
+        first_arg_val,
+        StackVal::TrackedInputFile | StackVal::TrackedOutputFile
+    );
+    let receiver_is_tracked_file = *receiver_val == StackVal::TrackedInputFile;
+
+    if owner.starts_with("kotlin/io/FilesKt") {
+        let base_name = name.strip_suffix("$default").unwrap_or(name);
+        if matches!(
+            base_name,
+            "readText"
+                | "readBytes"
+                | "readLines"
+                | "forEachLine"
+                | "bufferedReader"
+                | "inputStream"
+                | "walk"
+                | "walkTopDown"
+                | "walkBottomUp"
+        ) {
+            if first_arg_is_tracked_file {
+                return None;
+            }
+            return Some((
+                GradleStaticFindingKind::UntrackedFileRead,
+                "high",
+                format!(
+                    "Untracked file read via {}.{}() not traced to an @InputFile/@InputDirectory/@InputFiles property.",
+                    owner.replace('/', "."),
+                    name
+                ),
+                "Declare the file or directory as @InputFile, @InputDirectory, or @InputFiles and read from that property.".to_string(),
+            ));
+        }
+        if matches!(
+            base_name,
+            "writeText" | "writeBytes" | "appendText" | "appendBytes"
+        ) {
+            if first_arg_is_tracked_io {
+                return None;
+            }
+            return Some((
+                GradleStaticFindingKind::UntrackedFileRead,
+                "high",
+                format!(
+                    "Untracked file write via {}.{}() not traced to a declared @OutputFile/@OutputDirectory property.",
+                    owner.replace('/', "."),
+                    name
+                ),
+                "Declare the target file or directory as @OutputFile or @OutputDirectory and write via that property.".to_string(),
+            ));
+        }
+    }
+
+    if owner.starts_with("okhttp3/") && matches!(name, "execute" | "enqueue" | "newCall") {
+        return Some((
+            GradleStaticFindingKind::NetworkAccess,
+            "high",
+            format!(
+                "Network/HTTP access via {}.{}() makes task outputs non-hermetic and breaks offline/cached builds.",
+                owner.replace('/', "."),
+                name
+            ),
+            "Move network fetches out of task execution or model downloaded artifacts as explicit Gradle inputs.".to_string(),
+        ));
+    }
+
+    if owner.starts_with("org/apache/http/")
+        && matches!(name, "execute" | "createDefault" | "createSystem" | "createMinimal")
+    {
+        return Some((
+            GradleStaticFindingKind::NetworkAccess,
+            "high",
+            format!(
+                "Network/HTTP access via {}.{}() makes task outputs non-hermetic and breaks offline/cached builds.",
+                owner.replace('/', "."),
+                name
+            ),
+            "Move network fetches out of task execution or model downloaded artifacts as explicit Gradle inputs.".to_string(),
+        ));
+    }
+
+    if from_task_action
+        && name == "getProject"
+        && desc == "()Lorg/gradle/api/Project;"
+        && (owner == "org/gradle/api/Task"
+            || owner == "org/gradle/api/DefaultTask"
+            || class_inherits_or_implements(owner, "org/gradle/api/Task", class_index, classes))
+    {
+        return Some((
+            GradleStaticFindingKind::ConfigurationCacheViolation,
+            "high",
+            "Task execution accesses Task.getProject(), which breaks the Gradle configuration cache.".to_string(),
+            "Inject required Gradle services (ExecOperations, FileSystemOperations, ObjectFactory, ProviderFactory) or capture values during configuration.".to_string(),
+        ));
+    }
+
     match (owner, name) {
         ("java/lang/System", "getenv") => Some((
             GradleStaticFindingKind::UncapturedEnvVar,
@@ -895,10 +1321,11 @@ fn check_flagged_api_call(
         )),
         ("java/io/FileInputStream", "<init>")
         | ("java/io/FileReader", "<init>")
+        | ("java/io/RandomAccessFile", "<init>")
         | (
             "java/nio/file/Files",
             "readAllBytes" | "readString" | "readAllLines" | "newBufferedReader" | "newInputStream"
-            | "lines",
+            | "lines" | "exists" | "notExists" | "size" | "walk" | "list" | "newDirectoryStream",
         ) => {
             if first_arg_is_tracked_file {
                 None
@@ -915,7 +1342,41 @@ fn check_flagged_api_call(
                 ))
             }
         }
-        ("java/lang/ProcessBuilder", "<init>" | "start") | ("java/lang/Runtime", "exec") => Some((
+        ("java/util/Scanner", "<init>")
+            if desc.starts_with("(Ljava/io/File;") || desc.starts_with("(Ljava/nio/file/Path;") =>
+        {
+            if first_arg_is_tracked_file {
+                None
+            } else {
+                Some((
+                    GradleStaticFindingKind::UntrackedFileRead,
+                    "high",
+                    "Untracked file read via java.util.Scanner.<init>() not traced to an @InputFile/@InputDirectory/@InputFiles property.".to_string(),
+                    "Declare the file or directory as @InputFile, @InputDirectory, or @InputFiles and read from that property.".to_string(),
+                ))
+            }
+        }
+        (
+            "java/io/File",
+            "exists" | "length" | "lastModified" | "list" | "listFiles" | "isFile" | "isDirectory",
+        ) => {
+            if receiver_is_tracked_file {
+                None
+            } else {
+                Some((
+                    GradleStaticFindingKind::UntrackedFileRead,
+                    "high",
+                    format!(
+                        "Untracked file metadata/listing read via java.io.File.{}() not traced to an @InputFile/@InputDirectory/@InputFiles property.",
+                        name
+                    ),
+                    "Declare the file or directory as @InputFile, @InputDirectory, or @InputFiles and access it through that property.".to_string(),
+                ))
+            }
+        }
+        ("java/lang/ProcessBuilder", "<init>" | "start")
+        | ("java/lang/Runtime", "exec")
+        | ("org/codehaus/groovy/runtime/ProcessGroovyMethods", "execute") => Some((
             GradleStaticFindingKind::ExternalProcessExecution,
             "high",
             format!(
@@ -924,6 +1385,32 @@ fn check_flagged_api_call(
                 name
             ),
             "Use injected ExecOperations.exec(...) or declare all process inputs/outputs explicitly on the task.".to_string(),
+        )),
+        ("org/gradle/api/Project", "exec" | "javaexec") => Some((
+            GradleStaticFindingKind::ExternalProcessExecution,
+            "high",
+            format!(
+                "External process execution via Project.{}() breaks the Gradle configuration cache and bypasses ExecOperations.",
+                name
+            ),
+            "Inject ExecOperations and call execOperations.exec(...)/javaexec(...) instead of Project.exec/javaexec.".to_string(),
+        )),
+        ("java/net/http/HttpClient", "send" | "sendAsync" | "newHttpClient")
+        | ("java/net/URL", "openConnection" | "openStream")
+        | (
+            "java/net/HttpURLConnection" | "javax/net/ssl/HttpsURLConnection",
+            "<init>" | "connect" | "getInputStream" | "getOutputStream" | "getResponseCode"
+            | "getResponseMessage" | "getContent" | "getErrorStream",
+        )
+        | ("java/net/Socket", "<init>" | "connect") => Some((
+            GradleStaticFindingKind::NetworkAccess,
+            "high",
+            format!(
+                "Network/HTTP access via {}.{}() makes task outputs non-hermetic and breaks offline/cached builds.",
+                owner.replace('/', "."),
+                name
+            ),
+            "Move network fetches out of task execution or model downloaded artifacts as explicit Gradle inputs.".to_string(),
         )),
         ("java/net/InetAddress", "getLocalHost") => Some((
             GradleStaticFindingKind::HostIdentityRead,
@@ -935,12 +1422,393 @@ fn check_flagged_api_call(
     }
 }
 
+fn check_groovy_indy_sink(
+    method_name: &str,
+    any_arg_tracked_input: bool,
+    any_arg_tracked_output: bool,
+    from_task_action: bool,
+) -> Option<(GradleStaticFindingKind, &'static str, String, String)> {
+    match method_name {
+        "getenv" => Some((
+            GradleStaticFindingKind::UncapturedEnvVar,
+            "high",
+            "Groovy dynamic call to getenv() bypasses Gradle configuration and build cache input tracking.".to_string(),
+            "Inject the environment variable via ProviderFactory.environmentVariable(...) or @Input property.".to_string(),
+        )),
+        "getProperty" | "getProperties" => Some((
+            GradleStaticFindingKind::UncapturedSystemProperty,
+            "high",
+            format!(
+                "Groovy dynamic call to {}() reads JVM system properties without Gradle input tracking.",
+                method_name
+            ),
+            "Inject the property via ProviderFactory.systemProperty(...) or declare a typed @Input property.".to_string(),
+        )),
+        "exec" | "execute" | "javaexec" => Some((
+            GradleStaticFindingKind::ExternalProcessExecution,
+            "high",
+            format!(
+                "Groovy dynamic external process execution via {}() bypasses Gradle ExecOperations tracking.",
+                method_name
+            ),
+            "Use injected ExecOperations.exec(...) or declare all process inputs/outputs explicitly on the task.".to_string(),
+        )),
+        "openConnection" | "openStream" | "send" | "sendAsync" | "newHttpClient" => Some((
+            GradleStaticFindingKind::NetworkAccess,
+            "high",
+            format!(
+                "Groovy dynamic network/HTTP call {}() makes task outputs non-hermetic.",
+                method_name
+            ),
+            "Move network fetches out of task execution or model downloaded artifacts as explicit Gradle inputs.".to_string(),
+        )),
+        "readText" | "readBytes" | "readLines" => {
+            if any_arg_tracked_input {
+                None
+            } else {
+                Some((
+                    GradleStaticFindingKind::UntrackedFileRead,
+                    "high",
+                    format!(
+                        "Groovy dynamic file read {}() not traced to an @InputFile/@InputDirectory/@InputFiles property.",
+                        method_name
+                    ),
+                    "Declare the file or directory as @InputFile, @InputDirectory, or @InputFiles and read from that property.".to_string(),
+                ))
+            }
+        }
+        "writeText" | "writeBytes" | "appendText" | "appendBytes" => {
+            if any_arg_tracked_input || any_arg_tracked_output {
+                None
+            } else {
+                Some((
+                    GradleStaticFindingKind::UntrackedFileRead,
+                    "high",
+                    format!(
+                        "Groovy dynamic file write {}() not traced to a declared @OutputFile/@OutputDirectory property.",
+                        method_name
+                    ),
+                    "Declare the target file or directory as @OutputFile or @OutputDirectory and write via that property.".to_string(),
+                ))
+            }
+        }
+        "getProject" if from_task_action => Some((
+            GradleStaticFindingKind::ConfigurationCacheViolation,
+            "high",
+            "Groovy dynamic Task.getProject() call during task execution breaks the Gradle configuration cache.".to_string(),
+            "Inject required Gradle services or capture values during configuration instead of calling getProject() during execution.".to_string(),
+        )),
+        "getLocalHost" => Some((
+            GradleStaticFindingKind::HostIdentityRead,
+            "medium",
+            "Groovy dynamic InetAddress.getLocalHost() call produces machine-dependent build outputs.".to_string(),
+            "Remove host identity dependence from task/build logic so build outputs remain relocatable across machines.".to_string(),
+        )),
+        _ => None,
+    }
+}
+
+fn has_inherited_task_action(
+    start_cls_idx: usize,
+    method_name: &str,
+    method_desc: &str,
+    classes: &[&ClassView<'_>],
+    class_index: &HashMap<&str, usize>,
+) -> bool {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    if let Some(sup) = classes[start_cls_idx].super_class.as_deref() {
+        queue.push_back(sup);
+    }
+    for iface in &classes[start_cls_idx].interfaces {
+        queue.push_back(iface.as_ref());
+    }
+    let mut hops = 0usize;
+    while let Some(curr) = queue.pop_front() {
+        if hops > 64 {
+            break;
+        }
+        hops += 1;
+        if !visited.insert(curr) {
+            continue;
+        }
+        if let Some(&idx) = class_index.get(curr) {
+            let cv = classes[idx];
+            if cv.methods.iter().any(|m| {
+                m.name == method_name
+                    && m.descriptor == method_desc
+                    && (m.access_flags & ACC_STATIC) == 0
+                    && has_annotation(&m.annotations, TASK_ACTION_DESC)
+            }) {
+                return true;
+            }
+            if let Some(sup) = cv.super_class.as_deref() {
+                queue.push_back(sup);
+            }
+            for iface in &cv.interfaces {
+                queue.push_back(iface.as_ref());
+            }
+        }
+    }
+    false
+}
+
+fn find_action_closure_targets(
+    cls_name: &str,
+    class_index: &HashMap<&str, usize>,
+    classes: &[&ClassView<'_>],
+) -> Vec<(usize, usize)> {
+    let Some(&c_idx) = class_index.get(cls_name) else {
+        return Vec::new();
+    };
+    let cv = classes[c_idx];
+    let mut out = Vec::new();
+    for (m_idx, mv) in cv.methods.iter().enumerate() {
+        if mv.code.is_some()
+            && (mv.access_flags & ACC_STATIC) == 0
+            && matches!(mv.name.as_ref(), "execute" | "invoke" | "doCall")
+        {
+            out.push((c_idx, m_idx));
+        }
+    }
+    out
+}
+
+fn scan_method_for_registered_actions(
+    cv: &ClassView<'_>,
+    mv: &MethodView<'_>,
+    classes: &[&ClassView<'_>],
+    class_index: &HashMap<&str, usize>,
+) -> Vec<(usize, usize)> {
+    let Some(code) = &mv.code else {
+        return Vec::new();
+    };
+    let Ok(insts) = code.decode_instructions() else {
+        return Vec::new();
+    };
+    let mut stack: Vec<StackVal> = Vec::new();
+    let mut locals: Vec<StackVal> = Vec::new();
+    let mut found = Vec::new();
+    for inst in &insts {
+        let op = inst.opcode;
+        match op {
+            0x01..=0x08 | 0x0B..=0x0D | 0x10..=0x13 => {
+                stack.push(StackVal::Other);
+            }
+            0x09 | 0x0A | 0x0E | 0x0F | 0x14 | 0x16 | 0x18 | 0x1E..=0x21 | 0x26..=0x29 => {
+                stack.push(StackVal::Other);
+                stack.push(StackVal::Other);
+            }
+            0x15 | 0x17 | 0x19 => {
+                let idx = match inst.operand {
+                    Operand::Local(idx) => usize::from(idx),
+                    Operand::UByte(idx) => usize::from(idx),
+                    _ => 0,
+                };
+                stack.push(get_local(&locals, idx));
+            }
+            0x1A..=0x1D => stack.push(get_local(&locals, usize::from(op - 0x1A))),
+            0x22..=0x25 => stack.push(get_local(&locals, usize::from(op - 0x22))),
+            0x2A..=0x2D => stack.push(get_local(&locals, usize::from(op - 0x2A))),
+            0x36 | 0x38 | 0x3A => {
+                let idx = match inst.operand {
+                    Operand::Local(idx) => usize::from(idx),
+                    Operand::UByte(idx) => usize::from(idx),
+                    _ => 0,
+                };
+                let val = pop_slots(&mut stack, 1)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(StackVal::Other);
+                set_local(&mut locals, idx, val, 1);
+            }
+            0x3B..=0x3E => {
+                let val = pop_slots(&mut stack, 1)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(StackVal::Other);
+                set_local(&mut locals, usize::from(op - 0x3B), val, 1);
+            }
+            0x43..=0x46 => {
+                let val = pop_slots(&mut stack, 1)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(StackVal::Other);
+                set_local(&mut locals, usize::from(op - 0x43), val, 1);
+            }
+            0x4B..=0x4E => {
+                let val = pop_slots(&mut stack, 1)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(StackVal::Other);
+                set_local(&mut locals, usize::from(op - 0x4B), val, 1);
+            }
+            0x37 | 0x39 | 0x3F..=0x42 | 0x47..=0x4A | 0x58 => {
+                pop_slots(&mut stack, 2);
+            }
+            0x57 => {
+                pop_slots(&mut stack, 1);
+            }
+            0x59 => {
+                let top = stack.last().cloned().unwrap_or(StackVal::Other);
+                stack.push(top);
+            }
+            0xBB => {
+                let cls_name = match inst.operand {
+                    Operand::CpIndex(idx) => cv.cp.class_name(idx).ok().map(|c| c.into_owned()),
+                    _ => None,
+                }
+                .unwrap_or_default();
+                stack.push(StackVal::Uninitialized(inst.bci, cls_name));
+            }
+            0xB2 => {
+                let mut pushed = StackVal::Other;
+                let mut slots = 1usize;
+                if let Operand::CpIndex(idx) = inst.operand {
+                    if let Ok(mref) = cv.cp.member_ref(idx) {
+                        let desc = mref.descriptor.as_ref();
+                        slots = field_descriptor_slots(desc);
+                        if mref.name == "INSTANCE" {
+                            if let Some(cls) = desc.strip_prefix('L').and_then(|s| s.strip_suffix(';'))
+                            {
+                                pushed = StackVal::ClassInstance(cls.to_string());
+                            } else {
+                                pushed = StackVal::ClassInstance(mref.owner.into_owned());
+                            }
+                        }
+                    }
+                }
+                push_slots(&mut stack, pushed, slots);
+            }
+            0xB4 => {
+                pop_slots(&mut stack, 1);
+                let slots = if let Operand::CpIndex(idx) = inst.operand {
+                    cv.cp
+                        .member_ref(idx)
+                        .map(|m| field_descriptor_slots(m.descriptor.as_ref()))
+                        .unwrap_or(1)
+                } else {
+                    1
+                };
+                push_slots(&mut stack, StackVal::Other, slots);
+            }
+            0xB6..=0xB9 => {
+                let cp_idx = match inst.operand {
+                    Operand::CpIndex(idx) => Some(idx),
+                    Operand::InvokeInterface { cp_index, .. } => Some(cp_index),
+                    _ => None,
+                };
+                if let Some(idx) = cp_idx {
+                    if let Ok(mref) = cv.cp.member_ref(idx) {
+                        let owner = mref.owner.as_ref();
+                        let name = mref.name.as_ref();
+                        let desc = mref.descriptor.as_ref();
+                        let (param_slots, _, ret_slots) = parse_method_descriptor(desc);
+                        let has_receiver = op != 0xB8;
+                        let popped = pop_slots(&mut stack, param_slots + usize::from(has_receiver));
+                        let receiver = if has_receiver {
+                            popped.first().cloned().unwrap_or(StackVal::Other)
+                        } else {
+                            StackVal::Other
+                        };
+                        let arg_slice = if has_receiver && !popped.is_empty() {
+                            &popped[1..]
+                        } else {
+                            &popped[..]
+                        };
+
+                        if op == 0xB7 && name == "<init>" {
+                            if let StackVal::Uninitialized(new_id, cls_name) = receiver {
+                                for item in &mut stack {
+                                    if matches!(item, StackVal::Uninitialized(id, _) if *id == new_id)
+                                    {
+                                        *item = StackVal::ClassInstance(cls_name.clone());
+                                    }
+                                }
+                                for item in &mut locals {
+                                    if matches!(item, StackVal::Uninitialized(id, _) if *id == new_id)
+                                    {
+                                        *item = StackVal::ClassInstance(cls_name.clone());
+                                    }
+                                }
+                            }
+                        }
+
+                        if is_gradle_task_action_registrar(owner, name, class_index, classes) {
+                            for arg in arg_slice {
+                                match arg {
+                                    StackVal::ClassInstance(cls_name) => {
+                                        found.extend(find_action_closure_targets(
+                                            cls_name,
+                                            class_index,
+                                            classes,
+                                        ));
+                                    }
+                                    StackVal::Lambda {
+                                        class_idx,
+                                        method_idx,
+                                        ..
+                                    } => {
+                                        found.push((*class_idx, *method_idx));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        push_slots(&mut stack, StackVal::Other, ret_slots);
+                    }
+                }
+            }
+            0xBA => {
+                let cp_idx = match inst.operand {
+                    Operand::InvokeDynamic { cp_index } => Some(cp_index),
+                    Operand::CpIndex(cp_index) => Some(cp_index),
+                    _ => None,
+                };
+                if let Some(idx) = cp_idx {
+                    if let Ok(indy) = cv.cp.invoke_dynamic(idx) {
+                        let (param_slots, _, ret_slots) =
+                            parse_method_descriptor(indy.descriptor.as_ref());
+                        pop_slots(&mut stack, param_slots);
+                        let mut pushed = StackVal::Other;
+                        if let Some(target) = cv.resolve_invokedynamic_target(idx) {
+                            if let Some(&t_c_idx) = class_index.get(target.impl_owner.as_str()) {
+                                if let Some(t_m_idx) =
+                                    classes[t_c_idx].methods.iter().position(|m| {
+                                        m.name.as_ref() == target.impl_name
+                                            && m.descriptor.as_ref() == target.impl_descriptor
+                                            && m.code.is_some()
+                                    })
+                                {
+                                    pushed = StackVal::Lambda {
+                                        bci: inst.bci,
+                                        class_idx: t_c_idx,
+                                        method_idx: t_m_idx,
+                                        sam_arg_start: 0,
+                                        sam_arg_count: 0,
+                                    };
+                                }
+                            }
+                        }
+                        push_slots(&mut stack, pushed, ret_slots);
+                    }
+                }
+            }
+            0xC0 => {}
+            _ => {}
+        }
+    }
+    found
+}
+
 fn discover_entry_points(
-    classes: &[ClassView<'_>],
+    classes: &[&ClassView<'_>],
     class_index: &HashMap<&str, usize>,
 ) -> (Vec<EntryPoint>, usize) {
     let mut entries = Vec::new();
+    let mut entry_keys: HashSet<(usize, usize)> = HashSet::new();
     let mut task_class_indices = HashSet::new();
+    let mut non_entry_classes = Vec::new();
 
     for (c_idx, cv) in classes.iter().enumerate() {
         let this_cls = cv.this_class.as_ref();
@@ -1014,13 +1882,26 @@ fn discover_entry_points(
             let dot_cls = this_cls.replace('/', ".");
             let label = format!("{dot_cls}.{}", mv.name);
 
-            if has_annotation(&mv.annotations, TASK_ACTION_DESC) {
-                entries.push(EntryPoint {
-                    class_idx: c_idx,
-                    method_idx: m_idx,
-                    is_task_action: true,
-                    label,
-                });
+            let is_direct_task_action = has_annotation(&mv.annotations, TASK_ACTION_DESC);
+            let is_inherited_task_action = !is_direct_task_action
+                && (mv.access_flags & ACC_STATIC) == 0
+                && has_inherited_task_action(
+                    c_idx,
+                    mv.name.as_ref(),
+                    mv.descriptor.as_ref(),
+                    classes,
+                    class_index,
+                );
+
+            if is_direct_task_action || is_inherited_task_action {
+                if entry_keys.insert((c_idx, m_idx)) {
+                    entries.push(EntryPoint {
+                        class_idx: c_idx,
+                        method_idx: m_idx,
+                        is_task_action: true,
+                        label,
+                    });
+                }
                 class_has_entry = true;
                 continue;
             }
@@ -1030,12 +1911,14 @@ fn discover_entry_points(
                 && mv.descriptor == "()V"
                 && (mv.access_flags & ACC_STATIC) == 0
             {
-                entries.push(EntryPoint {
-                    class_idx: c_idx,
-                    method_idx: m_idx,
-                    is_task_action: false,
-                    label,
-                });
+                if entry_keys.insert((c_idx, m_idx)) {
+                    entries.push(EntryPoint {
+                        class_idx: c_idx,
+                        method_idx: m_idx,
+                        is_task_action: false,
+                        label,
+                    });
+                }
                 class_has_entry = true;
                 continue;
             }
@@ -1045,12 +1928,14 @@ fn discover_entry_points(
                 && (mv.access_flags & ACC_STATIC) == 0
                 && (!has_non_synthetic_apply || (mv.access_flags & ACC_SYNTHETIC) == 0)
             {
-                entries.push(EntryPoint {
-                    class_idx: c_idx,
-                    method_idx: m_idx,
-                    is_task_action: false,
-                    label,
-                });
+                if entry_keys.insert((c_idx, m_idx)) {
+                    entries.push(EntryPoint {
+                        class_idx: c_idx,
+                        method_idx: m_idx,
+                        is_task_action: false,
+                        label,
+                    });
+                }
                 class_has_entry = true;
                 continue;
             }
@@ -1065,12 +1950,14 @@ fn discover_entry_points(
                     || !script_called_locally
                         .contains(&(mv.name.to_string(), mv.descriptor.to_string()));
                 if is_root {
-                    entries.push(EntryPoint {
-                        class_idx: c_idx,
-                        method_idx: m_idx,
-                        is_task_action: false,
-                        label,
-                    });
+                    if entry_keys.insert((c_idx, m_idx)) {
+                        entries.push(EntryPoint {
+                            class_idx: c_idx,
+                            method_idx: m_idx,
+                            is_task_action: false,
+                            label,
+                        });
+                    }
                     script_entries_added += 1;
                     class_has_entry = true;
                 }
@@ -1084,12 +1971,14 @@ fn discover_entry_points(
                     && matches!(mv.name.as_ref(), "<init>" | "run" | "execute")
                 {
                     let dot_cls = this_cls.replace('/', ".");
-                    entries.push(EntryPoint {
-                        class_idx: c_idx,
-                        method_idx: m_idx,
-                        is_task_action: false,
-                        label: format!("{dot_cls}.{}", mv.name),
-                    });
+                    if entry_keys.insert((c_idx, m_idx)) {
+                        entries.push(EntryPoint {
+                            class_idx: c_idx,
+                            method_idx: m_idx,
+                            is_task_action: false,
+                            label: format!("{dot_cls}.{}", mv.name),
+                        });
+                    }
                     class_has_entry = true;
                 }
             }
@@ -1097,6 +1986,35 @@ fn discover_entry_points(
 
         if class_has_entry || is_gradle_task || is_work_action || is_plugin || is_script {
             task_class_indices.insert(c_idx);
+        } else {
+            non_entry_classes.push(c_idx);
+        }
+    }
+
+    // Discover Action/Function0/Function1 closures registered via doLast/doFirst/register/named/configure
+    // from helper/configuration classes that are not themselves Plugin/Script/Task entry points.
+    for c_idx in non_entry_classes {
+        let cv = classes[c_idx];
+        for mv in &cv.methods {
+            for (target_c_idx, target_m_idx) in
+                scan_method_for_registered_actions(cv, mv, classes, class_index)
+            {
+                if entry_keys.insert((target_c_idx, target_m_idx)) {
+                    let target_cv = classes[target_c_idx];
+                    let target_mv = &target_cv.methods[target_m_idx];
+                    entries.push(EntryPoint {
+                        class_idx: target_c_idx,
+                        method_idx: target_m_idx,
+                        is_task_action: true,
+                        label: format!(
+                            "{}.{}",
+                            target_cv.this_class.replace('/', "."),
+                            target_mv.name
+                        ),
+                    });
+                    task_class_indices.insert(target_c_idx);
+                }
+            }
         }
     }
 
@@ -1111,7 +2029,7 @@ fn analyze_method(
     mv: &MethodView<'_>,
     code: &CodeView<'_>,
     origin: &str,
-    classes: &[ClassView<'_>],
+    classes: &[&ClassView<'_>],
     class_index: &HashMap<&str, usize>,
     subclasses: &HashMap<&str, Vec<usize>>,
     prop_meta: &[ClassPropertyMeta],
@@ -1122,345 +2040,36 @@ fn analyze_method(
     let Ok(insts) = code.decode_instructions() else {
         return;
     };
-
-    let exception_handlers: HashSet<u32> = code
-        .exception_table
-        .iter()
-        .map(|h| u32::from(h.handler_pc))
-        .collect();
-
-    let (param_slots, arg_offsets, _) = parse_method_descriptor(mv.descriptor.as_ref());
-    let is_static = (mv.access_flags & ACC_STATIC) != 0;
-    let local_base = usize::from(!is_static);
-
-    let mut locals: Vec<StackVal> = vec![StackVal::Other; local_base + param_slots];
-    for (arg_idx, &offset) in arg_offsets.iter().enumerate() {
-        if arg_idx < 64 && (state.tracked_param_mask & (1u64 << arg_idx)) != 0 {
-            set_local(&mut locals, local_base + offset, StackVal::TrackedInputFile, 1);
-        }
+    if insts.is_empty() {
+        return;
     }
 
-    let mut stack: Vec<StackVal> = Vec::new();
-    let mut branch_states: HashMap<u32, (Vec<StackVal>, Vec<StackVal>)> = HashMap::new();
-    let mut prev_fell_through = true;
+    let mut bci_to_idx: HashMap<u32, usize> = HashMap::with_capacity(insts.len());
+    for (idx, inst) in insts.iter().enumerate() {
+        bci_to_idx.insert(inst.bci, idx);
+    }
 
-    for inst in &insts {
-        if !prev_fell_through {
-            if let Some((saved_stack, saved_locals)) = branch_states.get(&inst.bci) {
-                stack = saved_stack.clone();
-                locals = saved_locals.clone();
-            } else {
-                stack.clear();
-                if exception_handlers.contains(&inst.bci) {
-                    stack.push(StackVal::Other);
-                }
-            }
-        } else if let Some((saved_stack, saved_locals)) = branch_states.get(&inst.bci) {
-            let min_s = stack.len().min(saved_stack.len());
-            for i in 0..min_s {
-                stack[i] = merge_stack_val(&stack[i], &saved_stack[i]);
-            }
-            stack.truncate(min_s);
-            let max_l = locals.len().max(saved_locals.len());
-            locals.resize(max_l, StackVal::Other);
-            for (i, slot) in locals.iter_mut().enumerate() {
-                if let Some(rhs) = saved_locals.get(i) {
-                    *slot = merge_stack_val(slot, rhs);
-                }
-            }
-        } else if exception_handlers.contains(&inst.bci) && stack.is_empty() {
-            stack.push(StackVal::Other);
+    let mut leaders: BTreeSet<usize> = BTreeSet::new();
+    leaders.insert(0);
+    for h in &code.exception_table {
+        if let Some(&idx) = bci_to_idx.get(&u32::from(h.handler_pc)) {
+            leaders.insert(idx);
         }
-
-        prev_fell_through = true;
-        let op = inst.opcode;
-
-        match op {
-            0x00 => {} // NOP
-            0x01..=0x08 | 0x0B..=0x0D | 0x10 | 0x11 => {
-                push_slots(&mut stack, StackVal::Other, 1)
-            }
-            0x09 | 0x0A | 0x0E | 0x0F => push_slots(&mut stack, StackVal::Other, 2),
-            0x12 | 0x13 => {
-                // LDC / LDC_W
-                let cp_idx = match inst.operand {
-                    Operand::CpIndex(idx) => Some(idx),
-                    Operand::UByte(idx) => Some(u16::from(idx)),
-                    _ => None,
-                };
-                let mut pushed = StackVal::Other;
-                if let Some(idx) = cp_idx {
-                    if let Some(slot) = cv.cp.slot(idx) {
-                        if slot.tag == 7 {
-                            if let Ok(cls_name) = cv.cp.class_name(idx) {
-                                pushed = StackVal::ClassLiteral(cls_name.into_owned());
-                            }
-                        }
+    }
+    for (idx, inst) in insts.iter().enumerate() {
+        match inst.opcode {
+            0x99..=0xA8 | 0xC6..=0xC9 => {
+                if let Operand::Branch(off) = inst.operand {
+                    let target = (i64::from(inst.bci) + i64::from(off)).max(0) as u32;
+                    if let Some(&t_idx) = bci_to_idx.get(&target) {
+                        leaders.insert(t_idx);
                     }
                 }
-                push_slots(&mut stack, pushed, 1);
-            }
-            0x14 => push_slots(&mut stack, StackVal::Other, 2), // LDC2_W
-            0x15 | 0x17 | 0x19 => {
-                let idx = match inst.operand {
-                    Operand::Local(idx) => usize::from(idx),
-                    Operand::UByte(idx) => usize::from(idx),
-                    _ => 0,
-                };
-                let val = get_local(&locals, idx);
-                push_slots(&mut stack, val, 1);
-            }
-            0x16 | 0x18 => {
-                let idx = match inst.operand {
-                    Operand::Local(idx) => usize::from(idx),
-                    Operand::UByte(idx) => usize::from(idx),
-                    _ => 0,
-                };
-                let val = get_local(&locals, idx);
-                push_slots(&mut stack, val, 2);
-            }
-            0x1A..=0x1D => {
-                let val = get_local(&locals, usize::from(op - 0x1A));
-                push_slots(&mut stack, val, 1);
-            }
-            0x1E..=0x21 => {
-                let val = get_local(&locals, usize::from(op - 0x1E));
-                push_slots(&mut stack, val, 2);
-            }
-            0x22..=0x25 => {
-                let val = get_local(&locals, usize::from(op - 0x22));
-                push_slots(&mut stack, val, 1);
-            }
-            0x26..=0x29 => {
-                let val = get_local(&locals, usize::from(op - 0x26));
-                push_slots(&mut stack, val, 2);
-            }
-            0x2A..=0x2D => {
-                let val = get_local(&locals, usize::from(op - 0x2A));
-                push_slots(&mut stack, val, 1);
-            }
-            0x2E | 0x30 | 0x32..=0x35 => {
-                pop_slots(&mut stack, 2);
-                push_slots(&mut stack, StackVal::Other, 1);
-            }
-            0x2F | 0x31 => {
-                pop_slots(&mut stack, 2);
-                push_slots(&mut stack, StackVal::Other, 2);
-            }
-            0x36 | 0x38 | 0x3A => {
-                let idx = match inst.operand {
-                    Operand::Local(idx) => usize::from(idx),
-                    Operand::UByte(idx) => usize::from(idx),
-                    _ => 0,
-                };
-                let popped = pop_slots(&mut stack, 1);
-                let val = popped.into_iter().next().unwrap_or(StackVal::Other);
-                set_local(&mut locals, idx, val, 1);
-            }
-            0x37 | 0x39 => {
-                let idx = match inst.operand {
-                    Operand::Local(idx) => usize::from(idx),
-                    Operand::UByte(idx) => usize::from(idx),
-                    _ => 0,
-                };
-                pop_slots(&mut stack, 2);
-                set_local(&mut locals, idx, StackVal::Other, 2);
-            }
-            0x3B..=0x3E => {
-                let popped = pop_slots(&mut stack, 1);
-                let val = popped.into_iter().next().unwrap_or(StackVal::Other);
-                set_local(&mut locals, usize::from(op - 0x3B), val, 1);
-            }
-            0x3F..=0x42 => {
-                pop_slots(&mut stack, 2);
-                set_local(&mut locals, usize::from(op - 0x3F), StackVal::Other, 2);
-            }
-            0x43..=0x46 => {
-                let popped = pop_slots(&mut stack, 1);
-                let val = popped.into_iter().next().unwrap_or(StackVal::Other);
-                set_local(&mut locals, usize::from(op - 0x43), val, 1);
-            }
-            0x47..=0x4A => {
-                pop_slots(&mut stack, 2);
-                set_local(&mut locals, usize::from(op - 0x47), StackVal::Other, 2);
-            }
-            0x4B..=0x4E => {
-                let popped = pop_slots(&mut stack, 1);
-                let val = popped.into_iter().next().unwrap_or(StackVal::Other);
-                set_local(&mut locals, usize::from(op - 0x4B), val, 1);
-            }
-            0x4F | 0x51 | 0x53..=0x56 => {
-                pop_slots(&mut stack, 3);
-            }
-            0x50 | 0x52 => {
-                pop_slots(&mut stack, 4);
-            }
-            0x57 => {
-                pop_slots(&mut stack, 1);
-            }
-            0x58 => {
-                pop_slots(&mut stack, 2);
-            }
-            0x59 => {
-                // DUP
-                let top = stack.last().cloned().unwrap_or(StackVal::Other);
-                stack.push(top);
-            }
-            0x5A => {
-                // DUP_X1
-                if stack.len() >= 2 {
-                    let top = stack.last().cloned().unwrap();
-                    let idx = stack.len() - 2;
-                    stack.insert(idx, top);
+                if idx + 1 < insts.len() {
+                    leaders.insert(idx + 1);
                 }
-            }
-            0x5B => {
-                // DUP_X2
-                if stack.len() >= 3 {
-                    let top = stack.last().cloned().unwrap();
-                    let idx = stack.len() - 3;
-                    stack.insert(idx, top);
-                }
-            }
-            0x5C => {
-                // DUP2
-                if stack.len() >= 2 {
-                    let a = stack[stack.len() - 2].clone();
-                    let b = stack[stack.len() - 1].clone();
-                    stack.push(a);
-                    stack.push(b);
-                } else if let Some(top) = stack.last().cloned() {
-                    stack.push(top);
-                }
-            }
-            0x5D => {
-                // DUP2_X1
-                if stack.len() >= 3 {
-                    let popped = pop_slots(&mut stack, 3);
-                    let v3 = popped[0].clone();
-                    let v2 = popped[1].clone();
-                    let v1 = popped[2].clone();
-                    stack.push(v2.clone());
-                    stack.push(v1.clone());
-                    stack.push(v3);
-                    stack.push(v2);
-                    stack.push(v1);
-                }
-            }
-            0x5E => {
-                // DUP2_X2
-                if stack.len() >= 4 {
-                    let popped = pop_slots(&mut stack, 4);
-                    let v4 = popped[0].clone();
-                    let v3 = popped[1].clone();
-                    let v2 = popped[2].clone();
-                    let v1 = popped[3].clone();
-                    stack.push(v2.clone());
-                    stack.push(v1.clone());
-                    stack.push(v4);
-                    stack.push(v3);
-                    stack.push(v2);
-                    stack.push(v1);
-                }
-            }
-            0x5F => {
-                // SWAP
-                if stack.len() >= 2 {
-                    let len = stack.len();
-                    stack.swap(len - 1, len - 2);
-                }
-            }
-            0x74 | 0x76 => {
-                // ineg, fneg
-                pop_slots(&mut stack, 1);
-                push_slots(&mut stack, StackVal::Other, 1);
-            }
-            0x75 | 0x77 => {
-                // lneg, dneg
-                pop_slots(&mut stack, 2);
-                push_slots(&mut stack, StackVal::Other, 2);
-            }
-            0x78 | 0x7A | 0x7C => {
-                // ishl, ishr, iushr
-                pop_slots(&mut stack, 2);
-                push_slots(&mut stack, StackVal::Other, 1);
-            }
-            0x79 | 0x7B | 0x7D => {
-                // lshl, lshr, lushr
-                pop_slots(&mut stack, 3);
-                push_slots(&mut stack, StackVal::Other, 2);
-            }
-            op @ (0x60..=0x73 | 0x7E..=0x83) if matches!(op & 3, 1 | 3) => {
-                // ladd, dadd, lsub, dsub, lmul, dmul, ldiv, ddiv, lrem, drem, land, lor, lxor
-                pop_slots(&mut stack, 4);
-                push_slots(&mut stack, StackVal::Other, 2);
-            }
-            0x60..=0x73 | 0x7E..=0x83 => {
-                // iadd, fadd, isub, fsub, imul, fmul, idiv, fdiv, irem, frem, iand, ior, ixor
-                pop_slots(&mut stack, 2);
-                push_slots(&mut stack, StackVal::Other, 1);
-            }
-            0x84 => {} // IINC
-            0x85..=0x93 => {
-                let pop_w = if matches!(op, 0x88 | 0x89 | 0x8A | 0x8E | 0x8F | 0x90) {
-                    2
-                } else {
-                    1
-                };
-                let push_w = if matches!(op, 0x85 | 0x87 | 0x8A | 0x8C | 0x8D | 0x8F) {
-                    2
-                } else {
-                    1
-                };
-                pop_slots(&mut stack, pop_w);
-                push_slots(&mut stack, StackVal::Other, push_w);
-            }
-            0x94 | 0x97 | 0x98 => {
-                pop_slots(&mut stack, 4);
-                push_slots(&mut stack, StackVal::Other, 1);
-            }
-            0x95 | 0x96 => {
-                pop_slots(&mut stack, 2);
-                push_slots(&mut stack, StackVal::Other, 1);
-            }
-            0x99..=0x9E | 0xC6 | 0xC7 => {
-                pop_slots(&mut stack, 1);
-                if let Operand::Branch(off) = inst.operand {
-                    let target = (i64::from(inst.bci) + i64::from(off)).max(0) as u32;
-                    record_branch_state(&mut branch_states, target, &stack, &locals);
-                }
-            }
-            0x9F..=0xA6 => {
-                pop_slots(&mut stack, 2);
-                if let Operand::Branch(off) = inst.operand {
-                    let target = (i64::from(inst.bci) + i64::from(off)).max(0) as u32;
-                    record_branch_state(&mut branch_states, target, &stack, &locals);
-                }
-            }
-            0xA7 | 0xC8 => {
-                // GOTO / GOTO_W
-                if let Operand::Branch(off) = inst.operand {
-                    let target = (i64::from(inst.bci) + i64::from(off)).max(0) as u32;
-                    record_branch_state(&mut branch_states, target, &stack, &locals);
-                }
-                prev_fell_through = false;
-            }
-            0xA8 | 0xC9 => {
-                // JSR / JSR_W
-                if let Operand::Branch(off) = inst.operand {
-                    push_slots(&mut stack, StackVal::Other, 1);
-                    let target = (i64::from(inst.bci) + i64::from(off)).max(0) as u32;
-                    record_branch_state(&mut branch_states, target, &stack, &locals);
-                    pop_slots(&mut stack, 1);
-                }
-            }
-            0xA9 => {
-                // RET
-                prev_fell_through = false;
             }
             0xAA => {
-                // TABLESWITCH
-                pop_slots(&mut stack, 1);
                 if let Operand::TableSwitch {
                     default_offset,
                     offsets,
@@ -1468,285 +2077,965 @@ fn analyze_method(
                 } = &inst.operand
                 {
                     let target = (i64::from(inst.bci) + i64::from(*default_offset)).max(0) as u32;
-                    record_branch_state(&mut branch_states, target, &stack, &locals);
+                    if let Some(&t_idx) = bci_to_idx.get(&target) {
+                        leaders.insert(t_idx);
+                    }
                     for off in offsets {
                         let t = (i64::from(inst.bci) + i64::from(*off)).max(0) as u32;
-                        record_branch_state(&mut branch_states, t, &stack, &locals);
+                        if let Some(&t_idx) = bci_to_idx.get(&t) {
+                            leaders.insert(t_idx);
+                        }
                     }
                 }
-                prev_fell_through = false;
+                if idx + 1 < insts.len() {
+                    leaders.insert(idx + 1);
+                }
             }
             0xAB => {
-                // LOOKUPSWITCH
-                pop_slots(&mut stack, 1);
                 if let Operand::LookupSwitch {
                     default_offset,
                     pairs,
                 } = &inst.operand
                 {
                     let target = (i64::from(inst.bci) + i64::from(*default_offset)).max(0) as u32;
-                    record_branch_state(&mut branch_states, target, &stack, &locals);
+                    if let Some(&t_idx) = bci_to_idx.get(&target) {
+                        leaders.insert(t_idx);
+                    }
                     for (_, off) in pairs {
                         let t = (i64::from(inst.bci) + i64::from(*off)).max(0) as u32;
-                        record_branch_state(&mut branch_states, t, &stack, &locals);
+                        if let Some(&t_idx) = bci_to_idx.get(&t) {
+                            leaders.insert(t_idx);
+                        }
                     }
                 }
-                prev_fell_through = false;
+                if idx + 1 < insts.len() {
+                    leaders.insert(idx + 1);
+                }
             }
-            0xAC..=0xB1 => {
-                // *RETURN
-                prev_fell_through = false;
+            0xA9 | 0xAC..=0xB1 | 0xBF => {
+                if idx + 1 < insts.len() {
+                    leaders.insert(idx + 1);
+                }
             }
-            0xB2 => {
-                // GETSTATIC
-                let slots = if let Operand::CpIndex(idx) = inst.operand {
-                    if let Ok(mref) = cv.cp.member_ref(idx) {
-                        field_descriptor_slots(mref.descriptor.as_ref())
-                    } else {
-                        1
-                    }
-                } else {
-                    1
-                };
-                push_slots(&mut stack, StackVal::Other, slots);
-            }
-            0xB3 => {
-                // PUTSTATIC
-                let slots = if let Operand::CpIndex(idx) = inst.operand {
-                    if let Ok(mref) = cv.cp.member_ref(idx) {
-                        field_descriptor_slots(mref.descriptor.as_ref())
-                    } else {
-                        1
-                    }
-                } else {
-                    1
-                };
-                pop_slots(&mut stack, slots);
-            }
-            0xB4 => {
-                // GETFIELD
-                pop_slots(&mut stack, 1);
-                let mut pushed = StackVal::Other;
-                let mut slots = 1usize;
+            _ => {}
+        }
+    }
 
-                if let Operand::CpIndex(idx) = inst.operand {
-                    if let Ok(mref) = cv.cp.member_ref(idx) {
-                        let owner = mref.owner.as_ref();
-                        let field_name = mref.name.as_ref();
-                        slots = field_descriptor_slots(mref.descriptor.as_ref());
+    let leader_vec: Vec<usize> = leaders.into_iter().collect();
+    let mut blocks: Vec<(usize, usize)> = Vec::with_capacity(leader_vec.len());
+    let mut bci_to_bb: HashMap<u32, usize> = HashMap::with_capacity(leader_vec.len());
+    for (bb_idx, &start) in leader_vec.iter().enumerate() {
+        let end = leader_vec.get(bb_idx + 1).copied().unwrap_or(insts.len());
+        blocks.push((start, end));
+        bci_to_bb.insert(insts[start].bci, bb_idx);
+    }
 
-                        if is_input_file_field(owner, field_name, class_index, classes, prop_meta) {
-                            pushed = StackVal::TrackedInputFile;
+    let (param_slots, arg_offsets, _) = parse_method_descriptor(mv.descriptor.as_ref());
+    let is_static = (mv.access_flags & ACC_STATIC) != 0;
+    let local_base = usize::from(!is_static);
+
+    let init_locals_len = (local_base + param_slots).max(usize::from(code.max_locals));
+    let mut init_locals: Vec<StackVal> = vec![StackVal::Other; init_locals_len];
+    for (arg_idx, &offset) in arg_offsets.iter().enumerate() {
+        if arg_idx < 64 && (state.tracked_param_mask & (1u64 << arg_idx)) != 0 {
+            set_local(&mut init_locals, local_base + offset, StackVal::TrackedInputFile, 1);
+        }
+    }
+
+    let mut block_in: Vec<Option<(Vec<StackVal>, Vec<StackVal>)>> = vec![None; blocks.len()];
+    let mut visit_counts: Vec<usize> = vec![0; blocks.len()];
+    let mut worklist: VecDeque<usize> = VecDeque::new();
+    block_in[0] = Some((Vec::new(), init_locals));
+    worklist.push_back(0);
+
+    let mut seen_findings: HashSet<(u32, GradleStaticFindingKind)> = HashSet::new();
+    let mut enqueued_callees: HashSet<VisitState> = HashSet::new();
+    let mut deferred_lambdas: HashMap<u32, DeferredLambda> = HashMap::new();
+
+    let push_finding = |seen: &mut HashSet<(u32, GradleStaticFindingKind)>,
+                        out: &mut Vec<GradleStaticFinding>,
+                        finding: GradleStaticFinding| {
+        if seen.insert((finding.bci, finding.kind)) {
+            out.push(finding);
+        }
+    };
+    let push_callee = |enqueued: &mut HashSet<VisitState>,
+                       out_queue: &mut VecDeque<VisitState>,
+                       vs: VisitState| {
+        if enqueued.insert(vs.clone()) {
+            out_queue.push_back(vs);
+        }
+    };
+
+    while let Some(bb_idx) = worklist.pop_front() {
+        if visit_counts[bb_idx] >= MAX_BLOCK_VISITS {
+            continue;
+        }
+        visit_counts[bb_idx] += 1;
+        let Some((in_stack, in_locals)) = block_in[bb_idx].as_ref() else {
+            continue;
+        };
+        let mut stack = in_stack.clone();
+        let mut locals = in_locals.clone();
+        let (start_idx, end_idx) = blocks[bb_idx];
+        let mut block_falls_through = true;
+
+        propagate_exception_edges(
+            insts[start_idx].bci,
+            &code.exception_table,
+            &bci_to_bb,
+            &mut block_in,
+            &visit_counts,
+            &mut worklist,
+            &locals,
+        );
+
+        for inst in &insts[start_idx..end_idx] {
+            let op = inst.opcode;
+
+            match op {
+                0x00 => {} // NOP
+                0x01..=0x08 | 0x0B..=0x0D | 0x10 | 0x11 => {
+                    push_slots(&mut stack, StackVal::Other, 1)
+                }
+                0x09 | 0x0A | 0x0E | 0x0F => push_slots(&mut stack, StackVal::Other, 2),
+                0x12 | 0x13 => {
+                    // LDC / LDC_W
+                    let cp_idx = match inst.operand {
+                        Operand::CpIndex(idx) => Some(idx),
+                        Operand::UByte(idx) => Some(u16::from(idx)),
+                        _ => None,
+                    };
+                    let mut pushed = StackVal::Other;
+                    if let Some(idx) = cp_idx {
+                        if let Some(slot) = cv.cp.slot(idx) {
+                            if slot.tag == 7 {
+                                if let Ok(cls_name) = cv.cp.class_name(idx) {
+                                    pushed = StackVal::ClassLiteral(cls_name.into_owned());
+                                }
+                            }
                         }
+                    }
+                    push_slots(&mut stack, pushed, 1);
+                }
+                0x14 => push_slots(&mut stack, StackVal::Other, 2), // LDC2_W
+                0x15 | 0x17 | 0x19 => {
+                    let idx = match inst.operand {
+                        Operand::Local(idx) => usize::from(idx),
+                        Operand::UByte(idx) => usize::from(idx),
+                        _ => 0,
+                    };
+                    let val = get_local(&locals, idx);
+                    push_slots(&mut stack, val, 1);
+                }
+                0x16 | 0x18 => {
+                    let idx = match inst.operand {
+                        Operand::Local(idx) => usize::from(idx),
+                        Operand::UByte(idx) => usize::from(idx),
+                        _ => 0,
+                    };
+                    let val = get_local(&locals, idx);
+                    push_slots(&mut stack, val, 2);
+                }
+                0x1A..=0x1D => {
+                    let val = get_local(&locals, usize::from(op - 0x1A));
+                    push_slots(&mut stack, val, 1);
+                }
+                0x1E..=0x21 => {
+                    let val = get_local(&locals, usize::from(op - 0x1E));
+                    push_slots(&mut stack, val, 2);
+                }
+                0x22..=0x25 => {
+                    let val = get_local(&locals, usize::from(op - 0x22));
+                    push_slots(&mut stack, val, 1);
+                }
+                0x26..=0x29 => {
+                    let val = get_local(&locals, usize::from(op - 0x26));
+                    push_slots(&mut stack, val, 2);
+                }
+                0x2A..=0x2D => {
+                    let val = get_local(&locals, usize::from(op - 0x2A));
+                    push_slots(&mut stack, val, 1);
+                }
+                0x32 => {
+                    // AALOAD
+                    let popped = pop_slots(&mut stack, 2);
+                    let pushed = match popped.first() {
+                        Some(StackVal::TrackedInputFile) => StackVal::TrackedInputFile,
+                        Some(StackVal::TrackedOutputFile) => StackVal::TrackedOutputFile,
+                        _ => StackVal::Other,
+                    };
+                    push_slots(&mut stack, pushed, 1);
+                }
+                0x2E | 0x30 | 0x33..=0x35 => {
+                    pop_slots(&mut stack, 2);
+                    push_slots(&mut stack, StackVal::Other, 1);
+                }
+                0x2F | 0x31 => {
+                    pop_slots(&mut stack, 2);
+                    push_slots(&mut stack, StackVal::Other, 2);
+                }
+                0x36 | 0x38 | 0x3A => {
+                    let idx = match inst.operand {
+                        Operand::Local(idx) => usize::from(idx),
+                        Operand::UByte(idx) => usize::from(idx),
+                        _ => 0,
+                    };
+                    let popped = pop_slots(&mut stack, 1);
+                    let val = popped.into_iter().next().unwrap_or(StackVal::Other);
+                    set_local(&mut locals, idx, val, 1);
+                    propagate_exception_edges(
+                        inst.bci,
+                        &code.exception_table,
+                        &bci_to_bb,
+                        &mut block_in,
+                        &visit_counts,
+                        &mut worklist,
+                        &locals,
+                    );
+                }
+                0x37 | 0x39 => {
+                    let idx = match inst.operand {
+                        Operand::Local(idx) => usize::from(idx),
+                        Operand::UByte(idx) => usize::from(idx),
+                        _ => 0,
+                    };
+                    pop_slots(&mut stack, 2);
+                    set_local(&mut locals, idx, StackVal::Other, 2);
+                }
+                0x3B..=0x3E => {
+                    let popped = pop_slots(&mut stack, 1);
+                    let val = popped.into_iter().next().unwrap_or(StackVal::Other);
+                    set_local(&mut locals, usize::from(op - 0x3B), val, 1);
+                }
+                0x3F..=0x42 => {
+                    pop_slots(&mut stack, 2);
+                    set_local(&mut locals, usize::from(op - 0x3F), StackVal::Other, 2);
+                }
+                0x43..=0x46 => {
+                    let popped = pop_slots(&mut stack, 1);
+                    let val = popped.into_iter().next().unwrap_or(StackVal::Other);
+                    set_local(&mut locals, usize::from(op - 0x43), val, 1);
+                }
+                0x47..=0x4A => {
+                    pop_slots(&mut stack, 2);
+                    set_local(&mut locals, usize::from(op - 0x47), StackVal::Other, 2);
+                }
+                0x4B..=0x4E => {
+                    let popped = pop_slots(&mut stack, 1);
+                    let val = popped.into_iter().next().unwrap_or(StackVal::Other);
+                    set_local(&mut locals, usize::from(op - 0x4B), val, 1);
+                    propagate_exception_edges(
+                        inst.bci,
+                        &code.exception_table,
+                        &bci_to_bb,
+                        &mut block_in,
+                        &visit_counts,
+                        &mut worklist,
+                        &locals,
+                    );
+                }
+                0x4F | 0x51 | 0x53..=0x56 => {
+                    pop_slots(&mut stack, 3);
+                }
+                0x50 | 0x52 => {
+                    pop_slots(&mut stack, 4);
+                }
+                0x57 => {
+                    pop_slots(&mut stack, 1);
+                }
+                0x58 => {
+                    pop_slots(&mut stack, 2);
+                }
+                0x59 => {
+                    // DUP
+                    let top = stack.last().cloned().unwrap_or(StackVal::Other);
+                    stack.push(top);
+                }
+                0x5A => {
+                    // DUP_X1
+                    if stack.len() >= 2 {
+                        let top = stack.last().cloned().unwrap();
+                        let idx = stack.len() - 2;
+                        stack.insert(idx, top);
+                    }
+                }
+                0x5B => {
+                    // DUP_X2
+                    if stack.len() >= 3 {
+                        let top = stack.last().cloned().unwrap();
+                        let idx = stack.len() - 3;
+                        stack.insert(idx, top);
+                    }
+                }
+                0x5C => {
+                    // DUP2
+                    if stack.len() >= 2 {
+                        let a = stack[stack.len() - 2].clone();
+                        let b = stack[stack.len() - 1].clone();
+                        stack.push(a);
+                        stack.push(b);
+                    } else if let Some(top) = stack.last().cloned() {
+                        stack.push(top);
+                    }
+                }
+                0x5D => {
+                    // DUP2_X1
+                    if stack.len() >= 3 {
+                        let popped = pop_slots(&mut stack, 3);
+                        let v3 = popped[0].clone();
+                        let v2 = popped[1].clone();
+                        let v1 = popped[2].clone();
+                        stack.push(v2.clone());
+                        stack.push(v1.clone());
+                        stack.push(v3);
+                        stack.push(v2);
+                        stack.push(v1);
+                    }
+                }
+                0x5E => {
+                    // DUP2_X2
+                    if stack.len() >= 4 {
+                        let popped = pop_slots(&mut stack, 4);
+                        let v4 = popped[0].clone();
+                        let v3 = popped[1].clone();
+                        let v2 = popped[2].clone();
+                        let v1 = popped[3].clone();
+                        stack.push(v2.clone());
+                        stack.push(v1.clone());
+                        stack.push(v4);
+                        stack.push(v3);
+                        stack.push(v2);
+                        stack.push(v1);
+                    }
+                }
+                0x5F => {
+                    // SWAP
+                    if stack.len() >= 2 {
+                        let len = stack.len();
+                        stack.swap(len - 1, len - 2);
+                    }
+                }
+                0x74 | 0x76 => {
+                    // ineg, fneg
+                    pop_slots(&mut stack, 1);
+                    push_slots(&mut stack, StackVal::Other, 1);
+                }
+                0x75 | 0x77 => {
+                    // lneg, dneg
+                    pop_slots(&mut stack, 2);
+                    push_slots(&mut stack, StackVal::Other, 2);
+                }
+                0x78 | 0x7A | 0x7C => {
+                    // ishl, ishr, iushr
+                    pop_slots(&mut stack, 2);
+                    push_slots(&mut stack, StackVal::Other, 1);
+                }
+                0x79 | 0x7B | 0x7D => {
+                    // lshl, lshr, lushr
+                    pop_slots(&mut stack, 3);
+                    push_slots(&mut stack, StackVal::Other, 2);
+                }
+                op @ (0x60..=0x73 | 0x7E..=0x83) if matches!(op & 3, 1 | 3) => {
+                    // ladd, dadd, lsub, dsub, lmul, dmul, ldiv, ddiv, lrem, drem, land, lor, lxor
+                    pop_slots(&mut stack, 4);
+                    push_slots(&mut stack, StackVal::Other, 2);
+                }
+                0x60..=0x73 | 0x7E..=0x83 => {
+                    // iadd, fadd, isub, fsub, imul, fmul, idiv, fdiv, irem, frem, iand, ior, ixor
+                    pop_slots(&mut stack, 2);
+                    push_slots(&mut stack, StackVal::Other, 1);
+                }
+                0x84 => {} // IINC
+                0x85..=0x93 => {
+                    let pop_w = if matches!(op, 0x88 | 0x89 | 0x8A | 0x8E | 0x8F | 0x90) {
+                        2
+                    } else {
+                        1
+                    };
+                    let push_w = if matches!(op, 0x85 | 0x87 | 0x8A | 0x8C | 0x8D | 0x8F) {
+                        2
+                    } else {
+                        1
+                    };
+                    pop_slots(&mut stack, pop_w);
+                    push_slots(&mut stack, StackVal::Other, push_w);
+                }
+                0x94 | 0x97 | 0x98 => {
+                    pop_slots(&mut stack, 4);
+                    push_slots(&mut stack, StackVal::Other, 1);
+                }
+                0x95 | 0x96 => {
+                    pop_slots(&mut stack, 2);
+                    push_slots(&mut stack, StackVal::Other, 1);
+                }
+                0x99..=0x9E | 0xC6 | 0xC7 => {
+                    pop_slots(&mut stack, 1);
+                    if let Operand::Branch(off) = inst.operand {
+                        let target = (i64::from(inst.bci) + i64::from(off)).max(0) as u32;
+                        if let Some(&target_bb) = bci_to_bb.get(&target) {
+                            join_block_state(
+                                &mut block_in,
+                                &visit_counts,
+                                &mut worklist,
+                                target_bb,
+                                &stack,
+                                &locals,
+                            );
+                        }
+                    }
+                }
+                0x9F..=0xA6 => {
+                    pop_slots(&mut stack, 2);
+                    if let Operand::Branch(off) = inst.operand {
+                        let target = (i64::from(inst.bci) + i64::from(off)).max(0) as u32;
+                        if let Some(&target_bb) = bci_to_bb.get(&target) {
+                            join_block_state(
+                                &mut block_in,
+                                &visit_counts,
+                                &mut worklist,
+                                target_bb,
+                                &stack,
+                                &locals,
+                            );
+                        }
+                    }
+                }
+                0xA7 | 0xC8 => {
+                    // GOTO / GOTO_W
+                    if let Operand::Branch(off) = inst.operand {
+                        let target = (i64::from(inst.bci) + i64::from(off)).max(0) as u32;
+                        if let Some(&target_bb) = bci_to_bb.get(&target) {
+                            join_block_state(
+                                &mut block_in,
+                                &visit_counts,
+                                &mut worklist,
+                                target_bb,
+                                &stack,
+                                &locals,
+                            );
+                        }
+                    }
+                    block_falls_through = false;
+                }
+                0xA8 | 0xC9 => {
+                    // JSR / JSR_W
+                    if let Operand::Branch(off) = inst.operand {
+                        push_slots(&mut stack, StackVal::Other, 1);
+                        let target = (i64::from(inst.bci) + i64::from(off)).max(0) as u32;
+                        if let Some(&target_bb) = bci_to_bb.get(&target) {
+                            join_block_state(
+                                &mut block_in,
+                                &visit_counts,
+                                &mut worklist,
+                                target_bb,
+                                &stack,
+                                &locals,
+                            );
+                        }
+                        pop_slots(&mut stack, 1);
+                    }
+                }
+                0xA9 => {
+                    // RET
+                    block_falls_through = false;
+                }
+                0xAA => {
+                    // TABLESWITCH
+                    pop_slots(&mut stack, 1);
+                    if let Operand::TableSwitch {
+                        default_offset,
+                        offsets,
+                        ..
+                    } = &inst.operand
+                    {
+                        let target =
+                            (i64::from(inst.bci) + i64::from(*default_offset)).max(0) as u32;
+                        if let Some(&target_bb) = bci_to_bb.get(&target) {
+                            join_block_state(
+                                &mut block_in,
+                                &visit_counts,
+                                &mut worklist,
+                                target_bb,
+                                &stack,
+                                &locals,
+                            );
+                        }
+                        for off in offsets {
+                            let t = (i64::from(inst.bci) + i64::from(*off)).max(0) as u32;
+                            if let Some(&target_bb) = bci_to_bb.get(&t) {
+                                join_block_state(
+                                    &mut block_in,
+                                    &visit_counts,
+                                    &mut worklist,
+                                    target_bb,
+                                    &stack,
+                                    &locals,
+                                );
+                            }
+                        }
+                    }
+                    block_falls_through = false;
+                }
+                0xAB => {
+                    // LOOKUPSWITCH
+                    pop_slots(&mut stack, 1);
+                    if let Operand::LookupSwitch {
+                        default_offset,
+                        pairs,
+                    } = &inst.operand
+                    {
+                        let target =
+                            (i64::from(inst.bci) + i64::from(*default_offset)).max(0) as u32;
+                        if let Some(&target_bb) = bci_to_bb.get(&target) {
+                            join_block_state(
+                                &mut block_in,
+                                &visit_counts,
+                                &mut worklist,
+                                target_bb,
+                                &stack,
+                                &locals,
+                            );
+                        }
+                        for (_, off) in pairs {
+                            let t = (i64::from(inst.bci) + i64::from(*off)).max(0) as u32;
+                            if let Some(&target_bb) = bci_to_bb.get(&t) {
+                                join_block_state(
+                                    &mut block_in,
+                                    &visit_counts,
+                                    &mut worklist,
+                                    target_bb,
+                                    &stack,
+                                    &locals,
+                                );
+                            }
+                        }
+                    }
+                    block_falls_through = false;
+                }
+                0xAC..=0xB1 => {
+                    // *RETURN
+                    block_falls_through = false;
+                }
+                0xB2 => {
+                    // GETSTATIC
+                    let mut pushed = StackVal::Other;
+                    let mut slots = 1usize;
+                    if let Operand::CpIndex(idx) = inst.operand {
+                        if let Ok(mref) = cv.cp.member_ref(idx) {
+                            let desc = mref.descriptor.as_ref();
+                            slots = field_descriptor_slots(desc);
+                            if mref.name == "INSTANCE" {
+                                if let Some(cls) =
+                                    desc.strip_prefix('L').and_then(|s| s.strip_suffix(';'))
+                                {
+                                    pushed = StackVal::ClassInstance(cls.to_string());
+                                } else {
+                                    pushed = StackVal::ClassInstance(mref.owner.into_owned());
+                                }
+                            }
+                        }
+                    }
+                    push_slots(&mut stack, pushed, slots);
+                }
+                0xB3 => {
+                    // PUTSTATIC
+                    let slots = if let Operand::CpIndex(idx) = inst.operand {
+                        if let Ok(mref) = cv.cp.member_ref(idx) {
+                            field_descriptor_slots(mref.descriptor.as_ref())
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    };
+                    pop_slots(&mut stack, slots);
+                }
+                0xB4 => {
+                    // GETFIELD
+                    pop_slots(&mut stack, 1);
+                    let mut pushed = StackVal::Other;
+                    let mut slots = 1usize;
 
-                        if state.from_task_action {
-                            if let Some(internal_prop) = find_internal_property_for_field(
+                    if let Operand::CpIndex(idx) = inst.operand {
+                        if let Ok(mref) = cv.cp.member_ref(idx) {
+                            let owner = mref.owner.as_ref();
+                            let field_name = mref.name.as_ref();
+                            slots = field_descriptor_slots(mref.descriptor.as_ref());
+
+                            if is_input_file_field(owner, field_name, class_index, classes, prop_meta)
+                            {
+                                pushed = StackVal::TrackedInputFile;
+                            } else if is_output_file_field(
                                 owner,
                                 field_name,
                                 class_index,
                                 classes,
                                 prop_meta,
                             ) {
-                                // Avoid double-reporting GETFIELD inside the property's own trivial getter.
-                                let in_own_getter = cv.this_class.as_ref() == owner
-                                    && normalize_property_from_method(mv.name.as_ref())
-                                        .is_some_and(|(p, _)| p == internal_prop);
-                                if !in_own_getter {
-                                    findings.push(GradleStaticFinding {
-                                        kind: GradleStaticFindingKind::InternalPropertyReadInTaskAction,
-                                        severity: "high".to_string(),
-                                        class_name: cv.this_class.replace('/', "."),
-                                        method_name: mv.name.to_string(),
-                                        source_file: cv
-                                            .source_file
-                                            .as_ref()
-                                            .map(|s| s.to_string()),
-                                        line: code.line_for_bci(inst.bci),
-                                        bci: inst.bci,
-                                        target_api_or_property: internal_prop.clone(),
-                                        task_entry_point: entry.label.clone(),
-                                        origin: origin.to_string(),
-                                        description: format!(
-                                            "@Internal property '{}' is read inside @TaskAction execution, which hides input changes from Gradle up-to-date checks and build cache.",
-                                            internal_prop
-                                        ),
-                                        remediation: format!(
-                                            "Annotate '{}' with @Input, @InputFile, @InputDirectory, or another appropriate Gradle input annotation.",
-                                            internal_prop
-                                        ),
-                                    });
-                                }
+                                pushed = StackVal::TrackedOutputFile;
                             }
-                        }
-                    }
-                }
 
-                push_slots(&mut stack, pushed, slots);
-            }
-            0xB5 => {
-                // PUTFIELD
-                let slots = if let Operand::CpIndex(idx) = inst.operand {
-                    if let Ok(mref) = cv.cp.member_ref(idx) {
-                        field_descriptor_slots(mref.descriptor.as_ref())
-                    } else {
-                        1
-                    }
-                } else {
-                    1
-                };
-                pop_slots(&mut stack, slots + 1);
-            }
-            0xB6..=0xB9 => {
-                // INVOKEVIRTUAL, INVOKESPECIAL, INVOKESTATIC, INVOKEINTERFACE
-                let cp_idx = match inst.operand {
-                    Operand::CpIndex(idx) => Some(idx),
-                    Operand::InvokeInterface { cp_index, .. } => Some(cp_index),
-                    _ => None,
-                };
-
-                if let Some(idx) = cp_idx {
-                    if let Ok(mref) = cv.cp.member_ref(idx) {
-                        let owner = mref.owner.as_ref();
-                        let name = mref.name.as_ref();
-                        let desc = mref.descriptor.as_ref();
-                        let (param_slots, arg_offsets, ret_slots) = parse_method_descriptor(desc);
-                        let has_receiver = op != 0xB8;
-                        let popped = pop_slots(&mut stack, param_slots + usize::from(has_receiver));
-
-                        let receiver = if has_receiver {
-                            popped.first().cloned().unwrap_or(StackVal::Other)
-                        } else {
-                            StackVal::Other
-                        };
-                        let arg_slice = if has_receiver && !popped.is_empty() {
-                            &popped[1..]
-                        } else {
-                            &popped[..]
-                        };
-
-                        let first_arg_val = arg_offsets
-                            .first()
-                            .and_then(|&off| arg_slice.get(off))
-                            .cloned()
-                            .unwrap_or(StackVal::Other);
-                        let first_arg_tracked = first_arg_val == StackVal::TrackedInputFile;
-
-                        // Check WorkQueue.submit(MyWorkAction.class) bridge
-                        if owner == "org/gradle/workers/WorkQueue" && name == "submit" {
-                            let work_cls = match &first_arg_val {
-                                StackVal::ClassLiteral(cls) => Some(cls.clone()),
-                                _ => arg_slice.iter().find_map(|v| match v {
-                                    StackVal::ClassLiteral(cls) => Some(cls.clone()),
-                                    _ => None,
-                                }),
-                            };
-                            if let Some(target_cls) = work_cls {
-                                if let Some(&target_c_idx) = class_index.get(target_cls.as_str()) {
-                                    if let Some(exec_m_idx) =
-                                        classes[target_c_idx].methods.iter().position(|m| {
-                                            m.name == "execute"
-                                                && m.descriptor == "()V"
-                                                && m.code.is_some()
-                                        })
-                                    {
-                                        queue.push_back(VisitState {
-                                            class_idx: target_c_idx,
-                                            method_idx: exec_m_idx,
-                                            tracked_param_mask: 0,
-                                            from_task_action: state.from_task_action,
-                                        });
+                            if state.from_task_action {
+                                if let Some(internal_prop) = find_internal_property_for_field(
+                                    owner,
+                                    field_name,
+                                    class_index,
+                                    classes,
+                                    prop_meta,
+                                ) {
+                                    // Avoid double-reporting GETFIELD inside the property's own trivial getter.
+                                    let in_own_getter = cv.this_class.as_ref() == owner
+                                        && normalize_property_from_method(mv.name.as_ref())
+                                            .is_some_and(|(p, _)| p == internal_prop);
+                                    if !in_own_getter {
+                                        push_finding(
+                                            &mut seen_findings,
+                                            findings,
+                                            GradleStaticFinding {
+                                                kind: GradleStaticFindingKind::InternalPropertyReadInTaskAction,
+                                                severity: "high".to_string(),
+                                                class_name: cv.this_class.replace('/', "."),
+                                                method_name: mv.name.to_string(),
+                                                source_file: cv
+                                                    .source_file
+                                                    .as_ref()
+                                                    .map(|s| s.to_string()),
+                                                line: code.line_for_bci(inst.bci),
+                                                bci: inst.bci,
+                                                target_api_or_property: internal_prop.clone(),
+                                                task_entry_point: entry.label.clone(),
+                                                origin: origin.to_string(),
+                                                description: format!(
+                                                    "@Internal property '{}' is read inside @TaskAction execution, which hides input changes from Gradle up-to-date checks and build cache.",
+                                                    internal_prop
+                                                ),
+                                                remediation: format!(
+                                                    "Annotate '{}' with @Input, @InputFile, @InputDirectory, or another appropriate Gradle input annotation.",
+                                                    internal_prop
+                                                ),
+                                            },
+                                        );
                                     }
                                 }
                             }
                         }
+                    }
 
-                        // Check @Internal getter read inside @TaskAction (or bridged WorkAction)
-                        let mut skip_callee_into_internal_getter = false;
-                        if state.from_task_action && has_receiver {
-                            if let Some(internal_prop) = find_internal_property_for_getter(
+                    push_slots(&mut stack, pushed, slots);
+                }
+                0xB5 => {
+                    // PUTFIELD
+                    let slots = if let Operand::CpIndex(idx) = inst.operand {
+                        if let Ok(mref) = cv.cp.member_ref(idx) {
+                            field_descriptor_slots(mref.descriptor.as_ref())
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    };
+                    pop_slots(&mut stack, slots + 1);
+                }
+                0xB6..=0xB9 => {
+                    // INVOKEVIRTUAL, INVOKESPECIAL, INVOKESTATIC, INVOKEINTERFACE
+                    let cp_idx = match inst.operand {
+                        Operand::CpIndex(idx) => Some(idx),
+                        Operand::InvokeInterface { cp_index, .. } => Some(cp_index),
+                        _ => None,
+                    };
+
+                    if let Some(idx) = cp_idx {
+                        if let Ok(mref) = cv.cp.member_ref(idx) {
+                            let owner = mref.owner.as_ref();
+                            let name = mref.name.as_ref();
+                            let desc = mref.descriptor.as_ref();
+                            let (param_slots, arg_offsets, ret_slots) =
+                                parse_method_descriptor(desc);
+                            let has_receiver = op != 0xB8;
+                            let popped =
+                                pop_slots(&mut stack, param_slots + usize::from(has_receiver));
+
+                            let receiver = if has_receiver {
+                                popped.first().cloned().unwrap_or(StackVal::Other)
+                            } else {
+                                StackVal::Other
+                            };
+                            let arg_slice = if has_receiver && !popped.is_empty() {
+                                &popped[1..]
+                            } else {
+                                &popped[..]
+                            };
+
+                            let first_arg_val = arg_offsets
+                                .first()
+                                .and_then(|&off| arg_slice.get(off))
+                                .cloned()
+                                .unwrap_or(StackVal::Other);
+
+                            // Check WorkQueue.submit(MyWorkAction.class) bridge
+                            if owner == "org/gradle/workers/WorkQueue" && name == "submit" {
+                                let work_cls = match &first_arg_val {
+                                    StackVal::ClassLiteral(cls) => Some(cls.clone()),
+                                    _ => arg_slice.iter().find_map(|v| match v {
+                                        StackVal::ClassLiteral(cls) => Some(cls.clone()),
+                                        _ => None,
+                                    }),
+                                };
+                                if let Some(target_cls) = work_cls {
+                                    if let Some(&target_c_idx) = class_index.get(target_cls.as_str())
+                                    {
+                                        if let Some(exec_m_idx) =
+                                            classes[target_c_idx].methods.iter().position(|m| {
+                                                m.name == "execute"
+                                                    && m.descriptor == "()V"
+                                                    && m.code.is_some()
+                                            })
+                                        {
+                                            push_callee(
+                                                &mut enqueued_callees,
+                                                queue,
+                                                VisitState {
+                                                    class_idx: target_c_idx,
+                                                    method_idx: exec_m_idx,
+                                                    tracked_param_mask: 0,
+                                                    from_task_action: state.from_task_action,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Check Task.doLast / doFirst / TaskContainer.register / named / TaskProvider.configure
+                            if is_gradle_task_action_registrar(owner, name, class_index, classes) {
+                                for arg in arg_slice {
+                                    match arg {
+                                        StackVal::ClassInstance(cls_name) => {
+                                            for (t_c_idx, t_m_idx) in find_action_closure_targets(
+                                                cls_name,
+                                                class_index,
+                                                classes,
+                                            ) {
+                                                push_callee(
+                                                    &mut enqueued_callees,
+                                                    queue,
+                                                    VisitState {
+                                                        class_idx: t_c_idx,
+                                                        method_idx: t_m_idx,
+                                                        tracked_param_mask: 0,
+                                                        from_task_action: true,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        StackVal::Lambda { bci, .. } => {
+                                            if let Some(deferred) = deferred_lambdas.get_mut(bci) {
+                                                deferred.state.from_task_action = true;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+
+                            // Propagate TrackedInputFile into Stream lambda arguments (or flag untracked ExternalLambda)
+                            if is_tracked_stream_lambda_consumer(owner, name) {
+                                let stream_tracked = receiver == StackVal::TrackedInputFile;
+                                for arg in arg_slice {
+                                    match arg {
+                                        StackVal::Lambda {
+                                            bci,
+                                            sam_arg_start,
+                                            sam_arg_count,
+                                            ..
+                                        } if stream_tracked => {
+                                            if let Some(deferred) = deferred_lambdas.get_mut(bci) {
+                                                for i in *sam_arg_start
+                                                    ..(*sam_arg_start + *sam_arg_count)
+                                                {
+                                                    if i < 64 {
+                                                        deferred.sam_tracked_mask |= 1u64 << i;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        StackVal::ExternalLambda {
+                                            owner: lam_owner,
+                                            name: lam_name,
+                                        } if !stream_tracked => {
+                                            if let Some((kind, severity, description, remediation)) =
+                                                check_flagged_api_call(
+                                                    lam_owner,
+                                                    lam_name,
+                                                    "",
+                                                    &StackVal::Other,
+                                                    &StackVal::Other,
+                                                    state.from_task_action,
+                                                    class_index,
+                                                    classes,
+                                                )
+                                            {
+                                                push_finding(
+                                                    &mut seen_findings,
+                                                    findings,
+                                                    GradleStaticFinding {
+                                                        kind,
+                                                        severity: severity.to_string(),
+                                                        class_name: cv.this_class.replace('/', "."),
+                                                        method_name: mv.name.to_string(),
+                                                        source_file: cv
+                                                            .source_file
+                                                            .as_ref()
+                                                            .map(|s| s.to_string()),
+                                                        line: code.line_for_bci(inst.bci),
+                                                        bci: inst.bci,
+                                                        target_api_or_property: format!(
+                                                            "{}.{}",
+                                                            lam_owner.replace('/', "."),
+                                                            lam_name
+                                                        ),
+                                                        task_entry_point: entry.label.clone(),
+                                                        origin: origin.to_string(),
+                                                        description,
+                                                        remediation,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+
+                            // Check @Internal getter read inside @TaskAction (or bridged WorkAction/doLast)
+                            // Note: we STILL descend into the getter body below so hidden hazards inside it are caught.
+                            if state.from_task_action && has_receiver {
+                                if let Some(internal_prop) = find_internal_property_for_getter(
+                                    owner,
+                                    name,
+                                    class_index,
+                                    classes,
+                                    prop_meta,
+                                ) {
+                                    push_finding(
+                                        &mut seen_findings,
+                                        findings,
+                                        GradleStaticFinding {
+                                            kind: GradleStaticFindingKind::InternalPropertyReadInTaskAction,
+                                            severity: "high".to_string(),
+                                            class_name: cv.this_class.replace('/', "."),
+                                            method_name: mv.name.to_string(),
+                                            source_file: cv.source_file.as_ref().map(|s| s.to_string()),
+                                            line: code.line_for_bci(inst.bci),
+                                            bci: inst.bci,
+                                            target_api_or_property: internal_prop.clone(),
+                                            task_entry_point: entry.label.clone(),
+                                            origin: origin.to_string(),
+                                            description: format!(
+                                                "@Internal property '{}' is read via {}() inside @TaskAction execution, which hides input changes from Gradle up-to-date checks and build cache.",
+                                                internal_prop, name
+                                            ),
+                                            remediation: format!(
+                                                "Annotate '{}' with @Input, @InputFile, @InputDirectory, or another appropriate Gradle input annotation.",
+                                                internal_prop
+                                            ),
+                                        },
+                                    );
+                                }
+                            }
+
+                            // Check flagged Gradle-unsafe APIs
+                            let direct_flagged = check_flagged_api_call(
+                                owner,
+                                name,
+                                desc,
+                                &receiver,
+                                &first_arg_val,
+                                state.from_task_action,
+                                class_index,
+                                classes,
+                            );
+                            let was_directly_flagged = direct_flagged.is_some();
+                            if let Some((kind, severity, description, remediation)) = direct_flagged
+                            {
+                                push_finding(
+                                    &mut seen_findings,
+                                    findings,
+                                    GradleStaticFinding {
+                                        kind,
+                                        severity: severity.to_string(),
+                                        class_name: cv.this_class.replace('/', "."),
+                                        method_name: mv.name.to_string(),
+                                        source_file: cv.source_file.as_ref().map(|s| s.to_string()),
+                                        line: code.line_for_bci(inst.bci),
+                                        bci: inst.bci,
+                                        target_api_or_property: format!(
+                                            "{}.{}",
+                                            owner.replace('/', "."),
+                                            name
+                                        ),
+                                        task_entry_point: entry.label.clone(),
+                                        origin: origin.to_string(),
+                                        description,
+                                        remediation,
+                                    },
+                                );
+                            }
+
+                            // Propagate TrackedInputFile / TrackedOutputFile / ClassInstance across calls
+                            let mut ret_val = StackVal::Other;
+                            if is_input_file_getter(owner, name, class_index, classes, prop_meta) {
+                                ret_val = StackVal::TrackedInputFile;
+                            } else if is_output_file_getter(
                                 owner,
                                 name,
                                 class_index,
                                 classes,
                                 prop_meta,
                             ) {
-                                skip_callee_into_internal_getter = true;
-                                findings.push(GradleStaticFinding {
-                                    kind: GradleStaticFindingKind::InternalPropertyReadInTaskAction,
-                                    severity: "high".to_string(),
-                                    class_name: cv.this_class.replace('/', "."),
-                                    method_name: mv.name.to_string(),
-                                    source_file: cv.source_file.as_ref().map(|s| s.to_string()),
-                                    line: code.line_for_bci(inst.bci),
-                                    bci: inst.bci,
-                                    target_api_or_property: internal_prop.clone(),
-                                    task_entry_point: entry.label.clone(),
-                                    origin: origin.to_string(),
-                                    description: format!(
-                                        "@Internal property '{}' is read via {}() inside @TaskAction execution, which hides input changes from Gradle up-to-date checks and build cache.",
-                                        internal_prop, name
-                                    ),
-                                    remediation: format!(
-                                        "Annotate '{}' with @Input, @InputFile, @InputDirectory, or another appropriate Gradle input annotation.",
-                                        internal_prop
-                                    ),
-                                });
-                            }
-                        }
-
-                        // Check flagged Gradle-unsafe APIs
-                        let direct_flagged =
-                            check_flagged_api_call(owner, name, first_arg_tracked);
-                        let was_directly_flagged = direct_flagged.is_some();
-                        if let Some((kind, severity, description, remediation)) = direct_flagged {
-                            findings.push(GradleStaticFinding {
-                                kind,
-                                severity: severity.to_string(),
-                                class_name: cv.this_class.replace('/', "."),
-                                method_name: mv.name.to_string(),
-                                source_file: cv.source_file.as_ref().map(|s| s.to_string()),
-                                line: code.line_for_bci(inst.bci),
-                                bci: inst.bci,
-                                target_api_or_property: format!(
-                                    "{}.{}",
-                                    owner.replace('/', "."),
-                                    name
-                                ),
-                                task_entry_point: entry.label.clone(),
-                                origin: origin.to_string(),
-                                description,
-                                remediation,
-                            });
-                        }
-
-                        // Propagate TrackedInputFile across File/Path/Provider/getter calls
-                        let mut ret_val = StackVal::Other;
-                        if is_input_file_getter(owner, name, class_index, classes, prop_meta) {
-                            ret_val = StackVal::TrackedInputFile;
-                        } else if is_tracked_file_propagator(owner, name)
-                            && (receiver == StackVal::TrackedInputFile || first_arg_tracked)
-                        {
-                            ret_val = StackVal::TrackedInputFile;
-                        } else if op == 0xB7 && name == "<init>" {
-                            // Propagate TrackedInputFile on `new File(inputDir, "child")`
-                            if let StackVal::Uninitialized(new_id) = receiver {
-                                if owner == "java/io/File" && first_arg_tracked {
+                                ret_val = StackVal::TrackedOutputFile;
+                            } else if is_tracked_file_propagator(owner, name) {
+                                if receiver == StackVal::TrackedInputFile
+                                    || first_arg_val == StackVal::TrackedInputFile
+                                {
+                                    ret_val = StackVal::TrackedInputFile;
+                                } else if receiver == StackVal::TrackedOutputFile
+                                    || first_arg_val == StackVal::TrackedOutputFile
+                                {
+                                    ret_val = StackVal::TrackedOutputFile;
+                                }
+                            } else if op == 0xB7 && name == "<init>" {
+                                // Propagate TrackedInputFile / TrackedOutputFile on `new File(...)`
+                                // or finalize `Uninitialized(new_id, cls)` to `ClassInstance(cls)`.
+                                if let StackVal::Uninitialized(new_id, cls_name) = receiver {
+                                    let replacement = if owner == "java/io/File"
+                                        && first_arg_val == StackVal::TrackedInputFile
+                                    {
+                                        StackVal::TrackedInputFile
+                                    } else if owner == "java/io/File"
+                                        && first_arg_val == StackVal::TrackedOutputFile
+                                    {
+                                        StackVal::TrackedOutputFile
+                                    } else {
+                                        StackVal::ClassInstance(cls_name)
+                                    };
                                     for item in &mut stack {
-                                        if *item == StackVal::Uninitialized(new_id) {
-                                            *item = StackVal::TrackedInputFile;
+                                        if matches!(item, StackVal::Uninitialized(id, _) if *id == new_id)
+                                        {
+                                            *item = replacement.clone();
                                         }
                                     }
                                     for item in &mut locals {
-                                        if *item == StackVal::Uninitialized(new_id) {
-                                            *item = StackVal::TrackedInputFile;
+                                        if matches!(item, StackVal::Uninitialized(id, _) if *id == new_id)
+                                        {
+                                            *item = replacement.clone();
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        // Enqueue callee(s) for interprocedural reachability
-                        if !skip_callee_into_internal_getter {
+                            // Enqueue callee(s) for interprocedural reachability
                             let mut tracked_mask = 0u64;
                             for (arg_idx, &off) in arg_offsets.iter().enumerate() {
                                 if arg_idx < 64
@@ -1771,9 +3060,110 @@ fn analyze_method(
                             {
                                 if let Some(&flags) = summary_flags.get(&(owner, name, desc)) {
                                     if (flags & FLAG_HAS_ENV_OR_CLOCK) != 0 {
-                                        findings.push(GradleStaticFinding {
-                                            kind: GradleStaticFindingKind::UncapturedEnvVar,
-                                            severity: "high".to_string(),
+                                        push_finding(
+                                            &mut seen_findings,
+                                            findings,
+                                            GradleStaticFinding {
+                                                kind: GradleStaticFindingKind::UncapturedEnvVar,
+                                                severity: "high".to_string(),
+                                                class_name: cv.this_class.replace('/', "."),
+                                                method_name: mv.name.to_string(),
+                                                source_file: cv
+                                                    .source_file
+                                                    .as_ref()
+                                                    .map(|s| s.to_string()),
+                                                line: code.line_for_bci(inst.bci),
+                                                bci: inst.bci,
+                                                target_api_or_property: format!(
+                                                    "{}.{}",
+                                                    owner.replace('/', "."),
+                                                    name
+                                                ),
+                                                task_entry_point: entry.label.clone(),
+                                                origin: origin.to_string(),
+                                                description: format!(
+                                                    "Call to {}.{}() transitively reads environment, system property, clock, or randomness (via ClasspathSummary), bypassing Gradle configuration and build cache input tracking.",
+                                                    owner.replace('/', "."),
+                                                    name
+                                                ),
+                                                remediation: "Inject environment variables, properties, or time inputs explicitly via Gradle ProviderFactory or @Input properties.".to_string(),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            for (t_c_idx, t_m_idx) in targets {
+                                push_callee(
+                                    &mut enqueued_callees,
+                                    queue,
+                                    VisitState {
+                                        class_idx: t_c_idx,
+                                        method_idx: t_m_idx,
+                                        tracked_param_mask: tracked_mask,
+                                        from_task_action: state.from_task_action,
+                                    },
+                                );
+                            }
+
+                            propagate_exception_edges(
+                                inst.bci,
+                                &code.exception_table,
+                                &bci_to_bb,
+                                &mut block_in,
+                                &visit_counts,
+                                &mut worklist,
+                                &locals,
+                            );
+
+                            push_slots(&mut stack, ret_val, ret_slots);
+                        }
+                    }
+                }
+                0xBA => {
+                    // INVOKEDYNAMIC (LambdaMetafactory & Groovy IndyInterface)
+                    let cp_idx = match inst.operand {
+                        Operand::InvokeDynamic { cp_index } => Some(cp_index),
+                        Operand::CpIndex(cp_index) => Some(cp_index),
+                        _ => None,
+                    };
+                    if let Some(idx) = cp_idx {
+                        if let Ok(indy) = cv.cp.invoke_dynamic(idx) {
+                            let (param_slots, arg_offsets, ret_slots) =
+                                parse_method_descriptor(indy.descriptor.as_ref());
+                            let popped = pop_slots(&mut stack, param_slots);
+                            let mut tracked_mask = 0u64;
+                            for (arg_idx, &off) in arg_offsets.iter().enumerate() {
+                                if arg_idx < 64
+                                    && popped.get(off) == Some(&StackVal::TrackedInputFile)
+                                {
+                                    tracked_mask |= 1u64 << arg_idx;
+                                }
+                            }
+
+                            let mut pushed = StackVal::Other;
+                            if let Some(groovy_name) = resolve_groovy_indy_name(
+                                cv,
+                                indy.bootstrap_method_attr_index,
+                                indy.name.as_ref(),
+                            ) {
+                                let any_tracked_input =
+                                    popped.iter().any(|v| *v == StackVal::TrackedInputFile);
+                                let any_tracked_output =
+                                    popped.iter().any(|v| *v == StackVal::TrackedOutputFile);
+                                if let Some((kind, severity, description, remediation)) =
+                                    check_groovy_indy_sink(
+                                        &groovy_name,
+                                        any_tracked_input,
+                                        any_tracked_output,
+                                        state.from_task_action,
+                                    )
+                                {
+                                    push_finding(
+                                        &mut seen_findings,
+                                        findings,
+                                        GradleStaticFinding {
+                                            kind,
+                                            severity: severity.to_string(),
                                             class_name: cv.this_class.replace('/', "."),
                                             method_name: mv.name.to_string(),
                                             source_file: cv
@@ -1783,57 +3173,130 @@ fn analyze_method(
                                             line: code.line_for_bci(inst.bci),
                                             bci: inst.bci,
                                             target_api_or_property: format!(
-                                                "{}.{}",
-                                                owner.replace('/', "."),
-                                                name
+                                                "groovy.IndyInterface.{groovy_name}"
                                             ),
                                             task_entry_point: entry.label.clone(),
                                             origin: origin.to_string(),
-                                            description: format!(
-                                                "Call to {}.{}() transitively reads environment, system property, clock, or randomness (via ClasspathSummary), bypassing Gradle configuration and build cache input tracking.",
-                                                owner.replace('/', "."),
-                                                name
-                                            ),
-                                            remediation: "Inject environment variables, properties, or time inputs explicitly via Gradle ProviderFactory or @Input properties.".to_string(),
-                                        });
+                                            description,
+                                            remediation,
+                                        },
+                                    );
+                                } else if matches!(
+                                    groovy_name.as_str(),
+                                    "toPath" | "getAsFile" | "iterator" | "next" | "stream"
+                                ) {
+                                    if any_tracked_input {
+                                        pushed = StackVal::TrackedInputFile;
+                                    } else if any_tracked_output {
+                                        pushed = StackVal::TrackedOutputFile;
                                     }
                                 }
-                            }
-                            for (t_c_idx, t_m_idx) in targets {
-                                queue.push_back(VisitState {
-                                    class_idx: t_c_idx,
-                                    method_idx: t_m_idx,
-                                    tracked_param_mask: tracked_mask,
-                                    from_task_action: state.from_task_action,
-                                });
-                            }
-                        }
+                            } else if let Some(target) = cv.resolve_invokedynamic_target(idx) {
+                                let mut expanded_locally = false;
+                                if let Some(&t_c_idx) = class_index.get(target.impl_owner.as_str())
+                                {
+                                    if let Some(t_m_idx) =
+                                        classes[t_c_idx].methods.iter().position(|m| {
+                                            m.name.as_ref() == target.impl_name
+                                                && m.descriptor.as_ref() == target.impl_descriptor
+                                                && m.code.is_some()
+                                        })
+                                    {
+                                        let callee = &classes[t_c_idx].methods[t_m_idx];
+                                        let is_instance_handle =
+                                            matches!(target.impl_ref_kind, 5 | 7 | 9);
+                                        let is_callee_static =
+                                            (callee.access_flags & ACC_STATIC) != 0;
+                                        let effective_mask =
+                                            if is_instance_handle && !is_callee_static {
+                                                tracked_mask >> 1
+                                            } else {
+                                                tracked_mask
+                                            };
+                                        let captured_count =
+                                            if is_instance_handle && !is_callee_static {
+                                                arg_offsets.len().saturating_sub(1)
+                                            } else {
+                                                arg_offsets.len()
+                                            };
+                                        let (_, callee_arg_offsets, _) =
+                                            parse_method_descriptor(callee.descriptor.as_ref());
+                                        let sam_arg_start = captured_count;
+                                        let sam_arg_count =
+                                            callee_arg_offsets.len().saturating_sub(captured_count);
 
-                        push_slots(&mut stack, ret_val, ret_slots);
-                    }
-                }
-            }
-            0xBA => {
-                // INVOKEDYNAMIC (LambdaMetafactory)
-                let cp_idx = match inst.operand {
-                    Operand::InvokeDynamic { cp_index } => Some(cp_index),
-                    Operand::CpIndex(cp_index) => Some(cp_index),
-                    _ => None,
-                };
-                if let Some(idx) = cp_idx {
-                    if let Ok(indy) = cv.cp.invoke_dynamic(idx) {
-                        let (param_slots, arg_offsets, ret_slots) =
-                            parse_method_descriptor(indy.descriptor.as_ref());
-                        let popped = pop_slots(&mut stack, param_slots);
-                        let mut tracked_mask = 0u64;
-                        for (arg_idx, &off) in arg_offsets.iter().enumerate() {
-                            if arg_idx < 64 && popped.get(off) == Some(&StackVal::TrackedInputFile)
-                            {
-                                tracked_mask |= 1u64 << arg_idx;
+                                        deferred_lambdas
+                                            .entry(inst.bci)
+                                            .and_modify(|existing| {
+                                                existing.state.tracked_param_mask &= effective_mask;
+                                            })
+                                            .or_insert(DeferredLambda {
+                                                state: VisitState {
+                                                    class_idx: t_c_idx,
+                                                    method_idx: t_m_idx,
+                                                    tracked_param_mask: effective_mask,
+                                                    from_task_action: state.from_task_action,
+                                                },
+                                                sam_tracked_mask: 0,
+                                            });
+                                        pushed = StackVal::Lambda {
+                                            bci: inst.bci,
+                                            class_idx: t_c_idx,
+                                            method_idx: t_m_idx,
+                                            sam_arg_start,
+                                            sam_arg_count,
+                                        };
+                                        expanded_locally = true;
+                                    }
+                                }
+                                if !expanded_locally {
+                                    if !is_std_library_owner(&target.impl_owner) {
+                                        if let Some(&flags) = summary_flags.get(&(
+                                            target.impl_owner.as_str(),
+                                            target.impl_name.as_str(),
+                                            target.impl_descriptor.as_str(),
+                                        )) {
+                                            if (flags & FLAG_HAS_ENV_OR_CLOCK) != 0 {
+                                                push_finding(
+                                                    &mut seen_findings,
+                                                    findings,
+                                                    GradleStaticFinding {
+                                                        kind: GradleStaticFindingKind::UncapturedEnvVar,
+                                                        severity: "high".to_string(),
+                                                        class_name: cv.this_class.replace('/', "."),
+                                                        method_name: mv.name.to_string(),
+                                                        source_file: cv
+                                                            .source_file
+                                                            .as_ref()
+                                                            .map(|s| s.to_string()),
+                                                        line: code.line_for_bci(inst.bci),
+                                                        bci: inst.bci,
+                                                        target_api_or_property: format!(
+                                                            "{}.{}",
+                                                            target.impl_owner.replace('/', "."),
+                                                            target.impl_name
+                                                        ),
+                                                        task_entry_point: entry.label.clone(),
+                                                        origin: origin.to_string(),
+                                                        description: format!(
+                                                            "Lambda target {}.{}() transitively reads environment, system property, clock, or randomness (via ClasspathSummary), bypassing Gradle configuration and build cache input tracking.",
+                                                            target.impl_owner.replace('/', "."),
+                                                            target.impl_name
+                                                        ),
+                                                        remediation: "Inject environment variables, properties, or time inputs explicitly via Gradle ProviderFactory or @Input properties.".to_string(),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                    pushed = StackVal::ExternalLambda {
+                                        owner: target.impl_owner,
+                                        name: target.impl_name,
+                                    };
+                                }
                             }
-                        }
-                        if let Some(target) = cv.resolve_invokedynamic_target(idx) {
-                            let mut expanded_locally = false;
+                            push_slots(&mut stack, pushed, ret_slots);
+                        } else if let Some(target) = cv.resolve_invokedynamic_target(idx) {
                             if let Some(&t_c_idx) = class_index.get(target.impl_owner.as_str()) {
                                 if let Some(t_m_idx) =
                                     classes[t_c_idx].methods.iter().position(|m| {
@@ -1842,108 +3305,83 @@ fn analyze_method(
                                             && m.code.is_some()
                                     })
                                 {
-                                    let callee = &classes[t_c_idx].methods[t_m_idx];
-                                    let is_instance_handle =
-                                        matches!(target.impl_ref_kind, 5 | 7 | 9);
-                                    let effective_mask = if is_instance_handle
-                                        && (callee.access_flags & ACC_STATIC) == 0
-                                    {
-                                        tracked_mask >> 1
-                                    } else {
-                                        tracked_mask
-                                    };
-                                    queue.push_back(VisitState {
-                                        class_idx: t_c_idx,
-                                        method_idx: t_m_idx,
-                                        tracked_param_mask: effective_mask,
-                                        from_task_action: state.from_task_action,
-                                    });
-                                    expanded_locally = true;
+                                    push_callee(
+                                        &mut enqueued_callees,
+                                        queue,
+                                        VisitState {
+                                            class_idx: t_c_idx,
+                                            method_idx: t_m_idx,
+                                            tracked_param_mask: 0,
+                                            from_task_action: state.from_task_action,
+                                        },
+                                    );
                                 }
-                            }
-                            if !expanded_locally && !is_std_library_owner(&target.impl_owner) {
-                                if let Some(&flags) = summary_flags.get(&(
-                                    target.impl_owner.as_str(),
-                                    target.impl_name.as_str(),
-                                    target.impl_descriptor.as_str(),
-                                )) {
-                                    if (flags & FLAG_HAS_ENV_OR_CLOCK) != 0 {
-                                        findings.push(GradleStaticFinding {
-                                            kind: GradleStaticFindingKind::UncapturedEnvVar,
-                                            severity: "high".to_string(),
-                                            class_name: cv.this_class.replace('/', "."),
-                                            method_name: mv.name.to_string(),
-                                            source_file: cv
-                                                .source_file
-                                                .as_ref()
-                                                .map(|s| s.to_string()),
-                                            line: code.line_for_bci(inst.bci),
-                                            bci: inst.bci,
-                                            target_api_or_property: format!(
-                                                "{}.{}",
-                                                target.impl_owner.replace('/', "."),
-                                                target.impl_name
-                                            ),
-                                            task_entry_point: entry.label.clone(),
-                                            origin: origin.to_string(),
-                                            description: format!(
-                                                "Lambda target {}.{}() transitively reads environment, system property, clock, or randomness (via ClasspathSummary), bypassing Gradle configuration and build cache input tracking.",
-                                                target.impl_owner.replace('/', "."),
-                                                target.impl_name
-                                            ),
-                                            remediation: "Inject environment variables, properties, or time inputs explicitly via Gradle ProviderFactory or @Input properties.".to_string(),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        push_slots(&mut stack, StackVal::Other, ret_slots);
-                    } else if let Some(target) = cv.resolve_invokedynamic_target(idx) {
-                        if let Some(&t_c_idx) = class_index.get(target.impl_owner.as_str()) {
-                            if let Some(t_m_idx) = classes[t_c_idx].methods.iter().position(|m| {
-                                m.name.as_ref() == target.impl_name
-                                    && m.descriptor.as_ref() == target.impl_descriptor
-                                    && m.code.is_some()
-                            }) {
-                                queue.push_back(VisitState {
-                                    class_idx: t_c_idx,
-                                    method_idx: t_m_idx,
-                                    tracked_param_mask: 0,
-                                    from_task_action: state.from_task_action,
-                                });
                             }
                         }
                     }
                 }
-            }
-            0xBB => {
-                // NEW
-                push_slots(&mut stack, StackVal::Uninitialized(inst.bci), 1);
-            }
-            0xBC | 0xBD | 0xBE | 0xC1 => {
-                pop_slots(&mut stack, 1);
-                push_slots(&mut stack, StackVal::Other, 1);
-            }
-            0xBF => {
-                // ATHROW
-                stack.clear();
-                prev_fell_through = false;
-            }
-            0xC0 => {
-                // CHECKCAST preserves tracked/class values
-            }
-            0xC2 | 0xC3 => {
-                pop_slots(&mut stack, 1);
-            }
-            0xC5 => {
-                // MULTIANEWARRAY
-                if let Operand::MultiANewArray { dimensions, .. } = inst.operand {
-                    pop_slots(&mut stack, usize::from(dimensions));
+                0xBB => {
+                    // NEW
+                    let cls_name = match inst.operand {
+                        Operand::CpIndex(idx) => {
+                            cv.cp.class_name(idx).ok().map(|c| c.into_owned())
+                        }
+                        _ => None,
+                    }
+                    .unwrap_or_default();
+                    push_slots(&mut stack, StackVal::Uninitialized(inst.bci, cls_name), 1);
+                }
+                0xBC | 0xBD | 0xBE | 0xC1 => {
+                    pop_slots(&mut stack, 1);
                     push_slots(&mut stack, StackVal::Other, 1);
                 }
+                0xBF => {
+                    // ATHROW
+                    propagate_exception_edges(
+                        inst.bci,
+                        &code.exception_table,
+                        &bci_to_bb,
+                        &mut block_in,
+                        &visit_counts,
+                        &mut worklist,
+                        &locals,
+                    );
+                    stack.clear();
+                    block_falls_through = false;
+                }
+                0xC0 => {
+                    // CHECKCAST preserves tracked/class/lambda values
+                }
+                0xC2 | 0xC3 => {
+                    pop_slots(&mut stack, 1);
+                }
+                0xC5 => {
+                    // MULTIANEWARRAY
+                    if let Operand::MultiANewArray { dimensions, .. } = inst.operand {
+                        pop_slots(&mut stack, usize::from(dimensions));
+                        push_slots(&mut stack, StackVal::Other, 1);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
+
+        if block_falls_through && bb_idx + 1 < blocks.len() {
+            join_block_state(
+                &mut block_in,
+                &visit_counts,
+                &mut worklist,
+                bb_idx + 1,
+                &stack,
+                &locals,
+            );
+        }
+    }
+
+    for deferred in deferred_lambdas.into_values() {
+        let mut vs = deferred.state;
+        vs.tracked_param_mask |= deferred.sam_tracked_mask;
+        push_callee(&mut enqueued_callees, queue, vs);
     }
 }
 
@@ -1964,11 +3402,24 @@ pub fn audit_gradle_classes_with_summary(
     origins: &[String],
     summary: Option<&ClasspathSummary>,
 ) -> Result<GradleStaticAuditReport> {
+    let mut dedup_classes: Vec<&ClassView<'_>> = Vec::with_capacity(classes.len());
+    let mut dedup_origins: Vec<&str> = Vec::with_capacity(classes.len());
     let mut class_index: HashMap<&str, usize> = HashMap::with_capacity(classes.len());
-    let mut subclasses: HashMap<&str, Vec<usize>> = HashMap::new();
 
+    // Deduplicate ClassView entries by `this_class` (first-wins).
     for (idx, cv) in classes.iter().enumerate() {
-        class_index.entry(cv.this_class.as_ref()).or_insert(idx);
+        let this_cls = cv.this_class.as_ref();
+        if class_index.contains_key(this_cls) {
+            continue;
+        }
+        let dedup_idx = dedup_classes.len();
+        class_index.insert(this_cls, dedup_idx);
+        dedup_classes.push(cv);
+        dedup_origins.push(origins.get(idx).map(String::as_str).unwrap_or(""));
+    }
+
+    let mut subclasses: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, cv) in dedup_classes.iter().enumerate() {
         if let Some(sup) = cv.super_class.as_deref() {
             subclasses.entry(sup).or_default().push(idx);
         }
@@ -1990,8 +3441,8 @@ pub fn audit_gradle_classes_with_summary(
         }
     }
 
-    let prop_meta = collect_property_metadata(classes);
-    let (entries, task_classes_found) = discover_entry_points(classes, &class_index);
+    let prop_meta = collect_property_metadata(&dedup_classes);
+    let (entries, task_classes_found) = discover_entry_points(&dedup_classes, &class_index);
 
     let mut findings = Vec::new();
     for entry in &entries {
@@ -2008,15 +3459,12 @@ pub fn audit_gradle_classes_with_summary(
             if !visited.insert(state.clone()) {
                 continue;
             }
-            let cv = &classes[state.class_idx];
+            let cv = dedup_classes[state.class_idx];
             let mv = &cv.methods[state.method_idx];
             let Some(code) = &mv.code else {
                 continue;
             };
-            let origin = origins
-                .get(state.class_idx)
-                .map(String::as_str)
-                .unwrap_or("");
+            let origin = dedup_origins.get(state.class_idx).copied().unwrap_or("");
 
             analyze_method(
                 &state,
@@ -2025,7 +3473,7 @@ pub fn audit_gradle_classes_with_summary(
                 mv,
                 code,
                 origin,
-                classes,
+                &dedup_classes,
                 &class_index,
                 &subclasses,
                 &prop_meta,
@@ -2074,17 +3522,18 @@ pub fn audit_gradle_classes_with_summary(
         }
     }
 
-    let scanned_roots: Vec<String> = origins
+    let scanned_roots: Vec<String> = dedup_origins
         .iter()
+        .copied()
         .filter(|o| !o.is_empty())
-        .cloned()
+        .map(str::to_string)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
 
     Ok(GradleStaticAuditReport {
         scanned_roots,
-        classes_scanned: classes.len(),
+        classes_scanned: dedup_classes.len(),
         task_classes_found,
         findings: deduped,
     })
@@ -2881,7 +4330,8 @@ mod tests {
         fs::create_dir_all(root.join(".git/build/classes")).unwrap();
 
         let discovered = discover_gradle_bytecode_roots(root);
-        assert!(discovered.contains(&root.join("buildSrc/build/classes")));
+        assert!(discovered.contains(&root.join("buildSrc/build/classes/kotlin/main")));
+        assert!(!discovered.contains(&root.join("buildSrc/build/classes")));
         assert!(discovered.contains(&root.join("buildSrc/build/libs/buildSrc.jar")));
         assert!(discovered.contains(&root.join("build-logic/convention/build/classes")));
         assert!(discovered.contains(&root.join("kotlin-dsl/scripts/abc/classes")));
@@ -3085,5 +4535,574 @@ mod tests {
             with_summary.findings[0].target_api_or_property,
             "com.acme.ExternalHelper.readClock"
         );
+    }
+
+    fn emit_branch(code: &mut Vec<u8>, opcode: u8, from_bci: usize, target_bci: usize) {
+        let offset = (target_bci as isize - from_bci as isize) as i16;
+        code.push(opcode);
+        code.extend_from_slice(&offset.to_be_bytes());
+    }
+
+    #[test]
+    fn grd01_loop_backward_branch_preserves_input_files_taint() {
+        let mut b =
+            SyntheticClassBuilder::new("com/acme/LoopTask", "org/gradle/api/DefaultTask")
+                .source_file("LoopTask.kt")
+                .add_field(
+                    0x0002,
+                    "inputFiles",
+                    "Lorg/gradle/api/file/FileCollection;",
+                    &["Lorg/gradle/api/tasks/InputFiles;"],
+                );
+
+        let input_files_field = b.fieldref(
+            "com/acme/LoopTask",
+            "inputFiles",
+            "Lorg/gradle/api/file/FileCollection;",
+        );
+        let fc_iter_ref = b.iface_methodref(
+            "org/gradle/api/file/FileCollection",
+            "iterator",
+            "()Ljava/util/Iterator;",
+        );
+        let it_next_ref = b.iface_methodref("java/util/Iterator", "next", "()Ljava/lang/Object;");
+        let it_has_next_ref = b.iface_methodref("java/util/Iterator", "hasNext", "()Z");
+        let file_cls = b.class("java/io/File");
+        let to_path_ref = b.methodref("java/io/File", "toPath", "()Ljava/nio/file/Path;");
+        let read_string_ref = b.methodref(
+            "java/nio/file/Files",
+            "readString",
+            "(Ljava/nio/file/Path;)Ljava/lang/String;",
+        );
+
+        // Layout with reordered blocks + backward branch:
+        //   it = this.inputFiles.iterator();
+        //   goto cond;
+        // body:
+        //   f = (File) it.next();
+        //   Files.readString(f.toPath());
+        // cond:
+        //   if (it.hasNext()) goto body;
+        //   return;
+        let mut code = vec![0x2A]; // ALOAD_0
+        emit_u16_op(&mut code, 0xB4, input_files_field);
+        code.push(0xB9);
+        code.extend_from_slice(&fc_iter_ref.to_be_bytes());
+        code.push(1);
+        code.push(0);
+        code.push(0x4C); // ASTORE_1 (it)
+
+        let goto_bci = code.len();
+        code.extend_from_slice(&[0xA7, 0x00, 0x00]); // placeholder GOTO cond
+
+        let body_bci = code.len();
+        code.push(0x2B); // ALOAD_1 (it)
+        code.push(0xB9);
+        code.extend_from_slice(&it_next_ref.to_be_bytes());
+        code.push(1);
+        code.push(0);
+        emit_u16_op(&mut code, 0xC0, file_cls); // CHECKCAST File
+        code.push(0x4D); // ASTORE_2 (f)
+        code.push(0x2C); // ALOAD_2 (f)
+        emit_u16_op(&mut code, 0xB6, to_path_ref);
+        emit_u16_op(&mut code, 0xB8, read_string_ref);
+        code.push(0x57); // POP
+
+        let cond_bci = code.len();
+        code.push(0x2B); // ALOAD_1 (it)
+        code.push(0xB9);
+        code.extend_from_slice(&it_has_next_ref.to_be_bytes());
+        code.push(1);
+        code.push(0);
+        let ifne_bci = code.len();
+        emit_branch(&mut code, 0x9A, ifne_bci, body_bci); // IFNE body (backward!)
+        code.push(0xB1); // RETURN
+
+        // Patch GOTO cond
+        let goto_off = (cond_bci as isize - goto_bci as isize) as i16;
+        code[goto_bci + 1..goto_bci + 3].copy_from_slice(&goto_off.to_be_bytes());
+
+        b = b.add_method(
+            0x0001,
+            "run",
+            "()V",
+            &[TASK_ACTION_DESC],
+            2,
+            3,
+            Some(code),
+            &[(0, 10)],
+        );
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).expect("parse LoopTask");
+        let report = audit_gradle_classes(&[cv], &["buildSrc".to_string()]).expect("audit");
+        assert!(
+            report.findings.is_empty(),
+            "expected TrackedInputFile to survive backward-branch loop without false positive, got {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn grd01_stream_foreach_lambda_keeps_tracked_input_file() {
+        let mut b =
+            SyntheticClassBuilder::new("com/acme/StreamTask", "org/gradle/api/DefaultTask")
+                .source_file("StreamTask.java")
+                .add_field(
+                    0x0002,
+                    "inputFiles",
+                    "Ljava/util/List;",
+                    &["Lorg/gradle/api/tasks/InputFiles;"],
+                )
+                .add_field(0x0002, "untrackedFiles", "Ljava/util/List;", &[]);
+
+        let tracked_field = b.fieldref("com/acme/StreamTask", "inputFiles", "Ljava/util/List;");
+        let untracked_field =
+            b.fieldref("com/acme/StreamTask", "untrackedFiles", "Ljava/util/List;");
+        let list_stream_ref =
+            b.iface_methodref("java/util/List", "stream", "()Ljava/util/stream/Stream;");
+        let stream_foreach_ref = b.iface_methodref(
+            "java/util/stream/Stream",
+            "forEach",
+            "(Ljava/util/function/Consumer;)V",
+        );
+        let to_path_ref = b.methodref("java/io/File", "toPath", "()Ljava/nio/file/Path;");
+        let read_string_ref = b.methodref(
+            "java/nio/file/Files",
+            "readString",
+            "(Ljava/nio/file/Path;)Ljava/lang/String;",
+        );
+        let mf_ref = b.methodref(
+            "java/lang/invoke/LambdaMetafactory",
+            "metafactory",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        );
+        let mf_mh = b.method_handle(6, mf_ref);
+        let sam_mt = b.method_type("(Ljava/lang/Object;)V");
+        let inst_mt = b.method_type("(Ljava/io/File;)V");
+
+        let tracked_lam_ref =
+            b.methodref("com/acme/StreamTask", "lambda$tracked$0", "(Ljava/io/File;)V");
+        let tracked_lam_mh = b.method_handle(6, tracked_lam_ref);
+        let bsm_tracked = b.bootstrap_method(mf_mh, vec![sam_mt, tracked_lam_mh, inst_mt]);
+        let indy_tracked = b.invoke_dynamic(bsm_tracked, "accept", "()Ljava/util/function/Consumer;");
+
+        let untracked_lam_ref =
+            b.methodref("com/acme/StreamTask", "lambda$untracked$1", "(Ljava/io/File;)V");
+        let untracked_lam_mh = b.method_handle(6, untracked_lam_ref);
+        let bsm_untracked = b.bootstrap_method(mf_mh, vec![sam_mt, untracked_lam_mh, inst_mt]);
+        let indy_untracked =
+            b.invoke_dynamic(bsm_untracked, "accept", "()Ljava/util/function/Consumer;");
+
+        // @TaskAction run():
+        //   inputFiles.stream().forEach(lambda$tracked$0);
+        //   untrackedFiles.stream().forEach(lambda$untracked$1);
+        let mut run_code = vec![0x2A]; // ALOAD_0
+        emit_u16_op(&mut run_code, 0xB4, tracked_field);
+        run_code.push(0xB9);
+        run_code.extend_from_slice(&list_stream_ref.to_be_bytes());
+        run_code.push(1);
+        run_code.push(0);
+        emit_u16_op(&mut run_code, 0xBA, indy_tracked);
+        run_code.extend_from_slice(&[0x00, 0x00]);
+        run_code.push(0xB9);
+        run_code.extend_from_slice(&stream_foreach_ref.to_be_bytes());
+        run_code.push(2);
+        run_code.push(0);
+
+        run_code.push(0x2A); // ALOAD_0
+        emit_u16_op(&mut run_code, 0xB4, untracked_field);
+        run_code.push(0xB9);
+        run_code.extend_from_slice(&list_stream_ref.to_be_bytes());
+        run_code.push(1);
+        run_code.push(0);
+        emit_u16_op(&mut run_code, 0xBA, indy_untracked);
+        run_code.extend_from_slice(&[0x00, 0x00]);
+        run_code.push(0xB9);
+        run_code.extend_from_slice(&stream_foreach_ref.to_be_bytes());
+        run_code.push(2);
+        run_code.push(0);
+        run_code.push(0xB1);
+
+        b = b.add_method(
+            0x0001,
+            "run",
+            "()V",
+            &[TASK_ACTION_DESC],
+            3,
+            1,
+            Some(run_code),
+            &[(0, 12)],
+        );
+
+        let mut lam_body = vec![0x2A]; // ALOAD_0 (File)
+        emit_u16_op(&mut lam_body, 0xB6, to_path_ref);
+        emit_u16_op(&mut lam_body, 0xB8, read_string_ref);
+        lam_body.push(0x57);
+        lam_body.push(0xB1);
+
+        b = b.add_method(
+            0x0002 | ACC_STATIC | ACC_SYNTHETIC,
+            "lambda$tracked$0",
+            "(Ljava/io/File;)V",
+            &[],
+            2,
+            1,
+            Some(lam_body.clone()),
+            &[(0, 20)],
+        );
+        b = b.add_method(
+            0x0002 | ACC_STATIC | ACC_SYNTHETIC,
+            "lambda$untracked$1",
+            "(Ljava/io/File;)V",
+            &[],
+            2,
+            1,
+            Some(lam_body),
+            &[(0, 25)],
+        );
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).expect("parse StreamTask");
+        let report = audit_gradle_classes(&[cv], &["buildSrc".to_string()]).expect("audit");
+
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].kind, GradleStaticFindingKind::UntrackedFileRead);
+        assert_eq!(report.findings[0].method_name, "lambda$untracked$1");
+    }
+
+    #[test]
+    fn grd02_flags_http_client_kotlin_files_kt_project_exec_and_task_get_project() {
+        let mut b = SyntheticClassBuilder::new("com/acme/SinkTask", "org/gradle/api/DefaultTask")
+            .source_file("SinkTask.kt")
+            .add_field(
+                0x0002,
+                "trackedFile",
+                "Ljava/io/File;",
+                &["Lorg/gradle/api/tasks/InputFile;"],
+            )
+            .add_field(0x0002, "untrackedFile", "Ljava/io/File;", &[]);
+
+        let tracked_field = b.fieldref("com/acme/SinkTask", "trackedFile", "Ljava/io/File;");
+        let untracked_field = b.fieldref("com/acme/SinkTask", "untrackedFile", "Ljava/io/File;");
+        let http_send_ref = b.methodref(
+            "java/net/http/HttpClient",
+            "send",
+            "(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;",
+        );
+        let read_text_ref = b.methodref(
+            "kotlin/io/FilesKt__FileReadWriteKt",
+            "readText",
+            "(Ljava/io/File;Ljava/nio/charset/Charset;)Ljava/lang/String;",
+        );
+        let proj_exec_ref = b.iface_methodref(
+            "org/gradle/api/Project",
+            "exec",
+            "(Lorg/gradle/api/Action;)Lorg/gradle/process/ExecResult;",
+        );
+        let get_proj_ref = b.methodref(
+            "org/gradle/api/DefaultTask",
+            "getProject",
+            "()Lorg/gradle/api/Project;",
+        );
+
+        let mut code = Vec::new();
+        // 1. Tracked readText (should be clean!)
+        code.push(0x2A); // ALOAD_0
+        emit_u16_op(&mut code, 0xB4, tracked_field);
+        code.push(0x01); // ACONST_NULL (Charset)
+        emit_u16_op(&mut code, 0xB8, read_text_ref);
+        code.push(0x57); // POP
+
+        // 2. Untracked readText -> UntrackedFileRead
+        code.push(0x2A); // ALOAD_0
+        emit_u16_op(&mut code, 0xB4, untracked_field);
+        code.push(0x01); // ACONST_NULL
+        emit_u16_op(&mut code, 0xB8, read_text_ref);
+        code.push(0x57); // POP
+
+        // 3. HttpClient.send -> NetworkAccess
+        code.extend_from_slice(&[0x01, 0x01, 0x01]);
+        emit_u16_op(&mut code, 0xB6, http_send_ref);
+        code.push(0x57);
+
+        // 4. Task.getProject() inside @TaskAction -> ConfigurationCacheViolation
+        code.push(0x2A); // ALOAD_0
+        emit_u16_op(&mut code, 0xB6, get_proj_ref);
+        // 5. Project.exec(...) -> ExternalProcessExecution
+        code.push(0x01); // ACONST_NULL
+        code.push(0xB9);
+        code.extend_from_slice(&proj_exec_ref.to_be_bytes());
+        code.push(2);
+        code.push(0);
+        code.push(0x57); // POP
+        code.push(0xB1); // RETURN
+
+        b = b.add_method(
+            0x0001,
+            "act",
+            "()V",
+            &[TASK_ACTION_DESC],
+            4,
+            1,
+            Some(code),
+            &[(0, 10)],
+        );
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).expect("parse SinkTask");
+        let report = audit_gradle_classes(&[cv], &["buildSrc".to_string()]).expect("audit");
+
+        let kinds: Vec<GradleStaticFindingKind> = report.findings.iter().map(|f| f.kind).collect();
+        assert_eq!(report.findings.len(), 4, "findings: {:?}", report.findings);
+        assert!(kinds.contains(&GradleStaticFindingKind::UntrackedFileRead));
+        assert!(kinds.contains(&GradleStaticFindingKind::NetworkAccess));
+        assert!(kinds.contains(&GradleStaticFindingKind::ConfigurationCacheViolation));
+        assert!(kinds.contains(&GradleStaticFindingKind::ExternalProcessExecution));
+    }
+
+    #[test]
+    fn grd03_do_last_action_closure_is_analyzed_in_task_action_context() {
+        let mut plugin_b = SyntheticClassBuilder::new("com/acme/MyPlugin", "java/lang/Object")
+            .interface("org/gradle/api/Plugin")
+            .source_file("MyPlugin.java");
+        let action_cls = plugin_b.class("com/acme/MyDoLastAction");
+        let action_init = plugin_b.methodref("com/acme/MyDoLastAction", "<init>", "()V");
+        let do_last_ref = plugin_b.iface_methodref(
+            "org/gradle/api/Task",
+            "doLast",
+            "(Lorg/gradle/api/Action;)Lorg/gradle/api/Task;",
+        );
+
+        // apply(Task): ALOAD_1, NEW MyDoLastAction, DUP, INVOKESPECIAL <init>, INVOKEINTERFACE Task.doLast, POP, RETURN
+        let mut apply_code = vec![0x2B];
+        emit_u16_op(&mut apply_code, 0xBB, action_cls);
+        apply_code.push(0x59);
+        emit_u16_op(&mut apply_code, 0xB7, action_init);
+        apply_code.push(0xB9);
+        apply_code.extend_from_slice(&do_last_ref.to_be_bytes());
+        apply_code.push(2);
+        apply_code.push(0);
+        apply_code.push(0x57);
+        apply_code.push(0xB1);
+
+        plugin_b = plugin_b.add_method(
+            0x0001,
+            "apply",
+            "(Lorg/gradle/api/Task;)V",
+            &[],
+            3,
+            2,
+            Some(apply_code),
+            &[(0, 14)],
+        );
+
+        let mut action_b = SyntheticClassBuilder::new("com/acme/MyDoLastAction", "java/lang/Object")
+            .interface("org/gradle/api/Action")
+            .source_file("MyPlugin.java");
+        let getenv_ref = action_b.methodref(
+            "java/lang/System",
+            "getenv",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+        );
+        let get_proj_ref = action_b.iface_methodref(
+            "org/gradle/api/Task",
+            "getProject",
+            "()Lorg/gradle/api/Project;",
+        );
+
+        // execute(Object): System.getenv(null); ((Task)arg0).getProject();
+        let mut exec_code = vec![0x01];
+        emit_u16_op(&mut exec_code, 0xB8, getenv_ref);
+        exec_code.push(0x57);
+        exec_code.push(0x2B); // ALOAD_1
+        exec_code.push(0xB9);
+        exec_code.extend_from_slice(&get_proj_ref.to_be_bytes());
+        exec_code.push(1);
+        exec_code.push(0);
+        exec_code.push(0x57);
+        exec_code.push(0xB1);
+
+        action_b = action_b.add_method(
+            0x0001,
+            "execute",
+            "(Ljava/lang/Object;)V",
+            &[],
+            2,
+            2,
+            Some(exec_code),
+            &[(0, 22)],
+        );
+
+        let p_bytes = plugin_b.build();
+        let a_bytes = action_b.build();
+        let classes = vec![
+            parse_class(&p_bytes).expect("parse plugin"),
+            parse_class(&a_bytes).expect("parse action"),
+        ];
+        let report = audit_gradle_classes(&classes, &["buildSrc".to_string(), "buildSrc".to_string()])
+            .expect("audit");
+
+        let kinds: Vec<GradleStaticFindingKind> = report.findings.iter().map(|f| f.kind).collect();
+        assert_eq!(report.findings.len(), 2, "findings: {:?}", report.findings);
+        assert!(kinds.contains(&GradleStaticFindingKind::UncapturedEnvVar));
+        assert!(kinds.contains(&GradleStaticFindingKind::ConfigurationCacheViolation));
+    }
+
+    #[test]
+    fn grd03_inherited_task_action_and_internal_getter_body_and_groovy_indy() {
+        // 1. BaseTask defines @TaskAction run(); SubTask overrides run() WITHOUT repeating @TaskAction.
+        let base_b = SyntheticClassBuilder::new("com/acme/BaseTask", "org/gradle/api/DefaultTask")
+            .add_method(
+                0x0001,
+                "run",
+                "()V",
+                &[TASK_ACTION_DESC],
+                1,
+                1,
+                Some(vec![0xB1]),
+                &[],
+            );
+
+        let mut sub_b = SyntheticClassBuilder::new("com/acme/SubTask", "com/acme/BaseTask")
+            .source_file("SubTask.groovy")
+            .add_field(
+                0x0002,
+                "secret",
+                "Ljava/lang/String;",
+                &[INTERNAL_DESC],
+            );
+        let secret_field = sub_b.fieldref("com/acme/SubTask", "secret", "Ljava/lang/String;");
+        let get_secret_ref =
+            sub_b.methodref("com/acme/SubTask", "getSecret", "()Ljava/lang/String;");
+        let getenv_ref = sub_b.methodref(
+            "java/lang/System",
+            "getenv",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+        );
+
+        // Groovy IndyInterface bootstrap
+        let indy_bsm_ref = sub_b.methodref(
+            "org/codehaus/groovy/vmplugin/v8/IndyInterface",
+            "bootstrap",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        );
+        let indy_bsm_mh = sub_b.method_handle(6, indy_bsm_ref);
+        let bsm_idx = sub_b.bootstrap_method(indy_bsm_mh, vec![]);
+        let groovy_exec_indy =
+            sub_b.invoke_dynamic(bsm_idx, "execute", "(Ljava/lang/String;)Ljava/lang/Process;");
+
+        // @Internal getter getSecret() hides System.getenv(null) inside its body
+        let mut getter_code = vec![0x01]; // ACONST_NULL
+        emit_u16_op(&mut getter_code, 0xB8, getenv_ref);
+        getter_code.push(0x57); // POP
+        getter_code.push(0x2A); // ALOAD_0
+        emit_u16_op(&mut getter_code, 0xB4, secret_field);
+        getter_code.push(0xB0); // ARETURN
+        sub_b = sub_b.add_method(
+            0x0001,
+            "getSecret",
+            "()Ljava/lang/String;",
+            &[],
+            2,
+            1,
+            Some(getter_code),
+            &[(0, 12)],
+        );
+
+        // SubTask.run() (inherited @TaskAction, no annotation on SubTask):
+        //   this.getSecret();
+        //   IndyInterface execute("ls");
+        let mut sub_run = vec![0x2A]; // ALOAD_0
+        emit_u16_op(&mut sub_run, 0xB6, get_secret_ref);
+        sub_run.push(0x57); // POP
+        sub_run.push(0x01); // ACONST_NULL
+        emit_u16_op(&mut sub_run, 0xBA, groovy_exec_indy);
+        sub_run.extend_from_slice(&[0x00, 0x00]);
+        sub_run.push(0x57); // POP
+        sub_run.push(0xB1); // RETURN
+        sub_b = sub_b.add_method(
+            0x0001,
+            "run",
+            "()V",
+            &[],
+            2,
+            1,
+            Some(sub_run),
+            &[(0, 20)],
+        );
+
+        let base_bytes = base_b.build();
+        let sub_bytes = sub_b.build();
+        let classes = vec![
+            parse_class(&base_bytes).expect("parse BaseTask"),
+            parse_class(&sub_bytes).expect("parse SubTask"),
+        ];
+        let report = audit_gradle_classes(&classes, &["buildSrc".to_string(), "buildSrc".to_string()])
+            .expect("audit");
+
+        let sub_findings: Vec<&GradleStaticFinding> = report
+            .findings
+            .iter()
+            .filter(|f| f.task_entry_point == "com.acme.SubTask.run")
+            .collect();
+        let kinds: Vec<GradleStaticFindingKind> = sub_findings.iter().map(|f| f.kind).collect();
+        assert_eq!(sub_findings.len(), 3, "sub_findings: {:?}", sub_findings);
+        assert!(kinds.contains(&GradleStaticFindingKind::InternalPropertyReadInTaskAction));
+        assert!(kinds.contains(&GradleStaticFindingKind::UncapturedEnvVar));
+        assert!(kinds.contains(&GradleStaticFindingKind::ExternalProcessExecution));
+    }
+
+    #[test]
+    fn grd04_resolves_leaf_build_classes_roots_and_deduplicates_classes() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("build/classes/java/main")).unwrap();
+        fs::create_dir_all(root.join("build/classes/kotlin/main")).unwrap();
+        fs::create_dir_all(root.join("buildSrc/build/classes/groovy/main")).unwrap();
+
+        let discovered = discover_gradle_bytecode_roots(root);
+        assert!(discovered.contains(&root.join("build/classes/java/main")));
+        assert!(discovered.contains(&root.join("build/classes/kotlin/main")));
+        assert!(discovered.contains(&root.join("buildSrc/build/classes/groovy/main")));
+        assert!(!discovered.contains(&root.join("build/classes")));
+        assert!(!discovered.contains(&root.join("buildSrc/build/classes")));
+
+        // Duplicate ClassView entries for `com/acme/DupTask`: first-wins deduplication.
+        let mut b1 = SyntheticClassBuilder::new("com/acme/DupTask", "org/gradle/api/DefaultTask");
+        let getenv_ref = b1.methodref(
+            "java/lang/System",
+            "getenv",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+        );
+        let mut code1 = vec![0x01];
+        emit_u16_op(&mut code1, 0xB8, getenv_ref);
+        code1.push(0x57);
+        code1.push(0xB1);
+        b1 = b1.add_method(0x0001, "act", "()V", &[TASK_ACTION_DESC], 1, 1, Some(code1), &[]);
+
+        let mut b2 = SyntheticClassBuilder::new("com/acme/DupTask", "org/gradle/api/DefaultTask");
+        let bool_ref = b2.methodref("java/lang/Boolean", "getBoolean", "(Ljava/lang/String;)Z");
+        let mut code2 = vec![0x01];
+        emit_u16_op(&mut code2, 0xB8, bool_ref);
+        code2.push(0x57);
+        code2.push(0xB1);
+        b2 = b2.add_method(0x0001, "act", "()V", &[TASK_ACTION_DESC], 1, 1, Some(code2), &[]);
+
+        let bytes1 = b1.build();
+        let bytes2 = b2.build();
+        let classes = vec![
+            parse_class(&bytes1).expect("parse dup1"),
+            parse_class(&bytes2).expect("parse dup2"),
+        ];
+        let origins = vec!["first".to_string(), "second".to_string()];
+        let report = audit_gradle_classes(&classes, &origins).expect("audit");
+
+        assert_eq!(report.classes_scanned, 1);
+        assert_eq!(report.task_classes_found, 1);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].kind, GradleStaticFindingKind::UncapturedEnvVar);
+        assert_eq!(report.findings[0].origin, "first");
     }
 }

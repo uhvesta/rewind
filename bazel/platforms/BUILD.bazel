@@ -59,3 +59,30 @@ platform(
     ],
     parents = ["@platforms//host"],
 )
+
+# Linux glibc DSO platforms (without pie:off) for dynamically loaded shared
+# libraries (`linkshared = True`, e.g. CPython extensions and LD_PRELOAD DSOs).
+[
+    platform(
+        name = "linux_{}_glibc".format(arch),
+        constraint_values = [
+            "@llvm//constraints/cxxstdlib:libcxx",
+            "@llvm//constraints/libc:gnu.2.35",
+            "@platforms//cpu:{}".format(cpu),
+            "@platforms//os:linux",
+        ],
+    )
+    for arch, cpu in [
+        ("arm64", "aarch64"),
+        ("x86_64", "x86_64"),
+    ]
+]
+
+platform(
+    name = "linux_host_glibc",
+    constraint_values = [
+        "@llvm//constraints/cxxstdlib:libcxx",
+        "@llvm//constraints/libc:gnu.2.35",
+    ],
+    parents = ["@platforms//host"],
+)

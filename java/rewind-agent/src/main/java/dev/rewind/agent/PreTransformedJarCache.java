@@ -12,7 +12,11 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
@@ -51,7 +55,23 @@ public final class PreTransformedJarCache {
     private static final AtomicLong MISSES = new AtomicLong(0L);
 
     private static final ConcurrentHashMap<JarLookupMemoKey, String> JAR_KEY_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<String, JarFile> OPEN_JARS = new ConcurrentHashMap<>();
+    static final int DEFAULT_MAX_OPEN_JARS = 64;
+    private static volatile int maxOpenJars = DEFAULT_MAX_OPEN_JARS;
+    private static final Object OPEN_JARS_LOCK = new Object();
+
+    private static final class OpenJarHandle {
+        final JarFile jarFile;
+        int activeReaders = 0;
+        boolean evicted = false;
+        boolean closed = false;
+
+        OpenJarHandle(JarFile jarFile) {
+            this.jarFile = jarFile;
+        }
+    }
+
+    private static final LinkedHashMap<String, OpenJarHandle> OPEN_JARS =
+            new LinkedHashMap<String, OpenJarHandle>(32, 0.75f, true);
 
     private static final ThreadLocal<MessageDigest> SHA256 = ThreadLocal.withInitial(() -> {
         try {
@@ -67,6 +87,7 @@ public final class PreTransformedJarCache {
         final long mtime;
         final String agentVersion;
         final String transformFlags;
+        final String jdkVersion;
 
         JarLookupMemoKey(
                 String canonicalJarPath,
@@ -80,6 +101,7 @@ public final class PreTransformedJarCache {
             this.mtime = mtime;
             this.agentVersion = agentVersion == null ? "" : agentVersion;
             this.transformFlags = transformFlags == null ? "" : transformFlags;
+            this.jdkVersion = runtimeJavaFeatureVersion();
         }
 
         @Override
@@ -95,7 +117,8 @@ public final class PreTransformedJarCache {
                     && mtime == other.mtime
                     && Objects.equals(canonicalJarPath, other.canonicalJarPath)
                     && Objects.equals(agentVersion, other.agentVersion)
-                    && Objects.equals(transformFlags, other.transformFlags);
+                    && Objects.equals(transformFlags, other.transformFlags)
+                    && Objects.equals(jdkVersion, other.jdkVersion);
         }
 
         @Override
@@ -105,7 +128,8 @@ public final class PreTransformedJarCache {
                     Long.valueOf(size),
                     Long.valueOf(mtime),
                     agentVersion,
-                    transformFlags
+                    transformFlags,
+                    jdkVersion
             );
         }
     }
@@ -134,13 +158,42 @@ public final class PreTransformedJarCache {
         return Paths.get(System.getProperty("user.home", "."), ".rewind", "cache", "jars");
     }
 
+    static String runtimeJavaFeatureVersion() {
+        return parseJavaFeatureVersion(System.getProperty("java.specification.version",
+                System.getProperty("java.version", "8")));
+    }
+
+    static String parseJavaFeatureVersion(String spec) {
+        if (spec == null || spec.trim().isEmpty()) {
+            return "8";
+        }
+        String s = spec.trim();
+        if (s.startsWith("1.")) {
+            s = s.substring(2);
+        }
+        int end = 0;
+        while (end < s.length() && Character.isDigit(s.charAt(end))) {
+            end++;
+        }
+        return end > 0 ? s.substring(0, end) : "8";
+    }
+
     public static String computeJarKey(byte[] jarBytes, String agentVersion, String transformFlags) {
+        return computeJarKeyForJdk(jarBytes, agentVersion, transformFlags, runtimeJavaFeatureVersion());
+    }
+
+    static String computeJarKeyForJdk(
+            byte[] jarBytes,
+            String agentVersion,
+            String transformFlags,
+            String jdkFeatureVersion
+    ) {
         MessageDigest md = SHA256.get();
         md.reset();
         if (jarBytes != null && jarBytes.length > 0) {
             md.update(jarBytes);
         }
-        finishDigest(md, agentVersion, transformFlags);
+        finishDigest(md, agentVersion, transformFlags, jdkFeatureVersion);
         return toLowerHex(md.digest());
     }
 
@@ -278,27 +331,32 @@ public final class PreTransformedJarCache {
                 return null;
             }
             String cachedKey = canonicalize(cachedJar);
-            JarFile jf = getOrOpenJarFile(cachedKey, cachedJar);
-            if (jf == null) {
+            OpenJarHandle handle = acquireJarHandle(cachedKey, cachedJar);
+            if (handle == null) {
                 MISSES.incrementAndGet();
                 return null;
             }
-            String normClass = internalClassName.indexOf('.') >= 0
-                    ? internalClassName.replace('.', '/')
-                    : internalClassName;
-            String entryName = sourceIndex(cachedKey, jf).get(sha256Hex(incomingClassBytes) + ' ' + normClass);
-            if (entryName == null) {
-                MISSES.incrementAndGet();
-                return null;
+            try {
+                JarFile jf = handle.jarFile;
+                String normClass = internalClassName.indexOf('.') >= 0
+                        ? internalClassName.replace('.', '/')
+                        : internalClassName;
+                String entryName = sourceIndex(cachedKey, jf).get(sha256Hex(incomingClassBytes) + ' ' + normClass);
+                if (entryName == null) {
+                    MISSES.incrementAndGet();
+                    return null;
+                }
+                ZipEntry entry = jf.getEntry(entryName);
+                if (entry == null || entry.isDirectory()) {
+                    MISSES.incrementAndGet();
+                    return null;
+                }
+                byte[] bytes = readEntryBytes(jf, entry, new byte[IO_BUF_SIZE]);
+                HITS.incrementAndGet();
+                return bytes;
+            } finally {
+                releaseJarHandle(handle);
             }
-            ZipEntry entry = jf.getEntry(entryName);
-            if (entry == null || entry.isDirectory()) {
-                MISSES.incrementAndGet();
-                return null;
-            }
-            byte[] bytes = readEntryBytes(jf, entry, new byte[IO_BUF_SIZE]);
-            HITS.incrementAndGet();
-            return bytes;
         } catch (IOException | RuntimeException ignored) {
             MISSES.incrementAndGet();
             return null;
@@ -316,38 +374,142 @@ public final class PreTransformedJarCache {
     public static void resetForTests() {
         JAR_KEY_CACHE.clear();
         INDEXES.clear();
-        for (Map.Entry<String, JarFile> e : OPEN_JARS.entrySet()) {
-            JarFile jf = e.getValue();
-            if (jf != null) {
-                try {
-                    jf.close();
-                } catch (IOException ignored) {
+        List<JarFile> toClose = new ArrayList<>();
+        synchronized (OPEN_JARS_LOCK) {
+            for (OpenJarHandle h : OPEN_JARS.values()) {
+                h.evicted = true;
+                if (h.activeReaders == 0 && !h.closed) {
+                    h.closed = true;
+                    toClose.add(h.jarFile);
                 }
             }
+            OPEN_JARS.clear();
+            maxOpenJars = DEFAULT_MAX_OPEN_JARS;
         }
-        OPEN_JARS.clear();
+        for (JarFile jf : toClose) {
+            closeQuietly(jf);
+        }
         HITS.set(0L);
         MISSES.set(0L);
     }
 
-    private static JarFile getOrOpenJarFile(String cachedKey, Path cachedJar) {
-        JarFile existing = OPEN_JARS.get(cachedKey);
-        if (existing != null) {
-            return existing;
+    static int openJarCountForTest() {
+        synchronized (OPEN_JARS_LOCK) {
+            return OPEN_JARS.size();
         }
-        try {
-            JarFile opened = new JarFile(cachedJar.toFile());
-            JarFile prev = OPEN_JARS.putIfAbsent(cachedKey, opened);
-            if (prev != null) {
-                try {
-                    opened.close();
-                } catch (IOException ignored) {
-                }
-                return prev;
+    }
+
+    static void setMaxOpenJarsForTest(int max) {
+        int clamped = Math.max(1, max);
+        List<JarFile> toClose;
+        synchronized (OPEN_JARS_LOCK) {
+            maxOpenJars = clamped;
+            toClose = evictExcessLocked(clamped, null);
+        }
+        closeAllQuietly(toClose);
+    }
+
+    static boolean isJarOpenForTest(Path cachedJar) {
+        if (cachedJar == null) {
+            return false;
+        }
+        String key = canonicalize(cachedJar);
+        synchronized (OPEN_JARS_LOCK) {
+            return OPEN_JARS.containsKey(key);
+        }
+    }
+
+    private static OpenJarHandle acquireJarHandle(String cachedKey, Path cachedJar) {
+        synchronized (OPEN_JARS_LOCK) {
+            OpenJarHandle h = OPEN_JARS.get(cachedKey);
+            if (h != null && !h.evicted && !h.closed) {
+                h.activeReaders++;
+                return h;
             }
-            return opened;
+        }
+        JarFile opened;
+        try {
+            opened = new JarFile(cachedJar.toFile());
         } catch (IOException ignored) {
             return null;
+        }
+        OpenJarHandle result;
+        JarFile duplicateToClose = null;
+        List<JarFile> evictedToClose = null;
+        synchronized (OPEN_JARS_LOCK) {
+            OpenJarHandle existing = OPEN_JARS.get(cachedKey);
+            if (existing != null && !existing.evicted && !existing.closed) {
+                existing.activeReaders++;
+                duplicateToClose = opened;
+                result = existing;
+            } else {
+                OpenJarHandle created = new OpenJarHandle(opened);
+                created.activeReaders = 1;
+                OPEN_JARS.put(cachedKey, created);
+                result = created;
+                evictedToClose = evictExcessLocked(maxOpenJars, cachedKey);
+            }
+        }
+        closeQuietly(duplicateToClose);
+        closeAllQuietly(evictedToClose);
+        return result;
+    }
+
+    private static void releaseJarHandle(OpenJarHandle h) {
+        if (h == null) {
+            return;
+        }
+        JarFile toClose = null;
+        synchronized (OPEN_JARS_LOCK) {
+            h.activeReaders--;
+            if (h.evicted && h.activeReaders == 0 && !h.closed) {
+                h.closed = true;
+                toClose = h.jarFile;
+            }
+        }
+        closeQuietly(toClose);
+    }
+
+    private static List<JarFile> evictExcessLocked(int limit, String keepKey) {
+        if (OPEN_JARS.size() <= limit) {
+            return null;
+        }
+        List<JarFile> toClose = null;
+        Iterator<Map.Entry<String, OpenJarHandle>> it = OPEN_JARS.entrySet().iterator();
+        while (OPEN_JARS.size() > limit && it.hasNext()) {
+            Map.Entry<String, OpenJarHandle> entry = it.next();
+            if (keepKey != null && keepKey.equals(entry.getKey())) {
+                continue;
+            }
+            it.remove();
+            INDEXES.remove(entry.getKey());
+            OpenJarHandle eldest = entry.getValue();
+            eldest.evicted = true;
+            if (eldest.activeReaders == 0 && !eldest.closed) {
+                eldest.closed = true;
+                if (toClose == null) {
+                    toClose = new ArrayList<>();
+                }
+                toClose.add(eldest.jarFile);
+            }
+        }
+        return toClose;
+    }
+
+    private static void closeAllQuietly(List<JarFile> jars) {
+        if (jars != null) {
+            for (JarFile jf : jars) {
+                closeQuietly(jf);
+            }
+        }
+    }
+
+    private static void closeQuietly(JarFile jf) {
+        if (jf != null) {
+            try {
+                jf.close();
+            } catch (IOException ignored) {
+            }
         }
     }
 
@@ -387,6 +549,15 @@ public final class PreTransformedJarCache {
     }
 
     private static void finishDigest(MessageDigest md, String agentVersion, String transformFlags) {
+        finishDigest(md, agentVersion, transformFlags, runtimeJavaFeatureVersion());
+    }
+
+    private static void finishDigest(
+            MessageDigest md,
+            String agentVersion,
+            String transformFlags,
+            String jdkFeatureVersion
+    ) {
         md.update((byte) 0);
         md.update(FORMAT_TAG.getBytes(StandardCharsets.UTF_8));
         md.update((byte) 0);
@@ -397,6 +568,11 @@ public final class PreTransformedJarCache {
         if (transformFlags != null && !transformFlags.isEmpty()) {
             md.update(transformFlags.getBytes(StandardCharsets.UTF_8));
         }
+        String jdk = (jdkFeatureVersion == null || jdkFeatureVersion.trim().isEmpty())
+                ? runtimeJavaFeatureVersion()
+                : parseJavaFeatureVersion(jdkFeatureVersion);
+        md.update((byte) 0);
+        md.update(("jdk=" + jdk).getBytes(StandardCharsets.UTF_8));
     }
 
     private static byte[] readEntryBytes(JarFile jf, ZipEntry entry, byte[] buf) throws IOException {

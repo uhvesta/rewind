@@ -15,11 +15,14 @@ build:linux_arm64 --platforms=//bazel/platforms:linux_arm64
 build:linux_x86_64 --platforms=//bazel/platforms:linux_x86_64
 build:linux_arm64_gnu --platforms=//bazel/platforms:linux_arm64_gnu
 build:linux_x86_64_gnu --platforms=//bazel/platforms:linux_x86_64_gnu
+build:linux_arm64_glibc --platforms=//bazel/platforms:linux_arm64_glibc
+build:linux_x86_64_glibc --platforms=//bazel/platforms:linux_x86_64_glibc
 
 common --repo_contents_cache_gc_max_age=7d
 common --repo_contents_cache_gc_idle_delay=1m
 common --http_timeout_scaling=3.0
 common --downloader_config=bazel/downloader.cfg
 common --incompatible_default_to_explicit_init_py
+build --incompatible_strict_action_env
 build --java_language_version=17
 build --java_runtime_version=remotejdk_17

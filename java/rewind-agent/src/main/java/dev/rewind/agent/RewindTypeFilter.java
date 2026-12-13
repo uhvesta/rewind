@@ -207,7 +207,9 @@ final class RewindTypeFilter {
             return false;
         }
         if (internalName.startsWith("kotlin/concurrent/")
-                || internalName.startsWith("kotlin/time/")) {
+                || internalName.startsWith("kotlin/time/")
+                || "kotlin/internal/jdk8/JDK8PlatformImplementations".equals(internalName)
+                || "kotlin/internal/PlatformImplementations".equals(internalName)) {
             return false;
         }
         if (internalName.contains("$MockitoMock$")

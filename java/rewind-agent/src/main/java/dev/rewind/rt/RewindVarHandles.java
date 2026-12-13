@@ -267,9 +267,11 @@ public final class RewindVarHandles {
     // Hooks of the rewritten VarHandle access (only reached when tracking() was true at the call site)
     // ---------------------------------------------------------------------------------------------------------
 
-    /** Runtime guard of the target-aware VarHandle path: stale reads or race detection (A1:BC-12). */
+    /** Runtime guard of the target-aware VarHandle path: stale reads, race detection, or CTA (A1:BC-12). */
     public static boolean tracking() {
-        return RewindHooks.STALE_READS_ACTIVE || RewindScheduler.isDetectRacesActive();
+        return RewindHooks.STALE_READS_ACTIVE
+                || RewindScheduler.isDetectRacesActive()
+                || RewindScheduler.isDetectCheckThenActActive();
     }
 
     /** Scheduler on: weak-CAS injection is possible (args are boxed only then). */
@@ -318,22 +320,21 @@ public final class RewindVarHandles {
             boolean establishHb, String sourceFile, int line) {
         String opName = (methodName != null && !methodName.isEmpty()) ? methodName : "set";
         Object checkTarget = c0 != null ? c0 : vh;
+        if ((RewindHooks.STALE_READS_ACTIVE
+                || (establishHb && (RewindScheduler.isDetectRacesActive()
+                        || RewindScheduler.isDetectCheckThenActActive())))
+                && RewindScheduler.isActive() && vh != null) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                Resolved r = resolve(vh, c0, c1, sourceFile, line);
+                if (r.target != null) {
+                    sched.recordWeakWrite(r.target, r.fieldId, oldVal, newVal, establishHb,
+                            RewindHooks.fileLoc(sourceFile, line), r.stale);
+                }
+            }
+        }
         RewindHooks.onVarHandleAccess(VARHANDLE_OWNER, opName, sourceFile, line);
         RewindHooks.onAtomicTarget(checkTarget, VARHANDLE_OWNER, opName, sourceFile, line);
-        if ((!RewindHooks.STALE_READS_ACTIVE && !(establishHb && RewindScheduler.isDetectRacesActive()))
-                || !RewindScheduler.isActive() || vh == null) {
-            return;
-        }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched == null) {
-            return;
-        }
-        Resolved r = resolve(vh, c0, c1, sourceFile, line);
-        if (r.target == null) {
-            return;
-        }
-        sched.recordWeakWrite(r.target, r.fieldId, oldVal, newVal, establishHb,
-                RewindHooks.fileLoc(sourceFile, line), r.stale);
     }
 
     public static Object varHandleMaybeStaleObject(
@@ -342,7 +343,9 @@ public final class RewindVarHandles {
         Object checkTarget = c0 != null ? c0 : vh;
         RewindHooks.onVarHandleAccess(VARHANDLE_OWNER, opName, sourceFile, line);
         RewindHooks.onAtomicTarget(checkTarget, VARHANDLE_OWNER, opName, sourceFile, line);
-        if ((!RewindHooks.STALE_READS_ACTIVE && !(establishHb && RewindScheduler.isDetectRacesActive()))
+        if ((!RewindHooks.STALE_READS_ACTIVE
+                && !(establishHb && (RewindScheduler.isDetectRacesActive()
+                        || RewindScheduler.isDetectCheckThenActActive())))
                 || !RewindScheduler.isActive() || vh == null) {
             return actualVal;
         }

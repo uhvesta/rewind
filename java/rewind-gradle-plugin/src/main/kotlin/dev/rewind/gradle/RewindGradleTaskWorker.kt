@@ -56,7 +56,20 @@ object RewindGradleTaskWorker {
     const val KIND_JAVA_EXEC = "java_exec"
     const val KIND_CUSTOM_TASK_ACTION = "custom_task_action"
 
-    private val SENSITIVE_ENV_TOKENS = listOf("password", "secret", "token", "key", "auth")
+    const val REDACTED_PLACEHOLDER = "[REDACTED]"
+
+    private val SENSITIVE_KEY_TOKENS = listOf(
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "key",
+        "credential",
+        "auth"
+    )
+
+    private val URL_USERINFO_REGEX = Regex("([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\\s:]+:[^/@\\s]+)@")
 
     data class ReplayResult(
         val ok: Boolean,
@@ -171,7 +184,38 @@ object RewindGradleTaskWorker {
             is JavaExec -> {
                 val mainClass = runCatching { task.mainClass.orNull }.getOrNull()
                 val args = runCatching { task.args.orEmpty().toList() }.getOrDefault(emptyList())
-                val jvmArgs = runCatching { task.jvmArgs.orEmpty().toList() }.getOrDefault(emptyList())
+                val allArgs = runCatching { task.allJvmArgs.orEmpty().toList() }
+                    .getOrElse { runCatching { task.jvmArgs.orEmpty().toList() }.getOrDefault(emptyList()) }
+                    .map { redactSensitiveJvmArg(it) }
+                val explicitJvmArgs = runCatching { task.jvmArgs.orEmpty().toList() }
+                    .getOrDefault(emptyList())
+                    .map { redactSensitiveJvmArg(it) }
+                val minHeapArg = runCatching { task.minHeapSize }
+                    .getOrNull()
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { if (it.startsWith("-Xms")) it else "-Xms$it" }
+                val maxHeapArg = runCatching { task.maxHeapSize }
+                    .getOrNull()
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { if (it.startsWith("-Xmx")) it else "-Xmx$it" }
+                val jvmArgs = ArrayList<String>().apply {
+                    if (minHeapArg != null && allArgs.none { it.startsWith("-Xms") }) {
+                        add(minHeapArg)
+                    }
+                    if (maxHeapArg != null && allArgs.none { it.startsWith("-Xmx") }) {
+                        add(maxHeapArg)
+                    }
+                    addAll(allArgs)
+                    val present = this.toHashSet()
+                    for (arg in explicitJvmArgs) {
+                        if (arg !in present) {
+                            add(arg)
+                            present.add(arg)
+                        }
+                    }
+                }
                 val classpath = runCatching { task.classpath.files.map { it.absolutePath } }.getOrDefault(emptyList())
                 val workingDir = runCatching { task.workingDir.absolutePath }.getOrNull() ?: projectDirPath
                 val executable = runCatching { task.executable }.getOrNull()
@@ -179,7 +223,7 @@ object RewindGradleTaskWorker {
                     val out = LinkedHashMap<String, String>()
                     for ((k, v) in task.environment) {
                         if (v != null && !isSensitiveEnvKey(k)) {
-                            out[k] = v.toString()
+                            out[k] = scrubUrlUserinfo(v.toString())
                         }
                     }
                     out
@@ -188,7 +232,7 @@ object RewindGradleTaskWorker {
                     val out = LinkedHashMap<String, String>()
                     for ((k, v) in task.systemProperties) {
                         if (v != null) {
-                            out[k] = v.toString()
+                            out[k] = redactSystemPropertyValue(k, v.toString())
                         }
                     }
                     out
@@ -220,7 +264,7 @@ object RewindGradleTaskWorker {
                     val out = LinkedHashMap<String, String>()
                     for ((k, v) in task.inputs.properties) {
                         if (v != null) {
-                            out[k] = v.toString()
+                            out[k] = redactSystemPropertyValue(k, v.toString())
                         }
                     }
                     out
@@ -312,9 +356,23 @@ object RewindGradleTaskWorker {
         classpath: List<String>,
         environment: Map<String, String> = emptyMap(),
         systemProperties: Map<String, String> = emptyMap(),
-        outputDirs: List<String> = emptyList()
+        outputDirs: List<String> = emptyList(),
+        jvmArgs: List<String> = emptyList()
     ): File {
         bundleFile.parentFile?.mkdirs()
+        val redactedJvmArgs = jvmArgs.map { redactSensitiveJvmArg(it) }
+        val filteredEnvironment = LinkedHashMap<String, String>().apply {
+            for ((k, v) in environment) {
+                if (!isSensitiveEnvKey(k)) {
+                    put(k, scrubUrlUserinfo(v))
+                }
+            }
+        }
+        val redactedSystemProperties = LinkedHashMap<String, String>().apply {
+            for ((k, v) in systemProperties) {
+                put(k, redactSystemPropertyValue(k, v))
+            }
+        }
         val payload = linkedMapOf<String, Any?>(
             "schemaVersion" to BUNDLE_SCHEMA_VERSION,
             "bundleKind" to KIND_JAVA_EXEC,
@@ -327,11 +385,11 @@ object RewindGradleTaskWorker {
             "outputFiles" to emptyList<String>(),
             "mainClass" to mainClass,
             "args" to args,
-            "jvmArgs" to emptyList<String>(),
+            "jvmArgs" to redactedJvmArgs,
             "classpath" to classpath,
             "executable" to null,
-            "environment" to environment,
-            "systemProperties" to systemProperties,
+            "environment" to filteredEnvironment,
+            "systemProperties" to redactedSystemProperties,
             "failureClass" to null,
             "failureMessage" to null,
             "capturedAtEpochMs" to System.currentTimeMillis()
@@ -351,6 +409,11 @@ object RewindGradleTaskWorker {
         outputDirs: List<String> = emptyList()
     ): File {
         bundleFile.parentFile?.mkdirs()
+        val redactedInputProperties = LinkedHashMap<String, String>().apply {
+            for ((k, v) in inputProperties) {
+                put(k, redactSystemPropertyValue(k, v))
+            }
+        }
         val payload = linkedMapOf<String, Any?>(
             "schemaVersion" to BUNDLE_SCHEMA_VERSION,
             "bundleKind" to KIND_CUSTOM_TASK_ACTION,
@@ -365,7 +428,7 @@ object RewindGradleTaskWorker {
             "actionMethod" to actionMethod,
             "workActionClass" to null,
             "actionClasspath" to actionClasspath,
-            "inputProperties" to inputProperties,
+            "inputProperties" to redactedInputProperties,
             "inputFiles" to emptyList<String>(),
             "failureClass" to null,
             "failureMessage" to null,
@@ -712,7 +775,10 @@ object RewindGradleTaskWorker {
                 cmd.add(executable ?: currentJavaBin())
                 cmd.addAll(jvmArgs)
                 for ((k, v) in sysProps) {
-                    cmd.add("-D$k=$v")
+                    val prefix = "-D$k="
+                    if (jvmArgs.none { it.startsWith(prefix) }) {
+                        cmd.add("$prefix$v")
+                    }
                 }
                 if (classpath.isNotEmpty()) {
                     cmd.add("-cp")
@@ -845,6 +911,16 @@ object RewindGradleTaskWorker {
             if (Modifier.isStatic(method.modifiers)) {
                 method.invoke(null)
             } else {
+                if (Modifier.isAbstract(cls.modifiers)) {
+                    return ReplayResult(
+                        ok = false,
+                        status = "error",
+                        exitCode = 2,
+                        durationMs = elapsedMs(),
+                        failureClass = "InstantiationException",
+                        failureMessage = "Cannot instantiate abstract Gradle task class $actionClassName in-process"
+                    )
+                }
                 val ctor = cls.getDeclaredConstructor()
                 ctor.isAccessible = true
                 val instance = ctor.newInstance()
@@ -1185,9 +1261,33 @@ object RewindGradleTaskWorker {
         return paths.toList()
     }
 
-    private fun isSensitiveEnvKey(key: String): Boolean {
+    internal fun isSensitivePropertyKey(key: String): Boolean {
+        if (key.isBlank()) return false
         val lower = key.lowercase(Locale.ROOT)
-        return SENSITIVE_ENV_TOKENS.any { lower.contains(it) }
+        return SENSITIVE_KEY_TOKENS.any { lower.contains(it) }
+    }
+
+    private fun isSensitiveEnvKey(key: String): Boolean = isSensitivePropertyKey(key)
+
+    internal fun scrubUrlUserinfo(value: String): String =
+        URL_USERINFO_REGEX.replace(value, "$1[REDACTED]@")
+
+    internal fun redactSystemPropertyValue(key: String, value: String): String =
+        if (isSensitivePropertyKey(key)) REDACTED_PLACEHOLDER else scrubUrlUserinfo(value)
+
+    internal fun redactSensitiveJvmArg(arg: String): String {
+        if (arg.startsWith("-D") && arg.length > 2) {
+            val eqIdx = arg.indexOf('=')
+            if (eqIdx > 2) {
+                val propKey = arg.substring(2, eqIdx)
+                if (isSensitivePropertyKey(propKey)) {
+                    return "-D$propKey=$REDACTED_PLACEHOLDER"
+                }
+                val propVal = arg.substring(eqIdx + 1)
+                return "-D$propKey=${scrubUrlUserinfo(propVal)}"
+            }
+        }
+        return scrubUrlUserinfo(arg)
     }
 
     private fun unwrapFailure(failure: Throwable?): Throwable? {

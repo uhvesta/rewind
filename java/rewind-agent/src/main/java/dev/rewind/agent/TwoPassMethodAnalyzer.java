@@ -3,6 +3,7 @@ package dev.rewind.agent;
 import dev.rewind.rt.RewindHooks;
 import dev.rewind.rt.RewindSurgicalStrategy;
 import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ConstantDynamic;
 import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
@@ -351,6 +352,55 @@ public final class TwoPassMethodAnalyzer {
             "poll"
     );
 
+    private static final Set<String> YIELDING_ATOMIC_OWNERS = unmodifiableSet(
+            "java/util/concurrent/atomic/AtomicInteger",
+            "java/util/concurrent/atomic/AtomicLong",
+            "java/util/concurrent/atomic/AtomicBoolean",
+            "java/util/concurrent/atomic/AtomicReference",
+            "java/util/concurrent/atomic/AtomicIntegerArray",
+            "java/util/concurrent/atomic/AtomicLongArray",
+            "java/util/concurrent/atomic/AtomicReferenceArray",
+            "java/util/concurrent/atomic/AtomicIntegerFieldUpdater",
+            "java/util/concurrent/atomic/AtomicLongFieldUpdater",
+            "java/util/concurrent/atomic/AtomicReferenceFieldUpdater",
+            "java/util/concurrent/atomic/AtomicStampedReference",
+            "java/util/concurrent/atomic/AtomicMarkableReference",
+            "java/util/concurrent/atomic/LongAdder",
+            "java/util/concurrent/atomic/DoubleAdder",
+            "java/util/concurrent/atomic/LongAccumulator",
+            "java/util/concurrent/atomic/DoubleAccumulator"
+    );
+
+    private static final Set<String> YIELDING_ATOMIC_EXACT_METHODS = unmodifiableSet(
+            "get",
+            "set",
+            "lazySet",
+            "compareAndSet",
+            "getAcquire",
+            "getOpaque",
+            "getPlain",
+            "setRelease",
+            "setOpaque",
+            "setPlain",
+            "add",
+            "increment",
+            "decrement",
+            "sum",
+            "reset",
+            "sumThenReset",
+            "accumulate",
+            "getThenReset",
+            "longValue",
+            "intValue",
+            "doubleValue",
+            "floatValue",
+            "getReference",
+            "getStamp",
+            "isMarked",
+            "attemptStamp",
+            "attemptMark"
+    );
+
     private TwoPassMethodAnalyzer() {
     }
 
@@ -549,7 +599,7 @@ public final class TwoPassMethodAnalyzer {
         Set<String> localEfFields = surgicalMode
                 ? Collections.<String>emptySet()
                 : detectLocalEffectivelyFinalFields(
-                        classNode, className, privateStaticCandidates, privateInstanceCandidates);
+                        classNode, className, privateStaticCandidates, privateInstanceCandidates, safeSummary);
 
         // Pass 2: Per-method analysis & computeMaxs check.
         int classMajorVersion = classNode.version & 0xFFFF;
@@ -647,7 +697,8 @@ public final class TwoPassMethodAnalyzer {
             ClassNode classNode,
             String className,
             Set<String> privateStaticCandidates,
-            Set<String> privateInstanceCandidates
+            Set<String> privateInstanceCandidates,
+            ClassSummaryIndex summaryIndex
     ) {
         if (privateStaticCandidates.isEmpty() && privateInstanceCandidates.isEmpty()) {
             return Collections.emptySet();
@@ -678,7 +729,7 @@ public final class TwoPassMethodAnalyzer {
                 }
 
                 if (isInit && !instanceCandidates.isEmpty()) {
-                    InitThisCheckResult initRes = checkInitThisAndFieldWrites(classNode, className, m);
+                    InitThisCheckResult initRes = checkInitThisAndFieldWrites(classNode, className, m, summaryIndex);
                     if (initRes.thisEscaped) {
                         anyInitEscapedThis = true;
                     }
@@ -702,7 +753,8 @@ public final class TwoPassMethodAnalyzer {
     private static InitThisCheckResult checkInitThisAndFieldWrites(
             ClassNode classNode,
             String className,
-            MethodNode m
+            MethodNode m,
+            ClassSummaryIndex summaryIndex
     ) {
         InitThisCheckResult result = new InitThisCheckResult();
         List<AbstractInsnNode> insns = new ArrayList<>();
@@ -793,7 +845,9 @@ public final class TwoPassMethodAnalyzer {
                 case Opcodes.LDC: {
                     Object cst = ((LdcInsnNode) insn).cst;
                     sp = pushInt(stack, sp, THIS_OTHER);
-                    if (cst instanceof Long || cst instanceof Double) {
+                    if (cst instanceof Long
+                            || cst instanceof Double
+                            || (cst instanceof ConstantDynamic && ((ConstantDynamic) cst).getSize() == 2)) {
                         sp = pushInt(stack, sp, THIS_OTHER);
                     }
                     break;
@@ -1066,10 +1120,26 @@ public final class TwoPassMethodAnalyzer {
                     if (op != Opcodes.INVOKESTATIC) {
                         int recv = stack[--sp];
                         if (recv == THIS_REF) {
-                            boolean allowedSuperOrThisInit = op == Opcodes.INVOKESPECIAL
-                                    && "<init>".equals(min.name)
-                                    && (className.equals(min.owner) || min.owner.equals(classNode.superName));
-                            if (!allowedSuperOrThisInit) {
+                            boolean safeSuperInit = false;
+                            if (op == Opcodes.INVOKESPECIAL && "<init>".equals(min.name)) {
+                                if (className.equals(min.owner)
+                                        || "java/lang/Object".equals(min.owner)
+                                        || "java/lang/Enum".equals(min.owner)
+                                        || "java/lang/Record".equals(min.owner)
+                                        || "java/lang/Throwable".equals(min.owner)
+                                        || "java/lang/Exception".equals(min.owner)
+                                        || "java/lang/RuntimeException".equals(min.owner)
+                                        || "java/lang/Error".equals(min.owner)) {
+                                    safeSuperInit = true;
+                                } else if (min.owner.equals(classNode.superName) && summaryIndex != null && !summaryIndex.isEmpty()) {
+                                    int cf = summaryIndex.getMethodFlags(min.owner, "<init>", min.desc);
+                                    // Bit 6 (0x0040) is arg0 (this) escape in FLAG_ARG_ESCAPE_MASK (0x3FC0)
+                                    if (cf >= 0 && (cf & 0x0040) == 0) {
+                                        safeSuperInit = true;
+                                    }
+                                }
+                            }
+                            if (!safeSuperInit) {
                                 result.thisEscaped = true;
                             }
                         }
@@ -1891,8 +1961,7 @@ public final class TwoPassMethodAnalyzer {
                 && (name.startsWith("find") || name.startsWith("unreflect"))) {
             return true;
         }
-        if (("sun/misc/Unsafe".equals(owner) || "jdk/internal/misc/Unsafe".equals(owner))
-                && name.startsWith("put")) {
+        if ("sun/misc/Unsafe".equals(owner) || "jdk/internal/misc/Unsafe".equals(owner)) {
             return true;
         }
         if ("java/util/concurrent/CompletableFuture".equals(owner)
@@ -2029,7 +2098,12 @@ public final class TwoPassMethodAnalyzer {
             return name.startsWith("park") || "unpark".equals(name);
         }
         if (owner.startsWith("java/util/concurrent/atomic/")) {
-            return true;
+            return YIELDING_ATOMIC_OWNERS.contains(owner)
+                    && (YIELDING_ATOMIC_EXACT_METHODS.contains(name)
+                            || name.startsWith("weakCompareAndSet")
+                            || name.startsWith("compareAndExchange")
+                            || name.startsWith("getAnd")
+                            || name.endsWith("AndGet"));
         }
         if (owner.startsWith("java/util/concurrent/locks/")) {
             return YIELDING_LOCK_METHODS.contains(name);
@@ -2311,7 +2385,9 @@ public final class TwoPassMethodAnalyzer {
                 case Opcodes.LDC: {
                     Object cst = ((LdcInsnNode) insn).cst;
                     sp = pushSlot(stack, tStack, sp, VAL_NONE, false);
-                    if (cst instanceof Long || cst instanceof Double) {
+                    if (cst instanceof Long
+                            || cst instanceof Double
+                            || (cst instanceof ConstantDynamic && ((ConstantDynamic) cst).getSize() == 2)) {
                         sp = pushSlot(stack, tStack, sp, VAL_NONE, false);
                     }
                     break;
@@ -2914,7 +2990,8 @@ public final class TwoPassMethodAnalyzer {
                     if (target != null && target.intValue() < n) {
                         if (!mergeDataflowState(
                                 target.intValue(), locals, stack, tLocals, tStack, sp,
-                                inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue)) {
+                                inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue,
+                                out.escapedAllocIds)) {
                             out.degraded = true;
                             return out;
                         }
@@ -2938,7 +3015,8 @@ public final class TwoPassMethodAnalyzer {
                     if (target != null && target.intValue() < n) {
                         if (!mergeDataflowState(
                                 target.intValue(), locals, stack, tLocals, tStack, sp,
-                                inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue)) {
+                                inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue,
+                                out.escapedAllocIds)) {
                             out.degraded = true;
                             return out;
                         }
@@ -2951,7 +3029,8 @@ public final class TwoPassMethodAnalyzer {
                     if (target != null && target.intValue() < n) {
                         if (!mergeDataflowState(
                                 target.intValue(), locals, stack, tLocals, tStack, sp,
-                                inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue)) {
+                                inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue,
+                                out.escapedAllocIds)) {
                             out.degraded = true;
                             return out;
                         }
@@ -2964,7 +3043,8 @@ public final class TwoPassMethodAnalyzer {
                     if (target != null && target.intValue() < n) {
                         if (!mergeDataflowState(
                                 target.intValue(), locals, stack, tLocals, tStack, sp,
-                                inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue)) {
+                                inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue,
+                                out.escapedAllocIds)) {
                             out.degraded = true;
                             return out;
                         }
@@ -2985,7 +3065,8 @@ public final class TwoPassMethodAnalyzer {
                     if (!propagateDfSwitchTargets(
                             ts.dflt, ts.labels, labelToOrdinal, n,
                             locals, stack, tLocals, tStack, sp,
-                            inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue)) {
+                            inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue,
+                            out.escapedAllocIds)) {
                         out.degraded = true;
                         return out;
                     }
@@ -3002,7 +3083,8 @@ public final class TwoPassMethodAnalyzer {
                     if (!propagateDfSwitchTargets(
                             ls.dflt, ls.labels, labelToOrdinal, n,
                             locals, stack, tLocals, tStack, sp,
-                            inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue)) {
+                            inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue,
+                            out.escapedAllocIds)) {
                         out.degraded = true;
                         return out;
                     }
@@ -3061,7 +3143,8 @@ public final class TwoPassMethodAnalyzer {
                         boolean[] exTimeStack = new boolean[maxStack];
                         if (!mergeDataflowState(
                                 handlerOrd.intValue(), locals, exStack, tLocals, exTimeStack, 1,
-                                inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue)) {
+                                inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue,
+                                out.escapedAllocIds)) {
                             out.degraded = true;
                             return out;
                         }
@@ -3072,7 +3155,8 @@ public final class TwoPassMethodAnalyzer {
             if (fallsThrough && idx + 1 < n) {
                 if (!mergeDataflowState(
                         idx + 1, locals, stack, tLocals, tStack, sp,
-                        inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue)) {
+                        inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue,
+                        out.escapedAllocIds)) {
                     out.degraded = true;
                     return out;
                 }
@@ -3098,14 +3182,16 @@ public final class TwoPassMethodAnalyzer {
             boolean[][] inTimeStack,
             int[] inSp,
             ArrayDeque<Integer> worklist,
-            boolean[] inQueue
+            boolean[] inQueue,
+            Set<Integer> escapedAllocIds
     ) {
         if (dflt != null) {
             Integer t = labelToOrdinal.get(dflt);
             if (t != null && t.intValue() < n) {
                 if (!mergeDataflowState(
                         t.intValue(), locals, stack, tLocals, tStack, sp,
-                        inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue)) {
+                        inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue,
+                        escapedAllocIds)) {
                     return false;
                 }
             }
@@ -3119,7 +3205,8 @@ public final class TwoPassMethodAnalyzer {
                 if (t != null && t.intValue() < n) {
                     if (!mergeDataflowState(
                             t.intValue(), locals, stack, tLocals, tStack, sp,
-                            inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue)) {
+                            inLocals, inStack, inTimeLocals, inTimeStack, inSp, worklist, inQueue,
+                            escapedAllocIds)) {
                         return false;
                     }
                 }
@@ -3141,7 +3228,8 @@ public final class TwoPassMethodAnalyzer {
             boolean[][] inTimeStack,
             int[] inSp,
             ArrayDeque<Integer> worklist,
-            boolean[] inQueue
+            boolean[] inQueue,
+            Set<Integer> escapedAllocIds
     ) {
         if (inSp[target] < 0) {
             inLocals[target] = locals.clone();
@@ -3162,8 +3250,16 @@ public final class TwoPassMethodAnalyzer {
         long[] targetLocals = inLocals[target];
         boolean[] targetTimeLocals = inTimeLocals[target];
         for (int i = 0; i < locals.length && i < targetLocals.length; i++) {
-            long joined = joinVal(targetLocals[i], locals[i]);
-            if (joined != targetLocals[i]) {
+            long prev = targetLocals[i];
+            long incoming = locals[i];
+            long joined = joinVal(prev, incoming);
+            if (joined == VAL_SHARED
+                    && (isFreshArray(prev) || isFreshCollection(prev)
+                            || isFreshArray(incoming) || isFreshCollection(incoming))) {
+                markEscapedIfFresh(escapedAllocIds, prev);
+                markEscapedIfFresh(escapedAllocIds, incoming);
+            }
+            if (joined != prev) {
                 targetLocals[i] = joined;
                 changed = true;
             }
@@ -3175,8 +3271,16 @@ public final class TwoPassMethodAnalyzer {
         long[] targetStack = inStack[target];
         boolean[] targetTimeStack = inTimeStack[target];
         for (int i = 0; i < sp; i++) {
-            long joined = joinVal(targetStack[i], stack[i]);
-            if (joined != targetStack[i]) {
+            long prev = targetStack[i];
+            long incoming = stack[i];
+            long joined = joinVal(prev, incoming);
+            if (joined == VAL_SHARED
+                    && (isFreshArray(prev) || isFreshCollection(prev)
+                            || isFreshArray(incoming) || isFreshCollection(incoming))) {
+                markEscapedIfFresh(escapedAllocIds, prev);
+                markEscapedIfFresh(escapedAllocIds, incoming);
+            }
+            if (joined != prev) {
                 targetStack[i] = joined;
                 changed = true;
             }

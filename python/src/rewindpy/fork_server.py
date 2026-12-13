@@ -20,6 +20,7 @@ from . import _orig
 from .patch import install_patches, is_patched, uninstall_patches
 from .prng import python_hash_seed
 from .protocol import (
+    STARTUP_PYTHONHASHSEED,
     VALID_STRATEGIES,
     FailureInfo,
     HarnessConfigError,
@@ -38,6 +39,7 @@ from .scheduler import (
     ProcessWatchdog,
     RewindAbortError,
     RewindScheduler,
+    get_active_scheduler,
     resolve_parent_pid,
     resolve_wall_timeout_ms,
     set_active_process_watchdog,
@@ -72,6 +74,19 @@ def _can_fork(allow_fork: bool = True) -> bool:
     )
 
 
+def _write_all_fd(fd: int, data: bytes) -> None:
+    """Write all bytes to a raw file descriptor, retrying on short writes or EINTR."""
+    view = memoryview(data)
+    while view:
+        try:
+            written = _orig.orig_os_write(fd, view)
+        except InterruptedError:
+            continue
+        if written <= 0:
+            raise OSError("Short/zero write to pipe fd")
+        view = view[written:]
+
+
 def _write_json_line(out_stream: TextIO, payload: dict[str, Any]) -> None:
     """Write a single JSON line and flush immediately."""
     out_stream.write(json.dumps(payload, separators=(",", ":")) + "\n")
@@ -89,34 +104,49 @@ def _write_worker_config_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 def _preimport_target_hints(target_hints: Sequence[str], project_root: Path) -> None:
     """Pre-import pytest and any target hint modules/files once before forking."""
-    try:
-        import pytest  # noqa: F401
-    except Exception:
-        pass
+    if get_active_scheduler() is not None:
+        return
 
-    for raw_hint in target_hints:
-        hint = str(raw_hint).strip()
-        if not hint:
-            continue
-        file_part = _split_nodeid(hint)[0].strip()
-        if not file_part:
-            continue
+    orig_rng_state = _orig.orig_random_inst.getstate()
+    random_mod = sys.modules.get("random")
+    random_state = (
+        random_mod.getstate()
+        if random_mod is not None and hasattr(random_mod, "getstate")
+        else None
+    )
+    try:
         try:
-            cand = Path(file_part)
-            resolved = cand.resolve() if cand.is_absolute() else (project_root / cand).resolve()
-            if resolved.is_file() and resolved.suffix == ".py":
-                # Do not pre-import pytest test files before pytest installs AssertionRewritingHook,
-                # otherwise forked runs execute un-rewritten assert bytecode that diverges from
-                # cold `rewindpy.worker` runs on assert lines.
-                if resolved.name.startswith("test_") or resolved.name.endswith("_test.py"):
-                    continue
-                _load_module_from_path(resolved, project_root)
-                continue
-            if "::" not in hint and os.sep not in file_part and "/" not in file_part:
-                importlib.import_module(file_part)
+            import pytest  # noqa: F401
         except Exception:
-            # Target hints are best-effort warmups; ignore unimportable hints gracefully.
-            continue
+            pass
+
+        for raw_hint in target_hints:
+            hint = str(raw_hint).strip()
+            if not hint:
+                continue
+            file_part = _split_nodeid(hint)[0].strip()
+            if not file_part:
+                continue
+            try:
+                cand = Path(file_part)
+                resolved = cand.resolve() if cand.is_absolute() else (project_root / cand).resolve()
+                if resolved.is_file() and resolved.suffix == ".py":
+                    # Do not pre-import pytest test files before pytest installs AssertionRewritingHook,
+                    # otherwise forked runs execute un-rewritten assert bytecode that diverges from
+                    # cold `rewindpy.worker` runs on assert lines.
+                    if resolved.name.startswith("test_") or resolved.name.endswith("_test.py"):
+                        continue
+                    _load_module_from_path(resolved, project_root)
+                    continue
+                if "::" not in hint and os.sep not in file_part and "/" not in file_part:
+                    importlib.import_module(file_part)
+            except Exception:
+                # Target hints are best-effort warmups; ignore unimportable hints gracefully.
+                continue
+    finally:
+        if random_state is not None and random_mod is not None and hasattr(random_mod, "setstate"):
+            random_mod.setstate(random_state)
+        _orig.orig_random_inst.setstate(orig_rng_state)
 
 
 def _extract_run_dir_from_request(raw: dict[str, Any]) -> Path | None:
@@ -421,10 +451,34 @@ def _read_or_write_crash_result(cfg: WorkerConfig, message: str) -> dict[str, An
     return err_res.to_dict()
 
 
+def _flush_probe_result(cfg: WorkerConfig, res: WorkerResult | None, fallback_message: str) -> int:
+    """Persist a probe child's WorkerResult (or crash fallback) and return its exit code."""
+    _orig.orig_os_makedirs(cfg.run_dir, exist_ok=True)
+    if res is not None:
+        write_worker_result(cfg.run_dir / ".worker_result.json", res)
+        if cfg.probe_outcome_path is not None:
+            write_probe_outcome(
+                cfg.probe_outcome_path,
+                ProbeOutcome.from_worker_result(
+                    res,
+                    has_json_fallback=True,
+                    seed=cfg.seed,
+                    pass_fast=cfg.pass_fast,
+                ),
+                slot_index=cfg.probe_outcome_slot,
+            )
+        return res.exit_code
+    _read_or_write_crash_result(cfg, fallback_message)
+    return 1
+
+
 def _build_run_response(mode: str, cfg: WorkerConfig, pid: int, result_dict: dict[str, Any]) -> dict[str, Any]:
     """Assemble standardized JSON RPC response for a completed run."""
     result_path = cfg.run_dir / ".worker_result.json"
     manifest_path = cfg.run_dir / "manifest.json"
+    merged_result = dict(result_dict)
+    if "pythonHashSeed" not in merged_result and STARTUP_PYTHONHASHSEED is not None:
+        merged_result["pythonHashSeed"] = STARTUP_PYTHONHASHSEED
     return {
         "ok": True,
         "mode": mode,
@@ -432,7 +486,8 @@ def _build_run_response(mode: str, cfg: WorkerConfig, pid: int, result_dict: dic
         "pid": pid,
         "resultPath": str(result_path),
         "manifestPath": str(manifest_path) if manifest_path.is_file() else None,
-        **result_dict,
+        "pythonHashSeed": STARTUP_PYTHONHASHSEED,
+        **merged_result,
     }
 
 
@@ -509,6 +564,8 @@ def _execute_forked(
     eff_cfg = cfg
     if pid == 0:
         exit_code = 1
+        child_result_written = False
+        child_err_msg: str | None = None
         set_active_process_watchdog(None)
         child_pw: ProcessWatchdog | None = None
         try:
@@ -539,14 +596,18 @@ def _execute_forked(
                 granularity=eff_cfg.granularity,
             )
             _redirect_child_fds(eff_cfg.run_dir)
-            os.environ["PYTHONHASHSEED"] = str(python_hash_seed(eff_cfg.seed))
+            if STARTUP_PYTHONHASHSEED is not None:
+                os.environ["PYTHONHASHSEED"] = STARTUP_PYTHONHASHSEED
             _orig.orig_random_inst.seed(eff_cfg.seed)
             res = execute_worker_config(eff_cfg, write_result=True)
+            child_result_written = True
             exit_code = res.exit_code
         except BaseException as exc:
+            child_err_msg = f"Forked child error: {exc}"
             try:
                 sys.stderr.write(f"rewindpy.fork_server child error: {exc}\n")
-                _read_or_write_crash_result(eff_cfg, f"Forked child error: {exc}")
+                _read_or_write_crash_result(eff_cfg, child_err_msg)
+                child_result_written = True
             except BaseException:
                 pass
             exit_code = 1
@@ -561,6 +622,13 @@ def _execute_forked(
                 except BaseException:
                     pass
             set_active_process_watchdog(None)
+            if not child_result_written and not (eff_cfg.run_dir / ".worker_result.json").is_file():
+                try:
+                    _read_or_write_crash_result(
+                        eff_cfg, child_err_msg or "Forked child exited without writing result"
+                    )
+                except BaseException:
+                    pass
             try:
                 sys.stdout.flush()
                 sys.stderr.flush()
@@ -1005,6 +1073,9 @@ def _execute_checkpoint_mid_exec(
         mid_exec_succeeded = False
         exit_code = 1
         eff_cfg = base_cfg
+        session: RewindSession | None = None
+        probe_result_written = False
+        last_exc_msg: str | None = None
         base_pw: ProcessWatchdog | None = None
         probe_pw: ProcessWatchdog | None = None
         base_t0 = _orig.orig_monotonic()
@@ -1034,7 +1105,8 @@ def _execute_checkpoint_mid_exec(
                 granularity=eff_cfg.granularity,
             )
             _redirect_child_fds(eff_cfg.run_dir)
-            os.environ["PYTHONHASHSEED"] = str(python_hash_seed(eff_cfg.seed))
+            if STARTUP_PYTHONHASHSEED is not None:
+                os.environ["PYTHONHASHSEED"] = STARTUP_PYTHONHASHSEED
             _orig.orig_random_inst.seed(eff_cfg.seed)
 
             project_root = (eff_cfg.project_root or resolved_root).resolve()
@@ -1087,7 +1159,8 @@ def _execute_checkpoint_mid_exec(
                         except OSError:
                             pass
                         _redirect_child_fds(p_cfg.run_dir)
-                        os.environ["PYTHONHASHSEED"] = str(python_hash_seed(p_cfg.seed))
+                        if STARTUP_PYTHONHASHSEED is not None:
+                            os.environ["PYTHONHASHSEED"] = STARTUP_PYTHONHASHSEED
 
                         from .protocol import open_raw_fd_file
 
@@ -1144,12 +1217,35 @@ def _execute_checkpoint_mid_exec(
                         return
 
                     p_wait_status = -1
+                    probe_deadline: float | None = None
+                    if wall_ms > 0:
+                        probe_deadline = _orig.orig_monotonic() + (wall_ms + _wall_grace_ms(wall_ms)) / 1000.0 + 2.0
                     while True:
                         try:
-                            _, p_wait_status = os.waitpid(p_pid, 0)
-                            break
+                            wpid, st = os.waitpid(p_pid, os.WNOHANG if probe_deadline is not None else 0)
                         except InterruptedError:
                             continue
+                        except ChildProcessError:
+                            break
+                        if wpid == p_pid:
+                            p_wait_status = st
+                            break
+                        if probe_deadline is not None and _orig.orig_monotonic() >= probe_deadline:
+                            try:
+                                _orig.orig_os_kill(p_pid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                            while True:
+                                try:
+                                    _, p_wait_status = os.waitpid(p_pid, 0)
+                                    break
+                                except InterruptedError:
+                                    continue
+                                except ChildProcessError:
+                                    p_wait_status = -1
+                                    break
+                            break
+                        _orig.orig_sleep(0.005)
                     p_res = _reconcile_attempt_result(
                         p_cfg, f"Mid-exec forked probe pid={p_pid}", p_wait_status, extra_env=extra_env
                     )
@@ -1235,14 +1331,10 @@ def _execute_checkpoint_mid_exec(
             )
             res = session.run(target_fn, write_result=False)
             if is_probe_child and active_probe_cfg is not None:
-                write_worker_result(active_probe_cfg.run_dir / ".worker_result.json", res)
-                if active_probe_cfg.probe_outcome_path is not None:
-                    write_probe_outcome(
-                        active_probe_cfg.probe_outcome_path,
-                        ProbeOutcome.from_worker_result(res, has_json_fallback=True),
-                        slot_index=active_probe_cfg.probe_outcome_slot,
-                    )
-                exit_code = res.exit_code
+                exit_code = _flush_probe_result(
+                    active_probe_cfg, res, "Probe finished without result"
+                )
+                probe_result_written = True
             else:
                 msg = json.dumps(
                     {
@@ -1253,23 +1345,29 @@ def _execute_checkpoint_mid_exec(
                     separators=(",", ":"),
                 ).encode("utf-8")
                 _orig.orig_os_makedirs(eff_cfg.run_dir, exist_ok=True)
-                os.write(w_fd, msg)
+                _write_all_fd(w_fd, msg)
                 exit_code = 0
         except BaseException as exc:
+            last_exc_msg = f"Probe child error: {exc}"
             if is_probe_child and active_probe_cfg is not None:
                 try:
-                    _read_or_write_crash_result(active_probe_cfg, f"Probe child error: {exc}")
+                    exit_code = _flush_probe_result(
+                        active_probe_cfg,
+                        session.result if session is not None else None,
+                        last_exc_msg,
+                    )
+                    probe_result_written = True
                 except BaseException:
-                    pass
+                    exit_code = 1
             else:
                 try:
-                    os.write(
+                    _write_all_fd(
                         w_fd,
                         json.dumps({"usedMidExecFork": False, "frozenGc": False, "probes": []}).encode("utf-8"),
                     )
                 except BaseException:
                     pass
-            exit_code = 1
+                exit_code = 1
         finally:
             try:
                 terminate_tracked_child_processes()
@@ -1282,6 +1380,15 @@ def _execute_checkpoint_mid_exec(
                     except BaseException:
                         pass
             set_active_process_watchdog(None)
+            if is_probe_child and active_probe_cfg is not None and not probe_result_written:
+                try:
+                    _flush_probe_result(
+                        active_probe_cfg,
+                        session.result if session is not None else None,
+                        last_exc_msg or "Probe child exited before writing result",
+                    )
+                except BaseException:
+                    pass
             if not is_probe_child:
                 try:
                     os.close(w_fd)
@@ -1444,12 +1551,19 @@ def _execute_fork_at_step(
     ]
 
     if checkpoint_step == 0 and _can_fork(allow_fork=allow_fork):
-        frozen_gc = False
-        if hasattr(gc, "freeze"):
+        already_frozen = bool(hasattr(gc, "get_freeze_count") and gc.get_freeze_count() > 0)
+        froze_here = False
+        frozen_gc = already_frozen
+        if not already_frozen and hasattr(gc, "freeze"):
             gc.collect()
             gc.freeze()
+            froze_here = True
             frozen_gc = True
-        results = [_execute_forked(p_cfg, extra_env, out_stream) for p_cfg in probe_configs]
+        try:
+            results = [_execute_forked(p_cfg, extra_env, out_stream) for p_cfg in probe_configs]
+        finally:
+            if froze_here and hasattr(gc, "unfreeze"):
+                gc.unfreeze()
         return {
             "ok": True,
             "type": "fork_at_step",
@@ -1556,21 +1670,20 @@ def serve(
 
     ensure_supported_python()
     initial_patched = is_patched()
-    install_patches()
     frozen = False
 
     try:
+        if initial_patched:
+            uninstall_patches()
         resolved_root = (Path(project_root) if project_root else Path.cwd()).resolve()
         if str(resolved_root) not in sys.path:
             sys.path.insert(0, str(resolved_root))
         with redirect_stdout(sys.stderr):
             _preimport_target_hints(target_hints, resolved_root)
-        if allow_fork:
-            uninstall_patches()
-            if hasattr(gc, "freeze"):
-                gc.collect()
-                gc.freeze()
-                frozen = True
+        if allow_fork and hasattr(gc, "freeze"):
+            gc.collect()
+            gc.freeze()
+            frozen = True
 
         for raw_line in _rpc_lines(in_stream, parent_pids, initial_ppid):
             line = raw_line.strip()
@@ -1594,6 +1707,7 @@ def serve(
                         "type": "pong",
                         "pid": os.getpid(),
                         "canFork": _can_fork(allow_fork=allow_fork),
+                        "pythonHashSeed": STARTUP_PYTHONHASHSEED,
                     },
                 )
                 continue
