@@ -2309,19 +2309,41 @@ pub fn prove_schedule_causation(
         guard.discard(&det_rec.run_id);
     }
 
-    let cause_kind = if budget_exhausted && !branch_points.is_empty() {
-        "probe_budget_exhausted"
+    let (cause_kind, explanation) = if outcome_breakdown.target_pass > 0 {
+        (
+            "passing_candidates_unverified",
+            format!(
+                "{} single-flip probe(s) turned '{}' into PASS within {} probes (candidate branch points: {}), but none satisfied strict prefix-identity and bit-identical cold-replay verification.",
+                outcome_breakdown.target_pass,
+                fail_rec.run_id,
+                probes_executed,
+                branch_points.len()
+            ),
+        )
+    } else if budget_exhausted && !branch_points.is_empty() {
+        (
+            "probe_budget_exhausted",
+            format!(
+                "No single scheduling branch-point flip turned '{}' into PASS within {} probes (candidate branch points: {}).",
+                fail_rec.run_id,
+                probes_executed,
+                branch_points.len()
+            ),
+        )
     } else {
-        "no_single_switch_witness"
+        (
+            "no_single_switch_witness",
+            format!(
+                "No single scheduling branch-point flip turned '{}' into PASS within {} probes (candidate branch points: {}).",
+                fail_rec.run_id,
+                probes_executed,
+                branch_points.len()
+            ),
+        )
     };
     let mut proof = build_inconclusive_proof(
         cause_kind,
-        format!(
-            "No single scheduling branch-point flip turned '{}' into PASS within {} probes (candidate branch points: {}).",
-            fail_rec.run_id,
-            probes_executed,
-            branch_points.len()
-        ),
+        explanation,
         Some(fail_rec.run_id.clone()),
         Some(fail_rec.target.clone()),
         Some(fail_rec.seed),

@@ -606,7 +606,13 @@ impl WarmWorkerPool {
             deferred_cache,
         )?;
 
-        if !should_verify {
+        let is_wall_timeout = warm_outcome.record.status == RunStatus::Timeout
+            && warm_outcome
+                .record
+                .failure
+                .as_ref()
+                .is_some_and(|f| f.kind == "wall_timeout");
+        if !should_verify || is_wall_timeout {
             return Ok(warm_outcome);
         }
 
@@ -666,6 +672,8 @@ impl WarmWorkerPool {
                         assertion_entry: warm_outcome.record.assertion_entry,
                         causal_boundary_reached: warm_outcome.record.causal_boundary_reached,
                         valid_completion: warm_outcome.record.valid_completion,
+                        source_run_id: Some(warm_outcome.record.run_id.clone()),
+                        command: warm_outcome.record.command.clone(),
                         cached_at_utc: Utc::now().to_rfc3339(),
                     };
                     let _ = cache.put(&entry);
@@ -873,6 +881,16 @@ h = "sha256:" + hashlib.sha256(ev.encode("utf-8")).hexdigest()
             executor_descriptors: None,
             queue_delay_max_ms: None,
             fault_specs: Vec::new(),
+            sql_row_shuffle: false,
+            detect_fs_case_mismatch: false,
+            check_obstruction_freedom: false,
+            tz_chaos: false,
+            locale_chaos: false,
+            fs_chaos: false,
+            dns_chaos: false,
+            net_record: false,
+            net_replay: false,
+            propagate_children: false,
             port_isolation: false,
             port_range_start: None,
             port_range_end: None,

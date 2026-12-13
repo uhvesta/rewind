@@ -1558,9 +1558,22 @@ public final class RewindScheduler {
             Class.forName("dev.rewind.rt.RewindAbortError", true, RewindScheduler.class.getClassLoader());
         } catch (ClassNotFoundException ignored) {
         }
+        if (config.mode == Mode.REPLAY || config.mode == Mode.FORK) {
+            if (config.parentSchedulePath == null) {
+                throw new IOException("parentSchedulePath is required for replay/fork");
+            }
+            parentSchedule = ScheduleCodec.read(config.parentSchedulePath);
+        }
+
+        long initialSeed = ((config.mode == Mode.FORK || config.mode == Mode.REPLAY) && parentSchedule != null)
+                ? parentSchedule.seed
+                : config.seed;
+
         if (config.runDir != null) {
             Files.createDirectories(config.runDir);
-            scheduleWriter = new ScheduleCodec.Writer(config.runDir.resolve("schedule.bin"), config.seed);
+            // Record initialSeed in schedule.bin so replaying a forked run reproduces
+            // its RUN_START seed and prefix PRNG sequence bit-for-bit.
+            scheduleWriter = new ScheduleCodec.Writer(config.runDir.resolve("schedule.bin"), initialSeed);
             String recordEvents = System.getProperty("rewind.recordEvents", "always").trim();
             if ("never".equalsIgnoreCase(recordEvents)) {
                 eventLog = null;
@@ -1574,17 +1587,6 @@ public final class RewindScheduler {
                 manifest = new RewindManifestRecorder(config.runId, config.projectRoot, config.runDir);
             }
         }
-
-        if (config.mode == Mode.REPLAY || config.mode == Mode.FORK) {
-            if (config.parentSchedulePath == null) {
-                throw new IOException("parentSchedulePath is required for replay/fork");
-            }
-            parentSchedule = ScheduleCodec.read(config.parentSchedulePath);
-        }
-
-        long initialSeed = ((config.mode == Mode.FORK || config.mode == Mode.REPLAY) && parentSchedule != null)
-                ? parentSchedule.seed
-                : config.seed;
         reseedSessionRngsLocked(initialSeed);
         if (config.strategy == Strategy.SURGICAL) {
             RewindSurgicalStrategy.TargetSpec spec = !RewindCompat.isBlank(config.targetBciSet)

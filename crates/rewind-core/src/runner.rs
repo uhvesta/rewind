@@ -1136,13 +1136,25 @@ pub(crate) fn check_result_cache(
     let base_id = base_run_id_for_req(req);
     let (run_id, run_dir) = store.allocate_run_dir(&base_id)?;
     let abs_run_dir = fs::canonicalize(&run_dir).unwrap_or_else(|_| run_dir.clone());
+    // Link/copy events.jsonl and schedule.bin from the cached source run when still present
+    // so `rewind where`, `rewind events`, and `rewind replay` work on cached runs too.
+    if let Some(ref src_id) = cached.source_run_id {
+        let src_dir = store.root().join(src_id);
+        for fname in ["events.jsonl", "schedule.bin"] {
+            let src_file = src_dir.join(fname);
+            let dst_file = abs_run_dir.join(fname);
+            if src_file.is_file() && !dst_file.exists() {
+                let _ = fs::hard_link(&src_file, &dst_file).or_else(|_| fs::copy(&src_file, &dst_file).map(|_| ()));
+            }
+        }
+    }
     let record = RunRecord {
         format_version: 1,
         run_id,
         runtime: req.runtime,
         runtime_version: req.runtime_version.clone(),
         target: req.target.clone(),
-        command: Vec::new(),
+        command: cached.command.clone(),
         inputs_hash: req.inputs_hash.clone(),
         strategy: req.strategy,
         seed: req.seed,
@@ -1314,6 +1326,16 @@ pub(crate) fn prepare_run_with_port_range(
         executor_descriptors: req.perturbations.executor_descriptors.clone(),
         queue_delay_max_ms: req.perturbations.queue_delay_max_ms,
         fault_specs: req.perturbations.fault_specs.clone(),
+        sql_row_shuffle: req.perturbations.sql_row_shuffle,
+        detect_fs_case_mismatch: req.perturbations.detect_fs_case_mismatch,
+        check_obstruction_freedom: req.perturbations.check_obstruction_freedom,
+        tz_chaos: req.perturbations.tz_chaos,
+        locale_chaos: req.perturbations.locale_chaos,
+        fs_chaos: req.perturbations.fs_chaos,
+        dns_chaos: req.perturbations.dns_chaos,
+        net_record: req.perturbations.net_record,
+        net_replay: req.perturbations.net_replay,
+        propagate_children: req.perturbations.propagate_children,
         port_isolation: req.port_isolation,
         port_range_start: effective_range.map(|r| r.start),
         port_range_end: effective_range.map(|r| r.end),
@@ -1770,6 +1792,8 @@ pub(crate) fn finalize_worker_run(
                 assertion_entry: record.assertion_entry,
                 causal_boundary_reached: record.causal_boundary_reached,
                 valid_completion: record.valid_completion,
+                source_run_id: Some(record.run_id.clone()),
+                command: record.command.clone(),
                 cached_at_utc: Utc::now().to_rfc3339(),
             };
             let _ = cache.put(&entry);

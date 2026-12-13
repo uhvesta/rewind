@@ -28,6 +28,7 @@ from .protocol import (
     ScheduleWriter,
     WorkerResult,
     normalize_preempt_on,
+    read_schedule_bin,
     write_probe_outcome,
     write_worker_result,
 )
@@ -288,6 +289,16 @@ class RewindSession:
         probe_outcome_slot: int = 0,
         checkpoint_step: int | None = None,
         checkpoint_callback: Callable[[int, Any], None] | None = None,
+        sql_row_shuffle: bool = False,
+        detect_fs_case_mismatch: bool = False,
+        check_obstruction_freedom: bool = False,
+        tz_chaos: bool = False,
+        locale_chaos: bool = False,
+        fs_chaos: bool = False,
+        dns_chaos: bool = False,
+        net_record: bool = False,
+        net_replay: bool = False,
+        propagate_children: bool = False,
     ) -> None:
         ensure_supported_python()
         if get_active_scheduler() is not None:
@@ -447,6 +458,17 @@ class RewindSession:
         else:
             self.checkpoint_step = None
         self.checkpoint_callback = checkpoint_callback
+        self.sql_row_shuffle = bool(sql_row_shuffle)
+        self.detect_fs_case_mismatch = bool(detect_fs_case_mismatch)
+        self.check_obstruction_freedom = bool(check_obstruction_freedom)
+        self.tz_chaos = bool(tz_chaos)
+        self.locale_chaos = bool(locale_chaos)
+        self.fs_chaos = bool(fs_chaos)
+        self.dns_chaos = bool(dns_chaos)
+        self.net_record = bool(net_record)
+        self.net_replay = bool(net_replay)
+        self.propagate_children = bool(propagate_children)
+        self._prev_sota_config: Any = None
         self.crash_slice: PythonCrashSlice | None = None
 
         self._schedule_writer: ScheduleWriter | None = None
@@ -467,8 +489,46 @@ class RewindSession:
             granularity=self.granularity,
         )
         self._tz_state = apply_session_timezone(self.timezone)
+        if (
+            self.sql_row_shuffle
+            or self.detect_fs_case_mismatch
+            or self.tz_chaos
+            or self.locale_chaos
+            or self.fs_chaos
+            or self.dns_chaos
+            or self.net_record
+            or self.net_replay
+        ):
+            from . import detectors_sota as _sota
+
+            self._prev_sota_config = _sota.get_sota_config()
+            _sota_cfg = _sota.SotaRuntimeConfig(
+                seed=self.seed,
+                sql_row_shuffle=self.sql_row_shuffle,
+                detect_fs_case_mismatch=self.detect_fs_case_mismatch,
+                tz_chaos=self.tz_chaos,
+                locale_chaos=self.locale_chaos,
+                fs_chaos=self.fs_chaos,
+                dns_chaos=self.dns_chaos,
+                net_record=self.net_record,
+                net_replay=self.net_replay,
+            )
+            with _sota._SOTA_LOCK:
+                _sota._ACTIVE_FS_CHAOS = _sota.FsChaosController(seed=self.seed)
+                _sota._ACTIVE_DNS_CHAOS = _sota.DnsChaosController(seed=self.seed)
+            _sota.set_sota_config(_sota_cfg)
         try:
-            self._schedule_writer = ScheduleWriter(self.run_dir / "schedule.bin", seed=self.seed)
+            schedule_seed = self.seed
+            if (
+                self.parent_schedule_path is not None
+                and (
+                    self.mode == "replay"
+                    or (self.mode == "fork" and self.fork_from_step is not None and self.fork_from_step > 0)
+                )
+            ):
+                parent_hdr, _ = read_schedule_bin(self.parent_schedule_path)
+                schedule_seed = parent_hdr.seed
+            self._schedule_writer = ScheduleWriter(self.run_dir / "schedule.bin", seed=schedule_seed)
             defer_events = bool(self.pass_fast and self.mode in ("run", "check") and not self.debug)
             self._event_writer = EventWriter(self.run_dir / "events.jsonl", defer_write=defer_events)
             self.scheduler = RewindScheduler(
@@ -563,6 +623,11 @@ class RewindSession:
                     extra_roots=tuple(self.include_paths),
                 )
         except BaseException:
+            if self._prev_sota_config is not None:
+                from . import detectors_sota as _sota
+
+                _sota.set_sota_config(self._prev_sota_config)
+                self._prev_sota_config = None
             if self._tz_state is not None:
                 had_tz, prev_tz = self._tz_state
                 self._tz_state = None
@@ -691,6 +756,11 @@ class RewindSession:
                     _ACTIVE_SESSION_STACK.pop()
                 elif self in _ACTIVE_SESSION_STACK:
                     _ACTIVE_SESSION_STACK.remove(self)
+            if self._prev_sota_config is not None:
+                from . import detectors_sota as _sota
+
+                _sota.set_sota_config(self._prev_sota_config)
+                self._prev_sota_config = None
             if self._tz_state is not None:
                 had_tz, prev_tz = self._tz_state
                 self._tz_state = None

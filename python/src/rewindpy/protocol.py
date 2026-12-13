@@ -409,6 +409,16 @@ class WorkerConfig:
     use_stacklets: bool = False
     probe_outcome_path: Path | None = None
     probe_outcome_slot: int = 0
+    sql_row_shuffle: bool = False
+    detect_fs_case_mismatch: bool = False
+    check_obstruction_freedom: bool = False
+    tz_chaos: bool = False
+    locale_chaos: bool = False
+    fs_chaos: bool = False
+    dns_chaos: bool = False
+    net_record: bool = False
+    net_replay: bool = False
+    propagate_children: bool = False
 
 
 def normalize_preempt_on(raw: Any) -> str:
@@ -721,6 +731,16 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         use_stacklets=use_stacklets,
         probe_outcome_path=probe_outcome_path,
         probe_outcome_slot=probe_outcome_slot,
+        sql_row_shuffle=bool(raw.get("sqlRowShuffle", False)),
+        detect_fs_case_mismatch=bool(raw.get("detectFsCaseMismatch", False)),
+        check_obstruction_freedom=bool(raw.get("checkObstructionFreedom", False)),
+        tz_chaos=bool(raw.get("tzChaos", False)),
+        locale_chaos=bool(raw.get("localeChaos", False)),
+        fs_chaos=bool(raw.get("fsChaos", False)),
+        dns_chaos=bool(raw.get("dnsChaos", False)),
+        net_record=bool(raw.get("netRecord", False)),
+        net_replay=bool(raw.get("netReplay", False)),
+        propagate_children=bool(raw.get("propagateChildren", False)),
     )
 
 

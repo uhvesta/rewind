@@ -167,6 +167,10 @@ pub struct CachedPassResult {
     pub causal_boundary_reached: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_completion: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
     pub cached_at_utc: String,
 }
 
@@ -600,6 +604,8 @@ mod tests {
             assertion_entry: Some(true),
             causal_boundary_reached: Some(true),
             valid_completion: Some(true),
+            source_run_id: None,
+            command: Vec::new(),
             cached_at_utc: "2026-12-10T00:00:00Z".to_string(),
         };
 

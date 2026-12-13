@@ -234,6 +234,34 @@ pub fn feed_perturbations(hasher: &mut Sha256, perturbations: &PerturbationConfi
             hasher.update(b"\0");
         }
     }
+    if perturbations.sql_row_shuffle
+        || perturbations.detect_fs_case_mismatch
+        || perturbations.check_obstruction_freedom
+        || perturbations.tz_chaos
+        || perturbations.locale_chaos
+        || perturbations.fs_chaos
+        || perturbations.dns_chaos
+        || perturbations.net_record
+        || perturbations.net_replay
+        || perturbations.propagate_children
+    {
+        hasher.update(b"perturbations-v7\0");
+        for flag in [
+            perturbations.sql_row_shuffle,
+            perturbations.detect_fs_case_mismatch,
+            perturbations.check_obstruction_freedom,
+            perturbations.tz_chaos,
+            perturbations.locale_chaos,
+            perturbations.fs_chaos,
+            perturbations.dns_chaos,
+            perturbations.net_record,
+            perturbations.net_replay,
+            perturbations.propagate_children,
+        ] {
+            hasher.update([u8::from(flag)]);
+            hasher.update(b"\0");
+        }
+    }
 }
 
 fn feed_executor_descriptors_file(

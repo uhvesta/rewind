@@ -380,6 +380,16 @@ impl PerturbationArgs {
             executor_descriptors,
             queue_delay_max_ms: self.queue_delay_max_ms,
             fault_specs,
+            sql_row_shuffle: self.sql_row_shuffle,
+            detect_fs_case_mismatch: self.detect_fs_case_mismatch,
+            check_obstruction_freedom: self.check_obstruction_freedom,
+            tz_chaos: self.tz_chaos,
+            locale_chaos: self.locale_chaos,
+            fs_chaos: self.fs_chaos,
+            dns_chaos: self.dns_chaos,
+            net_record: self.net_record,
+            net_replay: self.net_replay,
+            propagate_children: self.propagate_children,
             ..PerturbationConfig::default()
         }
     }
@@ -796,6 +806,9 @@ impl CheckArgs {
             cfg.check_static_mutation = true;
             cfg.detect_port_leaks = true;
             cfg.detect_check_then_act = true;
+            cfg.sql_row_shuffle = true;
+            cfg.detect_fs_case_mismatch = true;
+            cfg.check_obstruction_freedom = true;
         }
     }
 

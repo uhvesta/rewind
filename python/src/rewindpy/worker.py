@@ -138,10 +138,29 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
     class _TargetReachedPlugin:
         def __init__(self, fallback: str) -> None:
             self.fallback_name = fallback
+            self.first_failure: str | None = None
 
         @pytest.hookimpl(tryfirst=True)
         def pytest_runtest_call(self, item: Any) -> None:
             mark_active_target_reached(getattr(item, "nodeid", None) or self.fallback_name)
+
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_makereport(self, item: Any, call: Any) -> Any:
+            outcome = yield
+            rep = outcome.get_result()
+            if self.first_failure is None and getattr(rep, "failed", False):
+                nodeid = getattr(item, "nodeid", None) or self.fallback_name
+                excinfo = getattr(call, "excinfo", None)
+                if excinfo is not None:
+                    typename = getattr(excinfo, "typename", None) or type(excinfo.value).__name__
+                    msg = str(excinfo.value).strip().splitlines()
+                    first_line = msg[0] if msg else ""
+                    summary = f"{typename}: {first_line}" if first_line else str(typename)
+                    self.first_failure = f"{nodeid}: {summary}"
+                else:
+                    longrepr = str(getattr(rep, "longreprtext", "") or getattr(rep, "longrepr", "")).strip()
+                    tail = longrepr.splitlines()[-1] if longrepr else "failed"
+                    self.first_failure = f"{nodeid}: {tail}"
 
     base_args = ["-q", "--no-header", "-p", "no:cacheprovider"]
     if not any(arg in ("-s", "--capture") or arg.startswith("--capture=") for arg in pytest_args):
@@ -155,11 +174,14 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
     if not any(arg == "--tb" or arg.startswith("--tb=") for arg in pytest_args):
         base_args.append("--tb=short")
 
+    plugin = _TargetReachedPlugin(fallback_name)
     rc = pytest.main(
         [*base_args, *pytest_args],
-        plugins=[_TargetReachedPlugin(fallback_name)],
+        plugins=[plugin],
     )
     if rc not in (0, 5):
+        if plugin.first_failure:
+            raise AssertionError(f"{plugin.first_failure} (pytest exited with code {rc})")
         raise AssertionError(f"pytest exited with code {rc}")
 
 
@@ -643,6 +665,16 @@ def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> Wo
         use_stacklets=cfg.use_stacklets,
         probe_outcome_path=cfg.probe_outcome_path,
         probe_outcome_slot=cfg.probe_outcome_slot,
+        sql_row_shuffle=cfg.sql_row_shuffle,
+        detect_fs_case_mismatch=cfg.detect_fs_case_mismatch,
+        check_obstruction_freedom=cfg.check_obstruction_freedom,
+        tz_chaos=cfg.tz_chaos,
+        locale_chaos=cfg.locale_chaos,
+        fs_chaos=cfg.fs_chaos,
+        dns_chaos=cfg.dns_chaos,
+        net_record=cfg.net_record,
+        net_replay=cfg.net_replay,
+        propagate_children=cfg.propagate_children,
     )
     had_order_env = "REWIND_TEST_ORDER_SEED" in os.environ
     prev_order_env = os.environ.get("REWIND_TEST_ORDER_SEED")

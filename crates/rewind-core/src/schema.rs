@@ -398,6 +398,26 @@ pub struct PerturbationConfig {
     pub queue_delay_max_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fault_specs: Vec<FaultRule>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sql_row_shuffle: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detect_fs_case_mismatch: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub check_obstruction_freedom: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tz_chaos: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locale_chaos: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fs_chaos: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dns_chaos: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub net_record: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub net_replay: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub propagate_children: bool,
 }
 
 impl PerturbationConfig {
@@ -435,6 +455,16 @@ impl PerturbationConfig {
             && self.executor_descriptors.is_none()
             && self.queue_delay_max_ms.is_none()
             && self.fault_specs.is_empty()
+            && !self.sql_row_shuffle
+            && !self.detect_fs_case_mismatch
+            && !self.check_obstruction_freedom
+            && !self.tz_chaos
+            && !self.locale_chaos
+            && !self.fs_chaos
+            && !self.dns_chaos
+            && !self.net_record
+            && !self.net_replay
+            && !self.propagate_children
     }
 }
 
@@ -1024,6 +1054,26 @@ pub struct WorkerConfig {
     pub queue_delay_max_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fault_specs: Vec<FaultRule>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sql_row_shuffle: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detect_fs_case_mismatch: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub check_obstruction_freedom: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tz_chaos: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locale_chaos: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fs_chaos: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dns_chaos: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub net_record: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub net_replay: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub propagate_children: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub port_isolation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
