@@ -201,7 +201,7 @@ pub struct BazelWrapArgs {
     pub runtime: CliBazelRuntime,
 
     /// Extra JVM option forwarded to wrapped JVM targets (repeatable).
-    #[arg(long = "jvm-arg", value_name = "ARG")]
+    #[arg(long = "jvm-arg", value_name = "ARG", allow_hyphen_values = true)]
     pub extra_jvm_args: Vec<String>,
 
     /// Extra environment variable `KEY=VALUE` forwarded to the wrapped test (repeatable).

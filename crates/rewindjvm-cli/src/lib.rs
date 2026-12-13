@@ -51,7 +51,8 @@ pub struct JvmCliExtra {
     #[arg(long, global = true)]
     pub junit: bool,
 
-    #[arg(long = "jvm-arg", global = true, value_name = "ARG")]
+    /// Extra JVM option for the worker JVM (repeatable; values may start with `-`, e.g. `--jvm-arg -Dk=v`).
+    #[arg(long = "jvm-arg", global = true, value_name = "ARG", allow_hyphen_values = true)]
     pub jvm_args: Vec<String>,
 
     /// Hermetic GPLv2+CE JDK vendor cached via `rewind jdk-fetch`.
@@ -1156,5 +1157,27 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("--tz-chaos conflicts with --jvm-arg -Duser.timezone=Asia/Tokyo"));
+    }
+
+    #[test]
+    fn check_jvm_arg_accepts_hyphen_leading_values() {
+        use clap::Parser;
+        use rewind_cli_common::cli::RewindCli;
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--jvm-arg",
+            "-Dseed.authorZone=UTC",
+            "--jvm-arg",
+            "-Xmx256m",
+            "--jvm-arg=-XX:+UseSerialGC",
+            "--",
+            "p.T#m",
+        ])
+        .expect("--jvm-arg must accept values starting with '-'");
+        assert_eq!(
+            cli.extra.jvm_args,
+            vec!["-Dseed.authorZone=UTC", "-Xmx256m", "-XX:+UseSerialGC"]
+        );
     }
 }
