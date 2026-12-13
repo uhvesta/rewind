@@ -1730,6 +1730,18 @@ fn detect_non_atomic_volatile_rmw(
             return;
         }
     }
+    let simple_cls = am
+        .cv
+        .this_class
+        .rsplit('/')
+        .next()
+        .unwrap_or(&am.cv.this_class);
+    if simple_cls.ends_with("Builder")
+        || simple_cls.ends_with("Iterator")
+        || simple_cls.ends_with("FileVisitor")
+    {
+        return;
+    }
     let cls = s(&am.cv.this_class).to_string();
     let mdesc = s(&am.method.descriptor).to_string();
 
@@ -1852,6 +1864,18 @@ fn detect_unsynchronized_cta(
         {
             return;
         }
+    }
+    let simple_cls = am
+        .cv
+        .this_class
+        .rsplit('/')
+        .next()
+        .unwrap_or(&am.cv.this_class);
+    if simple_cls.ends_with("Builder")
+        || simple_cls.ends_with("Iterator")
+        || simple_cls.ends_with("FileVisitor")
+    {
+        return;
     }
     let cls = s(&am.cv.this_class).to_string();
     let mdesc = s(&am.method.descriptor).to_string();

@@ -1279,6 +1279,7 @@ public final class RewindRunner {
                 ok = true;
                 return;
             }
+            tryMakeAccessible(mainMethod);
             mainMethod.invoke(null, (Object) args);
             if (sched != null) {
                 sched.markAssertionEntry(testId, null);
@@ -1334,7 +1335,9 @@ public final class RewindRunner {
             throw err;
         }
 
-        boolean junitMode = "junit".equals(targetKind);
+        String gradleTaskProp = System.getProperty("rewind.gradleTask");
+        boolean junitMode = "junit".equals(targetKind)
+                || (gradleTaskProp != null && !gradleTaskProp.trim().isEmpty());
         if (methodName == null && !junitMode) {
             Method mainMethod = findPublicStaticMain(clazz);
             if (mainMethod != null) {

@@ -76,7 +76,21 @@ pub struct JvmWorker {
 
 /// Keep the classpath one quoted token even for spaces, quotes and Windows paths.
 pub fn classpath_args(cp: &str, run_dir: &Path) -> Result<Vec<String>> {
-    if cp.len() <= 8192 && env::split_paths(cp).take(33).count() <= 32 {
+    classpath_args_for_jdk(cp, run_dir, None)
+}
+
+/// Build `-cp` or `@argfile` arguments for the target JDK release.
+///
+/// Java 8 does not support `@argfile` (introduced in JEP 223 / Java 9), so JDK <= 8 always
+/// passes `-cp <classpath>` directly.
+pub fn classpath_args_for_jdk(
+    cp: &str,
+    run_dir: &Path,
+    jdk_major: Option<u16>,
+) -> Result<Vec<String>> {
+    if jdk_major.is_some_and(|m| m <= 8)
+        || (cp.len() <= 8192 && env::split_paths(cp).take(33).count() <= 32)
+    {
         return Ok(vec!["-cp".into(), cp.into()]);
     }
     let dir = if run_dir.as_os_str().is_empty() {
@@ -536,7 +550,7 @@ impl WorkerAdapter for JvmWorker {
         for jvm_arg in &self.jvm_args {
             args.push(jvm_arg.clone());
         }
-        args.extend(classpath_args(&effective_cp, run_dir)?);
+        args.extend(classpath_args_for_jdk(&effective_cp, run_dir, jdk_major)?);
         args.push("dev.rewind.agent.RewindRunner".to_string());
 
         Ok(WorkerCommand {

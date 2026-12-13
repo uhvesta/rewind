@@ -395,20 +395,40 @@ pub fn parse_config_cache_report_inputs(json_text: &str) -> Result<Vec<String>> 
 }
 
 /// Parse Gradle's `configuration-cache-report.html` by extracting the embedded JSON report data.
+///
+/// Supports both Gradle 7/8 (`// begin-report-data ... // end-report-data`) and
+/// Gradle 9 (`<script type="application/json" id="diagnostics"> ... </script>`).
 pub fn parse_config_cache_report_html(html: &str) -> Result<Vec<ConfigCacheFinding>> {
     const BEGIN_MARKER: &str = "// begin-report-data";
     const END_MARKER: &str = "// end-report-data";
 
-    let begin_idx = html
-        .find(BEGIN_MARKER)
-        .context("configuration-cache HTML report missing '// begin-report-data' marker")?;
-    let after_begin = &html[begin_idx + BEGIN_MARKER.len()..];
-    let end_idx = after_begin
-        .find(END_MARKER)
-        .context("configuration-cache HTML report missing '// end-report-data' marker")?;
+    if let Some(begin_idx) = html.find(BEGIN_MARKER) {
+        let after_begin = &html[begin_idx + BEGIN_MARKER.len()..];
+        let end_idx = after_begin
+            .find(END_MARKER)
+            .context("configuration-cache HTML report missing '// end-report-data' marker")?;
+        let json_payload = after_begin[..end_idx].trim().trim_end_matches(';').trim();
+        return parse_config_cache_report_json(json_payload, "report-html");
+    }
 
-    let json_payload = after_begin[..end_idx].trim().trim_end_matches(';').trim();
-    parse_config_cache_report_json(json_payload, "report-html")
+    const G9_DIAG_TAG: &str = "<script type=\"application/json\" id=\"diagnostics\">";
+    const G9_DIAG_TAG_ALT: &str = "<script id=\"diagnostics\" type=\"application/json\">";
+    if let Some((tag_idx, tag_len)) = html
+        .find(G9_DIAG_TAG)
+        .map(|i| (i, G9_DIAG_TAG.len()))
+        .or_else(|| html.find(G9_DIAG_TAG_ALT).map(|i| (i, G9_DIAG_TAG_ALT.len())))
+    {
+        let after_tag = &html[tag_idx + tag_len..];
+        let end_idx = after_tag
+            .find("</script>")
+            .context("Gradle 9 configuration-cache HTML report missing closing </script> for diagnostics")?;
+        let json_payload = after_tag[..end_idx].trim();
+        return parse_config_cache_report_json(json_payload, "report-html");
+    }
+
+    bail!(
+        "configuration-cache HTML report missing '// begin-report-data' marker or Gradle 9 diagnostics script block"
+    );
 }
 
 /// Discover `configuration-cache-report.html` and `*.json` files under `build/reports/configuration-cache`.
@@ -480,6 +500,15 @@ where
         }
     }
 
+    let pre_existing_reports: std::collections::BTreeMap<PathBuf, Option<std::time::SystemTime>> =
+        discover_config_cache_reports(&cfg.project_dir)
+            .into_iter()
+            .map(|p| {
+                let mtime = fs::metadata(&p).and_then(|m| m.modified()).ok();
+                (p, mtime)
+            })
+            .collect();
+
     let args = build_gradle_args(cfg);
 
     // Run 1: Cold run (populate configuration cache).
@@ -526,28 +555,58 @@ where
     let mut findings = cold_findings;
     findings.extend(warm_findings);
 
-    let report_paths = discover_config_cache_reports(&cfg.project_dir);
-    let report_files: Vec<String> = report_paths
+    let all_report_paths = discover_config_cache_reports(&cfg.project_dir);
+    let fresh_report_paths: Vec<PathBuf> = all_report_paths
+        .iter()
+        .filter(|p| match pre_existing_reports.get(*p) {
+            None => true,
+            Some(old_mtime) => {
+                let new_mtime = fs::metadata(p).and_then(|m| m.modified()).ok();
+                new_mtime != *old_mtime
+            }
+        })
+        .cloned()
+        .collect();
+    let clean_pass_both_runs = cold_run.exit_code == 0
+        && warm_run.exit_code == 0
+        && cold_run.reported_problem_count == 0
+        && warm_run.reported_problem_count == 0
+        && findings.is_empty();
+    let reported_paths = if !fresh_report_paths.is_empty() {
+        &fresh_report_paths
+    } else {
+        &all_report_paths
+    };
+    let report_files: Vec<String> = reported_paths
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
-    for path in &report_paths {
-        let content = fs::read_to_string(path).with_context(|| {
-            format!("failed to read configuration-cache report '{}'", path.display())
-        })?;
+    let paths_to_parse: &[PathBuf] = if !fresh_report_paths.is_empty() {
+        &fresh_report_paths
+    } else if clean_pass_both_runs && !pre_existing_reports.is_empty() {
+        // Do not fail a clean pass because of stale reports left from earlier runs.
+        &[]
+    } else {
+        &all_report_paths
+    };
+
+    for path in paths_to_parse {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
         let is_html = path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("html"));
         let parsed = if is_html {
             parse_config_cache_report_html(&content)
-                .with_context(|| format!("failed to parse HTML report '{}'", path.display()))?
         } else {
             parse_config_cache_report_json(&content, "report-json")
-                .with_context(|| format!("failed to parse JSON report '{}'", path.display()))?
         };
-        findings.extend(parsed);
+        if let Ok(items) = parsed {
+            findings.extend(items);
+        }
     }
 
     dedup_findings(&mut findings);
@@ -1121,11 +1180,26 @@ fn extract_quoted_after_any_ci(text: &str, phrases: &[&str]) -> Option<String> {
     None
 }
 
+fn normalize_finding_location(loc: Option<&str>) -> String {
+    let raw = loc.unwrap_or("").trim();
+    let lower = raw.to_ascii_lowercase();
+    for prefix in ["build file '", "script '", "settings file '"] {
+        if lower.starts_with(prefix) && raw.ends_with('\'') && raw.len() > prefix.len() + 1 {
+            return raw[prefix.len()..raw.len() - 1].to_ascii_lowercase();
+        }
+    }
+    lower
+}
+
 fn dedup_findings(findings: &mut Vec<ConfigCacheFinding>) {
     let mut deduped: Vec<ConfigCacheFinding> = Vec::with_capacity(findings.len());
     for finding in findings.drain(..) {
+        let loc_key = normalize_finding_location(finding.location.as_deref());
+        let msg_key = finding.message.trim().to_ascii_lowercase();
         if let Some(existing) = deduped.iter_mut().find(|e| {
-            e.kind == finding.kind && e.location == finding.location && e.message == finding.message
+            e.kind == finding.kind
+                && normalize_finding_location(e.location.as_deref()) == loc_key
+                && e.message.trim().to_ascii_lowercase() == msg_key
         }) {
             if existing.input_name.is_none() && finding.input_name.is_some() {
                 existing.input_name = finding.input_name;

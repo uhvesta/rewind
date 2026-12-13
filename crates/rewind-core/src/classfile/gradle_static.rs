@@ -186,19 +186,35 @@ fn dir_contains_gradle_bytecode(classes_dir: &Path) -> bool {
     false
 }
 
+fn dir_has_class_files(dir: &Path) -> bool {
+    WalkDir::new(dir)
+        .max_depth(8)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            e.file_type().is_file()
+                && e.path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("class"))
+        })
+}
+
 /// Discover compiled Gradle bytecode roots (`buildSrc`, `build-logic`, plugin JARs,
 /// Kotlin-DSL script classes, and relevant `build/classes` directories) under `project_dir`.
 pub fn discover_gradle_bytecode_roots(project_dir: &Path) -> Vec<PathBuf> {
     let mut roots = BTreeSet::new();
 
-    // 1. buildSrc/build/classes and buildSrc/build/libs/*.jar
+    // 1. buildSrc/build/classes (plus buildSrc/build/libs/*.jar only if classes dir has no .class files)
     let build_src_classes = project_dir.join("buildSrc/build/classes");
     if build_src_classes.is_dir() {
-        roots.insert(build_src_classes);
+        roots.insert(build_src_classes.clone());
     }
-    collect_jar_files(&project_dir.join("buildSrc/build/libs"), &mut roots);
+    if !build_src_classes.is_dir() || !dir_has_class_files(&build_src_classes) {
+        collect_jar_files(&project_dir.join("buildSrc/build/libs"), &mut roots);
+    }
 
-    // 2. build-logic/**/build/classes and build-logic/**/build/libs/*.jar
+    // 2. build-logic/**/build/classes (plus libs/*.jar only if classes dir has no .class files)
     let build_logic = project_dir.join("build-logic");
     if build_logic.is_dir() {
         for entry in WalkDir::new(&build_logic)
@@ -214,9 +230,11 @@ pub fn discover_gradle_bytecode_roots(project_dir: &Path) -> Vec<PathBuf> {
             if p.file_name().and_then(|n| n.to_str()) == Some("build") {
                 let classes = p.join("classes");
                 if classes.is_dir() {
-                    roots.insert(classes);
+                    roots.insert(classes.clone());
                 }
-                collect_jar_files(&p.join("libs"), &mut roots);
+                if !classes.is_dir() || !dir_has_class_files(&classes) {
+                    collect_jar_files(&p.join("libs"), &mut roots);
+                }
             }
         }
     }
@@ -226,6 +244,7 @@ pub fn discover_gradle_bytecode_roots(project_dir: &Path) -> Vec<PathBuf> {
     if root_build_classes.is_dir() {
         roots.insert(root_build_classes);
     }
+    let mut all_subproject_classes = Vec::new();
     for entry in WalkDir::new(project_dir)
         .max_depth(4)
         .into_iter()
@@ -248,9 +267,18 @@ pub fn discover_gradle_bytecode_roots(project_dir: &Path) -> Vec<PathBuf> {
                 .and_then(|n| n.to_str())
                 == Some("build")
             && !roots.contains(p)
-            && dir_contains_gradle_bytecode(p)
         {
-            roots.insert(p.to_path_buf());
+            all_subproject_classes.push(p.to_path_buf());
+            if dir_contains_gradle_bytecode(p) {
+                roots.insert(p.to_path_buf());
+            }
+        }
+    }
+    // Include compiled subproject classes dirs when no dedicated Gradle task classes were found
+    // (or in multi-module repos so `audit-bytecode --project-dir .` audits subproject bytecode).
+    if roots.is_empty() {
+        for p in all_subproject_classes {
+            roots.insert(p);
         }
     }
 
