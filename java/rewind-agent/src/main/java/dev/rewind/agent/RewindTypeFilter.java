@@ -171,6 +171,10 @@ final class RewindTypeFilter {
                 || internalName.startsWith("org/junit/jupiter/api/AssertTimeoutPreemptively$")) {
             return false;
         }
+        if ("org/testng/internal/thread/ThreadUtil".equals(internalName)
+                || internalName.startsWith("org/testng/internal/thread/ThreadUtil$")) {
+            return false;
+        }
         if ("org/codehaus/groovy/util/ReferenceManager".equals(internalName)
                 || internalName.startsWith("org/codehaus/groovy/util/ReferenceManager$")) {
             return true;

@@ -50,6 +50,19 @@ import weakref
 from typing import Any, Callable, Iterator
 
 from . import _orig
+from .capsule_v2 import WireDirection, WireProtocol, get_active_capsule_recorder
+from .detectors_sota import (
+    SqlRowShuffler,
+    deterministic_uuid7,
+    get_active_async_detectors,
+    get_active_dns_chaos,
+    get_active_fs_case_detector,
+    get_active_fs_chaos,
+    get_active_wal_detector,
+    get_active_wire_controller,
+    get_sota_config,
+    is_sota_enabled,
+)
 from .protocol import normalize_loc
 from .scheduler import (
     ManagedThread,
@@ -77,6 +90,20 @@ _REAL_WAIT_DEADLINES: dict[int, list[tuple[Any, float | None]]] = {}
 _MP_POOL_INIT_LOCK = _orig.orig_Lock()
 _ZERO_DELAY_TIMER_REFS: dict[int, weakref.ref[Any]] = {}
 _SENTINEL = object()
+_ORIG_UUID7 = getattr(uuid, "uuid7", None)
+_ORIG_SOCKET_SEND = socket.socket.send
+_ORIG_SOCKET_SENDALL = socket.socket.sendall
+_ORIG_SOCKET_GETADDRINFO = socket.getaddrinfo
+_ORIG_OS_WRITE = os.write
+_SOTA_FS_INTERNAL_PREFIXES = (
+    "rewindpy",
+    "_pytest",
+    "pytest",
+    "pluggy",
+    "importlib",
+    "_frozen_importlib",
+    "_frozen_importlib_external",
+)
 _FS_INTERNAL_SKIP_PREFIXES = (
     "importlib",
     "_frozen_importlib",
@@ -2093,6 +2120,39 @@ def _rewind_uuid4() -> uuid.UUID:
     return _orig.orig_uuid4()
 
 
+def _make_u64_bits_fn(draw_u64: Callable[[], int]) -> Callable[[int], int]:
+    def _bits(k: int) -> int:
+        if k <= 0:
+            return 0
+        if k <= 64:
+            return draw_u64() & ((1 << k) - 1)
+        acc = 0
+        shift = 0
+        while shift < k:
+            acc |= draw_u64() << shift
+            shift += 64
+        return acc & ((1 << k) - 1)
+
+    return _bits
+
+
+def _rewind_uuid7() -> uuid.UUID:
+    sched = get_active_scheduler()
+    if sched is not None:
+        _record_entropy_manifest(sched, start_depth=3)
+        ts_ms = int(sched.read_time_ns(loc="") // 1_000_000)
+        draw_u64 = sched.next_entropy_u64 if sched.seed_entropy else sched.next_user_u64
+        rand_bits = _make_u64_bits_fn(draw_u64)
+        sched.emit_random_event("uuid.uuid7", loc=_caller_loc(sched))
+        return deterministic_uuid7(timestamp_ms=ts_ms, rand_bits_fn=rand_bits)
+    if _ORIG_UUID7 is not None:
+        return _ORIG_UUID7()
+    return deterministic_uuid7(timestamp_ms=int(_orig.orig_time_ns() // 1_000_000))
+
+
+rewind_uuid7 = _rewind_uuid7
+
+
 def _secrets_token_bytes_impl(sched: Any, nbytes: int | None) -> bytes:
     n = 32 if nbytes is None else nbytes
     if n < 0:
@@ -2265,6 +2325,16 @@ def _patched_sqlite3_connect(*args: Any, **kwargs: Any) -> Any:
             return True
 
         conn.set_busy_handler(busy)
+    if is_sota_enabled():
+        cfg = get_sota_config()
+        if cfg.sql_row_shuffle or cfg.detect_wal_residue:
+            db_path = str(args[0]) if args else str(kwargs.get("database", ""))
+            shuffler = SqlRowShuffler(seed=cfg.seed) if cfg.sql_row_shuffle else None
+            wal = get_active_wal_detector() if cfg.detect_wal_residue else None
+            if shuffler is not None:
+                conn = shuffler.wrap_connection(conn, db_path=db_path, wal_detector=wal)
+            elif wal is not None:
+                wal.track_connection(conn, db_path)
     return conn
 
 
@@ -2583,6 +2653,11 @@ def _cooperative_socket_recv(self: Any, recv_fn: Callable[[], Any]) -> Any:
 
 
 def _patched_socket_recv(self: Any, bufsize: int, flags: int = 0) -> bytes:
+    sota_cfg = get_sota_config() if is_sota_enabled() else None
+    if sota_cfg is not None and sota_cfg.net_replay:
+        replayed = get_active_wire_controller().next_replay_payload(id(self), WireProtocol.TCP)
+        if replayed is not None:
+            return replayed[:bufsize]
     eff_bufsize = bufsize
     sched = get_active_scheduler()
     if (
@@ -2594,7 +2669,10 @@ def _patched_socket_recv(self: Any, bufsize: int, flags: int = 0) -> bytes:
         and bufsize > 1
     ):
         eff_bufsize = sched.next_tcp_partial_read_cap(bufsize, loc=_external_caller_loc(sched))
-    return _cooperative_socket_recv(self, lambda: _orig.orig_socket_recv(self, eff_bufsize, flags))
+    data = _cooperative_socket_recv(self, lambda: _orig.orig_socket_recv(self, eff_bufsize, flags))
+    if sota_cfg is not None and sota_cfg.net_record and data:
+        get_active_wire_controller().record(id(self), WireProtocol.TCP, WireDirection.INBOUND, data)
+    return data
 
 
 def _patched_socket_recv_into(self: Any, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
@@ -2613,6 +2691,48 @@ def _patched_socket_recv_into(self: Any, buffer: Any, nbytes: int = 0, flags: in
     return _cooperative_socket_recv(
         self, lambda: _orig.orig_socket_recv_into(self, buffer, eff_nbytes, flags)
     )
+
+
+def _patched_socket_send(self: Any, data: Any, flags: int = 0) -> int:
+    sota_cfg = get_sota_config() if is_sota_enabled() else None
+    try:
+        sent = _ORIG_SOCKET_SEND(self, data, flags)
+    except OSError:
+        if sota_cfg is not None and sota_cfg.net_replay:
+            return memoryview(data).nbytes
+        raise
+    if sota_cfg is not None and sota_cfg.net_record and sent > 0:
+        payload = bytes(memoryview(data).cast("B")[:sent])
+        get_active_wire_controller().record(
+            id(self), WireProtocol.TCP, WireDirection.OUTBOUND, payload
+        )
+    return sent
+
+
+def _patched_socket_sendall(self: Any, data: Any, flags: int = 0) -> None:
+    sota_cfg = get_sota_config() if is_sota_enabled() else None
+    try:
+        _ORIG_SOCKET_SENDALL(self, data, flags)
+    except OSError:
+        if sota_cfg is not None and sota_cfg.net_replay:
+            return None
+        raise
+    if sota_cfg is not None and sota_cfg.net_record:
+        payload = bytes(memoryview(data).cast("B"))
+        if payload:
+            get_active_wire_controller().record(
+                id(self), WireProtocol.TCP, WireDirection.OUTBOUND, payload
+            )
+    return None
+
+
+def _patched_getaddrinfo(*args: Any, **kwargs: Any) -> Any:
+    results = _ORIG_SOCKET_GETADDRINFO(*args, **kwargs)
+    if is_sota_enabled() and get_sota_config().dns_chaos:
+        host = args[0] if args else kwargs.get("host")
+        port = args[1] if len(args) > 1 else kwargs.get("port")
+        return get_active_dns_chaos().perturb_getaddrinfo(host, port, results)
+    return results
 
 
 def _patched_create_connection(
@@ -3555,6 +3675,32 @@ def _after_fs_manifest(
         _IN_MANIFEST_HOOK.discard(ident)
 
 
+def _is_sota_fs_internal_caller(depth: int = 2) -> bool:
+    try:
+        mod = sys._getframe(depth).f_globals.get("__name__", "")
+    except Exception:
+        return False
+    return any(mod == p or mod.startswith(p + ".") for p in _SOTA_FS_INTERNAL_PREFIXES)
+
+
+def _check_sota_fs_case_mismatch(path: Any, sched: Any, cfg: Any) -> None:
+    if not cfg.detect_fs_case_mismatch or _is_sota_fs_internal_caller(3):
+        return
+    ident = _orig.orig_get_ident()
+    if ident in _IN_HERMETIC_FS_HOOK:
+        return
+    _IN_HERMETIC_FS_HOOK.add(ident)
+    try:
+        finding = get_active_fs_case_detector().check_path(
+            path,
+            loc=_caller_loc(sched) if sched else "",
+        )
+    finally:
+        _IN_HERMETIC_FS_HOOK.discard(ident)
+    if finding is not None and cfg.fail_on_fs_case_mismatch:
+        raise FileNotFoundError(finding.message)
+
+
 def _patched_builtins_open(
     file: Any,
     mode: str = "r",
@@ -3568,6 +3714,9 @@ def _patched_builtins_open(
     mode_str = mode if isinstance(mode, str) else ""
     op = "fs.write" if any(c in mode_str for c in ("w", "a", "x", "+")) else "fs.read"
     sched, skip = _before_fs_op(file, op)
+    sota_cfg = get_sota_config() if (is_sota_enabled() and not isinstance(file, int)) else None
+    if sota_cfg is not None:
+        _check_sota_fs_case_mismatch(file, sched, sota_cfg)
     fp = _orig.orig_builtins_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
     if not skip:
         _after_fs_manifest(
@@ -3576,6 +3725,8 @@ def _patched_builtins_open(
             record_read=(op == "fs.read" or "+" in mode_str),
             record_write=(op == "fs.write"),
         )
+    if sota_cfg is not None and sota_cfg.fs_chaos and not _is_sota_fs_internal_caller():
+        fp = get_active_fs_chaos().wrap_file(fp)
     return fp
 
 
@@ -3592,6 +3743,9 @@ def _patched_io_open(
     mode_str = mode if isinstance(mode, str) else ""
     op = "fs.write" if any(c in mode_str for c in ("w", "a", "x", "+")) else "fs.read"
     sched, skip = _before_fs_op(file, op)
+    sota_cfg = get_sota_config() if (is_sota_enabled() and not isinstance(file, int)) else None
+    if sota_cfg is not None:
+        _check_sota_fs_case_mismatch(file, sched, sota_cfg)
     fp = _orig.orig_io_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
     if not skip:
         _after_fs_manifest(
@@ -3600,6 +3754,8 @@ def _patched_io_open(
             record_read=(op == "fs.read" or "+" in mode_str),
             record_write=(op == "fs.write"),
         )
+    if sota_cfg is not None and sota_cfg.fs_chaos and not _is_sota_fs_internal_caller():
+        fp = get_active_fs_chaos().wrap_file(fp)
     return fp
 
 
@@ -3614,10 +3770,28 @@ def _patched_os_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | 
         is_read = (flags & os.O_ACCMODE) in (os.O_RDONLY, os.O_RDWR)
         op = "fs.write" if is_write else "fs.read"
         sched, skip = _before_fs_op(path, op)
+        if is_sota_enabled():
+            _check_sota_fs_case_mismatch(path, sched, get_sota_config())
     fd = _orig.orig_os_open(path, flags, mode, dir_fd=dir_fd)
     if not skip:
         _after_fs_manifest(sched, path, record_read=is_read, record_write=is_write)
     return fd
+
+
+def _patched_os_read(fd: int, n: int) -> bytes:
+    if is_sota_enabled() and not _is_sota_fs_internal_caller():
+        if get_sota_config().fs_chaos:
+            n = get_active_fs_chaos().cap_read(n)
+    return _orig.orig_os_read(fd, n)
+
+
+def _patched_os_write(fd: int, data: Any) -> int:
+    if is_sota_enabled() and not _is_sota_fs_internal_caller():
+        if get_sota_config().fs_chaos:
+            capped = get_active_fs_chaos().cap_write(len(data))
+            if capped < len(data):
+                data = data[:capped]
+    return _ORIG_OS_WRITE(fd, data)
 
 
 def _patched_os_remove(path: Any, *, dir_fd: int | None = None) -> None:
@@ -5245,6 +5419,8 @@ def install_patches(
     # uuid, secrets, & os.urandom
     os.urandom = _rewind_os_urandom
     uuid.uuid4 = _rewind_uuid4
+    if _ORIG_UUID7 is not None:
+        uuid.uuid7 = _rewind_uuid7  # type: ignore[attr-defined]
     secrets.token_bytes = _rewind_secrets_token_bytes
     secrets.token_hex = _rewind_secrets_token_hex
     secrets.token_urlsafe = _rewind_secrets_token_urlsafe
@@ -5259,6 +5435,9 @@ def install_patches(
     socket.socket.accept = _patched_socket_accept  # type: ignore[method-assign]
     socket.socket.recv = _patched_socket_recv  # type: ignore[method-assign]
     socket.socket.recv_into = _patched_socket_recv_into  # type: ignore[method-assign]
+    socket.socket.send = _patched_socket_send  # type: ignore[method-assign]
+    socket.socket.sendall = _patched_socket_sendall  # type: ignore[method-assign]
+    socket.getaddrinfo = _patched_getaddrinfo  # type: ignore[assignment]
     socket.create_connection = _patched_create_connection  # type: ignore[assignment]
     subprocess.Popen = _RewindPopen  # type: ignore[misc]
 
@@ -5290,6 +5469,8 @@ def install_patches(
     builtins.open = _patched_builtins_open  # type: ignore[assignment]
     io.open = _patched_io_open  # type: ignore[assignment]
     os.open = _patched_os_open  # type: ignore[assignment]
+    os.read = _patched_os_read  # type: ignore[assignment]
+    os.write = _patched_os_write  # type: ignore[assignment]
     os.remove = _patched_os_remove  # type: ignore[assignment]
     os.unlink = _patched_os_unlink  # type: ignore[assignment]
     os.rmdir = _patched_os_rmdir  # type: ignore[assignment]
@@ -5441,6 +5622,8 @@ def uninstall_patches() -> None:
     # uuid, secrets, & os.urandom
     os.urandom = _orig.orig_os_urandom
     uuid.uuid4 = _orig.orig_uuid4
+    if _ORIG_UUID7 is not None:
+        uuid.uuid7 = _ORIG_UUID7  # type: ignore[attr-defined]
     secrets.token_bytes = _orig.orig_secrets_token_bytes
     secrets.token_hex = _orig.orig_secrets_token_hex
     secrets.token_urlsafe = _orig.orig_secrets_token_urlsafe
@@ -5455,6 +5638,9 @@ def uninstall_patches() -> None:
     socket.socket.accept = _orig.orig_socket_accept  # type: ignore[method-assign]
     socket.socket.recv = _orig.orig_socket_recv  # type: ignore[method-assign]
     socket.socket.recv_into = _orig.orig_socket_recv_into  # type: ignore[method-assign]
+    socket.socket.send = _ORIG_SOCKET_SEND  # type: ignore[method-assign]
+    socket.socket.sendall = _ORIG_SOCKET_SENDALL  # type: ignore[method-assign]
+    socket.getaddrinfo = _ORIG_SOCKET_GETADDRINFO  # type: ignore[assignment]
     socket.create_connection = _orig.orig_create_connection  # type: ignore[assignment]
     subprocess.Popen = _orig.orig_Popen  # type: ignore[misc]
 
@@ -5486,6 +5672,8 @@ def uninstall_patches() -> None:
     builtins.open = _orig.orig_builtins_open  # type: ignore[assignment]
     io.open = _orig.orig_io_open  # type: ignore[assignment]
     os.open = _orig.orig_os_open  # type: ignore[assignment]
+    os.read = _orig.orig_os_read  # type: ignore[assignment]
+    os.write = _ORIG_OS_WRITE  # type: ignore[assignment]
     os.remove = _orig.orig_os_remove  # type: ignore[assignment]
     os.unlink = _orig.orig_os_unlink  # type: ignore[assignment]
     os.rmdir = _orig.orig_os_rmdir  # type: ignore[assignment]
@@ -5553,3 +5741,17 @@ def uninstall_patches() -> None:
 
 def is_patched() -> bool:
     return _PATCHED
+
+
+def install_sota_async_hooks() -> None:
+    """Install SOTA async generator & coroutine leak detection hooks."""
+    detectors = get_active_async_detectors()
+    detectors.install_asyncgen_hooks()
+    detectors.install_coroutine_tracking()
+
+
+def uninstall_sota_async_hooks() -> None:
+    """Uninstall SOTA async generator & coroutine leak detection hooks."""
+    detectors = get_active_async_detectors()
+    detectors.uninstall_asyncgen_hooks()
+    detectors.uninstall_coroutine_tracking()

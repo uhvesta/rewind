@@ -988,9 +988,19 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         }
         IN_TRANSFORM.set(Boolean.TRUE);
         try {
+            boolean isParentRunner = "org/junit/runners/ParentRunner".equals(className);
             if (isExcluded(className, protectionDomain)) {
+                boolean excludedTestEngine = !isParentRunner
+                        && className.startsWith("org/junit/")
+                        && isTestEngineImplementation(loader, className, classfileBuffer);
+                if (isParentRunner || excludedTestEngine) {
+                    return applyFrameworkLifecycleHooks(
+                            loader, classfileBuffer, isParentRunner, excludedTestEngine, true);
+                }
                 return null;
             }
+            boolean isTestEngineImpl = !isParentRunner
+                    && isTestEngineImplementation(loader, className, classfileBuffer);
             dev.rewind.rt.RewindScheduler.touchHeartbeat();
             ClassReader cr = new ClassReader(classfileBuffer);
             if (isAqsSubclass(loader, className, cr.getSuperName())) {
@@ -1109,6 +1119,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 LAST_WRITER_MODE = "COMPUTE_FRAMES";
             }
             if (transformed != null) {
+                if (isTestEngineImpl) {
+                    transformed = applyFrameworkLifecycleHooks(
+                            loader, transformed, false, true, false);
+                }
                 if (cacheEnabled && cacheKey != null) {
                     BytecodeCache.put(cacheKey, transformed);
                 }
@@ -1123,6 +1137,186 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         } finally {
             dev.rewind.rt.RewindScheduler.touchHeartbeat();
             IN_TRANSFORM.set(Boolean.FALSE);
+        }
+    }
+
+    private static boolean isTestEngineImplementation(
+            ClassLoader loader, String className, byte[] classfileBuffer) {
+        if (classfileBuffer == null || className == null) {
+            return false;
+        }
+        ClassReader cr = new ClassReader(classfileBuffer);
+        if ((cr.getAccess() & Opcodes.ACC_INTERFACE) != 0) {
+            return false;
+        }
+        String superName = cr.getSuperName();
+        String[] interfaces = cr.getInterfaces();
+        RewindTypeFilter.cacheTypeInfo(loader, className, superName, interfaces, false);
+        if ("java/lang/Object".equals(superName) && (interfaces == null || interfaces.length == 0)) {
+            return false;
+        }
+        return isAssignableType(loader, className, "org/junit/platform/engine/TestEngine");
+    }
+
+    private static byte[] applyFrameworkLifecycleHooks(
+            ClassLoader loader,
+            byte[] classBytes,
+            boolean isParentRunner,
+            boolean isTestEngineImpl,
+            boolean onlyIfModified
+    ) {
+        ClassReader cr = new ClassReader(classBytes);
+        ClassWriter cw = new LoaderAwareClassWriter(cr, ClassWriter.COMPUTE_FRAMES, loader);
+        FrameworkLifecycleClassVisitor cv =
+                new FrameworkLifecycleClassVisitor(cw, isParentRunner, isTestEngineImpl);
+        cr.accept(cv, ClassReader.EXPAND_FRAMES);
+        if (onlyIfModified && !cv.isModified()) {
+            return null;
+        }
+        return cv.isModified() ? cw.toByteArray() : classBytes;
+    }
+
+    private static final class FrameworkLifecycleClassVisitor extends ClassVisitor {
+        private static final String TEST_ENGINE_EXECUTE_DESC =
+                "(Lorg/junit/platform/engine/ExecutionRequest;)V";
+        private static final String PARENT_RUNNER_RUN_LEAF_DESC =
+                "(Lorg/junit/runners/model/Statement;Lorg/junit/runner/Description;Lorg/junit/runner/notification/RunNotifier;)V";
+
+        private final boolean isParentRunner;
+        private final boolean isTestEngineImpl;
+        private boolean modified;
+
+        FrameworkLifecycleClassVisitor(
+                ClassVisitor cv, boolean isParentRunner, boolean isTestEngineImpl) {
+            super(Opcodes.ASM9, cv);
+            this.isParentRunner = isParentRunner;
+            this.isTestEngineImpl = isTestEngineImpl;
+        }
+
+        boolean isModified() {
+            return modified;
+        }
+
+        @Override
+        public MethodVisitor visitMethod(
+                int access, String name, String descriptor, String signature, String[] exceptions) {
+            MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+            if (mv == null || (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE | Opcodes.ACC_STATIC)) != 0) {
+                return mv;
+            }
+            if (isTestEngineImpl
+                    && "execute".equals(name)
+                    && TEST_ENGINE_EXECUTE_DESC.equals(descriptor)) {
+                modified = true;
+                return new FrameworkLifecycleMethodVisitor(mv, access, name, descriptor, true);
+            }
+            if (isParentRunner
+                    && "runLeaf".equals(name)
+                    && PARENT_RUNNER_RUN_LEAF_DESC.equals(descriptor)) {
+                modified = true;
+                return new FrameworkLifecycleMethodVisitor(mv, access, name, descriptor, false);
+            }
+            return mv;
+        }
+    }
+
+    private static final class FrameworkLifecycleMethodVisitor extends AdviceAdapter {
+        private final boolean isTestEngineExecute;
+        private Label tryStart;
+        private Label tryEnd;
+        private Label catchHandler;
+        private int trackedArgLocal = -1;
+        private int errorLocal = -1;
+
+        FrameworkLifecycleMethodVisitor(
+                MethodVisitor mv,
+                int access,
+                String name,
+                String descriptor,
+                boolean isTestEngineExecute
+        ) {
+            super(Opcodes.ASM9, mv, access, name, descriptor);
+            this.isTestEngineExecute = isTestEngineExecute;
+        }
+
+        @Override
+        protected void onMethodEnter() {
+            if (isTestEngineExecute) {
+                mv.visitVarInsn(Opcodes.ALOAD, 0);
+                mv.visitVarInsn(Opcodes.ALOAD, 1);
+                mv.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        HOOKS,
+                        "onTestEngineExecuteEnter",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                        false
+                );
+                trackedArgLocal = newLocal(Type.getType(Object.class));
+                mv.visitVarInsn(Opcodes.ALOAD, 1);
+                mv.visitVarInsn(Opcodes.ASTORE, trackedArgLocal);
+            } else {
+                mv.visitVarInsn(Opcodes.ALOAD, 0);
+                mv.visitVarInsn(Opcodes.ALOAD, 1);
+                mv.visitVarInsn(Opcodes.ALOAD, 2);
+                mv.visitVarInsn(Opcodes.ALOAD, 3);
+                mv.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        HOOKS,
+                        "onParentRunnerRunLeafEnter",
+                        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+                        false
+                );
+                trackedArgLocal = newLocal(Type.getType(Object.class));
+                mv.visitVarInsn(Opcodes.ALOAD, 2);
+                mv.visitVarInsn(Opcodes.ASTORE, trackedArgLocal);
+            }
+            errorLocal = newLocal(Type.getType(Throwable.class));
+            tryStart = new Label();
+            tryEnd = new Label();
+            catchHandler = new Label();
+            mv.visitLabel(tryStart);
+        }
+
+        @Override
+        protected void onMethodExit(int opcode) {
+            if (opcode == Opcodes.ATHROW || trackedArgLocal < 0) {
+                return;
+            }
+            emitExitHook(false);
+        }
+
+        @Override
+        public void visitMaxs(int maxStack, int maxLocals) {
+            if (tryStart != null && trackedArgLocal >= 0 && errorLocal >= 0) {
+                mv.visitLabel(tryEnd);
+                mv.visitLabel(catchHandler);
+                mv.visitVarInsn(Opcodes.ASTORE, errorLocal);
+                emitExitHook(true);
+                mv.visitVarInsn(Opcodes.ALOAD, errorLocal);
+                mv.visitInsn(Opcodes.ATHROW);
+                mv.visitTryCatchBlock(tryStart, tryEnd, catchHandler, null);
+            }
+            super.visitMaxs(maxStack, maxLocals);
+        }
+
+        private void emitExitHook(boolean withErrorLocal) {
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, trackedArgLocal);
+            if (withErrorLocal) {
+                mv.visitVarInsn(Opcodes.ALOAD, errorLocal);
+            } else {
+                mv.visitInsn(Opcodes.ACONST_NULL);
+            }
+            String exitMethod = isTestEngineExecute
+                    ? "onTestEngineExecuteExit"
+                    : "onParentRunnerRunLeafExit";
+            mv.visitMethodInsn(
+                    Opcodes.INVOKESTATIC,
+                    HOOKS,
+                    exitMethod,
+                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Throwable;)V",
+                    false
+            );
         }
     }
 
@@ -4929,24 +5123,56 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 return;
             }
-            if (("sun/misc/Unsafe".equals(owner) || "jdk/internal/misc/Unsafe".equals(owner))
-                    && isUnsafePutFieldMethod(name, descriptor)) {
-                Type[] args = Type.getArgumentTypes(descriptor);
-                int valLocal = newLocal(args[2]);
-                storeLocal(valLocal);
-                int offsetLocal = newLocal(Type.LONG_TYPE);
-                storeLocal(offsetLocal);
-                super.visitInsn(Opcodes.DUP);
-                loadLocal(offsetLocal);
-                super.visitMethodInsn(
-                        Opcodes.INVOKESTATIC,
-                        HOOKS,
-                        "onUnsafePutField",
-                        "(Ljava/lang/Object;J)V",
-                        false
-                );
-                loadLocal(offsetLocal);
-                loadLocal(valLocal);
+            if ("sun/misc/Unsafe".equals(owner) || "jdk/internal/misc/Unsafe".equals(owner)) {
+                if ("park".equals(name) && "(ZJ)V".equals(descriptor)) {
+                    int timeLocal = newLocal(Type.LONG_TYPE);
+                    storeLocal(timeLocal);
+                    int absLocal = newLocal(Type.BOOLEAN_TYPE);
+                    storeLocal(absLocal);
+                    loadLocal(absLocal);
+                    loadLocal(timeLocal);
+                    super.visitLdcInsn(sourceFile + ":" + currentLine);
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC,
+                            "dev/rewind/rt/RewindVirtualThreadSupport",
+                            "onUnsafePark",
+                            "(ZJLjava/lang/String;)V",
+                            false
+                    );
+                    loadLocal(absLocal);
+                    loadLocal(timeLocal);
+                    return;
+                }
+                if ("unpark".equals(name) && "(Ljava/lang/Object;)V".equals(descriptor)) {
+                    super.visitInsn(Opcodes.DUP);
+                    super.visitLdcInsn(sourceFile + ":" + currentLine);
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC,
+                            "dev/rewind/rt/RewindVirtualThreadSupport",
+                            "onUnsafeUnpark",
+                            "(Ljava/lang/Object;Ljava/lang/String;)V",
+                            false
+                    );
+                    return;
+                }
+                if (isUnsafePutFieldMethod(name, descriptor)) {
+                    Type[] args = Type.getArgumentTypes(descriptor);
+                    int valLocal = newLocal(args[2]);
+                    storeLocal(valLocal);
+                    int offsetLocal = newLocal(Type.LONG_TYPE);
+                    storeLocal(offsetLocal);
+                    super.visitInsn(Opcodes.DUP);
+                    loadLocal(offsetLocal);
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC,
+                            HOOKS,
+                            "onUnsafePutField",
+                            "(Ljava/lang/Object;J)V",
+                            false
+                    );
+                    loadLocal(offsetLocal);
+                    loadLocal(valLocal);
+                }
             }
         }
 
@@ -5256,6 +5482,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "afterClassGetFields",
                             "([Ljava/lang/reflect/Field;)[Ljava/lang/reflect/Field;", false);
+                    return true;
+                }
+                if ("getDeclaredConstructors".equals(name)
+                        && "()[Ljava/lang/reflect/Constructor;".equals(descriptor)) {
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "afterClassGetDeclaredConstructors",
+                            "([Ljava/lang/reflect/Constructor;)[Ljava/lang/reflect/Constructor;", false);
                     return true;
                 }
             }

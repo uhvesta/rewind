@@ -125,8 +125,33 @@ abstract class RewindPlugin @Inject constructor(
             configureLevel2TaskOrdering(project, ext, isolatedProjects)
         }
 
+        if (isIsolatedOrderGateEnabled(project)) {
+            configureIsolatedOrderGate(project, ext)
+        }
+
         // Tier 0 always-on build profile recorder & capsule-v1 writer (failure-only persistence)
         RewindProfileRegistrar.register(project, listenerRegistry)
+
+        if (parseBooleanProperty(project, "rewind.snapshotInputsListener") != false) {
+            val alwaysOn = RewindProfileRegistrar.resolveProfileSettings(project).enabled
+            val explainCache = parseBooleanProperty(project, "rewind.explainCache") == true
+            RewindSnapshotInputsListener.register(
+                project = project,
+                listenerRegistry = listenerRegistry,
+                alwaysOn = alwaysOn,
+                explainCache = explainCache
+            )
+            whenEvaluated(project) {
+                if (ext.explainCache.get() && !explainCache) {
+                    RewindSnapshotInputsListener.register(
+                        project = project,
+                        listenerRegistry = listenerRegistry,
+                        alwaysOn = alwaysOn,
+                        explainCache = true
+                    )
+                }
+            }
+        }
     }
 
     private fun resolveBooleanFlag(project: Project, extProp: Property<Boolean>, propName: String): Boolean =
@@ -720,6 +745,56 @@ abstract class RewindPlugin @Inject constructor(
         }
     }
 
+    private fun configureIsolatedOrderGate(project: Project, ext: RewindExtension) {
+        whenEvaluated(project) {
+            val explicitSeed = localOrGradleProperty(project, "rewind.taskOrderSeed")
+                ?.trim()?.takeIf { it.isNotEmpty() }?.toLongOrNull()
+                ?: ext.taskOrderSeed.orNull
+            val swapTaskPairRaw = localOrGradleProperty(project, "rewind.swapTaskPair")
+                ?.trim()?.takeIf { it.isNotEmpty() }
+            val forceTaskOrderRaw = (localOrGradleProperty(project, "rewind.forceTaskOrder")
+                ?.trim()?.takeIf { it.isNotEmpty() }
+                ?: localOrGradleProperty(project, "rewind.taskOrder")?.trim()?.takeIf { it.isNotEmpty() })
+            val taskOrderControlEnabled = parseBooleanProperty(project, "rewind.taskOrderControl") == true
+            val taskOrderControlFile = localOrGradleProperty(project, "rewind.taskOrderControlFile")
+                ?.trim()?.takeIf { it.isNotEmpty() }
+            val requestedTaskOrder = project.gradle.startParameter.taskNames.any {
+                it == "rewindTaskOrder" || it.endsWith(":rewindTaskOrder")
+            }
+            val settings = resolveEffectiveSettings(project, ext)
+            val active = explicitSeed != null ||
+                swapTaskPairRaw != null ||
+                forceTaskOrderRaw != null ||
+                taskOrderControlEnabled ||
+                taskOrderControlFile != null ||
+                requestedTaskOrder ||
+                settings.autoSeed
+            if (!active) return@whenEvaluated
+
+            val activeSeed = explicitSeed ?: when {
+                swapTaskPairRaw != null || forceTaskOrderRaw != null || requestedTaskOrder -> 0L
+                settings.autoSeed -> RewindTaskSupport.nextRandom63BitSeed()
+                else -> 0L
+            }
+            val isNewRegistration = project.gradle.sharedServices.registrations
+                .findByName(RewindIsolatedOrderGateService.SERVICE_NAME) == null
+            val gateProvider = RewindIsolatedOrderGateService.registerService(
+                project = project,
+                seed = activeSeed,
+                controlFile = taskOrderControlFile?.let(::File),
+                forceTaskOrder = forceTaskOrderRaw,
+                swapTaskPair = swapTaskPairRaw,
+                logSeedOnFailure = settings.autoSeed
+            )
+            if (isNewRegistration) {
+                listenerRegistry.onTaskCompletion(gateProvider)
+            }
+            RewindIsolatedOrderGateService.configureProjectIsolated(project, gateProvider) { task ->
+                !shouldSkipTaskForOrdering(task.name) && !isRewindOwnTaskName(task.name)
+            }
+        }
+    }
+
     private fun configureLevel2TaskOrdering(rootProject: Project, ext: RewindExtension, isolatedProjects: Boolean) {
         val taskOrderProp = localOrGradleProperty(rootProject, "rewind.taskOrderSeed")?.toLongOrNull()
         val requestedTaskOrder = rootProject.gradle.startParameter.taskNames.any {
@@ -1155,8 +1230,9 @@ abstract class RewindPlugin @Inject constructor(
             val taskOrderControlEnabled = parseBooleanProperty(rootProject, "rewind.taskOrderControl") == true
             val taskOrderControlFile = localOrGradleProperty(rootProject, "rewind.taskOrderControlFile")
                 ?.trim()?.takeIf { it.isNotEmpty() }
+            val useIsolatedOrderGate = parseBooleanProperty(rootProject, "rewind.isolatedOrderGate") == true
 
-            if (activeSeed != null || taskOrderControlEnabled) {
+            if (!useIsolatedOrderGate && (activeSeed != null || taskOrderControlEnabled)) {
                 val orderFile = rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt")
                 val rootProjectDirPath = rootProject.projectDir.absolutePath
                 val maxWorkersCount = rootProject.gradle.startParameter.maxWorkerCount
@@ -1682,6 +1758,9 @@ abstract class RewindPlugin @Inject constructor(
                 ?: localOrGradleProperty(project, "org.gradle.isolated-projects")
             return prop.equals("true", ignoreCase = true)
         }
+
+        internal fun isIsolatedOrderGateEnabled(project: Project): Boolean =
+            isIsolatedProjectsEnabled(project) || parseBooleanProperty(project, "rewind.isolatedOrderGate") == true
 
         private val SKIPPED_TASK_PREFIXES = listOf(
             "publish", "sign", "spotless", "dokka", "javadoc",

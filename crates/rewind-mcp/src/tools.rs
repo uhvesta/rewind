@@ -18,10 +18,31 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SUPPORTED_STRATEGIES: &[&str] =
-    &["pct", "pct-sync", "wakeup", "conflict", "starve", "random"];
-const SUPPORTED_CHECK_STRATEGIES: &[&str] =
-    &["pct", "pct-sync", "wakeup", "conflict", "starve", "exhaustive", "guided", "random", "all"];
+const SUPPORTED_STRATEGIES: &[&str] = &[
+    "pct",
+    "pct-sync",
+    "pos",
+    "trust",
+    "surgical",
+    "wakeup",
+    "conflict",
+    "starve",
+    "random",
+];
+const SUPPORTED_CHECK_STRATEGIES: &[&str] = &[
+    "pct",
+    "pct-sync",
+    "pos",
+    "trust",
+    "surgical",
+    "wakeup",
+    "conflict",
+    "starve",
+    "exhaustive",
+    "guided",
+    "random",
+    "all",
+];
 
 #[derive(Debug)]
 pub enum ToolDispatchError {
@@ -205,6 +226,92 @@ cli_tool!(BisectOrderParams, "rewind_bisect_order", "bisect-order",
     positionals tests
 );
 
+cli_tool!(UnleashParams, "rewind_unleash", "unleash",
+    "Run autonomous Phase 0-3 flake hunting (project discovery, pure-test pruning, Thompson bandit scheduling, and 5-gate rewind-proof/v1 ranking).",
+    options {
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir",
+        budget: u64 => "--budget",
+        seed: u64 => "--seed",
+        profiles: String => "--profiles",
+        candidates: String => "--candidates",
+        out: String => "--out",
+    }
+    switches {} repeated {}
+);
+
+cli_tool!(AuditBytecodeParams, "rewind_audit_bytecode", "audit-bytecode",
+    "Statically audit JVM bytecode (.class files and JARs) for concurrency hazards and Gradle build risks.",
+    options {
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--project-dir",
+        #[serde(alias = "writeSummary")] write_summary: String => "--write-summary",
+        #[serde(alias = "javaRelease")] java_release: u64 => "--java-release",
+    }
+    switches { gradle }
+    repeated { #[serde(alias = "cp")] classpath => "--classpath" }
+);
+
+cli_tool!(SliceCrashParams, "rewind_slice_crash", "slice-crash",
+    "Slice a JVM crash stack trace against compiled bytecode to produce surgical target-bci-set breakpoints.",
+    options {
+        #[serde(alias = "stackTraceFile")] stack_trace_file: String => "--stack-trace-file",
+        #[serde(alias = "stackTrace")] stack_trace: String => "--stack-trace",
+        #[serde(alias = "outputBciSet")] output_bci_set: String => "--output-bci-set",
+    }
+    switches {}
+    repeated { #[serde(alias = "cp")] classpath => "--classpath" }
+);
+
+cli_tool!(VerifyConfigCacheParams, "rewind_verify_config_cache", "verify-config-cache",
+    "Run a 2-pass cold->warm Gradle Configuration Cache proof and parse problem diagnostics with remediations.",
+    options {
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir",
+        problems: String => "--problems",
+    }
+    switches { no_clear_cache }
+    repeated { #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg" }
+    positionals tasks
+);
+
+cli_tool!(VerifyIcParams, "rewind_verify_ic", "verify-ic",
+    "Compare incremental vs clean compiled .class ABI/bytecode fingerprints across Java, Kotlin, and Scala.",
+    options {
+        #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir",
+        #[serde(alias = "maxFindings")] max_findings: u64 => "--max-findings",
+    }
+    switches {}
+    repeated {
+        #[serde(alias = "class_dirs", alias = "classDirs")] class_dir => "--class-dir",
+        #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg",
+    }
+    positionals tasks
+);
+
+cli_tool!(ImportFailureParams, "rewind_import_failure", "import-failure",
+    "Convert a raw CI log, stack trace, or JUnit XML report into an offline capsule-v2.bin, ExpectedSignature, and optional FaultSpec.",
+    options {
+        input: String => "--input",
+        log: String => "--log",
+        #[serde(alias = "outCapsule")] out_capsule: String => "--out-capsule",
+        #[serde(alias = "outSignature")] out_signature: String => "--out-signature",
+        #[serde(alias = "outFaultSpec")] out_fault_spec: String => "--out-fault-spec",
+    }
+    switches {} repeated {}
+);
+
+cli_tool!(ClassifyDiffParams, "rewind_classify_diff", "classify-diff",
+    "Classify a failing test against a unified diff or git range as LikelyRegression, PreExistingFlake, or NeedsVerification.",
+    options {
+        diff: String => "--diff",
+        #[serde(alias = "diffText")] diff_text: String => "--diff-text",
+        #[serde(alias = "gitRange")] git_range: String => "--git-range",
+        coverage: String => "--coverage",
+        #[serde(alias = "testId")] test_id: String => "--test-id",
+        #[serde(alias = "flakeAxis")] flake_axis: String => "--flake-axis",
+    }
+    switches {}
+    repeated { #[serde(alias = "stack_frames", alias = "stackFrames")] stack_frame => "--stack-frame" }
+);
+
 fn with_prove_options(mut properties: Value) -> Value {
     let worker_props = json!({
         "snapshot_mode": {"type":"string","enum":["none","turbo","criu","vm"]},
@@ -270,7 +377,7 @@ pub fn tool_definitions() -> Value {
             "type": "string",
             "enum": SUPPORTED_CHECK_STRATEGIES,
             "default": "pct",
-            "description": "Scheduling strategy (`pct`, `pct-sync`, `wakeup`, `conflict`, `starve`, `exhaustive`, `guided`, `random`, or `all` for deterministic portfolio)."
+            "description": "Scheduling strategy (`pct`, `pct-sync`, `pos`, `trust`, `surgical`, `wakeup`, `conflict`, `starve`, `exhaustive`, `guided`, `random`, or `all` for deterministic portfolio)."
         },
         "depth": {
             "type": "integer",
@@ -462,7 +569,7 @@ pub fn tool_definitions() -> Value {
                     "strategy": {
                         "type": "string",
                         "enum": SUPPORTED_STRATEGIES,
-                        "description": "Scheduling strategy for the forked suffix (`pct`, `pct-sync`, `wakeup`, `conflict`, `starve`, or `random`)."
+                        "description": "Scheduling strategy for the forked suffix (`pct`, `pct-sync`, `pos`, `trust`, `surgical`, `wakeup`, `conflict`, `starve`, or `random`)."
                     },
                     "working_dir": {
                         "type": "string",
@@ -870,6 +977,13 @@ pub fn tool_definitions() -> Value {
         VerifyInputsParams::definition(),
         triage,
         BisectOrderParams::definition(),
+        UnleashParams::definition(),
+        AuditBytecodeParams::definition(),
+        SliceCrashParams::definition(),
+        VerifyConfigCacheParams::definition(),
+        VerifyIcParams::definition(),
+        ImportFailureParams::definition(),
+        ClassifyDiffParams::definition(),
     ])
 }
 
@@ -933,6 +1047,13 @@ pub fn call_tool(name: &str, raw_args: Value) -> std::result::Result<Value, Tool
         "rewind_verify_inputs" => VerifyInputsParams::dispatch(args),
         "rewind_triage" => TriageParams::dispatch(args),
         "rewind_bisect_order" => BisectOrderParams::dispatch(args),
+        "rewind_unleash" => UnleashParams::dispatch(args),
+        "rewind_audit_bytecode" => AuditBytecodeParams::dispatch(args),
+        "rewind_slice_crash" => SliceCrashParams::dispatch(args),
+        "rewind_verify_config_cache" => VerifyConfigCacheParams::dispatch(args),
+        "rewind_verify_ic" => VerifyIcParams::dispatch(args),
+        "rewind_import_failure" => ImportFailureParams::dispatch(args),
+        "rewind_classify_diff" => ClassifyDiffParams::dispatch(args),
         other => Err(ToolDispatchError::UnknownTool(other.to_string())),
     }
 }
@@ -2589,6 +2710,9 @@ mod tests {
         let expected_check_strategies = json!([
             "pct",
             "pct-sync",
+            "pos",
+            "trust",
+            "surgical",
             "wakeup",
             "conflict",
             "starve",
@@ -2597,8 +2721,17 @@ mod tests {
             "random",
             "all"
         ]);
-        let expected_fork_strategies =
-            json!(["pct", "pct-sync", "wakeup", "conflict", "starve", "random"]);
+        let expected_fork_strategies = json!([
+            "pct",
+            "pct-sync",
+            "pos",
+            "trust",
+            "surgical",
+            "wakeup",
+            "conflict",
+            "starve",
+            "random"
+        ]);
 
         let check_tool = tools
             .iter()
@@ -2631,6 +2764,9 @@ mod tests {
         for strat in [
             "pct",
             "pct-sync",
+            "pos",
+            "trust",
+            "surgical",
             "wakeup",
             "conflict",
             "starve",
@@ -2762,7 +2898,7 @@ mod tests {
     fn prove_tool_schema_and_parameter_validation() {
         let defs = tool_definitions();
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 24);
         let prove_tool = tools
             .iter()
             .find(|t| t["name"] == "rewind_prove")
@@ -3060,7 +3196,7 @@ fi
     fn why_no_repro_tool_schema_and_check_ls_metadata_are_present() {
         let defs = tool_definitions();
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 24);
 
         let wnr_tool = tools
             .iter()
@@ -3431,7 +3567,7 @@ fi
 
         let defs = tool_definitions();
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 24);
         let repro_tool = tools
             .iter()
             .find(|t| t["name"] == "rewind_repro")
@@ -3855,6 +3991,13 @@ echo '{{"ok":true}}'
             "rewind_verify_inputs",
             "rewind_audit_classpath",
             "rewind_bisect_order",
+            "rewind_unleash",
+            "rewind_audit_bytecode",
+            "rewind_slice_crash",
+            "rewind_verify_config_cache",
+            "rewind_verify_ic",
+            "rewind_import_failure",
+            "rewind_classify_diff",
         ] {
             let tool = defs
                 .as_array()
@@ -4034,6 +4177,317 @@ echo '{{"ok":true}}'
                 "message:race",
                 "--",
                 "Foo"
+            ]
+        );
+    }
+
+    #[test]
+    fn wave3_tools_schemas_and_cli_args() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        assert_eq!(tools.len(), 24);
+
+        let tail_names: Vec<&str> = tools[17..]
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            tail_names,
+            [
+                "rewind_unleash",
+                "rewind_audit_bytecode",
+                "rewind_slice_crash",
+                "rewind_verify_config_cache",
+                "rewind_verify_ic",
+                "rewind_import_failure",
+                "rewind_classify_diff",
+            ]
+        );
+
+        let expected_props: [(&str, &[&str]); 7] = [
+            (
+                "rewind_unleash",
+                &[
+                    "working_dir",
+                    "project_dir",
+                    "budget",
+                    "seed",
+                    "profiles",
+                    "candidates",
+                    "out",
+                ],
+            ),
+            (
+                "rewind_audit_bytecode",
+                &[
+                    "working_dir",
+                    "project_dir",
+                    "write_summary",
+                    "java_release",
+                    "gradle",
+                    "classpath",
+                ],
+            ),
+            (
+                "rewind_slice_crash",
+                &[
+                    "working_dir",
+                    "stack_trace_file",
+                    "stack_trace",
+                    "output_bci_set",
+                    "classpath",
+                ],
+            ),
+            (
+                "rewind_verify_config_cache",
+                &[
+                    "working_dir",
+                    "project_dir",
+                    "problems",
+                    "no_clear_cache",
+                    "gradle_args",
+                    "tasks",
+                ],
+            ),
+            (
+                "rewind_verify_ic",
+                &[
+                    "working_dir",
+                    "project_dir",
+                    "max_findings",
+                    "class_dir",
+                    "gradle_args",
+                    "tasks",
+                ],
+            ),
+            (
+                "rewind_import_failure",
+                &[
+                    "working_dir",
+                    "input",
+                    "log",
+                    "out_capsule",
+                    "out_signature",
+                    "out_fault_spec",
+                ],
+            ),
+            (
+                "rewind_classify_diff",
+                &[
+                    "working_dir",
+                    "diff",
+                    "diff_text",
+                    "git_range",
+                    "coverage",
+                    "test_id",
+                    "flake_axis",
+                    "stack_frame",
+                ],
+            ),
+        ];
+
+        for (name, required_props) in expected_props {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object", "{name}");
+            assert_eq!(schema["additionalProperties"], false, "{name}");
+            let props = schema["properties"].as_object().unwrap();
+            for key in required_props {
+                assert!(props.contains_key(*key), "{name} missing property {key}");
+            }
+        }
+
+        let unleash: UnleashParams = parse_params(json!({
+            "projectDir": "/repo",
+            "budget": 120,
+            "seed": 42,
+            "profiles": "profiles.json",
+            "candidates": "candidates.json",
+            "out": "unleash-out.json"
+        }))
+        .unwrap();
+        assert_eq!(
+            unleash.args(),
+            [
+                "unleash",
+                "--json",
+                "--dir",
+                "/repo",
+                "--budget",
+                "120",
+                "--seed",
+                "42",
+                "--profiles",
+                "profiles.json",
+                "--candidates",
+                "candidates.json",
+                "--out",
+                "unleash-out.json",
+            ]
+        );
+
+        let audit: AuditBytecodeParams = parse_params(json!({
+            "dir": "/proj",
+            "writeSummary": "summary.bin",
+            "javaRelease": 21,
+            "gradle": true,
+            "cp": ["build/classes/java/main", "libs/a.jar"]
+        }))
+        .unwrap();
+        assert_eq!(
+            audit.args(),
+            [
+                "audit-bytecode",
+                "--json",
+                "--project-dir",
+                "/proj",
+                "--write-summary",
+                "summary.bin",
+                "--java-release",
+                "21",
+                "--gradle",
+                "--classpath",
+                "build/classes/java/main",
+                "--classpath",
+                "libs/a.jar",
+            ]
+        );
+
+        let slice: SliceCrashParams = parse_params(json!({
+            "stackTraceFile": "crash.txt",
+            "stackTrace": "java.lang.NullPointerException",
+            "outputBciSet": "bci.json",
+            "cp": "build/classes/java/main"
+        }))
+        .unwrap();
+        assert_eq!(
+            slice.args(),
+            [
+                "slice-crash",
+                "--json",
+                "--stack-trace-file",
+                "crash.txt",
+                "--stack-trace",
+                "java.lang.NullPointerException",
+                "--output-bci-set",
+                "bci.json",
+                "--classpath",
+                "build/classes/java/main",
+            ]
+        );
+
+        let cc: VerifyConfigCacheParams = parse_params(json!({
+            "projectDir": "/gradle-proj",
+            "problems": "fail",
+            "no_clear_cache": true,
+            "gradleArgs": ["--offline"],
+            "tasks": [":test", ":check"]
+        }))
+        .unwrap();
+        assert_eq!(
+            cc.args(),
+            [
+                "verify-config-cache",
+                "--json",
+                "--dir",
+                "/gradle-proj",
+                "--problems",
+                "fail",
+                "--no-clear-cache",
+                "--gradle-arg=--offline",
+                "--",
+                ":test",
+                ":check",
+            ]
+        );
+
+        let ic: VerifyIcParams = parse_params(json!({
+            "dir": "/ic-proj",
+            "maxFindings": 15,
+            "classDirs": ["build/classes/java/main", "build/classes/kotlin/main"],
+            "gradleArgs": ["--info"],
+            "tasks": ":compileJava"
+        }))
+        .unwrap();
+        assert_eq!(
+            ic.args(),
+            [
+                "verify-ic",
+                "--json",
+                "--dir",
+                "/ic-proj",
+                "--max-findings",
+                "15",
+                "--class-dir",
+                "build/classes/java/main",
+                "--class-dir",
+                "build/classes/kotlin/main",
+                "--gradle-arg=--info",
+                "--",
+                ":compileJava",
+            ]
+        );
+
+        let imp: ImportFailureParams = parse_params(json!({
+            "input": "ci.log",
+            "log": "Exception in thread main",
+            "outCapsule": "capsule-v2.bin",
+            "outSignature": "sig.json",
+            "outFaultSpec": "fault.json"
+        }))
+        .unwrap();
+        assert_eq!(
+            imp.args(),
+            [
+                "import-failure",
+                "--json",
+                "--input",
+                "ci.log",
+                "--log",
+                "Exception in thread main",
+                "--out-capsule",
+                "capsule-v2.bin",
+                "--out-signature",
+                "sig.json",
+                "--out-fault-spec",
+                "fault.json",
+            ]
+        );
+
+        let diff: ClassifyDiffParams = parse_params(json!({
+            "diff": "pr.patch",
+            "diffText": "@@ -1 +1 @@",
+            "gitRange": "HEAD~1..HEAD",
+            "coverage": "cov.json",
+            "testId": "com.example.AppTest#testRun",
+            "flakeAxis": "timing",
+            "stackFrames": ["com.example.App.run(App.java:42)", "com.example.AppTest.testRun(AppTest.java:10)"]
+        }))
+        .unwrap();
+        assert_eq!(
+            diff.args(),
+            [
+                "classify-diff",
+                "--json",
+                "--diff",
+                "pr.patch",
+                "--diff-text",
+                "@@ -1 +1 @@",
+                "--git-range",
+                "HEAD~1..HEAD",
+                "--coverage",
+                "cov.json",
+                "--test-id",
+                "com.example.AppTest#testRun",
+                "--flake-axis",
+                "timing",
+                "--stack-frame",
+                "com.example.App.run(App.java:42)",
+                "--stack-frame",
+                "com.example.AppTest.testRun(AppTest.java:10)",
             ]
         );
     }

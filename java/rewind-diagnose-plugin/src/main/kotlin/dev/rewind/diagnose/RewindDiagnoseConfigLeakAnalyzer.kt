@@ -3,6 +3,9 @@ package dev.rewind.diagnose
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.artifacts.ExternalModuleDependency
+import org.gradle.api.artifacts.repositories.ArtifactRepository
+import org.gradle.api.artifacts.repositories.IvyArtifactRepository
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
 import org.gradle.api.file.Directory
 import org.gradle.api.file.FileCollection
 import org.gradle.api.file.FileSystemLocation
@@ -287,9 +290,10 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         dependency: String?,
         matchedKind: String?
     ): String = when (kind) {
-        "dynamic_dependency_version" -> "$kind|$projectPath|$dependency"
+        "dynamic_dependency_version", "snapshot_dependency_version" -> "$kind|$projectPath|$dependency"
         "up_to_date_disabled", "missing_task_outputs" -> "$kind|$taskPath"
         "maven_local_repository" -> "$kind|$projectPath|$configurationName|$propertyKey"
+        "unscoped_multi_repo_shadowing" -> "$kind|$projectPath"
         "ignored_classpath_resource_read" -> "$kind|$projectPath|$propertyKey|$matchedKind"
         "broken_provider_task_wiring" -> "$kind|$taskPath|$propertyKey|$matchedKind"
         "unsynchronized_shared_build_service" -> "$kind|$projectPath|$taskPath|$propertyKey|$matchedKind"
@@ -494,7 +498,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
                     { it.key.version }
                 )
             )
-            .map { (key, configs) ->
+            .flatMap { (key, configs) ->
                 val coord = if (key.group.isNotEmpty()) {
                     "${key.group}:${key.name}:${key.version}"
                 } else {
@@ -502,7 +506,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
                 }
                 val configSummary = configs.sorted().joinToString(", ")
                 val matchedKind = classifyDynamicVersionKind(key.version)
-                ConfigLeakFinding(
+                val dynamicFinding = ConfigLeakFinding(
                     kind = "dynamic_dependency_version",
                     severity = "error",
                     projectPath = key.projectPath,
@@ -512,6 +516,23 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
                     detail = "Non-deterministic dependency version '$coord' declared in resolvable configuration(s): $configSummary.",
                     remediation = "Pin '$coord' to an exact immutable release version (or use a Gradle version catalog / dependency locking)."
                 )
+                if (matchedKind == "snapshot") {
+                    listOf(
+                        dynamicFinding,
+                        ConfigLeakFinding(
+                            kind = "snapshot_dependency_version",
+                            severity = "error",
+                            projectPath = key.projectPath,
+                            configurationName = configSummary,
+                            dependency = coord,
+                            matchedKind = "snapshot",
+                            detail = "Configuration '$configSummary' in project '${key.projectPath}' declares mutable SNAPSHOT dependency '$coord', which can silently change across builds.",
+                            remediation = "Pin '$coord' to an immutable release version or enable Gradle dependency locking (dependencyLocking { lockAllConfigurations() }) with a pinned release coordinate."
+                        )
+                    )
+                } else {
+                    listOf(dynamicFinding)
+                }
             }
     }
 
@@ -531,6 +552,16 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         return null
     }
 
+    internal fun isVersionRange(version: String): Boolean {
+        val v = version.trim()
+        if (v.length < 4) return false
+        val first = v.first()
+        val last = v.last()
+        return (first == '[' || first == '(' || first == ']') &&
+            (last == ']' || last == ')' || last == '[') &&
+            v.contains(',')
+    }
+
     internal fun isDynamicVersion(version: String): Boolean {
         val v = version.trim()
         if (v.isEmpty()) return false
@@ -538,14 +569,19 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
             v.endsWith("+") ||
             v.equals("latest.release", ignoreCase = true) ||
             v.equals("latest.integration", ignoreCase = true) ||
-            v.endsWith("-SNAPSHOT", ignoreCase = true)
+            v.endsWith("-SNAPSHOT", ignoreCase = true) ||
+            isVersionRange(v)
     }
 
-    private fun classifyDynamicVersionKind(version: String): String = when {
-        version.endsWith("-SNAPSHOT", ignoreCase = true) -> "snapshot"
-        version.equals("latest.release", ignoreCase = true) ||
-            version.equals("latest.integration", ignoreCase = true) -> "latest"
-        else -> "plus_range"
+    private fun classifyDynamicVersionKind(version: String): String {
+        val v = version.trim()
+        return when {
+            v.endsWith("-SNAPSHOT", ignoreCase = true) -> "snapshot"
+            v.equals("latest.release", ignoreCase = true) ||
+                v.equals("latest.integration", ignoreCase = true) -> "latest"
+            isVersionRange(v) -> "version_range"
+            else -> "plus_range"
+        }
     }
 
     /**
@@ -569,7 +605,129 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
                 )
             }
         }
+        findings.addAll(inspectUnscopedMultiRepoShadowing(project))
         return findings
+    }
+
+    /**
+     * Detects projects declaring multiple remote repositories without `content { ... }`
+     * or `exclusiveContent { ... }` scoping, which risks cross-repository shadowing.
+     */
+    fun inspectUnscopedMultiRepoShadowing(project: Project): List<ConfigLeakFinding> {
+        val repos = runCatching { project.repositories.toList() }.getOrDefault(emptyList())
+        val remoteRepos = repos.filter(::isRemoteRepository)
+        if (remoteRepos.size < 2) return emptyList()
+        if (hasExclusiveContentConfigured(project.repositories)) return emptyList()
+        if (remoteRepos.any(::hasRepositoryContentScoping)) return emptyList()
+
+        val repoNames = remoteRepos.map { it.name }
+        val repoSummary = repoNames.joinToString(", ")
+        return listOf(
+            ConfigLeakFinding(
+                kind = "unscoped_multi_repo_shadowing",
+                severity = "warning",
+                projectPath = project.path,
+                configurationName = repoSummary,
+                propertyKey = repoSummary,
+                matchedKind = "unscoped_multi_repo",
+                detail = "Project '${project.path}' declares ${remoteRepos.size} remote repositories ($repoSummary) with no content { ... } or exclusiveContent { ... } scoping, risking cross-repository dependency shadowing and non-deterministic resolution.",
+                remediation = "Scope each repository using Gradle exclusiveContent { forRepository { ... }; filter { includeGroup(\"com.example\") } } or content { includeGroupByRegex(\"...\") } so each coordinate resolves from a single authoritative repository."
+            )
+        )
+    }
+
+    private fun isRemoteRepository(repo: ArtifactRepository): Boolean {
+        if (repo.javaClass.name.contains("MavenLocal", ignoreCase = true) || repo.name == "MavenLocal") {
+            return false
+        }
+        return when (repo) {
+            is MavenArtifactRepository -> {
+                val scheme = runCatching { repo.url?.scheme?.lowercase() }.getOrNull()
+                scheme == "http" || scheme == "https"
+            }
+            is IvyArtifactRepository -> {
+                val scheme = runCatching { repo.url?.scheme?.lowercase() }.getOrNull()
+                scheme == "http" || scheme == "https"
+            }
+            else -> false
+        }
+    }
+
+    private fun readRepoFieldInHierarchy(target: Any, fieldName: String): Any? = reflectSafely {
+        val field = findFieldInHierarchy(target.javaClass, fieldName) ?: return@reflectSafely null
+        field.isAccessible = true
+        field.get(target)
+    }.getOrNull()
+
+    private fun invokeRepoNoArgMethod(target: Any, methodName: String): Any? {
+        var cls: Class<*>? = target.javaClass
+        while (cls != null && cls != Any::class.java) {
+            val method = reflectSafely { cls.getDeclaredMethod(methodName) }.getOrNull()
+            if (method != null && method.parameterCount == 0) {
+                return reflectSafely {
+                    method.isAccessible = true
+                    method.invoke(target)
+                }.getOrNull()
+            }
+            cls = cls.superclass
+        }
+        return reflectSafely {
+            target.javaClass.methods.firstOrNull { it.name == methodName && it.parameterCount == 0 }?.invoke(target)
+        }.getOrNull()
+    }
+
+    private fun isNonEmptyCollectionOrMap(value: Any?): Boolean = when (value) {
+        is Collection<*> -> value.isNotEmpty()
+        is Map<*, *> -> value.isNotEmpty()
+        else -> false
+    }
+
+    private fun hasExclusiveContentConfigured(repositories: Any): Boolean =
+        readRepoFieldInHierarchy(repositories, "exclusiveContentInUse") == true
+
+    private fun hasRepositoryContentScoping(repo: ArtifactRepository): Boolean {
+        val descriptor = readRepoFieldInHierarchy(repo, "repositoryContentDescriptor")
+            ?: invokeRepoNoArgMethod(repo, "getRepositoryDescriptorCopy")
+
+        if (descriptor != null) {
+            val descriptorChecks = listOf(
+                "getIncludeSpecs" to "includeSpecs",
+                "getExcludeSpecs" to "excludeSpecs",
+                "getIncludedConfigurations" to "includedConfigurations",
+                "getExcludedConfigurations" to "excludedConfigurations",
+                "getRequiredAttributes" to "requiredAttributes"
+            )
+            for ((getter, field) in descriptorChecks) {
+                if (isNonEmptyCollectionOrMap(invokeRepoNoArgMethod(descriptor, getter)) ||
+                    isNonEmptyCollectionOrMap(readRepoFieldInHierarchy(descriptor, field))
+                ) {
+                    return true
+                }
+            }
+
+            if (readRepoFieldInHierarchy(descriptor, "includeReleases") == false ||
+                readRepoFieldInHierarchy(descriptor, "includeSnapshots") == false ||
+                readRepoFieldInHierarchy(descriptor, "snapshotsOnly") == true ||
+                readRepoFieldInHierarchy(descriptor, "releasesOnly") == true
+            ) {
+                return true
+            }
+        }
+
+        val repoChecks = listOf(
+            "getIncludedConfigurations" to "includedConfigurations",
+            "getExcludedConfigurations" to "excludedConfigurations",
+            "getRequiredAttributes" to "requiredAttributes"
+        )
+        for ((getter, field) in repoChecks) {
+            if (isNonEmptyCollectionOrMap(invokeRepoNoArgMethod(repo, getter)) ||
+                isNonEmptyCollectionOrMap(readRepoFieldInHierarchy(repo, field))
+            ) {
+                return true
+            }
+        }
+
+        return false
     }
 
     /**

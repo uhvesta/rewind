@@ -308,7 +308,10 @@ pub fn execute_check_with_backend(
     };
 
     let (batch, exhaustive, guided, replayed_prior_failures, replayed_prior_seeds) =
-        if effective_args.strategy == CliStrategy::Exhaustive {
+        if matches!(
+            effective_args.strategy,
+            CliStrategy::Exhaustive | CliStrategy::Trust
+        ) {
             let cfg = ExhaustiveConfig {
                 max_preemptions: effective_args.max_preemptions,
                 max_runs: if effective_args.seeds == 50 {
@@ -2059,6 +2062,7 @@ EOF
                 queue_delay_max_ms: None,
                 fault_spec: Vec::new(),
                 target_bci_set: None,
+                ..PerturbationArgs::default()
             },
             target: vec!["tests/test_net.py::test_fetch".to_string()],
         };

@@ -180,7 +180,7 @@ fn mcp_stdio_end_to_end_py_uv_project() {
         }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 24);
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
         "rewind_check",
@@ -200,6 +200,13 @@ fn mcp_stdio_end_to_end_py_uv_project() {
         "rewind_verify_inputs",
         "rewind_triage",
         "rewind_bisect_order",
+        "rewind_unleash",
+        "rewind_audit_bytecode",
+        "rewind_slice_crash",
+        "rewind_verify_config_cache",
+        "rewind_verify_ic",
+        "rewind_import_failure",
+        "rewind_classify_diff",
     ] {
         assert!(
             tool_names.contains(&expected),
@@ -855,7 +862,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 24);
     assert!(tools.iter().any(|t| t["name"] == "rewind_prove"));
     assert!(tools.iter().any(|t| t["name"] == "rewind_why_no_repro"));
     assert!(tools.iter().any(|t| t["name"] == "rewind_repro"));
@@ -963,6 +970,158 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
     );
     let rt_verified = parse_tool_json(&rt_verify_resp);
     assert_eq!(rt_verified["verdict"], "FIXED");
+
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "rewind-mcp exited with status {}: stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "unexpected stderr from rewind-mcp: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn mcp_stdio_wave3_import_failure_and_classify_diff_roundtrip() {
+    let mcp_bin = PathBuf::from(env!("CARGO_BIN_EXE_rewind-mcp"));
+    let rewind_bin = ensure_sibling_rewind(&mcp_bin);
+    let work = tempdir().unwrap();
+    let work_str = work.path().to_string_lossy().into_owned();
+
+    let mut child = Command::new(&mcp_bin)
+        .env("REWIND_BIN", &rewind_bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn rewind-mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let init_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "wave3-stdio-test", "version": "0.1.0" }
+            }
+        }),
+    );
+    assert_eq!(init_resp["result"]["protocolVersion"], "2025-03-26");
+
+    send_notification(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+    );
+
+    let list_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }),
+    );
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 24);
+    for expected in [
+        "rewind_unleash",
+        "rewind_audit_bytecode",
+        "rewind_slice_crash",
+        "rewind_verify_config_cache",
+        "rewind_verify_ic",
+        "rewind_import_failure",
+        "rewind_classify_diff",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"] == expected),
+            "missing wave3 tool {expected}"
+        );
+    }
+
+    let java_trace = "java.lang.NullPointerException: Cannot invoke \"String.length()\" because \"s\" is null\n\tat com.example.App.run(App.java:42)\n\tat com.example.AppTest.testRun(AppTest.java:10)";
+    let import_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "rewind_import_failure",
+                "arguments": {
+                    "working_dir": work_str,
+                    "log": java_trace
+                }
+            }
+        }),
+    );
+    let import_json = parse_tool_json(&import_resp);
+    assert_eq!(import_json["count"], 1, "{import_json}");
+    assert_eq!(
+        import_json["imported"].as_array().map(|a| a.len()),
+        Some(1),
+        "{import_json}"
+    );
+    assert_eq!(
+        import_json["imported"][0]["detectedFormat"],
+        "java_stack_trace",
+        "{import_json}"
+    );
+
+    let diff_text = "\
+diff --git a/src/main/java/com/example/App.java b/src/main/java/com/example/App.java\n\
+--- a/src/main/java/com/example/App.java\n\
++++ b/src/main/java/com/example/App.java\n\
+@@ -40,3 +40,4 @@ public class App {\n\
+     public void run(String s) {\n\
++        System.out.println(s.length());\n\
+     }\n\
+ }\n";
+    let classify_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "rewind_classify_diff",
+                "arguments": {
+                    "working_dir": work_str,
+                    "diff_text": diff_text,
+                    "test_id": "com.example.AppTest#testRun",
+                    "stack_frame": ["com.example.App.run(App.java:41)"]
+                }
+            }
+        }),
+    );
+    let classify_json = parse_tool_json(&classify_resp);
+    assert!(classify_json["diffSummary"]["files"].is_array(), "{classify_json}");
+    assert_eq!(
+        classify_json["verdicts"][0]["testId"],
+        "com.example.AppTest#testRun",
+        "{classify_json}"
+    );
+    assert!(
+        classify_json["verdicts"][0]["classification"].is_string(),
+        "{classify_json}"
+    );
 
     drop(stdin);
     let output = child.wait_with_output().unwrap();

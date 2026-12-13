@@ -14,6 +14,7 @@ import java.io.PrintWriter;
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
@@ -106,6 +107,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
@@ -186,6 +188,8 @@ public final class RewindHooks {
     private static final RewindForkJoinPool FORK_JOIN_COMMON_POOL = new RewindForkJoinPool(true);
     private static final ThreadLocal<RewindExecutor> CURRENT_FJ_EXECUTOR = new ThreadLocal<>();
     private static final ThreadLocal<IdentityHashMap<ThreadLocal<?>, String>> WORKER_TASK_TLS = new ThreadLocal<>();
+    private static final AtomicLong TEST_ENGINE_EXECUTE_HOOK_COUNT = new AtomicLong(0L);
+    private static final AtomicLong PARENT_RUNNER_RUN_LEAF_HOOK_COUNT = new AtomicLong(0L);
 
     static boolean isMockitoMock(Object obj) {
         if (obj == null) {
@@ -5287,6 +5291,100 @@ public final class RewindHooks {
 
     public static Field[] afterClassGetFields(Field[] fields) {
         return maybeShuffleFields(fields, "Class.getFields");
+    }
+
+    private static String constructorSignatureKey(Constructor<?> c) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(c.getDeclaringClass().getName()).append('(');
+        Class<?>[] params = c.getParameterTypes();
+        for (int i = 0; i < params.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(params[i].getName());
+        }
+        sb.append(')');
+        return sb.toString();
+    }
+
+    public static Constructor<?>[] afterClassGetDeclaredConstructors(Constructor<?>[] ctors) {
+        if (ctors == null || ctors.length <= 1) {
+            return ctors;
+        }
+        if (!RewindScheduler.isCollectionShuffleActive() && !RewindNonDexShims.isNonDexShuffleEnabled()) {
+            return ctors;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (RewindScheduler.isCollectionShuffleActive() && sched != null) {
+            Arrays.sort(ctors, Comparator.comparing(RewindHooks::constructorSignatureKey));
+            sched.shuffleCollection(Arrays.asList(ctors), "Class.getDeclaredConstructors", RewindLoc.consume());
+            return ctors;
+        }
+        long seed = sched != null
+                ? sched.getConfig().seed
+                : Long.getLong("rewind.seed", 0L).longValue();
+        return RewindNonDexShims.shuffleClassMembers(ctors, seed);
+    }
+
+    public static long getTestEngineExecuteHookCount() {
+        return TEST_ENGINE_EXECUTE_HOOK_COUNT.get();
+    }
+
+    public static long getParentRunnerRunLeafHookCount() {
+        return PARENT_RUNNER_RUN_LEAF_HOOK_COUNT.get();
+    }
+
+    public static void onTestEngineExecuteEnter(Object engine, Object request) {
+        TEST_ENGINE_EXECUTE_HOOK_COUNT.incrementAndGet();
+    }
+
+    public static void onTestEngineExecuteExit(Object engine, Object request, Throwable error) {
+        if (error != null && RewindCapsuleV2Recorder.isEnabled()) {
+            String descStr = safeDescribeTarget(engine, request, "junit-platform");
+            RewindCapsuleV2Recorder.freezeOnFailure(descStr, error, true);
+        }
+    }
+
+    public static void onParentRunnerRunLeafEnter(
+            Object runner,
+            Object statement,
+            Object description,
+            Object notifier
+    ) {
+        PARENT_RUNNER_RUN_LEAF_HOOK_COUNT.incrementAndGet();
+    }
+
+    public static void onParentRunnerRunLeafExit(Object runner, Object description, Throwable error) {
+        if (!RewindCapsuleV2Recorder.isEnabled()) {
+            return;
+        }
+        String descStr = safeDescribeTarget(description, runner, "junit4");
+        if (error != null) {
+            RewindCapsuleV2Recorder.freezeOnFailure(descStr, error, true);
+        } else {
+            RewindCapsuleV2Recorder.recordWorkerPrefixTest(descStr);
+            RewindCapsuleV2Recorder.resetOnPass();
+        }
+    }
+
+    private static String safeDescribeTarget(Object primary, Object fallback, String defaultName) {
+        if (primary != null) {
+            try {
+                if (primary instanceof Class<?>) {
+                    return ((Class<?>) primary).getName();
+                }
+                String s = String.valueOf(primary);
+                if (!s.trim().isEmpty()) {
+                    return s;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (fallback != null) {
+            try {
+                return fallback.getClass().getName();
+            } catch (Throwable ignored) {
+            }
+        }
+        return defaultName;
     }
 
     public static Method[] classGetDeclaredMethods(Class<?> cls) {

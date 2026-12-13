@@ -22,18 +22,18 @@ Expose and prove concurrency, queue-delay, fixed-port, RPC/HTTP fault, and toolc
 
 ## Mental Model & Decision Flow
 
-Boundary controls compose orthogonally onto `check`, `prove`, `fork`, `fork-sweep`, `minimize`, and Gradle build commands across 4 opt-in families:
+Boundary controls compose orthogonally onto `check`, `prove`, `fork`, `fork-sweep`, `minimize`, and Gradle build commands across opt-in families:
 
 - **Async/executor boundaries**: `--unmanaged`, `--executor-descriptors`, `--queue-delay-max-ms`, and `sweep-queue-delay` bring custom pools into cooperative scheduling and expose short-timeout CI dispatch races.
-- **Network boundaries**: `--port-isolation`, `--fault-spec`, and `fault-spec` isolate per-worker ephemeral port blocks and deterministically inject HTTP/gRPC stream resets or connection-reuse faults.
+- **Network, chaos & wire-replay boundaries**: `--port-isolation`, `--fault-spec`, and `fault-spec` isolate per-worker ephemeral port blocks and deterministically inject HTTP/gRPC stream resets or connection-reuse faults; strictly opt-in chaos & wire-replay flags (`--tz-chaos`, `--locale-chaos`, `--fs-chaos`, `--dns-chaos`, `--net-record`, `--net-replay`, `--propagate-children` — never enabled by `--all-deterministic`) perturb environment/OS/DNS assumptions and record/replay wire traffic across child processes.
 - **Snapshots**: `--snapshot-mode turbo|criu|vm` and `snapshot-doctor` accelerate deep-prefix replays, proofs, and task bisection via CoW/CRIU/VM checkpoints.
-- **Hermetic GPLv2+CE JDKs**: `jdk-fetch` (paired with `--jdk-vendor` / `--jdk-version`) pins deterministic, offline-cached toolchains.
+- **Hermetic GPLv2+CE JDKs & Bazel `--run_under`**: `jdk-fetch` (paired with `--jdk-vendor` / `--jdk-version`) pins deterministic, offline-cached toolchains; `bazel-wrap` wraps `bazel test --run_under="rewind bazel-wrap ..."` for zero-pollution failure-capsule capture in Bazel tests.
 
-1. **Match boundary flags to symptom**: Select only the boundary family matching the symptom (async pool/delay, port/fault injection, probed snapshot mode, or hermetic JDK) and compose it onto `check`, `prove`, `fork`, `fork-sweep`, `minimize`, or Gradle build commands (`check-build`, `prove-build`, `bisect-tasks`).
+1. **Match boundary flags to symptom**: Select only the boundary family matching the symptom (async pool/delay, port/fault injection, chaos/wire-replay, probed snapshot mode, hermetic JDK, or `bazel-wrap` for Bazel targets) and compose it onto `check`, `prove`, `fork`, `fork-sweep`, `minimize`, or Gradle build commands (`check-build`, `prove-build`, `bisect-tasks`).
 2. **Localize & prove**: Inspect `where` / `rewind_where` at `decidingStep` before editing source code, then construct and re-verify counterfactual proof (`prove` and `prove --verify` -> `FIXED`).
 3. **Verify under boundary**: Pass **`seeds >= 200`** (`failed == 0` over `valid_runs`) + uninstrumented suite for tests, or **`seeds >= 10`** (`failed == 0`, `output_variants <= 1`) for Gradle builds, keeping the same boundary flags active.
 
 ## SOT Pointers
 
-- **CLI self-help**: `rewind <cmd> --help` for `check`, `prove`, `sweep-queue-delay`, `fault-spec`, `snapshot-doctor`, `jdk-fetch`, `fork`, `fork-sweep`, `minimize`, `check-build`, `prove-build`, and `bisect-tasks`.
+- **CLI self-help**: `rewind <cmd> --help` for `check`, `prove`, `sweep-queue-delay`, `fault-spec`, `snapshot-doctor`, `jdk-fetch`, `bazel-wrap`, `fork`, `fork-sweep`, `minimize`, `check-build`, `prove-build`, and `bisect-tasks`.
 - **MCP tool schemas**: `rewind_check`, `rewind_prove`, `rewind_why_no_repro`, and `rewind_where`.

@@ -10,17 +10,20 @@ import hashlib
 import os
 import re
 import tempfile
+import traceback
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from .capsule_v2 import CapsuleV2Recorder, set_active_capsule_recorder
+from .detectors_sota import SotaRuntimeConfig, reset_sota_detectors, set_sota_config
 from .manifest import (
     TempPathTracker,
     capture_static_mutation_snapshot,
     diff_static_mutation_snapshots,
 )
-from .patch import install_patches
+from .patch import install_patches, install_sota_async_hooks, uninstall_sota_async_hooks
 from .prng import TEST_ORDER_SEED_MASK, SplitMix64
 from .protocol import VALID_PREEMPT_ON, VALID_STRATEGIES, normalize_preempt_on
 from .runtime import (
@@ -317,6 +320,72 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="Disable recording deterministic rewind-manifest/v1 run manifests",
     )
+    group.addoption(
+        "--rewind-always-on",
+        action="store_true",
+        default=False,
+        help="Enable failure-only capsule-v2.bin recording (also enabled via REWIND_ALWAYS_ON=1)",
+    )
+    group.addoption(
+        "--rewind-capsule-dir",
+        type=str,
+        default=None,
+        help="Directory for failure-only capsule-v2.bin files (default: <rootpath>/.rewind/capsules or REWIND_CAPSULE_DIR)",
+    )
+    group.addoption(
+        "--rewind-sql-row-shuffle",
+        action="store_true",
+        default=False,
+        help="Deterministically shuffle SQL SELECT rows lacking top-level ORDER BY",
+    )
+    group.addoption(
+        "--rewind-detect-fs-case-mismatch",
+        action="store_true",
+        default=False,
+        help="Detect filesystem path component casing mismatches against on-disk entries",
+    )
+    group.addoption(
+        "--rewind-tz-chaos",
+        action="store_true",
+        default=False,
+        help="Enable deterministic timezone chaos configuration",
+    )
+    group.addoption(
+        "--rewind-locale-chaos",
+        action="store_true",
+        default=False,
+        help="Enable deterministic locale chaos configuration",
+    )
+    group.addoption(
+        "--rewind-fs-chaos",
+        action="store_true",
+        default=False,
+        help="Inject deterministic short reads and short writes on file I/O",
+    )
+    group.addoption(
+        "--rewind-dns-chaos",
+        action="store_true",
+        default=False,
+        help="Deterministically perturb socket.getaddrinfo() result ordering",
+    )
+    group.addoption(
+        "--rewind-net-record",
+        action="store_true",
+        default=False,
+        help="Record TCP socket send/recv WireFrames during test execution",
+    )
+    group.addoption(
+        "--rewind-net-replay",
+        action="store_true",
+        default=False,
+        help="Replay recorded TCP socket WireFrames on recv()",
+    )
+    group.addoption(
+        "--rewind-detect-async-leaks",
+        action="store_true",
+        default=False,
+        help="Install async generator and coroutine leak detection hooks",
+    )
 
 
 _PATCH_TRIGGER_PREFIXES = (
@@ -344,6 +413,58 @@ _PATCH_TRIGGER_PREFIXES = (
     "--rewind-check-temp-collisions",
 )
 
+_SOTA_CLI_OPTIONS = (
+    "--rewind-sql-row-shuffle",
+    "--rewind-detect-fs-case-mismatch",
+    "--rewind-tz-chaos",
+    "--rewind-locale-chaos",
+    "--rewind-fs-chaos",
+    "--rewind-dns-chaos",
+    "--rewind-net-record",
+    "--rewind-net-replay",
+    "--rewind-detect-async-leaks",
+)
+
+
+def _is_always_on_enabled(config: pytest.Config) -> bool:
+    if config.getoption("--rewind-always-on"):
+        return True
+    env_flag = os.environ.get("REWIND_ALWAYS_ON", "").strip().lower()
+    return env_flag in ("1", "true", "yes")
+
+
+def _capsule_path_for_item(item: pytest.Item) -> Path:
+    raw_dir = item.config.getoption("--rewind-capsule-dir")
+    if not raw_dir:
+        raw_dir = os.environ.get("REWIND_CAPSULE_DIR", "").strip() or None
+    if raw_dir:
+        base_dir = Path(str(raw_dir))
+    else:
+        base_dir = Path(str(item.config.rootpath)) / ".rewind" / "capsules"
+    return base_dir / _sanitize_run_dir_component(item.nodeid) / "capsule-v2.bin"
+
+
+def _extract_exc_info(call: pytest.CallInfo[Any]) -> tuple[str, str, list[str]]:
+    excinfo = getattr(call, "excinfo", None)
+    if excinfo is None:
+        return "AssertionError", "", []
+    exc_class = str(getattr(excinfo, "typename", "") or type(excinfo.value).__name__)
+    try:
+        exc_msg = str(excinfo.value)
+    except Exception:
+        exc_msg = ""
+    stack_frames: list[str] = []
+    tb = getattr(excinfo, "tb", None)
+    if tb is not None:
+        try:
+            stack_frames = [
+                f"{fs.filename}:{fs.lineno}:{fs.name}"
+                for fs in traceback.extract_tb(tb)
+            ]
+        except Exception:
+            stack_frames = []
+    return exc_class, exc_msg, stack_frames
+
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_load_initial_conftests(
@@ -351,7 +472,12 @@ def pytest_load_initial_conftests(
 ) -> None:
     if is_multiprocessing_child():
         return
-    if any(a == "--rewind" or any(a.startswith(p) for p in _PATCH_TRIGGER_PREFIXES) for a in args):
+    if any(
+        a == "--rewind"
+        or any(a.startswith(p) for p in _PATCH_TRIGGER_PREFIXES)
+        or any(a.startswith(p) for p in _SOTA_CLI_OPTIONS)
+        for a in args
+    ):
         install_patches()
 
 
@@ -377,6 +503,57 @@ def pytest_configure(config: pytest.Config) -> None:
             raise pytest.UsageError(f"{nonneg_opt} must be >= 0, got {nonneg_val}")
     if config.getoption("--rewind") or any(config.getoption(opt) for opt in _PATCH_TRIGGER_PREFIXES):
         install_patches()
+
+    if _is_always_on_enabled(config):
+        setattr(config, "_rewind_always_on_recorder", CapsuleV2Recorder())
+
+    if any(bool(config.getoption(opt)) for opt in _SOTA_CLI_OPTIONS):
+        detect_async_leaks = bool(config.getoption("--rewind-detect-async-leaks"))
+        sota_kwargs: dict[str, Any] = {
+            "sql_row_shuffle": bool(config.getoption("--rewind-sql-row-shuffle")),
+            "detect_fs_case_mismatch": bool(config.getoption("--rewind-detect-fs-case-mismatch")),
+            "tz_chaos": bool(config.getoption("--rewind-tz-chaos")),
+            "locale_chaos": bool(config.getoption("--rewind-locale-chaos")),
+            "fs_chaos": bool(config.getoption("--rewind-fs-chaos")),
+            "dns_chaos": bool(config.getoption("--rewind-dns-chaos")),
+            "net_record": bool(config.getoption("--rewind-net-record")),
+            "net_replay": bool(config.getoption("--rewind-net-replay")),
+            "detect_async_leaks": detect_async_leaks,
+        }
+        cli_seed = config.getoption("--rewind-seed")
+        if cli_seed is not None:
+            sota_kwargs["seed"] = int(cli_seed)
+        cfg = SotaRuntimeConfig(**sota_kwargs)
+        set_sota_config(cfg)
+        setattr(config, "_rewind_sota_configured", True)
+        install_patches()
+        if detect_async_leaks:
+            install_sota_async_hooks()
+            setattr(config, "_rewind_sota_async_hooks", True)
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    if is_multiprocessing_child():
+        return
+    if getattr(config, "_rewind_always_on_recorder", None) is not None:
+        set_active_capsule_recorder(None)
+        try:
+            delattr(config, "_rewind_always_on_recorder")
+        except AttributeError:
+            pass
+    if getattr(config, "_rewind_sota_async_hooks", False):
+        uninstall_sota_async_hooks()
+        try:
+            delattr(config, "_rewind_sota_async_hooks")
+        except AttributeError:
+            pass
+    if getattr(config, "_rewind_sota_configured", False):
+        reset_sota_detectors()
+        set_sota_config(None)
+        try:
+            delattr(config, "_rewind_sota_configured")
+        except AttributeError:
+            pass
 
 
 def pytest_collection_modifyitems(
@@ -773,6 +950,53 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
         proj_root, extra_roots = _static_snapshot_roots(item)
         static_snap = capture_static_mutation_snapshot(proj_root, extra_roots=extra_roots)
         setattr(item, "_rewind_static_snapshot", static_snap)
+    recorder = getattr(item.config, "_rewind_always_on_recorder", None)
+    if recorder is not None:
+        cap_path = _capsule_path_for_item(item)
+        recorder.begin_test(item.nodeid, output_path=cap_path)
+        set_active_capsule_recorder(recorder)
+        setattr(item, "_rewind_always_on_failed", False)
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]) -> Any:
+    outcome = yield
+    rep = outcome.get_result()
+    if is_multiprocessing_child():
+        return
+    recorder = getattr(item.config, "_rewind_always_on_recorder", None)
+    if recorder is None:
+        return
+    if rep.when in ("setup", "call") and rep.failed:
+        exc_class, exc_msg, stack_frames = _extract_exc_info(call)
+        recorder.freeze_on_failure(
+            target_id=item.nodeid,
+            exception_class=exc_class,
+            message=exc_msg,
+            stack_frames=stack_frames,
+            frozen_before_teardown=True,
+            sample_threads=True,
+        )
+        recorder.flush_frozen()
+        setattr(item, "_rewind_always_on_failed", True)
+    elif rep.when == "teardown":
+        if rep.failed and not getattr(item, "_rewind_always_on_failed", False):
+            exc_class, exc_msg, stack_frames = _extract_exc_info(call)
+            recorder.freeze_on_failure(
+                target_id=item.nodeid,
+                exception_class=exc_class,
+                message=exc_msg,
+                stack_frames=stack_frames,
+                frozen_before_teardown=False,
+                sample_threads=True,
+            )
+            recorder.flush_frozen()
+        elif not getattr(item, "_rewind_always_on_failed", False):
+            recorder.reset_on_pass(
+                target_id=item.nodeid,
+                stale_capsule_path=_capsule_path_for_item(item),
+            )
+        set_active_capsule_recorder(None)
 
 
 @pytest.hookimpl(wrapper=True, trylast=True)

@@ -16,9 +16,13 @@ pub enum CliStrategy {
     Conflict,
     #[value(name = "surgical")]
     Surgical,
+    #[value(name = "pos")]
+    Pos,
     Starve,
     #[value(name = "exhaustive")]
     Exhaustive,
+    #[value(name = "trust")]
+    Trust,
     #[value(name = "guided")]
     Guided,
     #[value(name = "all")]
@@ -47,9 +51,11 @@ impl From<CliStrategy> for StrategyKind {
             CliStrategy::Random => StrategyKind::Random,
             CliStrategy::Wakeup => StrategyKind::Wakeup,
             CliStrategy::PctSync => StrategyKind::PctSync,
-            CliStrategy::Conflict | CliStrategy::Surgical => StrategyKind::Conflict,
+            CliStrategy::Conflict | CliStrategy::Surgical | CliStrategy::Pos => {
+                StrategyKind::Conflict
+            }
             CliStrategy::Starve => StrategyKind::Starve,
-            CliStrategy::Exhaustive => StrategyKind::Exhaustive,
+            CliStrategy::Exhaustive | CliStrategy::Trust => StrategyKind::Exhaustive,
             CliStrategy::Guided => StrategyKind::Guided,
         }
     }
@@ -287,6 +293,46 @@ pub struct PerturbationArgs {
     /// Target BCI / surgical conflict-site specification (JSON file path or inline JSON from `rewind slice-crash`).
     #[arg(long, value_name = "PATH_OR_JSON")]
     pub target_bci_set: Option<String>,
+
+    /// Deterministically shuffle unordered SQL query result row ordering across seeds.
+    #[arg(long)]
+    pub sql_row_shuffle: bool,
+
+    /// Detect filesystem case-sensitivity mismatches (e.g. macOS/Windows vs Linux) deterministically.
+    #[arg(long)]
+    pub detect_fs_case_mismatch: bool,
+
+    /// Check solo obstruction-freedom and multi-thread livelock progress without false positives.
+    #[arg(long)]
+    pub check_obstruction_freedom: bool,
+
+    /// Opt-in chaos: perturb system timezone across seeds (excluded from --all-deterministic).
+    #[arg(long)]
+    pub tz_chaos: bool,
+
+    /// Opt-in chaos: perturb system locale/casing rules across seeds (excluded from --all-deterministic).
+    #[arg(long)]
+    pub locale_chaos: bool,
+
+    /// Opt-in chaos: inject deterministic filesystem latency and transient I/O errors (excluded from --all-deterministic).
+    #[arg(long)]
+    pub fs_chaos: bool,
+
+    /// Opt-in chaos: perturb DNS resolution ordering and transient failures (excluded from --all-deterministic).
+    #[arg(long)]
+    pub dns_chaos: bool,
+
+    /// Opt-in boundary: record outbound/inbound network wire frames into run artifacts (excluded from --all-deterministic).
+    #[arg(long)]
+    pub net_record: bool,
+
+    /// Opt-in boundary: replay recorded network wire frames deterministically offline (excluded from --all-deterministic).
+    #[arg(long)]
+    pub net_replay: bool,
+
+    /// Opt-in boundary: propagate Rewind agent and deterministic seed into child subprocesses (excluded from --all-deterministic).
+    #[arg(long)]
+    pub propagate_children: bool,
 }
 
 impl PerturbationArgs {
@@ -484,6 +530,46 @@ pub struct CommonPerturbationArgs {
     /// Target BCI / surgical conflict-site specification (JSON file path or inline JSON from `rewind slice-crash`).
     #[arg(long, value_name = "PATH_OR_JSON")]
     pub target_bci_set: Option<String>,
+
+    /// Deterministically shuffle unordered SQL query result row ordering across seeds.
+    #[arg(long)]
+    pub sql_row_shuffle: bool,
+
+    /// Detect filesystem case-sensitivity mismatches (e.g. macOS/Windows vs Linux) deterministically.
+    #[arg(long)]
+    pub detect_fs_case_mismatch: bool,
+
+    /// Check solo obstruction-freedom and multi-thread livelock progress without false positives.
+    #[arg(long)]
+    pub check_obstruction_freedom: bool,
+
+    /// Opt-in chaos: perturb system timezone across seeds (excluded from --all-deterministic).
+    #[arg(long)]
+    pub tz_chaos: bool,
+
+    /// Opt-in chaos: perturb system locale/casing rules across seeds (excluded from --all-deterministic).
+    #[arg(long)]
+    pub locale_chaos: bool,
+
+    /// Opt-in chaos: inject deterministic filesystem latency and transient I/O errors (excluded from --all-deterministic).
+    #[arg(long)]
+    pub fs_chaos: bool,
+
+    /// Opt-in chaos: perturb DNS resolution ordering and transient failures (excluded from --all-deterministic).
+    #[arg(long)]
+    pub dns_chaos: bool,
+
+    /// Opt-in boundary: record outbound/inbound network wire frames into run artifacts (excluded from --all-deterministic).
+    #[arg(long)]
+    pub net_record: bool,
+
+    /// Opt-in boundary: replay recorded network wire frames deterministically offline (excluded from --all-deterministic).
+    #[arg(long)]
+    pub net_replay: bool,
+
+    /// Opt-in boundary: propagate Rewind agent and deterministic seed into child subprocesses (excluded from --all-deterministic).
+    #[arg(long)]
+    pub propagate_children: bool,
 }
 
 impl CommonPerturbationArgs {
@@ -523,6 +609,16 @@ impl CommonPerturbationArgs {
             queue_delay_max_ms: self.queue_delay_max_ms,
             fault_spec: self.fault_spec.clone(),
             target_bci_set: self.target_bci_set.clone(),
+            sql_row_shuffle: self.sql_row_shuffle,
+            detect_fs_case_mismatch: self.detect_fs_case_mismatch,
+            check_obstruction_freedom: self.check_obstruction_freedom,
+            tz_chaos: self.tz_chaos,
+            locale_chaos: self.locale_chaos,
+            fs_chaos: self.fs_chaos,
+            dns_chaos: self.dns_chaos,
+            net_record: self.net_record,
+            net_replay: self.net_replay,
+            propagate_children: self.propagate_children,
         }
     }
 
@@ -572,7 +668,7 @@ pub struct CheckArgs {
     #[arg(long, default_value_t = 0, env = "REWIND_SEED", value_name = "U64")]
     pub seed: u64,
 
-    /// Scheduling strategy (`pct`, `random`, `wakeup`, `pct-sync`, `conflict`, `surgical`, `starve`, `exhaustive`, `guided`, `all`).
+    /// Scheduling strategy (`pct`, `random`, `wakeup`, `pct-sync`, `conflict`, `surgical`, `pos`, `starve`, `exhaustive`, `trust`, `guided`, `all`).
     #[arg(long, value_enum, default_value_t = CliStrategy::Pct, env = "REWIND_STRATEGY")]
     pub strategy: CliStrategy,
 
@@ -735,6 +831,9 @@ impl CheckArgs {
             cloned.perturbations.check_static_mutation = true;
             cloned.perturbations.detect_port_leaks = true;
             cloned.perturbations.detect_check_then_act = true;
+            cloned.perturbations.sql_row_shuffle = true;
+            cloned.perturbations.detect_fs_case_mismatch = true;
+            cloned.perturbations.check_obstruction_freedom = true;
         }
         cloned
     }
@@ -802,7 +901,7 @@ pub struct ForkArgs {
     #[arg(long, value_name = "U64")]
     pub seed: Option<u64>,
 
-    /// Scheduling strategy from `<STEP> + 1` (`pct`, `pct-sync`, `wakeup`, `conflict`, `surgical`, `starve`, `random`).
+    /// Scheduling strategy from `<STEP> + 1` (`pct`, `pct-sync`, `wakeup`, `conflict`, `surgical`, `pos`, `starve`, `trust`, `random`).
     #[arg(long, value_enum)]
     pub strategy: Option<CliStrategy>,
 
@@ -880,7 +979,7 @@ pub struct ForkSweepArgs {
     #[arg(long, default_value_t = 0, value_name = "S")]
     pub seed: u64,
 
-    /// Scheduling strategy (`wakeup`, `pct`, `pct-sync`, `conflict`, `surgical`, `starve`, or `random`).
+    /// Scheduling strategy (`wakeup`, `pct`, `pct-sync`, `conflict`, `surgical`, `pos`, `starve`, `trust`, or `random`).
     #[arg(long, value_enum, default_value_t = CliStrategy::Wakeup)]
     pub strategy: CliStrategy,
 
@@ -992,10 +1091,6 @@ pub struct LsArgs {
 
 /// Statically audit JVM bytecode (`.class` files and JARs) for concurrency bugs and Gradle hazards.
 #[derive(Clone, Debug, Default, Args)]
-#[command(
-    about = "Statically audit JVM bytecode (.class files and JARs) for concurrency bugs and Gradle task hazards",
-    after_help = "Usage:\n  rewind audit-bytecode --classpath build/classes/java/main --gradle --write-summary .rewind/class-summary-v1.bin --json\n  rewind audit-bytecode --project-dir . --gradle --json"
-)]
 pub struct AuditBytecodeArgs {
     /// Classpath roots (`.class` files, directories, or `.jar`/`.zip` archives) to scan.
     #[arg(long = "classpath", short = 'c', value_name = "PATH")]
@@ -1024,10 +1119,6 @@ pub struct AuditBytecodeArgs {
 
 /// Slice a JVM crash stack trace against compiled bytecode to produce surgical breakpoints.
 #[derive(Clone, Debug, Default, Args)]
-#[command(
-    about = "Slice a JVM crash stack trace against compiled bytecode to produce surgical breakpoints",
-    after_help = "Usage:\n  rewind slice-crash --classpath build/classes/java/main --stack-trace-file crash.txt --output-bci-set target-bci.json --json\n  rewind slice-crash -c build/classes/java/main --stack-trace 'java.lang.NullPointerException\\n\\tat com.example.App.run(App.java:42)'"
-)]
 pub struct SliceCrashArgs {
     /// Classpath roots (`.class` files, directories, or `.jar`/`.zip` archives) to resolve frames against.
     #[arg(long = "classpath", short = 'c', value_name = "PATH")]
@@ -1389,6 +1480,7 @@ mod tests {
                     queue_delay_max_ms: None,
                     fault_spec: Vec::new(),
                     target_bci_set: None,
+                    ..CommonPerturbationArgs::default()
                 };
                 assert_eq!(common.to_perturbation_args(Some(12345)).to_config(), cfg);
             }
@@ -2258,5 +2350,154 @@ mod tests {
             common.to_perturbation_args(None).target_bci_set.as_deref(),
             Some("{\"breakpoints\":[]}")
         );
+    }
+
+    #[test]
+    fn check_parses_wave3_strategies_zero_fp_detectors_and_opt_in_chaos() {
+        // 1. `--strategy pos` and `--strategy trust` across check, fork, and fork-sweep.
+        for (strat_str, expected_cli, expected_kind) in [
+            ("pos", CliStrategy::Pos, StrategyKind::Conflict),
+            ("trust", CliStrategy::Trust, StrategyKind::Exhaustive),
+        ] {
+            let cli_check = RewindCli::<EmptyExtra>::try_parse_from([
+                "rewindjvm",
+                "check",
+                "--strategy",
+                strat_str,
+                "--",
+                "SampleTest",
+            ])
+            .unwrap();
+            match cli_check.command {
+                CliCommand::Check(c) => {
+                    assert_eq!(c.strategy, expected_cli);
+                    assert_eq!(StrategyKind::from(c.strategy), expected_kind);
+                }
+                _ => panic!("expected check"),
+            }
+
+            let cli_fork = RewindCli::<EmptyExtra>::try_parse_from([
+                "rewindjvm",
+                "fork",
+                "abcd1234",
+                "10",
+                "--strategy",
+                strat_str,
+            ])
+            .unwrap();
+            match cli_fork.command {
+                CliCommand::Fork(f) => {
+                    assert_eq!(f.strategy, Some(expected_cli));
+                    assert_eq!(f.strategy.map(StrategyKind::from), Some(expected_kind));
+                }
+                _ => panic!("expected fork"),
+            }
+
+            let cli_sweep = RewindCli::<EmptyExtra>::try_parse_from([
+                "rewindpy",
+                "fork-sweep",
+                "abcd1234",
+                "--from",
+                "1",
+                "--to",
+                "5",
+                "--strategy",
+                strat_str,
+            ])
+            .unwrap();
+            match cli_sweep.command {
+                CliCommand::ForkSweep(fs) => {
+                    assert_eq!(fs.strategy, expected_cli);
+                    assert_eq!(StrategyKind::from(fs.strategy), expected_kind);
+                }
+                _ => panic!("expected fork-sweep"),
+            }
+        }
+
+        // 2. All 10 new flags parse cleanly on `check` and round-trip through CommonPerturbationArgs.
+        let cli_flags = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--sql-row-shuffle",
+            "--detect-fs-case-mismatch",
+            "--check-obstruction-freedom",
+            "--tz-chaos",
+            "--locale-chaos",
+            "--fs-chaos",
+            "--dns-chaos",
+            "--net-record",
+            "--net-replay",
+            "--propagate-children",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        match cli_flags.command {
+            CliCommand::Check(c) => {
+                assert!(c.perturbations.sql_row_shuffle);
+                assert!(c.perturbations.detect_fs_case_mismatch);
+                assert!(c.perturbations.check_obstruction_freedom);
+                assert!(c.perturbations.tz_chaos);
+                assert!(c.perturbations.locale_chaos);
+                assert!(c.perturbations.fs_chaos);
+                assert!(c.perturbations.dns_chaos);
+                assert!(c.perturbations.net_record);
+                assert!(c.perturbations.net_replay);
+                assert!(c.perturbations.propagate_children);
+            }
+            _ => panic!("expected check"),
+        }
+
+        let common = CommonPerturbationArgs {
+            sql_row_shuffle: true,
+            detect_fs_case_mismatch: true,
+            check_obstruction_freedom: true,
+            tz_chaos: true,
+            locale_chaos: true,
+            fs_chaos: true,
+            dns_chaos: true,
+            net_record: true,
+            net_replay: true,
+            propagate_children: true,
+            ..CommonPerturbationArgs::default()
+        };
+        let converted = common.to_perturbation_args(Some(42));
+        assert_eq!(converted.test_order_seed, Some(42));
+        assert!(converted.sql_row_shuffle);
+        assert!(converted.detect_fs_case_mismatch);
+        assert!(converted.check_obstruction_freedom);
+        assert!(converted.tz_chaos);
+        assert!(converted.locale_chaos);
+        assert!(converted.fs_chaos);
+        assert!(converted.dns_chaos);
+        assert!(converted.net_record);
+        assert!(converted.net_replay);
+        assert!(converted.propagate_children);
+
+        // 3. `--all-deterministic` enables the 3 zero-FP detectors on `with_resolved_perturbations()`
+        //    while keeping all 7 opt-in chaos/boundary flags strictly false.
+        let cli_det = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--all-deterministic",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        let check_det = match cli_det.command {
+            CliCommand::Check(c) => c,
+            _ => panic!("expected check"),
+        };
+        let resolved_args = check_det.with_resolved_perturbations();
+        assert!(resolved_args.perturbations.sql_row_shuffle);
+        assert!(resolved_args.perturbations.detect_fs_case_mismatch);
+        assert!(resolved_args.perturbations.check_obstruction_freedom);
+        assert!(!resolved_args.perturbations.tz_chaos);
+        assert!(!resolved_args.perturbations.locale_chaos);
+        assert!(!resolved_args.perturbations.fs_chaos);
+        assert!(!resolved_args.perturbations.dns_chaos);
+        assert!(!resolved_args.perturbations.net_record);
+        assert!(!resolved_args.perturbations.net_replay);
+        assert!(!resolved_args.perturbations.propagate_children);
     }
 }

@@ -183,6 +183,7 @@ _AGENT_TEST_CLASSES = [
     ("wave1a_scheduler_conformance_test", "dev.rewind.rt.Wave1ASchedulerConformanceTest"),
     ("wave2b_pruning_and_surgical_test", "dev.rewind.agent.Wave2BPruningAndSurgicalTest"),
     ("wave2b_perf_and_undo_log_test", "dev.rewind.rt.Wave2BPerfAndUndoLogTest"),
+    ("wave34_runtime_and_runners_test", "dev.rewind.rt.Wave34RuntimeAndRunnersTest"),
 ]
 
 [

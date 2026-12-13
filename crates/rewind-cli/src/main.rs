@@ -12,6 +12,7 @@ mod skills;
 mod snapshot_cmd;
 mod toolchain_cmd;
 mod triage_cmd;
+mod wave3_cmds;
 
 use bisect_diff::{
     handle_bisect_order, handle_diff_artifacts, BisectOrderArgs, DiffArtifactsArgs,
@@ -38,7 +39,8 @@ use diff_minimize::{handle_diff_runs, handle_minimize, DiffRunsArgs, MinimizeArg
 use fault_spec_cmd::{handle_fault_spec, FaultSpecArgs};
 use prove_cmds::{handle_prove, handle_prove_build, ProveArgs, ProveBuildArgs};
 use repro_cmd::{handle_repro, ReproArgs};
-use rewind_cli_common::cli::{EventsArgs, LsArgs};
+use rewind_cli_common::cli::{AuditBytecodeArgs, EventsArgs, LsArgs, SliceCrashArgs};
+use rewind_cli_common::commands::{handle_audit_bytecode, handle_slice_crash};
 use search_cmds::{
     handle_audit_blindspots, handle_bisect_time, handle_cluster, handle_confirm,
     handle_queue_delay_sweep, handle_replay_fork, handle_scan, handle_sleep_sweep,
@@ -52,6 +54,12 @@ use skills::{
 use snapshot_cmd::{handle_snapshot_doctor, SnapshotDoctorArgs};
 use toolchain_cmd::{handle_jdk_fetch, JdkFetchArgs};
 use triage_cmd::{handle_triage, TriageArgs};
+use wave3_cmds::{
+    handle_bazel_wrap, handle_classify_diff, handle_import_failure, handle_install_maven,
+    handle_install_pytest, handle_unleash, handle_verify_config_cache, handle_verify_ic,
+    BazelWrapArgs, ClassifyDiffArgs, ImportFailureArgs, InstallMavenArgs, InstallPytestArgs,
+    UnleashArgs, VerifyConfigCacheArgs, VerifyIcArgs,
+};
 
 const TOP_LEVEL_HELP_TEMPLATE: &str = "\
 {about-with-newline}
@@ -79,6 +87,10 @@ Triage & Diagnosis:
   triage                    Classify a flaky test, run ID, or log into an actionable root-cause bucket
   why-no-repro              Diagnose why a flaky bug did not reproduce across 7 control-plane checks
   scan                      Statically scan Java, Kotlin, and Python files for flakiness smells
+  unleash                   Autonomous 4-phase flake hunter (`discover -> prune -> Thompson bandit -> proof/v1`)
+  import-failure            Synthesize `capsule-v2.bin`, `ExpectedSignature`, & `FaultSpecV1` from CI logs/JUnit XML
+  classify-diff             DeFlaker diff impact classifier (`likely_regression` vs `pre_existing_flake`)
+  slice-crash               Slice JVM crash stack traces against bytecode for surgical breakpoints
 
 Schedule Search, Replay & Inspection:
   check                     Search deterministic schedules/perturbations to reproduce & localize a bug
@@ -117,8 +129,11 @@ Gradle Build Order, Classpath, Hermeticity & History:
   check-build               Detect order-dependent Gradle task failures and nondeterministic outputs
   why-failed                Reconstruct causal Gradle task chain, missing producers, and log causes
   audit-classpath           Audit JVM classpath entries for shadowed classes and ABI linkage mismatches
+  audit-bytecode            Statically audit JVM bytecode (`.class`/JARs) for concurrency & Gradle hazards
   bisect-tasks              Delta-debug failing vs passing Gradle task orders into a conflicting pair
   verify-cache              Verify Gradle build-cache relocatability across distinct workspace directories
+  verify-config-cache       2-run (cold -> warm) Gradle Configuration Cache proof & remediation parser
+  verify-ic                 2-run incremental vs clean (`--rerun-tasks`) `.class` ABI & bytecode verifier
   verify-inputs             Enforce a Gradle task's declared inputs inside an isolated allowlist sandbox
   verify-normalizers        Test Gradle task sensitivity to no-op input formatting changes
   fuzz-inputs               Fuzz task inputs with seeded perturbations to expose stale caches/diffs
@@ -132,7 +147,10 @@ Gradle Build Order, Classpath, Hermeticity & History:
 Snapshots, Toolchains & Installers:
   snapshot-doctor           Probe host CoW FS, CRIU, open-source VM runtimes, and cached Linux JDKs
   jdk-fetch                 Fetch or list cached hermetic GPLv2+CE OpenJDK toolchains
+  bazel-wrap                Bazel `--run_under` wrapper with zero-pollution `rewind-bazel-capsule.json` capture
   install-gradle            Extract Gradle plugin JARs and manage always-on `init.d` profiling
+  install-maven             Install/inspect/remove always-on Maven profiling in `.mvn/extensions.xml` & `jvm.config`
+  install-pytest            Install/inspect/remove always-on failure-only pytest hook in `conftest.py`
   install-skills            Interactive terminal-only plugin & skill installer (alias: `install-plugin`)
   uninstall-plugin          Interactive terminal-only plugin uninstaller (alias: `uninstall-skills`)
   help                      Print help for a subcommand (`rewind help <command>`)
@@ -238,7 +256,7 @@ See Also:
     )]
     Triage(TriageArgs),
 
-    /// Search deterministic schedules (`pct`/`pct-sync`/`wakeup`/`conflict`/`starve`/`exhaustive`/`guided`/`random`/`all`) and localize decidingStep.
+    /// Search deterministic schedules (`pct`/`pct-sync`/`wakeup`/`conflict`/`surgical`/`pos`/`starve`/`exhaustive`/`trust`/`guided`/`random`/`all`) and localize decidingStep.
     #[command(
         long_about = "\
 Intent & Outcome:
@@ -1372,6 +1390,246 @@ See Also:
   rewind check --help            Run tests under `--jdk-vendor` and `--jdk-version`"
     )]
     JdkFetch(JdkFetchArgs),
+
+    /// Autonomous 4-phase flake hunter (`discover -> prune -> Thompson bandit -> rewind-proof/v1`).
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Autonomously discover Gradle, Maven, Bazel, and Python test suites, prune pure
+  non-polluting tests, allocate deterministic Thompson-bandit probe budgets, and
+  emit a ranked `rewind-proof/v1` quarantine report with `next:` pointers.
+
+How It Works:
+  Runs Phase 0 (`discover_project`), Phase 1 bipartite `Pure(t)` pruning
+  (`prune_pure_tests`, overridable via `--profiles`), Phase 2 `SplitMix64`-seeded
+  cost-normalized Thompson sampling (`--budget`, `--seed`), and Phase 3
+  5-gate quarantine evaluation (`--candidates`, `--out`), exiting 1 if flakes are admitted.",
+        after_help = "\
+Examples:
+  rewind unleash --dir . --budget 32 --seed 0 --json
+  rewind unleash --dir examples/jvm-gradle-project --out build/reports/rewind/unleash-proof.json
+  rewind unleash --dir . --profiles profiles.json --candidates candidates.json --json
+
+See Also:
+  rewind check --help           Run targeted deterministic schedule search on top ranked flakes
+  rewind audit-bytecode --help  Audit compiled JVM classes for static concurrency and Gradle risks"
+    )]
+    Unleash(UnleashArgs),
+
+    /// Wrap a Bazel test target (`--run_under`) with zero-pollution Rewind instrumentation and failure capture.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Execute a Bazel test binary under Rewind deterministic scheduling (`--seed`,
+  `--strategy`) while upholding Bazel's remote-cache zero-pollution guarantee by
+  writing `rewind-bazel-capsule.json` only on failure (or `--always-emit-report`).
+
+How It Works:
+  Sniffs the wrapped target command (`auto`, `jvm`, `python`), injects `-javaagent`
+  plus `-Drewind.*` flags for JVM targets or `PYTHONPATH`/`REWIND_*` env vars for
+  Python targets, forwards `--jvm-arg`/`--env`, and emits `TEST_UNDECLARED_OUTPUTS_DIR` capsules.",
+        after_help = "\
+Examples:
+  bazel test //app:race_test --run_under=\"rewind bazel-wrap --seed 7 --strategy pct --\"
+  rewind bazel-wrap --runtime jvm --seed 3 -- ./bazel-bin/app/race_test
+  rewind bazel-wrap --always-emit-report --json -- python3 tests/test_race.py
+
+See Also:
+  rewind repro --help  Reproduce and localize a captured capsule failure
+  rewind check --help  Run direct deterministic schedule sweeps outside Bazel"
+    )]
+    BazelWrap(BazelWrapArgs),
+
+    /// Install, inspect, or remove always-on failure-only Maven profiling in `.mvn/extensions.xml` & `.mvn/jvm.config`.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Idempotently configure always-on failure-only Rewind profiling for a Maven
+  workspace in `.mvn/extensions.xml` and `.mvn/jvm.config`, inspect `--status`,
+  or `--uninstall` Rewind's managed entries without disturbing user settings.
+
+How It Works:
+  Upserts comment-delimited `dev.rewind:rewind-maven-extension` blocks in
+  `.mvn/extensions.xml` and `-Drewind.*` JVM flags (`--profile-tier`, `--agent-jar`)
+  in `.mvn/jvm.config`, or strips only Rewind-owned blocks/flags on `--uninstall`.",
+        after_help = "\
+Examples:
+  rewind install-maven --dir . --always-on
+  rewind install-maven --dir . --status --json
+  rewind install-maven --dir . --uninstall
+
+See Also:
+  rewind install-gradle --help  Install always-on failure-only Gradle profiling
+  rewind install-pytest --help  Install always-on failure-only pytest hook"
+    )]
+    InstallMaven(InstallMavenArgs),
+
+    /// Install, inspect, or remove always-on failure-only pytest hook in `conftest.py`.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Idempotently install a zero-overhead failure-only pytest hook in `conftest.py`
+  and `.rewind/pytest_always_on.json`, inspect `--status`, or cleanly `--uninstall`
+  Rewind's managed block while preserving existing user fixtures.
+
+How It Works:
+  Manages `# rewind:always-on:begin` / `# rewind:always-on:end` markers in
+  `conftest.py` gated by `REWIND_PROFILE != off` so passing tests perform zero
+  disk writes and failures record `.rewind/pytest-last-failure.json`.",
+        after_help = "\
+Examples:
+  rewind install-pytest --dir . --always-on
+  rewind install-pytest --dir . --status --json
+  rewind install-pytest --dir . --uninstall
+
+See Also:
+  rewind install-maven --help  Configure always-on Maven profiling
+  rewind check --help          Run deterministic Python concurrency checks"
+    )]
+    InstallPytest(InstallPytestArgs),
+
+    /// Prove Gradle Configuration Cache compatibility across cold and warm `./gradlew` runs.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Verify that Gradle tasks store and reuse the Configuration Cache cleanly across
+  cold and warm `./gradlew` invocations, returning actionable Kotlin/Groovy
+  remediations and exit code 1 on incompatibility or cache invalidation.
+
+How It Works:
+  Clears `.gradle/configuration-cache` (unless `--no-clear-cache`), runs a cold
+  `--configuration-cache` build followed by a warm build with `--configuration-cache-problems`
+  (`--problems`), and parses stdout plus HTML/JSON configuration-cache reports.",
+        after_help = "\
+Examples:
+  rewind verify-config-cache --dir . -- build
+  rewind verify-config-cache --dir . --problems warn --json -- check
+  rewind verify-config-cache --dir . --no-clear-cache -- :app:test
+
+See Also:
+  rewind verify-cache --help             Test Gradle build-cache relocatability across directories
+  rewind audit-bytecode --help           Audit compiled Gradle task bytecode for unhermetic APIs"
+    )]
+    VerifyConfigCache(VerifyConfigCacheArgs),
+
+    /// Verify Gradle incremental compilation parity against a clean `--rerun-tasks` build.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Detect incremental-compilation drift where an incremental Gradle build produces
+  different `.class` ABI signatures, annotations, or bytecode than a clean
+  `--rerun-tasks --no-build-cache` build, returning exit code 1 on discrepancies.
+
+How It Works:
+  Executes an incremental `./gradlew` compile (`classes testClasses` by default),
+  snapshots compiled `.class` ABI fingerprints, runs a clean `--rerun-tasks`
+  build, and compares every class while filtering harmless constant-pool reordering.",
+        after_help = "\
+Examples:
+  rewind verify-ic --dir .
+  rewind verify-ic --dir . --max-findings 64 --json -- classes testClasses
+  rewind verify-ic --dir . --class-dir app/build/classes/java/main -- :app:compileJava
+
+See Also:
+  rewind verify-cache --help             Verify build-cache relocatability across workspaces
+  rewind verify-config-cache --help      Verify Gradle Configuration Cache reuse"
+    )]
+    VerifyIc(VerifyIcArgs),
+
+    /// Synthesize a binary `capsule-v2.bin`, `ExpectedSignature`, and `FaultSpecV1` from CI logs or JUnit XML.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Convert a raw CI console log, JVM/pytest traceback, or JUnit XML report into a
+  binary `capsule-v2.bin` (`--out-capsule`), `ExpectedSignature` (`--out-signature`),
+  and inferred `FaultSpecV1` (`--out-fault-spec`) with `next:` replay commands.
+
+How It Works:
+  Detects log format (GitHub Actions, Jenkins, Gradle Enterprise, JUnit XML,
+  pytest, or Java stack trace), extracts failing target, frames, worker prefix
+  tests, and network/clock signals, and encodes deterministic `CapsuleV2` slabs.",
+        after_help = "\
+Examples:
+  rewind import-failure --input build/test-results/test/TEST-AppTest.xml --out-capsule .rewind/capsule-v2.bin
+  rewind import-failure --log 'java.lang.AssertionError: boom' --out-signature sig.json --json
+  rewind import-failure --input ci.log --out-capsule cap.bin --out-fault-spec faults.json
+
+See Also:
+  rewind repro --help          Reproduce a captured capsule locally
+  rewind classify-diff --help  Separate diff regressions from pre-existing flakes"
+    )]
+    ImportFailure(ImportFailureArgs),
+
+    /// Classify test failures against a unified diff as `likely_regression`, `pre_existing_flake`, or `needs_verification`.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Separate newly introduced diff regressions (`likely_regression`) from untouched
+  pre-existing flakes (`pre_existing_flake`) or ambiguous failures
+  (`needs_verification`), emitting confidence scores and `next:` commands.
+
+How It Works:
+  Parses unified diffs (`--diff`, `--diff-text`, or `--git-range`), maps changed
+  paths/lines/symbols against `--coverage` profiles and `--stack-frame` traces,
+  and incorporates optional `--flake-axis` evidence (DeFlaker-style impact analysis).",
+        after_help = "\
+Examples:
+  rewind classify-diff --git-range HEAD~1..HEAD --test-id com.acme.OrderTest#testPay --stack-frame 'com.acme.OrderService.pay(OrderService.java:42)'
+  rewind classify-diff --diff pr.patch --coverage coverage.json --json
+  rewind classify-diff --diff pr.patch --test-id com.acme.CacheTest#testPut --flake-axis thread_or_async_schedule_race
+
+See Also:
+  rewind triage --help          Classify an individual failing test or run ID
+  rewind import-failure --help  Import CI failures before diff classification"
+    )]
+    ClassifyDiff(ClassifyDiffArgs),
+
+    /// Statically audit JVM bytecode (`.class` files and JARs) for concurrency bugs and Gradle task hazards.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Scan compiled `.class` directories, multi-release JARs, or Gradle bytecode roots
+  for concurrency hazards (unsynchronized shared writes, lock issues) and Gradle
+  build hazards (`--gradle`), optionally caching `.rewind/class-summary-v1.bin`.
+
+How It Works:
+  Walks `--classpath` entries and/or auto-discovered `--project-dir` Gradle class
+  roots (`--java-release` aware), inspects constant pools, field accesses, and
+  invocations in pure Rust without running a JVM, returning exit code 1 on findings.",
+        after_help = "\
+Examples:
+  rewind audit-bytecode --project-dir . --gradle --json
+  rewind audit-bytecode --classpath build/classes/java/main --write-summary .rewind/class-summary-v1.bin
+  rewind audit-bytecode -c app.jar --java-release 21 --json
+
+See Also:
+  rewind slice-crash --help          Slice a crash trace to surgical BCI breakpoints
+  rewind verify-config-cache --help  Prove Gradle Configuration Cache compatibility"
+    )]
+    AuditBytecode(AuditBytecodeArgs),
+
+    /// Slice a JVM crash stack trace against compiled bytecode to produce surgical breakpoints.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Map a JVM crash stack trace (`--stack-trace-file` or `--stack-trace`) onto
+  compiled `.class` bytecode (`--classpath`) to emit a `TargetBciSet` JSON
+  (`--output-bci-set`) for `rewind check --strategy surgical --target-bci-set`.
+
+How It Works:
+  Parses crash frames, resolves class/method/line bytecode offsets across
+  `--classpath`, computes backward causal shared-read and mutator slices, and
+  outputs surgical breakpoints and conflict sites with `next:` commands.",
+        after_help = "\
+Examples:
+  rewind slice-crash --classpath build/classes/java/main --stack-trace-file crash.txt --output-bci-set target-bci.json --json
+  rewind slice-crash -c build/classes/java/main --stack-trace 'java.lang.NullPointerException\\n\\tat com.example.App.run(App.java:42)'
+
+See Also:
+  rewind check --help           Run surgical schedule search with `--strategy surgical --target-bci-set`
+  rewind audit-bytecode --help  Scan compiled bytecode for concurrency and Gradle hazards"
+    )]
+    SliceCrash(SliceCrashArgs),
 }
 
 fn dispatch(cli: RewindUnifiedCli) -> anyhow::Result<i32> {
@@ -1425,6 +1683,16 @@ fn dispatch(cli: RewindUnifiedCli) -> anyhow::Result<i32> {
         RewindCommand::AuditBuildSyscalls(args) => handle_audit_build_syscalls(&args),
         RewindCommand::SnapshotDoctor(args) => handle_snapshot_doctor(&args),
         RewindCommand::JdkFetch(args) => handle_jdk_fetch(&args),
+        RewindCommand::Unleash(args) => handle_unleash(&args),
+        RewindCommand::BazelWrap(args) => handle_bazel_wrap(&args),
+        RewindCommand::InstallMaven(args) => handle_install_maven(&args),
+        RewindCommand::InstallPytest(args) => handle_install_pytest(&args),
+        RewindCommand::VerifyConfigCache(args) => handle_verify_config_cache(&args),
+        RewindCommand::VerifyIc(args) => handle_verify_ic(&args),
+        RewindCommand::ImportFailure(args) => handle_import_failure(&args),
+        RewindCommand::ClassifyDiff(args) => handle_classify_diff(&args),
+        RewindCommand::AuditBytecode(args) => handle_audit_bytecode(&args),
+        RewindCommand::SliceCrash(args) => handle_slice_crash(&args),
     }
 }
 
@@ -1766,7 +2034,7 @@ mod tests {
             _ => panic!("expected fork-sweep"),
         }
 
-        // Verify all 49 subcommands and key flags parse cleanly.
+        // Verify all 59 subcommands and key flags parse cleanly.
         let parse_cases: &[(&[&str], fn(&RewindCommand) -> bool)] = &[
             (&["rewind", "diagnose", "--dir", ".", "--log", "build.log"], |c| matches!(c, RewindCommand::Diagnose(_))),
             (&["rewind", "repro", "--last", "--dir", ".", "--seeds", "50", "--json"], |c| matches!(c, RewindCommand::Repro(_))),
@@ -1817,8 +2085,18 @@ mod tests {
             (&["rewind", "audit-build-syscalls", "--dir", ".", "--syscall-log", "strace.log", "--json"], |c| matches!(c, RewindCommand::AuditBuildSyscalls(_))),
             (&["rewind", "snapshot-doctor", "--criu-vm", "rewind-criu", "--json"], |c| matches!(c, RewindCommand::SnapshotDoctor(_))),
             (&["rewind", "jdk-fetch", "--list", "--json"], |c| matches!(c, RewindCommand::JdkFetch(_))),
+            (&["rewind", "unleash", "--dir", ".", "--budget", "16", "--seed", "7", "--json"], |c| matches!(c, RewindCommand::Unleash(_))),
+            (&["rewind", "bazel-wrap", "--seed", "3", "--strategy", "pct", "--runtime", "jvm", "--", "app_test"], |c| matches!(c, RewindCommand::BazelWrap(_))),
+            (&["rewind", "install-maven", "--dir", ".", "--status", "--json"], |c| matches!(c, RewindCommand::InstallMaven(_))),
+            (&["rewind", "install-pytest", "--dir", ".", "--status", "--json"], |c| matches!(c, RewindCommand::InstallPytest(_))),
+            (&["rewind", "verify-config-cache", "--dir", ".", "--problems", "warn", "--json", "--", "build"], |c| matches!(c, RewindCommand::VerifyConfigCache(_))),
+            (&["rewind", "verify-ic", "--dir", ".", "--max-findings", "64", "--json", "--", "classes"], |c| matches!(c, RewindCommand::VerifyIc(_))),
+            (&["rewind", "import-failure", "--log", "AssertionError: boom", "--json"], |c| matches!(c, RewindCommand::ImportFailure(_))),
+            (&["rewind", "classify-diff", "--diff-text", "--- a/Foo.java\n+++ b/Foo.java", "--test-id", "FooTest#t", "--json"], |c| matches!(c, RewindCommand::ClassifyDiff(_))),
+            (&["rewind", "audit-bytecode", "--project-dir", ".", "--gradle", "--json"], |c| matches!(c, RewindCommand::AuditBytecode(_))),
+            (&["rewind", "slice-crash", "--classpath", "build/classes", "--stack-trace", "NPE", "--json"], |c| matches!(c, RewindCommand::SliceCrash(_))),
         ];
-        assert_eq!(parse_cases.len(), 49);
+        assert_eq!(parse_cases.len(), 59);
         for (argv, pred) in parse_cases {
             let parsed = RewindUnifiedCli::try_parse_from(*argv)
                 .unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
@@ -2115,6 +2393,60 @@ mod tests {
             .command,
             RewindCommand::Prove(_)
         ));
+
+        match RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "check",
+            "--strategy",
+            "pos",
+            "--sql-row-shuffle",
+            "--detect-fs-case-mismatch",
+            "--check-obstruction-freedom",
+            "--tz-chaos",
+            "--locale-chaos",
+            "--fs-chaos",
+            "--dns-chaos",
+            "--net-record",
+            "--net-replay",
+            "--propagate-children",
+            "--",
+            "tests/test_pos.py::test_x",
+        ])
+        .unwrap()
+        .command
+        {
+            RewindCommand::Check(c) => {
+                assert_eq!(c.check.strategy, rewind_cli_common::cli::CliStrategy::Pos);
+                assert!(c.check.perturbations.sql_row_shuffle);
+                assert!(c.check.perturbations.detect_fs_case_mismatch);
+                assert!(c.check.perturbations.check_obstruction_freedom);
+                assert!(c.check.perturbations.tz_chaos);
+                assert!(c.check.perturbations.locale_chaos);
+                assert!(c.check.perturbations.fs_chaos);
+                assert!(c.check.perturbations.dns_chaos);
+                assert!(c.check.perturbations.net_record);
+                assert!(c.check.perturbations.net_replay);
+                assert!(c.check.perturbations.propagate_children);
+            }
+            _ => panic!("expected check"),
+        }
+
+        match RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "check",
+            "--strategy",
+            "trust",
+            "--",
+            "tests/test_trust.py::test_x",
+        ])
+        .unwrap()
+        .command
+        {
+            RewindCommand::Check(c) => {
+                assert_eq!(c.check.strategy, rewind_cli_common::cli::CliStrategy::Trust);
+            }
+            _ => panic!("expected check"),
+        }
     }
 
     #[test]
@@ -2184,8 +2516,18 @@ mod tests {
             "audit-build-syscalls",
             "snapshot-doctor",
             "jdk-fetch",
+            "unleash",
+            "bazel-wrap",
+            "install-maven",
+            "install-pytest",
+            "verify-config-cache",
+            "verify-ic",
+            "import-failure",
+            "classify-diff",
+            "audit-bytecode",
+            "slice-crash",
         ];
-        assert_eq!(expected_subcommands.len(), 49);
+        assert_eq!(expected_subcommands.len(), 59);
 
         for name in expected_subcommands {
             assert!(
@@ -2274,6 +2616,18 @@ mod tests {
                     "--fault-spec",
                     "--no-warm-pool",
                     "--replay-failures-first",
+                    "pos",
+                    "trust",
+                    "--sql-row-shuffle",
+                    "--detect-fs-case-mismatch",
+                    "--check-obstruction-freedom",
+                    "--tz-chaos",
+                    "--locale-chaos",
+                    "--fs-chaos",
+                    "--dns-chaos",
+                    "--net-record",
+                    "--net-replay",
+                    "--propagate-children",
                 ] {
                     assert!(
                         help.contains(needle),

@@ -1,0 +1,1019 @@
+package dev.rewind.rt;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TimeZone;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
+
+/**
+ * Failure-only binary {@code rewind-capsule/v2} recorder.
+ *
+ * <p>Uses only {@code java.base} classes so it can be loaded safely on the
+ * bootstrap classloader. Passing tests perform zero disk writes and reset ring
+ * cursors in O(1) via generation bumping.
+ */
+public final class RewindCapsuleV2Recorder {
+
+    public static final byte[] MAGIC = {'R', 'W', 'C', 'A', 'P', '0', '0', '2'};
+    public static final int VERSION = 2;
+    public static final int SLAB_COUNT = 5;
+
+    public static final int SYNC_RING_BYTES_PER_THREAD = 65536;
+    private static final int SYNC_SLOTS_PER_THREAD = 2048;
+    private static final int SYNC_SLOT_MASK = SYNC_SLOTS_PER_THREAD - 1;
+
+    private static final int LOCK_EPOCH_BUCKETS = 4096;
+    private static final int LOCK_EPOCH_MASK = LOCK_EPOCH_BUCKETS - 1;
+
+    private static final int CLOCK_RNG_CAP = 4096;
+
+    public static final int WIRE_SLAB_MAX_BYTES = 262144;
+
+    private static final int HEADER_LEN = 16;
+    private static final int FOOTER_LEN = 32;
+    private static final int MAX_FAILURE_STACK_FRAMES = 64;
+    private static final int MAX_SAMPLED_THREADS = 64;
+    private static final int MAX_THREAD_STACK_FRAMES = 64;
+    private static final byte[] EMPTY_BYTES = new byte[0];
+
+    private static final int SLAB_TAG_SYNC = 1;
+    private static final int SLAB_TAG_ENTROPY_CLOCK = 2;
+    private static final int SLAB_TAG_WIRE = 3;
+    private static final int SLAB_TAG_ENV_FILE = 4;
+    private static final int SLAB_TAG_FAILURE = 5;
+
+    public enum SyncOpKind {
+        LOCK(1),
+        UNLOCK(2),
+        PARK(3),
+        UNPARK(4),
+        VOLATILE_READ(5),
+        VOLATILE_WRITE(6),
+        ATOMIC_RMW(7),
+        TASK_SUBMIT(8),
+        TASK_RUN(9),
+        AWAIT(10);
+
+        private final byte code;
+
+        SyncOpKind(int code) {
+            this.code = (byte) code;
+        }
+
+        public byte code() {
+            return code;
+        }
+
+        public static SyncOpKind fromCode(byte c) {
+            switch (c) {
+                case 1:
+                    return LOCK;
+                case 2:
+                    return UNLOCK;
+                case 3:
+                    return PARK;
+                case 4:
+                    return UNPARK;
+                case 5:
+                    return VOLATILE_READ;
+                case 6:
+                    return VOLATILE_WRITE;
+                case 7:
+                    return ATOMIC_RMW;
+                case 8:
+                    return TASK_SUBMIT;
+                case 9:
+                    return TASK_RUN;
+                case 10:
+                    return AWAIT;
+                default:
+                    return null;
+            }
+        }
+    }
+
+    public enum ClockRngKind {
+        SYSTEM_CLOCK(1),
+        NANO_TIME(2),
+        UNSEEDED_RNG(3),
+        SECURE_RANDOM(4),
+        UUID(5),
+        HASH_SALT(6);
+
+        private final byte code;
+
+        ClockRngKind(int code) {
+            this.code = (byte) code;
+        }
+
+        public byte code() {
+            return code;
+        }
+    }
+
+    public enum WireProtocol {
+        TCP(1),
+        HTTP(2),
+        GRPC(3),
+        JDBC(4),
+        DB_API2(5);
+
+        private final byte code;
+
+        WireProtocol(int code) {
+            this.code = (byte) code;
+        }
+
+        public byte code() {
+            return code;
+        }
+    }
+
+    public enum WireDirection {
+        INBOUND(1),
+        OUTBOUND(2);
+
+        private final byte code;
+
+        WireDirection(int code) {
+            this.code = (byte) code;
+        }
+
+        public byte code() {
+            return code;
+        }
+    }
+
+    public static final class SyncRingEntry {
+        public final long threadId;
+        public final long lamportClock;
+        public final SyncOpKind opKind;
+        public final long resourceId;
+        public final int siteId;
+
+        public SyncRingEntry(
+                long threadId,
+                long lamportClock,
+                SyncOpKind opKind,
+                long resourceId,
+                int siteId
+        ) {
+            this.threadId = threadId;
+            this.lamportClock = lamportClock;
+            this.opKind = opKind;
+            this.resourceId = resourceId;
+            this.siteId = siteId;
+        }
+    }
+
+    public static final class EntropyHeader {
+        public final long masterEntropySeed;
+        public final Long salt32l;
+        public final Integer pythonHashSeed;
+        public final long virtualClockEpochNs;
+        public final String timezone;
+        public final String locale;
+
+        public EntropyHeader(
+                long masterEntropySeed,
+                Long salt32l,
+                Integer pythonHashSeed,
+                long virtualClockEpochNs,
+                String timezone,
+                String locale
+        ) {
+            this.masterEntropySeed = masterEntropySeed;
+            this.salt32l = salt32l;
+            this.pythonHashSeed = pythonHashSeed;
+            this.virtualClockEpochNs = virtualClockEpochNs;
+            this.timezone = timezone != null ? timezone : "";
+            this.locale = locale != null ? locale : "";
+        }
+    }
+
+    public static final class ClockRngEntry {
+        public final long seq;
+        public final long threadId;
+        public final ClockRngKind kind;
+        public final int siteId;
+        public final long valueU64;
+        public final long valueI64;
+
+        public ClockRngEntry(
+                long seq,
+                long threadId,
+                ClockRngKind kind,
+                int siteId,
+                long valueU64,
+                long valueI64
+        ) {
+            this.seq = seq;
+            this.threadId = threadId;
+            this.kind = kind;
+            this.siteId = siteId;
+            this.valueU64 = valueU64;
+            this.valueI64 = valueI64;
+        }
+    }
+
+    public static final class WireFrame {
+        public final long connId;
+        public final WireProtocol protocol;
+        public final WireDirection direction;
+        public final long seq;
+        public final byte[] payloadBytes;
+
+        public WireFrame(
+                long connId,
+                WireProtocol protocol,
+                WireDirection direction,
+                long seq,
+                byte[] payloadBytes
+        ) {
+            this.connId = connId;
+            this.protocol = protocol;
+            this.direction = direction;
+            this.seq = seq;
+            this.payloadBytes = payloadBytes != null ? payloadBytes : EMPTY_BYTES;
+        }
+    }
+
+    public static final class SampledThread {
+        public final long threadId;
+        public final String name;
+        public final String state;
+        public final List<String> stackFrames;
+
+        public SampledThread(long threadId, String name, String state, List<String> stackFrames) {
+            this.threadId = threadId;
+            this.name = name != null ? name : "";
+            this.state = state != null ? state : "";
+            this.stackFrames = stackFrames != null
+                    ? Collections.unmodifiableList(new ArrayList<String>(stackFrames))
+                    : Collections.<String>emptyList();
+        }
+    }
+
+    public static final class FailureAnchor {
+        public final String targetId;
+        public final String exceptionClass;
+        public final String message;
+        public final List<String> stackFrames;
+        public final boolean frozenBeforeTeardown;
+        public final List<SampledThread> sampledThreads;
+
+        public FailureAnchor(
+                String targetId,
+                String exceptionClass,
+                String message,
+                List<String> stackFrames,
+                boolean frozenBeforeTeardown,
+                List<SampledThread> sampledThreads
+        ) {
+            this.targetId = targetId != null ? targetId : "";
+            this.exceptionClass = exceptionClass != null ? exceptionClass : "";
+            this.message = message != null ? message : "";
+            this.stackFrames = stackFrames != null
+                    ? Collections.unmodifiableList(new ArrayList<String>(stackFrames))
+                    : Collections.<String>emptyList();
+            this.frozenBeforeTeardown = frozenBeforeTeardown;
+            this.sampledThreads = sampledThreads != null
+                    ? Collections.unmodifiableList(new ArrayList<SampledThread>(sampledThreads))
+                    : Collections.<SampledThread>emptyList();
+        }
+
+        private static FailureAnchor empty() {
+            return new FailureAnchor(
+                    "",
+                    "",
+                    "",
+                    Collections.<String>emptyList(),
+                    false,
+                    Collections.<SampledThread>emptyList()
+            );
+        }
+    }
+
+    private static final class ThreadSyncRing {
+        final long threadId;
+        final long[] lamportClocks = new long[SYNC_SLOTS_PER_THREAD];
+        final long[] resourceIds = new long[SYNC_SLOTS_PER_THREAD];
+        final int[] siteIds = new int[SYNC_SLOTS_PER_THREAD];
+        final byte[] opKinds = new byte[SYNC_SLOTS_PER_THREAD];
+        volatile int generation;
+        long writeCount;
+        volatile long published;
+        long threadEpoch;
+
+        ThreadSyncRing(long threadId, int generation) {
+            this.threadId = threadId;
+            this.generation = generation;
+        }
+    }
+
+    private static final Object STATE_LOCK = new Object();
+    private static final Object CLOCK_RNG_LOCK = new Object();
+    private static final Object WIRE_LOCK = new Object();
+    private static final Object TABLE_LOCK = new Object();
+
+    private static final AtomicBoolean FROZEN = new AtomicBoolean(false);
+    private static final AtomicInteger GENERATION = new AtomicInteger(1);
+    private static final AtomicLongArray LOCK_EPOCHS = new AtomicLongArray(LOCK_EPOCH_BUCKETS);
+    private static final ConcurrentLinkedQueue<ThreadSyncRing> ALL_RINGS =
+            new ConcurrentLinkedQueue<ThreadSyncRing>();
+    private static final ThreadLocal<ThreadSyncRing> THREAD_RING = new ThreadLocal<ThreadSyncRing>() {
+        @Override
+        protected ThreadSyncRing initialValue() {
+            ThreadSyncRing ring = new ThreadSyncRing(Thread.currentThread().getId(), GENERATION.get());
+            ALL_RINGS.add(ring);
+            return ring;
+        }
+    };
+
+    private static final ClockRngEntry[] CLOCK_RNG_RING = new ClockRngEntry[CLOCK_RNG_CAP];
+    private static final AtomicLong CLOCK_RNG_SEQ = new AtomicLong(0L);
+    private static int clockRngHead = 0;
+    private static int clockRngCount = 0;
+
+    private static final ArrayDeque<WireFrame> WIRE_SLAB = new ArrayDeque<WireFrame>();
+    private static final AtomicLong WIRE_SEQ = new AtomicLong(0L);
+    private static int wireBytesUsed = 0;
+
+    private static final TreeMap<String, String> ENV_VARS = new TreeMap<String, String>();
+    private static final TreeMap<String, String> SYS_PROPS = new TreeMap<String, String>();
+    private static final TreeSet<String> WORKSPACE_FILES_READ = new TreeSet<String>();
+    private static final List<String> WORKER_PREFIX_TESTS = new ArrayList<String>();
+
+    private static volatile boolean enabled = false;
+    private static volatile Path outputFile = null;
+    private static volatile EntropyHeader entropyHeader = defaultEntropyHeader();
+    private static volatile FailureAnchor failureAnchor = FailureAnchor.empty();
+
+    private RewindCapsuleV2Recorder() {
+    }
+
+    private static EntropyHeader defaultEntropyHeader() {
+        TimeZone tz = TimeZone.getDefault();
+        Locale loc = Locale.getDefault();
+        return new EntropyHeader(
+                0L,
+                null,
+                null,
+                0L,
+                tz != null ? tz.getID() : "UTC",
+                loc != null ? loc.toLanguageTag() : "en-US"
+        );
+    }
+
+    public static void configure(Path outputFile) {
+        synchronized (STATE_LOCK) {
+            RewindCapsuleV2Recorder.outputFile = outputFile;
+            enabled = true;
+        }
+    }
+
+    public static void configure(
+            Path outputFile,
+            long masterEntropySeed,
+            Long salt32l,
+            Integer pythonHashSeed,
+            long virtualClockEpochNs,
+            String timezone,
+            String locale
+    ) {
+        synchronized (STATE_LOCK) {
+            RewindCapsuleV2Recorder.outputFile = outputFile;
+            RewindCapsuleV2Recorder.entropyHeader = new EntropyHeader(
+                    masterEntropySeed,
+                    salt32l,
+                    pythonHashSeed,
+                    virtualClockEpochNs,
+                    timezone,
+                    locale
+            );
+            enabled = true;
+        }
+    }
+
+    public static void setEnabled(boolean value) {
+        enabled = value;
+    }
+
+    public static boolean isEnabled() {
+        return enabled;
+    }
+
+    public static boolean isFrozen() {
+        return FROZEN.get();
+    }
+
+    public static long recordSync(SyncOpKind opKind, long resourceId, int siteId) {
+        if (!enabled || FROZEN.get() || opKind == null) {
+            return 0L;
+        }
+        ThreadSyncRing ring = THREAD_RING.get();
+        int gen = GENERATION.get();
+        if (ring.generation != gen) {
+            ring.published = 0L;
+            ring.writeCount = 0L;
+            ring.threadEpoch = 0L;
+            ring.generation = gen;
+        }
+
+        int bucket = lockBucket(resourceId);
+        long next;
+        switch (opKind) {
+            case LOCK:
+            case UNPARK:
+            case VOLATILE_READ:
+            case TASK_RUN:
+            case AWAIT:
+                next = Math.max(ring.threadEpoch, LOCK_EPOCHS.get(bucket)) + 1L;
+                ring.threadEpoch = next;
+                break;
+            case UNLOCK:
+            case PARK:
+            case VOLATILE_WRITE:
+            case TASK_SUBMIT:
+                next = ring.threadEpoch + 1L;
+                ring.threadEpoch = next;
+                casMaxLockEpoch(bucket, next);
+                break;
+            case ATOMIC_RMW:
+                next = Math.max(ring.threadEpoch, LOCK_EPOCHS.get(bucket)) + 1L;
+                ring.threadEpoch = next;
+                casMaxLockEpoch(bucket, next);
+                break;
+            default:
+                return 0L;
+        }
+
+        int idx = (int) (ring.writeCount & SYNC_SLOT_MASK);
+        ring.lamportClocks[idx] = next;
+        ring.resourceIds[idx] = resourceId;
+        ring.siteIds[idx] = siteId;
+        ring.opKinds[idx] = opKind.code();
+
+        long nextCount = ring.writeCount + 1L;
+        ring.writeCount = nextCount;
+        ring.published = nextCount;
+        return next;
+    }
+
+    private static int lockBucket(long resourceId) {
+        long mixed = resourceId ^ (resourceId >>> 32);
+        mixed = (mixed ^ (mixed >>> 16)) * 0x9E3779B97F4A7C15L;
+        return (int) (mixed ^ (mixed >>> 32)) & LOCK_EPOCH_MASK;
+    }
+
+    private static void casMaxLockEpoch(int bucket, long candidate) {
+        while (true) {
+            long cur = LOCK_EPOCHS.get(bucket);
+            if (cur >= candidate) {
+                return;
+            }
+            if (LOCK_EPOCHS.compareAndSet(bucket, cur, candidate)) {
+                return;
+            }
+        }
+    }
+
+    public static void recordClockRng(ClockRngKind kind, int siteId, long valueU64, long valueI64) {
+        if (!enabled || FROZEN.get() || kind == null) {
+            return;
+        }
+        long seq = CLOCK_RNG_SEQ.incrementAndGet();
+        long tid = Thread.currentThread().getId();
+        ClockRngEntry entry = new ClockRngEntry(seq, tid, kind, siteId, valueU64, valueI64);
+        synchronized (CLOCK_RNG_LOCK) {
+            if (FROZEN.get()) {
+                return;
+            }
+            CLOCK_RNG_RING[clockRngHead] = entry;
+            clockRngHead = (clockRngHead + 1) % CLOCK_RNG_CAP;
+            if (clockRngCount < CLOCK_RNG_CAP) {
+                clockRngCount++;
+            }
+        }
+    }
+
+    public static void recordWireFrame(
+            long connId,
+            WireProtocol protocol,
+            WireDirection direction,
+            byte[] payload
+    ) {
+        if (!enabled || FROZEN.get() || protocol == null || direction == null) {
+            return;
+        }
+        byte[] copy;
+        if (payload == null || payload.length == 0) {
+            copy = EMPTY_BYTES;
+        } else if (payload.length > WIRE_SLAB_MAX_BYTES) {
+            copy = Arrays.copyOf(payload, WIRE_SLAB_MAX_BYTES);
+        } else {
+            copy = payload.clone();
+        }
+        synchronized (WIRE_LOCK) {
+            if (FROZEN.get()) {
+                return;
+            }
+            long seq = WIRE_SEQ.incrementAndGet();
+            WireFrame frame = new WireFrame(connId, protocol, direction, seq, copy);
+            WIRE_SLAB.addLast(frame);
+            wireBytesUsed += copy.length;
+            while (wireBytesUsed > WIRE_SLAB_MAX_BYTES && !WIRE_SLAB.isEmpty()) {
+                WireFrame evicted = WIRE_SLAB.removeFirst();
+                wireBytesUsed -= evicted.payloadBytes.length;
+            }
+        }
+    }
+
+    public static void recordEnvVar(String key, String value) {
+        if (!enabled || FROZEN.get() || key == null) {
+            return;
+        }
+        synchronized (TABLE_LOCK) {
+            if (FROZEN.get()) {
+                return;
+            }
+            ENV_VARS.put(key, value != null ? value : "");
+        }
+    }
+
+    public static void recordSysProp(String key, String value) {
+        if (!enabled || FROZEN.get() || key == null) {
+            return;
+        }
+        synchronized (TABLE_LOCK) {
+            if (FROZEN.get()) {
+                return;
+            }
+            SYS_PROPS.put(key, value != null ? value : "");
+        }
+    }
+
+    public static void recordWorkspaceFileRead(String path) {
+        if (!enabled || FROZEN.get() || path == null || path.trim().isEmpty()) {
+            return;
+        }
+        synchronized (TABLE_LOCK) {
+            if (FROZEN.get()) {
+                return;
+            }
+            WORKSPACE_FILES_READ.add(path);
+        }
+    }
+
+    public static void recordWorkerPrefixTest(String testId) {
+        if (!enabled || FROZEN.get() || testId == null || testId.trim().isEmpty()) {
+            return;
+        }
+        synchronized (TABLE_LOCK) {
+            if (FROZEN.get()) {
+                return;
+            }
+            WORKER_PREFIX_TESTS.add(testId);
+        }
+    }
+
+    public static void resetOnPass() {
+        GENERATION.incrementAndGet();
+        FROZEN.set(false);
+        failureAnchor = FailureAnchor.empty();
+        synchronized (CLOCK_RNG_LOCK) {
+            clockRngHead = 0;
+            clockRngCount = 0;
+            CLOCK_RNG_SEQ.set(0L);
+        }
+        synchronized (WIRE_LOCK) {
+            WIRE_SLAB.clear();
+            wireBytesUsed = 0;
+            WIRE_SEQ.set(0L);
+        }
+        synchronized (TABLE_LOCK) {
+            WORKSPACE_FILES_READ.clear();
+        }
+    }
+
+    public static void resetForTest() {
+        synchronized (STATE_LOCK) {
+            enabled = false;
+            outputFile = null;
+            entropyHeader = defaultEntropyHeader();
+        }
+        GENERATION.incrementAndGet();
+        for (int i = 0; i < LOCK_EPOCH_BUCKETS; i++) {
+            LOCK_EPOCHS.set(i, 0L);
+        }
+        FROZEN.set(false);
+        failureAnchor = FailureAnchor.empty();
+        synchronized (CLOCK_RNG_LOCK) {
+            Arrays.fill(CLOCK_RNG_RING, null);
+            clockRngHead = 0;
+            clockRngCount = 0;
+            CLOCK_RNG_SEQ.set(0L);
+        }
+        synchronized (WIRE_LOCK) {
+            WIRE_SLAB.clear();
+            wireBytesUsed = 0;
+            WIRE_SEQ.set(0L);
+        }
+        synchronized (TABLE_LOCK) {
+            ENV_VARS.clear();
+            SYS_PROPS.clear();
+            WORKSPACE_FILES_READ.clear();
+            WORKER_PREFIX_TESTS.clear();
+        }
+    }
+
+    public static Path freezeOnFailure(String targetId, Throwable cause) {
+        return freezeOnFailure(targetId, cause, true);
+    }
+
+    public static Path freezeOnFailure(String targetId, Throwable cause, boolean beforeTeardown) {
+        if (!enabled || !FROZEN.compareAndSet(false, true)) {
+            return null;
+        }
+        failureAnchor = captureFailureAnchor(targetId, cause, beforeTeardown);
+        Path out = outputFile;
+        if (out == null) {
+            return null;
+        }
+        try {
+            return flushToFile(out);
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static FailureAnchor captureFailureAnchor(
+            String targetId,
+            Throwable cause,
+            boolean beforeTeardown
+    ) {
+        String exClass = cause != null ? cause.getClass().getName() : "";
+        String msg = (cause != null && cause.getMessage() != null) ? cause.getMessage() : "";
+        List<String> frames = cause != null
+                ? formatStackFrames(cause.getStackTrace(), MAX_FAILURE_STACK_FRAMES)
+                : Collections.<String>emptyList();
+        List<SampledThread> sampledThreads = captureSampledThreads();
+        return new FailureAnchor(
+                targetId != null ? targetId : "",
+                exClass,
+                msg,
+                frames,
+                beforeTeardown,
+                sampledThreads
+        );
+    }
+
+    private static List<String> formatStackFrames(StackTraceElement[] trace, int maxFrames) {
+        if (trace == null || trace.length == 0) {
+            return Collections.emptyList();
+        }
+        int limit = Math.min(trace.length, maxFrames);
+        List<String> frames = new ArrayList<String>(limit);
+        for (int i = 0; i < limit; i++) {
+            StackTraceElement ste = trace[i];
+            if (ste != null) {
+                frames.add(ste.toString());
+            }
+        }
+        return frames;
+    }
+
+    private static List<SampledThread> captureSampledThreads() {
+        Map<Thread, StackTraceElement[]> all = Thread.getAllStackTraces();
+        if (all == null || all.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<SampledThread> threads = new ArrayList<SampledThread>(all.size());
+        for (Map.Entry<Thread, StackTraceElement[]> entry : all.entrySet()) {
+            Thread t = entry.getKey();
+            if (t == null) {
+                continue;
+            }
+            long tid = t.getId();
+            String name = t.getName() != null ? t.getName() : ("thread-" + tid);
+            Thread.State state = t.getState();
+            String stateName = state != null ? state.name() : "UNKNOWN";
+            List<String> frames = formatStackFrames(entry.getValue(), MAX_THREAD_STACK_FRAMES);
+            threads.add(new SampledThread(tid, name, stateName, frames));
+        }
+        Collections.sort(threads, new Comparator<SampledThread>() {
+            @Override
+            public int compare(SampledThread a, SampledThread b) {
+                return Long.compare(a.threadId, b.threadId);
+            }
+        });
+        if (threads.size() > MAX_SAMPLED_THREADS) {
+            return new ArrayList<SampledThread>(threads.subList(0, MAX_SAMPLED_THREADS));
+        }
+        return threads;
+    }
+
+    public static byte[] encodeBinary() {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(512);
+        out.write(MAGIC, 0, MAGIC.length);
+        writeU32LE(out, VERSION);
+        writeU32LE(out, SLAB_COUNT);
+
+        // Slab 1: SyncRing
+        List<SyncRingEntry> syncEntries = snapshotSyncEntries();
+        ByteArrayOutputStream s1 = new ByteArrayOutputStream(4 + syncEntries.size() * 29);
+        writeU32LE(s1, syncEntries.size());
+        for (int i = 0; i < syncEntries.size(); i++) {
+            SyncRingEntry entry = syncEntries.get(i);
+            writeU64LE(s1, entry.threadId);
+            writeU64LE(s1, entry.lamportClock);
+            writeU8(s1, entry.opKind.code());
+            writeU64LE(s1, entry.resourceId);
+            writeU32LE(s1, entry.siteId);
+        }
+        writeSlab(out, SLAB_TAG_SYNC, s1.toByteArray());
+
+        // Slab 2: EntropyHeader + ClockRngRing
+        EntropyHeader header = entropyHeader;
+        List<ClockRngEntry> clockEntries = snapshotClockRngEntries();
+        ByteArrayOutputStream s2 = new ByteArrayOutputStream(64 + clockEntries.size() * 37);
+        writeU64LE(s2, header.masterEntropySeed);
+        if (header.salt32l != null) {
+            writeU8(s2, 1);
+            writeU64LE(s2, header.salt32l.longValue());
+        } else {
+            writeU8(s2, 0);
+        }
+        if (header.pythonHashSeed != null) {
+            writeU8(s2, 1);
+            writeU32LE(s2, header.pythonHashSeed.intValue());
+        } else {
+            writeU8(s2, 0);
+        }
+        writeU64LE(s2, header.virtualClockEpochNs);
+        writeString(s2, header.timezone);
+        writeString(s2, header.locale);
+        writeU32LE(s2, clockEntries.size());
+        for (int i = 0; i < clockEntries.size(); i++) {
+            ClockRngEntry entry = clockEntries.get(i);
+            writeU64LE(s2, entry.seq);
+            writeU64LE(s2, entry.threadId);
+            writeU8(s2, entry.kind.code());
+            writeU32LE(s2, entry.siteId);
+            writeU64LE(s2, entry.valueU64);
+            writeU64LE(s2, entry.valueI64);
+        }
+        writeSlab(out, SLAB_TAG_ENTROPY_CLOCK, s2.toByteArray());
+
+        // Slab 3: WireFrameSlab
+        List<WireFrame> frames = snapshotWireFrames();
+        ByteArrayOutputStream s3 = new ByteArrayOutputStream(4 + frames.size() * 32);
+        writeU32LE(s3, frames.size());
+        for (int i = 0; i < frames.size(); i++) {
+            WireFrame frame = frames.get(i);
+            writeU64LE(s3, frame.connId);
+            writeU8(s3, frame.protocol.code());
+            writeU8(s3, frame.direction.code());
+            writeU64LE(s3, frame.seq);
+            writeBytes(s3, frame.payloadBytes);
+        }
+        writeSlab(out, SLAB_TAG_WIRE, s3.toByteArray());
+
+        // Slab 4: EnvFileTable + WorkerPrefixLog
+        TreeMap<String, String> envCopy;
+        TreeMap<String, String> sysCopy;
+        List<String> filesCopy;
+        List<String> prefixCopy;
+        synchronized (TABLE_LOCK) {
+            envCopy = new TreeMap<String, String>(ENV_VARS);
+            sysCopy = new TreeMap<String, String>(SYS_PROPS);
+            filesCopy = new ArrayList<String>(WORKSPACE_FILES_READ);
+            prefixCopy = new ArrayList<String>(WORKER_PREFIX_TESTS);
+        }
+        ByteArrayOutputStream s4 = new ByteArrayOutputStream(128);
+        writeSortedMap(s4, envCopy);
+        writeSortedMap(s4, sysCopy);
+        writeStringList(s4, filesCopy);
+        writeStringList(s4, prefixCopy);
+        writeSlab(out, SLAB_TAG_ENV_FILE, s4.toByteArray());
+
+        // Slab 5: FailureAnchor
+        FailureAnchor anchor = failureAnchor;
+        ByteArrayOutputStream s5 = new ByteArrayOutputStream(128);
+        writeString(s5, anchor.targetId);
+        writeString(s5, anchor.exceptionClass);
+        writeString(s5, anchor.message);
+        writeStringList(s5, anchor.stackFrames);
+        writeU8(s5, anchor.frozenBeforeTeardown ? 1 : 0);
+        writeU32LE(s5, anchor.sampledThreads.size());
+        for (int i = 0; i < anchor.sampledThreads.size(); i++) {
+            SampledThread thread = anchor.sampledThreads.get(i);
+            writeU64LE(s5, thread.threadId);
+            writeString(s5, thread.name);
+            writeString(s5, thread.state);
+            writeStringList(s5, thread.stackFrames);
+        }
+        writeSlab(out, SLAB_TAG_FAILURE, s5.toByteArray());
+
+        byte[] body = out.toByteArray();
+        byte[] digest = sha256(body);
+        byte[] full = new byte[body.length + FOOTER_LEN];
+        System.arraycopy(body, 0, full, 0, body.length);
+        System.arraycopy(digest, 0, full, body.length, FOOTER_LEN);
+        return full;
+    }
+
+    public static Path flushToFile(Path path) throws IOException {
+        if (path == null) {
+            throw new IOException("Capsule output path is null");
+        }
+        Path parent = path.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        byte[] encoded = encodeBinary();
+        Files.write(path, encoded);
+        return path;
+    }
+
+    public static boolean verifyBinarySha256(byte[] bytes) {
+        if (bytes == null || bytes.length < HEADER_LEN + FOOTER_LEN) {
+            return false;
+        }
+        int bodyLen = bytes.length - FOOTER_LEN;
+        MessageDigest md = newSha256Digest();
+        md.update(bytes, 0, bodyLen);
+        byte[] computed = md.digest();
+        byte[] footer = Arrays.copyOfRange(bytes, bodyLen, bytes.length);
+        return MessageDigest.isEqual(computed, footer);
+    }
+
+    public static List<SyncRingEntry> snapshotSyncEntries() {
+        int curGen = GENERATION.get();
+        List<SyncRingEntry> out = new ArrayList<SyncRingEntry>();
+        for (ThreadSyncRing ring : ALL_RINGS) {
+            if (ring.generation != curGen) {
+                continue;
+            }
+            long published = ring.published;
+            if (published <= 0L) {
+                continue;
+            }
+            long start = Math.max(0L, published - SYNC_SLOTS_PER_THREAD);
+            List<SyncRingEntry> ringEntries = new ArrayList<SyncRingEntry>((int) (published - start));
+            for (long seq = start; seq < published; seq++) {
+                int idx = (int) (seq & SYNC_SLOT_MASK);
+                SyncOpKind kind = SyncOpKind.fromCode(ring.opKinds[idx]);
+                if (kind == null) {
+                    continue;
+                }
+                ringEntries.add(new SyncRingEntry(
+                        ring.threadId,
+                        ring.lamportClocks[idx],
+                        kind,
+                        ring.resourceIds[idx],
+                        ring.siteIds[idx]
+                ));
+            }
+            long publishedAfter = ring.published;
+            if (ring.generation == curGen
+                    && publishedAfter >= published
+                    && publishedAfter - start <= SYNC_SLOTS_PER_THREAD) {
+                out.addAll(ringEntries);
+            }
+        }
+        Collections.sort(out, new Comparator<SyncRingEntry>() {
+            @Override
+            public int compare(SyncRingEntry a, SyncRingEntry b) {
+                int cmp = Long.compare(a.lamportClock, b.lamportClock);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                return Long.compare(a.threadId, b.threadId);
+            }
+        });
+        return out;
+    }
+
+    public static List<ClockRngEntry> snapshotClockRngEntries() {
+        synchronized (CLOCK_RNG_LOCK) {
+            if (clockRngCount == 0) {
+                return Collections.emptyList();
+            }
+            List<ClockRngEntry> out = new ArrayList<ClockRngEntry>(clockRngCount);
+            int start = (clockRngHead - clockRngCount + CLOCK_RNG_CAP) % CLOCK_RNG_CAP;
+            for (int i = 0; i < clockRngCount; i++) {
+                ClockRngEntry entry = CLOCK_RNG_RING[(start + i) % CLOCK_RNG_CAP];
+                if (entry != null) {
+                    out.add(entry);
+                }
+            }
+            return out;
+        }
+    }
+
+    public static List<WireFrame> snapshotWireFrames() {
+        synchronized (WIRE_LOCK) {
+            if (WIRE_SLAB.isEmpty()) {
+                return Collections.emptyList();
+            }
+            return new ArrayList<WireFrame>(WIRE_SLAB);
+        }
+    }
+
+    public static FailureAnchor getFailureAnchor() {
+        return failureAnchor;
+    }
+
+    public static int getWireSlabBytesUsed() {
+        synchronized (WIRE_LOCK) {
+            return wireBytesUsed;
+        }
+    }
+
+    private static void writeU8(ByteArrayOutputStream buf, int v) {
+        buf.write(v & 0xFF);
+    }
+
+    private static void writeU32LE(ByteArrayOutputStream buf, int v) {
+        buf.write(v & 0xFF);
+        buf.write((v >>> 8) & 0xFF);
+        buf.write((v >>> 16) & 0xFF);
+        buf.write((v >>> 24) & 0xFF);
+    }
+
+    private static void writeU64LE(ByteArrayOutputStream buf, long v) {
+        buf.write((int) (v & 0xFFL));
+        buf.write((int) ((v >>> 8) & 0xFFL));
+        buf.write((int) ((v >>> 16) & 0xFFL));
+        buf.write((int) ((v >>> 24) & 0xFFL));
+        buf.write((int) ((v >>> 32) & 0xFFL));
+        buf.write((int) ((v >>> 40) & 0xFFL));
+        buf.write((int) ((v >>> 48) & 0xFFL));
+        buf.write((int) ((v >>> 56) & 0xFFL));
+    }
+
+    private static void writeBytes(ByteArrayOutputStream buf, byte[] bytes) {
+        byte[] data = bytes != null ? bytes : EMPTY_BYTES;
+        writeU32LE(buf, data.length);
+        buf.write(data, 0, data.length);
+    }
+
+    private static void writeString(ByteArrayOutputStream buf, String s) {
+        byte[] utf8 = (s != null ? s : "").getBytes(StandardCharsets.UTF_8);
+        writeU32LE(buf, utf8.length);
+        buf.write(utf8, 0, utf8.length);
+    }
+
+    private static void writeStringList(ByteArrayOutputStream buf, List<String> items) {
+        writeU32LE(buf, items.size());
+        for (int i = 0; i < items.size(); i++) {
+            writeString(buf, items.get(i));
+        }
+    }
+
+    private static void writeSortedMap(ByteArrayOutputStream buf, Map<String, String> map) {
+        writeU32LE(buf, map.size());
+        for (Map.Entry<String, String> entry : map.entrySet()) {
+            writeString(buf, entry.getKey());
+            writeString(buf, entry.getValue());
+        }
+    }
+
+    private static void writeSlab(ByteArrayOutputStream out, int tag, byte[] payload) {
+        writeU8(out, tag);
+        writeU32LE(out, payload.length);
+        out.write(payload, 0, payload.length);
+    }
+
+    private static MessageDigest newSha256Digest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 MessageDigest unavailable", e);
+        }
+    }
+
+    private static byte[] sha256(byte[] input) {
+        return newSha256Digest().digest(input);
+    }
+}

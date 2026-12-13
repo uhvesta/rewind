@@ -2,6 +2,7 @@ use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
 use serde::Deserialize;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -45,52 +46,188 @@ pub struct RewindPyToolConfig {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct PyProjectToml {
+    project: Option<PyProjectMeta>,
     tool: Option<PyProjectTool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct PyProjectMeta {
+    name: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct PyProjectTool {
     rewindpy: Option<RewindPyToolConfig>,
+    uv: Option<UvToolConfig>,
+    hatch: Option<HatchToolConfig>,
+    pdm: Option<toml::Value>,
+    poetry: Option<PoetryToolMeta>,
+    setuptools: Option<SetuptoolsToolConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct UvToolConfig {
+    workspace: Option<UvWorkspaceConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct UvWorkspaceConfig {
+    members: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct HatchToolConfig {
+    envs: Option<toml::Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct PoetryToolMeta {
+    name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct SetuptoolsToolConfig {
+    packages: Option<SetuptoolsPackagesConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct SetuptoolsPackagesConfig {
+    find: Option<SetuptoolsFindConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct SetuptoolsFindConfig {
+    #[serde(rename = "where")]
+    where_dirs: Option<StringOrVec>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum StringOrVec {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrVec {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            StringOrVec::One(s) => vec![s],
+            StringOrVec::Many(v) => v,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct PoetryToml {
+    virtualenvs: Option<PoetryVirtualenvsConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct PoetryVirtualenvsConfig {
+    path: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct DiscoveredPyProject {
     pub project_root: PathBuf,
+    pub package_root: PathBuf,
+    pub workspace_root: PathBuf,
     pub tool_config: RewindPyToolConfig,
     pub python_exe: PathBuf,
     pub venv_dir: Option<PathBuf>,
+    pub venv_source: Option<String>,
     pub has_rewindpy: bool,
     pub python_version: String,
     pub pythonpath_entries: Vec<PathBuf>,
 }
 
-pub fn find_project_root(start_dir: &Path, target_hint: Option<&str>) -> PathBuf {
-    if let Some(hint) = target_hint {
-        let file_part = file_part(hint);
-        let p = Path::new(file_part);
-        let abs = if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            start_dir.join(p)
-        };
-        let search_start = if abs.is_file() {
-            abs.parent().unwrap_or(start_dir).to_path_buf()
-        } else if abs.is_dir() {
-            abs
-        } else {
-            start_dir.to_path_buf()
-        };
-        if let Some(found) = walk_up_for_pyproject(&search_start) {
-            return found;
+/// Split a pytest nodeid on `::` ONLY when bracket nesting depth (`[` / `]`) is 0.
+pub fn split_nodeid_outside_brackets(target: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let bytes = target.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b':' if depth == 0 && bytes.get(i + 1) == Some(&b':') => {
+                parts.push(&target[start..i]);
+                i += 2;
+                start = i;
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
-    walk_up_for_pyproject(start_dir).unwrap_or_else(|| start_dir.to_path_buf())
+    parts.push(&target[start..]);
+    parts
 }
 
-fn walk_up_for_pyproject(start: &Path) -> Option<PathBuf> {
+fn file_part(target: &str) -> &str {
+    split_nodeid_outside_brackets(target)
+        .into_iter()
+        .next()
+        .unwrap_or(target)
+}
+
+fn parse_pyproject_toml(pyproject_path: &Path) -> PyProjectToml {
+    let Ok(text) = fs::read_to_string(pyproject_path) else {
+        return PyProjectToml::default();
+    };
+    toml::from_str(&text).unwrap_or_default()
+}
+
+fn is_package_root(dir: &Path) -> bool {
+    dir.join("pyproject.toml").is_file()
+        || dir.join("setup.py").is_file()
+        || dir.join("setup.cfg").is_file()
+        || dir.join("manage.py").is_file()
+        || dir.join("Pipfile").is_file()
+}
+
+fn has_explicit_workspace_marker(dir: &Path) -> bool {
+    if dir.join("uv.lock").is_file()
+        || dir.join("poetry.lock").is_file()
+        || dir.join("pdm.lock").is_file()
+        || dir.join("pixi.toml").is_file()
+        || dir.join("pixi.lock").is_file()
+        || dir.join("Pipfile.lock").is_file()
+    {
+        return true;
+    }
+    let pyproject = dir.join("pyproject.toml");
+    if pyproject.is_file() {
+        let parsed = parse_pyproject_toml(&pyproject);
+        if let Some(tool) = parsed.tool {
+            if tool.uv.and_then(|u| u.workspace).is_some()
+                || tool.hatch.and_then(|h| h.envs).is_some()
+                || tool.pdm.is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_task_runner_workspace_marker(dir: &Path) -> bool {
+    dir.join("tox.ini").is_file() || dir.join("noxfile.py").is_file()
+}
+
+fn walk_up_for_package_root(start: &Path) -> Option<PathBuf> {
     let mut cur = Some(start);
     while let Some(dir) = cur {
-        if dir.join("pyproject.toml").is_file() || dir.join("uv.lock").is_file() {
+        if is_package_root(dir) {
             return Some(dir.to_path_buf());
         }
         cur = dir.parent();
@@ -98,12 +235,81 @@ fn walk_up_for_pyproject(start: &Path) -> Option<PathBuf> {
     None
 }
 
-pub fn load_tool_config(pyproject_path: &Path) -> RewindPyToolConfig {
-    let Ok(text) = fs::read_to_string(pyproject_path) else {
-        return RewindPyToolConfig::default();
+fn resolve_search_start(start_dir: &Path, target_hint: Option<&str>) -> PathBuf {
+    let Some(hint) = target_hint else {
+        return start_dir.to_path_buf();
     };
-    let parsed: PyProjectToml = toml::from_str(&text).unwrap_or_default();
-    parsed.tool.and_then(|t| t.rewindpy).unwrap_or_default()
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return start_dir.to_path_buf();
+    }
+    let fp = file_part(trimmed);
+    let candidate_str = if Path::new(fp).exists() || start_dir.join(fp).exists() {
+        fp
+    } else {
+        trimmed.split_whitespace().next().unwrap_or(fp)
+    };
+    let p = Path::new(candidate_str);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        start_dir.join(p)
+    };
+    if abs.is_file() {
+        abs.parent().unwrap_or(start_dir).to_path_buf()
+    } else if abs.is_dir() {
+        abs
+    } else {
+        start_dir.to_path_buf()
+    }
+}
+
+/// Resolve both `(package_root, workspace_root)` for single-package and monorepo layouts.
+pub fn resolve_monorepo_roots(start_dir: &Path, target_hint: Option<&str>) -> (PathBuf, PathBuf) {
+    let search_start = resolve_search_start(start_dir, target_hint);
+    let package_root = walk_up_for_package_root(&search_start)
+        .or_else(|| walk_up_for_package_root(start_dir))
+        .unwrap_or_else(|| start_dir.to_path_buf());
+
+    let mut task_runner_root: Option<PathBuf> = None;
+    let mut git_root: Option<PathBuf> = None;
+
+    for dir in package_root.ancestors() {
+        if has_explicit_workspace_marker(dir) {
+            let ws = dir.to_path_buf();
+            return (package_root, ws);
+        }
+        if task_runner_root.is_none() && has_task_runner_workspace_marker(dir) {
+            task_runner_root = Some(dir.to_path_buf());
+        }
+        if dir.join(".git").exists() {
+            git_root = Some(dir.to_path_buf());
+            break;
+        }
+    }
+
+    let workspace_root = if let Some(ref tr) = task_runner_root {
+        if *tr != package_root || git_root.is_none() {
+            tr.clone()
+        } else {
+            git_root.unwrap_or_else(|| package_root.clone())
+        }
+    } else {
+        git_root.unwrap_or_else(|| package_root.clone())
+    };
+
+    (package_root, workspace_root)
+}
+
+pub fn find_project_root(start_dir: &Path, target_hint: Option<&str>) -> PathBuf {
+    resolve_monorepo_roots(start_dir, target_hint).0
+}
+
+pub fn load_tool_config(pyproject_path: &Path) -> RewindPyToolConfig {
+    parse_pyproject_toml(pyproject_path)
+        .tool
+        .and_then(|t| t.rewindpy)
+        .unwrap_or_default()
 }
 
 pub fn find_repo_python_src(project_root: &Path) -> Option<PathBuf> {
@@ -168,77 +374,385 @@ fn resolve_venv_python(venv_path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
     )
 }
 
-pub fn discover_python_executable(
-    cli_python: Option<&Path>,
-    cli_venv: Option<&Path>,
-    project_root: &Path,
+fn sorted_child_dirs(parent: &Path) -> Vec<PathBuf> {
+    let Ok(read_dir) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = read_dir
+        .filter_map(|res| res.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    dirs
+}
+
+fn check_tool_cfg_for_root(
+    root: &Path,
     tool_cfg: &RewindPyToolConfig,
-) -> Result<(PathBuf, Option<PathBuf>)> {
-    if let Some(p) = cli_python {
-        return Ok((p.to_path_buf(), cli_venv.map(Path::to_path_buf)));
-    }
-    if let Some(venv) = cli_venv {
-        return resolve_venv_python(venv);
-    }
-    if let Ok(env_venv) = env::var("REWIND_VENV") {
-        if !env_venv.trim().is_empty() {
-            return resolve_venv_python(Path::new(&env_venv));
-        }
-    }
+) -> Option<(PathBuf, Option<PathBuf>, Option<String>)> {
     if let Some(ref cfg_py) = tool_cfg.python {
         let p = PathBuf::from(cfg_py);
-        let resolved = if p.is_relative() {
-            project_root.join(p)
-        } else {
-            p
-        };
+        let resolved = if p.is_relative() { root.join(p) } else { p };
         if resolved.exists() {
-            return Ok((resolved, None));
+            let inferred_venv = resolve_venv_python(&resolved).ok().and_then(|(_, v)| v);
+            return Some((
+                resolved,
+                inferred_venv,
+                Some("tool.rewindpy.python".to_string()),
+            ));
         }
     }
     if let Some(ref cfg_venv) = tool_cfg.venv {
         let p = PathBuf::from(cfg_venv);
-        let resolved = if p.is_relative() {
-            project_root.join(p)
-        } else {
-            p
-        };
+        let resolved = if p.is_relative() { root.join(p) } else { p };
         if resolved.exists() {
-            return resolve_venv_python(&resolved);
-        }
-    }
-    for dir in project_root.ancestors() {
-        let workspace = dir.join("uv.lock").is_file()
-            || fs::read_to_string(dir.join("pyproject.toml"))
-                .is_ok_and(|text| text.contains("[tool.uv.workspace]"));
-        if dir == project_root || workspace {
-            if let Ok(found) = resolve_venv_python(&dir.join(".venv")) {
-                return Ok(found);
-            }
-        }
-        if workspace {
-            break;
-        }
-    }
-    for key in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
-        if let Some(path) = env::var_os(key) {
-            if let Ok(found) = resolve_venv_python(Path::new(&path)) {
-                return Ok(found);
+            if let Ok((exe, venv_dir)) = resolve_venv_python(&resolved) {
+                return Some((exe, venv_dir, Some("tool.rewindpy.venv".to_string())));
             }
         }
     }
-    for name in ["python3", "python"] {
-        if let Some(found) = find_on_path(name) {
-            return Ok((found, None));
-        }
-    }
-    bail!(
-        "could not locate a Python interpreter (checked --python, --venv, REWIND_VENV, pyproject.toml, .venv, VIRTUAL_ENV, CONDA_PREFIX, PATH)"
-    )
+    None
 }
 
-fn find_on_path(bin: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
+fn discover_local_venv_in_dir(dir: &Path) -> Option<(PathBuf, Option<PathBuf>, Option<String>)> {
+    for name in [".venv", "venv"] {
+        if let Ok((exe, venv_dir)) = resolve_venv_python(&dir.join(name)) {
+            return Some((exe, venv_dir, Some("venv".to_string())));
+        }
+    }
+
+    let pdm_file = dir.join(".pdm-python");
+    if pdm_file.is_file() {
+        if let Ok(text) = fs::read_to_string(&pdm_file) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let raw = PathBuf::from(trimmed);
+                let resolved = if raw.is_relative() {
+                    dir.join(raw)
+                } else {
+                    raw
+                };
+                if let Ok((exe, venv_dir)) = resolve_venv_python(&resolved) {
+                    return Some((exe, venv_dir, Some("pdm".to_string())));
+                }
+            }
+        }
+    }
+
+    let pixi_envs = dir.join(".pixi").join("envs");
+    if pixi_envs.is_dir() {
+        let default_env = pixi_envs.join("default");
+        if let Ok((exe, venv_dir)) = resolve_venv_python(&default_env) {
+            return Some((exe, venv_dir, Some("pixi".to_string())));
+        }
+        for env_dir in sorted_child_dirs(&pixi_envs) {
+            if env_dir.file_name().and_then(|s| s.to_str()) == Some("default") {
+                continue;
+            }
+            if let Ok((exe, venv_dir)) = resolve_venv_python(&env_dir) {
+                return Some((exe, venv_dir, Some("pixi".to_string())));
+            }
+        }
+    }
+
+    let tox_dir = dir.join(".tox");
+    if tox_dir.is_dir() {
+        let mut tox_envs = sorted_child_dirs(&tox_dir);
+        tox_envs.sort_by_key(|p| {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let priority = if name.starts_with("py3") {
+                0u8
+            } else if name == "py" {
+                1u8
+            } else {
+                2u8
+            };
+            (priority, name)
+        });
+        for env_dir in tox_envs {
+            if let Ok((exe, venv_dir)) = resolve_venv_python(&env_dir) {
+                return Some((exe, venv_dir, Some("tox".to_string())));
+            }
+        }
+    }
+
+    let nox_dir = dir.join(".nox");
+    if nox_dir.is_dir() {
+        for env_dir in sorted_child_dirs(&nox_dir) {
+            if let Ok((exe, venv_dir)) = resolve_venv_python(&env_dir) {
+                return Some((exe, venv_dir, Some("nox".to_string())));
+            }
+        }
+    }
+
+    None
+}
+
+fn sanitize_slug(name: &str, sep: char) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(sep);
+        }
+    }
+    out
+}
+
+fn collect_project_names(package_root: &Path, workspace_root: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut push_name = |s: &str| {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !names.iter().any(|existing| existing == trimmed) {
+            names.push(trimmed.to_string());
+        }
+    };
+
+    for root in [package_root, workspace_root] {
+        let pyproject = root.join("pyproject.toml");
+        if pyproject.is_file() {
+            let parsed = parse_pyproject_toml(&pyproject);
+            if let Some(ref meta) = parsed.project {
+                if let Some(ref name) = meta.name {
+                    push_name(name);
+                }
+            }
+            if let Some(ref tool) = parsed.tool {
+                if let Some(ref poetry) = tool.poetry {
+                    if let Some(ref name) = poetry.name {
+                        push_name(name);
+                    }
+                }
+            }
+        }
+        if let Some(dir_name) = root.file_name().and_then(|s| s.to_str()) {
+            push_name(dir_name);
+        }
+    }
+    names
+}
+
+fn discover_poetry_venv<F>(
+    package_root: &Path,
+    workspace_root: &Path,
+    env_get: &F,
+) -> Option<(PathBuf, Option<PathBuf>, Option<String>)>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let mut cache_dirs = Vec::new();
+    for root in [package_root, workspace_root] {
+        let poetry_toml = root.join("poetry.toml");
+        if poetry_toml.is_file() {
+            if let Ok(text) = fs::read_to_string(&poetry_toml) {
+                if let Ok(cfg) = toml::from_str::<PoetryToml>(&text) {
+                    if let Some(path_str) = cfg.virtualenvs.and_then(|v| v.path) {
+                        let raw = PathBuf::from(path_str.trim());
+                        let resolved = if raw.is_relative() {
+                            root.join(raw)
+                        } else {
+                            raw
+                        };
+                        push_unique(&mut cache_dirs, resolved);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(env_path) = env_get("POETRY_VIRTUALENVS_PATH") {
+        let p = PathBuf::from(&env_path);
+        if p.is_dir() {
+            push_unique(&mut cache_dirs, p);
+        } else {
+            for part in env::split_paths(&env_path) {
+                push_unique(&mut cache_dirs, part);
+            }
+        }
+    }
+
+    if cache_dirs.is_empty() {
+        return None;
+    }
+
+    let names = collect_project_names(package_root, workspace_root);
+    let mut prefixes = Vec::new();
+    for name in &names {
+        for sep in ['-', '_'] {
+            let slug = sanitize_slug(name, sep);
+            let hyphenated = slug.replace('_', "-");
+            for cand in [slug, hyphenated] {
+                if !cand.is_empty() && !prefixes.iter().any(|p| p == &cand) {
+                    prefixes.push(cand);
+                }
+            }
+        }
+    }
+
+    for cache_dir in cache_dirs {
+        if !cache_dir.is_dir() {
+            continue;
+        }
+        let child_dirs = sorted_child_dirs(&cache_dir);
+        for prefix in &prefixes {
+            let dash_prefix = format!("{prefix}-");
+            for entry in &child_dirs {
+                let entry_name = entry
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if entry_name.starts_with(&dash_prefix) {
+                    if let Ok((exe, venv_dir)) = resolve_venv_python(entry) {
+                        return Some((exe, venv_dir, Some("poetry".to_string())));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn discover_hatch_venv<F>(
+    package_root: &Path,
+    workspace_root: &Path,
+    env_get: &F,
+) -> Option<(PathBuf, Option<PathBuf>, Option<String>)>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let mut hatch_bases: Vec<(PathBuf, bool)> = Vec::new();
+    if let Some(p) = env_get("HATCH_ENV_TYPE_VIRTUAL_PATH") {
+        let path = PathBuf::from(p);
+        if !path.as_os_str().is_empty() {
+            hatch_bases.push((path, true));
+        }
+    }
+    if let Some(p) = env_get("HATCH_DATA_DIR_VIRTUAL") {
+        let path = PathBuf::from(p);
+        if !path.as_os_str().is_empty() {
+            hatch_bases.push((path, false));
+        }
+    }
+    if hatch_bases.is_empty() {
+        return None;
+    }
+
+    let mut project_names = collect_project_names(package_root, workspace_root);
+    let extra: Vec<String> = project_names
+        .iter()
+        .map(|n| sanitize_slug(n, '-'))
+        .collect();
+    for slug in extra {
+        if !project_names.iter().any(|existing| existing == &slug) {
+            project_names.push(slug);
+        }
+    }
+
+    for (base, allow_direct_default) in hatch_bases {
+        if !base.is_dir() {
+            continue;
+        }
+        for name in &project_names {
+            let proj_dir = base.join(name);
+            if proj_dir.is_dir() {
+                if let Ok((exe, venv_dir)) = resolve_venv_python(&proj_dir) {
+                    return Some((exe, venv_dir, Some("hatch".to_string())));
+                }
+                if let Ok((exe, venv_dir)) = resolve_venv_python(&proj_dir.join("default")) {
+                    return Some((exe, venv_dir, Some("hatch".to_string())));
+                }
+                for sub in sorted_child_dirs(&proj_dir) {
+                    if let Ok((exe, venv_dir)) = resolve_venv_python(&sub) {
+                        return Some((exe, venv_dir, Some("hatch".to_string())));
+                    }
+                    if let Ok((exe, venv_dir)) = resolve_venv_python(&sub.join("default")) {
+                        return Some((exe, venv_dir, Some("hatch".to_string())));
+                    }
+                    for leaf in sorted_child_dirs(&sub) {
+                        if let Ok((exe, venv_dir)) = resolve_venv_python(&leaf) {
+                            return Some((exe, venv_dir, Some("hatch".to_string())));
+                        }
+                    }
+                }
+            }
+
+            let dash_prefix = format!("{name}-").to_ascii_lowercase();
+            for entry in sorted_child_dirs(&base) {
+                let entry_name = entry
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if entry_name.starts_with(&dash_prefix) {
+                    if let Ok((exe, venv_dir)) = resolve_venv_python(&entry) {
+                        return Some((exe, venv_dir, Some("hatch".to_string())));
+                    }
+                }
+            }
+        }
+        if allow_direct_default {
+            if let Ok((exe, venv_dir)) = resolve_venv_python(&base.join("default")) {
+                return Some((exe, venv_dir, Some("hatch".to_string())));
+            }
+        }
+    }
+    None
+}
+
+fn discover_pipenv_venv<F>(
+    package_root: &Path,
+    workspace_root: &Path,
+    env_get: &F,
+) -> Option<(PathBuf, Option<PathBuf>, Option<String>)>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let workon_raw = env_get("WORKON_HOME")?;
+    let workon_dir = PathBuf::from(workon_raw);
+    if !workon_dir.is_dir() {
+        return None;
+    }
+
+    let mut prefixes = Vec::new();
+    for root in [package_root, workspace_root] {
+        if let Some(dir_name) = root.file_name().and_then(|s| s.to_str()) {
+            let exact = format!("{dir_name}-");
+            if !prefixes.iter().any(|p| p == &exact) {
+                prefixes.push(exact);
+            }
+            let sanitized = format!("{}-", sanitize_slug(dir_name, '-'));
+            if !prefixes.iter().any(|p| p == &sanitized) {
+                prefixes.push(sanitized);
+            }
+        }
+    }
+
+    let child_dirs = sorted_child_dirs(&workon_dir);
+    for prefix in prefixes {
+        let lower_prefix = prefix.to_ascii_lowercase();
+        for entry in &child_dirs {
+            let name = entry.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.starts_with(&prefix) || name.to_ascii_lowercase().starts_with(&lower_prefix) {
+                if let Ok((exe, venv_dir)) = resolve_venv_python(entry) {
+                    return Some((exe, venv_dir, Some("pipenv".to_string())));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_on_path_with_env<F>(bin: &str, env_get: &F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let path_var = env_get("PATH")?;
     for dir in env::split_paths(&path_var) {
         let cand = dir.join(bin);
         if cand.is_file() {
@@ -246,6 +760,401 @@ fn find_on_path(bin: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn discover_python_with_env<F>(
+    cli_python: Option<&Path>,
+    cli_venv: Option<&Path>,
+    package_root: &Path,
+    workspace_root: &Path,
+    tool_cfg: &RewindPyToolConfig,
+    env_get: F,
+) -> Result<(PathBuf, Option<PathBuf>, Option<String>)>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if let Some(p) = cli_python {
+        return Ok((
+            p.to_path_buf(),
+            cli_venv.map(Path::to_path_buf),
+            Some("cli-python".to_string()),
+        ));
+    }
+    if let Some(venv) = cli_venv {
+        let (exe, venv_dir) = resolve_venv_python(venv)?;
+        return Ok((exe, venv_dir, Some("cli-venv".to_string())));
+    }
+    if let Some(env_venv) = env_get("REWIND_VENV") {
+        let trimmed = env_venv.to_string_lossy();
+        if !trimmed.trim().is_empty() {
+            let path = if trimmed.trim() == trimmed.as_ref() {
+                PathBuf::from(&env_venv)
+            } else {
+                PathBuf::from(trimmed.trim())
+            };
+            let (exe, venv_dir) = resolve_venv_python(&path)?;
+            return Ok((exe, venv_dir, Some("REWIND_VENV".to_string())));
+        }
+    }
+
+    if let Some(found) = check_tool_cfg_for_root(package_root, tool_cfg) {
+        return Ok(found);
+    }
+    if workspace_root != package_root {
+        let ws_pyproject = workspace_root.join("pyproject.toml");
+        if ws_pyproject.is_file() {
+            let ws_cfg = load_tool_config(&ws_pyproject);
+            if let Some(found) = check_tool_cfg_for_root(workspace_root, &ws_cfg) {
+                return Ok(found);
+            }
+        }
+    }
+
+    if package_root.ancestors().any(|a| a == workspace_root) {
+        for dir in package_root.ancestors() {
+            if let Some(found) = discover_local_venv_in_dir(dir) {
+                return Ok(found);
+            }
+            if dir == workspace_root {
+                break;
+            }
+        }
+    } else {
+        for dir in [package_root, workspace_root] {
+            if let Some(found) = discover_local_venv_in_dir(dir) {
+                return Ok(found);
+            }
+        }
+    }
+
+    if let Some(found) = discover_poetry_venv(package_root, workspace_root, &env_get) {
+        return Ok(found);
+    }
+    if let Some(found) = discover_hatch_venv(package_root, workspace_root, &env_get) {
+        return Ok(found);
+    }
+    if let Some(found) = discover_pipenv_venv(package_root, workspace_root, &env_get) {
+        return Ok(found);
+    }
+
+    for key in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Some(path) = env_get(key) {
+            if !path.is_empty() {
+                if let Ok((exe, venv_dir)) = resolve_venv_python(Path::new(&path)) {
+                    return Ok((exe, venv_dir, Some(key.to_string())));
+                }
+            }
+        }
+    }
+
+    for name in ["python3", "python"] {
+        if let Some(found) = find_on_path_with_env(name, &env_get) {
+            return Ok((found, None, Some("PATH".to_string())));
+        }
+    }
+
+    bail!(
+        "could not locate a Python interpreter (checked --python, --venv, REWIND_VENV, pyproject.toml, .venv, venv, .pdm-python, .pixi, .tox, .nox, Poetry/Hatch/Pipenv caches, VIRTUAL_ENV, CONDA_PREFIX, PATH)"
+    )
+}
+
+pub fn discover_python_executable_with_workspace(
+    cli_python: Option<&Path>,
+    cli_venv: Option<&Path>,
+    package_root: &Path,
+    workspace_root: &Path,
+    tool_cfg: &RewindPyToolConfig,
+) -> Result<(PathBuf, Option<PathBuf>, Option<String>)> {
+    discover_python_with_env(
+        cli_python,
+        cli_venv,
+        package_root,
+        workspace_root,
+        tool_cfg,
+        |key| env::var_os(key),
+    )
+}
+
+pub fn discover_python_executable(
+    cli_python: Option<&Path>,
+    cli_venv: Option<&Path>,
+    project_root: &Path,
+    tool_cfg: &RewindPyToolConfig,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    let (_, workspace_root) = resolve_monorepo_roots(project_root, None);
+    let (exe, venv_dir, _) = discover_python_executable_with_workspace(
+        cli_python,
+        cli_venv,
+        project_root,
+        &workspace_root,
+        tool_cfg,
+    )?;
+    Ok((exe, venv_dir))
+}
+
+fn push_unique(entries: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !entries.iter().any(|existing| existing == &candidate) {
+        entries.push(candidate);
+    }
+}
+
+fn is_ignored_python_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || name == "__pycache__"
+        || name == "venv"
+        || name == "node_modules"
+        || name == "target"
+        || name == "dist"
+        || name == "build"
+        || name.ends_with(".egg-info")
+}
+
+fn dir_contains_py_or_subpackage(dir: &Path, max_depth: usize) -> bool {
+    if max_depth == 0 {
+        return false;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut subdirs = Vec::new();
+    for entry in read_dir.filter_map(|r| r.ok()) {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if path.is_file() {
+            if name_str.ends_with(".py") {
+                return true;
+            }
+        } else if path.is_dir() && !is_ignored_python_dir(&name_str) {
+            subdirs.push(path);
+        }
+    }
+    subdirs
+        .into_iter()
+        .any(|sub| dir_contains_py_or_subpackage(&sub, max_depth - 1))
+}
+
+fn has_pep420_namespace_package(root: &Path) -> bool {
+    for sub in sorted_child_dirs(root) {
+        let name = sub.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if is_ignored_python_dir(name) {
+            continue;
+        }
+        if !sub.join("__init__.py").is_file() && dir_contains_py_or_subpackage(&sub, 3) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_python_package_or_namespace(root: &Path) -> bool {
+    for sub in sorted_child_dirs(root) {
+        let name = sub.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if is_ignored_python_dir(name) {
+            continue;
+        }
+        if sub.join("__init__.py").is_file() || dir_contains_py_or_subpackage(&sub, 3) {
+            return true;
+        }
+    }
+    false
+}
+
+fn glob_segment_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn glob_path_matches(rel_parts: &[&str], pat_parts: &[&str]) -> bool {
+    if pat_parts.is_empty() {
+        return rel_parts.is_empty();
+    }
+    if pat_parts[0] == "**" {
+        return glob_path_matches(rel_parts, &pat_parts[1..])
+            || (!rel_parts.is_empty() && glob_path_matches(&rel_parts[1..], pat_parts));
+    }
+    if rel_parts.is_empty() {
+        return false;
+    }
+    glob_segment_matches(pat_parts[0], rel_parts[0])
+        && glob_path_matches(&rel_parts[1..], &pat_parts[1..])
+}
+
+fn expand_workspace_glob_step(cur: &Path, segments: &[&str], out: &mut Vec<PathBuf>) {
+    if segments.is_empty() {
+        if cur.is_dir() {
+            push_unique(out, cur.to_path_buf());
+        }
+        return;
+    }
+    let seg = segments[0];
+    let rest = &segments[1..];
+    if seg == "**" {
+        expand_workspace_glob_step(cur, rest, out);
+        for sub in sorted_child_dirs(cur) {
+            let name = sub.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if is_ignored_python_dir(name) {
+                continue;
+            }
+            expand_workspace_glob_step(&sub, segments, out);
+        }
+    } else if seg.contains(['*', '?']) {
+        for sub in sorted_child_dirs(cur) {
+            let name = sub.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if is_ignored_python_dir(name) {
+                continue;
+            }
+            if glob_segment_matches(seg, name) {
+                expand_workspace_glob_step(&sub, rest, out);
+            }
+        }
+    } else {
+        let next = cur.join(seg);
+        if next.is_dir() {
+            expand_workspace_glob_step(&next, rest, out);
+        }
+    }
+}
+
+fn expand_workspace_members(
+    base: &Path,
+    members: &[String],
+    excludes: &[String],
+) -> Vec<PathBuf> {
+    let mut matched = Vec::new();
+    for pattern in members {
+        let segments: Vec<&str> = pattern
+            .split('/')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        expand_workspace_glob_step(base, &segments, &mut matched);
+    }
+
+    if excludes.is_empty() {
+        return matched;
+    }
+
+    let exclude_patterns: Vec<Vec<&str>> = excludes
+        .iter()
+        .map(|p| {
+            p.split('/')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != ".")
+                .collect()
+        })
+        .collect();
+
+    matched
+        .into_iter()
+        .filter(|dir| {
+            let Ok(rel) = dir.strip_prefix(base) else {
+                return true;
+            };
+            let rel_parts: Vec<String> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            let rel_refs: Vec<&str> = rel_parts.iter().map(String::as_str).collect();
+            !exclude_patterns
+                .iter()
+                .any(|pat| glob_path_matches(&rel_refs, pat))
+        })
+        .collect()
+}
+
+/// Derive `PYTHONPATH` entries for single-package, `src/`, PEP 420 namespace, and uv/setuptools monorepo layouts.
+pub fn derive_pythonpath_entries(package_root: &Path, workspace_root: &Path) -> Vec<PathBuf> {
+    let mut entries = Vec::new();
+    push_unique(&mut entries, package_root.to_path_buf());
+
+    let pkg_src = package_root.join("src");
+    if pkg_src.is_dir() {
+        push_unique(&mut entries, pkg_src.clone());
+    }
+
+    if workspace_root != package_root {
+        push_unique(&mut entries, workspace_root.to_path_buf());
+        let ws_src = workspace_root.join("src");
+        if ws_src.is_dir() {
+            push_unique(&mut entries, ws_src);
+        }
+    }
+
+    let mut pyproject_roots = vec![workspace_root];
+    if package_root != workspace_root {
+        pyproject_roots.push(package_root);
+    }
+
+    for root in pyproject_roots {
+        let pyproject = root.join("pyproject.toml");
+        if !pyproject.is_file() {
+            continue;
+        }
+        let parsed = parse_pyproject_toml(&pyproject);
+        let Some(tool) = parsed.tool else {
+            continue;
+        };
+
+        if let Some(where_dirs) = tool
+            .setuptools
+            .and_then(|s| s.packages)
+            .and_then(|p| p.find)
+            .and_then(|f| f.where_dirs)
+        {
+            for rel in where_dirs.into_vec() {
+                let cand = root.join(rel.trim());
+                if cand.is_dir() {
+                    push_unique(&mut entries, cand);
+                }
+            }
+        }
+
+        if let Some(ws) = tool.uv.and_then(|u| u.workspace) {
+            let members = ws.members.unwrap_or_default();
+            let excludes = ws.exclude.unwrap_or_default();
+            for member_dir in expand_workspace_members(root, &members, &excludes) {
+                let member_src = member_dir.join("src");
+                if member_src.is_dir() {
+                    push_unique(&mut entries, member_src);
+                } else if has_python_package_or_namespace(&member_dir) {
+                    push_unique(&mut entries, member_dir);
+                }
+            }
+        }
+    }
+
+    for ns_candidate_root in [package_root.to_path_buf(), pkg_src] {
+        if ns_candidate_root.is_dir() && has_pep420_namespace_package(&ns_candidate_root) {
+            push_unique(&mut entries, ns_candidate_root);
+        }
+    }
+
+    entries
 }
 
 pub fn query_python_version_and_rewindpy(python_exe: &Path) -> Result<(String, bool)> {
@@ -271,56 +1180,78 @@ pub fn query_python_version_and_rewindpy(python_exe: &Path) -> Result<(String, b
     Ok((version, has_rewindpy))
 }
 
+fn merge_tool_config(pkg: RewindPyToolConfig, ws: RewindPyToolConfig) -> RewindPyToolConfig {
+    RewindPyToolConfig {
+        python: pkg.python,
+        venv: pkg.venv,
+        runner: pkg.runner.or(ws.runner),
+        preempt_on: pkg.preempt_on.or(ws.preempt_on),
+        target: pkg.target.or(ws.target),
+    }
+}
+
 pub fn discover_project(
     cli_python: Option<&Path>,
     cli_venv: Option<&Path>,
     target_hint: Option<&str>,
 ) -> Result<DiscoveredPyProject> {
     let cwd = env::current_dir().context("failed to determine current working directory")?;
-    let project_root = find_project_root(&cwd, target_hint);
-    let pyproject = project_root.join("pyproject.toml");
-    let tool_config = if pyproject.is_file() {
-        load_tool_config(&pyproject)
+    let (package_root, workspace_root) = resolve_monorepo_roots(&cwd, target_hint);
+    let pkg_pyproject = package_root.join("pyproject.toml");
+    let pkg_cfg = if pkg_pyproject.is_file() {
+        load_tool_config(&pkg_pyproject)
     } else {
         RewindPyToolConfig::default()
     };
+    let tool_config = if workspace_root != package_root {
+        let ws_pyproject = workspace_root.join("pyproject.toml");
+        if ws_pyproject.is_file() {
+            merge_tool_config(pkg_cfg, load_tool_config(&ws_pyproject))
+        } else {
+            pkg_cfg
+        }
+    } else {
+        pkg_cfg
+    };
 
-    let (python_exe, venv_dir) =
-        discover_python_executable(cli_python, cli_venv, &project_root, &tool_config)?;
+    let (python_exe, venv_dir, venv_source) = discover_python_executable_with_workspace(
+        cli_python,
+        cli_venv,
+        &package_root,
+        &workspace_root,
+        &tool_config,
+    )?;
     let (python_version, has_rewindpy) = query_python_version_and_rewindpy(&python_exe)?;
 
-    let mut pythonpath_entries = vec![project_root.clone()];
-    if project_root.join("src").is_dir() {
-        pythonpath_entries.push(project_root.join("src"));
-    }
+    let mut pythonpath_entries = derive_pythonpath_entries(&package_root, &workspace_root);
     if !has_rewindpy {
-        if let Some(repo_py_src) = find_repo_python_src(&project_root) {
-            pythonpath_entries.push(repo_py_src);
+        if let Some(repo_py_src) = find_repo_python_src(&package_root) {
+            push_unique(&mut pythonpath_entries, repo_py_src);
         }
     }
 
     Ok(DiscoveredPyProject {
-        project_root,
+        project_root: package_root.clone(),
+        package_root,
+        workspace_root,
         tool_config,
         python_exe,
         venv_dir,
+        venv_source,
         has_rewindpy,
         python_version,
         pythonpath_entries,
     })
 }
 
-fn file_part(target: &str) -> &str {
-    let mut depth = 0usize;
-    for (i, ch) in target.char_indices() {
-        match ch {
-            '[' => depth += 1,
-            ']' => depth = depth.saturating_sub(1),
-            ':' if depth == 0 && target[i..].starts_with("::") => return &target[..i],
-            _ => {}
-        }
+fn classify_module_name(module: &str) -> String {
+    if module == "pytest" || module.starts_with("pytest.") {
+        "pytest".to_string()
+    } else if module == "unittest" || module.starts_with("unittest.") {
+        "unittest".to_string()
+    } else {
+        "script".to_string()
     }
-    target
 }
 
 pub fn classify_target_kind(
@@ -342,9 +1273,34 @@ pub fn classify_target_kind(
         }
     }
 
-    let path_part = file_part(target);
+    let trimmed = target.trim();
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+
+    if tokens.len() >= 2
+        && Path::new(tokens[0]).file_name().and_then(|s| s.to_str()) == Some("manage.py")
+        && tokens[1] == "test"
+    {
+        return "unittest".to_string();
+    }
+
+    if let Some(first) = tokens.first().copied() {
+        if first == "-m" {
+            return tokens
+                .get(1)
+                .map(|m| classify_module_name(m))
+                .unwrap_or_else(|| "script".to_string());
+        }
+        if let Some(module) = first.strip_prefix("-m") {
+            if !module.is_empty() {
+                return classify_module_name(module);
+            }
+        }
+    }
+
+    let parts = split_nodeid_outside_brackets(target);
+    let path_part = parts.first().copied().unwrap_or(target);
     let candidate = project_root.join(path_part);
-    if candidate.is_dir() || path_part != target {
+    if candidate.is_dir() || parts.len() > 1 {
         return "pytest".into();
     }
     if target.contains('.')
@@ -397,7 +1353,23 @@ pub fn classify_target_kind(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::fs;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("rewindpy-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_dummy_python(venv_dir: &Path) -> PathBuf {
+        let bin = venv_dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let py = bin.join("python");
+        fs::write(&py, "#!/bin/sh\n").unwrap();
+        py
+    }
 
     #[test]
     fn classify_files_and_workspace() {
@@ -497,5 +1469,240 @@ mod tests {
             err.to_string().contains("virtualenv path does not exist"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn split_nodeid_outside_brackets_handles_nested_and_colons() {
+        assert_eq!(
+            split_nodeid_outside_brackets("tests/test_a.py::TestCls::test_x[a::b]"),
+            vec!["tests/test_a.py", "TestCls", "test_x[a::b]"]
+        );
+        assert_eq!(
+            split_nodeid_outside_brackets("tests/test_a.py::test_x[foo[1::2]::bar]"),
+            vec!["tests/test_a.py", "test_x[foo[1::2]::bar]"]
+        );
+        assert_eq!(
+            split_nodeid_outside_brackets("tests/test_a.py"),
+            vec!["tests/test_a.py"]
+        );
+        assert_eq!(
+            file_part("tests/test_a.py::test_x[a::b]"),
+            "tests/test_a.py"
+        );
+    }
+
+    #[test]
+    fn monorepo_roots_and_pythonpath_with_src_members_and_pep420() {
+        let outer = make_temp_dir("monorepo-roots");
+        fs::create_dir_all(outer.join(".git")).unwrap();
+
+        let ws = outer.join("py-ws");
+        let pkg_a = ws.join("packages/pkg_a");
+        let ns_pkg = ws.join("packages/ns_pkg");
+        let empty_pkg = ws.join("packages/empty_pkg");
+        let ignored_pkg = ws.join("packages/ignored");
+
+        fs::create_dir_all(pkg_a.join("src/pkg_a")).unwrap();
+        fs::create_dir_all(pkg_a.join("tests")).unwrap();
+        fs::create_dir_all(ns_pkg.join("acme/sub")).unwrap();
+        fs::create_dir_all(&empty_pkg).unwrap();
+        fs::create_dir_all(ignored_pkg.join("src")).unwrap();
+        fs::create_dir_all(ws.join("extra_src")).unwrap();
+
+        fs::write(ws.join("uv.lock"), "").unwrap();
+        fs::write(
+            ws.join("pyproject.toml"),
+            r#"
+[tool.uv.workspace]
+members = ["packages/*"]
+exclude = ["packages/ignored"]
+
+[tool.setuptools.packages.find]
+where = ["extra_src"]
+"#,
+        )
+        .unwrap();
+        fs::write(pkg_a.join("pyproject.toml"), "[project]\nname = \"pkg-a\"\n").unwrap();
+        fs::write(pkg_a.join("src/pkg_a/__init__.py"), "").unwrap();
+        fs::write(pkg_a.join("tests/test_a.py"), "def test_x(): pass\n").unwrap();
+        fs::write(ns_pkg.join("pyproject.toml"), "").unwrap();
+        fs::write(ns_pkg.join("acme/sub/mod.py"), "VALUE = 1\n").unwrap();
+        fs::write(empty_pkg.join("pyproject.toml"), "").unwrap();
+        fs::write(empty_pkg.join("README.md"), "docs only\n").unwrap();
+        fs::write(ignored_pkg.join("pyproject.toml"), "").unwrap();
+
+        let (resolved_pkg, resolved_ws) =
+            resolve_monorepo_roots(&ws, Some("packages/pkg_a/tests/test_a.py::test_x[a::b]"));
+        assert_eq!(resolved_pkg, pkg_a);
+        assert_eq!(resolved_ws, ws);
+
+        let entries = derive_pythonpath_entries(&resolved_pkg, &resolved_ws);
+        assert_eq!(entries[0], pkg_a);
+        assert_eq!(entries[1], pkg_a.join("src"));
+        assert!(entries.contains(&ws));
+        assert!(entries.contains(&ws.join("extra_src")));
+        assert!(entries.contains(&ns_pkg));
+        assert!(!entries.contains(&empty_pkg));
+        assert!(!entries.contains(&ignored_pkg.join("src")));
+
+        // Verify unique ordering (no duplicates)
+        let mut unique = entries.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), entries.len());
+
+        // When no explicit workspace marker exists, `.git` acts as workspace root
+        let git_only = outer.join("git-only-pkg");
+        fs::create_dir_all(&git_only).unwrap();
+        fs::write(git_only.join("pyproject.toml"), "").unwrap();
+        let (p2, w2) = resolve_monorepo_roots(&git_only, None);
+        assert_eq!(p2, git_only);
+        assert_eq!(w2, outer);
+
+        let _ = fs::remove_dir_all(&outer);
+    }
+
+    #[test]
+    fn multi_tool_venv_discovery_pixi_pdm_tox_nox_and_external_caches() {
+        let base = make_temp_dir("multi-venv");
+        let empty_env = |_k: &str| -> Option<OsString> { None };
+        let cfg = RewindPyToolConfig::default();
+
+        // 1. Pixi (.pixi/envs/default)
+        let pixi_proj = base.join("pixi-proj");
+        fs::create_dir_all(&pixi_proj).unwrap();
+        let pixi_py = write_dummy_python(&pixi_proj.join(".pixi/envs/default"));
+        let (exe, venv, src) =
+            discover_python_with_env(None, None, &pixi_proj, &pixi_proj, &cfg, empty_env)
+                .unwrap();
+        assert_eq!(exe, pixi_py);
+        assert_eq!(venv, Some(pixi_proj.join(".pixi/envs/default")));
+        assert_eq!(src.as_deref(), Some("pixi"));
+
+        // 2. PDM (.pdm-python)
+        let pdm_proj = base.join("pdm-proj");
+        fs::create_dir_all(&pdm_proj).unwrap();
+        let pdm_py = write_dummy_python(&pdm_proj.join(".pdm/venv"));
+        fs::write(pdm_proj.join(".pdm-python"), format!("{}\n", pdm_py.display())).unwrap();
+        let (exe, venv, src) =
+            discover_python_with_env(None, None, &pdm_proj, &pdm_proj, &cfg, empty_env)
+                .unwrap();
+        assert_eq!(exe, pdm_py);
+        assert_eq!(venv, Some(pdm_proj.join(".pdm/venv")));
+        assert_eq!(src.as_deref(), Some("pdm"));
+
+        // 3. Tox (.tox/py312 preferred over .tox/lint)
+        let tox_proj = base.join("tox-proj");
+        fs::create_dir_all(&tox_proj).unwrap();
+        let _lint_py = write_dummy_python(&tox_proj.join(".tox/lint"));
+        let py312_py = write_dummy_python(&tox_proj.join(".tox/py312"));
+        let (exe, venv, src) =
+            discover_python_with_env(None, None, &tox_proj, &tox_proj, &cfg, empty_env)
+                .unwrap();
+        assert_eq!(exe, py312_py);
+        assert_eq!(venv, Some(tox_proj.join(".tox/py312")));
+        assert_eq!(src.as_deref(), Some("tox"));
+
+        // 4. Nox (.nox/tests)
+        let nox_proj = base.join("nox-proj");
+        fs::create_dir_all(&nox_proj).unwrap();
+        let nox_py = write_dummy_python(&nox_proj.join(".nox/tests"));
+        let (exe, venv, src) =
+            discover_python_with_env(None, None, &nox_proj, &nox_proj, &cfg, empty_env)
+                .unwrap();
+        assert_eq!(exe, nox_py);
+        assert_eq!(venv, Some(nox_proj.join(".nox/tests")));
+        assert_eq!(src.as_deref(), Some("nox"));
+
+        // 5. Poetry external cache (POETRY_VIRTUALENVS_PATH)
+        let poetry_proj = base.join("my_poetry_app");
+        fs::create_dir_all(&poetry_proj).unwrap();
+        let poetry_cache = base.join("poetry-cache");
+        let poetry_venv = poetry_cache.join("my_poetry_app-AbCd1234-py3.12");
+        let poetry_py = write_dummy_python(&poetry_venv);
+        let mut poetry_env = HashMap::new();
+        poetry_env.insert(
+            "POETRY_VIRTUALENVS_PATH",
+            poetry_cache.as_os_str().to_os_string(),
+        );
+        let (exe, venv, src) = discover_python_with_env(
+            None,
+            None,
+            &poetry_proj,
+            &poetry_proj,
+            &cfg,
+            |k| poetry_env.get(&k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(exe, poetry_py);
+        assert_eq!(venv, Some(poetry_venv));
+        assert_eq!(src.as_deref(), Some("poetry"));
+
+        // 6. Hatch external cache (HATCH_DATA_DIR_VIRTUAL)
+        let hatch_proj = base.join("hatch-app");
+        fs::create_dir_all(&hatch_proj).unwrap();
+        let hatch_cache = base.join("hatch-cache");
+        let hatch_venv = hatch_cache.join("hatch-app/default");
+        let hatch_py = write_dummy_python(&hatch_venv);
+        let mut hatch_env = HashMap::new();
+        hatch_env.insert(
+            "HATCH_DATA_DIR_VIRTUAL",
+            hatch_cache.as_os_str().to_os_string(),
+        );
+        let (exe, venv, src) = discover_python_with_env(
+            None,
+            None,
+            &hatch_proj,
+            &hatch_proj,
+            &cfg,
+            |k| hatch_env.get(&k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(exe, hatch_py);
+        assert_eq!(venv, Some(hatch_venv));
+        assert_eq!(src.as_deref(), Some("hatch"));
+
+        // 7. Pipenv external cache (WORKON_HOME)
+        let pipenv_proj = base.join("pipenv-app");
+        fs::create_dir_all(&pipenv_proj).unwrap();
+        let workon_home = base.join("workon-home");
+        let pipenv_venv = workon_home.join("pipenv-app-xYz99");
+        let pipenv_py = write_dummy_python(&pipenv_venv);
+        let mut pipenv_env = HashMap::new();
+        pipenv_env.insert("WORKON_HOME", workon_home.as_os_str().to_os_string());
+        let (exe, venv, src) = discover_python_with_env(
+            None,
+            None,
+            &pipenv_proj,
+            &pipenv_proj,
+            &cfg,
+            |k| pipenv_env.get(&k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(exe, pipenv_py);
+        assert_eq!(venv, Some(pipenv_venv));
+        assert_eq!(src.as_deref(), Some("pipenv"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn classify_manage_py_and_dash_m_targets() {
+        let root = make_temp_dir("classify-cli");
+        let cfg = RewindPyToolConfig::default();
+        let kind = |target| classify_target_kind(RunnerMode::Auto, &cfg, &root, target);
+
+        assert_eq!(kind("manage.py test"), "unittest");
+        assert_eq!(kind("manage.py test app.tests"), "unittest");
+        assert_eq!(kind("./manage.py test app.tests.TestApi"), "unittest");
+        assert_eq!(kind("services/web/manage.py test"), "unittest");
+        assert_eq!(kind("manage.py runserver"), "script");
+
+        assert_eq!(kind("-m pytest tests/test_a.py"), "pytest");
+        assert_eq!(kind("-m unittest discover -s tests"), "unittest");
+        assert_eq!(kind("-m app.run --port 8000"), "script");
+        assert_eq!(kind("tests/test_a.py::TestCls::test_x[a::b]"), "pytest");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

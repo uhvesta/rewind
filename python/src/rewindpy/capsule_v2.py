@@ -1,0 +1,1052 @@
+"""Binary codec and bounded always-on recorder for rewind-capsule/v2.
+
+PYTEST_DONT_REWRITE
+"""
+
+from __future__ import annotations
+
+import collections
+from dataclasses import dataclass, field
+from enum import IntEnum
+import hashlib
+import locale as _locale
+from pathlib import Path
+import struct
+import sys
+import traceback
+from typing import Iterable
+
+from . import _orig
+
+CAPSULE_V2_MAGIC: bytes = b"RWCAP002"
+CAPSULE_V2_VERSION: int = 2
+CAPSULE_V2_SCHEMA_VERSION: str = "rewind-capsule/v2"
+
+SLAB_COUNT: int = 5
+HEADER_LEN: int = 16
+FOOTER_LEN: int = 32
+
+_MASK32: int = 0xFFFF_FFFF
+_MASK64: int = 0xFFFF_FFFF_FFFF_FFFF
+
+_HEADER_STRUCT = struct.Struct("<II")
+_SLAB_HDR_STRUCT = struct.Struct("<BI")
+_U32_STRUCT = struct.Struct("<I")
+_U64_STRUCT = struct.Struct("<Q")
+_I64_STRUCT = struct.Struct("<q")
+_SYNC_ENTRY_STRUCT = struct.Struct("<QQBQI")
+_CLOCK_RNG_ENTRY_STRUCT = struct.Struct("<QQBIQq")
+_WIRE_FRAME_HDR_STRUCT = struct.Struct("<QBBQ")
+
+
+class SyncOpKind(IntEnum):
+    LOCK = 1
+    UNLOCK = 2
+    PARK = 3
+    UNPARK = 4
+    VOLATILE_READ = 5
+    VOLATILE_WRITE = 6
+    ATOMIC_RMW = 7
+    TASK_SUBMIT = 8
+    TASK_RUN = 9
+    AWAIT = 10
+
+
+class ClockRngKind(IntEnum):
+    SYSTEM_CLOCK = 1
+    NANO_TIME = 2
+    UNSEEDED_RNG = 3
+    SECURE_RANDOM = 4
+    UUID = 5
+    HASH_SALT = 6
+
+
+class WireProtocol(IntEnum):
+    TCP = 1
+    HTTP = 2
+    GRPC = 3
+    JDBC = 4
+    DB_API2 = 5
+
+
+class WireDirection(IntEnum):
+    INBOUND = 1
+    OUTBOUND = 2
+
+
+@dataclass
+class SyncRingEntry:
+    thread_id: int = 0
+    lamport_clock: int = 0
+    op_kind: SyncOpKind = SyncOpKind.LOCK
+    resource_id: int = 0
+    site_id: int = 0
+
+
+@dataclass
+class EntropyHeader:
+    master_entropy_seed: int = 0
+    salt32l: int | None = None
+    python_hash_seed: int | None = None
+    virtual_clock_epoch_ns: int = 0
+    timezone: str = "UTC"
+    locale: str = "C"
+
+
+@dataclass
+class ClockRngEntry:
+    seq: int = 0
+    thread_id: int = 0
+    kind: ClockRngKind = ClockRngKind.SYSTEM_CLOCK
+    site_id: int = 0
+    value_u64: int = 0
+    value_i64: int = 0
+
+
+@dataclass
+class WireFrame:
+    conn_id: int = 0
+    protocol: WireProtocol = WireProtocol.TCP
+    direction: WireDirection = WireDirection.INBOUND
+    seq: int = 0
+    payload_bytes: bytes = b""
+
+
+@dataclass
+class EnvFileTable:
+    env_vars: dict[str, str] = field(default_factory=dict)
+    sys_props: dict[str, str] = field(default_factory=dict)
+    workspace_files_read: list[str] = field(default_factory=list)
+    worker_prefix_tests: list[str] = field(default_factory=list)
+
+    def deduplicate_files(self) -> None:
+        """Sort and deduplicate workspace_files_read while preserving worker_prefix_tests order."""
+        self.workspace_files_read = sorted(set(self.workspace_files_read))
+
+
+@dataclass
+class SampledThread:
+    thread_id: int = 0
+    name: str = ""
+    state: str = ""
+    stack_frames: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FailureAnchor:
+    target_id: str = ""
+    exception_class: str = ""
+    message: str = ""
+    stack_frames: list[str] = field(default_factory=list)
+    frozen_before_teardown: bool = False
+    sampled_threads: list[SampledThread] = field(default_factory=list)
+
+
+def _write_u32(buf: bytearray, length: int) -> None:
+    if length < 0 or length > _MASK32:
+        raise ValueError(f"capsule-v2 u32 length out of range: {length}")
+    buf.extend(_U32_STRUCT.pack(length))
+
+
+def _write_bytes(buf: bytearray, raw: bytes) -> None:
+    _write_u32(buf, len(raw))
+    buf.extend(raw)
+
+
+def _write_str(buf: bytearray, s: str) -> None:
+    _write_bytes(buf, s.encode("utf-8"))
+
+
+def _write_str_slice(buf: bytearray, items: Iterable[str]) -> None:
+    seq = list(items)
+    _write_u32(buf, len(seq))
+    for item in seq:
+        _write_str(buf, item)
+
+
+def _write_btree_map(buf: bytearray, mapping: dict[str, str]) -> None:
+    _write_u32(buf, len(mapping))
+    for k, v in sorted(mapping.items(), key=lambda kv: kv[0].encode("utf-8")):
+        _write_str(buf, k)
+        _write_str(buf, v)
+
+
+def _write_slab(out: bytearray, tag: int, payload: bytes | bytearray) -> None:
+    out.extend(_SLAB_HDR_STRUCT.pack(tag, len(payload)))
+    out.extend(payload)
+
+
+class _BinaryReader:
+    """Bounds-checked little-endian cursor for capsule-v2 binary payloads."""
+
+    __slots__ = ("_buf", "_pos")
+
+    def __init__(self, buf: bytes | memoryview) -> None:
+        self._buf = memoryview(buf)
+        self._pos = 0
+
+    def remaining(self) -> int:
+        return max(0, len(self._buf) - self._pos)
+
+    def check_count(self, count: int, min_elem_bytes: int, label: str) -> None:
+        if count < 0:
+            raise ValueError(f"{label} negative count: {count}")
+        if count * min_elem_bytes > self.remaining():
+            raise ValueError(
+                f"{label} count {count} exceeds remaining bytes ({self.remaining()})"
+            )
+
+    def read_bytes(self, length: int) -> bytes:
+        if length < 0 or length > self.remaining():
+            raise ValueError(
+                f"unexpected EOF: needed {length} bytes, remaining {self.remaining()}"
+            )
+        end = self._pos + length
+        chunk = bytes(self._buf[self._pos:end])
+        self._pos = end
+        return chunk
+
+    def read_view(self, length: int) -> memoryview:
+        if length < 0 or length > self.remaining():
+            raise ValueError(
+                f"unexpected EOF: needed {length} bytes, remaining {self.remaining()}"
+            )
+        end = self._pos + length
+        view = self._buf[self._pos:end]
+        self._pos = end
+        return view
+
+    def read_u8(self) -> int:
+        if 1 > self.remaining():
+            raise ValueError(
+                f"unexpected EOF: needed 1 bytes, remaining {self.remaining()}"
+            )
+        val = int(self._buf[self._pos])
+        self._pos += 1
+        return val
+
+    def read_bool(self) -> bool:
+        val = self.read_u8()
+        if val == 0:
+            return False
+        if val == 1:
+            return True
+        raise ValueError(f"invalid bool byte: {val}")
+
+    def read_u32(self) -> int:
+        return int(_U32_STRUCT.unpack(self.read_view(4))[0])
+
+    def read_u64(self) -> int:
+        return int(_U64_STRUCT.unpack(self.read_view(8))[0])
+
+    def read_i64(self) -> int:
+        return int(_I64_STRUCT.unpack(self.read_view(8))[0])
+
+    def read_len_bytes(self) -> bytes:
+        length = self.read_u32()
+        return self.read_bytes(length)
+
+    def read_string(self) -> str:
+        raw = self.read_len_bytes()
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("invalid UTF-8 string in capsule-v2") from exc
+
+    def read_string_list(self, label: str) -> list[str]:
+        count = self.read_u32()
+        self.check_count(count, 4, label)
+        return [self.read_string() for _ in range(count)]
+
+    def read_btree_map(self, label: str) -> dict[str, str]:
+        count = self.read_u32()
+        self.check_count(count, 8, label)
+        out: dict[str, str] = {}
+        for _ in range(count):
+            k = self.read_string()
+            v = self.read_string()
+            out[k] = v
+        return out
+
+    def finish(self, label: str = "payload") -> None:
+        if self._pos != len(self._buf):
+            trailing = len(self._buf) - self._pos
+            raise ValueError(f"{label}: trailing {trailing} unparsed bytes")
+
+
+def _parse_enum(enum_cls: type[IntEnum], value: int) -> IntEnum:
+    try:
+        return enum_cls(value)
+    except ValueError as exc:
+        raise ValueError(f"invalid {enum_cls.__name__} discriminant: {value}") from exc
+
+
+def _decode_slab1(sr: _BinaryReader) -> list[SyncRingEntry]:
+    count = sr.read_u32()
+    sr.check_count(count, _SYNC_ENTRY_STRUCT.size, "sync_ring")
+    entries: list[SyncRingEntry] = []
+    for _ in range(count):
+        thread_id, lamport_clock, op_byte, resource_id, site_id = _SYNC_ENTRY_STRUCT.unpack(
+            sr.read_view(_SYNC_ENTRY_STRUCT.size)
+        )
+        op_kind = _parse_enum(SyncOpKind, op_byte)
+        assert isinstance(op_kind, SyncOpKind)
+        entries.append(
+            SyncRingEntry(
+                thread_id=thread_id,
+                lamport_clock=lamport_clock,
+                op_kind=op_kind,
+                resource_id=resource_id,
+                site_id=site_id,
+            )
+        )
+    return entries
+
+
+def _decode_slab2(sr: _BinaryReader) -> tuple[EntropyHeader, list[ClockRngEntry]]:
+    master_entropy_seed = sr.read_u64()
+
+    salt_tag = sr.read_u8()
+    if salt_tag == 0:
+        salt32l: int | None = None
+    elif salt_tag == 1:
+        salt32l = sr.read_i64()
+    else:
+        raise ValueError(f"invalid optional tag for salt32l: {salt_tag}")
+
+    hash_seed_tag = sr.read_u8()
+    if hash_seed_tag == 0:
+        python_hash_seed: int | None = None
+    elif hash_seed_tag == 1:
+        python_hash_seed = sr.read_u32()
+    else:
+        raise ValueError(f"invalid optional tag for python_hash_seed: {hash_seed_tag}")
+
+    virtual_clock_epoch_ns = sr.read_i64()
+    timezone = sr.read_string()
+    locale = sr.read_string()
+    entropy_header = EntropyHeader(
+        master_entropy_seed=master_entropy_seed,
+        salt32l=salt32l,
+        python_hash_seed=python_hash_seed,
+        virtual_clock_epoch_ns=virtual_clock_epoch_ns,
+        timezone=timezone,
+        locale=locale,
+    )
+
+    count = sr.read_u32()
+    sr.check_count(count, _CLOCK_RNG_ENTRY_STRUCT.size, "clock_rng_entries")
+    entries: list[ClockRngEntry] = []
+    for _ in range(count):
+        seq, thread_id, kind_byte, site_id, value_u64, value_i64 = (
+            _CLOCK_RNG_ENTRY_STRUCT.unpack(sr.read_view(_CLOCK_RNG_ENTRY_STRUCT.size))
+        )
+        kind = _parse_enum(ClockRngKind, kind_byte)
+        assert isinstance(kind, ClockRngKind)
+        entries.append(
+            ClockRngEntry(
+                seq=seq,
+                thread_id=thread_id,
+                kind=kind,
+                site_id=site_id,
+                value_u64=value_u64,
+                value_i64=value_i64,
+            )
+        )
+    return entropy_header, entries
+
+
+def _decode_slab3(sr: _BinaryReader) -> list[WireFrame]:
+    count = sr.read_u32()
+    sr.check_count(count, _WIRE_FRAME_HDR_STRUCT.size + 4, "wire_frames")
+    frames: list[WireFrame] = []
+    for _ in range(count):
+        conn_id, proto_byte, dir_byte, seq = _WIRE_FRAME_HDR_STRUCT.unpack(
+            sr.read_view(_WIRE_FRAME_HDR_STRUCT.size)
+        )
+        protocol = _parse_enum(WireProtocol, proto_byte)
+        direction = _parse_enum(WireDirection, dir_byte)
+        assert isinstance(protocol, WireProtocol)
+        assert isinstance(direction, WireDirection)
+        payload_bytes = sr.read_len_bytes()
+        frames.append(
+            WireFrame(
+                conn_id=conn_id,
+                protocol=protocol,
+                direction=direction,
+                seq=seq,
+                payload_bytes=payload_bytes,
+            )
+        )
+    return frames
+
+
+def _decode_slab4(sr: _BinaryReader) -> EnvFileTable:
+    env_vars = sr.read_btree_map("env_vars")
+    sys_props = sr.read_btree_map("sys_props")
+    workspace_files_read = sr.read_string_list("workspace_files_read")
+    worker_prefix_tests = sr.read_string_list("worker_prefix_tests")
+    return EnvFileTable(
+        env_vars=env_vars,
+        sys_props=sys_props,
+        workspace_files_read=workspace_files_read,
+        worker_prefix_tests=worker_prefix_tests,
+    )
+
+
+def _decode_slab5(sr: _BinaryReader) -> FailureAnchor:
+    target_id = sr.read_string()
+    exception_class = sr.read_string()
+    message = sr.read_string()
+    stack_frames = sr.read_string_list("stack_frames")
+    frozen_before_teardown = sr.read_bool()
+    thread_count = sr.read_u32()
+    sr.check_count(thread_count, 20, "sampled_threads")
+    sampled_threads: list[SampledThread] = []
+    for _ in range(thread_count):
+        thread_id = sr.read_u64()
+        name = sr.read_string()
+        state = sr.read_string()
+        thread_frames = sr.read_string_list("sampled_thread.stack_frames")
+        sampled_threads.append(
+            SampledThread(
+                thread_id=thread_id,
+                name=name,
+                state=state,
+                stack_frames=thread_frames,
+            )
+        )
+    return FailureAnchor(
+        target_id=target_id,
+        exception_class=exception_class,
+        message=message,
+        stack_frames=stack_frames,
+        frozen_before_teardown=frozen_before_teardown,
+        sampled_threads=sampled_threads,
+    )
+
+
+@dataclass
+class CapsuleV2:
+    sync_ring: list[SyncRingEntry] = field(default_factory=list)
+    entropy_header: EntropyHeader = field(default_factory=EntropyHeader)
+    clock_rng_entries: list[ClockRngEntry] = field(default_factory=list)
+    wire_frames: list[WireFrame] = field(default_factory=list)
+    env_file_table: EnvFileTable = field(default_factory=EnvFileTable)
+    failure_anchor: FailureAnchor = field(default_factory=FailureAnchor)
+
+    def encode_binary(self) -> bytes:
+        out = bytearray()
+        out.extend(CAPSULE_V2_MAGIC)
+        out.extend(_HEADER_STRUCT.pack(CAPSULE_V2_VERSION, SLAB_COUNT))
+
+        # Slab 1: SyncRing
+        s1 = bytearray()
+        _write_u32(s1, len(self.sync_ring))
+        for entry in self.sync_ring:
+            s1.extend(
+                _SYNC_ENTRY_STRUCT.pack(
+                    entry.thread_id & _MASK64,
+                    entry.lamport_clock & _MASK64,
+                    int(SyncOpKind(entry.op_kind)),
+                    entry.resource_id & _MASK64,
+                    entry.site_id & _MASK32,
+                )
+            )
+        _write_slab(out, 1, s1)
+
+        # Slab 2: EntropyHeader + ClockRngEntry
+        s2 = bytearray()
+        eh = self.entropy_header
+        s2.extend(_U64_STRUCT.pack(eh.master_entropy_seed & _MASK64))
+        if eh.salt32l is None:
+            s2.append(0)
+        else:
+            s2.append(1)
+            s2.extend(_I64_STRUCT.pack(int(eh.salt32l)))
+        if eh.python_hash_seed is None:
+            s2.append(0)
+        else:
+            s2.append(1)
+            s2.extend(_U32_STRUCT.pack(int(eh.python_hash_seed) & _MASK32))
+        s2.extend(_I64_STRUCT.pack(int(eh.virtual_clock_epoch_ns)))
+        _write_str(s2, eh.timezone)
+        _write_str(s2, eh.locale)
+        _write_u32(s2, len(self.clock_rng_entries))
+        for c_entry in self.clock_rng_entries:
+            s2.extend(
+                _CLOCK_RNG_ENTRY_STRUCT.pack(
+                    c_entry.seq & _MASK64,
+                    c_entry.thread_id & _MASK64,
+                    int(ClockRngKind(c_entry.kind)),
+                    c_entry.site_id & _MASK32,
+                    c_entry.value_u64 & _MASK64,
+                    int(c_entry.value_i64),
+                )
+            )
+        _write_slab(out, 2, s2)
+
+        # Slab 3: WireFrame
+        s3 = bytearray()
+        _write_u32(s3, len(self.wire_frames))
+        for frame in self.wire_frames:
+            s3.extend(
+                _WIRE_FRAME_HDR_STRUCT.pack(
+                    frame.conn_id & _MASK64,
+                    int(WireProtocol(frame.protocol)),
+                    int(WireDirection(frame.direction)),
+                    frame.seq & _MASK64,
+                )
+            )
+            _write_bytes(s3, bytes(frame.payload_bytes))
+        _write_slab(out, 3, s3)
+
+        # Slab 4: EnvFileTable
+        s4 = bytearray()
+        _write_btree_map(s4, self.env_file_table.env_vars)
+        _write_btree_map(s4, self.env_file_table.sys_props)
+        _write_str_slice(s4, self.env_file_table.workspace_files_read)
+        _write_str_slice(s4, self.env_file_table.worker_prefix_tests)
+        _write_slab(out, 4, s4)
+
+        # Slab 5: FailureAnchor
+        s5 = bytearray()
+        fa = self.failure_anchor
+        _write_str(s5, fa.target_id)
+        _write_str(s5, fa.exception_class)
+        _write_str(s5, fa.message)
+        _write_str_slice(s5, fa.stack_frames)
+        s5.append(1 if fa.frozen_before_teardown else 0)
+        _write_u32(s5, len(fa.sampled_threads))
+        for thread in fa.sampled_threads:
+            s5.extend(_U64_STRUCT.pack(thread.thread_id & _MASK64))
+            _write_str(s5, thread.name)
+            _write_str(s5, thread.state)
+            _write_str_slice(s5, thread.stack_frames)
+        _write_slab(out, 5, s5)
+
+        out.extend(hashlib.sha256(out).digest())
+        return bytes(out)
+
+    @classmethod
+    def decode_binary(cls, data: bytes) -> CapsuleV2:
+        mv = memoryview(data)
+        if len(mv) < HEADER_LEN + FOOTER_LEN:
+            raise ValueError(
+                f"capsule-v2 buffer too short: {len(mv)} bytes (minimum {HEADER_LEN + FOOTER_LEN})"
+            )
+        if bytes(mv[:8]) != CAPSULE_V2_MAGIC:
+            raise ValueError("invalid capsule-v2 magic header")
+
+        version, slab_count = _HEADER_STRUCT.unpack(mv[8:16])
+        if version != CAPSULE_V2_VERSION:
+            raise ValueError(
+                f"unsupported capsule-v2 version: {version} (expected {CAPSULE_V2_VERSION})"
+            )
+        if slab_count != SLAB_COUNT:
+            raise ValueError(
+                f"invalid capsule-v2 slab count: {slab_count} (expected {SLAB_COUNT})"
+            )
+
+        body_len = len(mv) - FOOTER_LEN
+        body = mv[:body_len]
+        footer = bytes(mv[body_len:])
+        if hashlib.sha256(body).digest() != footer:
+            raise ValueError("capsule-v2 SHA-256 footer mismatch")
+
+        reader = _BinaryReader(body[HEADER_LEN:])
+        seen = [False] * SLAB_COUNT
+
+        sync_ring: list[SyncRingEntry] | None = None
+        entropy_and_clocks: tuple[EntropyHeader, list[ClockRngEntry]] | None = None
+        wire_frames: list[WireFrame] | None = None
+        env_file_table: EnvFileTable | None = None
+        failure_anchor: FailureAnchor | None = None
+
+        for _ in range(SLAB_COUNT):
+            tag = reader.read_u8()
+            payload_len = reader.read_u32()
+            payload = reader.read_view(payload_len)
+
+            if tag < 1 or tag > SLAB_COUNT:
+                raise ValueError(f"unknown capsule-v2 slab tag: {tag}")
+            idx = tag - 1
+            if seen[idx]:
+                raise ValueError(f"duplicate capsule-v2 slab tag: {tag}")
+            seen[idx] = True
+
+            sr = _BinaryReader(payload)
+            if tag == 1:
+                sync_ring = _decode_slab1(sr)
+            elif tag == 2:
+                entropy_and_clocks = _decode_slab2(sr)
+            elif tag == 3:
+                wire_frames = _decode_slab3(sr)
+            elif tag == 4:
+                env_file_table = _decode_slab4(sr)
+            elif tag == 5:
+                failure_anchor = _decode_slab5(sr)
+            sr.finish(f"slab {tag}")
+
+        reader.finish("capsule-v2 body")
+
+        if (
+            sync_ring is None
+            or entropy_and_clocks is None
+            or wire_frames is None
+            or env_file_table is None
+            or failure_anchor is None
+        ):
+            raise ValueError("missing required capsule-v2 slab")
+
+        entropy_header, clock_rng_entries = entropy_and_clocks
+        return cls(
+            sync_ring=sync_ring,
+            entropy_header=entropy_header,
+            clock_rng_entries=clock_rng_entries,
+            wire_frames=wire_frames,
+            env_file_table=env_file_table,
+            failure_anchor=failure_anchor,
+        )
+
+    def write_binary_file(self, path: str | Path) -> Path:
+        dest = Path(path)
+        parent = dest.parent
+        if str(parent) not in ("", "."):
+            _orig.orig_os_makedirs(str(parent), exist_ok=True)
+        encoded = self.encode_binary()
+        with _orig.orig_builtins_open(dest, "wb") as fh:
+            fh.write(encoded)
+        return dest
+
+    @classmethod
+    def read_binary_file(cls, path: str | Path) -> CapsuleV2:
+        src = Path(path)
+        with _orig.orig_builtins_open(src, "rb") as fh:
+            data = fh.read()
+        return cls.decode_binary(data)
+
+    def content_sha256(self) -> str:
+        encoded = self.encode_binary()
+        return encoded[-FOOTER_LEN:].hex()
+
+    def failure_signature(self) -> str:
+        top_frame = (
+            self.failure_anchor.stack_frames[0]
+            if self.failure_anchor.stack_frames
+            else ""
+        )
+        return (
+            f"{self.failure_anchor.exception_class.strip()}:"
+            f"{self.failure_anchor.message.strip()}:"
+            f"{top_frame.strip()}"
+        )
+
+
+def _capture_default_locale() -> str:
+    try:
+        loc = _locale.setlocale(_locale.LC_CTYPE)
+        if loc:
+            return str(loc)
+    except Exception:
+        pass
+    try:
+        lang, enc = _locale.getlocale()
+        if lang and enc:
+            return f"{lang}.{enc}"
+        if lang:
+            return str(lang)
+    except Exception:
+        pass
+    return "C"
+
+
+def _capture_python_hash_seed() -> int | None:
+    raw = _orig.orig_os_getenv("PYTHONHASHSEED")
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped or stripped.lower() == "random":
+        return None
+    try:
+        val = int(stripped, 10)
+    except ValueError:
+        return None
+    if val < 0:
+        return None
+    return val & _MASK32
+
+
+def _format_frame_stack(frame: object) -> list[str]:
+    try:
+        summary = traceback.extract_stack(frame)
+    except Exception:
+        return []
+    return [f"{fs.filename}:{fs.lineno}:{fs.name}" for fs in summary]
+
+
+def _sample_live_threads() -> list[SampledThread]:
+    try:
+        frames_by_tid = sys._current_frames()
+    except Exception:
+        frames_by_tid = {}
+
+    threads = list(_orig.orig_enumerate())
+    sampled: list[SampledThread] = []
+    seen_tids: set[int] = set()
+
+    for thread in threads:
+        raw_tid = getattr(thread, "ident", None)
+        tid = (int(raw_tid) & _MASK64) if raw_tid is not None else 0
+        if raw_tid is not None:
+            seen_tids.add(int(raw_tid))
+        frame = frames_by_tid.get(raw_tid) if raw_tid is not None else None
+        stack_frames = _format_frame_stack(frame) if frame is not None else []
+        state = "RUNNABLE" if thread.is_alive() else "TERMINATED"
+        sampled.append(
+            SampledThread(
+                thread_id=tid,
+                name=str(getattr(thread, "name", "") or ""),
+                state=state,
+                stack_frames=stack_frames,
+            )
+        )
+
+    for raw_tid, frame in sorted(frames_by_tid.items(), key=lambda kv: kv[0]):
+        if raw_tid in seen_tids:
+            continue
+        sampled.append(
+            SampledThread(
+                thread_id=int(raw_tid) & _MASK64,
+                name=f"Thread-{raw_tid}",
+                state="RUNNABLE",
+                stack_frames=_format_frame_stack(frame),
+            )
+        )
+
+    return sampled
+
+
+class CapsuleV2Recorder:
+    """Bounded always-on in-memory recorder that freezes into CapsuleV2 on failure."""
+
+    def __init__(
+        self,
+        *,
+        output_path: str | Path | None = None,
+        master_entropy_seed: int = 0,
+        sync_ring_capacity: int = 8192,
+        clock_rng_capacity: int = 4096,
+        wire_frame_capacity: int = 2048,
+    ) -> None:
+        if sync_ring_capacity < 0 or clock_rng_capacity < 0 or wire_frame_capacity < 0:
+            raise ValueError("ring capacities must be non-negative")
+        self._lock = _orig.orig_Lock()
+        self._output_path: Path | None = Path(output_path) if output_path is not None else None
+        self._master_entropy_seed: int = int(master_entropy_seed) & _MASK64
+        self._sync_ring: collections.deque[SyncRingEntry] = collections.deque(
+            maxlen=sync_ring_capacity
+        )
+        self._clock_rng_entries: collections.deque[ClockRngEntry] = collections.deque(
+            maxlen=clock_rng_capacity
+        )
+        self._wire_frames: collections.deque[WireFrame] = collections.deque(
+            maxlen=wire_frame_capacity
+        )
+        self._env_vars: dict[str, str] = {}
+        self._sys_props: dict[str, str] = {}
+        self._workspace_files_read: list[str] = []
+        self._workspace_files_seen: set[str] = set()
+        self._worker_prefix_tests: list[str] = []
+        self._entropy_header = EntropyHeader(master_entropy_seed=self._master_entropy_seed)
+        self._lamport_clock: int = 0
+        self._clock_rng_seq: int = 0
+        self._wire_seq: int = 0
+        self._current_target_id: str = ""
+        self._frozen: bool = False
+        self._frozen_capsule: CapsuleV2 | None = None
+
+    @property
+    def is_frozen(self) -> bool:
+        with self._lock:
+            return self._frozen
+
+    @property
+    def frozen_capsule(self) -> CapsuleV2 | None:
+        with self._lock:
+            return self._frozen_capsule
+
+    @property
+    def output_path(self) -> Path | None:
+        with self._lock:
+            return self._output_path
+
+    @property
+    def worker_prefix_tests(self) -> list[str]:
+        with self._lock:
+            return list(self._worker_prefix_tests)
+
+    def _clear_per_test_locked(self) -> None:
+        self._sync_ring.clear()
+        self._clock_rng_entries.clear()
+        self._wire_frames.clear()
+        self._env_vars.clear()
+        self._sys_props.clear()
+        self._workspace_files_read.clear()
+        self._workspace_files_seen.clear()
+        self._lamport_clock = 0
+        self._clock_rng_seq = 0
+        self._wire_seq = 0
+        self._frozen = False
+        self._frozen_capsule = None
+
+    def begin_test(self, target_id: str, *, output_path: str | Path | None = None) -> None:
+        with self._lock:
+            if output_path is not None:
+                self._output_path = Path(output_path)
+            self._clear_per_test_locked()
+            self._current_target_id = str(target_id)
+            tz = _orig.orig_os_getenv("TZ") or "UTC"
+            self._entropy_header = EntropyHeader(
+                master_entropy_seed=self._master_entropy_seed,
+                salt32l=None,
+                python_hash_seed=_capture_python_hash_seed(),
+                virtual_clock_epoch_ns=int(_orig.orig_time_ns()),
+                timezone=tz,
+                locale=_capture_default_locale(),
+            )
+            self._sys_props["python.version"] = (
+                f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+            )
+            self._sys_props["sys.platform"] = sys.platform
+
+    def record_sync(
+        self,
+        op_kind: SyncOpKind,
+        resource_id: int,
+        site_id: int = 0,
+        thread_id: int | None = None,
+    ) -> None:
+        with self._lock:
+            if self._frozen:
+                return
+            self._lamport_clock += 1
+            tid = (
+                _orig.orig_get_ident() if thread_id is None else int(thread_id)
+            ) & _MASK64
+            self._sync_ring.append(
+                SyncRingEntry(
+                    thread_id=tid,
+                    lamport_clock=self._lamport_clock,
+                    op_kind=SyncOpKind(op_kind),
+                    resource_id=int(resource_id) & _MASK64,
+                    site_id=int(site_id) & _MASK32,
+                )
+            )
+
+    def record_clock_rng(
+        self,
+        kind: ClockRngKind,
+        value_u64: int = 0,
+        value_i64: int = 0,
+        site_id: int = 0,
+        thread_id: int | None = None,
+    ) -> None:
+        with self._lock:
+            if self._frozen:
+                return
+            self._clock_rng_seq += 1
+            tid = (
+                _orig.orig_get_ident() if thread_id is None else int(thread_id)
+            ) & _MASK64
+            self._clock_rng_entries.append(
+                ClockRngEntry(
+                    seq=self._clock_rng_seq,
+                    thread_id=tid,
+                    kind=ClockRngKind(kind),
+                    site_id=int(site_id) & _MASK32,
+                    value_u64=int(value_u64) & _MASK64,
+                    value_i64=int(value_i64),
+                )
+            )
+
+    def record_wire_frame(
+        self,
+        conn_id: int,
+        protocol: WireProtocol,
+        direction: WireDirection,
+        payload_bytes: bytes,
+        seq: int | None = None,
+    ) -> None:
+        with self._lock:
+            if self._frozen:
+                return
+            if seq is None:
+                self._wire_seq += 1
+                frame_seq = self._wire_seq
+            else:
+                frame_seq = int(seq) & _MASK64
+            self._wire_frames.append(
+                WireFrame(
+                    conn_id=int(conn_id) & _MASK64,
+                    protocol=WireProtocol(protocol),
+                    direction=WireDirection(direction),
+                    seq=frame_seq,
+                    payload_bytes=bytes(payload_bytes),
+                )
+            )
+
+    def record_env_var(self, key: str, value: str) -> None:
+        with self._lock:
+            if self._frozen:
+                return
+            self._env_vars[str(key)] = str(value)
+
+    def record_sys_prop(self, key: str, value: str) -> None:
+        with self._lock:
+            if self._frozen:
+                return
+            self._sys_props[str(key)] = str(value)
+
+    def record_file_read(self, path: str) -> None:
+        with self._lock:
+            if self._frozen:
+                return
+            normalized = str(path)
+            if normalized not in self._workspace_files_seen:
+                self._workspace_files_seen.add(normalized)
+                self._workspace_files_read.append(normalized)
+
+    def freeze_on_failure(
+        self,
+        *,
+        target_id: str,
+        exception_class: str,
+        message: str,
+        stack_frames: list[str] | None = None,
+        frozen_before_teardown: bool = True,
+        sample_threads: bool = True,
+    ) -> CapsuleV2:
+        with self._lock:
+            if self._frozen and self._frozen_capsule is not None:
+                return self._frozen_capsule
+
+            sampled_threads = _sample_live_threads() if sample_threads else []
+            env_file_table = EnvFileTable(
+                env_vars=dict(self._env_vars),
+                sys_props=dict(self._sys_props),
+                workspace_files_read=list(self._workspace_files_read),
+                worker_prefix_tests=list(self._worker_prefix_tests),
+            )
+            env_file_table.deduplicate_files()
+
+            eh = self._entropy_header
+            entropy_snapshot = EntropyHeader(
+                master_entropy_seed=eh.master_entropy_seed,
+                salt32l=eh.salt32l,
+                python_hash_seed=eh.python_hash_seed,
+                virtual_clock_epoch_ns=eh.virtual_clock_epoch_ns,
+                timezone=eh.timezone,
+                locale=eh.locale,
+            )
+
+            failure_anchor = FailureAnchor(
+                target_id=str(target_id),
+                exception_class=str(exception_class),
+                message=str(message),
+                stack_frames=[str(frame) for frame in (stack_frames or [])],
+                frozen_before_teardown=bool(frozen_before_teardown),
+                sampled_threads=sampled_threads,
+            )
+
+            capsule = CapsuleV2(
+                sync_ring=list(self._sync_ring),
+                entropy_header=entropy_snapshot,
+                clock_rng_entries=list(self._clock_rng_entries),
+                wire_frames=list(self._wire_frames),
+                env_file_table=env_file_table,
+                failure_anchor=failure_anchor,
+            )
+            self._frozen = True
+            self._frozen_capsule = capsule
+            return capsule
+
+    def flush_frozen(self, output_path: str | Path | None = None) -> Path | None:
+        with self._lock:
+            if not self._frozen or self._frozen_capsule is None:
+                return None
+            dest = Path(output_path) if output_path is not None else self._output_path
+            if dest is None:
+                return None
+            return self._frozen_capsule.write_binary_file(dest)
+
+    def reset_on_pass(
+        self,
+        *,
+        target_id: str | None = None,
+        stale_capsule_path: str | Path | None = None,
+    ) -> bool:
+        with self._lock:
+            self._clear_per_test_locked()
+            self._current_target_id = ""
+            if target_id is not None:
+                self._worker_prefix_tests.append(str(target_id))
+
+            stale_path = (
+                Path(stale_capsule_path)
+                if stale_capsule_path is not None
+                else self._output_path
+            )
+            if stale_path is None:
+                return False
+            try:
+                _orig.orig_os_unlink(str(stale_path))
+                return True
+            except FileNotFoundError:
+                return False
+
+
+_ACTIVE_RECORDER_LOCK = _orig.orig_Lock()
+_ACTIVE_RECORDER: CapsuleV2Recorder | None = None
+
+
+def get_active_capsule_recorder() -> CapsuleV2Recorder | None:
+    """Return the process-wide active CapsuleV2Recorder, if any."""
+    with _ACTIVE_RECORDER_LOCK:
+        return _ACTIVE_RECORDER
+
+
+def set_active_capsule_recorder(
+    recorder: CapsuleV2Recorder | None,
+) -> CapsuleV2Recorder | None:
+    """Set the process-wide active CapsuleV2Recorder and return the previous one."""
+    with _ACTIVE_RECORDER_LOCK:
+        global _ACTIVE_RECORDER
+        previous = _ACTIVE_RECORDER
+        _ACTIVE_RECORDER = recorder
+        return previous
+
+
+__all__ = [
+    "CAPSULE_V2_MAGIC",
+    "CAPSULE_V2_SCHEMA_VERSION",
+    "CAPSULE_V2_VERSION",
+    "CapsuleV2",
+    "CapsuleV2Recorder",
+    "ClockRngEntry",
+    "ClockRngKind",
+    "EnvFileTable",
+    "EntropyHeader",
+    "FailureAnchor",
+    "FOOTER_LEN",
+    "HEADER_LEN",
+    "SLAB_COUNT",
+    "SampledThread",
+    "SyncOpKind",
+    "SyncRingEntry",
+    "WireDirection",
+    "WireFrame",
+    "WireProtocol",
+    "get_active_capsule_recorder",
+    "set_active_capsule_recorder",
+]

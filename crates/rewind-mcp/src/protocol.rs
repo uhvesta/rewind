@@ -260,6 +260,13 @@ mod tests {
                 "rewind_verify_inputs",
                 "rewind_triage",
                 "rewind_bisect_order",
+                "rewind_unleash",
+                "rewind_audit_bytecode",
+                "rewind_slice_crash",
+                "rewind_verify_config_cache",
+                "rewind_verify_ic",
+                "rewind_import_failure",
+                "rewind_classify_diff",
             ]
         );
         for t in tools {

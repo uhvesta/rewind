@@ -41,6 +41,10 @@ _WAVE2C_PY_TESTS = [
     ("test_wave2c_stacklet_and_native", "tests/test_wave2c_stacklet_and_native.py"),
 ]
 
+_WAVE34_PY_TESTS = [
+    ("test_wave34_capsule_and_detectors", "tests/test_wave34_capsule_and_detectors.py"),
+]
+
 cc_binary(
     name = "rewindpy_native.so",
     srcs = ["native/rewindpy_native.c"],
@@ -71,5 +75,5 @@ cc_binary(
             ":rewindpy",
         ],
     )
-    for name, src in (_WAVE1_PY_TESTS + _WAVE2C_PY_TESTS)
+    for name, src in (_WAVE1_PY_TESTS + _WAVE2C_PY_TESTS + _WAVE34_PY_TESTS)
 ]

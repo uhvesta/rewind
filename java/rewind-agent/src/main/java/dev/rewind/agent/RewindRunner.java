@@ -1365,6 +1365,11 @@ public final class RewindRunner {
             return;
         }
 
+        if (SbtFrameworkInvoker.isSbtTestingAvailable(clazz.getClassLoader())
+                && SbtFrameworkInvoker.tryRun(clazz, methodName)) {
+            return;
+        }
+
         if (isScalaTestSuite(clazz)) {
             invokeScalaTestSuite(clazz, methodName);
             return;
