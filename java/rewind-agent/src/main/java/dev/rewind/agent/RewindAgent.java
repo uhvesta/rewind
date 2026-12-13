@@ -15,6 +15,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
@@ -150,7 +152,7 @@ public final class RewindAgent {
                 if ("file".equalsIgnoreCase(location.getScheme())) {
                     File agentFile = new File(location);
                     if (agentFile.isFile()) {
-                        return sha256Hex(agentFile.toPath());
+                        return fingerprintForAgentFile(agentFile);
                     }
                 }
             }
@@ -158,6 +160,11 @@ public final class RewindAgent {
             // Fall back cleanly when running unpacked or from a non-file code source.
         }
         return "dev-v1";
+    }
+
+    /** Full SHA-256 hex of the agent jar; shares the per-JVM digest memo with the boot-jar extraction. */
+    static String fingerprintForAgentFile(File agentFile) throws Exception {
+        return agentJarSha256(agentFile.toPath(), null, System.currentTimeMillis());
     }
 
     public static void premain(String agentArgs, Instrumentation inst) {
@@ -759,7 +766,7 @@ public final class RewindAgent {
     }
 
     static File extractRtBootstrapJar(File agentFile, Path cacheDir) throws Exception {
-        String sha256Hex = sha256Hex(agentFile.toPath());
+        String sha256Hex = agentJarSha256(agentFile.toPath(), cacheDir, System.currentTimeMillis());
         String prefix = "rewind-rt-boot-";
         Path cachedJar = cacheDir.resolve(prefix + sha256Hex + ".jar");
         if (Files.isRegularFile(cachedJar) && Files.size(cachedJar) > 0) {
@@ -940,6 +947,202 @@ public final class RewindAgent {
             return Files.createTempDirectory("rewind-cache-", PosixFilePermissions.asFileAttribute(DIR_PERMS));
         }
         return Files.createTempDirectory("rewind-cache-");
+    }
+
+    // ---- Agent jar SHA-256: per-JVM memo + persistent stat-keyed sidecar (F-PERF-04) ----
+    // Hashing the ~1.4 MB agent jar costs ~30 ms / 0.3 G instructions in a fresh JVM (no SHA
+    // intrinsic at C1). premain needs the digest twice (boot jar name + transformer fingerprint), so
+    // it is memoized per JVM, and persisted next to the boot jar keyed by the jar's stat identity so
+    // later JVMs skip the hash entirely. A sidecar is trusted only when the jar's mtime and ctime are
+    // both at least DIGEST_RACY_GUARD_MILLIS older than the time the digest was recorded (git's
+    // racy-clean rule), so a jar rewritten in place within timestamp granularity is always re-hashed.
+    private static final String DIGEST_SIDECAR_TAG = "rewind-agent-digest-v1";
+    static final long DIGEST_RACY_GUARD_MILLIS = 2000L;
+    static final java.util.concurrent.atomic.AtomicInteger AGENT_JAR_FULL_HASHES =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final Object DIGEST_MEMO_LOCK = new Object();
+    private static String digestMemoKey;
+    private static String digestMemoSha;
+
+    static final class AgentJarStat {
+        final String identity;
+        final long mtimeMillis;
+        final long ctimeMillis;
+        final boolean hasCtime;
+        final boolean persistable;
+
+        AgentJarStat(String identity, long mtimeMillis, long ctimeMillis, boolean hasCtime, boolean persistable) {
+            this.identity = identity;
+            this.mtimeMillis = mtimeMillis;
+            this.ctimeMillis = ctimeMillis;
+            this.hasCtime = hasCtime;
+            this.persistable = persistable;
+        }
+    }
+
+    /** One stat call where the platform allows: size, mtime, ctime, fileKey (dev/inode). */
+    static AgentJarStat statAgentJar(Path jar) throws IOException {
+        Object size;
+        Object mtime;
+        Object ctime = null;
+        Object key;
+        try {
+            Map<String, Object> a = Files.readAttributes(jar, "unix:size,lastModifiedTime,ctime,fileKey");
+            size = a.get("size");
+            mtime = a.get("lastModifiedTime");
+            ctime = a.get("ctime");
+            key = a.get("fileKey");
+        } catch (UnsupportedOperationException | IllegalArgumentException notUnix) {
+            BasicFileAttributes b = Files.readAttributes(jar, BasicFileAttributes.class);
+            size = b.size();
+            mtime = b.lastModifiedTime();
+            key = b.fileKey();
+        }
+        if (!(size instanceof Long) || !(mtime instanceof FileTime)) {
+            return null;
+        }
+        FileTime m = (FileTime) mtime;
+        FileTime c = ctime instanceof FileTime ? (FileTime) ctime : null;
+        String identity = "size=" + size + ";mtime=" + m + ";ctime=" + (c == null ? "-" : c.toString())
+                + ";key=" + (key == null ? "-" : key.toString());
+        return new AgentJarStat(identity, m.toMillis(), c == null ? 0L : c.toMillis(), c != null,
+                key != null || c != null);
+    }
+
+    static boolean isOutsideRacyWindow(AgentJarStat st, long recordedMillis) {
+        long limit = recordedMillis - DIGEST_RACY_GUARD_MILLIS;
+        return st.mtimeMillis <= limit && (!st.hasCtime || st.ctimeMillis <= limit);
+    }
+
+    static Path digestSidecarPath(Path cacheDir, Path absJar) {
+        long h = 0xcbf29ce484222325L;
+        String s = absJar.toString();
+        for (int i = 0; i < s.length(); i++) {
+            h ^= s.charAt(i);
+            h *= 0x100000001b3L;
+        }
+        String hex = Long.toHexString(h);
+        while (hex.length() < 16) {
+            hex = "0" + hex;
+        }
+        return cacheDir.resolve("agent-digest-" + hex + ".txt");
+    }
+
+    static void clearAgentJarDigestMemoForTest() {
+        synchronized (DIGEST_MEMO_LOCK) {
+            digestMemoKey = null;
+            digestMemoSha = null;
+        }
+    }
+
+    /**
+     * SHA-256 hex of the agent jar, computed at most once per JVM per (path, stat identity), and
+     * not at all when a trusted sidecar in {@code cacheDir} (nullable) matches. Returns exactly
+     * {@link #sha256Hex(Path)} of the jar.
+     */
+    static String agentJarSha256(Path jar, Path cacheDir, long nowMillis) throws Exception {
+        Path abs = jar.toAbsolutePath();
+        AgentJarStat st = null;
+        try {
+            st = statAgentJar(abs);
+        } catch (Throwable ignored) {
+        }
+        String memoKey = st == null ? null : abs + "\n" + st.identity;
+        if (memoKey != null) {
+            synchronized (DIGEST_MEMO_LOCK) {
+                if (memoKey.equals(digestMemoKey)) {
+                    return digestMemoSha;
+                }
+            }
+        }
+        Path sidecar = null;
+        if (st != null && st.persistable && cacheDir != null) {
+            try {
+                String s = abs.toString();
+                if (s.indexOf('\n') < 0 && s.indexOf('\r') < 0) {
+                    sidecar = digestSidecarPath(cacheDir, abs);
+                    String cached = readDigestSidecar(sidecar, abs, st);
+                    if (cached != null) {
+                        rememberAgentJarDigest(memoKey, cached);
+                        return cached;
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Missing, unreadable or corrupt sidecar: fall back to hashing.
+            }
+        }
+        AGENT_JAR_FULL_HASHES.incrementAndGet();
+        String sha = sha256Hex(abs);
+        if (st != null) {
+            AgentJarStat after = null;
+            try {
+                after = statAgentJar(abs);
+            } catch (Throwable ignored) {
+            }
+            if (after != null && after.identity.equals(st.identity)) {
+                rememberAgentJarDigest(memoKey, sha);
+                if (sidecar != null && isOutsideRacyWindow(st, nowMillis)) {
+                    try {
+                        writeDigestSidecar(sidecar, abs, st, nowMillis, sha);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+        return sha;
+    }
+
+    private static void rememberAgentJarDigest(String memoKey, String sha) {
+        synchronized (DIGEST_MEMO_LOCK) {
+            digestMemoKey = memoKey;
+            digestMemoSha = sha;
+        }
+    }
+
+    private static String readDigestSidecar(Path sidecar, Path absJar, AgentJarStat st) throws IOException {
+        List<String> lines = Files.readAllLines(sidecar, StandardCharsets.UTF_8);
+        if (lines.size() != 5
+                || !DIGEST_SIDECAR_TAG.equals(lines.get(0))
+                || !("path=" + absJar).equals(lines.get(1))
+                || !("identity=" + st.identity).equals(lines.get(2))
+                || !lines.get(3).startsWith("recorded=")
+                || !lines.get(4).startsWith("sha256=")) {
+            return null;
+        }
+        long recorded;
+        try {
+            recorded = Long.parseLong(lines.get(3).substring("recorded=".length()));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        String sha = lines.get(4).substring("sha256=".length());
+        if (sha.length() != 64) {
+            return null;
+        }
+        for (int i = 0; i < 64; i++) {
+            char ch = sha.charAt(i);
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+                return null;
+            }
+        }
+        return isOutsideRacyWindow(st, recorded) ? sha : null;
+    }
+
+    static void writeDigestSidecar(Path sidecar, Path absJar, AgentJarStat st, long recordedMillis, String sha)
+            throws IOException {
+        String content = DIGEST_SIDECAR_TAG + "\npath=" + absJar + "\nidentity=" + st.identity
+                + "\nrecorded=" + recordedMillis + "\nsha256=" + sha + "\n";
+        Path dir = sidecar.getParent();
+        Path tmp = POSIX_SUPPORTED
+                ? Files.createTempFile(dir, "agent-digest-tmp-", ".txt",
+                        PosixFilePermissions.asFileAttribute(FILE_PERMS))
+                : Files.createTempFile(dir, "agent-digest-tmp-", ".txt");
+        try {
+            Files.write(tmp, content.getBytes(StandardCharsets.UTF_8));
+            finalizeTempBootJar(tmp, sidecar);
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
     }
 
     static String sha256Hex(Path file) throws Exception {

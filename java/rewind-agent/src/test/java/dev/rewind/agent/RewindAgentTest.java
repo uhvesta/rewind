@@ -26,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
@@ -221,6 +222,99 @@ class RewindAgentTest {
         } finally {
             Files.deleteIfExists(fallbackDir);
         }
+    }
+
+    @Test
+    void agentJarDigestSidecarIsTrustedOnlyForUnchangedNonRacyJar(@TempDir Path dir) throws Exception {
+        Path cacheDir = RewindAgent.resolveSecureCacheDir(dir.resolve("rewind-home").toString(), null);
+        Path jar = dir.resolve("agent.jar").toAbsolutePath();
+        Files.write(jar, "agent-jar-contents-v1".getBytes(StandardCharsets.UTF_8));
+        long past = System.currentTimeMillis() - 3_600_000L;
+        Files.setLastModifiedTime(jar, FileTime.fromMillis(past));
+        RewindAgent.AgentJarStat st = RewindAgent.statAgentJar(jar);
+        assertNotNull(st);
+        if (!st.persistable) {
+            return; // no fileKey and no ctime (e.g. Windows): sidecar is never used by design
+        }
+        String real = RewindAgent.sha256Hex(jar);
+        // ctime cannot be set, so "record" the digest far enough after it that the racy guard holds.
+        long recorded = Math.max(st.mtimeMillis, st.ctimeMillis) + 10_000L;
+        Path sidecar = RewindAgent.digestSidecarPath(cacheDir, jar);
+
+        // (a) first lookup hashes once and persists; a fresh JVM (cleared memo) then skips hashing.
+        RewindAgent.clearAgentJarDigestMemoForTest();
+        int h0 = RewindAgent.AGENT_JAR_FULL_HASHES.get();
+        assertEquals(real, RewindAgent.agentJarSha256(jar, cacheDir, recorded));
+        assertEquals(h0 + 1, RewindAgent.AGENT_JAR_FULL_HASHES.get());
+        assertTrue(Files.isRegularFile(sidecar));
+        if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+            assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(sidecar)));
+        }
+        RewindAgent.clearAgentJarDigestMemoForTest();
+        assertEquals(real, RewindAgent.agentJarSha256(jar, cacheDir, System.currentTimeMillis()));
+        assertEquals(h0 + 1, RewindAgent.AGENT_JAR_FULL_HASHES.get());
+
+        // A planted non-racy sidecar is honored verbatim (proves the hash really is skipped)...
+        String planted = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        RewindAgent.writeDigestSidecar(sidecar, jar, st, recorded, planted);
+        RewindAgent.clearAgentJarDigestMemoForTest();
+        assertEquals(planted, RewindAgent.agentJarSha256(jar, cacheDir, System.currentTimeMillis()));
+        assertEquals(h0 + 1, RewindAgent.AGENT_JAR_FULL_HASHES.get());
+
+        // (d) ...but the same sidecar recorded inside the racy window of the jar's mtime/ctime is not.
+        assertFalse(RewindAgent.isOutsideRacyWindow(st, Math.max(st.mtimeMillis, st.ctimeMillis) + 1_000L));
+        RewindAgent.writeDigestSidecar(sidecar, jar, st, Math.max(st.mtimeMillis, st.ctimeMillis) + 1_000L, planted);
+        RewindAgent.clearAgentJarDigestMemoForTest();
+        assertEquals(real, RewindAgent.agentJarSha256(jar, cacheDir, System.currentTimeMillis()));
+        assertEquals(h0 + 2, RewindAgent.AGENT_JAR_FULL_HASHES.get());
+
+        // (c) garbage and truncated sidecars are ignored and rewritten.
+        Files.write(sidecar, "garbage\n".getBytes(StandardCharsets.UTF_8));
+        RewindAgent.clearAgentJarDigestMemoForTest();
+        assertEquals(real, RewindAgent.agentJarSha256(jar, cacheDir, recorded));
+        assertEquals(h0 + 3, RewindAgent.AGENT_JAR_FULL_HASHES.get());
+        RewindAgent.clearAgentJarDigestMemoForTest();
+        assertEquals(real, RewindAgent.agentJarSha256(jar, cacheDir, recorded));
+        assertEquals(h0 + 3, RewindAgent.AGENT_JAR_FULL_HASHES.get());
+        java.util.List<String> valid = Files.readAllLines(sidecar, StandardCharsets.UTF_8);
+        assertEquals(5, valid.size());
+        Files.write(sidecar, valid.subList(0, 3), StandardCharsets.UTF_8);
+        RewindAgent.clearAgentJarDigestMemoForTest();
+        assertEquals(real, RewindAgent.agentJarSha256(jar, cacheDir, recorded));
+        assertEquals(h0 + 4, RewindAgent.AGENT_JAR_FULL_HASHES.get());
+
+        // (b) same size, different content and mtime: memo and sidecar are both invalidated.
+        Files.write(jar, "agent-jar-contents-v2".getBytes(StandardCharsets.UTF_8));
+        Files.setLastModifiedTime(jar, FileTime.fromMillis(past + 60_000L));
+        String v2 = RewindAgent.sha256Hex(jar);
+        assertNotEquals(real, v2);
+        assertEquals(v2, RewindAgent.agentJarSha256(jar, cacheDir, System.currentTimeMillis()));
+        assertEquals(h0 + 5, RewindAgent.AGENT_JAR_FULL_HASHES.get());
+        // Different size (mtime restored to the original value): invalidated too.
+        Files.write(jar, "agent-jar-contents-v3-longer".getBytes(StandardCharsets.UTF_8));
+        Files.setLastModifiedTime(jar, FileTime.fromMillis(past));
+        RewindAgent.clearAgentJarDigestMemoForTest();
+        assertEquals(RewindAgent.sha256Hex(jar), RewindAgent.agentJarSha256(jar, cacheDir, System.currentTimeMillis()));
+        assertEquals(h0 + 6, RewindAgent.AGENT_JAR_FULL_HASHES.get());
+    }
+
+    @Test
+    void bootJarNameAndAgentFingerprintShareOneDigestComputation(@TempDir Path dir) throws Exception {
+        Path fakeAgentJar = dir.resolve("agent.jar");
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(fakeAgentJar))) {
+            out.putNextEntry(new JarEntry("dev/rewind/rt/Dummy.class"));
+            out.write(new byte[]{(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE});
+            out.closeEntry();
+        }
+        Path cacheDir = RewindAgent.resolveSecureCacheDir(dir.resolve("rewind-home").toString(), null);
+        RewindAgent.clearAgentJarDigestMemoForTest();
+        int h0 = RewindAgent.AGENT_JAR_FULL_HASHES.get();
+        File bootJar = RewindAgent.extractRtBootstrapJar(fakeAgentJar.toFile(), cacheDir);
+        assertEquals(h0 + 1, RewindAgent.AGENT_JAR_FULL_HASHES.get());
+        String fingerprint = RewindAgent.fingerprintForAgentFile(fakeAgentJar.toFile());
+        assertEquals(h0 + 1, RewindAgent.AGENT_JAR_FULL_HASHES.get());
+        assertEquals(RewindAgent.sha256Hex(fakeAgentJar), fingerprint);
+        assertEquals("rewind-rt-boot-" + fingerprint + ".jar", bootJar.getName());
     }
 
     @Test
