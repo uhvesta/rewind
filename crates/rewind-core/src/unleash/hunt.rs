@@ -284,6 +284,15 @@ impl ProbeOutcome {
         self.outcome == OutcomeClass::TargetPass
     }
 
+    /// A virtual-timeout failure of a probe that inflated per-step cost: the probe used up
+    /// rewind's own virtual time budget (`--step-cost-ns` x steps > timeout), which says
+    /// nothing about the test. Such a probe is invalid, never a lead.
+    pub fn is_step_cost_budget_timeout(&self, spec: &ProbeSpec) -> bool {
+        spec.perturbations.step_cost_ns.is_some()
+            && self.is_failure()
+            && self.failure_kind.as_deref() == Some("timeout")
+    }
+
     pub fn failed_tests(&self) -> Vec<String> {
         let mut out = Vec::new();
         for r in &self.test_results {
@@ -1041,6 +1050,7 @@ impl Hunt<'_> {
         let replay = self.verify_one(fail_spec);
         let test_failed_again = |o: &ProbeOutcome| {
             o.is_failure()
+                && !o.is_step_cost_budget_timeout(fail_spec)
                 && (o.test_results.is_empty()
                     || !test_id.contains('#')
                     || o.failed_tests().iter().any(|t| t == test_id))
@@ -1184,7 +1194,7 @@ impl Hunt<'_> {
                     .collect();
                 let outs = self.verify(&specs);
                 for (s, o) in specs.into_iter().zip(outs) {
-                    if o.is_failure() {
+                    if o.is_failure() && !o.is_step_cost_budget_timeout(&s) {
                         let t = s.targets[0].clone();
                         failing.push(t.clone());
                         method_outs.insert(t, (s, o));
@@ -1219,7 +1229,7 @@ impl Hunt<'_> {
                     let mut ms = spec.with_targets(vec![t.clone()]);
                     ms.seed = s;
                     let mo = self.verify_one(&ms);
-                    if mo.is_failure() {
+                    if mo.is_failure() && !mo.is_step_cost_budget_timeout(&ms) {
                         fail_pair = Some((ms, mo));
                         break;
                     }
@@ -1716,7 +1726,8 @@ pub fn run_hunt(
                 stats.executed += 1;
                 stats.cost_ms += o.cost_ms;
                 cost += o.cost_ms;
-                if o.is_pass() || o.is_failure() {
+                let budget_timeout = o.is_step_cost_budget_timeout(s);
+                if (o.is_pass() || o.is_failure()) && !budget_timeout {
                     execution.valid_probe_executions += 1;
                 } else {
                     stats.invalid += 1;
@@ -1724,7 +1735,7 @@ pub fn run_hunt(
                 if o.is_pass() {
                     sequences.push(o.test_results.iter().map(|r| r.test_id.clone()).collect());
                 }
-                if lead.is_none() && o.is_failure() {
+                if lead.is_none() && o.is_failure() && !budget_timeout {
                     lead = Some((s.clone(), o));
                 }
             }
@@ -1800,6 +1811,8 @@ mod tests {
         Pass,
         Fail(Vec<String>),
         Invalid,
+        /// rewind's virtual timeout (run status `timeout`, no test assertion failed).
+        VirtualTimeout,
     }
 
     type Rule = Box<dyn FnMut(&ProbeSpec, &[String], usize) -> FakeResult>;
@@ -1869,10 +1882,12 @@ mod tests {
                     let nth = *self.seen.entry(key.clone()).and_modify(|c| *c += 1).or_insert(0);
                     let order = self.expand(spec);
                     let res = (self.rule)(spec, &order, nth);
+                    let timed_out = matches!(res, FakeResult::VirtualTimeout);
                     let (outcome, failed): (OutcomeClass, Vec<String>) = match res {
                         FakeResult::Pass => (OutcomeClass::TargetPass, Vec::new()),
                         FakeResult::Fail(f) => (OutcomeClass::TargetFailure, f),
                         FakeResult::Invalid => (OutcomeClass::HarnessError, Vec::new()),
+                        FakeResult::VirtualTimeout => (OutcomeClass::TargetFailure, Vec::new()),
                     };
                     let mut h = DefaultHasher::new();
                     key.hash(&mut h);
@@ -1894,8 +1909,9 @@ mod tests {
                         outcome,
                         event_hash: format!("sha256:{:016x}", h.finish()),
                         target: spec.target_string(),
-                        failure_kind: (outcome == OutcomeClass::TargetFailure)
-                            .then(|| "assertion".to_string()),
+                        failure_kind: (outcome == OutcomeClass::TargetFailure).then(|| {
+                            if timed_out { "timeout" } else { "assertion" }.to_string()
+                        }),
                         failure_message: failed.first().map(|t| format!("AssertionError in {t}")),
                         failure_location: Some("Assert.java:117 (org.junit.Assert.assertEquals)".to_string()),
                         location_is_framework: true,
@@ -2019,6 +2035,41 @@ mod tests {
             .iter()
             .any(|f| f.starts_with("--jvm-arg=-Duser.timezone=")));
         assert_eq!(verdict_of(&r), HuntVerdict::FlakyTestsFound);
+    }
+
+    /// Field regression (seeded corpus): `--step-cost-ns 1e9` pushed clean threaded tests past
+    /// rewind's 30 s virtual timeout and they were admitted as timing_margin flakes. A virtual
+    /// timeout under inflated step cost is an invalid probe; a real assertion failure under a
+    /// smaller step cost (sleep used as synchronisation) is still found.
+    #[test]
+    fn step_cost_virtual_timeout_is_invalid_while_sleep_sync_assertion_is_admitted() {
+        let timed = RiskVector {
+            threads: 1,
+            timers_clocks: 1,
+            ..RiskVector::default()
+        };
+        let classes = vec![
+            class("p.Joins", &["work"], timed.clone()),
+            class("p.Sleepy", &["t"], timed),
+        ];
+        let mut fake = Fake::new(
+            &classes,
+            Box::new(|s: &ProbeSpec, order: &[String], _: usize| {
+                match s.perturbations.step_cost_ns {
+                    Some(ns) if ns >= 1_000_000_000 => FakeResult::VirtualTimeout,
+                    Some(ns) if ns >= 50_000_000 && order.iter().any(|t| t == "p.Sleepy#t") => {
+                        FakeResult::Fail(vec!["p.Sleepy#t".to_string()])
+                    }
+                    _ => FakeResult::Pass,
+                }
+            }),
+        );
+        let r = run_hunt(&classes, &cfg_with(&[ProbeArm::ClockDeadlineMargin]), &mut fake);
+        let ids: Vec<&str> = r.candidates.iter().map(|c| c.test_id.as_str()).collect();
+        assert_eq!(ids, vec!["p.Sleepy#t"], "{:?}", r.unconfirmed);
+        assert_eq!(r.candidates[0].category, Some(FlakeCategory::TimingMargin));
+        assert!(r.unconfirmed.iter().all(|u| u.test_id != "p.Joins#work"));
+        assert!(r.execution.probes["clock_deadline_margin"].invalid > 0);
     }
 
     #[test]
