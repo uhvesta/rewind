@@ -179,8 +179,10 @@ final class RewindForkJoinPoolSupport {
         }
         RewindExecutor current = currentPool();
         RewindExecutor common = RewindHooks.commonPool();
+        // Only a thread already running a ForkJoin task (a managed pool worker) unforks: an external
+        // joiner (test thread, raw thread) must leave the task to the pool's RewindThread workers.
         Runnable unforked = current != null ? current.removeQueuedForkJoinTask(task) : null;
-        if (unforked == null && common != null && common != current) {
+        if (current != null && unforked == null && common != null && common != current) {
             unforked = common.removeQueuedForkJoinTask(task);
         }
         if (unforked != null) {
