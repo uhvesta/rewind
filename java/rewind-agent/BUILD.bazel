@@ -210,6 +210,7 @@ _AGENT_TEST_CLASSES = [
     ("jmm_publication_hb_test", "dev.rewind.rt.JmmPublicationHbTest"),
     ("lock_abort_ownership_rt_test", "dev.rewind.rt.LockAbortOwnershipRtTest"),
     ("detached_lock_bound_rt_test", "dev.rewind.rt.DetachedLockBoundRtTest"),
+    ("abort_event_tail_determinism_rt_test", "dev.rewind.rt.AbortEventTailDeterminismRtTest"),
     ("perf_and_warm_runtime_test", "dev.rewind.rt.PerfAndWarmRuntimeTest"),
     ("phaser_tiered_rt_test", "dev.rewind.rt.PhaserTieredRtTest"),
     ("primitive_semantics_rt_test", "dev.rewind.rt.PrimitiveSemanticsRtTest"),

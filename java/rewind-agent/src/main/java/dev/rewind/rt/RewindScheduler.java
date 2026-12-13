@@ -4722,7 +4722,9 @@ public final class RewindScheduler {
             onLockReleasedForCycleLocked(me, mon.id);
             mon.releaseHb = vcClone(me.hbClock);
             me.hbClock = vcBump(me.hbClock, me.id);
-            emitEventLocked(step, me.tid, EventKind.SYNC_RELEASE, "monitor.exit", loc, mon.id, "");
+            if (!aborted) { // F-RTSOUND-20: unwinding after an abort runs in real time; keep it out of the log
+                emitEventLocked(step, me.tid, EventKind.SYNC_RELEASE, "monitor.exit", loc, mon.id, "");
+            }
             released = true;
             List<ThreadState> woken = wakeAllMonitorEntryWaitersLocked(mon);
             if (!woken.isEmpty()) {
@@ -5563,7 +5565,9 @@ public final class RewindScheduler {
                 }
                 if (lock.transferHb) lock.releaseHb = vcClone(me.hbClock);
                 me.hbClock = vcBump(me.hbClock, me.id);
-                emitEventLocked(step, me.tid, EventKind.SYNC_RELEASE, "lock.unlock", loc, lock.id, "");
+                if (!aborted) { // F-RTSOUND-20: as in releaseVirtualMonitorLocked
+                    emitEventLocked(step, me.tid, EventKind.SYNC_RELEASE, "lock.unlock", loc, lock.id, "");
+                }
                 released = true;
                 List<ThreadState> woken = wakeLockWaitersLocked(lock);
                 if (!woken.isEmpty()) {
@@ -9075,7 +9079,7 @@ public final class RewindScheduler {
                 + (fb.message != null && !fb.message.isEmpty() ? ": " + fb.message : "");
         emitEventLocked(
                 step,
-                currentTidLocked(),
+                "T0", // F-RTSOUND-20: a session-end record, whichever thread (T0 or the abort finalizer) ends it
                 EventKind.STEP,
                 "FIRST_BLOCKER",
                 fb.stackTop != null ? fb.stackTop : "",
@@ -12158,7 +12162,9 @@ public final class RewindScheduler {
                         ? classifyThrowableStatus(testFailure)
                         : (abortFailure != null ? abortStatus : "pass");
 
-                if (testFailure != null && isAssertionThrowable(testFailure) && !this.assertionEntry) {
+                // F-RTSOUND-20: after an abort the session thread's failure is real-time behaviour, and the abort
+                // finalizer (testFailure null) may end the session instead of it: not part of the event log.
+                if (testFailure != null && isAssertionThrowable(testFailure) && !this.assertionEntry && !abortedBeforeEnd) {
                     this.assertionEntry = true;
                     emitEventLocked(
                             step,
@@ -12176,7 +12182,7 @@ public final class RewindScheduler {
                 boolean isAbortThrowable = (testFailure instanceof RewindAbortError);
                 boolean willBeValidCompletion = this.targetReached && this.abortFailure == null && !isAbortThrowable;
                 if (!willBeValidCompletion && this.firstBlocker == null) {
-                    if (testFailure != null) {
+                    if (testFailure != null && !abortedBeforeEnd) { // F-RTSOUND-20: an abort is its own blocker
                         recordFirstBlockerLocked(this.targetReached ? "target" : "setup", this.targetName, testFailure);
                     } else if (this.abortFailure != null) {
                         recordFirstBlockerFromAbortLocked();
