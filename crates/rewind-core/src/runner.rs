@@ -336,22 +336,101 @@ pub enum WaitOutcome {
     TimedOut,
 }
 
+/// F-RTSOUND-18: process-group helpers for [`ChildKillGuard`] (no libc dependency in this crate).
+#[cfg(unix)]
+mod child_group {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+        fn getpgid(pid: i32) -> i32;
+        fn getpgrp() -> i32;
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        fn waitid(idtype: u32, id: u32, infop: *mut SigInfoBuf, options: i32) -> i32;
+    }
+
+    /// Room for any platform's `siginfo_t` (Linux 128 bytes, macOS 104), suitably aligned.
+    #[repr(C, align(8))]
+    pub(super) struct SigInfoBuf([i32; 64]);
+
+    /// Whether `pid` (an unreaped child) leads its own process group, distinct from ours.
+    pub(super) fn leads_own_group(pid: u32) -> bool {
+        let pid = pid as i32;
+        pid > 1 && unsafe { getpgid(pid) } == pid && unsafe { getpgrp() } != pid
+    }
+
+    /// SIGKILL the process group `pid` leads. Never our own group.
+    pub(super) fn kill_group(pid: u32) {
+        let pid = pid as i32;
+        if pid > 1 && unsafe { getpgrp() } != pid {
+            unsafe {
+                kill(-pid, 9);
+            }
+        }
+    }
+
+    /// Whether the child `pid` has exited, WITHOUT reaping it (`WNOWAIT`): while unreaped, its pid and so its
+    /// group id stay reserved. `None` where unsupported or on error.
+    pub(super) fn exited_unreaped(pid: u32) -> Option<bool> {
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        {
+            const P_PID: u32 = 1;
+            const WNOHANG: i32 = 1;
+            const WEXITED: i32 = 4;
+            #[cfg(target_os = "macos")]
+            const WNOWAIT: i32 = 0x20;
+            #[cfg(not(target_os = "macos"))]
+            const WNOWAIT: i32 = 0x0100_0000;
+            let mut info = SigInfoBuf([0; 64]);
+            let rc = unsafe { waitid(P_PID, pid, &mut info, WEXITED | WNOHANG | WNOWAIT) };
+            if rc != 0 {
+                return None;
+            }
+            // The buffer was zeroed: si_signo (first field everywhere) is SIGCHLD only if the child exited.
+            Some(info.0[0] != 0)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+}
+
 /// RAII guard that keeps a child's piped stdin open and kills + reaps the child on drop or timeout.
 pub struct ChildKillGuard {
     child: Option<std::process::Child>,
     stdin: Option<std::process::ChildStdin>,
     exit_notify: Option<std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>>,
+    /// F-RTSOUND-18: the child leads its own process group (`process_group(0)`). Its group is SIGKILLed
+    /// before the leader is reaped (also when the leader exited on its own), so no descendant outlives it.
+    group_leader: bool,
+    /// The leader has been reaped: its id may be reused, never signal the group again.
+    leader_reaped: bool,
 }
 
 impl ChildKillGuard {
-    /// Wrap a spawned `Child`, taking ownership of its piped `stdin` while keeping it open.
+    /// Wrap a spawned `Child`, taking ownership of its piped `stdin` while keeping it open. Whether the child
+    /// leads its own process group is detected here (spawn returns after the child's `setpgid`).
     pub fn from_child(mut child: std::process::Child) -> Self {
         let stdin = child.stdin.take();
+        #[cfg(unix)]
+        let group_leader = child_group::leads_own_group(child.id());
+        #[cfg(not(unix))]
+        let group_leader = false;
         Self {
             child: Some(child),
             stdin,
             exit_notify: None,
+            group_leader,
+            leader_reaped: false,
         }
+    }
+
+    /// Like [`Self::from_child`] for a child the caller spawned with `process_group(0)`: the group is signalled
+    /// even if the leader already exited (macOS `getpgid` fails on an unreaped zombie).
+    pub fn from_group_leader(child: std::process::Child) -> Self {
+        let mut guard = Self::from_child(child);
+        guard.group_leader = cfg!(unix);
+        guard
     }
 
     /// Attach a background watcher draining `reader` until EOF so `wait_with_timeout` wakes
@@ -389,29 +468,51 @@ impl ChildKillGuard {
     pub fn kill_and_reap(&mut self) {
         self.close_stdin();
         if let Some(mut child) = self.child.take() {
+            // F-RTSOUND-18: signal the group whether or not the leader is still running. Not reaped yet (alive or
+            // a zombie), the leader keeps its pid and group id reserved, so kill(-pid) reaches exactly its group.
+            #[cfg(unix)]
+            if self.group_leader && !self.leader_reaped {
+                child_group::kill_group(child.id());
+            }
             match child.try_wait() {
                 Ok(Some(_)) => {}
                 _ => {
-                    #[cfg(unix)]
-                    {
-                        unsafe extern "C" {
-                            fn kill(pid: i32, signal: i32) -> i32;
-                        }
-                        // A negative PID addresses the worker's isolated process group.
-                        unsafe {
-                            kill(-(child.id() as i32), 9);
-                        }
-                    }
                     let _ = child.kill();
                     let _ = child.wait();
                 }
             }
+            self.leader_reaped = true;
         }
     }
 
     pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        // F-RTSOUND-18: every reap goes through here or kill_and_reap. For a group leader, look first without
+        // reaping; once it has exited, kill its group while the leader's id is still reserved, then reap.
+        #[cfg(unix)]
+        let mut signal_after_reap = false;
+        #[cfg(unix)]
+        if self.group_leader && !self.leader_reaped {
+            if let Some(child) = self.child.as_ref() {
+                match child_group::exited_unreaped(child.id()) {
+                    Some(false) => return Ok(None),
+                    Some(true) => child_group::kill_group(child.id()),
+                    // No WNOWAIT here: kill right after the reap (the group id stays reserved while members live).
+                    None => signal_after_reap = true,
+                }
+            }
+        }
         match self.child.as_mut() {
-            Some(child) => child.try_wait(),
+            Some(child) => {
+                let status = child.try_wait()?;
+                #[cfg(unix)]
+                if status.is_some() && !self.leader_reaped {
+                    if signal_after_reap {
+                        child_group::kill_group(child.id());
+                    }
+                    self.leader_reaped = true;
+                }
+                Ok(status)
+            }
             None => Ok(None),
         }
     }
@@ -2009,7 +2110,7 @@ fn execute_single_run_once(
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let spawn_wait = match cmd.spawn() {
         Ok(child) => {
-            let mut guard = ChildKillGuard::from_child(child);
+            let mut guard = ChildKillGuard::from_group_leader(child);
             // The worker's own watchdog fires at `wall_timeout_ms` and reports where it was stuck; the
             // CLI's kill is the backstop after a grace that covers the worker's bounded flush.
             let kill_after_ms =
@@ -7475,6 +7576,106 @@ fi
             WaitOutcome::TimedOut
         ));
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    fn kill_group_test_pid_alive(pid: i32) -> bool {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        unsafe { kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn kill_group_test_gone_within(pid: i32, limit: std::time::Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if !kill_group_test_pid_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        !kill_group_test_pid_alive(pid)
+    }
+
+    /// Spawns `sh -c <script>` (stdin piped, stdout piped), optionally as a group leader like the cold and
+    /// warm workers, and returns it with the pid of the background `sleep` it printed.
+    #[cfg(unix)]
+    fn kill_group_test_spawn(script: &str, own_group: bool) -> (std::process::Child, i32) {
+        use std::io::BufRead;
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if own_group {
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let grandchild: i32 = line.trim().parse().unwrap();
+        assert!(kill_group_test_pid_alive(grandchild));
+        (child, grandchild)
+    }
+
+    /// F-RTSOUND-18: a worker that ended on its own (self-halt after an abort, teardown deadline, wall guard)
+    /// must not leave its subprocesses running: the group is killed although the leader already exited.
+    #[cfg(unix)]
+    #[test]
+    fn kill_group_reaches_descendants_after_leader_exited() {
+        use std::time::Duration;
+        // Cold path: wait_with_timeout observes the exit and reaps the leader, then the guard is dropped.
+        let (child, grandchild) = kill_group_test_spawn("sleep 300 & echo $!; exit 0", true);
+        let mut guard = ChildKillGuard::from_group_leader(child);
+        assert!(matches!(
+            guard.wait_with_timeout(Duration::from_secs(30)).unwrap(),
+            WaitOutcome::Exited(_)
+        ));
+        guard.kill_and_reap();
+        assert!(
+            kill_group_test_gone_within(grandchild, Duration::from_secs(10)),
+            "grandchild {grandchild} survived its reaped group leader"
+        );
+
+        // Warm path: the leader exits (EOF) and is still unreaped when kill_and_reap runs.
+        let (child, grandchild) = kill_group_test_spawn("sleep 300 & echo $!; read x; exit 0", true);
+        let pid = child.id();
+        let mut guard = ChildKillGuard::from_child(child);
+        assert!(guard.group_leader, "a live process_group(0) child is detected as a group leader");
+        guard.close_stdin();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child_group::exited_unreaped(pid) == Some(false) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        guard.kill_and_reap();
+        assert!(
+            kill_group_test_gone_within(grandchild, Duration::from_secs(10)),
+            "grandchild {grandchild} survived kill_and_reap of its exited group leader"
+        );
+    }
+
+    /// F-RTSOUND-18 guard: a child spawned without its own process group never triggers a group kill.
+    #[cfg(unix)]
+    #[test]
+    fn kill_group_skipped_for_child_without_own_group() {
+        use std::time::Duration;
+        let (child, grandchild) = kill_group_test_spawn("sleep 300 & echo $!; exec sleep 300", false);
+        let mut guard = ChildKillGuard::from_child(child);
+        assert!(!guard.group_leader, "a child in our own group is not a group leader");
+        guard.kill_and_reap();
+        let survived = kill_group_test_pid_alive(grandchild);
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        unsafe {
+            kill(grandchild, 9);
+        }
+        assert!(survived, "only the child itself is killed, not processes of our own group");
+        assert!(kill_group_test_gone_within(grandchild, Duration::from_secs(10)));
     }
 
     #[test]

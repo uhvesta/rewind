@@ -221,7 +221,7 @@ impl WarmWorkerClient {
             .spawn()
             .with_context(|| format!("failed to spawn warm worker '{}'", cmd_spec.program))?;
         let stdout = child.stdout.take();
-        let guard = ChildKillGuard::from_child(child);
+        let guard = ChildKillGuard::from_group_leader(child);
         let stdout = stdout.context("warm worker stdout was not piped")?;
 
         let (tx, rx) = mpsc::channel();
