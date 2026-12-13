@@ -580,6 +580,7 @@ public final class RewindScheduler {
         public boolean hadUnmanaged = false;
         public boolean hadExternalIo = false;
         public boolean replayable = true;
+        public String artifactError = null; // A2:REP-08: first schedule.bin/events.jsonl write failure
         public int unmanagedThreadsObserved = 0;
         public List<String> unmanagedThreadNames = Collections.emptyList();
         public int agentProtocolVersion = 1;
@@ -9134,7 +9135,8 @@ public final class RewindScheduler {
         if (eventLog != null) {
             try {
                 eventLog.materializeIfDeferred();
-            } catch (IOException ignored) {
+            } catch (IOException e) {
+                noteArtifactErrorLocked("events.jsonl", e);
             }
             eventLog.flushIfOpen();
         }
@@ -11640,8 +11642,35 @@ public final class RewindScheduler {
         if (scheduleWriter != null) {
             try {
                 scheduleWriter.writeRecord(threadId, decisionKind, clockAdvanceNs);
-            } catch (IOException ignored) {
+            } catch (IOException e) {
+                noteArtifactErrorLocked("schedule.bin", e);
             }
+        }
+    }
+
+    // A2:REP-08 (F-SYNC-47): the first failed write of a replay artifact. A truncated schedule.bin or events.jsonl
+    // cannot reproduce the run, so the run is reported not replayable and the error is named in the worker result.
+    private String artifactError = null;
+
+    private void noteArtifactErrorLocked(String artifact, IOException e) {
+        if (artifactError != null) {
+            return;
+        }
+        Path dir = config != null ? config.runDir : null;
+        artifactError = "failed to write " + (dir != null ? dir.resolve(artifact).toString() : artifact) + ": " + e;
+        replayable = false;
+        System.err.println("[rewind] ERROR " + artifactError + " (run is not replayable)");
+    }
+
+    /** Applied once the logs are flushed and closed: errors found then happen after the result was built. */
+    private void applyArtifactErrorLocked(SessionResult result) {
+        IOException eventErr = eventLog != null ? eventLog.getFirstIoError() : null;
+        if (eventErr != null) {
+            noteArtifactErrorLocked("events.jsonl", eventErr);
+        }
+        if (artifactError != null && result != null) {
+            result.replayable = false;
+            result.artifactError = artifactError;
         }
     }
 
@@ -11733,7 +11762,8 @@ public final class RewindScheduler {
         if (eventLog != null) {
             try {
                 eventLog.append(eventStep, virtualTimeNs, tid, kind, op, loc, res, detail);
-            } catch (IOException ignored) {
+            } catch (IOException e) {
+                noteArtifactErrorLocked("events.jsonl", e);
             }
         }
         if (causalReason != null && !causalBoundaryReached) {
@@ -11744,13 +11774,18 @@ public final class RewindScheduler {
     private void flushLogsQuietly() {
         try {
             if (scheduleWriter != null) scheduleWriter.flush();
+        } catch (IOException e) {
+            noteArtifactErrorLocked("schedule.bin", e);
+        }
+        try {
             if (eventLog != null) {
                 if (abortFailure != null) {
                     eventLog.materializeIfDeferred();
                 }
                 eventLog.flush();
             }
-        } catch (IOException ignored) {
+        } catch (IOException e) {
+            noteArtifactErrorLocked("events.jsonl", e);
         }
     }
 
@@ -12232,6 +12267,7 @@ public final class RewindScheduler {
                 }
                 flushLogsQuietly();
                 closeLogsQuietly();
+                applyArtifactErrorLocked(result);
                 if (config.runDir != null && (!"pass".equals(result.status) || config.recordBranchPoints)) {
                     branchPointsToWrite = this.branchPoints != null
                             ? new ArrayList<>(this.branchPoints)
@@ -12548,6 +12584,7 @@ public final class RewindScheduler {
                     result.validCompletion = false;
                 }
                 closeLogsQuietly();
+                applyArtifactErrorLocked(result);
             } finally {
                 schedLock.unlock();
             }
@@ -12780,6 +12817,7 @@ public final class RewindScheduler {
         r.hadUnmanaged = hadUnmanaged;
         r.hadExternalIo = hadExternalIo;
         r.replayable = replayable;
+        applyArtifactErrorLocked(r);
         List<String> sortedUnmanaged = new ArrayList<>(observedUnmanagedThreadNames);
         Collections.sort(sortedUnmanaged);
         r.unmanagedThreadsObserved = sortedUnmanaged.size();
@@ -12937,11 +12975,13 @@ public final class RewindScheduler {
     private void closeLogsQuietly() {
         try {
             if (scheduleWriter != null) scheduleWriter.close();
-        } catch (IOException ignored) {
+        } catch (IOException e) {
+            noteArtifactErrorLocked("schedule.bin", e);
         }
         try {
             if (eventLog != null) eventLog.close();
-        } catch (IOException ignored) {
+        } catch (IOException e) {
+            noteArtifactErrorLocked("events.jsonl", e);
         }
     }
 
@@ -13047,6 +13087,10 @@ public final class RewindScheduler {
             sb.append(",\"hadExternalIo\":true");
         }
         sb.append(",\"replayable\":").append(r.replayable);
+        if (r.artifactError != null) {
+            sb.append(",\"artifactError\":");
+            EventLog.appendJsonString(sb, r.artifactError);
+        }
         sb.append(",\"agentProtocolVersion\":").append(r.agentProtocolVersion);
         sb.append(",\"targetReached\":").append(r.targetReached);
         sb.append(",\"targetEntry\":").append(r.targetEntry);

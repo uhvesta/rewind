@@ -195,6 +195,7 @@ _AGENT_TEST_CLASSES = [
     ("abort_finalization_race_rt_test", "dev.rewind.rt.AbortFinalizationRaceRtTest"),
     ("abort_interrupt_hygiene_rt_test", "dev.rewind.rt.AbortInterruptHygieneRtTest"),
     ("abort_unwind_rt_test", "dev.rewind.rt.AbortUnwindRtTest"),
+    ("artifact_write_failure_rt_test", "dev.rewind.rt.ArtifactWriteFailureRtTest"),
     ("atomics_rt_test", "dev.rewind.rt.AtomicsRtTest"),
     ("causal_proof_runtime_test", "dev.rewind.rt.CausalProofRuntimeTest"),
     ("chaos_and_hermeticity_test", "dev.rewind.rt.ChaosAndHermeticityTest"),
