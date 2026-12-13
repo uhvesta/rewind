@@ -1490,6 +1490,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 descriptorRegistry, lineStepsEnabled, staticUndoLogEnabled, summaryIndex, surgicalSpec,
                 classAnalysis, writerFlags == ClassWriter.COMPUTE_MAXS);
         cv.skippedSubstitutions = skippedSubstitutions(cr, classAnalysis, null);
+        cv.sourceReader = cr;
         cr.accept(cv, ClassReader.EXPAND_FRAMES);
         return cw.toByteArray();
     }
@@ -1787,6 +1788,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         private boolean isLockSubclass = false;
         private boolean isInterface = false;
         private int bridgeIndex;
+        /** The input class, scanned on the first bridge for the method names it already declares (A1:BC-15). */
+        ClassReader sourceReader;
+        private Set<String> declaredMethodNames;
         /** While set, {@link #locationBridge} emits nothing (serializable-lambda probe, A1:BC-02). */
         boolean probeOnlyBridges;
         /** JDK owners not substituted anywhere in this class (see {@link #skippedSubstitutions}). */
@@ -1860,6 +1864,20 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             super.visitSource(source, debug);
         }
 
+        private static Set<String> declaredMethodNames(ClassReader cr) {
+            final Set<String> names = new HashSet<>();
+            if (cr != null) {
+                cr.accept(new ClassVisitor(Opcodes.ASM9) {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                        names.add(name);
+                        return null;
+                    }
+                }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            }
+            return names;
+        }
+
         // LambdaMetafactory needs the original arity. Supply the two location arguments here.
         Handle locationBridge(String hook, String descriptor, int line) {
             if (probeOnlyBridges) {
@@ -1867,7 +1885,14 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 return new Handle(Opcodes.H_INVOKESTATIC, className, "$rewind$" + hook + "$probe", descriptor,
                         isInterface);
             }
-            String name = "$rewind$" + hook + "$" + bridgeIndex++;
+            if (declaredMethodNames == null) {
+                declaredMethodNames = declaredMethodNames(sourceReader);
+            }
+            String name;
+            do {
+                // A1:BC-15: never reuse a name the class already declares (user code, or an earlier Rewind pass).
+                name = "$rewind$" + hook + "$" + bridgeIndex++;
+            } while (declaredMethodNames.contains(name));
             int access = Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC
                     | (isInterface ? Opcodes.ACC_PUBLIC : Opcodes.ACC_PRIVATE);
             MethodVisitor bridge = super.visitMethod(access, name, descriptor, null, null);
