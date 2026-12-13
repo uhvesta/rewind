@@ -98,6 +98,11 @@ def _preimport_target_hints(target_hints: Sequence[str], project_root: Path) -> 
             cand = Path(file_part)
             resolved = cand.resolve() if cand.is_absolute() else (project_root / cand).resolve()
             if resolved.is_file() and resolved.suffix == ".py":
+                # Do not pre-import pytest test files before pytest installs AssertionRewritingHook,
+                # otherwise forked runs execute un-rewritten assert bytecode that diverges from
+                # cold `rewindpy.worker` runs on assert lines.
+                if resolved.name.startswith("test_") or resolved.name.endswith("_test.py"):
+                    continue
                 _load_module_from_path(resolved, project_root)
                 continue
             if "::" not in hint and os.sep not in file_part and "/" not in file_part:
