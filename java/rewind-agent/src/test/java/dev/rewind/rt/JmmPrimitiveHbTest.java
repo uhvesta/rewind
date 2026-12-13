@@ -401,10 +401,12 @@ class JmmPrimitiveHbTest {
 
     // ---------------------------------------------------------------- replay
 
-    @Test void reportedRaceReplaysToSameEventHash() throws Exception {
-        RewindCountDownLatch latch = new RewindCountDownLatch(2);
-        RewindScheduler.SessionConfig cfg = config("replay-rec");
-        RewindScheduler.SessionResult rec = run(cfg, target -> {
+    /**
+     * Record and replay must run the same code: lock events carry the caller's source line, so two copies
+     * of this body at different lines differ in `loc` (javac without -g happens to merge identical lambdas).
+     */
+    private static Body latchRaceBody(RewindCountDownLatch latch) {
+        return target -> {
             RewindThread writer = spawn(() -> {
                 write(target, 1);
                 latch.countDown();
@@ -413,23 +415,18 @@ class JmmPrimitiveHbTest {
             assertEquals(1L, latch.getCount());
             read(target, 2);
             join(writer);
-        });
+        };
+    }
+
+    @Test void reportedRaceReplaysToSameEventHash() throws Exception {
+        RewindScheduler.SessionConfig cfg = config("replay-rec");
+        RewindScheduler.SessionResult rec = run(cfg, latchRaceBody(new RewindCountDownLatch(2)));
         assertTrue(raced("replay-rec"));
         RewindScheduler.SessionConfig replay = config("replay-play");
         replay.mode = RewindScheduler.Mode.REPLAY;
         replay.parentSchedulePath = cfg.runDir.resolve("schedule.bin");
         replay.parentEventsPath = cfg.runDir.resolve("events.jsonl");
-        RewindCountDownLatch latch2 = new RewindCountDownLatch(2);
-        RewindScheduler.SessionResult rep = run(replay, target -> {
-            RewindThread writer = spawn(() -> {
-                write(target, 1);
-                latch2.countDown();
-            });
-            sleep(50L);
-            assertEquals(1L, latch2.getCount());
-            read(target, 2);
-            join(writer);
-        });
+        RewindScheduler.SessionResult rep = run(replay, latchRaceBody(new RewindCountDownLatch(2)));
         assertTrue(raced("replay-play"));
         assertEquals(rec.eventHash, rep.eventHash);
     }
