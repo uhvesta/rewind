@@ -126,6 +126,16 @@ impl SecretScrubber {
             if let Some(userinfo) = url_userinfo_secret(value) {
                 push_known_secret(&mut out, &mut too_short, name, userinfo);
             }
+            // A multi-line value (PEM key, kubeconfig) can be cut by the bounded output tail,
+            // which drops the first partial line: register each line on its own so the
+            // surviving lines are still recognised.
+            if value.contains('\n') && !name.is_empty() {
+                for line in value.split('\n').map(|l| l.trim_end_matches('\r')) {
+                    if line.len() >= KNOWN_SECRET_MIN_LEN {
+                        out.push((line.to_string(), name.to_string()));
+                    }
+                }
+            }
         }
         out.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         out.dedup_by(|a, b| a.0 == b.0);
@@ -1017,7 +1027,7 @@ fn build_reproduce_argv(
             let mut argv = vec![
                 "bazel".to_string(),
                 "test".to_string(),
-                label.to_string(),
+                scrubber.scrub(label),
                 format!("--run_under={}", render_shell_command(&inner)),
             ];
             if let Some(ref filter) = bazel_env.test_bridge_test_only {
@@ -1286,6 +1296,8 @@ where
             bazel_env.test_shard_index,
             bazel_env.test_total_shards,
         )
+        // Derived from the label: scrubbed like the label itself.
+        .map(|p| PathBuf::from(scrubber.scrub(&p.to_string_lossy())))
     } else {
         None
     };
@@ -1657,8 +1669,10 @@ fn build_bazel_capsule_v1(
     _invocation: &BazelWrappedInvocation,
     output: &BazelProcessOutput,
 ) -> BazelCapsuleV1 {
-    // Excerpts are scrubbed BEFORE truncation so a cut can never split a known secret
-    // into an unrecognisable fragment. The TAIL is kept: failures are reported last.
+    // Excerpts are scrubbed BEFORE this truncation so a cut can never split a known secret
+    // into an unrecognisable fragment. The TAIL is kept: failures are reported last. (The
+    // streaming tail was already cut at a line boundary; multi-line secrets are registered
+    // line by line in `SecretScrubber::new` for that case.)
     let excerpt = |text: &str| {
         if opts.output_excerpts {
             excerpt_text(&scrubber.scrub_excerpt(text), EXCERPT_MAX_CHARS)
@@ -1669,7 +1683,7 @@ fn build_bazel_capsule_v1(
     BazelCapsuleV1 {
         schema_version: BAZEL_CAPSULE_SCHEMA_VERSION.to_string(),
         timestamp_utc: Utc::now().to_rfc3339(),
-        test_target: bazel_env.test_target.clone(),
+        test_target: bazel_env.test_target.as_deref().map(|t| scrubber.scrub(t)),
         test_workspace: bazel_env.test_workspace.clone(),
         runtime: public.target_kind,
         seed: cfg.seed,
@@ -2526,6 +2540,54 @@ mod tests {
         assert!(out.stdout.starts_with("...[truncated]\n"), "{}", &out.stdout[..40]);
         assert!(out.stdout.ends_with("partial SENTI\nLAST_LINE\n"));
         assert!(!out.stdout.contains("xxxx\nxxxx"), "first partial line is dropped");
+    }
+
+    #[test]
+    fn scrubber_multi_line_value_cut_by_the_tail_leaves_no_line() {
+        let value = "-----BEGIN SENTINEL KEY-----\r\nMIIEvQ_line_one_aaaa\r\nMIIEvQ_line_two_bbbb\nMIIEvQ_line_three_cc\n-----END SENTINEL KEY-----";
+        let s = SecretScrubber::new([("SERVICE_KEY", value)]);
+        let lines: Vec<&str> = value.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+        let output = format!("before\n{value}\nafter\n");
+        let start = output.find(value).unwrap();
+        // Every cut that lands inside the value (small cap): no line of it may survive.
+        for cut in start + 1..start + value.len() {
+            let tail = &output.as_bytes()[cut..];
+            let excerpt = s.scrub_excerpt(&tail_text(tail, true));
+            for line in &lines {
+                assert!(!excerpt.contains(line), "cut {cut}: {line:?} survived in {excerpt:?}");
+            }
+            assert!(excerpt.ends_with("after\n"), "{excerpt:?}");
+        }
+    }
+
+    #[test]
+    fn bazel_wrap_scrubs_test_target_in_reproduce_argv_and_capsule() {
+        let dir = TempDir::new().unwrap();
+        let bazel_env = BazelTestEnv::from_map(&BTreeMap::from([
+            (
+                "TEST_UNDECLARED_OUTPUTS_DIR".to_string(),
+                dir.path().join("undecl").display().to_string(),
+            ),
+            ("TEST_TARGET".to_string(), "//pkg:svc_SENTINELlbl_test".to_string()),
+        ]));
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert("API_TOKEN".to_string(), "SENTINELlbl".to_string());
+        let cfg = BazelWrapConfig {
+            extra_env,
+            test_command: vec!["/nonexistent/native_test".to_string()],
+            ..Default::default()
+        };
+        let report = run_bazel_wrap_with(&cfg, &bazel_env, |_| {
+            Ok(BazelProcessOutput { exit_code: 1, ..Default::default() })
+        })
+        .unwrap();
+        assert_eq!(report.reproduce_argv[2], "//pkg:svc_[REDACTED:API_TOKEN]_test");
+        assert!(!report.reproduce_command.contains("SENTINEL"), "{}", report.reproduce_command);
+        let capsule = fs::read_to_string(report.capsule_path.as_ref().unwrap()).unwrap();
+        let json = serde_json::to_string(&report).unwrap();
+        for s in [&json, &capsule] {
+            assert!(!s.contains("SENTINEL"), "{s}");
+        }
     }
 
     #[test]
