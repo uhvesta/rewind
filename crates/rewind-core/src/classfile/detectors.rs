@@ -7,6 +7,11 @@ use super::parser::{
     ACC_SYNCHRONIZED, ACC_VOLATILE,
 };
 
+/// Test-only javac-compiled fixture classes (seeded corpus + library false-positive shapes).
+#[cfg(test)]
+#[path = "corpus_fixtures.rs"]
+mod corpus_fixtures;
+
 // ---------------------------------------------------------------------------
 // Public contract types
 // ---------------------------------------------------------------------------
@@ -2222,20 +2227,45 @@ fn resolve_call_targets(
     out
 }
 
-#[derive(Default)]
-struct LockInterner {
+struct LockInterner<'p, 'a> {
+    prog: &'p ProgramIndex<'a>,
     ids: HashMap<LockId, u32>,
     locks: Vec<LockId>,
 }
 
-impl LockInterner {
+impl<'p, 'a> LockInterner<'p, 'a> {
+    fn new(prog: &'p ProgramIndex<'a>) -> Self {
+        Self {
+            prog,
+            ids: HashMap::new(),
+            locks: Vec::new(),
+        }
+    }
+
+    /// Intern a lock, canonicalizing field monitors to the class that DECLARES the field:
+    /// `Sub.mutex` and `Base.mutex` (an inherited field referenced through two subclasses, as in
+    /// Guava's `Synchronized$*` wrappers) are the same monitor slot, not two locks.
     fn intern(&mut self, lock: &LockId) -> u32 {
         if let Some(&id) = self.ids.get(lock) {
             return id;
         }
-        let id = u32::try_from(self.locks.len()).unwrap_or(u32::MAX);
+        let canon = match lock {
+            LockId::Field(owner, name) => match self.prog.resolve_field_flags(owner, name) {
+                Some((decl, _)) if &decl != owner => LockId::Field(decl, name.clone()),
+                _ => lock.clone(),
+            },
+            _ => lock.clone(),
+        };
+        let id = match self.ids.get(&canon) {
+            Some(&id) => id,
+            None => {
+                let id = u32::try_from(self.locks.len()).unwrap_or(u32::MAX);
+                self.ids.insert(canon.clone(), id);
+                self.locks.push(canon);
+                id
+            }
+        };
         self.ids.insert(lock.clone(), id);
-        self.locks.push(lock.clone());
         id
     }
 
@@ -2334,7 +2364,7 @@ fn detect_laog_cycles(
     notes: &mut Vec<String>,
 ) {
     let n = methods.len();
-    let mut interner = LockInterner::default();
+    let mut interner = LockInterner::new(prog);
     let mut method_index: MethodIndex<'_> = HashMap::with_capacity(n);
     for (i, am) in methods.iter().enumerate() {
         method_index
@@ -2481,11 +2511,12 @@ fn detect_laog_cycles(
                 continue;
             }
             let inner_id = interner.intern(&acq.lock);
-            for outer in &acq.held_before {
-                let outer_id = interner.intern(outer);
-                if outer_id == inner_id {
-                    continue;
-                }
+            let held_ids: Vec<u32> = acq.held_before.iter().map(|l| interner.intern(l)).collect();
+            // Re-entrant acquisition of a monitor already held orders nothing.
+            if held_ids.contains(&inner_id) {
+                continue;
+            }
+            for (outer, &outer_id) in acq.held_before.iter().zip(&held_ids) {
                 if let Some(self_ty) = is_symmetric_self_type(outer, &acq.lock) {
                     if !has_tiebreaker && reported_symmetric.insert((i, self_ty.clone())) {
                         let ty_dot = self_ty.replace('/', ".");
@@ -2548,6 +2579,11 @@ fn detect_laog_cycles(
                     } else {
                         raw
                     };
+                    // Re-entrant acquisition (e.g. okhttp `newStream` holding `writer` calls
+                    // `shutdown()`, which takes `writer` again) adds no ordering.
+                    if outer_ids.contains(&inner_id) {
+                        continue;
+                    }
                     let inner = interner.get(inner_id);
                     for (outer, &outer_id) in call.held_locks.iter().zip(&outer_ids) {
                         edge_work += 1;
@@ -2644,6 +2680,7 @@ fn detect_laog_cycles(
     }
 }
 
+/// Bounded elementary-cycle enumeration over one SCC at a time, deduplicated by node set.
 struct CycleSearch<'g, 'o> {
     graph: &'g BTreeMap<u32, BTreeMap<u32, EdgeWitness>>,
     locks: &'g [LockId],
@@ -2699,7 +2736,11 @@ impl<'g> CycleSearch<'g, '_> {
         let mut canonical = Vec::with_capacity(self.path.len());
         canonical.extend_from_slice(&self.path[min_pos..]);
         canonical.extend_from_slice(&self.path[..min_pos]);
-        if !self.seen.insert(canonical.clone()) {
+        // One finding per distinct lock set: other orderings of the same locks are the same
+        // ordering problem.
+        let mut node_set = self.path.clone();
+        node_set.sort_unstable();
+        if !self.seen.insert(node_set) {
             return;
         }
         let mut all_edges = self.edges.clone();
