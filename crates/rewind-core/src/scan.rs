@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1535,6 +1535,8 @@ struct IndexedTest {
     lang: Lang,
     stem: String,
     target: String,
+    /// Identifiers (length >= 3) the test source mentions.
+    words: HashSet<String>,
 }
 
 /// Test files of the scanned tree, and which production simple names (class or module
@@ -1565,15 +1567,20 @@ impl TestIndex {
             let src = String::from_utf8_lossy(&bytes);
             let idx = tests.len();
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            let mut words = HashSet::new();
             for_each_identifier(&src, |word| {
                 if word != stem && production_stems.contains(word) {
                     mentions.entry(word.to_string()).or_default().insert(idx);
+                }
+                if word.len() >= 3 && !words.contains(word) {
+                    words.insert(word.to_string());
                 }
             });
             tests.push(IndexedTest {
                 lang: *lang,
                 target: test_target_for(rel, path, *lang, &src),
                 stem,
+                words,
             });
         }
         TestIndex { tests, mentions }
@@ -1581,7 +1588,15 @@ impl TestIndex {
 
     /// Tests that reach production file `stem`: name matches (`FooTest`, `test_foo.py`)
     /// first, then tests whose source mentions the name; same runtime only, at most `cap`.
-    fn referencing_tests(&self, stem: &str, lang: Lang, cap: usize) -> Vec<&IndexedTest> {
+    /// With `member` (the method/field enclosing a finding), mention-only tests that also
+    /// name that member are preferred over ones that merely use another part of the class.
+    fn referencing_tests(
+        &self,
+        stem: &str,
+        lang: Lang,
+        member: Option<&str>,
+        cap: usize,
+    ) -> Vec<&IndexedTest> {
         let name_match = |t: &IndexedTest| match t.lang {
             Lang::Python => t.stem == format!("test_{stem}") || t.stem == format!("{stem}_test"),
             Lang::Java | Lang::Kotlin => ["Test", "Tests", "IT", "Spec", "TestCase"]
@@ -1592,11 +1607,20 @@ impl TestIndex {
             .filter(|&i| runtime_of(self.tests[i].lang) == runtime_of(lang) && name_match(&self.tests[i]))
             .collect();
         if let Some(set) = self.mentions.get(stem) {
-            for &i in set {
-                if runtime_of(self.tests[i].lang) == runtime_of(lang) && !out.contains(&i) {
-                    out.push(i);
-                }
-            }
+            let mentioning: Vec<usize> = set
+                .iter()
+                .copied()
+                .filter(|&i| runtime_of(self.tests[i].lang) == runtime_of(lang) && !out.contains(&i))
+                .collect();
+            let naming_member: Vec<usize> = match member {
+                Some(m) if m.len() >= 3 => mentioning
+                    .iter()
+                    .copied()
+                    .filter(|&i| self.tests[i].words.contains(m))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            out.extend(if naming_member.is_empty() { mentioning } else { naming_member });
         }
         out.truncate(cap);
         out.into_iter().map(|i| &self.tests[i]).collect()
@@ -1641,14 +1665,81 @@ fn grade_for_scope(f: &mut ScanFinding, test_source: bool, reached_note: Option<
     f.severity = severity_for_score(f.score).to_string();
 }
 
+/// `(file, line)` of a finding -> (runtime, test targets that exercise it).
+type NextSources = BTreeMap<(String, u32), (&'static str, Vec<String>)>;
+
+/// Name of the method/function enclosing line `idx` (or of the field declared on it), used to
+/// prefer tests that call that member. Searches upward at most 300 lines.
+fn enclosing_member(lines: &[&str], idx: usize, lang: Lang) -> Option<String> {
+    const NOT_METHODS: [&str; 14] = [
+        "if", "for", "while", "switch", "catch", "synchronized", "return", "new", "super", "this",
+        "else", "try", "throw", "assert",
+    ];
+    let trailing_ident = |s: &str| -> String {
+        let s = s.trim_end();
+        let start = s
+            .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        s[start..].to_string()
+    };
+    let first = lines.get(idx)?.trim();
+    // A static field declared on the finding's own line (`static final List ITEMS = ...`).
+    if lang == Lang::Java && contains_word(first, "static") {
+        if let Some(eq) = first.find('=') {
+            if first.find('(').map_or(true, |p| eq < p) && !first[..eq].ends_with(['=', '!', '<', '>']) {
+                let name = trailing_ident(&first[..eq]);
+                if !name.is_empty() && first[..eq].trim().contains(char::is_whitespace) {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    for i in (idx.saturating_sub(300)..=idx).rev() {
+        let line = lines.get(i)?.trim();
+        let decl = match lang {
+            Lang::Python => line.strip_prefix("def ").or_else(|| line.strip_prefix("async def ")),
+            Lang::Kotlin => line.find("fun ").map(|p| &line[p + 4..]),
+            Lang::Java => None,
+        };
+        if let Some(rest) = decl {
+            let name: String = rest
+                .trim_start()
+                .split('(')
+                .next()
+                .unwrap_or("")
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !name.is_empty() {
+                return Some(name);
+            }
+            continue;
+        }
+        if lang == Lang::Java {
+            let Some(paren) = line.find('(') else {
+                continue;
+            };
+            let prefix = line[..paren].trim_end();
+            if line.ends_with(';') || prefix.contains('=') || !prefix.contains(char::is_whitespace) {
+                continue;
+            }
+            let name = trailing_ident(prefix);
+            if !name.is_empty() && !NOT_METHODS.contains(&name.as_str()) && !prefix.ends_with('.') {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
 /// Group the non-low findings into runnable test targets (ranked by their best finding).
-fn build_next_checks(
-    findings: &[ScanFinding],
-    sources: &BTreeMap<String, (&'static str, Vec<String>)>,
-) -> Vec<ScanNextCheck> {
+fn build_next_checks(findings: &[ScanFinding], sources: &NextSources) -> Vec<ScanNextCheck> {
     let mut checks: Vec<ScanNextCheck> = Vec::new();
     for f in findings.iter().filter(|f| !f.is_low()) {
-        let Some((runtime, targets)) = sources.get(&f.file) else {
+        let Some((runtime, targets)) = sources.get(&(f.file.clone(), f.line)) else {
             continue;
         };
         for target in targets {
@@ -1939,7 +2030,7 @@ pub fn scan_directory(root: &Path) -> Result<ScanReport> {
     let files_scanned = files.len();
     let index = TestIndex::build(&files);
     let mut findings = Vec::new();
-    let mut next_sources: BTreeMap<String, (&'static str, Vec<String>)> = BTreeMap::new();
+    let mut next_sources: NextSources = BTreeMap::new();
 
     for (rel_file_ref, path, lang) in &files {
         let lang = *lang;
@@ -1954,7 +2045,7 @@ pub fn scan_directory(root: &Path) -> Result<ScanReport> {
             Vec::new()
         } else {
             index
-                .referencing_tests(file_stem, lang, MAX_REACHING_TESTS)
+                .referencing_tests(file_stem, lang, None, MAX_REACHING_TESTS)
                 .into_iter()
                 .map(|t| t.target.clone())
                 .collect()
@@ -2127,16 +2218,32 @@ pub fn scan_directory(root: &Path) -> Result<ScanReport> {
             );
         }
 
-        let reached_note = reaching.first().map(|t| format!(" (reached from test {t})"));
         for f in &mut findings[first_finding..] {
+            // Per finding, prefer tests that name the enclosing method/field, not just the class.
+            let targets: Vec<String> = match &own_target {
+                Some(t) => vec![t.clone()],
+                None if !reaching.is_empty() => {
+                    let member =
+                        enclosing_member(&no_string_lines, f.line.saturating_sub(1) as usize, lang);
+                    index
+                        .referencing_tests(file_stem, lang, member.as_deref(), MAX_REACHING_TESTS)
+                        .into_iter()
+                        .map(|t| t.target.clone())
+                        .collect()
+                }
+                None => index.python_dir_fallback(root, lang).into_iter().collect(),
+            };
+            let reached_note = if reaching.is_empty() {
+                None
+            } else {
+                targets.first().map(|t| format!(" (reached from test {t})"))
+            };
             grade_for_scope(f, test_source, reached_note.as_deref());
+            if let Some(t) = targets.first() {
+                f.suggested_target = Some(t.clone());
+            }
+            next_sources.insert((rel_file.clone(), f.line), (runtime_of(lang), targets));
         }
-        let targets: Vec<String> = match own_target {
-            Some(t) => vec![t],
-            None if !reaching.is_empty() => reaching,
-            None => index.python_dir_fallback(root, lang).into_iter().collect(),
-        };
-        next_sources.insert(rel_file, (runtime_of(lang), targets));
     }
 
     dedupe_and_rank(&mut findings);
