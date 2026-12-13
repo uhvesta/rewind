@@ -156,6 +156,7 @@ java_library(
 _AGENT_TEST_CLASSES = [
     ("agent_coexistence_test", "dev.rewind.agent.AgentCoexistenceTest"),
     ("agent_only_auto_session_test", "dev.rewind.agent.AgentOnlyAutoSessionTest"),
+    ("rewind_auto_session_test", "dev.rewind.rt.RewindAutoSessionTest"),
     ("atomics_agent_test", "dev.rewind.agent.AtomicsAgentTest"),
     ("bytecode_cache_correctness_test", "dev.rewind.agent.BytecodeCacheCorrectnessTest"),
     ("cooperative_socket_test", "dev.rewind.agent.CooperativeSocketTest"),
@@ -223,6 +224,7 @@ _AGENT_TEST_CLASSES = [
     ("shims_and_runner_test", "dev.rewind.rt.ShimsAndRunnerTest"),
     ("surgical_target_spec_parse_test", "dev.rewind.rt.SurgicalTargetSpecParseTest"),
     ("virtual_clock_horizon_rt_test", "dev.rewind.rt.VirtualClockHorizonRtTest"),
+    ("virtual_wall_clock_rt_test", "dev.rewind.rt.VirtualWallClockRtTest"),
     ("wakeup_and_pct_sync_test", "dev.rewind.rt.WakeupAndPctSyncTest"),
     ("warm_teardown_rt_test", "dev.rewind.rt.WarmTeardownRtTest"),
     ("wave1a_transformer_test", "dev.rewind.agent.Wave1ATransformerTest"),
@@ -231,6 +233,9 @@ _AGENT_TEST_CLASSES = [
     ("wave2b_pruning_and_surgical_test", "dev.rewind.agent.Wave2BPruningAndSurgicalTest"),
     ("wave2b_perf_and_undo_log_test", "dev.rewind.rt.Wave2BPerfAndUndoLogTest"),
     ("static_undo_soundness_rt_test", "dev.rewind.rt.StaticUndoSoundnessRtTest"),
+    ("static_undo_clinit_classification_test", "dev.rewind.agent.StaticUndoClinitClassificationTest"),
+    ("shared_undo_loader_registry_test", "dev.rewind.agent.SharedUndoLoaderRegistryTest"),
+    ("shared_undo_loader_key_test", "dev.rewind.agent.SharedUndoLoaderKeyTest"),
     ("wave34_runtime_and_runners_test", "dev.rewind.rt.Wave34RuntimeAndRunnersTest"),
 ]
 
