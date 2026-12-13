@@ -479,6 +479,27 @@ pub fn handle_diagnose(args: &DiagnoseArgs) -> Result<i32> {
                 };
                 next.push(format!("{cd}./gradlew {}", shell_quote_arg(task)));
             }
+        } else if action.tool == "fix_build_script" {
+            // Configuration-time failure: name the script line to edit, then the cheapest
+            // re-run that evaluates every build script again.
+            if let Some(w) = action.args.get("where").filter(|w| !w.is_null()) {
+                if let Some(file) = w.get("file").and_then(|v| v.as_str()) {
+                    let loc = match w.get("line").and_then(|v| v.as_u64()) {
+                        Some(l) => format!("{file}:{l}"),
+                        None => file.to_string(),
+                    };
+                    next.push(format!("edit {}", shell_quote_arg(&loc)));
+                }
+            }
+            let cd = if args.dir == Path::new(".") {
+                String::new()
+            } else {
+                format!("cd {} && ", shell_quote_arg(&args.dir.to_string_lossy()))
+            };
+            let cmd = format!("{cd}./gradlew help --stacktrace");
+            if !next.contains(&cmd) {
+                next.push(cmd);
+            }
         } else if action.tool == "rewind_gradle_check_build" {
             if let Some(tasks) = action.args.get("tasks").and_then(|v| v.as_array()) {
                 let task_list: Vec<String> = tasks

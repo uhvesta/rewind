@@ -1400,6 +1400,39 @@ fn diagnose_classifies_infra_lock_timeout_and_code_nosuchmethod_with_log() {
 }
 
 #[test]
+fn diagnose_configuration_failure_points_at_script_line_and_rerun() {
+    let proj = tempdir().unwrap();
+    let log = proj.path().join("cfg.log");
+    fs::write(
+        &log,
+        "FAILURE: Build failed with an exception.\n\n\
+         * Where:\nBuild file '/w/app/build.gradle' line: 42\n\n\
+         * What went wrong:\nA problem occurred evaluating root project 'app'.\n\
+         > Could not get unknown property 'releaseVersion' for root project 'app' of type org.gradle.api.Project.\n\n\
+         * Try:\n> Run with --stacktrace option to get the stack trace.\n\n\
+         BUILD FAILED in 2s\n",
+    )
+    .unwrap();
+
+    let out = Command::new(rewind_bin())
+        .args(["diagnose", "--dir"])
+        .arg(proj.path())
+        .arg("--log")
+        .arg(&log)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let next: Vec<&str> = txt.lines().filter_map(|l| l.strip_prefix("next: ")).collect();
+    assert_eq!(next.first().copied(), Some("edit /w/app/build.gradle:42"), "txt={txt}");
+    assert!(
+        next.iter().any(|n| n.ends_with("./gradlew help --stacktrace")),
+        "txt={txt}"
+    );
+    assert!(!next.contains(&"rewind ls"), "txt={txt}");
+}
+
+#[test]
 fn diff_artifacts_classifies_properties_lambda_reordered_abs_path_and_writers() {
     let dir = tempdir().unwrap();
     let jar_a = dir.path().join("a.jar");
