@@ -156,7 +156,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--rewind-fault-inject",
         action="append",
         default=None,
-        help="Deterministic external fault/latency injection (net-latency, net-error, proc-latency, proc-error, tcp-partial-read, subprocess-slow, subprocess-fail, all)",
+        help="Deterministic external fault/latency injection (net-latency, net-error, proc-latency, proc-error, tcp-partial-read, subprocess-slow, subprocess-fail, all; plus opt-in asyncio-order-chaos, not covered by all, which explores asyncio callback orders CPython never produces)",
     )
     group.addoption(
         "--rewind-clock-chaos",
