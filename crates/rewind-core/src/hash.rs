@@ -262,6 +262,23 @@ pub fn feed_perturbations(hasher: &mut Sha256, perturbations: &PerturbationConfi
             hasher.update(b"\0");
         }
     }
+    if perturbations.sleep_scale_factor.is_some() || perturbations.sleep_scale_site.is_some() {
+        hasher.update(b"perturbations-v8\0");
+        for value in [
+            perturbations.sleep_scale_factor.as_deref(),
+            perturbations.sleep_scale_site.as_deref(),
+        ] {
+            match value {
+                Some(v) => {
+                    hasher.update(b"1:");
+                    hasher.update((v.len() as u64).to_le_bytes());
+                    hasher.update(v.as_bytes());
+                }
+                None => hasher.update(b"0"),
+            }
+            hasher.update(b"\0");
+        }
+    }
 }
 
 fn feed_executor_descriptors_file(
@@ -1009,6 +1026,21 @@ mod tests {
                         "http:api.example.com:/v1/orders:1=stream_reset",
                     )
                     .unwrap()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "sleep_scale_starve",
+                PerturbationConfig {
+                    sleep_scale_factor: Some("starve".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "sleep_scale_starve_site",
+                PerturbationConfig {
+                    sleep_scale_factor: Some("starve".to_string()),
+                    sleep_scale_site: Some("A.java:3".to_string()),
                     ..Default::default()
                 },
             ),

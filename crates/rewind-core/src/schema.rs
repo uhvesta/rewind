@@ -421,6 +421,14 @@ pub struct PerturbationConfig {
     pub net_replay: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub propagate_children: bool,
+    /// Per-site sleep scaling (`0x`, `2x`, `never`, `starve`; JVM also takes any `<n>x`), exported to the
+    /// worker as `REWIND_SLEEP_SCALE`. Recorded so `replay`/`fork` of a sleep-sweep probe re-applies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_scale_factor: Option<String>,
+    /// Sleep-site filter for [`Self::sleep_scale_factor`] (`File.java:line`; absent = every site),
+    /// exported as `REWIND_SLEEP_SITE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_scale_site: Option<String>,
     /// Effective scheduler calibration the worker received (record-only: `run.json` key
     /// `calibration`). Not a perturbation: ignored by [`PerturbationConfig::is_default`],
     /// `hash::feed_perturbations` (so `inputsHash` and cache keys are unchanged), and never
@@ -516,6 +524,8 @@ impl PerturbationConfig {
             && !self.net_record
             && !self.net_replay
             && !self.propagate_children
+            && self.sleep_scale_factor.is_none()
+            && self.sleep_scale_site.is_none()
     }
 }
 

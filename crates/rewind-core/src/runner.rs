@@ -675,6 +675,14 @@ pub(crate) fn build_worker_env_map(
     if let Some(ms) = req.perturbations.queue_delay_max_ms {
         env.insert("REWIND_QUEUE_DELAY_MAX_MS".to_string(), ms.to_string());
     }
+    // Recorded sleep scaling (F-PREEMPT-80): both runtimes read these variables, and taking them from the
+    // request (not an ad-hoc overlay) is what lets `replay`/`fork` of a sleep-sweep probe re-apply them.
+    if let Some(ref factor) = req.perturbations.sleep_scale_factor {
+        env.insert("REWIND_SLEEP_SCALE".to_string(), factor.clone());
+    }
+    if let Some(ref site) = req.perturbations.sleep_scale_site {
+        env.insert("REWIND_SLEEP_SITE".to_string(), site.clone());
+    }
 
     env
 }

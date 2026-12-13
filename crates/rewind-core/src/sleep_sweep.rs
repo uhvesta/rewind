@@ -266,6 +266,10 @@ pub fn execute_sleep_sweep_with_signature(
                     fork_req.perturbations.timeout_chaos = true;
                 }
             }
+            // Recorded in run.json (and exported to the worker from there), so `rewind replay` of a
+            // probe re-applies the scaling instead of replaying it unscaled (F-PREEMPT-80).
+            fork_req.perturbations.sleep_scale_factor = Some(mode.as_str().to_string());
+            fork_req.perturbations.sleep_scale_site = Some(site.loc.clone());
 
             let overlay = EnvOverlayAdapter {
                 inner: adapter,
@@ -600,6 +604,16 @@ exit 0
             .unwrap();
         assert!(zero_x_probe.flipped);
         assert_eq!(zero_x_probe.fork_from_step, 1);
+        // F-PREEMPT-80: the scaling is recorded, so `rewind replay` of the probe re-applies it.
+        let (zero_x_rec, _) = store.read_run_record(&zero_x_probe.run_id).unwrap();
+        assert_eq!(
+            zero_x_rec.perturbations.sleep_scale_factor.as_deref(),
+            Some("0x")
+        );
+        assert_eq!(
+            zero_x_rec.perturbations.sleep_scale_site.as_deref(),
+            Some("WorkerTest.java:20")
+        );
 
         let never_probe = report
             .probes
@@ -609,6 +623,23 @@ exit 0
         assert!(never_probe.flipped);
         assert_eq!(never_probe.status, RunStatus::Timeout);
         assert_eq!(never_probe.fork_from_step, 2);
+    }
+
+    #[test]
+    fn recorded_sleep_scale_is_exported_to_the_worker_env() {
+        // F-PREEMPT-80: replay rebuilds the request from run.json; the worker env must follow it.
+        let mut req = base_req("SleepSync");
+        req.perturbations.sleep_scale_factor = Some("starve".to_string());
+        req.perturbations.sleep_scale_site = Some("SleepSync.java:20".to_string());
+        let env = crate::runner::build_worker_env_map(&req, &[]);
+        assert_eq!(env.get("REWIND_SLEEP_SCALE").map(String::as_str), Some("starve"));
+        assert_eq!(
+            env.get("REWIND_SLEEP_SITE").map(String::as_str),
+            Some("SleepSync.java:20")
+        );
+        let plain = crate::runner::build_worker_env_map(&base_req("SleepSync"), &[]);
+        assert!(!plain.contains_key("REWIND_SLEEP_SCALE"));
+        assert!(!plain.contains_key("REWIND_SLEEP_SITE"));
     }
 
     #[test]
