@@ -410,10 +410,11 @@ fn scrub_secret_patterns(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
     for (s, e) in spans {
-        if e <= pos {
+        if s < pos {
+            // Overlaps the redaction just emitted: extend it, no second marker.
+            pos = pos.max(e);
             continue;
         }
-        let s = s.max(pos);
         out.push_str(&text[pos..s]);
         out.push_str(REDACTED);
         pos = e;
