@@ -333,6 +333,13 @@ public final class TwoPassMethodAnalyzer {
             }
         }
 
+        // A1:BC-19: nestmates (class files 55+) write each other's private fields directly, from class files this
+        // local analysis never sees, so a private field of a nest member is not provably effectively final.
+        if (classNode.nestHostClass != null || (classNode.nestMembers != null && !classNode.nestMembers.isEmpty())) {
+            privateStaticCandidates.clear();
+            privateInstanceCandidates.clear();
+        }
+
         // Pass 1: Local effectively-final field detection.
         Set<String> localEfFields = detectLocalEffectivelyFinalFields(
                 classNode, className, privateStaticCandidates, privateInstanceCandidates);
