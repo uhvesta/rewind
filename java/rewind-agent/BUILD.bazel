@@ -193,6 +193,7 @@ _AGENT_TEST_CLASSES = [
     ("loader_universe_type_info_test", "dev.rewind.agent.LoaderUniverseTypeInfoTest"),
     ("rewind_instrumentation_coverage_test", "dev.rewind.rt.RewindInstrumentationCoverageTest"),
     ("abort_finalization_race_rt_test", "dev.rewind.rt.AbortFinalizationRaceRtTest"),
+    ("abort_interrupt_hygiene_rt_test", "dev.rewind.rt.AbortInterruptHygieneRtTest"),
     ("abort_unwind_rt_test", "dev.rewind.rt.AbortUnwindRtTest"),
     ("atomics_rt_test", "dev.rewind.rt.AtomicsRtTest"),
     ("causal_proof_runtime_test", "dev.rewind.rt.CausalProofRuntimeTest"),

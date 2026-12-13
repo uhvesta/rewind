@@ -11404,6 +11404,9 @@ public final class RewindScheduler {
     private static final long ABORT_FINALIZE_WAIT_MS = 2_000L;
     private static volatile boolean runnerOwnedProcess = false;
     private volatile int abortSupervisorPhase = 0;
+    /** F-RTSOUND-17 (R2): threads whose interrupt flag the supervisor set (they had none of their own). */
+    private final Set<Thread> abortInterruptedThreads =
+            Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<Thread, Boolean>());
     private volatile Thread abortFinalizerThread = null;
     private volatile SessionResult abortFinalizedResult = null;
     private final java.util.concurrent.CountDownLatch abortFinalizedLatch = new java.util.concurrent.CountDownLatch(1);
@@ -11485,12 +11488,24 @@ public final class RewindScheduler {
             return;
         }
         List<Thread> owned = new ArrayList<>();
+        testSeam("before_supervisor_interrupt");
         try {
             if (schedLock.tryLock(100L, TimeUnit.MILLISECONDS)) {
                 try {
-                    for (ThreadState ts : threadsById.values()) {
-                        if (!ts.exited && !ts.adopted && ts.javaThread != null && ts.javaThread.isAlive()) {
-                            owned.add(ts.javaThread);
+                    // F-RTSOUND-17 (R6): endSession sets `finished` under schedLock; delivering under it after the
+                    // re-check means no interrupt lands once endSession began (it would hit the next test or seed).
+                    if (!finished) {
+                        for (ThreadState ts : threadsById.values()) {
+                            if (!ts.exited && !ts.adopted && ts.javaThread != null && ts.javaThread.isAlive()) {
+                                owned.add(ts.javaThread);
+                            }
+                        }
+                        abortSupervisorPhase = 3;
+                        for (Thread t : owned) {
+                            if (!t.isInterrupted()) {
+                                abortInterruptedThreads.add(t); // R2: endSession clears only a flag we set
+                            }
+                            t.interrupt();
                         }
                     }
                 } finally {
@@ -11503,9 +11518,6 @@ public final class RewindScheduler {
             return;
         }
         abortSupervisorPhase = 3;
-        for (Thread t : owned) {
-            t.interrupt();
-        }
         if (awaitSessionEndedQuietly(deadlineMs - graceMs) || finished) {
             return;
         }
@@ -11561,6 +11573,7 @@ public final class RewindScheduler {
         if (finalizer == null || finalizer == Thread.currentThread()) {
             return null;
         }
+        clearSupervisorInterruptOfCaller(); // phase 3 is over once a finalizer exists
         testSeam("await_finalized_result");
         try {
             abortFinalizedLatch.await(abortFinalizeWaitMs(), TimeUnit.MILLISECONDS);
@@ -11568,6 +11581,17 @@ public final class RewindScheduler {
             Thread.currentThread().interrupt();
         }
         return abortFinalizedResult;
+    }
+
+    /**
+     * F-RTSOUND-17 (R2): clears the calling thread's interrupt flag only when the abort supervisor set it; an
+     * interrupt the thread already had stays. Called once the supervisor can no longer deliver (after
+     * {@code finished} is set under schedLock, or once the finalizer exists).
+     */
+    private void clearSupervisorInterruptOfCaller() {
+        if (!abortInterruptedThreads.isEmpty() && abortInterruptedThreads.remove(Thread.currentThread())) {
+            Thread.interrupted();
+        }
     }
 
     private void checkAbortedLocked() {
@@ -12193,6 +12217,7 @@ public final class RewindScheduler {
         } finally {
             schedLock.unlock();
         }
+        clearSupervisorInterruptOfCaller(); // F-RTSOUND-17: `finished` is set; no supervisor interrupt follows
 
         try {
             testSeam("before_result_write");
