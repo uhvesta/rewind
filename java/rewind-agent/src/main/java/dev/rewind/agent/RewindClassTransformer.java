@@ -3947,7 +3947,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
             // Future.get() / Future.get(long, TimeUnit) / FutureTask.get(...) -> cooperative parking
             if ((opcode == Opcodes.INVOKEINTERFACE && FUTURE_INTERFACE_OWNERS.contains(owner))
-                    || (opcode == Opcodes.INVOKEVIRTUAL && FUTURE_CONCRETE_OWNERS.contains(owner))) {
+                    || (opcode == Opcodes.INVOKEVIRTUAL && FUTURE_CONCRETE_OWNERS.contains(owner))
+                    || ((opcode == Opcodes.INVOKEINTERFACE || opcode == Opcodes.INVOKEVIRTUAL)
+                        && "get".equals(name) && isFutureGetDescriptor(descriptor) && isFutureSubtypeOwner(owner))) {
                 if ("get".equals(name) && "()Ljava/lang/Object;".equals(descriptor)) {
                     pushFileLine();
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "futureGet",
@@ -6291,6 +6293,58 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             } else {
                 mv.visitVarInsn(Opcodes.ALOAD, 0);
             }
+        }
+
+        private static boolean isFutureGetDescriptor(String descriptor) {
+            return "()Ljava/lang/Object;".equals(descriptor)
+                    || "(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;".equals(descriptor);
+        }
+
+        /**
+         * A1:BC-17: is {@code owner} a subtype of {@code java.util.concurrent.Future} outside the fixed JDK owner sets
+         * (a FutureTask subclass, a custom Future interface, ...)? Its {@code get()} then overrides Future.get, and
+         * the hook keeps an overriding implementation's semantics (it calls it as-is). A hierarchy that cannot be
+         * read is left untouched and recorded as a coverage gap.
+         */
+        private boolean isFutureSubtypeOwner(String owner) {
+            if (owner == null || owner.startsWith("[") || owner.startsWith("dev/rewind/rt/")
+                    || FUTURE_INTERFACE_OWNERS.contains(owner) || FUTURE_CONCRETE_OWNERS.contains(owner)) {
+                return false;
+            }
+            java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<String>();
+            java.util.HashSet<String> visited = new java.util.HashSet<String>();
+            queue.add(owner);
+            visited.add(owner);
+            boolean unknown = false;
+            while (!queue.isEmpty()) {
+                String cur = queue.poll();
+                TypeInfo info = readTypeInfo(loader, cur);
+                if (info == null) {
+                    unknown = true;
+                    continue;
+                }
+                List<String> parents = new ArrayList<String>();
+                if (info.superName != null) {
+                    parents.add(info.superName);
+                }
+                if (info.interfaces != null) {
+                    parents.addAll(Arrays.asList(info.interfaces));
+                }
+                for (String parent : parents) {
+                    if ("java/util/concurrent/Future".equals(parent)) {
+                        return true;
+                    }
+                    if (!"java/lang/Object".equals(parent) && visited.add(parent)) {
+                        queue.add(parent);
+                    }
+                }
+            }
+            if (unknown) {
+                dev.rewind.rt.RewindInstrumentationCoverage.record(
+                        className, dev.rewind.rt.RewindInstrumentationCoverage.KIND_DEGRADED,
+                        "future_get_owner_unresolved: " + owner + ".get", null);
+            }
+            return false;
         }
 
         private void pushFileLine() {
