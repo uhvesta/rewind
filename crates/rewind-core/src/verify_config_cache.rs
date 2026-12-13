@@ -33,6 +33,11 @@ pub struct VerifyConfigCacheConfig {
     pub problems_mode: ConfigCacheProblemsMode,
     #[serde(default = "default_true")]
     pub clear_cache_before_cold_run: bool,
+    /// Append `--rerun-tasks` to the cold run only, so every requested task executes its
+    /// actions (an UP-TO-DATE task never runs the code that may violate the configuration
+    /// cache at execution time). The warm run stays without it and still proves reuse.
+    #[serde(default)]
+    pub rerun_tasks: bool,
 }
 
 impl Default for VerifyConfigCacheConfig {
@@ -43,6 +48,7 @@ impl Default for VerifyConfigCacheConfig {
             gradle_args: Vec::new(),
             problems_mode: ConfigCacheProblemsMode::Fail,
             clear_cache_before_cold_run: true,
+            rerun_tasks: false,
         }
     }
 }
@@ -84,6 +90,10 @@ pub struct ConfigCacheFinding {
     pub message: String,
     pub remediation: String,
     pub source: String,
+    /// First non-Gradle, non-JDK stack frame of the problem (from the report's `error`),
+    /// i.e. the code that actually violated the configuration-cache contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub culprit_frame: Option<String>,
 }
 
 /// Summary of either the cold or warm Gradle invocation during verification.
@@ -99,6 +109,32 @@ pub struct ConfigCacheRunSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_miss_reason: Option<String>,
     pub reported_problem_count: usize,
+    /// Tasks that executed their actions (from "N actionable tasks: X executed, ..."; per-task
+    /// lines when the summary line is absent). `None` when Gradle printed neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_tasks: Option<usize>,
+    /// Tasks that did not execute (UP-TO-DATE / FROM-CACHE / NO-SOURCE / SKIPPED).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_tasks: Option<usize>,
+    /// Paths of skipped tasks when Gradle printed per-task lines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_task_paths: Vec<String>,
+}
+
+/// How much of the requested task graph executed in the cold run.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionCoverage {
+    /// Every task executed its actions: execution-time problems were checked.
+    Full,
+    /// Some tasks were skipped (UP-TO-DATE / FROM-CACHE / NO-SOURCE): their execution-time
+    /// problems were not checked.
+    Partial,
+    /// No task executed: only configuration-time problems and store/reuse were checked.
+    None,
+    /// Gradle printed no task outcomes.
+    #[default]
+    Unknown,
 }
 
 /// What the cold run actually established about the configuration-cache entry.
@@ -123,6 +159,17 @@ pub struct VerifyConfigCacheReport {
     /// `store_then_reuse`, `reuse_only` or `not_established` (see [`ConfigCacheProofMode`]).
     #[serde(default)]
     pub proof_mode: ConfigCacheProofMode,
+    /// Tasks executed / skipped in the cold run (see [`ConfigCacheRunSummary`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_tasks: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_tasks: Option<usize>,
+    #[serde(default)]
+    pub execution_coverage: ExecutionCoverage,
+    /// `--rerun-tasks` on the cold run changed the configuration cache key, so reuse was
+    /// proven with an extra store/reuse pair without it (`warmRun` is the final reuse run).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rerun_changed_cache_key: bool,
     pub cold_run: ConfigCacheRunSummary,
     pub warm_run: ConfigCacheRunSummary,
     pub report_files: Vec<String>,
@@ -272,6 +319,7 @@ pub fn parse_config_cache_stdout(
                 message: line.to_string(),
                 remediation,
                 source: "stdout".to_string(),
+                culprit_frame: None,
             });
             continue;
         }
@@ -296,9 +344,15 @@ pub fn parse_config_cache_stdout(
                 message: line.to_string(),
                 remediation,
                 source: "stdout".to_string(),
+                culprit_frame: None,
             });
         }
     }
+
+    let (executed, skipped, skipped_paths) = parse_task_outcomes(stdout, stderr);
+    summary.executed_tasks = executed;
+    summary.skipped_tasks = skipped;
+    summary.skipped_task_paths = skipped_paths;
 
     dedup_findings(&mut findings);
     (summary, findings)
@@ -369,8 +423,13 @@ pub fn parse_config_cache_report_json(
             }
         }
 
-        let remediation =
-            remediation_for_finding(kind, location.as_deref(), input_name.as_deref());
+        let culprit_frame = entry.get("error").and_then(extract_culprit_frame);
+        let remediation = match culprit_frame.as_deref() {
+            Some(frame) if !is_project_build_logic_frame(frame) => {
+                third_party_remediation(frame, location.as_deref())
+            }
+            _ => remediation_for_finding(kind, location.as_deref(), input_name.as_deref()),
+        };
         findings.push(ConfigCacheFinding {
             kind,
             location,
@@ -378,6 +437,7 @@ pub fn parse_config_cache_report_json(
             message,
             remediation,
             source: source_label.to_string(),
+            culprit_frame,
         });
     }
 
@@ -528,34 +588,60 @@ where
 
     let args = build_gradle_args(cfg);
 
-    // Run 1: Cold run (populate configuration cache).
+    // Run 1: Cold run (populate configuration cache). `--rerun-tasks` applies to it only.
+    let mut cold_args = args.clone();
+    if cfg.rerun_tasks && !cold_args.iter().any(|a| a == "--rerun-tasks") {
+        cold_args.push("--rerun-tasks".to_string());
+    }
     let cold_out = runner(&GradleInvocation {
         work_dir: cfg.project_dir.clone(),
-        args: args.clone(),
+        args: cold_args.clone(),
     })?;
     let (mut cold_run, cold_findings) =
         parse_config_cache_stdout(&cold_out.stdout, &cold_out.stderr);
     cold_run.label = "cold".to_string();
-    cold_run.args = args.clone();
+    cold_run.args = cold_args;
     cold_run.exit_code = cold_out.exit_code;
 
-    // Run 2: Warm run (verify configuration cache reuse).
-    let (warm_run, warm_findings) = if cold_run.exit_code == 0 || cold_run.cache_stored {
+    let mut run_warm = |label: &str| -> Result<(ConfigCacheRunSummary, Vec<ConfigCacheFinding>)> {
         let warm_out = runner(&GradleInvocation {
             work_dir: cfg.project_dir.clone(),
             args: args.clone(),
         })?;
         let (mut parsed_warm, parsed_findings) =
             parse_config_cache_stdout(&warm_out.stdout, &warm_out.stderr);
-        parsed_warm.label = "warm".to_string();
-        parsed_warm.args = args;
+        parsed_warm.label = label.to_string();
+        parsed_warm.args = args.clone();
         parsed_warm.exit_code = warm_out.exit_code;
-        (parsed_warm, parsed_findings)
+        Ok((parsed_warm, parsed_findings))
+    };
+
+    // Run 2: Warm run (verify configuration cache reuse).
+    let mut rerun_changed_cache_key = false;
+    let (warm_run, warm_findings) = if cold_run.exit_code == 0 || cold_run.cache_stored {
+        let (first_warm, first_findings) = run_warm("warm")?;
+        // If `--rerun-tasks` is part of the cache key, the warm run stores a fresh entry
+        // (no invalidation reason). Prove reuse with one more run without it.
+        if cfg.rerun_tasks
+            && first_warm.exit_code == 0
+            && first_warm.cache_stored
+            && !first_warm.cache_reused
+            && first_warm.cache_miss_reason.is_none()
+            && first_findings.is_empty()
+        {
+            rerun_changed_cache_key = true;
+            let (second_warm, mut second_findings) = run_warm("warm-after-rerun-store")?;
+            let mut all = first_findings;
+            all.append(&mut second_findings);
+            (second_warm, all)
+        } else {
+            (first_warm, first_findings)
+        }
     } else {
         (
             ConfigCacheRunSummary {
                 label: "warm".to_string(),
-                args,
+                args: args.clone(),
                 exit_code: cold_run.exit_code,
                 cache_stored: false,
                 cache_reused: false,
@@ -564,6 +650,7 @@ where
                     "Cold run failed to store configuration cache entry".to_string(),
                 ),
                 reported_problem_count: 0,
+                ..Default::default()
             },
             Vec::new(),
         )
@@ -584,11 +671,6 @@ where
         })
         .cloned()
         .collect();
-    let clean_pass_both_runs = cold_run.exit_code == 0
-        && warm_run.exit_code == 0
-        && cold_run.reported_problem_count == 0
-        && warm_run.reported_problem_count == 0
-        && findings.is_empty();
     let reported_paths = if !fresh_report_paths.is_empty() {
         &fresh_report_paths
     } else {
@@ -599,14 +681,10 @@ where
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
-    let paths_to_parse: &[PathBuf] = if !fresh_report_paths.is_empty() {
-        &fresh_report_paths
-    } else if clean_pass_both_runs && !pre_existing_reports.is_empty() {
-        // Do not fail a clean pass because of stale reports left from earlier runs.
-        &[]
-    } else {
-        &all_report_paths
-    };
+    // Only reports written by these two invocations (new path or changed mtime) are parsed:
+    // a stale report from an earlier build must never be blamed for this run (A5:V03).
+    let paths_to_parse: &[PathBuf] = &fresh_report_paths;
+    let mut report_findings = Vec::new();
 
     for path in paths_to_parse {
         let Ok(content) = fs::read_to_string(path) else {
@@ -622,9 +700,20 @@ where
             parse_config_cache_report_json(&content, "report-json")
         };
         if let Ok(items) = parsed {
-            findings.extend(items);
+            report_findings.extend(items);
         }
     }
+    // The report carries the stack and the culprit frame: it supersedes the console bullet
+    // for the same problem (same kind at the same task/location).
+    findings.retain(|f| {
+        f.source != "stdout"
+            || !report_findings.iter().any(|r| {
+                r.kind == f.kind
+                    && normalize_finding_location(r.location.as_deref())
+                        == normalize_finding_location(f.location.as_deref())
+            })
+    });
+    findings.extend(report_findings);
 
     dedup_findings(&mut findings);
 
@@ -645,6 +734,7 @@ where
             ),
             remediation: remediation_for_finding(kind, None, None),
             source: "problem-count".to_string(),
+            culprit_frame: None,
         });
     }
 
@@ -697,9 +787,42 @@ where
         &undeclared_inputs,
     );
 
+    let execution_coverage = match (cold_run.executed_tasks, cold_run.skipped_tasks) {
+        (Some(0), Some(_)) => ExecutionCoverage::None,
+        (Some(_), Some(0)) => ExecutionCoverage::Full,
+        (Some(_), Some(_)) => ExecutionCoverage::Partial,
+        _ => ExecutionCoverage::Unknown,
+    };
+    let mut summary = summary;
+    if passed && execution_coverage == ExecutionCoverage::None {
+        summary = format!(
+            "Configuration cache store/reuse PASSED, but NO task executed in the cold run (executionCoverage=none): execution-time configuration cache problems were not checked; rerun with --rerun-tasks. {summary}"
+        );
+    } else if passed && execution_coverage == ExecutionCoverage::Partial {
+        let skipped = cold_run.skipped_tasks.unwrap_or(0);
+        let total = skipped + cold_run.executed_tasks.unwrap_or(0);
+        let named = if cold_run.skipped_task_paths.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", cold_run.skipped_task_paths.join(", "))
+        };
+        summary = format!(
+            "{summary} {skipped} of {total} task(s) were skipped in the cold run (up-to-date / from-cache / no-source){named}: their execution-time configuration cache problems were not checked; rerun with --rerun-tasks."
+        );
+    }
+    if rerun_changed_cache_key {
+        summary = format!(
+            "{summary} Note: --rerun-tasks changed the configuration cache key, so reuse was proven with an extra store/reuse pair without it."
+        );
+    }
+
     Ok(VerifyConfigCacheReport {
         passed,
         proof_mode,
+        executed_tasks: cold_run.executed_tasks,
+        skipped_tasks: cold_run.skipped_tasks,
+        execution_coverage,
+        rerun_changed_cache_key,
         cold_run,
         warm_run,
         report_files,
@@ -912,6 +1035,7 @@ fn parse_problem_line(body: &str, source: &str) -> ConfigCacheFinding {
         message,
         remediation,
         source: source.to_string(),
+        culprit_frame: None,
     }
 }
 
@@ -977,6 +1101,14 @@ fn extract_location_from_bullet(body: &str) -> Option<String> {
     ];
     for prefix in prefixes {
         if let Some(rest) = body.strip_prefix(prefix) {
+            // Gradle 8.x quotes the location with backticks: "Task `:jar` of type `...`: ...".
+            if let Some(after) = rest.strip_prefix('`') {
+                if let Some((quoted, _)) = after.split_once('`') {
+                    if !quoted.trim().is_empty() {
+                        return Some(quoted.trim().to_string());
+                    }
+                }
+            }
             if let Some(quoted) = extract_first_single_quoted(rest) {
                 return Some(quoted);
             }
@@ -1115,6 +1247,156 @@ fn extract_error_message(error_val: &Value) -> String {
         }
     }
     String::new()
+}
+
+/// Collect raw text (`text` / `name` tokens, plain strings) of a report `error` value.
+fn collect_raw_text(val: &Value, out: &mut String) {
+    match val {
+        Value::String(s) => out.push_str(s),
+        Value::Array(arr) => arr.iter().for_each(|v| collect_raw_text(v, out)),
+        Value::Object(obj) => {
+            for key in ["text", "name"] {
+                if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                    out.push_str(s);
+                }
+            }
+            for key in ["parts", "summary"] {
+                if let Some(v) = obj.get(key) {
+                    out.push('\n');
+                    collect_raw_text(v, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+const PLATFORM_FRAME_PREFIXES: &[&str] = &[
+    "org.gradle.",
+    "worker.org.gradle.",
+    "java.",
+    "javax.",
+    "jdk.",
+    "sun.",
+    "com.sun.",
+    "kotlin.",
+    "org.jetbrains.kotlin.",
+    "groovy.",
+    "org.codehaus.groovy.",
+    "org.apache.groovy.",
+];
+
+/// First stack frame of a report `error` (its `parts` stack, then its `summary`) that is not
+/// Gradle, JDK, Kotlin or Groovy runtime code.
+fn extract_culprit_frame(error_val: &Value) -> Option<String> {
+    let mut raw = String::new();
+    collect_raw_text(error_val, &mut raw);
+    let mut pending_at = false;
+    for line in raw.lines() {
+        let line = line.trim();
+        let frame = if let Some(rest) = line.strip_prefix("at ") {
+            rest.trim()
+        } else if pending_at && !line.is_empty() {
+            // Summary tokens come as `at ` + `<frame>` on separate tokens.
+            line
+        } else {
+            pending_at = line == "at";
+            continue;
+        };
+        pending_at = false;
+        if frame.is_empty() || !frame.contains('(') {
+            continue;
+        }
+        if PLATFORM_FRAME_PREFIXES.iter().any(|p| frame.starts_with(p)) {
+            continue;
+        }
+        return Some(frame.to_string());
+    }
+    None
+}
+
+/// Heuristic: is this frame in the project's own build scripts (Groovy/Kotlin DSL script
+/// classes live in the default package and point at a `.gradle` / `.gradle.kts` file)?
+/// A fully qualified class compiled from a `.java`/`.kt`/`.groovy` source is plugin code.
+fn is_project_build_logic_frame(frame: &str) -> bool {
+    let (class_and_method, file) = match frame.split_once('(') {
+        Some((c, rest)) => (c, rest.trim_end_matches(')')),
+        None => (frame, ""),
+    };
+    let file = file.rsplit_once(':').map_or(file, |(f, _)| f);
+    if file.ends_with(".gradle") || file.ends_with(".gradle.kts") || file.ends_with(".kts") {
+        return true;
+    }
+    if frame.contains("/buildSrc/") {
+        return true;
+    }
+    // Script classes have no package: `build_abc123$_run_closure1.doCall`, `Build_gradle.<init>`.
+    let class = class_and_method
+        .rsplit_once('.')
+        .map_or(class_and_method, |(c, _)| c);
+    !class.contains('.')
+}
+
+fn third_party_remediation(frame: &str, location: Option<&str>) -> String {
+    let task = location
+        .map(str::trim)
+        .filter(|l| l.starts_with(':'))
+        .map(|l| format!("task `{l}`"))
+        .unwrap_or_else(|| "the affected task".to_string());
+    format!(
+        "The violating call is in plugin code outside this project's build scripts (`{frame}`), not in your build logic. If it is a third-party plugin, upgrade it to a configuration-cache compatible release, or until then mark {task} with `notCompatibleWithConfigurationCache(\"<plugin> is not configuration-cache compatible\")`; if it is your own buildSrc/included-build plugin, fix the call there."
+    )
+}
+
+/// Parse Gradle task outcomes: `(executed, skipped, skipped_task_paths)`.
+///
+/// Primary source: the `N actionable task(s): X executed, Y up-to-date, ...` line. Per-task
+/// `> Task :x UP-TO-DATE|FROM-CACHE|NO-SOURCE|SKIPPED` lines provide the skipped paths and
+/// the counts when the summary line is absent.
+fn parse_task_outcomes(stdout: &str, stderr: &str) -> (Option<usize>, Option<usize>, Vec<String>) {
+    const SKIPPED: [&str; 4] = ["UP-TO-DATE", "FROM-CACHE", "NO-SOURCE", "SKIPPED"];
+    let mut summary: Option<(usize, usize)> = None;
+    let mut executed_lines = 0usize;
+    let mut skipped_paths = Vec::new();
+    let mut saw_task_line = false;
+    for line in stdout.lines().chain(stderr.lines()) {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("> Task ") {
+            let mut parts = rest.split_whitespace();
+            let Some(path) = parts.next() else { continue };
+            saw_task_line = true;
+            match parts.last() {
+                Some(outcome) if SKIPPED.contains(&outcome) => skipped_paths.push(path.to_string()),
+                _ => executed_lines += 1,
+            }
+            continue;
+        }
+        let Some(idx) = line.find(" actionable task") else {
+            continue;
+        };
+        let Ok(total) = line[..idx].trim().parse::<usize>() else {
+            continue;
+        };
+        let executed = line
+            .split_once(':')
+            .map(|(_, counts)| {
+                counts
+                    .split(',')
+                    .filter_map(|c| {
+                        let mut it = c.split_whitespace();
+                        let n = it.next()?.parse::<usize>().ok()?;
+                        it.next().filter(|w| w.starts_with("executed")).map(|_| n)
+                    })
+                    .sum::<usize>()
+            })
+            .unwrap_or(0);
+        summary = Some((executed, total.saturating_sub(executed)));
+    }
+    match summary {
+        Some((executed, skipped)) => (Some(executed), Some(skipped), skipped_paths),
+        None if saw_task_line => (Some(executed_lines), Some(skipped_paths.len()), skipped_paths),
+        None => (None, None, skipped_paths),
+    }
 }
 
 fn flatten_message_value(val: &Value) -> String {
@@ -1305,6 +1587,7 @@ mod tests {
             gradle_args: vec!["--no-daemon".to_string()],
             problems_mode: ConfigCacheProblemsMode::Fail,
             clear_cache_before_cold_run: true,
+            rerun_tasks: false,
         };
 
         let invocations = RefCell::new(Vec::new());
@@ -1745,5 +2028,167 @@ mod tests {
         assert!(!report.summary.contains("cold run stored"));
         let json = serde_json::to_value(&report).expect("serialize report");
         assert_eq!(json["proofMode"], "reuse_only");
+    }
+
+    #[test]
+    fn all_up_to_date_cold_run_passes_with_execution_coverage_none() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let report = two_run_report(
+            &cfg,
+            "> Task :compileJava UP-TO-DATE\n> Task :jar UP-TO-DATE\nBUILD SUCCESSFUL in 1s\n2 actionable tasks: 2 up-to-date\nConfiguration cache entry stored.",
+            "Reusing configuration cache.\nBUILD SUCCESSFUL in 1s\n2 actionable tasks: 2 up-to-date\nConfiguration cache entry reused.",
+        );
+        assert!(report.passed);
+        assert_eq!(report.execution_coverage, ExecutionCoverage::None);
+        assert_eq!(report.executed_tasks, Some(0));
+        assert_eq!(report.skipped_tasks, Some(2));
+        assert_eq!(
+            report.cold_run.skipped_task_paths,
+            vec![":compileJava".to_string(), ":jar".to_string()]
+        );
+        assert!(report
+            .summary
+            .starts_with("Configuration cache store/reuse PASSED, but NO task executed"));
+        assert!(report.summary.contains("--rerun-tasks"));
+        let json = serde_json::to_value(&report).expect("serialize report");
+        assert_eq!(json["executionCoverage"], "none");
+    }
+
+    #[test]
+    fn partially_skipped_cold_run_names_unchecked_tasks() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let report = two_run_report(
+            &cfg,
+            "> Task :compileJava\n> Task :jar UP-TO-DATE\nBUILD SUCCESSFUL\n2 actionable tasks: 1 executed, 1 up-to-date\nConfiguration cache entry stored.",
+            "Configuration cache entry reused.",
+        );
+        assert!(report.passed);
+        assert_eq!(report.execution_coverage, ExecutionCoverage::Partial);
+        assert_eq!(report.executed_tasks, Some(1));
+        assert!(report.summary.contains("1 of 2 task(s) were skipped"));
+        assert!(report.summary.contains(":jar"));
+    }
+
+    #[test]
+    fn rerun_tasks_applies_to_cold_run_only_and_survives_a_key_change() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            rerun_tasks: true,
+            ..Default::default()
+        };
+        let mut call = 0usize;
+        let report = verify_config_cache_with(&cfg, |inv| {
+            call += 1;
+            let rerun = inv.args.iter().any(|a| a == "--rerun-tasks");
+            assert_eq!(rerun, call == 1, "--rerun-tasks only on the cold run (call {call})");
+            let stdout = match call {
+                1 => "> Task :jar\n1 actionable task: 1 executed\nConfiguration cache entry stored.",
+                // `--rerun-tasks` was part of the key: the first warm run stores a new entry.
+                2 => "Calculating task graph as no cached configuration is available for tasks: jar\n> Task :jar UP-TO-DATE\nConfiguration cache entry stored.",
+                _ => "Reusing configuration cache.\nConfiguration cache entry reused.",
+            };
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        })
+        .expect("verify_config_cache_with should succeed");
+        assert_eq!(call, 3);
+        assert!(report.passed, "{report:?}");
+        assert!(report.rerun_changed_cache_key);
+        assert_eq!(report.execution_coverage, ExecutionCoverage::Full);
+        assert!(report.summary.contains("changed the configuration cache key"));
+    }
+
+    const BND_REPORT_HTML: &str = r#"<html><script>// begin-report-data
+{"diagnostics":[{"trace":[{"kind":"Task","path":":jar","type":"org.gradle.api.tasks.bundling.Jar"}],"problem":[{"text":"invocation of "},{"name":"Task.project"},{"text":" at execution time is unsupported."}],"error":{"summary":[{"text":"at "},{"name":"aQute.bnd.gradle.BundleTaskExtension$BuildAction.lambda$execute$1(BundleTaskExtension.java:365)"}],"parts":[{"text":"org.gradle.api.InvalidUserCodeException: Invocation of 'Task.project' by task ':jar' at execution time is unsupported.\n"},{"internalText":"\tat org.gradle.internal.configuration.problems.DefaultProblemFactory$problem$1$build$diagnostics$1.get(DefaultProblemFactory.kt:89)\n"},{"text":""},{"text":"\tat aQute.bnd.gradle.BundleTaskExtension$BuildAction.lambda$execute$1(BundleTaskExtension.java:365)\n"},{"internalText":"\tat org.gradle.api.internal.AbstractTask$TaskActionWrapper.execute(AbstractTask.java:809)\n"}]},"documentationLink":"https://docs.gradle.org/8.10/userguide/configuration_cache.html#config_cache:requirements:use_project_during_execution"}],"totalProblemCount":1,"buildName":"disruptor","requestedTasks":"jar","cacheAction":"storing"}
+// end-report-data</script></html>"#;
+
+    fn write_report(dir: &Path, sub: &str, html: &str) -> PathBuf {
+        let d = dir.join("build/reports/configuration-cache").join(sub);
+        fs::create_dir_all(&d).expect("create report dir");
+        let p = d.join("configuration-cache-report.html");
+        fs::write(&p, html).expect("write report");
+        p
+    }
+
+    #[test]
+    fn third_party_plugin_problem_names_culprit_frame_and_plugin_remediation() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let project = dir.path().to_path_buf();
+        let report = verify_config_cache_with(&cfg, |_| {
+            write_report(&project, "k1/r1", BND_REPORT_HTML);
+            Ok(GradleInvocationOutput {
+                exit_code: 1,
+                stdout: "> Task :jar\n\n1 problem was found storing the configuration cache.\n- Task `:jar` of type `org.gradle.api.tasks.bundling.Jar`: invocation of 'Task.project' at execution time is unsupported.\n\nSee the complete report at file:///x/configuration-cache-report.html\nConfiguration cache entry discarded with 1 problem.\nBUILD FAILED".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .expect("verify_config_cache_with should return report");
+
+        assert!(!report.passed);
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        let f = &report.findings[0];
+        assert_eq!(f.kind, ConfigCacheFindingKind::TaskProjectAccess);
+        assert_eq!(f.location.as_deref(), Some(":jar"));
+        assert_eq!(f.source, "report-html");
+        assert!(f
+            .culprit_frame
+            .as_deref()
+            .is_some_and(|c| c.contains("aQute.bnd.gradle.BundleTaskExtension")));
+        assert!(f.remediation.contains("plugin code outside this project's build scripts"));
+        assert!(f.remediation.contains("notCompatibleWithConfigurationCache"));
+        assert!(f.remediation.contains("task `:jar`"));
+        assert!(!f.remediation.contains("Remove `Task.project`"));
+    }
+
+    #[test]
+    fn stale_report_from_an_earlier_build_is_not_blamed() {
+        let dir = make_project_dir();
+        write_report(dir.path(), "old/old", BND_REPORT_HTML);
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        // A failing run that writes no report of its own must not pick up the stale one.
+        let report = verify_config_cache_with(&cfg, |_| {
+            Ok(GradleInvocationOutput {
+                exit_code: 1,
+                stdout: "BUILD FAILED".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .expect("verify_config_cache_with should return report");
+        assert!(!report.passed);
+        assert!(
+            report.findings.iter().all(|f| f.source != "report-html"),
+            "stale report blamed: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn project_script_frames_are_build_logic_and_plugin_classes_are_not() {
+        assert!(is_project_build_logic_frame(
+            "inject_eu6q5zmiwhw44mwmj698jlzck$_run_closure8$_closure26.doCall$original(/p/inject.gradle:76)"
+        ));
+        assert!(is_project_build_logic_frame("Build_gradle$1.execute(build.gradle.kts:12)"));
+        assert!(!is_project_build_logic_frame(
+            "aQute.bnd.gradle.BundleTaskExtension$BuildAction.lambda$execute$1(BundleTaskExtension.java:365)"
+        ));
     }
 }

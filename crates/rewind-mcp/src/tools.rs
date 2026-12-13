@@ -390,7 +390,10 @@ cli_tool!(VerifyConfigCacheParams, "rewind_verify_config_cache", "verify-config-
         #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir", "Gradle project directory (default `.` = working_dir).";
         problems: String => "--problems", "Configuration-cache problems mode (default `fail`).", {"enum":["fail","warn"]};
     }
-    switches { no_clear_cache: "Keep `.gradle/configuration-cache` before the cold run." }
+    switches {
+        no_clear_cache: "Keep `.gradle/configuration-cache` before the cold run.",
+        rerun_tasks: "Append `--rerun-tasks` to the cold run only, so UP-TO-DATE tasks execute and their execution-time problems are checked (`executionCoverage`).",
+    }
     repeated { #[serde(alias = "gradleArgs")] gradle_args => "--gradle-arg" : "" }
     positionals tasks : "Gradle task(s) to verify (default `build`)."
 );

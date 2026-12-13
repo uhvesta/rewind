@@ -924,6 +924,13 @@ pub struct VerifyConfigCacheArgs {
     #[arg(long)]
     pub no_clear_cache: bool,
 
+    /// Append `--rerun-tasks` to the cold run only, so UP-TO-DATE / FROM-CACHE tasks execute
+    /// and their execution-time configuration cache problems are checked. The warm run stays
+    /// without it and still proves reuse (if the flag changes the cache key, an extra
+    /// store/reuse pair is run and reported as `rerunChangedCacheKey`).
+    #[arg(long)]
+    pub rerun_tasks: bool,
+
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
@@ -955,6 +962,15 @@ fn render_verify_config_cache_lines(report: &VerifyConfigCacheReport) -> Vec<Str
                 .as_deref()
                 .unwrap_or("none")
         ),
+        format!(
+            "  cold_run tasks: executed={} skipped={} execution_coverage={}",
+            report.executed_tasks.map_or("?".to_string(), |n| n.to_string()),
+            report.skipped_tasks.map_or("?".to_string(), |n| n.to_string()),
+            serde_json::to_value(report.execution_coverage)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default()
+        ),
         format!("  findings: {}", report.findings.len()),
     ];
     for f in report.findings.iter().take(10) {
@@ -964,6 +980,9 @@ fn render_verify_config_cache_lines(report: &VerifyConfigCacheReport) -> Vec<Str
             f.location.as_deref().unwrap_or("global"),
             f.message
         ));
+        if let Some(ref frame) = f.culprit_frame {
+            lines.push(format!("    culprit_frame: {frame}"));
+        }
     }
     for rem in report.remediations.iter().take(5) {
         lines.push(format!("  remediation: {rem}"));
@@ -989,14 +1008,31 @@ pub fn handle_verify_config_cache(args: &VerifyConfigCacheArgs) -> Result<i32> {
         gradle_args: args.gradle_args.clone(),
         problems_mode,
         clear_cache_before_cold_run: !args.no_clear_cache,
+        rerun_tasks: args.rerun_tasks,
     };
     let report = verify_config_cache(&cfg)?;
 
     let dir_arg = shell_quote_arg(&args.dir.to_string_lossy());
-    let next = vec![
+    let mut next = vec![
         format!("rewind audit-bytecode --project-dir {dir_arg} --gradle"),
         format!("rewind suggest-task-annotations --dir {dir_arg}"),
     ];
+    if !args.rerun_tasks && report.skipped_tasks.is_some_and(|s| s > 0) {
+        // Skipped tasks never ran their actions: check their execution-time problems too.
+        let mut rerun = format!("rewind verify-config-cache --dir {dir_arg} --rerun-tasks");
+        for ga in &args.gradle_args {
+            rerun.push_str(&format!(" --gradle-arg={}", shell_quote_arg(ga)));
+        }
+        rerun.push_str(" -- ");
+        rerun.push_str(
+            &cfg.tasks
+                .iter()
+                .map(|t| shell_quote_arg(t))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        next.insert(0, rerun);
+    }
 
     if args.json {
         emit_json_with_next(serde_json::to_value(&report)?, next)?;
