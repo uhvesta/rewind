@@ -1737,6 +1737,10 @@ public final class TwoPassMethodAnalyzer {
                 || owner.startsWith("java/util/concurrent/")) {
             return true;
         }
+        // F-JVMSEM-09: a possible AQS subclass acquire*/release* call site is rewritten, never raw-copied.
+        if (AqsCallSiteRewriter.entryPointArgKind(name, desc) != 0) {
+            return true;
+        }
         if ("wait".equals(name) && ("()V".equals(desc) || "(J)V".equals(desc) || "(JI)V".equals(desc))) {
             return true;
         }

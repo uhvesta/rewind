@@ -358,10 +358,12 @@ class Track1HardeningAndLifecycleTest {
             byte[] directBytes = Files.readAllBytes(classesDir.resolve("sample/SimpleAqsMutex.class"));
             byte[] derivedBytes = Files.readAllBytes(classesDir.resolve("sample/DerivedAqsMutex.class"));
 
-            assertNull(transformer.transform(loader, "sample/SimpleAqsMutex", null, null, directBytes),
-                    "Direct AQS subclass must be safely excluded from transformation");
-            assertNull(transformer.transform(loader, "sample/DerivedAqsMutex", null, null, derivedBytes),
-                    "Indirect AQS subclass must be safely excluded from transformation");
+            // F-JVMSEM-09: AQS subclasses are instrumented (their acquire/release call sites must reach the
+            // scheduler); transforming them must still not recurse into class loading (ClassCircularityError).
+            assertNotNull(transformer.transform(loader, "sample/SimpleAqsMutex", null, null, directBytes),
+                    "Direct AQS subclass must be transformed without ClassCircularityError");
+            assertNotNull(transformer.transform(loader, "sample/DerivedAqsMutex", null, null, derivedBytes),
+                    "Indirect AQS subclass must be transformed without ClassCircularityError");
 
             Class<?> callerCls = loader.loadClass("sample.AqsCaller");
             SessionConfig cfg = new SessionConfig();

@@ -1032,7 +1032,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             dev.rewind.rt.RewindScheduler.touchHeartbeat();
             ClassReader cr = new ClassReader(classfileBuffer);
             if (isAqsSubclass(loader, className, cr.getSuperName())) {
-                return null;
+                // F-JVMSEM-09 (A1:BC-09): synchronizer subclasses are instrumented like any class (their
+                // acquire/release call sites, threads and fields must reach the scheduler); the AQS classes are
+                // preloaded in warmUp and the type lookups read class bytes, so defining one does not recurse.
+                AqsCallSiteRewriter.recordConditionGap(cr, codeSourceText(protectionDomain));
             }
             boolean jniObserve = dev.rewind.rt.RewindJniObserver.isEnabled();
             if (jniObserve) {
@@ -3968,6 +3971,18 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     pushFileLine();
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, hookName,
                             "(Ljava/lang/ref/ReferenceQueue;JLjava/lang/String;I)Ljava/lang/ref/Reference;", false);
+                    return;
+                }
+            }
+
+            // F-JVMSEM-09 (A1:BC-09): final AQS/AQLS acquire*/release* and modelled queue queries on synchronizers.
+            if (opcode == Opcodes.INVOKEVIRTUAL && !isInterface) {
+                String aqsHookDesc = AqsCallSiteRewriter.hookDescriptor(loader, className, owner, name, descriptor);
+                if (aqsHookDesc != null) {
+                    if (AqsCallSiteRewriter.takesLocation(aqsHookDesc)) {
+                        pushFileLine();
+                    }
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, AqsCallSiteRewriter.HOOKS, name, aqsHookDesc, false);
                     return;
                 }
             }
