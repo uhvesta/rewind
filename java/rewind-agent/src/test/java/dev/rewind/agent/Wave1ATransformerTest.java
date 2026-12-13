@@ -65,6 +65,14 @@ class Wave1ATransformerTest {
         return count;
     }
 
+    private static int opcodes(MethodNode m, int opcode) {
+        int count = 0;
+        for (AbstractInsnNode i : m.instructions) {
+            if (i.getOpcode() == opcode) count++;
+        }
+        return count;
+    }
+
     private static ClassWriter reads(int count) {
         ClassWriter cw = type(V1_8, 0);
         cw.visitField(ACC_STATIC, "x", "I", null, null).visitEnd();
@@ -90,7 +98,9 @@ class Wave1ATransformerTest {
     @Test void hugeMethodKeepsSynchronization() {
         MethodNode m = first(transform(reads(6000), false));
         assertEquals(0, m.access & ACC_SYNCHRONIZED);
-        assertEquals(1, calls(m, "monitorEnter"));
+        // F-JVMSEM-03: the enter hook is monitorEnterRef followed by a real MONITORENTER.
+        assertEquals(1, calls(m, "monitorEnterRef"));
+        assertEquals(1, opcodes(m, MONITORENTER));
         assertEquals(0, calls(m, "onFieldAccess"));
     }
 
@@ -116,10 +126,16 @@ class Wave1ATransformerTest {
         byte[] bytes = transform(reads(1), false);
         MethodNode m = first(bytes);
         assertEquals(2, calls(m, "monitorExit"));
-        TryCatchBlockNode block = m.tryCatchBlocks.get(0);
-        for (AbstractInsnNode i = block.start; i != block.end; i = i.getNext()) {
-            if (i instanceof MethodInsnNode) assertNotEquals("monitorExit", ((MethodInsnNode) i).name);
+        // F-JVMSEM-03: javac's shape. Both releases (virtual hook + real MONITOREXIT) sit inside a catch-all range so
+        // HotSpot sees balanced monitors; the handler covers itself. A throwing virtual release cannot loop: the
+        // scheduler releases before it can throw and a second monitorExit on a released monitor returns quietly
+        // (MonitorRealOwnershipAgentTest.abortInsideNestedSynchronizedUnwindsAndReleasesEverything).
+        assertEquals(2, opcodes(m, MONITOREXIT));
+        boolean selfCovering = false;
+        for (TryCatchBlockNode b : m.tryCatchBlocks) {
+            selfCovering |= b.type == null && b.start == b.handler;
         }
+        assertTrue(selfCovering, "catch-all handler must cover its own release");
         new ClassLoader(loader) {
             Class<?> verify() { return defineClass(null, bytes, 0, bytes.length); }
         }.verify().getDeclaredMethods();

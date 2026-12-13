@@ -554,7 +554,8 @@ class HardeningAgentTest {
                     "sync granularity must skip non-volatile static field hook");
             assertTrue(syncHooks.contains("onFieldAccess:volatileField"),
                     "sync granularity must keep volatile field hook");
-            assertTrue(syncHooks.contains("monitorEnter"));
+            // F-JVMSEM-03: enter is monitorEnterRef (returns the reference the real MONITORENTER locks).
+            assertTrue(syncHooks.contains("monitorEnterRef"));
             assertTrue(syncHooks.contains("monitorExit"));
             assertTrue(syncHooks.contains("onAtomicAccess"));
 
