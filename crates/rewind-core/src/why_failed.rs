@@ -182,6 +182,21 @@ impl RawFailureCause {
             .or_else(|| non_empty(self.description.as_deref()))
             .or_else(|| self.causes.iter().find_map(Self::best_message))
     }
+
+    /// Full (multi-line) message and description of this node and every cause below it.
+    fn collect_full_texts(&self, task: &str, out: &mut Vec<(String, String)>) {
+        for t in [self.message.as_deref(), self.description.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if !t.trim().is_empty() && !out.iter().any(|(s, o)| s == task && o == t) {
+                out.push((task.to_string(), t.to_string()));
+            }
+        }
+        for c in &self.causes {
+            c.collect_full_texts(task, out);
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1445,8 +1460,9 @@ pub fn analyze_why_failed_with_options(
                         .map(|(_, m)| m.to_string());
                     let chain =
                         crate::gradle::failure::flatten_chain(std::slice::from_ref(&obj.failure));
-                    // Every cause message (not just the best one) may name a missing path.
-                    cause_texts.extend(chain.iter().map(|m| (tp.clone(), m.clone())));
+                    // Every cause message (not just the best one) may name a missing path, and
+                    // multi-line ones carry details on later lines (javac `symbol:`): keep them whole.
+                    obj.failure.collect_full_texts(&tp, &mut cause_texts);
                     if !chain.is_empty() && !failure_causes.iter().any(|c: &FailureCause| c.task_path.as_deref() == Some(tp.as_str())) {
                         failure_causes.push(FailureCause {
                             task_path: Some(tp.clone()),

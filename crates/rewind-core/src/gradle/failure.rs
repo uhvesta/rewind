@@ -246,6 +246,11 @@ pub fn report_matches_log(la: &GradleLogAnalysis, body: &str, report_failed_task
     if report_failed_tasks.is_empty() {
         return true;
     }
+    // Only a complete failure block (`* What went wrong:`) that names its own cause can
+    // contradict the report; a truncated or fragmentary log proves nothing either way.
+    if !la.failures.iter().any(|f| !f.what_went_wrong.is_empty()) {
+        return true;
+    }
     report_failed_tasks.iter().any(|t| {
         body.contains(&format!("> Task {t}"))
             || body.contains(&format!("task '{t}'"))
@@ -948,6 +953,9 @@ BUILD FAILED in 2s\n";
         assert!(report_matches_log(&la, cf, &[]));
         let ce = "> Task :compileJava FAILED\n[rewind-diagnose] Failure report: file:///w/build/reports/rewind/failure-report.json\n\nBUILD FAILED in 15s\n";
         assert!(report_matches_log(&parse_gradle_log(ce), ce, &[":compileJava".to_string()]));
+        // A fragment without a `* What went wrong:` block cannot contradict the report.
+        let fragment = "FAILURE: Build failed with an exception.\nTimeout waiting to lock artifact cache.\n";
+        assert!(report_matches_log(&parse_gradle_log(fragment), fragment, &[":app:compileJava".to_string()]));
 
         // javac symbol detail is attached to its error.
         let sym = "/w/RingBuffer.java:252: error: cannot find symbol\n    public long next()  { return sequencer.nextt(); }\n                                          ^\n  symbol:   method nextt()\n  location: variable sequencer of type Sequencer\n1 error\n";

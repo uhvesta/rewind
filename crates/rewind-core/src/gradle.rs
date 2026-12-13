@@ -7631,8 +7631,14 @@ exit 0"#,
             Some("at com.example.AppTest.flakyRace(AppTest.java:18)\nat java.base/java.lang.Thread.run(Thread.java:840)")
         );
         assert_eq!(report.failed_tasks.len(), 2);
+        // The concrete cause (the failure's description) is the message; Gradle's
+        // "Execution failed" wrapper is kept separately (F-BUILD-15).
         assert_eq!(
             report.failed_tasks[1].message.as_deref(),
+            Some("Missing input file")
+        );
+        assert_eq!(
+            report.failed_tasks[1].wrapper_message.as_deref(),
             Some("Execution failed for task ':gen:buildArtifact'.")
         );
 
