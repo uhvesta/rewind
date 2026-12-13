@@ -153,12 +153,12 @@ for b in rewind rewindjvm rewindpy; do
     fail "$b missing from $BIN"
     continue
   fi
-  if v="$(clean 30"$b" --version 2>&1)"; then
+  if v="$(clean 30 "$b" --version 2>&1)"; then
     pass "$b --version: $v"
   else
     fail "$b --version failed: $v"
   fi
-  if clean 30"$b" --help >"$LOGS/$b-help.txt" 2>&1; then
+  if clean 30 "$b" --help >"$LOGS/$b-help.txt" 2>&1; then
     pass "$b --help exits 0"
   else
     fail "$b --help failed (see $LOGS/$b-help.txt)"
@@ -206,7 +206,7 @@ fi
 
 # 5. `rewind install-gradle` writes its init scripts and the embedded jars.
 IG="$WORK/install-gradle-out"
-if clean 60rewind install-gradle --dir "$IG" >"$LOGS/install-gradle.log" 2>&1; then
+if clean 60 rewind install-gradle --dir "$IG" >"$LOGS/install-gradle.log" 2>&1; then
   pass "rewind install-gradle --dir <tmp> exits 0"
   ig_ok=true
   for s in rewind-init.gradle.kts rewind-diagnose-init.gradle.kts rewind-profile-init.gradle.kts; do
@@ -240,7 +240,7 @@ public class Smoke {
 }
 EOF
   if "$JAVA_HOME/bin/javac" -d "$JDIR/classes" "$JDIR/Smoke.java" >"$LOGS/javac.log" 2>&1; then
-    if clean 300rewind check --runtime jvm --cp "$JDIR/classes" --seeds 1 --jobs 1 \
+    if clean 300 rewind check --runtime jvm --cp "$JDIR/classes" --seeds 1 --jobs 1 \
          --no-warm-pool --no-cache --no-analyze --store "$WORK/store-jvm" --json -- Smoke \
          >"$LOGS/check-jvm.json" 2>"$LOGS/check-jvm.err"; then
       pass "rewind check --runtime jvm (1 seed, trivial main) passes on the clean host"
@@ -302,15 +302,20 @@ else
 fi
 
 # 8. rewind-mcp answers initialize + tools/list, and a CLI-backed tool finds `rewind`.
-mkdir -p "$PROJ/empty-classes"
+# audit-bytecode refuses a classpath with no classes, so give it real ones: the JVM
+# fixture compiled above, else the installed agent jar.
+MCP_CP="$RH/lib/rewind-agent-all.jar"
+if [[ -f "$PROJ/jvm/classes/Smoke.class" ]]; then
+  MCP_CP="$PROJ/jvm/classes"
+fi
 MCP_IN="$WORK/mcp-in.jsonl"
 {
   echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"install-smoke","version":"0"}}}'
   echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
   echo '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-  echo "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"rewind_audit_bytecode\",\"arguments\":{\"classpath\":[\"$PROJ/empty-classes\"],\"working_dir\":\"$PROJ\"}}}"
+  echo "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"rewind_audit_bytecode\",\"arguments\":{\"classpath\":[\"$MCP_CP\"],\"working_dir\":\"$PROJ\"}}}"
 } >"$MCP_IN"
-if clean 60rewind-mcp <"$MCP_IN" >"$LOGS/mcp.out" 2>"$LOGS/mcp.err"; then
+if clean 60 rewind-mcp <"$MCP_IN" >"$LOGS/mcp.out" 2>"$LOGS/mcp.err"; then
   :
 fi
 if grep '"id":1,' "$LOGS/mcp.out" | grep -q '"serverInfo"'; then
