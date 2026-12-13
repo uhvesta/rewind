@@ -270,12 +270,14 @@ class RewindRequestedTaskClosureAndStaleOutputsTest {
                 outputs.file(layout.projectDirectory.file("generated-src/x.txt"))
                 doLast { println("RAN :outsideWriter") }
             }
+            // Plain File outputs: declaring the layout.buildDirectory provider itself as an output makes Gradle's own
+            // reserved-location registry query it "before task ':wholeBuildDir' has completed" and fail at startup.
             tasks.register("wholeBuildDir") {
-                outputs.dir(layout.buildDirectory)
+                outputs.dir(layout.buildDirectory.get().asFile)
                 doLast { println("RAN :wholeBuildDir") }
             }
             tasks.register("reportsWriter") {
-                outputs.dir(layout.buildDirectory.dir("reports"))
+                outputs.dir(layout.buildDirectory.dir("reports").get().asFile)
                 doLast { println("RAN :reportsWriter") }
             }
             tasks.register("inside") {
