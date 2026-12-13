@@ -1466,6 +1466,7 @@ public final class RewindScheduler {
 
     private ScheduleData parentSchedule = null;
     private long replayRecordsConsumed = 0L; // A2:REP-02: parent records consumed by the replay prefix
+    private ReplayPrefixValidator prefixValidator = null; // A2:REP-01: parent events vs emitted prefix events
     private ScheduleCodec.Writer scheduleWriter = null;
     private EventLog eventLog = null;
 
@@ -1696,6 +1697,7 @@ public final class RewindScheduler {
                 throw new IOException("parentSchedulePath is required for replay/fork");
             }
             parentSchedule = ScheduleCodec.read(config.parentSchedulePath);
+            prefixValidator = ReplayPrefixValidator.open(config);
         }
 
         long initialSeed = ((config.mode == Mode.FORK || config.mode == Mode.REPLAY) && parentSchedule != null)
@@ -10199,6 +10201,12 @@ public final class RewindScheduler {
             reseedSessionRngsLocked(config.seed);
             forkBaseSyncStep = isSyncYield ? Math.max(0L, syncStep - 1L) : syncStep;
         }
+        // A2:REP-01 (F-SYNC-48): the recorded prefix executed a different operation -> stop at this decision.
+        if (prefixValidator != null && prefixValidator.getMismatch() != null) {
+            FailureInfo mismatch = prefixValidator.getMismatch();
+            abortLocked("divergence", mismatch);
+            throw new RewindAbortError("divergence", mismatch.message);
+        }
 
         boolean inReplayPrefix = config.mode == Mode.REPLAY
                 || (config.mode == Mode.FORK && config.forkFromStep != null && step <= config.forkFromStep);
@@ -11761,6 +11769,9 @@ public final class RewindScheduler {
         if (!isInTurboPrefixLocked() && config.strategy == Strategy.CONFLICT && res != null && !res.isEmpty() && isConflictTrackableEvent(kind)) {
             recordDynamicConflictResourceLocked(tid, res);
         }
+        if (prefixValidator != null) {
+            prefixValidator.onEvent(eventStep, tid, kind, op, loc, res);
+        }
         if (eventLog != null) {
             try {
                 eventLog.append(eventStep, virtualTimeNs, tid, kind, op, loc, res, detail);
@@ -12225,6 +12236,16 @@ public final class RewindScheduler {
                     }
                 }
 
+                // A2:REP-01 (F-SYNC-48): a prefix event mismatch found after the last decision.
+                if (prefixValidator != null) {
+                    FailureInfo mismatch = prefixValidator.getMismatch();
+                    prefixValidator.close();
+                    prefixValidator = null; // events emitted from here on (RUN_END, ...) are not validated
+                    if (mismatch != null && !(abortFailure != null && "divergence".equals(abortFailure.kind))) {
+                        abortStatus = "divergence";
+                        abortFailure = mismatch;
+                    }
+                }
                 // A2:REP-02 (F-SYNC-45): a replay (or required fork prefix) that ended early did not reproduce.
                 long replayRequired = ReplayScheduleCoverage.requiredRecords(config, parentSchedule);
                 if (replayRecordsConsumed < replayRequired

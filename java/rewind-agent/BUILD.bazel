@@ -220,6 +220,7 @@ _AGENT_TEST_CLASSES = [
     ("scheduled_shutdown_rt_test", "dev.rewind.rt.ScheduledShutdownRtTest"),
     ("thread_per_task_executor_rt_test", "dev.rewind.rt.ThreadPerTaskExecutorRtTest"),
     ("replay_soundness_rt_test", "dev.rewind.rt.ReplaySoundnessRtTest"),
+    ("replay_prefix_validation_rt_test", "dev.rewind.rt.ReplayPrefixValidationRtTest"),
     ("scheduling_chaos_rt_test", "dev.rewind.rt.SchedulingChaosRtTest"),
     ("shims_and_runner_test", "dev.rewind.rt.ShimsAndRunnerTest"),
     ("surgical_target_spec_parse_test", "dev.rewind.rt.SurgicalTargetSpecParseTest"),
