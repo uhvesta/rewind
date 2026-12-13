@@ -3188,6 +3188,11 @@ public final class RewindScheduler {
                         token != null ? ("chain=" + token.chainId) : "",
                         ""
                 );
+                if (activeTid == me.id && pendingExternalAsyncTasks > 0 && token != null
+                        && collectRunnableLocked().isEmpty()
+                        && ExternalPoolHandoff.workerTakesNextQueuedTask(token.executor)) {
+                    return; // A2:CON-10: keep the turn; this worker's next enterAsyncTask is the only possible arrival
+                }
                 if (activeTid == me.id) {
                     scheduleNextOnPoolIdleLocked(me);
                 }

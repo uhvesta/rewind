@@ -202,6 +202,7 @@ _AGENT_TEST_CLASSES = [
     ("concurrency_conformance_test", "dev.rewind.rt.ConcurrencyConformanceTest"),
     ("core_rt_test", "dev.rewind.rt.CoreRtTest"),
     ("external_boundary_test", "dev.rewind.rt.ExternalBoundaryTest"),
+    ("external_pool_handoff_rt_test", "dev.rewind.rt.ExternalPoolHandoffRtTest"),
     ("fork_join_pool_api_surface_test", "dev.rewind.rt.ForkJoinPoolApiSurfaceTest"),
     ("hardening_rt_test", "dev.rewind.rt.HardeningRtTest"),
     ("jmm_executor_hb_test", "dev.rewind.rt.JmmExecutorHbTest"),
