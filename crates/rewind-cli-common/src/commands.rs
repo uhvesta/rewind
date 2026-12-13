@@ -5065,7 +5065,8 @@ EOF
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("could not be found") && err.contains("com.other.Missing.run"),
+            err.contains("none of the 1 stack frame(s) could be found")
+                && err.contains("com.other.Missing.run"),
             "{err}"
         );
         assert!(!bci_set_path.exists(), "no target-bci-set may be written");
