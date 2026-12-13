@@ -59,6 +59,16 @@ public class RewindReentrantLock extends ReentrantLock {
     // virtual until it is released, even after that session aborts or finishes: unlock, hold queries and
     // Condition calls are answered from that table instead of the AQS superclass the thread never acquired.
     private volatile RewindScheduler virtualSession;
+    private static final java.util.concurrent.atomic.AtomicReferenceFieldUpdater<RewindReentrantLock, RewindScheduler>
+            VIRTUAL_SESSION = java.util.concurrent.atomic.AtomicReferenceFieldUpdater.newUpdater(
+                    RewindReentrantLock.class, RewindScheduler.class, "virtualSession");
+
+    /** F-RTSOUND-19 (R11): forget a finished session once it holds this lock virtually no more. */
+    private void forgetFinishedSession(RewindScheduler prev) {
+        if (prev.isDetachedLockFreeAfterFinish(this)) {
+            VIRTUAL_SESSION.compareAndSet(this, prev, null);
+        }
+    }
 
     private RewindScheduler managedSched() {
         RewindScheduler sched = activeManagedSched();
@@ -80,6 +90,8 @@ public class RewindReentrantLock extends ReentrantLock {
      * still holds the lock virtually re-enters that hold (returns 1), and anyone else waits until no live thread
      * holds it virtually (timeoutNs: -1 forever, 0 no wait), then returns 0 to take the real lock, or -1 on
      * timeout. Unmanaged threads of a live session keep plain JDK semantics (returns 0).
+     * F-RTSOUND-19: when the session aborted, that wait is bounded by rewind.teardownJoinMs (read per call); on
+     * expiry one stderr line per lock is printed and 0 is returned (continue with the real lock).
      */
     private int detachedAcquire(long timeoutNs, boolean interruptible) throws InterruptedException {
         RewindScheduler cur = RewindScheduler.current();
@@ -93,10 +105,13 @@ public class RewindReentrantLock extends ReentrantLock {
         if (prev.reenterDetachedLockHold(this)) {
             return 1;
         }
-        long deadline = timeoutNs > 0L ? System.nanoTime() + timeoutNs : 0L;
+        long start = System.nanoTime();
+        long deadline = timeoutNs > 0L ? start + timeoutNs : 0L;
+        long boundNs = RewindScheduler.satMul(RewindScheduler.teardownJoinBudgetMs(), 1_000_000L);
         boolean interrupted = false;
         try {
-            while (prev.isDetachedLockHeldByOther(this)) {
+            Thread holder;
+            while ((holder = prev.detachedLockHolderOther(this)) != null) {
                 if (timeoutNs == 0L) {
                     return -1;
                 }
@@ -107,6 +122,18 @@ public class RewindReentrantLock extends ReentrantLock {
                     interrupted = true;
                 }
                 long parkNs = 1_000_000L;
+                if (prev.isDetachedWaitBounded()) {
+                    long waited = System.nanoTime() - start;
+                    if (waited >= boundNs) {
+                        if (prev.markDetachedWaitExpired(this)) {
+                            System.err.println("[rewind] lock still held by thread " + holder.getName()
+                                    + " of an aborted session after " + TimeUnit.NANOSECONDS.toMillis(waited)
+                                    + " ms; continuing with the real lock");
+                        }
+                        return 0;
+                    }
+                    parkNs = Math.min(parkNs, boundNs - waited);
+                }
                 if (timeoutNs > 0L) {
                     long remaining = deadline - System.nanoTime();
                     if (remaining <= 0L) {
@@ -116,6 +143,7 @@ public class RewindReentrantLock extends ReentrantLock {
                 }
                 java.util.concurrent.locks.LockSupport.parkNanos(this, parkNs);
             }
+            forgetFinishedSession(prev);
             return 0;
         } finally {
             if (interrupted) {
@@ -201,6 +229,7 @@ public class RewindReentrantLock extends ReentrantLock {
         }
         RewindScheduler prev = virtualSession;
         if (prev != null && prev.releaseDetachedLockHold(this)) {
+            forgetFinishedSession(prev);
             return;
         }
         super.unlock();

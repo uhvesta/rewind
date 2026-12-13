@@ -5615,11 +5615,71 @@ public final class RewindScheduler {
     // session's virtual lock table in any phase (live, aborted, finished); they never schedule and never emit
     // events, because threads unwinding after an abort run concurrently and must not perturb the event log.
 
+    // F-RTSOUND-19: threads that entered endSession of an aborted session. Once the session is finished, virtual
+    // holds left by them or by exited threads are abandoned (nothing can release or replay them) and dropped.
+    private final Set<Thread> detachedHoldEnders = ConcurrentHashMap.newKeySet();
+    private volatile boolean abortedBeforeEnd = false;
+    private final Set<Object> detachedWaitWarned = ConcurrentHashMap.newKeySet();
+
+    /** First thing in {@link #endSession}: remembers the threads that end an aborted session. */
+    private void noteDetachedLockEnder() {
+        if (aborted && !finished) {
+            abortedBeforeEnd = true;
+        }
+        if (abortedBeforeEnd) {
+            detachedHoldEnders.add(Thread.currentThread());
+        }
+    }
+
+    /** Whether waits on this session's leftover virtual holds are bounded (rewind.teardownJoinMs): it aborted. */
+    public boolean isDetachedWaitBounded() {
+        return abortedBeforeEnd || (aborted && !finished);
+    }
+
+    /** True only the first time a bounded wait on {@code lockObj} expires in this session (one warning per lock). */
+    public boolean markDetachedWaitExpired(Object lockObj) {
+        return detachedWaitWarned.add(lockObj);
+    }
+
+    private boolean isAbandonedDetachedHolder(Thread t) {
+        return !t.isAlive() || detachedHoldEnders.contains(t);
+    }
+
+    /** The virtual lock for a detached call, minus holds abandoned once the session finished. Holds schedLock. */
+    private VirtualLock detachedLockLocked(Object lockObj) {
+        VirtualLock lock = locks.get(lockObj);
+        if (lock != null && finished) {
+            if (lock.owner != null && isAbandonedDetachedHolder(lock.owner.javaThread)) {
+                lock.owner.heldResources.remove(lock.id);
+                lock.owner = null;
+                lock.holdCount = 0;
+            }
+            if (lock.unwindHolds != null) {
+                lock.unwindHolds.keySet().removeIf(this::isAbandonedDetachedHolder);
+            }
+        }
+        return lock;
+    }
+
+    /** Whether this finished session holds {@code lockObj} virtually no more, so the lock may forget it. */
+    public boolean isDetachedLockFreeAfterFinish(Object lockObj) {
+        if (!finished) {
+            return false;
+        }
+        schedLock.lock();
+        try {
+            VirtualLock lock = detachedLockLocked(lockObj);
+            return lock == null || (lock.owner == null && (lock.unwindHolds == null || lock.unwindHolds.isEmpty()));
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
     /** Virtual holds of {@code lockObj} the current thread still has in this session (0 if none). */
     public int detachedLockHoldCount(Object lockObj) {
         schedLock.lock();
         try {
-            VirtualLock lock = locks.get(lockObj);
+            VirtualLock lock = detachedLockLocked(lockObj);
             if (lock == null) {
                 return 0;
             }
@@ -5639,24 +5699,29 @@ public final class RewindScheduler {
 
     /** Whether a live thread other than the caller still holds {@code lockObj} virtually in this session. */
     public boolean isDetachedLockHeldByOther(Object lockObj) {
+        return detachedLockHolderOther(lockObj) != null;
+    }
+
+    /** A live thread other than the caller that still holds {@code lockObj} virtually in this session, or null. */
+    public Thread detachedLockHolderOther(Object lockObj) {
         schedLock.lock();
         try {
-            VirtualLock lock = locks.get(lockObj);
+            VirtualLock lock = detachedLockLocked(lockObj);
             if (lock == null) {
-                return false;
+                return null;
             }
             Thread me = Thread.currentThread();
             if (lock.owner != null && lock.owner.javaThread != me && lock.owner.javaThread.isAlive()) {
-                return true;
+                return lock.owner.javaThread;
             }
             if (lock.unwindHolds != null) {
                 for (Thread t : lock.unwindHolds.keySet()) {
                     if (t != me && t.isAlive()) {
-                        return true;
+                        return t;
                     }
                 }
             }
-            return false;
+            return null;
         } finally {
             schedLock.unlock();
         }
@@ -5666,7 +5731,7 @@ public final class RewindScheduler {
     public boolean reenterDetachedLockHold(Object lockObj) {
         schedLock.lock();
         try {
-            VirtualLock lock = locks.get(lockObj);
+            VirtualLock lock = detachedLockLocked(lockObj);
             if (lock == null) {
                 return false;
             }
@@ -5689,7 +5754,7 @@ public final class RewindScheduler {
     public boolean releaseDetachedLockHold(Object lockObj) {
         schedLock.lock();
         try {
-            VirtualLock lock = locks.get(lockObj);
+            VirtualLock lock = detachedLockLocked(lockObj);
             if (lock == null) {
                 return false;
             }
@@ -11714,6 +11779,7 @@ public final class RewindScheduler {
     }
 
     public SessionResult endSession(Throwable testFailure) {
+        noteDetachedLockEnder(); // F-RTSOUND-19
         if (abortFinalizerThread != null) {
             SessionResult finalized = awaitAbortFinalizedResult();
             if (finalized != null) {
