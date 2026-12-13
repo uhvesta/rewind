@@ -5,9 +5,9 @@ use rewind_cli_common::cli::{
     CheckArgs, EventsArgs, ForkArgs, ForkSweepArgs, LsArgs, ReplayArgs, SnapshotCliArgs,
 };
 use rewind_cli_common::commands::{
-    execute_check_with_backend, execute_fork_sweep_with_backend, execute_fork_with_backend,
-    execute_replay_with_backend, flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe,
-    CheckOutcome, CliBackend, ForkOutcome, ForkSweepOutcome, ReplayOutcome,
+    execute_check_with_backend_for_signature, execute_fork_sweep_with_backend,
+    execute_fork_with_backend, execute_replay_with_backend, flush_ignoring_broken_pipe,
+    write_line_ignoring_broken_pipe, CheckOutcome, CliBackend, ForkOutcome, ForkSweepOutcome, ReplayOutcome,
 };
 use rewind_core::cluster::cluster_runs;
 use rewind_core::events::format_event_summary;
@@ -779,7 +779,7 @@ fn run_check_and_print_with_signature(
     runtime: RuntimeKind,
     expected_sig: Option<&ExpectedSignature>,
 ) -> Result<i32> {
-    let mut outcome = execute_check_with_backend(args, backend)?;
+    let mut outcome = execute_check_with_backend_for_signature(args, backend, expected_sig)?;
     let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
     apply_signature_and_refresh_clustering(&mut outcome, &store, expected_sig)?;
 
@@ -848,20 +848,86 @@ fn resolve_outcome_target(outcome: &CheckOutcome) -> &str {
     }
 }
 
+const NO_SIGNATURE_MATCH_NOTE: &str = "no target failure matched the expected signature; \
+firstUnmatchedFailure is a different failure, not the expected one (its decidingStep was not analysed)";
+
+/// Failures of a check batch as seen through `--expected-signature`/`--signature-file`.
+///
+/// Without a signature, `expected` is the first target failure (the historical behaviour). With
+/// one (visible as the `signature_matched` tag `apply_signature_and_refresh_clustering` sets on
+/// every record), only target failures (`classify_outcome == TargetFailure`) count: `expected` is
+/// the first that matches, `other` the first that does not, and harness errors, environment
+/// failures and other non-target outcomes are neither matched nor unmatched failures.
+struct SignatureFailures<'a> {
+    expected: Option<&'a RunRecord>,
+    other: Option<&'a RunRecord>,
+    matched: usize,
+    unmatched: usize,
+}
+
+fn signature_failures(outcome: &CheckOutcome) -> SignatureFailures<'_> {
+    fn target_failure(r: &&RunRecord) -> bool {
+        classify_outcome(r) == OutcomeClass::TargetFailure
+    }
+    let records = &outcome.batch.records;
+    let failed = &outcome.batch.failed_runs;
+    let active = records
+        .iter()
+        .chain(failed.iter())
+        .any(|r| r.signature_matched.is_some());
+    if !active {
+        return SignatureFailures {
+            expected: failed.iter().find(target_failure),
+            other: None,
+            matched: 0,
+            unmatched: 0,
+        };
+    }
+    let pick = |want: bool| {
+        let hit = |r: &&RunRecord| target_failure(r) && (r.signature_matched == Some(true)) == want;
+        failed.iter().find(hit).or_else(|| records.iter().find(hit))
+    };
+    let count = |tag: bool| {
+        records
+            .iter()
+            .filter(|r| target_failure(r) && r.signature_matched == Some(tag))
+            .count()
+    };
+    SignatureFailures {
+        expected: pick(true),
+        other: pick(false),
+        matched: count(true),
+        unmatched: count(false),
+    }
+}
+
 fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Vec<String> {
     let sflag = store_flag(store);
     let target_str = resolve_outcome_target(outcome);
     let quoted_target = shell_quote_arg(target_str);
+    let sig_failures = signature_failures(outcome);
 
-    if let Some(fail_rec) = outcome
-        .batch
-        .failed_runs
-        .iter()
-        .find(|r| classify_outcome(r) == OutcomeClass::TargetFailure)
-    {
+    if let (None, Some(other)) = (sig_failures.expected, sig_failures.other) {
+        // An expected signature was given and no failure matched it: localizing the other
+        // failure would answer a different question, so it is offered last.
+        let step = other.failure.as_ref().and_then(|f| f.step).unwrap_or(other.steps);
+        let why_cmd = if target_str.is_empty() {
+            format!("rewind why-no-repro{sflag}")
+        } else {
+            format!("rewind why-no-repro --target {quoted_target}{sflag}")
+        };
+        return vec![
+            why_cmd,
+            format!("rewind cluster{sflag}"),
+            format!("rewind where {} --step {step}{sflag}", other.run_id),
+        ];
+    }
+
+    if let Some(fail_rec) = sig_failures.expected {
         let step = outcome
             .analysis
             .as_ref()
+            .filter(|a| a.failing_run_id == fail_rec.run_id)
             .and_then(|a| a.deciding_step)
             .or_else(|| fail_rec.failure.as_ref().and_then(|f| f.step))
             .unwrap_or(fail_rec.steps);
@@ -1305,18 +1371,9 @@ fn write_unified_check_output_with_signature(
     let harness_error_count = breakdown.harness_error;
     let passed_count = breakdown.target_pass;
     let valid_runs = breakdown.valid_runs();
-    let signature_matched_runs = outcome
-        .batch
-        .records
-        .iter()
-        .filter(|r| r.signature_matched == Some(true))
-        .count();
-    let unmatched_failures = outcome
-        .batch
-        .records
-        .iter()
-        .filter(|r| !r.status.is_pass() && r.signature_matched == Some(false))
-        .count();
+    let sig_failures = signature_failures(outcome);
+    let signature_matched_runs = sig_failures.matched;
+    let unmatched_failures = sig_failures.unmatched;
     let perturbation_induced_failures = outcome
         .batch
         .records
@@ -1332,11 +1389,9 @@ fn write_unified_check_output_with_signature(
                 && r.perturbation_induced != Some(true)
         })
         .count();
-    let first_failure = outcome
-        .batch
-        .failed_runs
-        .iter()
-        .find(|r| classify_outcome(r) == OutcomeClass::TargetFailure);
+    // With a signature: the expected failure only; a non-matching one is shown as "other".
+    let first_failure = sig_failures.expected;
+    let shown_failure = first_failure.or(sig_failures.other);
     let has_non_replayable = outcome.batch.failed_runs.iter().any(|r| !r.is_replayable())
         || outcome.batch.records.iter().any(|r| !r.is_replayable())
         || outcome.harness_error_runs.iter().any(|r| !r.is_replayable());
@@ -1379,6 +1434,15 @@ fn write_unified_check_output_with_signature(
             }
             if unmatched_failures > 0 || expected_sig.is_some() {
                 obj.insert("unmatchedFailures".to_string(), json!(unmatched_failures));
+            }
+            if let Some(other) = sig_failures.other {
+                obj.insert("firstUnmatchedFailure".to_string(), json!(other));
+                if first_failure.is_none() {
+                    obj.insert(
+                        "signatureNote".to_string(),
+                        json!(NO_SIGNATURE_MATCH_NOTE),
+                    );
+                }
             }
             if perturbation_induced_failures > 0 || expected_sig.is_some() {
                 obj.insert(
@@ -1509,17 +1573,22 @@ fn write_unified_check_output_with_signature(
             }
         }
 
-        if let Some(fail_rec) = first_failure {
+        if let Some(fail_rec) = shown_failure {
             if keep {
                 let harness_note = if harness_error_count > 0 {
                     format!(", {harness_error_count} harness errors")
                 } else {
                     String::new()
                 };
+                let which = if first_failure.is_some() {
+                    "first failure"
+                } else {
+                    "no failure matched the expected signature; first other failure, not the expected one"
+                };
                 keep = write_line_ignoring_broken_pipe(
                     out,
                     format_args!(
-                        "{total} schedules ({distinct} distinct, {runtime}): {passed_count} passed, {failed_count} failed{harness_note} (first failure: seed {}, run {}){non_replayable_note}",
+                        "{total} schedules ({distinct} distinct, {runtime}): {passed_count} passed, {failed_count} failed{harness_note} ({which}: seed {}, run {}){non_replayable_note}",
                         fail_rec.seed, fail_rec.run_id
                     ),
                 )?;
@@ -1553,7 +1622,12 @@ fn write_unified_check_output_with_signature(
                 }
             }
             if keep {
-                if let Some(an) = &outcome.analysis {
+                // decidingStep belongs to the analysed run only; never print it under another one.
+                if let Some(an) = outcome
+                    .analysis
+                    .as_ref()
+                    .filter(|an| an.failing_run_id == fail_rec.run_id)
+                {
                     if let Some(ds) = an.deciding_step {
                         if let Some(ev) = &an.deciding_event {
                             let loc = if ev.loc.is_empty() { "<unknown>" } else { &ev.loc };
@@ -1724,6 +1798,12 @@ fn write_unified_check_output_with_signature(
                     "signature: matched={signature_matched_runs} unmatched_failures={unmatched_failures}"
                 ),
             )?;
+            if keep && first_failure.is_none() && sig_failures.other.is_some() {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!("signature: {NO_SIGNATURE_MATCH_NOTE}"),
+                )?;
+            }
         }
         if keep && perturbation_induced_failures > 0 {
             keep = write_line_ignoring_broken_pipe(
@@ -4503,6 +4583,148 @@ mod tests {
         assert_eq!(val["unmatchedFailures"], 1);
         assert_eq!(val["perturbationInducedFailures"], 1);
         assert_eq!(val["originalRaceFailures"], 1);
+    }
+
+    fn signature_batch_outcome(
+        runs: Vec<RunRecord>,
+        analysis: Option<rewind_core::analysis::AnalysisResult>,
+    ) -> CheckOutcome {
+        use rewind_core::runner::CheckBatchResult;
+        let failed_runs: Vec<RunRecord> =
+            runs.iter().filter(|r| !r.status.is_pass()).cloned().collect();
+        let harness_error_runs: Vec<RunRecord> = runs
+            .iter()
+            .filter(|r| classify_outcome(r) == OutcomeClass::HarnessError)
+            .cloned()
+            .collect();
+        CheckOutcome {
+            outcome_breakdown: OutcomeBreakdown::from_records(&runs),
+            batch: CheckBatchResult {
+                records: runs,
+                retained_passing: Vec::new(),
+                failed_runs,
+            },
+            harness_error_runs,
+            distinct_schedules: 2,
+            zero_step_runs: 0,
+            confidence_bound_95: None,
+            recommended_verify_seeds: None,
+            replayed_prior_failures: 0,
+            replayed_prior_seeds: Vec::new(),
+            provenance: Default::default(),
+            unmanaged_threads_observed: 0,
+            unmanaged_thread_names: Vec::new(),
+            analysis,
+            exhaustive: None,
+            guided: None,
+            clustering: None,
+            why_no_repro: None,
+            target: "tests/test_ex.py::test_a".to_string(),
+        }
+    }
+
+    fn signature_batch_runs(sig: &ExpectedSignature, with_match: bool) -> Vec<RunRecord> {
+        use rewind_core::schema::FailureInfo;
+        let failure = |kind: &str, message: &str, step: u64| FailureInfo {
+            kind: kind.to_string(),
+            message: message.to_string(),
+            step: Some(step),
+            thread: Some("T1".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        };
+        let mut harness = make_test_record("he_01", 0, RunStatus::HarnessError, 0);
+        harness.failure = Some(failure("harness_error", "worker died before the test ran", 0));
+        let mut other = make_test_record("fail_other", 1, RunStatus::Fail, 10);
+        other.failure = Some(failure("assertion_error", "unrelated null value", 4));
+        let mut runs = vec![harness, other];
+        if with_match {
+            let mut matching = make_test_record("fail_match", 2, RunStatus::Fail, 12);
+            matching.failure = Some(failure("assertion_error", "race boom", 9));
+            runs.push(matching);
+        }
+        for rec in &mut runs {
+            tag_perturbation_and_signature(rec, Some(sig), None);
+        }
+        runs
+    }
+
+    fn render_check(outcome: &CheckOutcome, sig: &ExpectedSignature, json: bool) -> String {
+        let mut buf = Vec::new();
+        write_unified_check_output_with_signature(
+            outcome,
+            RuntimeKind::Python,
+            &[],
+            Some(sig),
+            json,
+            &mut buf,
+        )
+        .unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn check_signature_first_failure_is_the_matching_run_and_harness_errors_are_not_unmatched() {
+        let sig = ExpectedSignature::from_exprs(&["assert:race boom".to_string()]);
+        let runs = signature_batch_runs(&sig, true);
+        assert_eq!(classify_outcome(&runs[0]), OutcomeClass::HarnessError);
+        assert_eq!(runs[0].signature_matched, Some(false));
+        let analysis = rewind_core::analysis::AnalysisResult {
+            failing_run_id: "fail_match".to_string(),
+            deciding_step: Some(7),
+            deciding_range: None,
+            deciding_event: None,
+            passing_fork_run_id: None,
+            passing_fork_step: None,
+            first_divergence: None,
+            samples_executed: 4,
+            confidence_warning: None,
+        };
+        let outcome = signature_batch_outcome(runs, Some(analysis));
+
+        let val: Value = serde_json::from_str(&render_check(&outcome, &sig, true)).unwrap();
+        assert_eq!(val["signatureMatchedRuns"], 1);
+        assert_eq!(val["unmatchedFailures"], 1, "harness error must not count: {val}");
+        assert_eq!(val["firstFailure"]["runId"], "fail_match");
+        assert_eq!(val["firstUnmatchedFailure"]["runId"], "fail_other");
+        assert!(val.get("signatureNote").is_none());
+
+        let txt = render_check(&outcome, &sig, false);
+        assert!(txt.contains("(first failure: seed 2, run fail_match)"), "txt={txt}");
+        assert!(txt.contains("step 7 decides it"), "txt={txt}");
+        assert!(txt.contains("signature: matched=1 unmatched_failures=1"), "txt={txt}");
+
+        let next = build_check_next_pointers(&outcome, None);
+        assert_eq!(next[0], "rewind where fail_match --step 7");
+        assert!(!next.iter().any(|c| c.contains("fail_other")), "{next:?}");
+    }
+
+    #[test]
+    fn check_signature_without_a_matching_failure_never_presents_another_failure_as_expected() {
+        let sig = ExpectedSignature::from_exprs(&["assert:race boom".to_string()]);
+        let outcome = signature_batch_outcome(signature_batch_runs(&sig, false), None);
+
+        let val: Value = serde_json::from_str(&render_check(&outcome, &sig, true)).unwrap();
+        assert_eq!(val["signatureMatchedRuns"], 0);
+        assert_eq!(val["unmatchedFailures"], 1);
+        assert!(val["firstFailure"].is_null(), "{val}");
+        assert_eq!(val["firstUnmatchedFailure"]["runId"], "fail_other");
+        assert!(val["signatureNote"]
+            .as_str()
+            .is_some_and(|n| n.contains("not the expected one")));
+
+        let txt = render_check(&outcome, &sig, false);
+        assert!(!txt.contains("(first failure:"), "txt={txt}");
+        assert!(
+            txt.contains("first other failure, not the expected one: seed 1, run fail_other"),
+            "txt={txt}"
+        );
+        assert!(txt.contains("signature: matched=0 unmatched_failures=1"), "txt={txt}");
+
+        let next = build_check_next_pointers(&outcome, None);
+        assert!(next[0].starts_with("rewind why-no-repro --target"), "{next:?}");
+        assert_eq!(next.last().unwrap(), "rewind where fail_other --step 4");
     }
 
     #[test]

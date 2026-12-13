@@ -240,6 +240,17 @@ pub fn execute_check_with_backend(
     args: &CheckArgs,
     backend: &dyn CliBackend,
 ) -> Result<CheckOutcome> {
+    execute_check_with_backend_for_signature(args, backend, None)
+}
+
+/// Run a check batch. With a non-empty `expected_signature`, the decidingStep analysis runs on
+/// the first target failure that matches it, and is skipped when no failure matches (analysing a
+/// different failure would localize the wrong bug); without one, on the first failed run.
+pub fn execute_check_with_backend_for_signature(
+    args: &CheckArgs,
+    backend: &dyn CliBackend,
+    expected_signature: Option<&rewind_core::schema::ExpectedSignature>,
+) -> Result<CheckOutcome> {
     crate::cli::validate_cli_strategy(
         args.strategy,
         args.perturbations.target_bci_set.as_deref(),
@@ -425,8 +436,14 @@ pub fn execute_check_with_backend(
         write_junit_xml(junit_path, &ctx.target, &batch.records)?;
     }
 
+    let analysis_run = match expected_signature.filter(|s| !s.is_empty()) {
+        Some(sig) => batch.failed_runs.iter().find(|r| {
+            classify_outcome(r) == OutcomeClass::TargetFailure && sig.matches_run(r)
+        }),
+        None => batch.failed_runs.first(),
+    };
     let analysis = if !args.no_analyze {
-        if let Some(fail_rec) = batch.failed_runs.first() {
+        if let Some(fail_rec) = analysis_run {
             let skip_schedule_analysis = matches!(
                 fail_rec.failure.as_ref().map(|f| f.kind.as_str()),
                 Some("resource_leak" | "state_leak" | "port_leak" | "static_mutation")
