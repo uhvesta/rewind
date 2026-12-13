@@ -1,17 +1,30 @@
 package dev.rewind.rt;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+import java.nio.channels.Channel;
+import java.nio.channels.ClosedByInterruptException;
+import java.nio.channels.SelectableChannel;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -35,6 +48,8 @@ public final class RewindIoReactor {
     /** Un-consumed bytes a tracked writer may have in flight before it waits virtually. */
     static final long WINDOW = 64L * 1024L;
     private static final long PROBE_BUDGET_NS = 20_000_000L;
+    /** Global scheduler wait key woken whenever selector-relevant socket/channel state changes. */
+    static final Object SELECTORS_KEY = new Object();
 
     private RewindIoReactor() {
     }
@@ -90,6 +105,7 @@ public final class RewindIoReactor {
 
     static final class Endpoint {
         final Socket socket;
+        final SocketChannel channel;
         final Dir in;
         final Dir out;
         volatile InputStream rawIn;
@@ -98,8 +114,32 @@ public final class RewindIoReactor {
 
         Endpoint(Socket socket, Dir in, Dir out) {
             this.socket = socket;
+            this.channel = null;
             this.in = in;
             this.out = out;
+        }
+
+        Endpoint(SocketChannel channel, Dir in, Dir out) {
+            this.socket = null;
+            this.channel = channel;
+            this.in = in;
+            this.out = out;
+        }
+
+        boolean isClosed() {
+            return channel != null ? !channel.isOpen() : (socket != null && socket.isClosed());
+        }
+
+        boolean isOutputShutdown() {
+            return channel != null ? !channel.isOpen() : (socket != null && (socket.isClosed() || socket.isOutputShutdown()));
+        }
+
+        boolean isInputShutdown() {
+            return channel != null ? !channel.isOpen() : (socket != null && (socket.isClosed() || socket.isInputShutdown()));
+        }
+
+        Closeable closeable() {
+            return channel != null ? (Closeable) channel : socket;
         }
     }
 
@@ -111,18 +151,27 @@ public final class RewindIoReactor {
     static final class Listener {
         final int port;
         final ServerSocket server;
+        final ServerSocketChannel serverChannel;
         volatile int pendingConnects;
         volatile boolean closed;
         volatile Socket stashed;
+        volatile SocketChannel stashedChannel;
         volatile RawAccept rawAcceptor;
         volatile int waiters;
         /** Registered at accept time rather than at a hooked bind: unhooked clients may connect to it. */
         volatile boolean lazy;
-        final BooleanSupplier acceptReady = () -> pendingConnects > 0 || closed || stashed != null;
+        final BooleanSupplier acceptReady = () -> pendingConnects > 0 || closed || stashed != null || stashedChannel != null;
 
         Listener(int port, ServerSocket server) {
             this.port = port;
             this.server = server;
+            this.serverChannel = null;
+        }
+
+        Listener(int port, ServerSocketChannel serverChannel) {
+            this.port = port;
+            this.server = null;
+            this.serverChannel = serverChannel;
         }
 
         synchronized void connectDelta(int d) {
@@ -138,26 +187,94 @@ public final class RewindIoReactor {
             stashed = null;
             return s;
         }
+
+        synchronized SocketChannel takeStashedChannel() {
+            SocketChannel sc = stashedChannel;
+            stashedChannel = null;
+            return sc;
+        }
     }
 
     static final class Session {
         final RewindScheduler owner;
         final Map<Socket, Endpoint> endpoints = new IdentityHashMap<>();
+        final Map<SocketChannel, Endpoint> channelEndpoints = new IdentityHashMap<>();
+        final Map<SocketChannel, Integer> connectingChannels = new IdentityHashMap<>();
         final Map<String, Dir> dirs = new HashMap<>();
         final Map<Integer, Listener> listeners = new HashMap<>();
         /**
          * Hooked connects whose model endpoint is not counted through {@link Endpoint#countedListener}: clients
-         * that connected before the target listener was known to the session, and SocketChannel clients (whose
-         * bytes are not accounted until M2). Keyed by target port, values are the clients' "ip:port".
+         * that connected before the target listener was known to the session. Keyed by target port, values are
+         * the clients' "ip:port".
          */
-        final Map<Integer, java.util.Set<String>> announced = new HashMap<>();
+        final Map<Integer, Set<String>> announced = new HashMap<>();
+        volatile int selectorWaiters;
 
         Session(RewindScheduler owner) {
             this.owner = owner;
         }
 
+        synchronized void selectorWaiterDelta(int d) {
+            selectorWaiters = Math.max(0, selectorWaiters + d);
+        }
+
         synchronized Endpoint endpoint(Socket s) {
-            return endpoints.get(s);
+            if (s == null) {
+                return null;
+            }
+            Endpoint ep = endpoints.get(s);
+            if (ep == null) {
+                SocketChannel ch = s.getChannel();
+                if (ch != null) {
+                    ep = channelEndpoints.get(ch);
+                }
+            }
+            return ep;
+        }
+
+        synchronized Endpoint endpointByChannel(SocketChannel ch) {
+            if (ch == null) {
+                return null;
+            }
+            Endpoint ep = channelEndpoints.get(ch);
+            if (ep != null) {
+                return ep;
+            }
+            if (!endpoints.isEmpty()) {
+                for (Map.Entry<Socket, Endpoint> e : endpoints.entrySet()) {
+                    if (e.getKey().getChannel() == ch) {
+                        return e.getValue();
+                    }
+                }
+            }
+            if (ch.isOpen()) {
+                try {
+                    SocketAddress local = ch.getLocalAddress();
+                    SocketAddress remote = ch.getRemoteAddress();
+                    if (local instanceof InetSocketAddress && remote instanceof InetSocketAddress) {
+                        InetSocketAddress li = (InetSocketAddress) local;
+                        InetSocketAddress ri = (InetSocketAddress) remote;
+                        String l = la(li.getAddress(), li.getPort());
+                        String r = la(ri.getAddress(), ri.getPort());
+                        if (l != null && r != null) {
+                            Dir out = dirs.get(l + ">" + r);
+                            if (out != null && out.writerEp != null && !out.writerEp.isClosed()) {
+                                return out.writerEp;
+                            }
+                            Dir in = dirs.get(r + ">" + l);
+                            if (in != null && in.readerEp != null && !in.readerEp.isClosed()) {
+                                return in.readerEp;
+                            }
+                        }
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+            return null;
+        }
+
+        synchronized boolean isConnectPending(SocketChannel ch) {
+            return connectingChannels.containsKey(ch);
         }
 
         synchronized Listener listener(ServerSocket ss, boolean create) {
@@ -170,7 +287,7 @@ public final class RewindIoReactor {
                 return null;
             }
             Listener l = listeners.get(port);
-            if (l != null && l.server != ss) {
+            if (l != null && l.server != ss && (l.serverChannel == null || ss.getChannel() != l.serverChannel)) {
                 if (!create) {
                     return null;
                 }
@@ -180,12 +297,56 @@ public final class RewindIoReactor {
                 l = new Listener(port, ss);
                 l.lazy = lazy;
                 listeners.put(port, l);
-                java.util.Set<String> early = announced.get(port);
+                Set<String> early = announced.get(port);
                 if (early != null && !early.isEmpty()) {
                     l.connectDelta(early.size());
                 }
             }
             return l;
+        }
+
+        synchronized Listener listener(ServerSocketChannel ssc, boolean create, boolean lazy) {
+            int port = physicalLocalPort(ssc);
+            if (port <= 0) {
+                return create ? null : listenerForChannel(ssc);
+            }
+            Listener l = listeners.get(port);
+            if (l != null && l.serverChannel != ssc && (l.server == null || l.server.getChannel() != ssc)) {
+                if (!create) {
+                    return null;
+                }
+                l = null;
+            }
+            if (l == null && create) {
+                l = new Listener(port, ssc);
+                l.lazy = lazy;
+                listeners.put(port, l);
+                Set<String> early = announced.get(port);
+                if (early != null && !early.isEmpty()) {
+                    l.connectDelta(early.size());
+                }
+            }
+            return l;
+        }
+
+        synchronized Listener listenerForChannel(ServerSocketChannel ssc) {
+            if (ssc == null) {
+                return null;
+            }
+            int port = physicalLocalPort(ssc);
+            if (port > 0) {
+                Listener l = listeners.get(port);
+                if (l != null && (l.serverChannel == ssc || l.server == ssc.socket())) {
+                    return l;
+                }
+                return null;
+            }
+            for (Listener l : listeners.values()) {
+                if (l.serverChannel == ssc || (l.server != null && l.server.getChannel() == ssc)) {
+                    return l;
+                }
+            }
+            return null;
         }
 
         synchronized Listener listenerForPort(int port) {
@@ -220,16 +381,22 @@ public final class RewindIoReactor {
         return RewindScheduler.current();
     }
 
-    private static Endpoint endpointOf(Socket s) {
-        RewindScheduler sched = activeScheduler();
-        if (sched == null) {
-            return null;
-        }
-        return sessionFor(sched).endpoint(s);
-    }
-
     static int physicalLocalPort(ServerSocket ss) {
         return ss instanceof RewindServerSocket ? ((RewindServerSocket) ss).getPhysicalLocalPort() : ss.getLocalPort();
+    }
+
+    private static int physicalLocalPort(ServerSocketChannel ssc) {
+        if (ssc == null) {
+            return -1;
+        }
+        try {
+            SocketAddress addr = ssc.getLocalAddress();
+            if (addr instanceof InetSocketAddress) {
+                return ((InetSocketAddress) addr).getPort();
+            }
+        } catch (IOException ignored) {
+        }
+        return -1;
     }
 
     private static int physicalRemotePort(Socket s) {
@@ -250,6 +417,30 @@ public final class RewindIoReactor {
     private static void signal(RewindScheduler sched, Object key, int waiters) {
         if (waiters > 0 && sched != null) {
             sched.signalIo(key);
+        }
+    }
+
+    private static void signalSelectors(RewindScheduler sched, Session s) {
+        if (sched != null && s != null && s.selectorWaiters > 0) {
+            sched.signalIo(SELECTORS_KEY);
+        }
+    }
+
+    static void onSelectorWaitStart(RewindScheduler sched) {
+        if (sched != null) {
+            sessionFor(sched).selectorWaiterDelta(1);
+        }
+    }
+
+    static void onSelectorWaitEnd(RewindScheduler sched) {
+        if (sched != null) {
+            sessionFor(sched).selectorWaiterDelta(-1);
+        }
+    }
+
+    public static void onSelectorWakeup(RewindScheduler sched, Selector sel) {
+        if (sched != null) {
+            sched.signalIo(SELECTORS_KEY);
         }
     }
 
@@ -274,9 +465,49 @@ public final class RewindIoReactor {
         if (!ra.isLoopbackAddress() && !ra.equals(la)) {
             return null;
         }
-        String l = la.getHostAddress() + ":" + lp;
-        String r = ra.getHostAddress() + ":" + rp;
+        return registerLoopback(s, sock, null, la.getHostAddress() + ":" + lp, ra.getHostAddress() + ":" + rp, client);
+    }
+
+    /** Registers both directions of a connected loopback {@link SocketChannel}. */
+    private static Endpoint registerChannel(Session s, SocketChannel ch, boolean client) {
+        if (s == null || ch == null || !ch.isOpen()) {
+            return null;
+        }
+        SocketAddress local;
+        SocketAddress remote;
+        try {
+            local = ch.getLocalAddress();
+            remote = ch.getRemoteAddress();
+        } catch (IOException e) {
+            return null;
+        }
+        if (!(local instanceof InetSocketAddress) || !(remote instanceof InetSocketAddress)) {
+            return null;
+        }
+        InetSocketAddress li = (InetSocketAddress) local;
+        InetSocketAddress ri = (InetSocketAddress) remote;
+        InetAddress la = li.getAddress();
+        InetAddress ra = ri.getAddress();
+        int lp = li.getPort();
+        int rp = ri.getPort();
+        if (la == null || ra == null || lp <= 0 || rp <= 0) {
+            return null;
+        }
+        if (!ra.isLoopbackAddress() && !ra.equals(la)) {
+            return null;
+        }
+        return registerLoopback(s, null, ch, la.getHostAddress() + ":" + lp, ra.getHostAddress() + ":" + rp, client);
+    }
+
+    private static Endpoint registerLoopback(
+            Session s, Socket sock, SocketChannel ch, String l, String r, boolean client) {
         synchronized (s) {
+            if (ch != null) {
+                Endpoint existing = s.channelEndpoints.get(ch);
+                if (existing != null) {
+                    return existing;
+                }
+            }
             Dir out = client ? null : s.dirs.get(l + ">" + r);
             if (out == null || out.writerEp != null || out.readerEp == null) {
                 out = new Dir(l + ">" + r);
@@ -287,12 +518,16 @@ public final class RewindIoReactor {
                 in = new Dir(r + ">" + l);
                 s.dirs.put(in.key, in);
             }
-            Endpoint ep = new Endpoint(sock, in, out);
+            Endpoint ep = ch != null ? new Endpoint(ch, in, out) : new Endpoint(sock, in, out);
             out.writerEp = ep;
             out.writerReg = true;
             in.readerEp = ep;
             in.readerReg = true;
-            s.endpoints.put(sock, ep);
+            if (ch != null) {
+                s.channelEndpoints.put(ch, ep);
+            } else {
+                s.endpoints.put(sock, ep);
+            }
             return ep;
         }
     }
@@ -320,6 +555,7 @@ public final class RewindIoReactor {
         }
         l.connectDelta(1);
         signal(sched, l, l.waiters);
+        signalSelectors(sched, s);
     }
 
     private static String la(InetAddress a, int port) {
@@ -333,9 +569,9 @@ public final class RewindIoReactor {
         }
         Listener l;
         synchronized (s) {
-            java.util.Set<String> set = s.announced.get(targetPort);
+            Set<String> set = s.announced.get(targetPort);
             if (set == null) {
-                set = new java.util.HashSet<>();
+                set = new HashSet<>();
                 s.announced.put(targetPort, set);
             }
             if (!set.add(client)) {
@@ -347,32 +583,88 @@ public final class RewindIoReactor {
             l.connectDelta(1);
             signal(s.owner, l, l.waiters);
         }
+        signalSelectors(s.owner, s);
     }
 
-    /**
-     * SocketChannel connect hook (blocking connect, or a non-blocking connect that completed at once). The
-     * channel's bytes are not accounted in M1, so both directions stay untracked; the connection is only
-     * announced to the target listener so that a cooperative accept takes it without a deadlock-time probe.
-     */
-    public static void onChannelConnected(java.nio.channels.SocketChannel ch) {
+    /** SocketChannel connect hook (blocking connect, immediate non-blocking connect, or finishConnect). */
+    public static void onChannelConnected(SocketChannel ch) {
         RewindScheduler sched = activeScheduler();
         if (sched == null || ch == null || !ch.isConnected()) {
             return;
         }
+        Session s = sessionFor(sched);
+        synchronized (s) {
+            s.connectingChannels.remove(ch);
+            if (s.channelEndpoints.containsKey(ch)) {
+                return;
+            }
+        }
+        Endpoint ep = registerChannel(s, ch, true);
+        if (ep == null) {
+            return;
+        }
+        InetAddress localAddr = null;
+        int localPort = -1;
+        int remotePort = -1;
         try {
-            java.net.SocketAddress local = ch.getLocalAddress();
-            java.net.SocketAddress remote = ch.getRemoteAddress();
-            if (!(local instanceof java.net.InetSocketAddress) || !(remote instanceof java.net.InetSocketAddress)) {
-                return;
+            SocketAddress local = ch.getLocalAddress();
+            SocketAddress remote = ch.getRemoteAddress();
+            if (local instanceof InetSocketAddress && remote instanceof InetSocketAddress) {
+                localAddr = ((InetSocketAddress) local).getAddress();
+                localPort = ((InetSocketAddress) local).getPort();
+                remotePort = ((InetSocketAddress) remote).getPort();
             }
-            java.net.InetSocketAddress li = (java.net.InetSocketAddress) local;
-            java.net.InetSocketAddress ri = (java.net.InetSocketAddress) remote;
-            if (ri.getAddress() == null || !(ri.getAddress().isLoopbackAddress() || ri.getAddress().equals(li.getAddress()))) {
-                return;
-            }
-            announce(sessionFor(sched), la(li.getAddress(), li.getPort()), ri.getPort());
         } catch (IOException ignored) {
         }
+        if (remotePort <= 0) {
+            return;
+        }
+        Listener l = s.listenerForPort(remotePort);
+        if (l == null) {
+            announce(s, la(localAddr, localPort), remotePort);
+            signalSelectors(sched, s);
+            return;
+        }
+        synchronized (s) {
+            ep.countedListener = l;
+            ep.out.expectReader = true;
+            ep.in.expectWriter = true;
+        }
+        l.connectDelta(1);
+        signal(sched, l, l.waiters);
+        signalSelectors(sched, s);
+    }
+
+    /** Records a non-blocking {@link SocketChannel} connect that is in progress. */
+    public static void onChannelConnectPending(SocketChannel ch, SocketAddress remote) {
+        RewindScheduler sched = activeScheduler();
+        if (sched == null || ch == null || !(remote instanceof InetSocketAddress)) {
+            return;
+        }
+        InetSocketAddress ri = (InetSocketAddress) remote;
+        InetAddress ra = ri.getAddress();
+        int port = ri.getPort();
+        if (ra == null || port <= 0) {
+            return;
+        }
+        boolean local = ra.isLoopbackAddress() || ra.isAnyLocalAddress();
+        if (!local) {
+            try {
+                SocketAddress la = ch.getLocalAddress();
+                if (la instanceof InetSocketAddress) {
+                    local = ra.equals(((InetSocketAddress) la).getAddress());
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        if (!local) {
+            return;
+        }
+        Session s = sessionFor(sched);
+        synchronized (s) {
+            s.connectingChannels.put(ch, port);
+        }
+        signalSelectors(sched, s);
     }
 
     /** Bind hook: a ServerSocket of this session started listening. */
@@ -384,18 +676,61 @@ public final class RewindIoReactor {
         sessionFor(sched).listener(ss, true);
     }
 
+    /** Bind hook: a ServerSocketChannel of this session started listening. */
+    public static void onChannelListening(ServerSocketChannel ssc) {
+        RewindScheduler sched = activeScheduler();
+        if (sched == null || ssc == null) {
+            return;
+        }
+        try {
+            if (ssc.getLocalAddress() == null) {
+                return;
+            }
+        } catch (IOException e) {
+            return;
+        }
+        sessionFor(sched).listener(ssc, true, false);
+    }
+
     private static void onAccepted(Session s, Listener l, Socket sock) {
         if (l != null && sock != null) {
             boolean wasAnnounced;
             synchronized (s) {
-                java.util.Set<String> set = s.announced.get(l.port);
+                Set<String> set = s.announced.get(l.port);
                 wasAnnounced = set != null && set.remove(la(sock.getInetAddress(), physicalRemotePort(sock)));
             }
             if (wasAnnounced) {
                 l.connectDelta(-1);
             }
         }
-        Endpoint ep = register(s, sock, false);
+        completeAcceptCount(s, l, register(s, sock, false));
+    }
+
+    private static void onChannelAccepted(Session s, Listener l, SocketChannel sc) {
+        if (s == null || sc == null) {
+            return;
+        }
+        if (l != null) {
+            boolean wasAnnounced = false;
+            try {
+                SocketAddress remote = sc.getRemoteAddress();
+                if (remote instanceof InetSocketAddress) {
+                    InetSocketAddress ri = (InetSocketAddress) remote;
+                    synchronized (s) {
+                        Set<String> set = s.announced.get(l.port);
+                        wasAnnounced = set != null && set.remove(la(ri.getAddress(), ri.getPort()));
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+            if (wasAnnounced) {
+                l.connectDelta(-1);
+            }
+        }
+        completeAcceptCount(s, l, registerChannel(s, sc, false));
+    }
+
+    private static void completeAcceptCount(Session s, Listener l, Endpoint ep) {
         if (ep == null || l == null) {
             return;
         }
@@ -414,33 +749,47 @@ public final class RewindIoReactor {
 
     /** Close hook for a socket (also used by {@link RewindSocket#close()}). */
     public static void onSocketClosed(Socket sock) {
-        Endpoint ep = endpointOf(sock);
-        if (ep == null) {
+        RewindScheduler sched = activeScheduler();
+        if (sched == null || sock == null) {
             return;
         }
-        ep.out.writerClosed = true;
-        ep.in.readerClosed = true;
-        RewindScheduler sched = activeScheduler();
-        signal(sched, ep.out, ep.out.waiters);
-        signal(sched, ep.in, ep.in.waiters);
+        Session s = sessionFor(sched);
+        Endpoint ep = s.endpoint(sock);
+        if (ep != null) {
+            ep.out.writerClosed = true;
+            ep.in.readerClosed = true;
+            signal(sched, ep.out, ep.out.waiters);
+            signal(sched, ep.in, ep.in.waiters);
+        }
+        signalSelectors(sched, s);
     }
 
     public static void onShutdownOutput(Socket sock) {
-        Endpoint ep = endpointOf(sock);
-        if (ep == null) {
+        RewindScheduler sched = activeScheduler();
+        if (sched == null || sock == null) {
             return;
         }
-        ep.out.writerClosed = true;
-        signal(activeScheduler(), ep.out, ep.out.waiters);
+        Session s = sessionFor(sched);
+        Endpoint ep = s.endpoint(sock);
+        if (ep != null) {
+            ep.out.writerClosed = true;
+            signal(sched, ep.out, ep.out.waiters);
+        }
+        signalSelectors(sched, s);
     }
 
     public static void onShutdownInput(Socket sock) {
-        Endpoint ep = endpointOf(sock);
-        if (ep == null) {
+        RewindScheduler sched = activeScheduler();
+        if (sched == null || sock == null) {
             return;
         }
-        ep.in.readerClosed = true;
-        signal(activeScheduler(), ep.in, ep.in.waiters);
+        Session s = sessionFor(sched);
+        Endpoint ep = s.endpoint(sock);
+        if (ep != null) {
+            ep.in.readerClosed = true;
+            signal(sched, ep.in, ep.in.waiters);
+        }
+        signalSelectors(sched, s);
     }
 
     /** Close hook for a listening socket. */
@@ -449,12 +798,74 @@ public final class RewindIoReactor {
         if (sched == null || ss == null) {
             return;
         }
-        Listener l = sessionFor(sched).listener(ss, false);
-        if (l == null) {
+        Session s = sessionFor(sched);
+        Listener l = s.listener(ss, false);
+        if (l != null) {
+            l.closed = true;
+            signal(sched, l, l.waiters);
+        }
+        signalSelectors(sched, s);
+    }
+
+    /** Close hook for a {@link SocketChannel} or {@link ServerSocketChannel}. */
+    public static void onChannelClosed(Channel ch) {
+        RewindScheduler sched = activeScheduler();
+        if (sched == null || ch == null) {
             return;
         }
-        l.closed = true;
-        signal(sched, l, l.waiters);
+        Session s = sessionFor(sched);
+        if (ch instanceof ServerSocketChannel) {
+            Listener l = s.listenerForChannel((ServerSocketChannel) ch);
+            if (l != null) {
+                l.closed = true;
+                signal(sched, l, l.waiters);
+            }
+            signalSelectors(sched, s);
+            return;
+        }
+        if (ch instanceof SocketChannel) {
+            SocketChannel sc = (SocketChannel) ch;
+            Endpoint ep;
+            synchronized (s) {
+                s.connectingChannels.remove(sc);
+                ep = s.endpointByChannel(sc);
+            }
+            if (ep != null) {
+                ep.out.writerClosed = true;
+                ep.in.readerClosed = true;
+                signal(sched, ep.out, ep.out.waiters);
+                signal(sched, ep.in, ep.in.waiters);
+            }
+            signalSelectors(sched, s);
+        }
+    }
+
+    public static void onChannelShutdownOutput(SocketChannel ch) {
+        RewindScheduler sched = activeScheduler();
+        if (sched == null || ch == null) {
+            return;
+        }
+        Session s = sessionFor(sched);
+        Endpoint ep = s.endpointByChannel(ch);
+        if (ep != null) {
+            ep.out.writerClosed = true;
+            signal(sched, ep.out, ep.out.waiters);
+        }
+        signalSelectors(sched, s);
+    }
+
+    public static void onChannelShutdownInput(SocketChannel ch) {
+        RewindScheduler sched = activeScheduler();
+        if (sched == null || ch == null) {
+            return;
+        }
+        Session s = sessionFor(sched);
+        Endpoint ep = s.endpointByChannel(ch);
+        if (ep != null) {
+            ep.in.readerClosed = true;
+            signal(sched, ep.in, ep.in.waiters);
+        }
+        signalSelectors(sched, s);
     }
 
     // ------------------------------------------------------------------------------------------
@@ -588,18 +999,20 @@ public final class RewindIoReactor {
             throws IOException {
         while (true) {
             RewindScheduler sched = activeScheduler();
-            Endpoint ep = sched != null ? sessionFor(sched).endpoint(socket) : null;
+            Session s = sched != null ? sessionFor(sched) : null;
+            Endpoint ep = s != null ? s.endpoint(socket) : null;
             Dir d = ep != null ? ep.in : null;
             if (sched == null || !sched.isIoManagedThread()) {
                 int n = raw.read(b, off, len);
                 if (d != null && n > 0) {
                     d.consumed(n);
                     signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
                 }
                 return n;
             }
             if (d == null || socket.isClosed() || d.readerClosed || !d.readerTracked()) {
-                return untrackedRead(sched, socket, raw, d, b, off, len, loc);
+                return untrackedRead(sched, s, socket, raw, d, b, off, len, loc);
             }
             long pending = d.written - d.consumed;
             if (pending > 0) {
@@ -611,6 +1024,7 @@ public final class RewindIoReactor {
                 if (got > 0) {
                     d.consumed(got);
                     signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
                 }
                 return got;
             }
@@ -618,6 +1032,8 @@ public final class RewindIoReactor {
                 int n = raw.read(b, off, len);
                 if (n > 0) {
                     d.consumed(n);
+                    signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
                 }
                 return n;
             }
@@ -660,7 +1076,7 @@ public final class RewindIoReactor {
     }
 
     private static int untrackedRead(
-            RewindScheduler sched, Socket socket, InputStream raw, Dir d, byte[] b, int off, int len, String loc)
+            RewindScheduler sched, Session s, Socket socket, InputStream raw, Dir d, byte[] b, int off, int len, String loc)
             throws IOException {
         int want = len;
         if (want > 1 && sched.isTcpPartialReadEnabled()) {
@@ -686,6 +1102,7 @@ public final class RewindIoReactor {
         if (d != null && n > 0) {
             d.consumed(n);
             signal(sched, d, d.waiters);
+            signalSelectors(sched, s);
         }
         return n;
     }
@@ -697,13 +1114,15 @@ public final class RewindIoReactor {
             return;
         }
         RewindScheduler sched = activeScheduler();
-        Endpoint ep = sched != null ? sessionFor(sched).endpoint(socket) : null;
+        Session s = sched != null ? sessionFor(sched) : null;
+        Endpoint ep = s != null ? s.endpoint(socket) : null;
         Dir d = ep != null ? ep.out : null;
         if (sched == null || !sched.isIoManagedThread()) {
             raw.write(b, off, len);
             if (d != null) {
                 d.produced(len);
                 signal(sched, d, d.waiters);
+                signalSelectors(sched, s);
             }
             return;
         }
@@ -722,6 +1141,7 @@ public final class RewindIoReactor {
                 if (d != null) {
                     d.produced(len);
                     signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
                 }
                 break;
             }
@@ -737,6 +1157,7 @@ public final class RewindIoReactor {
                     raw.write(b, off, len);
                     d.produced(len);
                     signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
                     return;
                 }
                 continue;
@@ -745,10 +1166,792 @@ public final class RewindIoReactor {
             raw.write(b, off, n);
             d.produced(n);
             signal(sched, d, d.waiters);
+            signalSelectors(sched, s);
             off += n;
             len -= n;
         }
         sched.checkStep(loc, "socket.write");
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // NIO Channels
+
+    private static ClosedByInterruptException closeByInterrupt(Channel ch) {
+        if (ch != null) {
+            try {
+                ch.close();
+            } catch (IOException ignored) {
+            }
+            onChannelClosed(ch);
+        }
+        Thread.currentThread().interrupt();
+        return new ClosedByInterruptException();
+    }
+
+    public static boolean connectChannel(SocketChannel ch, SocketAddress target, String loc) throws IOException {
+        if (!ch.isBlocking()) {
+            boolean connected = ch.connect(target);
+            if (connected) {
+                onChannelConnected(ch);
+            } else {
+                onChannelConnectPending(ch, target);
+            }
+            return connected;
+        }
+        RewindScheduler sched = activeScheduler();
+        boolean managed = sched != null && sched.isIoManagedThread();
+        boolean external = false;
+        if (managed && target instanceof InetSocketAddress) {
+            InetAddress addr = ((InetSocketAddress) target).getAddress();
+            if (addr != null && !addr.isLoopbackAddress() && !addr.isAnyLocalAddress()) {
+                external = true;
+            }
+        }
+        boolean connected;
+        if (external) {
+            Object tok = sched.suspendForExternalIo("socket.connect", loc, ch);
+            try {
+                connected = ch.connect(target);
+            } catch (ClosedByInterruptException e) {
+                onChannelClosed(ch);
+                throw e;
+            } finally {
+                sched.resumeFromExternalIo(tok);
+            }
+        } else {
+            Object cancel = sched != null ? sched.registerIoCancel(ch) : null;
+            try {
+                connected = ch.connect(target);
+            } catch (ClosedByInterruptException e) {
+                onChannelClosed(ch);
+                throw e;
+            } finally {
+                if (cancel != null) {
+                    sched.unregisterIoCancel(cancel);
+                }
+            }
+        }
+        if (connected) {
+            onChannelConnected(ch);
+        }
+        return connected;
+    }
+
+    public static boolean finishConnectChannel(SocketChannel ch, String loc) throws IOException {
+        boolean done;
+        try {
+            done = ch.finishConnect();
+        } catch (IOException e) {
+            RewindScheduler sched = activeScheduler();
+            if (sched != null && ch != null) {
+                Session s = sessionFor(sched);
+                synchronized (s) {
+                    s.connectingChannels.remove(ch);
+                }
+                signalSelectors(sched, s);
+            }
+            throw e;
+        }
+        if (done) {
+            onChannelConnected(ch);
+        }
+        return done;
+    }
+
+    public static SocketChannel acceptChannel(ServerSocketChannel ssc, String loc) throws IOException {
+        if (!ssc.isBlocking()) {
+            RewindScheduler sched = activeScheduler();
+            Session s = sched != null ? sessionFor(sched) : null;
+            Listener l = s != null ? s.listener(ssc, false, false) : null;
+            if (l != null) {
+                SocketChannel stashed = l.takeStashedChannel();
+                if (stashed != null) {
+                    onChannelAccepted(s, l, stashed);
+                    return stashed;
+                }
+            }
+            SocketChannel sc = ssc.accept();
+            if (sc != null && s != null) {
+                onChannelAccepted(s, l, sc);
+            }
+            return sc;
+        }
+        while (true) {
+            RewindScheduler sched = activeScheduler();
+            Session s = sched != null ? sessionFor(sched) : null;
+            if (sched == null || !sched.isIoManagedThread()) {
+                SocketChannel sc = ssc.accept();
+                if (s != null && sc != null) {
+                    onChannelAccepted(s, s.listener(ssc, false, false), sc);
+                }
+                return sc;
+            }
+            Listener l = s.listener(ssc, true, true);
+            if (l == null) {
+                return ssc.accept();
+            }
+            SocketChannel stashed = l.takeStashedChannel();
+            if (stashed != null) {
+                onChannelAccepted(s, l, stashed);
+                return stashed;
+            }
+            if (!ssc.isOpen() || l.closed) {
+                return ssc.accept();
+            }
+            if (l.pendingConnects > 0) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw closeByInterrupt(ssc);
+                }
+                Object cancel = sched.registerIoCancel(ssc);
+                SocketChannel sc;
+                try {
+                    sc = ssc.accept();
+                } catch (ClosedByInterruptException e) {
+                    onChannelClosed(ssc);
+                    throw e;
+                } finally {
+                    if (cancel != null) {
+                        sched.unregisterIoCancel(cancel);
+                    }
+                }
+                if (sc != null) {
+                    onChannelAccepted(s, l, sc);
+                }
+                return sc;
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                throw closeByInterrupt(ssc);
+            }
+            if (sched.liveThreadCount <= 1) {
+                SocketChannel immediate = null;
+                synchronized (ssc.blockingLock()) {
+                    boolean wasBlocking = ssc.isBlocking();
+                    try {
+                        if (wasBlocking) {
+                            ssc.configureBlocking(false);
+                        }
+                        immediate = ssc.accept();
+                    } finally {
+                        if (wasBlocking && ssc.isOpen()) {
+                            try {
+                                ssc.configureBlocking(true);
+                            } catch (IOException ignored) {
+                            }
+                        }
+                    }
+                }
+                if (immediate != null) {
+                    onChannelAccepted(s, l, immediate);
+                    return immediate;
+                }
+            }
+            l.waiterDelta(1);
+            try {
+                sched.awaitIoReadyInterruptible(l, l.acceptReady, 0L, "socket.accept", loc);
+            } catch (InterruptedException ie) {
+                throw closeByInterrupt(ssc);
+            } finally {
+                l.waiterDelta(-1);
+            }
+        }
+    }
+
+    public static int readChannel(SocketChannel ch, ByteBuffer dst, String loc) throws IOException {
+        if (dst == null || !dst.hasRemaining()) {
+            return ch.read(dst);
+        }
+        if (!ch.isBlocking()) {
+            RewindScheduler sched = activeScheduler();
+            Session s = sched != null ? sessionFor(sched) : null;
+            Endpoint ep = s != null ? s.endpointByChannel(ch) : null;
+            Dir d = ep != null ? ep.in : null;
+            int oldLimit = dst.limit();
+            int rem = dst.remaining();
+            if (rem > 1 && sched != null && sched.isTcpPartialReadEnabled()) {
+                int cap = Math.max(1, Math.min(rem, sched.choosePartialReadCap(rem, loc)));
+                if (cap < rem) {
+                    dst.limit(dst.position() + cap);
+                }
+            }
+            int n;
+            try {
+                n = ch.read(dst);
+            } finally {
+                dst.limit(oldLimit);
+            }
+            if (d != null) {
+                if (n > 0) {
+                    d.consumed(n);
+                    signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
+                } else if (n < 0) {
+                    d.writerClosed = true;
+                    signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
+                }
+            }
+            return n;
+        }
+        while (true) {
+            RewindScheduler sched = activeScheduler();
+            Session s = sched != null ? sessionFor(sched) : null;
+            Endpoint ep = s != null ? s.endpointByChannel(ch) : null;
+            Dir d = ep != null ? ep.in : null;
+            if (sched == null || !sched.isIoManagedThread()) {
+                int n = ch.read(dst);
+                if (d != null) {
+                    if (n > 0) {
+                        d.consumed(n);
+                        signal(sched, d, d.waiters);
+                        signalSelectors(sched, s);
+                    } else if (n < 0) {
+                        d.writerClosed = true;
+                        signal(sched, d, d.waiters);
+                        signalSelectors(sched, s);
+                    }
+                }
+                return n;
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                throw closeByInterrupt(ch);
+            }
+            if (!ch.isOpen()) {
+                return ch.read(dst);
+            }
+            if (d == null || d.readerClosed || !d.readerTracked()) {
+                return untrackedChannelRead(sched, s, ch, d, dst, loc);
+            }
+            long pending = d.written - d.consumed;
+            if (pending > 0) {
+                int want = (int) Math.min(dst.remaining(), pending);
+                if (want > 1 && sched.isTcpPartialReadEnabled()) {
+                    want = Math.max(1, Math.min(want, sched.choosePartialReadCap(want, loc)));
+                }
+                int got = 0;
+                boolean eof = false;
+                boolean interrupted = false;
+                int oldLimit = dst.limit();
+                synchronized (ch.blockingLock()) {
+                    boolean wasBlocking = ch.isBlocking();
+                    if (wasBlocking) {
+                        ch.configureBlocking(false);
+                    }
+                    dst.limit(dst.position() + want);
+                    try {
+                        long deadline = System.nanoTime() + PROBE_BUDGET_NS;
+                        while (got < want) {
+                            int r = ch.read(dst);
+                            if (r > 0) {
+                                got += r;
+                                if (got >= want) {
+                                    break;
+                                }
+                            } else if (r < 0) {
+                                eof = true;
+                                break;
+                            } else {
+                                if (System.nanoTime() >= deadline) {
+                                    break;
+                                }
+                                try {
+                                    Thread.sleep(1L);
+                                } catch (InterruptedException ie) {
+                                    interrupted = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } finally {
+                        dst.limit(oldLimit);
+                        if (wasBlocking && ch.isOpen()) {
+                            ch.configureBlocking(true);
+                        }
+                    }
+                }
+                if (interrupted) {
+                    if (got > 0) {
+                        d.consumed(got);
+                        signal(sched, d, d.waiters);
+                        signalSelectors(sched, s);
+                    }
+                    throw closeByInterrupt(ch);
+                }
+                if (got > 0) {
+                    d.consumed(got);
+                    if (got < want && !eof) {
+                        d.drifted = true;
+                    }
+                    if (eof) {
+                        d.writerClosed = true;
+                    }
+                    signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
+                    return got;
+                }
+                if (eof) {
+                    d.writerClosed = true;
+                    signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
+                    return -1;
+                }
+                d.drifted = true;
+                continue;
+            }
+            if (d.writerClosed) {
+                int r = 0;
+                boolean interrupted = false;
+                int oldLimit = dst.limit();
+                int rem = dst.remaining();
+                synchronized (ch.blockingLock()) {
+                    boolean wasBlocking = ch.isBlocking();
+                    if (wasBlocking) {
+                        ch.configureBlocking(false);
+                    }
+                    if (rem > 1 && sched.isTcpPartialReadEnabled()) {
+                        int cap = Math.max(1, Math.min(rem, sched.choosePartialReadCap(rem, loc)));
+                        if (cap < rem) {
+                            dst.limit(dst.position() + cap);
+                        }
+                    }
+                    try {
+                        long deadline = System.nanoTime() + PROBE_BUDGET_NS;
+                        while (true) {
+                            r = ch.read(dst);
+                            if (r != 0 || System.nanoTime() >= deadline) {
+                                break;
+                            }
+                            try {
+                                Thread.sleep(1L);
+                            } catch (InterruptedException ie) {
+                                interrupted = true;
+                                break;
+                            }
+                        }
+                    } finally {
+                        dst.limit(oldLimit);
+                        if (wasBlocking && ch.isOpen()) {
+                            ch.configureBlocking(true);
+                        }
+                    }
+                }
+                if (interrupted) {
+                    throw closeByInterrupt(ch);
+                }
+                if (r > 0) {
+                    d.consumed(r);
+                    signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
+                    return r;
+                }
+                if (r < 0) {
+                    signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
+                    return -1;
+                }
+                d.drifted = true;
+                continue;
+            }
+            d.waiterDelta(1);
+            try {
+                sched.awaitIoReadyInterruptible(d, d.readReady, 0L, "socket.read", loc);
+            } catch (InterruptedException ie) {
+                throw closeByInterrupt(ch);
+            } finally {
+                d.waiterDelta(-1);
+            }
+        }
+    }
+
+    private static int untrackedChannelRead(
+            RewindScheduler sched, Session s, SocketChannel ch, Dir d, ByteBuffer dst, String loc)
+            throws IOException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw closeByInterrupt(ch);
+        }
+        int oldLimit = dst.limit();
+        int rem = dst.remaining();
+        if (rem > 1 && sched.isTcpPartialReadEnabled()) {
+            int cap = Math.max(1, Math.min(rem, sched.choosePartialReadCap(rem, loc)));
+            if (cap < rem) {
+                dst.limit(dst.position() + cap);
+            }
+        }
+        int n;
+        Object tok = sched.suspendForExternalIo("socket.read", loc, ch);
+        try {
+            n = ch.read(dst);
+        } catch (ClosedByInterruptException e) {
+            onChannelClosed(ch);
+            throw e;
+        } finally {
+            dst.limit(oldLimit);
+            sched.resumeFromExternalIo(tok);
+        }
+        if (d != null) {
+            if (n > 0) {
+                d.consumed(n);
+                signal(sched, d, d.waiters);
+                signalSelectors(sched, s);
+            } else if (n < 0) {
+                d.writerClosed = true;
+                signal(sched, d, d.waiters);
+                signalSelectors(sched, s);
+            }
+        }
+        return n;
+    }
+
+    public static long readChannel(
+            SocketChannel ch, ByteBuffer[] dsts, int offset, int length, String loc) throws IOException {
+        if (!ch.isBlocking()) {
+            long n = ch.read(dsts, offset, length);
+            RewindScheduler sched = activeScheduler();
+            if (sched != null) {
+                Session s = sessionFor(sched);
+                Endpoint ep = s.endpointByChannel(ch);
+                Dir d = ep != null ? ep.in : null;
+                if (d != null) {
+                    if (n > 0) {
+                        d.consumed(n);
+                        signal(sched, d, d.waiters);
+                        signalSelectors(sched, s);
+                    } else if (n < 0) {
+                        d.writerClosed = true;
+                        signal(sched, d, d.waiters);
+                        signalSelectors(sched, s);
+                    }
+                }
+            }
+            return n;
+        }
+        if (dsts == null || offset < 0 || length < 0 || offset > dsts.length - length) {
+            return ch.read(dsts, offset, length);
+        }
+        for (int i = offset; i < offset + length; i++) {
+            if (dsts[i] == null) {
+                return ch.read(dsts, offset, length);
+            }
+        }
+        for (int i = offset; i < offset + length; i++) {
+            if (dsts[i].hasRemaining()) {
+                return readChannel(ch, dsts[i], loc);
+            }
+        }
+        return ch.read(dsts, offset, length);
+    }
+
+    public static int writeChannel(SocketChannel ch, ByteBuffer src, String loc) throws IOException {
+        if (src == null || !src.hasRemaining()) {
+            return ch.write(src);
+        }
+        if (!ch.isBlocking()) {
+            int n = ch.write(src);
+            RewindScheduler sched = activeScheduler();
+            if (sched != null && n > 0) {
+                Session s = sessionFor(sched);
+                Endpoint ep = s.endpointByChannel(ch);
+                Dir d = ep != null ? ep.out : null;
+                if (d != null) {
+                    d.produced(n);
+                    signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
+                }
+            }
+            return n;
+        }
+        RewindScheduler sched = activeScheduler();
+        Session s = sched != null ? sessionFor(sched) : null;
+        if (sched == null || !sched.isIoManagedThread()) {
+            int n = ch.write(src);
+            if (sched != null && n > 0) {
+                Endpoint ep = s.endpointByChannel(ch);
+                Dir d = ep != null ? ep.out : null;
+                if (d != null) {
+                    d.produced(n);
+                    signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
+                }
+            }
+            return n;
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            throw closeByInterrupt(ch);
+        }
+        Endpoint ep = s.endpointByChannel(ch);
+        Dir d = ep != null ? ep.out : null;
+        if (!ch.isOpen()) {
+            return ch.write(src);
+        }
+        int total = 0;
+        while (src.hasRemaining()) {
+            if (d == null || !ch.isOpen() || d.writerClosed || !d.writerFlowControlled()) {
+                int n;
+                if (src.remaining() > WINDOW) {
+                    Object tok = sched.suspendForExternalIo("socket.write", loc, ch);
+                    try {
+                        n = ch.write(src);
+                    } catch (ClosedByInterruptException e) {
+                        onChannelClosed(ch);
+                        throw e;
+                    } finally {
+                        sched.resumeFromExternalIo(tok);
+                    }
+                } else {
+                    Object cancel = sched.registerIoCancel(ch);
+                    try {
+                        n = ch.write(src);
+                    } catch (ClosedByInterruptException e) {
+                        onChannelClosed(ch);
+                        throw e;
+                    } finally {
+                        if (cancel != null) {
+                            sched.unregisterIoCancel(cancel);
+                        }
+                    }
+                }
+                if (n > 0) {
+                    total += n;
+                    if (d != null) {
+                        d.produced(n);
+                        signal(sched, d, d.waiters);
+                        signalSelectors(sched, s);
+                    }
+                }
+                break;
+            }
+            long room = WINDOW - (d.written - d.consumed);
+            if (room <= 0) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw closeByInterrupt(ch);
+                }
+                d.waiterDelta(1);
+                try {
+                    sched.awaitIoReadyInterruptible(d, d.writeReady, 0L, "socket.write.window", loc);
+                } catch (InterruptedException ie) {
+                    throw closeByInterrupt(ch);
+                } finally {
+                    d.waiterDelta(-1);
+                }
+                if (!sched.isIoManagedThread()) {
+                    int n = ch.write(src);
+                    if (n > 0) {
+                        total += n;
+                        d.produced(n);
+                        signal(sched, d, d.waiters);
+                        signalSelectors(sched, s);
+                    }
+                    return total;
+                }
+                continue;
+            }
+            int chunk = (int) Math.min(src.remaining(), room);
+            int oldLimit = src.limit();
+            src.limit(src.position() + chunk);
+            Object cancel = sched.registerIoCancel(ch);
+            int n;
+            try {
+                n = ch.write(src);
+            } catch (ClosedByInterruptException e) {
+                onChannelClosed(ch);
+                throw e;
+            } finally {
+                src.limit(oldLimit);
+                if (cancel != null) {
+                    sched.unregisterIoCancel(cancel);
+                }
+            }
+            if (n > 0) {
+                total += n;
+                d.produced(n);
+                signal(sched, d, d.waiters);
+                signalSelectors(sched, s);
+            } else {
+                break;
+            }
+        }
+        sched.checkStep(loc, "socket.write");
+        return total;
+    }
+
+    public static long writeChannel(
+            SocketChannel ch, ByteBuffer[] srcs, int offset, int length, String loc) throws IOException {
+        if (!ch.isBlocking()) {
+            long n = ch.write(srcs, offset, length);
+            RewindScheduler sched = activeScheduler();
+            if (sched != null && n > 0) {
+                Session s = sessionFor(sched);
+                Endpoint ep = s.endpointByChannel(ch);
+                Dir d = ep != null ? ep.out : null;
+                if (d != null) {
+                    d.produced(n);
+                    signal(sched, d, d.waiters);
+                    signalSelectors(sched, s);
+                }
+            }
+            return n;
+        }
+        if (srcs == null) {
+            throw new NullPointerException();
+        }
+        if (offset < 0 || length < 0 || offset > srcs.length - length) {
+            throw new IndexOutOfBoundsException();
+        }
+        for (int i = offset; i < offset + length; i++) {
+            if (srcs[i] == null) {
+                throw new NullPointerException();
+            }
+        }
+        long total = 0L;
+        boolean anyRemaining = false;
+        for (int i = offset; i < offset + length; i++) {
+            if (srcs[i].hasRemaining()) {
+                anyRemaining = true;
+                total += writeChannel(ch, srcs[i], loc);
+                if (srcs[i].hasRemaining()) {
+                    break;
+                }
+            }
+        }
+        if (!anyRemaining) {
+            return ch.write(srcs, offset, length);
+        }
+        return total;
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Selector readiness & drift helpers (used by RewindScheduler.cooperativeSelect)
+
+    static boolean isSelectorModelReady(RewindScheduler sched, Selector sel) {
+        if (sched == null || sel == null) {
+            return true;
+        }
+        try {
+            if (!sel.isOpen()) {
+                return true;
+            }
+            Session s = sessionFor(sched);
+            for (SelectionKey key : sel.keys()) {
+                if (!key.isValid()) {
+                    continue;
+                }
+                int ops = key.interestOps();
+                SelectableChannel ch = key.channel();
+                if ((ops & SelectionKey.OP_ACCEPT) != 0 && ch instanceof ServerSocketChannel) {
+                    Listener l = s.listenerForChannel((ServerSocketChannel) ch);
+                    if (l != null && (l.pendingConnects > 0 || l.closed || l.stashedChannel != null)) {
+                        return true;
+                    }
+                }
+                if (ch instanceof SocketChannel) {
+                    SocketChannel sc = (SocketChannel) ch;
+                    if ((ops & SelectionKey.OP_CONNECT) != 0) {
+                        if (s.isConnectPending(sc)) {
+                            return true;
+                        }
+                    }
+                    Endpoint ep = s.endpointByChannel(sc);
+                    if ((ops & SelectionKey.OP_READ) != 0) {
+                        if (ep != null && ep.in.readerTracked()
+                                && (ep.in.written > ep.in.consumed || ep.in.writerClosed || ep.in.readerClosed)) {
+                            return true;
+                        }
+                    }
+                    if ((ops & SelectionKey.OP_WRITE) != 0) {
+                        if (ep != null && !ep.out.drifted && (!ep.out.writerFlowControlled()
+                                || (ep.out.written - ep.out.consumed < WINDOW)
+                                || ep.out.readerClosed || ep.out.writerClosed)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    static boolean hasUntrackedSelectorChannels(RewindScheduler sched, Selector sel) {
+        if (sched == null || sel == null) {
+            return true;
+        }
+        try {
+            if (!sel.isOpen()) {
+                return true;
+            }
+            Session s = sessionFor(sched);
+            for (SelectionKey key : sel.keys()) {
+                if (!key.isValid()) {
+                    continue;
+                }
+                SelectableChannel ch = key.channel();
+                if (ch instanceof ServerSocketChannel) {
+                    Listener l = s.listenerForChannel((ServerSocketChannel) ch);
+                    if (l == null || l.lazy) {
+                        return true;
+                    }
+                } else if (ch instanceof SocketChannel) {
+                    Endpoint ep = s.endpointByChannel((SocketChannel) ch);
+                    if (ep == null || !ep.in.readerTracked()) {
+                        return true;
+                    }
+                } else {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    static void markReadySelectorChannelsDrifted(RewindScheduler sched, Selector sel) {
+        if (sched == null || sel == null) {
+            return;
+        }
+        try {
+            if (!sel.isOpen()) {
+                return;
+            }
+            Session s = sessionFor(sched);
+            for (SelectionKey key : sel.keys()) {
+                if (!key.isValid()) {
+                    continue;
+                }
+                int ops = key.interestOps();
+                SelectableChannel ch = key.channel();
+                if ((ops & SelectionKey.OP_ACCEPT) != 0 && ch instanceof ServerSocketChannel) {
+                    Listener l = s.listenerForChannel((ServerSocketChannel) ch);
+                    if (l != null && l.pendingConnects > 0) {
+                        synchronized (l) {
+                            l.pendingConnects = 0;
+                        }
+                    }
+                }
+                if (ch instanceof SocketChannel) {
+                    SocketChannel sc = (SocketChannel) ch;
+                    if ((ops & SelectionKey.OP_CONNECT) != 0 && s.isConnectPending(sc)) {
+                        synchronized (s) {
+                            s.connectingChannels.remove(sc);
+                        }
+                    }
+                    Endpoint ep = s.endpointByChannel(sc);
+                    if (ep != null) {
+                        if ((ops & SelectionKey.OP_READ) != 0 && ep.in.readerTracked()
+                                && (ep.in.written > ep.in.consumed || ep.in.writerClosed || ep.in.readerClosed)) {
+                            ep.in.drifted = true;
+                        }
+                        if ((ops & SelectionKey.OP_WRITE) != 0 && !ep.out.drifted
+                                && (!ep.out.writerFlowControlled()
+                                || (ep.out.written - ep.out.consumed < WINDOW)
+                                || ep.out.readerClosed || ep.out.writerClosed)) {
+                            ep.out.drifted = true;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     // ------------------------------------------------------------------------------------------
@@ -800,6 +2003,54 @@ public final class RewindIoReactor {
             }
             if (!ok) {
                 throw new SocketTimeoutException("Accept timed out");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Abort cleanup (F-NET-02)
+
+    static void closeAllForAbort(RewindScheduler sched) {
+        Session s = session;
+        if (sched == null || s == null || s.owner != sched) {
+            return;
+        }
+        List<Closeable> toClose = new ArrayList<>();
+        synchronized (s) {
+            for (Socket sock : s.endpoints.keySet()) {
+                if (sock != null && !sock.isClosed()) {
+                    toClose.add(sock);
+                }
+            }
+            for (SocketChannel ch : s.channelEndpoints.keySet()) {
+                if (ch != null && ch.isOpen()) {
+                    toClose.add(ch);
+                }
+            }
+            for (SocketChannel ch : s.connectingChannels.keySet()) {
+                if (ch != null && ch.isOpen()) {
+                    toClose.add(ch);
+                }
+            }
+            for (Listener l : s.listeners.values()) {
+                if (l.server != null && !l.server.isClosed()) {
+                    toClose.add(l.server);
+                }
+                if (l.serverChannel != null && l.serverChannel.isOpen()) {
+                    toClose.add(l.serverChannel);
+                }
+                if (l.stashed != null && !l.stashed.isClosed()) {
+                    toClose.add(l.stashed);
+                }
+                if (l.stashedChannel != null && l.stashedChannel.isOpen()) {
+                    toClose.add(l.stashedChannel);
+                }
+            }
+        }
+        for (int i = 0; i < toClose.size(); i++) {
+            try {
+                toClose.get(i).close();
+            } catch (Throwable ignored) {
             }
         }
     }
@@ -867,11 +2118,11 @@ public final class RewindIoReactor {
     private static boolean probeDir(Dir d) throws IOException {
         Endpoint w = d.writerEp;
         Endpoint r = d.readerEp;
-        if (w != null && (w.socket.isClosed() || w.socket.isOutputShutdown())) {
+        if (w != null && w.isOutputShutdown()) {
             d.writerClosed = true;
             return true;
         }
-        if (r != null && (r.socket.isClosed() || r.socket.isInputShutdown())) {
+        if (r != null && r.isInputShutdown()) {
             d.readerClosed = true;
             return true;
         }
@@ -880,15 +2131,80 @@ public final class RewindIoReactor {
             d.drifted = true;
             return true;
         }
-        if (d.written - d.consumed <= 0 && rawInputOf(r).available() > 0) {
-            // Bytes arrived that no hooked writer accounted for.
-            d.drifted = true;
-            return true;
+        if (d.written - d.consumed <= 0) {
+            if (r.socket != null && r.socket.getChannel() == null && rawInputOf(r).available() > 0) {
+                // Bytes arrived that no hooked writer accounted for.
+                d.drifted = true;
+                return true;
+            }
+            SocketChannel ch = r.channel != null ? r.channel : (r.socket != null ? r.socket.getChannel() : null);
+            if (ch != null && ch.isOpen()) {
+                synchronized (ch.blockingLock()) {
+                    if (ch.isBlocking()) {
+                        Selector tempSel = null;
+                        SelectionKey key = null;
+                        ch.configureBlocking(false);
+                        try {
+                            tempSel = Selector.open();
+                            key = ch.register(tempSel, SelectionKey.OP_READ);
+                            if (tempSel.selectNow() > 0) {
+                                d.drifted = true;
+                                return true;
+                            }
+                        } finally {
+                            if (key != null) {
+                                key.cancel();
+                            }
+                            if (tempSel != null) {
+                                try {
+                                    tempSel.close();
+                                } catch (IOException ignored) {
+                                }
+                            }
+                            if (ch.isOpen()) {
+                                ch.configureBlocking(true);
+                            }
+                        }
+                    }
+                }
+            }
         }
         return false;
     }
 
     private static boolean probeListener(Listener l) throws IOException {
+        if (l.serverChannel != null) {
+            if (!l.serverChannel.isOpen()) {
+                l.closed = true;
+                return true;
+            }
+            if (l.stashedChannel != null) {
+                return true;
+            }
+            SocketChannel sc = null;
+            synchronized (l.serverChannel.blockingLock()) {
+                if (l.serverChannel.isBlocking()) {
+                    l.serverChannel.configureBlocking(false);
+                    try {
+                        sc = l.serverChannel.accept();
+                    } finally {
+                        if (l.serverChannel.isOpen()) {
+                            l.serverChannel.configureBlocking(true);
+                        }
+                    }
+                }
+            }
+            if (sc != null) {
+                synchronized (l) {
+                    l.stashedChannel = sc;
+                }
+                return true;
+            }
+            return false;
+        }
+        if (l.server == null) {
+            return false;
+        }
         if (l.server.isClosed()) {
             l.closed = true;
             return true;

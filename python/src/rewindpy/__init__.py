@@ -5,8 +5,10 @@ PYTEST_DONT_REWRITE
 
 from __future__ import annotations
 
+import os
 from typing import Any, Callable, TypeVar, overload
 
+from .bootstrap import activate_from_env
 from .patch import install_patches, iter_shuffled
 from .prng import SplitMix64
 from .protocol import VALID_STRATEGIES, normalize_preempt_on
@@ -188,8 +190,12 @@ __all__ = [
     "RewindSession",
     "RewindUnsupportedPythonError",
     "SplitMix64",
+    "activate_from_env",
     "check",
     "ensure_supported_python",
     "install_patches",
     "iter_shuffled",
 ]
+
+if os.environ.get("REWINDPY_AUTO_PATCH", "").strip().lower() in ("1", "true", "yes", "on"):
+    activate_from_env()

@@ -1,4 +1,5 @@
 use crate::prng::{SplitMix64, TEST_ORDER_SALT};
+use crate::schema::OutcomeClass;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -30,8 +31,33 @@ impl Default for BisectConfig {
 #[serde(rename_all = "camelCase")]
 pub struct BisectOutcome {
     pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_class: Option<OutcomeClass>,
     pub run_id: Option<String>,
     pub failure_message: Option<String>,
+}
+
+impl BisectOutcome {
+    /// Return the effective [`OutcomeClass`], falling back to `TargetPass`/`TargetFailure`
+    /// derived from `passed` when `outcome_class` is `None`.
+    pub fn effective_outcome_class(&self) -> OutcomeClass {
+        self.outcome_class.unwrap_or(if self.passed {
+            OutcomeClass::TargetPass
+        } else {
+            OutcomeClass::TargetFailure
+        })
+    }
+
+    /// Returns `true` when this probe is invalid (infrastructure, harness, instrumentation,
+    /// target-not-reached, or step-budget exhaustion).
+    pub fn is_invalid_probe(&self) -> bool {
+        !self.effective_outcome_class().is_valid_run()
+    }
+
+    /// Returns `true` iff this probe represents a valid `TargetPass`.
+    pub fn is_valid_pass(&self) -> bool {
+        self.effective_outcome_class() == OutcomeClass::TargetPass
+    }
 }
 
 /// Single step recorded in the bisection evaluation history.
@@ -43,6 +69,8 @@ pub struct BisectTraceEntry {
     pub passed: bool,
     pub cached: bool,
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_class: Option<OutcomeClass>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -55,7 +83,7 @@ pub enum OrderDependencyKind {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BisectReport {
-    /// `"found_pair" | "found_minimal_set" | "standalone_failure" | "all_passed" | "budget_exhausted"`
+    /// `"found_pair" | "found_minimal_set" | "standalone_failure" | "all_passed" | "budget_exhausted" | "inconclusive"`
     pub status: String,
     pub initial_order: Vec<String>,
     pub minimal_order: Vec<String>,
@@ -70,6 +98,10 @@ pub struct BisectReport {
     pub cache_hits: usize,
     pub truncated_by_budget: bool,
     pub minimal_failing_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_outcome_class: Option<OutcomeClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_run_id: Option<String>,
     pub failure_message: Option<String>,
     pub history: Vec<BisectTraceEntry>,
 }
@@ -90,6 +122,7 @@ pub fn shuffle_tests_with_seed(tests: &[String], seed: u64) -> Vec<String> {
 
 enum EvalResult {
     Outcome(BisectOutcome),
+    InvalidProbe(BisectOutcome),
     BudgetExhausted,
 }
 
@@ -124,9 +157,10 @@ where
             self.history.push(BisectTraceEntry {
                 step: self.history.len() + 1,
                 tests: key,
-                passed: cached.passed,
+                passed: cached.is_valid_pass(),
                 cached: true,
                 run_id: cached.run_id.clone(),
+                outcome_class: Some(cached.effective_outcome_class()),
             });
             return Ok(EvalResult::Outcome(cached.clone()));
         }
@@ -137,14 +171,37 @@ where
 
         self.runs_executed += 1;
         let outcome = (self.runner)(seq)?;
-        self.cache.insert(key.clone(), outcome.clone());
         self.history.push(BisectTraceEntry {
             step: self.history.len() + 1,
-            tests: key,
-            passed: outcome.passed,
+            tests: key.clone(),
+            passed: outcome.is_valid_pass(),
             cached: false,
             run_id: outcome.run_id.clone(),
+            outcome_class: Some(outcome.effective_outcome_class()),
         });
+
+        if outcome.is_invalid_probe() {
+            if self.runs_executed < self.max_runs {
+                self.runs_executed += 1;
+                let retry = (self.runner)(seq)?;
+                self.history.push(BisectTraceEntry {
+                    step: self.history.len() + 1,
+                    tests: key.clone(),
+                    passed: retry.is_valid_pass(),
+                    cached: false,
+                    run_id: retry.run_id.clone(),
+                    outcome_class: Some(retry.effective_outcome_class()),
+                });
+                if !retry.is_invalid_probe() {
+                    self.cache.insert(key, retry.clone());
+                    return Ok(EvalResult::Outcome(retry));
+                }
+                return Ok(EvalResult::InvalidProbe(retry));
+            }
+            return Ok(EvalResult::InvalidProbe(outcome));
+        }
+
+        self.cache.insert(key, outcome.clone());
         Ok(EvalResult::Outcome(outcome))
     }
 
@@ -173,6 +230,47 @@ where
             cache_hits: self.cache_hits,
             truncated_by_budget,
             minimal_failing_run_id,
+            invalid_outcome_class: None,
+            invalid_run_id: None,
+            failure_message,
+            history: self.history,
+        }
+    }
+
+    fn build_inconclusive_report(
+        self,
+        initial_order: Vec<String>,
+        invalid: BisectOutcome,
+    ) -> BisectReport {
+        let cls = invalid.effective_outcome_class();
+        let rid = invalid.run_id.as_deref().unwrap_or("none");
+        let detail = invalid
+            .failure_message
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .map(|m| format!(": {m}"))
+            .unwrap_or_default();
+        let failure_message = Some(format!(
+            "inconclusive: probe returned invalid outcome '{}' (run_id={}{})",
+            cls.as_str(),
+            rid,
+            detail
+        ));
+        BisectReport {
+            status: "inconclusive".to_string(),
+            initial_order,
+            minimal_order: Vec::new(),
+            dependency_kind: None,
+            state_setters: Vec::new(),
+            polluter: None,
+            polluters: Vec::new(),
+            victim: None,
+            runs_executed: self.runs_executed,
+            cache_hits: self.cache_hits,
+            truncated_by_budget: false,
+            minimal_failing_run_id: None,
+            invalid_outcome_class: Some(cls),
+            invalid_run_id: invalid.run_id,
             failure_message,
             history: self.history,
         }
@@ -218,12 +316,15 @@ where
     } else {
         None
     };
-    if matches!(&suite, Some(EvalResult::Outcome(o)) if o.passed) {
+    if matches!(&suite, Some(EvalResult::Outcome(o)) if o.is_valid_pass()) {
         for test in initial_order.iter().skip(1) {
             match eval.eval(std::slice::from_ref(test))? {
-                EvalResult::Outcome(o) if !o.passed => {
+                EvalResult::Outcome(o) if !o.is_valid_pass() => {
                     target = Some(test.clone());
                     break;
+                }
+                EvalResult::InvalidProbe(bad) => {
+                    return Ok(eval.build_inconclusive_report(initial_order, bad));
                 }
                 EvalResult::BudgetExhausted => {
                     return Ok(eval.build_report(
@@ -238,7 +339,7 @@ where
                         None,
                     ))
                 }
-                _ => {}
+                EvalResult::Outcome(_) => {}
             }
         }
     }
@@ -271,7 +372,10 @@ where
                         None,
                     ));
                 }
-                EvalResult::Outcome(out) if !out.passed => brittle_failure = Some(out),
+                EvalResult::InvalidProbe(bad) => {
+                    return Ok(eval.build_inconclusive_report(initial_order, bad));
+                }
+                EvalResult::Outcome(out) if !out.is_valid_pass() => brittle_failure = Some(out),
                 EvalResult::Outcome(_) => {}
             }
 
@@ -318,7 +422,10 @@ where
                         None,
                     ));
                 }
-                EvalResult::Outcome(out) if !out.passed && brittle_failure.is_some() => {
+                EvalResult::InvalidProbe(bad) => {
+                    return Ok(eval.build_inconclusive_report(initial_order, bad));
+                }
+                EvalResult::Outcome(out) if !out.is_valid_pass() && brittle_failure.is_some() => {
                     let failure = brittle_failure.take().unwrap();
                     return Ok(eval.build_report(
                         "standalone_failure",
@@ -332,7 +439,7 @@ where
                         failure.failure_message,
                     ));
                 }
-                EvalResult::Outcome(out) if out.passed && brittle_failure.is_none() => {
+                EvalResult::Outcome(out) if out.is_valid_pass() && brittle_failure.is_none() => {
                     return Ok(eval.build_report(
                         "all_passed",
                         initial_order,
@@ -367,10 +474,13 @@ where
                         None,
                     ));
                 }
+                EvalResult::InvalidProbe(bad) => {
+                    return Ok(eval.build_inconclusive_report(initial_order, bad));
+                }
                 EvalResult::Outcome(out) => out,
             };
 
-            if full_out.passed {
+            if full_out.is_valid_pass() {
                 return Ok(eval.build_report(
                     "all_passed",
                     initial_order,
@@ -402,7 +512,10 @@ where
                         best_fail_msg,
                     ));
                 }
-                EvalResult::Outcome(first_out) if !first_out.passed => {
+                EvalResult::InvalidProbe(bad) => {
+                    return Ok(eval.build_inconclusive_report(initial_order, bad));
+                }
+                EvalResult::Outcome(first_out) if !first_out.is_valid_pass() => {
                     let v = initial_order[0].clone();
                     return Ok(eval.build_report(
                         "standalone_failure",
@@ -437,7 +550,10 @@ where
                             best_fail_msg,
                         ));
                     }
-                    EvalResult::Outcome(out) if !out.passed => {
+                    EvalResult::InvalidProbe(bad) => {
+                        return Ok(eval.build_inconclusive_report(initial_order, bad));
+                    }
+                    EvalResult::Outcome(out) if !out.is_valid_pass() => {
                         hi = mid;
                         best_fail_seq = initial_order[..mid].to_vec();
                         best_fail_run_id = out.run_id;
@@ -474,7 +590,10 @@ where
                         best_fail_msg,
                     ));
                 }
-                EvalResult::Outcome(out) if !out.passed => {
+                EvalResult::InvalidProbe(bad) => {
+                    return Ok(eval.build_inconclusive_report(initial_order, bad));
+                }
+                EvalResult::Outcome(out) if !out.is_valid_pass() => {
                     return Ok(eval.build_report(
                         "standalone_failure",
                         initial_order,
@@ -511,7 +630,10 @@ where
                     truncated = true;
                     break 'outer;
                 }
-                EvalResult::Outcome(out) if out.passed == brittle_failure.is_some() => {
+                EvalResult::InvalidProbe(bad) => {
+                    return Ok(eval.build_inconclusive_report(initial_order, bad));
+                }
+                EvalResult::Outcome(out) if out.is_valid_pass() == brittle_failure.is_some() => {
                     best_prefix = chunk.to_vec();
                     best_run_id = out.run_id;
                     best_failure_message = out.failure_message;
@@ -535,7 +657,10 @@ where
                         truncated = true;
                         break 'outer;
                     }
-                    EvalResult::Outcome(out) if out.passed == brittle_failure.is_some() => {
+                    EvalResult::InvalidProbe(bad) => {
+                        return Ok(eval.build_inconclusive_report(initial_order, bad));
+                    }
+                    EvalResult::Outcome(out) if out.is_valid_pass() == brittle_failure.is_some() => {
                         best_prefix = comp;
                         best_run_id = out.run_id;
                         best_failure_message = out.failure_message;
@@ -607,6 +732,11 @@ mod tests {
     fn outcome(passed: bool, seq: &[String]) -> BisectOutcome {
         BisectOutcome {
             passed,
+            outcome_class: Some(if passed {
+                OutcomeClass::TargetPass
+            } else {
+                OutcomeClass::TargetFailure
+            }),
             run_id: Some(format!("run_{}", seq.join("_"))),
             failure_message: (!passed).then(|| format!("failed on {}", seq.join(","))),
         }
@@ -877,5 +1007,128 @@ mod tests {
             assert_eq!(report.state_setters, ["t2"]);
             assert!(report.polluters.is_empty());
         }
+    }
+
+    #[test]
+    fn harness_error_probe_retries_once_then_returns_inconclusive_without_blaming_polluter() {
+        let tests = mk_tests(8);
+        let cfg = BisectConfig {
+            victim: None,
+            test_order_seed: None,
+            max_runs: 50,
+        };
+        let mut bad_prefix_calls = 0usize;
+
+        let report = bisect_test_order(&tests, &cfg, |seq| {
+            if seq == ["t0", "t1", "t2", "t3"] {
+                bad_prefix_calls += 1;
+                return Ok(BisectOutcome {
+                    passed: false,
+                    outcome_class: Some(OutcomeClass::HarnessError),
+                    run_id: Some(format!("run_harness_err_{bad_prefix_calls}")),
+                    failure_message: Some("worker died before test".to_string()),
+                });
+            }
+            let p = seq.iter().position(|t| t == "t2");
+            let v = seq.iter().position(|t| t == "t6");
+            let passed = !matches!((p, v), (Some(a), Some(b)) if a < b);
+            Ok(outcome(passed, seq))
+        })
+        .unwrap();
+
+        assert_eq!(bad_prefix_calls, 2);
+        assert_eq!(report.status, "inconclusive");
+        assert_eq!(report.polluter, None);
+        assert!(report.polluters.is_empty());
+        assert_eq!(report.victim, None);
+        assert!(report.minimal_order.is_empty());
+        assert_eq!(report.minimal_failing_run_id, None);
+        assert_eq!(
+            report.invalid_outcome_class,
+            Some(OutcomeClass::HarnessError)
+        );
+        let run_id = report.invalid_run_id.as_deref().expect("invalid_run_id set");
+        assert_eq!(run_id, "run_harness_err_2");
+        let msg = report.failure_message.as_deref().expect("failure_message");
+        assert!(msg.contains(run_id));
+        assert!(msg.contains("harness_error"));
+    }
+
+    #[test]
+    fn target_not_reached_and_env_and_instrumentation_abort_yield_inconclusive() {
+        let tests = mk_tests(6);
+        for (idx, cls) in [
+            OutcomeClass::TargetNotReached,
+            OutcomeClass::EnvironmentFailure,
+            OutcomeClass::InstrumentationAbort,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let report = bisect_test_order(&tests, &BisectConfig::default(), |seq| {
+                if seq == ["t0"] {
+                    return Ok(BisectOutcome {
+                        passed: false,
+                        outcome_class: Some(cls),
+                        run_id: Some(format!("run_bad_{idx}")),
+                        failure_message: Some(format!("invalid {cls}")),
+                    });
+                }
+                let p = seq.iter().position(|t| t == "t1");
+                let v = seq.iter().position(|t| t == "t4");
+                let passed = !matches!((p, v), (Some(a), Some(b)) if a < b);
+                Ok(outcome(passed, seq))
+            })
+            .unwrap();
+
+            assert_eq!(report.status, "inconclusive");
+            assert_eq!(report.polluter, None);
+            assert!(report.polluters.is_empty());
+            assert_eq!(report.victim, None);
+            assert!(report.minimal_order.is_empty());
+            assert_eq!(report.invalid_outcome_class, Some(cls));
+            let rid = report.invalid_run_id.as_deref().expect("invalid_run_id");
+            assert_eq!(rid, format!("run_bad_{idx}"));
+            let msg = report.failure_message.as_deref().expect("failure_message");
+            assert!(msg.contains(rid));
+            assert!(msg.contains(cls.as_str()));
+        }
+    }
+
+    #[test]
+    fn transient_harness_error_recovers_on_retry_and_finds_polluter() {
+        let tests = mk_tests(8);
+        let cfg = BisectConfig {
+            victim: None,
+            test_order_seed: None,
+            max_runs: 50,
+        };
+        let mut bad_prefix_calls = 0usize;
+
+        let report = bisect_test_order(&tests, &cfg, |seq| {
+            if seq == ["t0", "t1", "t2", "t3"] {
+                bad_prefix_calls += 1;
+                if bad_prefix_calls == 1 {
+                    return Ok(BisectOutcome {
+                        passed: false,
+                        outcome_class: Some(OutcomeClass::HarnessError),
+                        run_id: Some("run_transient_err".to_string()),
+                        failure_message: Some("transient socket hiccup".to_string()),
+                    });
+                }
+            }
+            let p = seq.iter().position(|t| t == "t2");
+            let v = seq.iter().position(|t| t == "t6");
+            let passed = !matches!((p, v), (Some(a), Some(b)) if a < b);
+            Ok(outcome(passed, seq))
+        })
+        .unwrap();
+
+        assert_eq!(bad_prefix_calls, 2);
+        assert_eq!(report.status, "found_pair");
+        assert_eq!(report.polluter.as_deref(), Some("t2"));
+        assert_eq!(report.victim.as_deref(), Some("t6"));
+        assert_eq!(report.invalid_outcome_class, None);
+        assert_eq!(report.invalid_run_id, None);
     }
 }

@@ -355,12 +355,56 @@ fn find_python_src_in(roots: &[PathBuf], rewind_home: Option<&Path>) -> Option<P
         .filter(|src| has_runtime(src))
 }
 
+pub fn infer_venv_dir_from_python(python_exe: &Path) -> Option<PathBuf> {
+    let bin_dir = python_exe.parent()?;
+    let bin_name = bin_dir.file_name().and_then(|s| s.to_str())?;
+    if bin_name != "bin" && !bin_name.eq_ignore_ascii_case("scripts") {
+        return None;
+    }
+    let parent = bin_dir.parent()?;
+    if parent.join("pyvenv.cfg").is_file() || parent.join("conda-meta").is_dir() {
+        return Some(parent.to_path_buf());
+    }
+    if matches!(
+        parent.to_str(),
+        Some("" | "/" | "/usr" | "/usr/local" | "/opt/homebrew" | "/opt/local")
+    ) {
+        return None;
+    }
+    let parent_name = parent.file_name().and_then(|s| s.to_str())?;
+    if parent_name.to_ascii_lowercase().contains("venv") || parent_name.starts_with('.') {
+        return Some(parent.to_path_buf());
+    }
+    None
+}
+
+fn lexical_absolutize(path: &Path) -> Result<PathBuf> {
+    if !path.is_relative() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = env::current_dir().context("failed to determine current working directory")?;
+    let mut out = PathBuf::new();
+    for comp in cwd.join(path).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
 fn resolve_venv_python(venv_path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
     if !venv_path.exists() {
         bail!("virtualenv path does not exist: {}", venv_path.display());
     }
-    if venv_path.is_file() {
-        let inferred_venv = venv_path.parent().and_then(|bin_dir| {
+    // Absolutize lexically without `fs::canonicalize`: Python inspects `argv[0]`
+    // to locate `pyvenv.cfg` next to the venv's `bin/python` symlink.
+    let abs_venv = lexical_absolutize(venv_path)?;
+    if abs_venv.is_file() {
+        let inferred_venv = abs_venv.parent().and_then(|bin_dir| {
             let name = bin_dir.file_name().and_then(|s| s.to_str())?;
             if name == "bin" || name.eq_ignore_ascii_case("scripts") {
                 bin_dir.parent().map(Path::to_path_buf)
@@ -368,18 +412,18 @@ fn resolve_venv_python(venv_path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
                 None
             }
         });
-        return Ok((venv_path.to_path_buf(), inferred_venv));
+        return Ok((abs_venv, inferred_venv));
     }
-    if venv_path.is_dir() {
+    if abs_venv.is_dir() {
         for rel in [
             "bin/python",
             "bin/python3",
             "Scripts/python.exe",
             "python.exe",
         ] {
-            let cand = venv_path.join(rel);
+            let cand = abs_venv.join(rel);
             if cand.is_file() {
-                return Ok((cand, Some(venv_path.to_path_buf())));
+                return Ok((cand, Some(abs_venv)));
             }
         }
         bail!(
@@ -793,11 +837,10 @@ where
     F: Fn(&str) -> Option<OsString>,
 {
     if let Some(p) = cli_python {
-        return Ok((
-            p.to_path_buf(),
-            cli_venv.map(Path::to_path_buf),
-            Some("cli-python".to_string()),
-        ));
+        let venv = cli_venv
+            .map(Path::to_path_buf)
+            .or_else(|| infer_venv_dir_from_python(p));
+        return Ok((p.to_path_buf(), venv, Some("cli-python".to_string())));
     }
     if let Some(venv) = cli_venv {
         let (exe, venv_dir) = resolve_venv_python(venv)?;
@@ -1209,13 +1252,13 @@ fn merge_tool_config(pkg: RewindPyToolConfig, ws: RewindPyToolConfig) -> RewindP
     }
 }
 
-pub fn discover_project(
+pub fn discover_project_in(
+    start_dir: &Path,
     cli_python: Option<&Path>,
     cli_venv: Option<&Path>,
     target_hint: Option<&str>,
 ) -> Result<DiscoveredPyProject> {
-    let cwd = env::current_dir().context("failed to determine current working directory")?;
-    let (package_root, workspace_root) = resolve_monorepo_roots(&cwd, target_hint);
+    let (package_root, workspace_root) = resolve_monorepo_roots(start_dir, target_hint);
     let pkg_pyproject = package_root.join("pyproject.toml");
     let pkg_cfg = if pkg_pyproject.is_file() {
         load_tool_config(&pkg_pyproject)
@@ -1261,6 +1304,15 @@ pub fn discover_project(
         python_version,
         pythonpath_entries,
     })
+}
+
+pub fn discover_project(
+    cli_python: Option<&Path>,
+    cli_venv: Option<&Path>,
+    target_hint: Option<&str>,
+) -> Result<DiscoveredPyProject> {
+    let cwd = env::current_dir().context("failed to determine current working directory")?;
+    discover_project_in(&cwd, cli_python, cli_venv, target_hint)
 }
 
 fn classify_module_name(module: &str) -> String {
@@ -1754,6 +1806,90 @@ where = ["extra_src"]
         assert_eq!(kind("-m unittest discover -s tests"), "unittest");
         assert_eq!(kind("-m app.run --port 8000"), "script");
         assert_eq!(kind("tests/test_a.py::TestCls::test_x[a::b]"), "pytest");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn infer_venv_dir_from_python_detects_venv_and_ignores_system() {
+        let root = make_temp_dir("infer-venv");
+        let venv = root.join("custom-env");
+        let py = write_dummy_python(&venv);
+        // Without pyvenv.cfg or venv/dot name, should not infer
+        assert_eq!(infer_venv_dir_from_python(&py), None);
+        // With pyvenv.cfg, detects venv
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        assert_eq!(infer_venv_dir_from_python(&py).as_deref(), Some(venv.as_path()));
+
+        // System prefixes and bare names are ignored
+        assert_eq!(infer_venv_dir_from_python(Path::new("/usr/bin/python3")), None);
+        assert_eq!(
+            infer_venv_dir_from_python(Path::new("/usr/local/bin/python3")),
+            None
+        );
+        assert_eq!(
+            infer_venv_dir_from_python(Path::new("/opt/homebrew/bin/python3")),
+            None
+        );
+        assert_eq!(infer_venv_dir_from_python(Path::new("python3")), None);
+
+        // Name containing "venv" or starting with '.' is detected even without pyvenv.cfg
+        let dot_venv = root.join(".venv-live");
+        let dot_py = write_dummy_python(&dot_venv);
+        assert_eq!(
+            infer_venv_dir_from_python(&dot_py).as_deref(),
+            Some(dot_venv.as_path())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_python_with_cli_python_infers_venv_dir() {
+        let root = make_temp_dir("cli-py-infer");
+        let venv = root.join(".venv-live");
+        let py = write_dummy_python(&venv);
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+
+        let (exe, venv_dir, src) = discover_python_with_env(
+            Some(&py),
+            None,
+            &root,
+            &root,
+            &RewindPyToolConfig::default(),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(exe, py);
+        assert_eq!(venv_dir.as_deref(), Some(venv.as_path()));
+        assert_eq!(src.as_deref(), Some("cli-python"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_project_in_uses_provided_start_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("discover-in");
+        fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        let venv = root.join(".venv");
+        let bin = venv.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let py = bin.join("python");
+        fs::write(&py, "#!/bin/sh\necho '3.13.18'\necho '1'\n").unwrap();
+        let mut perms = fs::metadata(&py).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&py, perms).unwrap();
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+
+        let proj = discover_project_in(&root, None, None, None).unwrap();
+        assert_eq!(proj.project_root, root);
+        assert_eq!(proj.python_exe, py);
+        assert_eq!(proj.venv_dir.as_deref(), Some(venv.as_path()));
+        assert_eq!(proj.python_version, "3.13.18");
+        assert!(proj.has_rewindpy);
 
         let _ = fs::remove_dir_all(&root);
     }

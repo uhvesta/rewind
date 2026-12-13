@@ -81,9 +81,9 @@ def _resolve_real_path(raw_path: str | os.PathLike[str]) -> str:
     """Resolve real path with abspath fallback."""
     path_str = os.fspath(raw_path)
     try:
-        return os.path.realpath(path_str)
+        return _orig.safe_realpath(path_str)
     except OSError:
-        return os.path.abspath(path_str)
+        return _orig.safe_abspath(path_str)
 
 
 def _is_subpath(real_path: str, real_root: str) -> bool:
@@ -150,7 +150,7 @@ def _is_user_project_file(
 
     for root in roots:
         if _is_subpath(real_file, root):
-            rel = os.path.relpath(real_file, root)
+            rel = _orig.safe_relpath(real_file, root)
             rel_parts = Path(rel).parts
             if not any(part in _EXCLUDED_PATH_PARTS for part in rel_parts):
                 return True
@@ -176,7 +176,7 @@ def _temp_roots() -> tuple[str, ...]:
         resolved = _resolve_real_path(cand)
         if resolved not in roots:
             roots.append(resolved)
-        abs_cand = os.path.abspath(cand)
+        abs_cand = _orig.safe_abspath(cand)
         if abs_cand not in roots:
             roots.append(abs_cand)
     return tuple(roots)
@@ -188,7 +188,7 @@ def normalize_manifest_path(raw_path: str | Path, project_root: str | None) -> s
     if project_root is not None and str(project_root) != "":
         real_root = _resolve_real_path(project_root)
         if _is_subpath(real_path, real_root):
-            return os.path.relpath(real_path, real_root).replace(os.sep, "/")
+            return _orig.safe_relpath(real_path, real_root).replace(os.sep, "/")
     posix = _normalize_macos_tmp_prefix(real_path.replace("\\", "/"))
     return normalize_fs_path(posix)
 
@@ -209,7 +209,7 @@ class ManifestRecorder:
         self._run_dir: str | None = (
             _resolve_real_path(run_dir) if run_dir is not None and str(run_dir) != "" else None
         )
-        home_raw = os.path.expanduser("~")
+        home_raw = _orig.orig_path_expanduser("~")
         home_real = _resolve_real_path(home_raw) if home_raw and home_raw != "~" else None
         self._home_dir: str | None = home_real if home_real and home_real != "/" else None
 
@@ -254,50 +254,52 @@ class ManifestRecorder:
 
     def record_fs_access(self, raw_path: str | Path) -> None:
         """Record filesystem access for capability classification without reading contents."""
-        try:
-            path_str = os.fspath(raw_path)
-        except TypeError:
-            return
-        real_path = _resolve_real_path(path_str)
-        with self._lock:
-            self._record_fs_capability_locked(real_path)
+        with _orig.suspend_blockbuster():
+            try:
+                path_str = os.fspath(raw_path)
+            except TypeError:
+                return
+            real_path = _resolve_real_path(path_str)
+            with self._lock:
+                self._record_fs_capability_locked(real_path)
 
     def record_file_read(self, raw_path: str | Path) -> None:
         """Record a regular file opened for reading with its SHA-256 digest and byte size."""
-        try:
-            path_str = os.fspath(raw_path)
-        except TypeError:
-            return
-        real_path = _resolve_real_path(path_str)
-        if self._run_dir is not None and _is_subpath(real_path, self._run_dir):
-            return
-        try:
-            st = _orig.orig_os_stat(real_path)
-        except OSError:
-            return
-        if not stat.S_ISREG(st.st_mode):
-            return
+        with _orig.suspend_blockbuster():
+            try:
+                path_str = os.fspath(raw_path)
+            except TypeError:
+                return
+            real_path = _resolve_real_path(path_str)
+            if self._run_dir is not None and _is_subpath(real_path, self._run_dir):
+                return
+            try:
+                st = _orig.orig_os_stat(real_path)
+            except OSError:
+                return
+            if not stat.S_ISREG(st.st_mode):
+                return
 
-        hasher = hashlib.sha256()
-        try:
-            with _orig.orig_builtins_open(real_path, "rb") as fp:
-                while True:
-                    chunk = fp.read(65536)
-                    if not chunk:
-                        break
-                    hasher.update(chunk)
-        except OSError:
-            return
+            hasher = hashlib.sha256()
+            try:
+                with _orig.orig_builtins_open(real_path, "rb") as fp:
+                    while True:
+                        chunk = fp.read(65536)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+            except OSError:
+                return
 
-        norm_path = normalize_manifest_path(real_path, self._project_root)
-        entry = {
-            "path": norm_path,
-            "sha256": hasher.hexdigest(),
-            "size": int(st.st_size),
-        }
-        with self._lock:
-            self._files_read[norm_path] = entry
-            self._record_fs_capability_locked(real_path)
+            norm_path = normalize_manifest_path(real_path, self._project_root)
+            entry = {
+                "path": norm_path,
+                "sha256": hasher.hexdigest(),
+                "size": int(st.st_size),
+            }
+            with self._lock:
+                self._files_read[norm_path] = entry
+                self._record_fs_capability_locked(real_path)
 
     def record_env_read(self, key: str, value: str | None) -> None:
         """Record an environment variable read."""
@@ -345,37 +347,38 @@ class ManifestRecorder:
         exit_code: int | None = None,
     ) -> list[Any]:
         """Record a subprocess invocation and update exec:<bin> capability badge."""
-        if isinstance(argv, bytes):
-            argv_list = [os.fsdecode(argv)]
-        elif isinstance(argv, str):
-            argv_list = [argv]
-        else:
-            argv_list = [os.fsdecode(a) if isinstance(a, bytes) else str(a) for a in argv]
+        with _orig.suspend_blockbuster():
+            if isinstance(argv, bytes):
+                argv_list = [os.fsdecode(argv)]
+            elif isinstance(argv, str):
+                argv_list = [argv]
+            else:
+                argv_list = [os.fsdecode(a) if isinstance(a, bytes) else str(a) for a in argv]
 
-        if cwd is None:
-            try:
-                cwd_str: str | Path = os.getcwd()
-            except OSError:
-                cwd_str = "."
-        else:
-            cwd_str = cwd
-        norm_cwd = normalize_manifest_path(cwd_str, self._project_root)
+            if cwd is None:
+                try:
+                    cwd_str: str | Path = _orig.orig_os_getcwd()
+                except OSError:
+                    cwd_str = "."
+            else:
+                cwd_str = cwd
+            norm_cwd = normalize_manifest_path(cwd_str, self._project_root)
 
-        proc_ref: Any = None
-        if proc is not None:
-            try:
-                proc_ref = weakref.ref(proc)
-            except TypeError:
-                proc_ref = proc
+            proc_ref: Any = None
+            if proc is not None:
+                try:
+                    proc_ref = weakref.ref(proc)
+                except TypeError:
+                    proc_ref = proc
 
-        entry: list[Any] = [argv_list, norm_cwd, proc_ref, exit_code]
-        with self._lock:
-            self._subprocesses.append(entry)
-            if argv_list and argv_list[0]:
-                exe_name = os.path.basename(argv_list[0])
-                if exe_name:
-                    self._capabilities.add(f"exec:{exe_name}")
-        return entry
+            entry: list[Any] = [argv_list, norm_cwd, proc_ref, exit_code]
+            with self._lock:
+                self._subprocesses.append(entry)
+                if argv_list and argv_list[0]:
+                    exe_name = os.path.basename(argv_list[0])
+                    if exe_name:
+                        self._capabilities.add(f"exec:{exe_name}")
+            return entry
 
     def update_subprocess_exit_code(self, entry: list[Any], exit_code: int) -> None:
         """Persist an observed exit code on an existing subprocess entry."""
@@ -388,19 +391,20 @@ class ManifestRecorder:
         module_file: str | Path | None = None,
     ) -> None:
         """Record a loaded user-project module name."""
-        if _is_excluded_module_name(module_name):
-            return
-        if module_file is not None:
-            if not _is_user_project_file(module_file, self._project_root):
+        with _orig.suspend_blockbuster():
+            if _is_excluded_module_name(module_name):
                 return
-        else:
-            mod = sys.modules.get(module_name)
-            if mod is not None:
-                mod_file = getattr(mod, "__file__", None)
-                if not _is_user_project_file(mod_file, self._project_root):
+            if module_file is not None:
+                if not _is_user_project_file(module_file, self._project_root):
                     return
-        with self._lock:
-            self._modules_loaded.add(module_name)
+            else:
+                mod = sys.modules.get(module_name)
+                if mod is not None:
+                    mod_file = getattr(mod, "__file__", None)
+                    if not _is_user_project_file(mod_file, self._project_root):
+                        return
+            with self._lock:
+                self._modules_loaded.add(module_name)
 
     def build_dict(self) -> dict[str, Any]:
         """Build the canonical sorted rewind-manifest/v1 dictionary."""
@@ -474,12 +478,13 @@ class ManifestRecorder:
     def write_manifest(self, path: str | Path) -> None:
         """Atomically write the manifest JSON file using unpatched stdlib primitives."""
         out = Path(path)
-        _orig.orig_os_makedirs(out.parent, exist_ok=True)
         tmp = out.with_suffix(".json.tmp")
         payload = json.dumps(self.build_dict(), indent=2, sort_keys=True) + "\n"
-        with _orig.orig_builtins_open(tmp, "w", encoding="utf-8", newline="\n") as fp:
-            fp.write(payload)
-        _orig.orig_os_replace(tmp, out)
+        with _orig.suspend_blockbuster():
+            _orig.orig_os_makedirs(out.parent, exist_ok=True)
+            with _orig.orig_builtins_open(tmp, "w", encoding="utf-8", newline="\n") as fp:
+                fp.write(payload)
+            _orig.orig_os_replace(tmp, out)
 
 
 class TempPathTracker:

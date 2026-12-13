@@ -9,11 +9,15 @@ use rewind_cli_common::commands::{
     flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe, CliBackend,
 };
 use rewind_core::artifact_diff::{
-    diff_artifacts_with_writers, ArtifactDiffKind, ArtifactDiffReport, DiffCategory, EntryDiffKind,
+    diff_artifacts_with_writers, ArtifactDiffKind, ArtifactDiffReport, ArtifactEntryDiff,
+    DiffCategory, EntryDiffKind,
 };
 use rewind_core::bisect::{bisect_test_order, BisectConfig, BisectOutcome, BisectReport};
 use rewind_core::runner::{execute_single_run, RunMode, RunRequest};
-use rewind_core::schema::{RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS};
+use rewind_core::schema::{
+    classify_outcome, OutcomeClass, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+    DEFAULT_VIRTUAL_CPUS,
+};
 use rewind_core::store::{resolve_store_dir, RunStore};
 use rewindjvm_cli::{JvmBackend, JvmCliExtra};
 use rewindpy_cli::{PythonBackend, PythonCliExtra};
@@ -129,6 +133,10 @@ pub struct DiffArtifactsArgs {
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
+
+    /// List every differing archive/directory entry individually instead of summarizing repetitive categories.
+    #[arg(long)]
+    pub per_entry: bool,
 }
 
 fn unmanaged_block_ms_from_env() -> u64 {
@@ -270,15 +278,19 @@ pub fn execute_bisect_order_with_backend(
         let rec = execute_single_run(&store, ctx.adapter.as_ref(), &req)?;
         created_run_ids.push(rec.run_id.clone());
 
+        let outcome_class = classify_outcome(&rec);
         Ok(BisectOutcome {
-            passed: rec.status.is_pass(),
+            passed: outcome_class == OutcomeClass::TargetPass,
+            outcome_class: Some(outcome_class),
             run_id: Some(rec.run_id),
             failure_message: rec.failure.map(|f| f.message),
         })
     })?;
 
     for run_id in &created_run_ids {
-        if report.minimal_failing_run_id.as_deref() != Some(run_id.as_str()) {
+        let retain = report.minimal_failing_run_id.as_deref() == Some(run_id.as_str())
+            || report.invalid_run_id.as_deref() == Some(run_id.as_str());
+        if !retain {
             let _ = store.delete_run(run_id);
         }
     }
@@ -315,6 +327,11 @@ fn build_bisect_next_pointers(
             ));
         }
         next
+    } else if let Some(ref run_id) = report.invalid_run_id {
+        vec![
+            format!("rewind where {run_id}{sflag}"),
+            format!("rewind ls{sflag}"),
+        ]
     } else {
         vec![format!("rewind ls{sflag}")]
     }
@@ -378,6 +395,17 @@ fn write_bisect_output(
                     format_args!("minimal failing run: {run_id}"),
                 )?;
             }
+        }
+        if keep && (r.invalid_outcome_class.is_some() || r.invalid_run_id.is_some()) {
+            let outcome = r
+                .invalid_outcome_class
+                .map(|c| c.as_str())
+                .unwrap_or("unknown");
+            let run_id = r.invalid_run_id.as_deref().unwrap_or("none");
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("invalid probe: outcome={outcome} run={run_id}"),
+            )?;
         }
         if keep {
             if let Some(ref msg) = r.failure_message {
@@ -473,10 +501,77 @@ fn build_diff_next_pointers(report: &ArtifactDiffReport) -> Vec<String> {
     }
 }
 
+fn format_entry_categories(d: &ArtifactEntryDiff) -> String {
+    if !d.categories.is_empty() {
+        let labels: Vec<&str> = d.categories.iter().map(|c| diff_category_label(*c)).collect();
+        format!(" [{}]", labels.join(", "))
+    } else if let Some(c) = d.category {
+        format!(" [{}]", diff_category_label(c))
+    } else {
+        String::new()
+    }
+}
+
+fn write_entry_diff_line(d: &ArtifactEntryDiff, out: &mut impl Write) -> Result<bool> {
+    let cat_part = format_entry_categories(d);
+    let writer_part = d
+        .writer_task
+        .as_deref()
+        .map(|w| format!(" writer={w}"))
+        .unwrap_or_default();
+    if !write_line_ignoring_broken_pipe(
+        out,
+        format_args!(
+            "  [{}]{cat_part}{writer_part} {}: {}",
+            entry_diff_label(d.kind),
+            d.path,
+            d.detail
+        ),
+    )? {
+        return Ok(false);
+    }
+    for td in &d.text_diffs {
+        if !write_line_ignoring_broken_pipe(out, format_args!("    diff: {td}"))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn collect_unique_remediations(report: &ArtifactDiffReport) -> Vec<String> {
+    let mut remediations = Vec::new();
+    for rem in &report.remediations {
+        if !remediations.contains(rem) {
+            remediations.push(rem.clone());
+        }
+    }
+    if remediations.is_empty() {
+        for d in &report.entry_diffs {
+            if let Some(ref rem) = d.remediation {
+                if !remediations.contains(rem) {
+                    remediations.push(rem.clone());
+                }
+            }
+        }
+    }
+    remediations
+}
+
+#[cfg(test)]
 fn write_diff_output(
     report: &ArtifactDiffReport,
     next: &[String],
     json_mode: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    write_diff_output_with_options(report, next, json_mode, false, out)
+}
+
+fn write_diff_output_with_options(
+    report: &ArtifactDiffReport,
+    next: &[String],
+    json_mode: bool,
+    per_entry: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     if json_mode {
@@ -529,36 +624,118 @@ fn write_diff_output(
             )?;
         }
         if keep {
-            for d in &report.entry_diffs {
-                let cat_part = d
-                    .category
-                    .map(|c| format!(" [{}]", diff_category_label(c)))
-                    .unwrap_or_default();
-                let writer_part = d
-                    .writer_task
-                    .as_deref()
-                    .map(|w| format!(" writer={w}"))
-                    .unwrap_or_default();
-                if !write_line_ignoring_broken_pipe(
-                    out,
-                    format_args!(
-                        "  [{}]{cat_part}{writer_part} {}: {}",
-                        entry_diff_label(d.kind),
-                        d.path,
-                        d.detail
-                    ),
-                )? {
-                    keep = false;
-                    break;
-                }
-                if let Some(ref rem) = d.remediation {
-                    if !write_line_ignoring_broken_pipe(
-                        out,
-                        format_args!("    remediation: {rem}"),
-                    )? {
+            if per_entry {
+                for d in &report.entry_diffs {
+                    if !write_entry_diff_line(d, out)? {
                         keep = false;
                         break;
                     }
+                }
+            } else {
+                let mut ts_entries: Vec<&ArtifactEntryDiff> = Vec::new();
+                let mut order_entries: Vec<&ArtifactEntryDiff> = Vec::new();
+                let mut meta_entries: Vec<&ArtifactEntryDiff> = Vec::new();
+
+                for d in &report.entry_diffs {
+                    match d.kind {
+                        EntryDiffKind::TimestampChanged => ts_entries.push(d),
+                        EntryDiffKind::OrderChanged => order_entries.push(d),
+                        EntryDiffKind::MetadataChanged => meta_entries.push(d),
+                        EntryDiffKind::ContentChanged
+                        | EntryDiffKind::OnlyInA
+                        | EntryDiffKind::OnlyInB => {
+                            if !write_entry_diff_line(d, out)? {
+                                keep = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if keep && (!ts_entries.is_empty() || report.timestamp_changed > 0) {
+                    let total = report.timestamp_changed.max(ts_entries.len());
+                    let examples: Vec<&str> =
+                        ts_entries.iter().take(3).map(|d| d.path.as_str()).collect();
+                    let extra = total.saturating_sub(examples.len());
+                    let more_part = if extra > 0 {
+                        format!(" (+{extra} more)")
+                    } else {
+                        String::new()
+                    };
+                    let ts_delta = ts_entries
+                        .iter()
+                        .find_map(|d| match (&d.timestamp_a, &d.timestamp_b) {
+                            (Some(a), Some(b)) => Some(format!(" ({a} -> {b})")),
+                            _ => None,
+                        })
+                        .or_else(|| ts_entries.first().map(|d| format!(" ({})", d.detail)))
+                        .unwrap_or_default();
+                    let list_part = if examples.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", examples.join(", "))
+                    };
+                    keep = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!(
+                            "  [timestamp_changed] {total} entry(ies){ts_delta}{list_part}{more_part}"
+                        ),
+                    )?;
+                }
+
+                if keep && (!order_entries.is_empty() || report.order_changed > 0) {
+                    let total = report.order_changed.max(order_entries.len());
+                    let examples: Vec<String> = order_entries
+                        .iter()
+                        .take(3)
+                        .map(|d| match (d.index_a, d.index_b) {
+                            (Some(ia), Some(ib)) => format!("{} ({ia} -> {ib})", d.path),
+                            _ => d.path.clone(),
+                        })
+                        .collect();
+                    let extra = total.saturating_sub(examples.len());
+                    let more_part = if extra > 0 {
+                        format!(" (+{extra} more)")
+                    } else {
+                        String::new()
+                    };
+                    let list_part = if examples.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", examples.join(", "))
+                    };
+                    keep = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!(
+                            "  [order_changed] {total} entry(ies){list_part}{more_part}"
+                        ),
+                    )?;
+                }
+
+                if keep && (!meta_entries.is_empty() || report.metadata_changed > 0) {
+                    let total = report.metadata_changed.max(meta_entries.len());
+                    let examples: Vec<String> = meta_entries
+                        .iter()
+                        .take(3)
+                        .map(|d| format!("{} ({})", d.path, d.detail))
+                        .collect();
+                    let extra = total.saturating_sub(examples.len());
+                    let more_part = if extra > 0 {
+                        format!(" (+{extra} more)")
+                    } else {
+                        String::new()
+                    };
+                    let list_part = if examples.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", examples.join(", "))
+                    };
+                    keep = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!(
+                            "  [metadata_changed] {total} entry(ies){list_part}{more_part}"
+                        ),
+                    )?;
                 }
             }
         }
@@ -571,6 +748,14 @@ fn write_diff_output(
                     report.total_diffs
                 ),
             )?;
+        }
+        if keep {
+            for rem in collect_unique_remediations(report) {
+                if !write_line_ignoring_broken_pipe(out, format_args!("  remediation: {rem}"))? {
+                    keep = false;
+                    break;
+                }
+            }
         }
         if keep {
             print_next_pointers(out, next)?;
@@ -590,7 +775,7 @@ pub fn handle_diff_artifacts(args: &DiffArtifactsArgs) -> Result<i32> {
     let next = build_diff_next_pointers(&report);
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    write_diff_output(&report, &next, args.json, &mut out)?;
+    write_diff_output_with_options(&report, &next, args.json, args.per_entry, &mut out)?;
 
     let exit_code = if report.kind == ArtifactDiffKind::Identical {
         0
@@ -790,6 +975,50 @@ mod tests {
         assert_eq!(stored_runs[0].target, "test_polluter test_victim");
     }
 
+    #[test]
+    fn bisect_order_inconclusive_output_and_next_pointers_surface_invalid_probe() {
+        let report = BisectReport {
+            status: "inconclusive".to_string(),
+            initial_order: vec!["t0".to_string(), "t1".to_string()],
+            minimal_order: Vec::new(),
+            dependency_kind: None,
+            state_setters: Vec::new(),
+            polluter: None,
+            polluters: Vec::new(),
+            victim: None,
+            runs_executed: 2,
+            cache_hits: 0,
+            truncated_by_budget: false,
+            minimal_failing_run_id: None,
+            invalid_outcome_class: Some(OutcomeClass::HarnessError),
+            invalid_run_id: Some("run_invalid_99".to_string()),
+            failure_message: Some(
+                "inconclusive: probe returned invalid outcome 'harness_error' (run_id=run_invalid_99)"
+                    .to_string(),
+            ),
+            history: Vec::new(),
+        };
+        let next = build_bisect_next_pointers(&report, RuntimeKind::Python, false, None);
+        assert_eq!(
+            next,
+            vec![
+                "rewind where run_invalid_99".to_string(),
+                "rewind ls".to_string(),
+            ]
+        );
+
+        let exec = BisectOrderExecution {
+            report,
+            store_dir: PathBuf::from(".rewind-rt/runs"),
+        };
+        let mut buf = Vec::new();
+        write_bisect_output(&exec, RuntimeKind::Python, &next, false, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("status=inconclusive"));
+        assert!(text.contains("invalid probe: outcome=harness_error run=run_invalid_99"));
+        assert!(text.contains("next: rewind where run_invalid_99"));
+    }
+
     fn build_test_stored_zip(entries: &[(&str, &[u8], u16, u16)]) -> Vec<u8> {
         use rewind_core::artifact_diff::crc32_ieee;
 
@@ -887,6 +1116,7 @@ mod tests {
             max_entries: 50,
             writers: Some(manifest.clone()),
             json: false,
+            per_entry: false,
         };
         let exit_code = handle_diff_artifacts(&args).unwrap();
         assert_eq!(exit_code, 1);
@@ -921,5 +1151,55 @@ mod tests {
             ":processResources"
         );
         assert!(parsed["next"].as_array().unwrap().len() >= 4);
+    }
+
+    #[test]
+    fn diff_artifacts_concise_human_output_groups_timestamps_and_shows_manifest_text_diffs() {
+        let dir = tempdir().unwrap();
+        let jar_a = dir.path().join("a.jar");
+        let jar_b = dir.path().join("b.jar");
+
+        let names: Vec<String> = (0..10).map(|i| format!("pkg/entry_{i:02}.txt")).collect();
+        let mut entries_a: Vec<(&str, &[u8], u16, u16)> = names
+            .iter()
+            .map(|n| (n.as_str(), b"ok".as_slice(), 0x0800u16, 0x5821u16))
+            .collect();
+        let mut entries_b: Vec<(&str, &[u8], u16, u16)> = names
+            .iter()
+            .map(|n| (n.as_str(), b"ok".as_slice(), 0x1000u16, 0x5821u16))
+            .collect();
+
+        let man_a = b"Manifest-Version: 1.0\r\nBnd-LastModified: 1700000000001\r\nBuild-Time: 2026-12-13T01:00:00Z\r\n";
+        let man_b = b"Manifest-Version: 1.0\r\nBnd-LastModified: 1700000000002\r\nBuild-Time: 2026-12-13T02:00:00Z\r\n";
+        entries_a.push(("META-INF/MANIFEST.MF", man_a, 0x0800, 0x5821));
+        entries_b.push(("META-INF/MANIFEST.MF", man_b, 0x0800, 0x5821));
+
+        fs::write(&jar_a, build_test_stored_zip(&entries_a)).unwrap();
+        fs::write(&jar_b, build_test_stored_zip(&entries_b)).unwrap();
+
+        let report = diff_artifacts_with_writers(&jar_a, &jar_b, 50, None).unwrap();
+        let next = build_diff_next_pointers(&report);
+
+        let mut concise_buf = Vec::new();
+        write_diff_output_with_options(&report, &next, false, false, &mut concise_buf).unwrap();
+        let concise = String::from_utf8(concise_buf).unwrap();
+
+        assert_eq!(concise.matches("[timestamp_changed]").count(), 1, "{concise}");
+        assert!(concise.contains("10"), "{concise}");
+        assert!(concise.contains("(+7 more)"), "{concise}");
+        assert!(concise.contains("diff: Bnd-LastModified:"), "{concise}");
+        assert!(concise.contains("diff: Build-Time:"), "{concise}");
+        assert_eq!(concise.matches("-noextraheaders: true").count(), 1, "{concise}");
+        assert!(concise.lines().count() < 30, "line count={}\n{concise}", concise.lines().count());
+
+        let mut verbose_buf = Vec::new();
+        write_diff_output_with_options(&report, &next, false, true, &mut verbose_buf).unwrap();
+        let verbose = String::from_utf8(verbose_buf).unwrap();
+
+        assert_eq!(verbose.matches("[timestamp_changed]").count(), 10, "{verbose}");
+        for name in &names {
+            assert!(verbose.contains(name), "missing {name} in:\n{verbose}");
+        }
+        assert_eq!(verbose.matches("-noextraheaders: true").count(), 1, "{verbose}");
     }
 }

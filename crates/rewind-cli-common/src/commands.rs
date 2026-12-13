@@ -42,6 +42,90 @@ pub struct ResolvedRunContext {
     pub adapter: Box<dyn WorkerAdapter>,
 }
 
+pub struct ExistingRunContext {
+    pub adapter: Box<dyn WorkerAdapter>,
+    pub target_kind: String,
+    pub preempt_on: String,
+    pub inputs_hash: Option<String>,
+    pub runtime_version: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecordedLaunchPolicy {
+    pub conflict_sites: Vec<String>,
+    pub pct_horizon: Option<u64>,
+    pub first_concurrent_step: Option<u64>,
+    pub last_concurrent_step: Option<u64>,
+    pub port_isolation: bool,
+    pub port_range_base: Option<u16>,
+    pub port_range_size: Option<u16>,
+    pub netns: bool,
+    pub no_warm_pool: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputsDrift {
+    pub parent_inputs_hash: String,
+    pub current_inputs_hash: String,
+}
+
+pub fn detect_inputs_drift(parent_hash: &str, current_hash: &str) -> Option<InputsDrift> {
+    if !parent_hash.is_empty() && !current_hash.is_empty() && parent_hash != current_hash {
+        Some(InputsDrift {
+            parent_inputs_hash: parent_hash.to_string(),
+            current_inputs_hash: current_hash.to_string(),
+        })
+    } else {
+        None
+    }
+}
+
+pub fn load_recorded_launch_policy(
+    parent: &RunRecord,
+    parent_dir: Option<&Path>,
+) -> RecordedLaunchPolicy {
+    let cal = &parent.perturbations.calibration;
+    let netns = parent.command.first().map(String::as_str) == Some("unshare")
+        && parent.command.get(1).map(String::as_str) == Some("-rn");
+    let mut policy = RecordedLaunchPolicy {
+        pct_horizon: cal.pct_horizon,
+        first_concurrent_step: cal.first_concurrent_step,
+        last_concurrent_step: cal.last_concurrent_step,
+        netns,
+        no_warm_pool: netns,
+        ..RecordedLaunchPolicy::default()
+    };
+    if let Some(dir) = parent_dir {
+        if let Ok(raw) = std::fs::read_to_string(dir.join(".worker_config.json")) {
+            if let Ok(wc) = serde_json::from_str::<rewind_core::schema::WorkerConfig>(&raw) {
+                if !wc.conflict_sites.is_empty() {
+                    policy.conflict_sites = wc.conflict_sites;
+                }
+                if wc.pct_horizon.is_some() {
+                    policy.pct_horizon = wc.pct_horizon;
+                }
+                if wc.first_concurrent_step.is_some() {
+                    policy.first_concurrent_step = wc.first_concurrent_step;
+                }
+                if wc.last_concurrent_step.is_some() {
+                    policy.last_concurrent_step = wc.last_concurrent_step;
+                }
+                if wc.port_isolation {
+                    policy.port_isolation = true;
+                }
+                if let (Some(start), Some(end)) = (wc.port_range_start, wc.port_range_end) {
+                    if end >= start {
+                        policy.port_range_base = Some(start);
+                        policy.port_range_size = Some(end.saturating_sub(start).saturating_add(1));
+                    }
+                }
+            }
+        }
+    }
+    policy
+}
+
 pub trait CliBackend {
     fn tool_name(&self) -> &'static str;
 
@@ -52,6 +136,17 @@ pub trait CliBackend {
     ) -> Result<ResolvedRunContext>;
 
     fn resolve_for_existing(&self, record: &RunRecord) -> Result<(Box<dyn WorkerAdapter>, String, String)>;
+
+    fn resolve_for_existing_detailed(&self, record: &RunRecord) -> Result<ExistingRunContext> {
+        let (adapter, target_kind, preempt_on) = self.resolve_for_existing(record)?;
+        Ok(ExistingRunContext {
+            adapter,
+            target_kind,
+            preempt_on,
+            inputs_hash: None,
+            runtime_version: None,
+        })
+    }
 }
 
 fn unmanaged_block_ms_from_env() -> u64 {
@@ -61,10 +156,39 @@ fn unmanaged_block_ms_from_env() -> u64 {
         .unwrap_or(2000)
 }
 
+fn command_wants_json(cmd: &CliCommand) -> bool {
+    match cmd {
+        CliCommand::Check(args) => args.json,
+        CliCommand::Replay(args) => args.json,
+        CliCommand::Fork(args) => args.json,
+        CliCommand::ForkSweep(args) => args.json,
+        CliCommand::Events(args) => args.json,
+        CliCommand::Ls(args) => args.json,
+        CliCommand::AuditBytecode(args) => args.json,
+        CliCommand::SliceCrash(args) => args.json,
+    }
+}
+
 pub fn run_cli<E: Args>(cli: RewindCli<E>, backend: &dyn CliBackend) -> i32 {
+    let json_mode = command_wants_json(&cli.command);
     match dispatch(cli.command, backend) {
         Ok(code) => code,
         Err(err) => {
+            if json_mode {
+                let payload = serde_json::json!({
+                    "error": {
+                        "kind": "error",
+                        "message": format!("{err:#}"),
+                    },
+                    "next": [],
+                });
+                if let Ok(rendered) = serde_json::to_string_pretty(&payload) {
+                    let stdout = std::io::stdout();
+                    let mut out = stdout.lock();
+                    let _ = write_line_ignoring_broken_pipe(&mut out, format_args!("{rendered}"));
+                    let _ = flush_ignoring_broken_pipe(&mut out);
+                }
+            }
             eprintln!("error: {err:#}");
             1
         }
@@ -88,6 +212,62 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+const CHECK_JSON_MAX_RUNS: usize = 20;
+
+fn strip_command_field(mut val: serde_json::Value) -> serde_json::Value {
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("command");
+    }
+    val
+}
+
+fn strip_command_from_array(arr: &mut [serde_json::Value]) {
+    for item in arr.iter_mut() {
+        if let Some(obj) = item.as_object_mut() {
+            obj.remove("command");
+        }
+    }
+}
+
+fn compact_run_record_json(rec: &RunRecord) -> serde_json::Value {
+    match serde_json::to_value(rec) {
+        Ok(val) => strip_command_field(val),
+        Err(_) => serde_json::Value::Null,
+    }
+}
+
+fn compact_exhaustive_json(ex: &ExhaustiveReport) -> serde_json::Value {
+    let Ok(mut val) = serde_json::to_value(ex) else {
+        return serde_json::Value::Null;
+    };
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(records) = obj.get_mut("records").and_then(serde_json::Value::as_array_mut) {
+            let total = records.len();
+            if total > CHECK_JSON_MAX_RUNS {
+                records.truncate(CHECK_JSON_MAX_RUNS);
+                strip_command_from_array(records);
+                obj.insert("recordsTotal".to_string(), serde_json::json!(total));
+                obj.insert("recordsTruncated".to_string(), serde_json::json!(true));
+            } else {
+                strip_command_from_array(records);
+            }
+        }
+        if let Some(retained) = obj
+            .get_mut("retainedPassing")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            strip_command_from_array(retained);
+        }
+        if let Some(failed) = obj
+            .get_mut("failedRuns")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            strip_command_from_array(failed);
+        }
+    }
+    val
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CheckJsonOutput<'a> {
@@ -107,20 +287,28 @@ struct CheckJsonOutput<'a> {
     step_budget_exhausted_note: Option<String>,
     #[serde(skip_serializing_if = "is_zero_u64")]
     unmanaged_threads_observed: u64,
-    first_failure: Option<&'a RunRecord>,
+    first_failure: Option<serde_json::Value>,
     analysis: Option<&'a AnalysisResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    exhaustive: Option<&'a ExhaustiveReport>,
+    exhaustive: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inconclusive_reason: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     guided: Option<&'a GuidedReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     clustering: Option<&'a ClusterReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     why_no_repro: Option<WhyNoReproReport>,
-    retained_passing: &'a [RunRecord],
-    failed_runs: &'a [RunRecord],
+    retained_passing: Vec<serde_json::Value>,
+    failed_runs: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_runs_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_runs_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    harness_error_runs: Vec<&'a RunRecord>,
+    harness_error_runs: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    next: Vec<String>,
 }
 
 /// Count distinct non-empty `event_hash` values among valid target runs that recorded `steps > 0`.
@@ -222,6 +410,7 @@ pub struct ReplayOutcome {
     pub run: RunRecord,
     pub identical: bool,
     pub store_dir: PathBuf,
+    pub inputs_drift: Option<InputsDrift>,
 }
 
 pub struct ForkOutcome {
@@ -229,11 +418,199 @@ pub struct ForkOutcome {
     pub from_step: u64,
     pub run: RunRecord,
     pub store_dir: PathBuf,
+    pub inputs_drift: Option<InputsDrift>,
 }
 
 pub struct ForkSweepOutcome {
     pub result: ForkSweepResult,
     pub store_dir: PathBuf,
+}
+
+thread_local! {
+    static LAST_EXHAUSTIVE_INCONCLUSIVE_REASON: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Take and clear the inconclusive reason recorded by the most recent `execute_check_with_backend*` call on this thread.
+pub fn take_last_exhaustive_inconclusive_reason() -> Option<String> {
+    LAST_EXHAUSTIVE_INCONCLUSIVE_REASON.with(|cell| cell.borrow_mut().take())
+}
+
+/// Validate Python surgical `--target-bci-set` entries (`file.py:line` or `file.py:line@offset`, comma-separated).
+pub fn validate_python_target_bci_set(spec: &str) -> Result<Vec<String>> {
+    let mut sites = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in spec.split(',') {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((file, rest)) = entry.rsplit_once(':') else {
+            anyhow::bail!(
+                "invalid Python surgical target '{entry}': expected `file.py:line` or `file.py:line@offset`"
+            );
+        };
+        let file = file.trim();
+        if file.is_empty() {
+            anyhow::bail!(
+                "invalid Python surgical target '{entry}': missing file path before `:` (expected `file.py:line` or `file.py:line@offset`)"
+            );
+        }
+        let (line_str, opt_offset) = match rest.split_once('@') {
+            Some((l, off)) => (l, Some(off)),
+            None => (rest, None),
+        };
+        let line: u32 = line_str.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid Python surgical target '{entry}': line number '{line_str}' must be a positive integer (`file.py:line` or `file.py:line@offset`)"
+            )
+        })?;
+        if line == 0 {
+            anyhow::bail!(
+                "invalid Python surgical target '{entry}': line number must be > 0 (`file.py:line` or `file.py:line@offset`)"
+            );
+        }
+        let normalized = if let Some(off_str) = opt_offset {
+            let offset: u32 = off_str.parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "invalid Python surgical target '{entry}': bytecode offset '{off_str}' must be a non-negative integer (`file.py:line@offset`)"
+                )
+            })?;
+            format!("{file}:{line}@{offset}")
+        } else {
+            format!("{file}:{line}")
+        };
+        if seen.insert(normalized.clone()) {
+            sites.push(normalized);
+        }
+    }
+    if sites.is_empty() {
+        anyhow::bail!(
+            "--target-bci-set for Python must contain at least one `file.py:line[@offset]` site"
+        );
+    }
+    Ok(sites)
+}
+
+/// Infer a Python interpreter CLI flag (`("--venv", path)` or `("--python", path)`) from a recorded run's `command[0]`.
+pub fn infer_python_flag_from_records(records: &[RunRecord]) -> Option<(&'static str, String)> {
+    let cmd0 = records
+        .iter()
+        .filter(|r| r.runtime == RuntimeKind::Python)
+        .find_map(|r| r.command.first())?;
+    let path = Path::new(cmd0);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if file_name.starts_with("python") {
+        if let Some(parent) = path.parent() {
+            let bin_or_scripts = parent
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if bin_or_scripts == "bin" || bin_or_scripts.eq_ignore_ascii_case("Scripts") {
+                if let Some(venv) = parent.parent() {
+                    if venv.join("pyvenv.cfg").is_file() {
+                        return Some(("--venv", venv.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+        }
+    }
+    if !cmd0.is_empty() && cmd0 != "python" && cmd0 != "python3" {
+        return Some(("--python", cmd0.clone()));
+    }
+    None
+}
+
+fn shell_quote_if_needed(val: &str) -> String {
+    let safe = !val.is_empty()
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'@'));
+    if safe {
+        val.to_string()
+    } else {
+        format!("'{}'", val.replace('\'', "'\\''"))
+    }
+}
+
+fn rewrite_next_command_flags(
+    cmd: &str,
+    runtime: RuntimeKind,
+    store: Option<&Path>,
+    jobs: Option<usize>,
+    python_flag: Option<(&str, &str)>,
+) -> String {
+    let is_check = cmd.starts_with("rewind check ");
+    let is_why = cmd.starts_with("rewind why-no-repro");
+    let is_triage = cmd.starts_with("rewind triage");
+    if !is_check && !is_why && !is_triage {
+        return cmd.to_string();
+    }
+
+    let mut extra = Vec::new();
+    if runtime == RuntimeKind::Python && (is_check || is_triage) {
+        if !cmd.contains("--runtime ") && !cmd.contains("--runtime=") {
+            extra.push("--runtime python".to_string());
+        }
+        if let Some((flag, val)) = python_flag {
+            if !cmd.contains("--venv ") && !cmd.contains("--python ") {
+                extra.push(format!("{flag} {}", shell_quote_if_needed(val)));
+            }
+        }
+    }
+    if let Some(st) = store {
+        if !cmd.contains("--store ") {
+            extra.push(format!(
+                "--store {}",
+                shell_quote_if_needed(&st.to_string_lossy())
+            ));
+        }
+    }
+    if is_check {
+        if let Some(j) = jobs {
+            if !cmd.contains("--jobs ") {
+                extra.push(format!("--jobs {j}"));
+            }
+        }
+    }
+
+    if extra.is_empty() {
+        return cmd.to_string();
+    }
+    let suffix = extra.join(" ");
+    if let Some(idx) = cmd.find(" -- ") {
+        let (head, tail) = cmd.split_at(idx);
+        format!("{head} {suffix}{tail}")
+    } else {
+        format!("{cmd} {suffix}")
+    }
+}
+
+/// Normalize a `WhyNoReproReport` for runtime-specific labels and CLI next-pointer flags.
+pub fn normalize_why_no_repro_report(
+    report: &mut WhyNoReproReport,
+    runtime: RuntimeKind,
+    store: Option<&Path>,
+    jobs: Option<usize>,
+    python_flag: Option<(&str, &str)>,
+) {
+    if runtime == RuntimeKind::Python {
+        for diag in &mut report.diagnostics {
+            if diag.key == "environment" {
+                diag.summary = diag.summary.replace("jdk=", "python=");
+            }
+        }
+    }
+    for cmd in &mut report.next_commands {
+        *cmd = rewrite_next_command_flags(cmd, runtime, store, jobs, python_flag);
+    }
+    for diag in &mut report.diagnostics {
+        diag.next = rewrite_next_command_flags(&diag.next, runtime, store, jobs, python_flag);
+    }
 }
 
 pub fn execute_check_with_backend(
@@ -251,6 +628,7 @@ pub fn execute_check_with_backend_for_signature(
     backend: &dyn CliBackend,
     expected_signature: Option<&rewind_core::schema::ExpectedSignature>,
 ) -> Result<CheckOutcome> {
+    LAST_EXHAUSTIVE_INCONCLUSIVE_REASON.with(|cell| *cell.borrow_mut() = None);
     crate::cli::validate_cli_strategy(
         args.strategy,
         args.perturbations.target_bci_set.as_deref(),
@@ -272,13 +650,19 @@ pub fn execute_check_with_backend_for_signature(
         )?;
     }
     let resolved_perturbations = effective_args.try_resolved_perturbations()?;
+    let mut ctx = backend.resolve_for_check(&effective_args, timeout_virtual_ns)?;
     let conflict_sites = if let Some(ref spec) = effective_args.perturbations.target_bci_set {
-        let bci_set = rewind_core::classfile::slicer::TargetBciSet::from_path_or_json(spec)?;
-        bci_set.to_conflict_sites()
+        match ctx.runtime {
+            RuntimeKind::Jvm => {
+                let bci_set =
+                    rewind_core::classfile::slicer::TargetBciSet::from_path_or_json(spec)?;
+                bci_set.to_conflict_sites()
+            }
+            RuntimeKind::Python => validate_python_target_bci_set(spec)?,
+        }
     } else {
         Vec::new()
     };
-    let mut ctx = backend.resolve_for_check(&effective_args, timeout_virtual_ns)?;
     ctx.perturbations = resolved_perturbations;
     // Never run (and report "passed") with a perturbation the runtime does not implement.
     rewind_core::prng::perturbation_caps::enforce_runtime_capabilities(
@@ -510,16 +894,38 @@ pub fn execute_check_with_backend_for_signature(
     };
 
     let why_no_repro = if outcome_breakdown.target_failure == 0 {
-        Some(build_why_no_repro_from_batch(
+        let mut report = build_why_no_repro_from_batch(
             &store,
             &batch.records,
             &outcome_breakdown,
             &ctx.target,
             None,
-        ))
+        );
+        let py_flag = if ctx.runtime == RuntimeKind::Python {
+            infer_python_flag_from_records(&batch.records)
+        } else {
+            None
+        };
+        let py_flag_ref = py_flag
+            .as_ref()
+            .map(|(flag, val)| (*flag, val.as_str()));
+        normalize_why_no_repro_report(
+            &mut report,
+            ctx.runtime,
+            effective_args.store.as_deref(),
+            effective_args.jobs,
+            py_flag_ref,
+        );
+        Some(report)
     } else {
         None
     };
+
+    if let Some(reason) = exhaustive.as_ref().and_then(ExhaustiveReport::inconclusive_reason) {
+        LAST_EXHAUSTIVE_INCONCLUSIVE_REASON.with(|cell| {
+            *cell.borrow_mut() = Some(reason.to_string());
+        });
+    }
 
     Ok(CheckOutcome {
         batch,
@@ -564,8 +970,14 @@ fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
         )?;
     }
 
-    Ok(check_exit_code(&outcome.outcome_breakdown))
+    Ok(check_exit_code_for_outcome(
+        &outcome.outcome_breakdown,
+        outcome.exhaustive.as_ref(),
+    ))
 }
+
+/// Exit code when `rewind check --strategy exhaustive` finishes without failures but was inconclusive.
+pub const CHECK_EXIT_INCONCLUSIVE: i32 = 2;
 
 /// Exit code for a finished `check`: `0` only when no target failed, no run was invalid, and at
 /// least one valid run (`target_pass + target_failure`, pass-cache hits included) executed. A
@@ -577,6 +989,21 @@ pub fn check_exit_code(breakdown: &OutcomeBreakdown) -> i32 {
     } else {
         1
     }
+}
+
+/// Exit code for a finished `check`, accounting for an inconclusive exhaustive search.
+pub fn check_exit_code_for_outcome(
+    breakdown: &OutcomeBreakdown,
+    exhaustive: Option<&ExhaustiveReport>,
+) -> i32 {
+    let base = check_exit_code(breakdown);
+    if base != 0 {
+        return base;
+    }
+    if exhaustive.and_then(ExhaustiveReport::inconclusive_reason).is_some() {
+        return CHECK_EXIT_INCONCLUSIVE;
+    }
+    0
 }
 
 fn write_strategy_summaries(
@@ -600,15 +1027,22 @@ fn write_strategy_summaries(
                     ex.budget_exhausted,
                 ),
             )?;
-            if keep_writing && !ex.exhaustive_proven && !ex.coverage_gaps.is_empty() {
-                keep_writing = write_line_ignoring_broken_pipe(
-                    out,
-                    format_args!(
-                        "exhaustive coverage NOT certified: {} run(s) lack a complete decision manifest (first: {})",
-                        ex.coverage_gaps.len(),
-                        ex.coverage_gaps[0],
-                    ),
-                )?;
+            if keep_writing {
+                if let Some(reason) = ex.inconclusive_reason() {
+                    keep_writing = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!("exhaustive inconclusive: {reason}"),
+                    )?;
+                } else if !ex.exhaustive_proven && !ex.coverage_gaps.is_empty() {
+                    keep_writing = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!(
+                            "exhaustive coverage NOT certified: {} run(s) lack a complete decision manifest (first: {})",
+                            ex.coverage_gaps.len(),
+                            ex.coverage_gaps[0],
+                        ),
+                    )?;
+                }
             }
         }
     }
@@ -840,6 +1274,25 @@ pub fn write_check_output_with_store(
     };
 
     if json {
+        let mut next = Vec::new();
+        if let Some(fail_rec) = first_failure {
+            next.push(format!("{tool_name} replay {}", fail_rec.run_id));
+            if let Some(pstep) = analysis.and_then(|an| {
+                an.passing_fork_run_id
+                    .as_ref()
+                    .and(an.passing_fork_step)
+            }) {
+                next.push(format!("{tool_name} fork {} --from {pstep}", fail_rec.run_id));
+            }
+        } else if let Some(why) = &why_no_repro {
+            next.extend(why.next_commands.iter().cloned());
+        }
+        let failed_runs_total = if batch.failed_runs.len() > CHECK_JSON_MAX_RUNS {
+            Some(batch.failed_runs.len())
+        } else {
+            None
+        };
+        let failed_runs_truncated = failed_runs_total.map(|_| true);
         let payload = CheckJsonOutput {
             total_schedules: total,
             distinct_schedules: distinct,
@@ -853,15 +1306,33 @@ pub fn write_check_output_with_store(
             recommended_verify_seeds: recommended_verify_seeds_val,
             step_budget_exhausted_note: step_budget_note.clone(),
             unmanaged_threads_observed,
-            first_failure,
+            first_failure: first_failure.map(compact_run_record_json),
             analysis,
-            exhaustive,
+            exhaustive: exhaustive.map(compact_exhaustive_json),
+            inconclusive_reason: exhaustive.and_then(ExhaustiveReport::inconclusive_reason),
             guided,
             clustering,
             why_no_repro,
-            retained_passing: &batch.retained_passing,
-            failed_runs: &batch.failed_runs,
-            harness_error_runs,
+            retained_passing: batch
+                .retained_passing
+                .iter()
+                .take(CHECK_JSON_MAX_RUNS)
+                .map(compact_run_record_json)
+                .collect(),
+            failed_runs: batch
+                .failed_runs
+                .iter()
+                .take(CHECK_JSON_MAX_RUNS)
+                .map(compact_run_record_json)
+                .collect(),
+            failed_runs_total,
+            failed_runs_truncated,
+            harness_error_runs: harness_error_runs
+                .iter()
+                .take(CHECK_JSON_MAX_RUNS)
+                .map(|r| compact_run_record_json(r))
+                .collect(),
+            next,
         };
         write_line_ignoring_broken_pipe(
             out,
@@ -1048,6 +1519,8 @@ struct ReplayJsonOutput<'a> {
     identical: bool,
     parent_run_id: &'a str,
     run: &'a RunRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inputs_drift: Option<&'a InputsDrift>,
 }
 
 pub fn execute_replay_with_backend(
@@ -1057,7 +1530,15 @@ pub fn execute_replay_with_backend(
     parent: &RunRecord,
     parent_dir: PathBuf,
 ) -> Result<ReplayOutcome> {
-    let (adapter, target_kind, preempt_on) = backend.resolve_for_existing(parent)?;
+    let existing = backend.resolve_for_existing_detailed(parent)?;
+    let current_inputs_hash = existing
+        .inputs_hash
+        .unwrap_or_else(|| parent.inputs_hash.clone());
+    let current_runtime_version = existing
+        .runtime_version
+        .unwrap_or_else(|| parent.runtime_version.clone());
+    let inputs_drift = detect_inputs_drift(&parent.inputs_hash, &current_inputs_hash);
+    let policy = load_recorded_launch_policy(parent, Some(&parent_dir));
     let max_steps = args.max_steps.unwrap_or(parent.max_steps);
     let timeout_virtual_ns = match &args.timeout_virtual {
         Some(dur) => parse_duration_ns(dur)?,
@@ -1078,11 +1559,11 @@ pub fn execute_replay_with_backend(
         max_steps,
         timeout_virtual_ns,
         debug: args.debug,
-        inputs_hash: parent.inputs_hash.clone(),
-        runtime_version: parent.runtime_version.clone(),
+        inputs_hash: current_inputs_hash,
+        runtime_version: current_runtime_version,
         unmanaged_block_ms: unmanaged_block_ms_from_env(),
-        target_kind,
-        preempt_on,
+        target_kind: existing.target_kind,
+        preempt_on: existing.preempt_on,
         detect_external_io: parent.detect_external_io,
         fail_on_external_io: parent.fail_on_external_io,
         fault_inject: parent.fault_inject.clone(),
@@ -1112,25 +1593,25 @@ pub fn execute_replay_with_backend(
             parent.locale.clone()
         },
         perturbations: parent.perturbations.clone(),
-        pct_horizon: None,
-        conflict_sites: Vec::new(),
-        first_concurrent_step: None,
-        last_concurrent_step: None,
+        pct_horizon: policy.pct_horizon,
+        conflict_sites: policy.conflict_sites,
+        first_concurrent_step: policy.first_concurrent_step,
+        last_concurrent_step: policy.last_concurrent_step,
         pass_fast: false,
         no_cache: false,
         wall_timeout_ms,
         forced_step: None,
         forced_tid: None,
         record_branch_points: false,
-        port_isolation: false,
-        port_range_base: None,
-        port_range_size: None,
-        netns: false,
+        port_isolation: policy.port_isolation,
+        port_range_base: policy.port_range_base,
+        port_range_size: policy.port_range_size,
+        netns: policy.netns,
         snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
-        no_warm_pool: false,
+        no_warm_pool: policy.no_warm_pool,
     };
 
-    let rec = execute_single_run(store, adapter.as_ref(), &req)?;
+    let rec = execute_single_run(store, existing.adapter.as_ref(), &req)?;
 
     let identical = replay_is_identical(&rec, parent);
 
@@ -1146,6 +1627,7 @@ pub fn execute_replay_with_backend(
         run: rec,
         identical,
         store_dir: store.root().to_path_buf(),
+        inputs_drift,
     })
 }
 
@@ -1184,6 +1666,7 @@ fn handle_replay(args: &ReplayArgs, backend: &dyn CliBackend) -> Result<i32> {
             outcome.parent_replayable,
             rec,
             identical,
+            outcome.inputs_drift.as_ref(),
             args.json,
             &mut out,
         )?;
@@ -1217,6 +1700,7 @@ fn write_replay_output(
     parent_replayable: Option<bool>,
     rec: &RunRecord,
     identical: bool,
+    inputs_drift: Option<&InputsDrift>,
     json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
@@ -1230,39 +1714,55 @@ fn write_replay_output(
             identical,
             parent_run_id,
             run: rec,
+            inputs_drift,
         };
         write_line_ignoring_broken_pipe(
             out,
             format_args!("{}", serde_json::to_string_pretty(&payload)?),
         )?;
-    } else if identical {
-        write_line_ignoring_broken_pipe(
-            out,
-            format_args!(
-                "identical: {} events over {} steps (run {}, {}){non_replayable_note}",
-                rec.event_count, rec.steps, rec.run_id, rec.event_hash
-            ),
-        )?;
-    } else if rec.status == RunStatus::Divergence {
-        if let Some(div) = rec.failure.as_ref().and_then(|f| f.divergence.as_ref()) {
+    } else {
+        let keep = if identical {
             write_line_ignoring_broken_pipe(
                 out,
                 format_args!(
-                    "divergence at step {} (run {}): expected [{}], actual [{}]{non_replayable_note}",
-                    div.step, rec.run_id, div.expected, div.actual
+                    "identical: {} events over {} steps (run {}, {}){non_replayable_note}",
+                    rec.event_count, rec.steps, rec.run_id, rec.event_hash
                 ),
-            )?;
-        } else {
+            )?
+        } else if rec.status == RunStatus::Divergence {
+            if let Some(div) = rec.failure.as_ref().and_then(|f| f.divergence.as_ref()) {
+                write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "divergence at step {} (run {}): expected [{}], actual [{}]{non_replayable_note}",
+                        div.step, rec.run_id, div.expected, div.actual
+                    ),
+                )?
+            } else {
+                write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!("divergence detected (run {}){non_replayable_note}", rec.run_id),
+                )?
+            }
+        } else if !non_replayable_note.is_empty() {
             write_line_ignoring_broken_pipe(
                 out,
-                format_args!("divergence detected (run {}){non_replayable_note}", rec.run_id),
-            )?;
+                format_args!("replay status {} (run {}){non_replayable_note}", rec.status, rec.run_id),
+            )?
+        } else {
+            true
+        };
+        if keep {
+            if let Some(drift) = inputs_drift {
+                write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "warning: inputsDrift: parent={} current={}",
+                        drift.parent_inputs_hash, drift.current_inputs_hash
+                    ),
+                )?;
+            }
         }
-    } else if !non_replayable_note.is_empty() {
-        write_line_ignoring_broken_pipe(
-            out,
-            format_args!("replay status {} (run {}){non_replayable_note}", rec.status, rec.run_id),
-        )?;
     }
 
     flush_ignoring_broken_pipe(out)
@@ -1276,10 +1776,25 @@ pub fn execute_fork_with_backend(
     parent_dir: PathBuf,
     from_step: u64,
 ) -> Result<ForkOutcome> {
+    if parent.steps > 0 && from_step > parent.steps {
+        anyhow::bail!(
+            "fork step {from_step} exceeds parent run {}'s total steps ({})",
+            parent.run_id,
+            parent.steps
+        );
+    }
     if let Some(strategy) = args.strategy {
         crate::cli::validate_cli_strategy(strategy, None)?;
     }
-    let (adapter, target_kind, preempt_on) = backend.resolve_for_existing(parent)?;
+    let existing = backend.resolve_for_existing_detailed(parent)?;
+    let current_inputs_hash = existing
+        .inputs_hash
+        .unwrap_or_else(|| parent.inputs_hash.clone());
+    let current_runtime_version = existing
+        .runtime_version
+        .unwrap_or_else(|| parent.runtime_version.clone());
+    let inputs_drift = detect_inputs_drift(&parent.inputs_hash, &current_inputs_hash);
+    let policy = load_recorded_launch_policy(parent, Some(&parent_dir));
 
     let strategy: StrategyKind = args
         .strategy
@@ -1318,11 +1833,11 @@ pub fn execute_fork_with_backend(
         max_steps,
         timeout_virtual_ns,
         debug: args.debug,
-        inputs_hash: parent.inputs_hash.clone(),
-        runtime_version: parent.runtime_version.clone(),
+        inputs_hash: current_inputs_hash,
+        runtime_version: current_runtime_version,
         unmanaged_block_ms: unmanaged_block_ms_from_env(),
-        target_kind,
-        preempt_on,
+        target_kind: existing.target_kind,
+        preempt_on: existing.preempt_on,
         detect_external_io: parent.detect_external_io,
         fail_on_external_io: parent.fail_on_external_io,
         fault_inject: parent.fault_inject.clone(),
@@ -1352,31 +1867,32 @@ pub fn execute_fork_with_backend(
             parent.locale.clone()
         },
         perturbations: parent.perturbations.clone(),
-        pct_horizon: None,
-        conflict_sites: Vec::new(),
-        first_concurrent_step: None,
-        last_concurrent_step: None,
+        pct_horizon: policy.pct_horizon,
+        conflict_sites: policy.conflict_sites,
+        first_concurrent_step: policy.first_concurrent_step,
+        last_concurrent_step: policy.last_concurrent_step,
         pass_fast: false,
         no_cache: false,
         wall_timeout_ms,
         forced_step: None,
         forced_tid: None,
         record_branch_points: false,
-        port_isolation: false,
-        port_range_base: None,
-        port_range_size: None,
-        netns: false,
+        port_isolation: policy.port_isolation,
+        port_range_base: policy.port_range_base,
+        port_range_size: policy.port_range_size,
+        netns: policy.netns,
         snapshot: args.snapshot.to_run_config(),
-        no_warm_pool: false,
+        no_warm_pool: policy.no_warm_pool,
     };
 
-    let rec = execute_single_run(store, adapter.as_ref(), &req)?;
+    let rec = execute_single_run(store, existing.adapter.as_ref(), &req)?;
 
     Ok(ForkOutcome {
         parent_run_id: parent.run_id.clone(),
         from_step,
         run: rec,
         store_dir: store.root().to_path_buf(),
+        inputs_drift,
     })
 }
 
@@ -1389,7 +1905,14 @@ fn handle_fork(args: &ForkArgs, backend: &dyn CliBackend) -> Result<i32> {
     {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
-        write_fork_output(&outcome.parent_run_id, from_step, &outcome.run, args.json, &mut out)?;
+        write_fork_output(
+            &outcome.parent_run_id,
+            from_step,
+            &outcome.run,
+            outcome.inputs_drift.as_ref(),
+            args.json,
+            &mut out,
+        )?;
     }
 
     Ok(match outcome.run.status {
@@ -1403,26 +1926,47 @@ fn write_fork_output(
     parent_run_id: &str,
     from_step: u64,
     rec: &RunRecord,
+    inputs_drift: Option<&InputsDrift>,
     json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     if json {
-        write_line_ignoring_broken_pipe(
+        let rendered = if let Some(drift) = inputs_drift {
+            let mut val = serde_json::to_value(rec)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("inputsDrift".to_string(), serde_json::to_value(drift)?);
+            }
+            serde_json::to_string_pretty(&val)?
+        } else {
+            serde_json::to_string_pretty(rec)?
+        };
+        write_line_ignoring_broken_pipe(out, format_args!("{rendered}"))?;
+    } else {
+        let mut keep = write_line_ignoring_broken_pipe(
             out,
-            format_args!("{}", serde_json::to_string_pretty(rec)?),
+            format_args!(
+                "fork {} from {}@{}: status={} seed={} steps={} events={}",
+                rec.run_id, parent_run_id, from_step, rec.status, rec.seed, rec.steps, rec.event_count
+            ),
         )?;
-    } else if write_line_ignoring_broken_pipe(
-        out,
-        format_args!(
-            "fork {} from {}@{}: status={} seed={} steps={} events={}",
-            rec.run_id, parent_run_id, from_step, rec.status, rec.seed, rec.steps, rec.event_count
-        ),
-    )? {
-        if let Some(failure) = &rec.failure {
-            write_line_ignoring_broken_pipe(
-                out,
-                format_args!("failure [{}]: {}", failure.kind, failure.message),
-            )?;
+        if keep {
+            if let Some(failure) = &rec.failure {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!("failure [{}]: {}", failure.kind, failure.message),
+                )?;
+            }
+        }
+        if keep {
+            if let Some(drift) = inputs_drift {
+                write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "warning: inputsDrift: parent={} current={}",
+                        drift.parent_inputs_hash, drift.current_inputs_hash
+                    ),
+                )?;
+            }
         }
     }
 
@@ -1437,7 +1981,17 @@ pub fn execute_fork_sweep_with_backend(
     parent_dir: PathBuf,
 ) -> Result<ForkSweepOutcome> {
     crate::cli::validate_cli_strategy(args.strategy, None)?;
-    let (adapter, target_kind, preempt_on) = backend.resolve_for_existing(parent)?;
+    let existing = backend.resolve_for_existing_detailed(parent)?;
+    let policy = load_recorded_launch_policy(parent, Some(&parent_dir));
+    let current_inputs_hash = existing
+        .inputs_hash
+        .unwrap_or_else(|| parent.inputs_hash.clone());
+    if let Some(drift) = detect_inputs_drift(&parent.inputs_hash, &current_inputs_hash) {
+        eprintln!(
+            "warning: inputsDrift detected on fork-sweep of {} (parent={} current={})",
+            parent.run_id, drift.parent_inputs_hash, drift.current_inputs_hash
+        );
+    }
     let timeout_virtual_ns = match &args.timeout_virtual {
         Some(dur) => Some(parse_duration_ns(dur)?),
         None => None,
@@ -1464,8 +2018,8 @@ pub fn execute_fork_sweep_with_backend(
         stop_on_fail: !args.keep_going,
         keep_passing: args.keep_passing,
         jobs: args.jobs,
-        target_kind,
-        preempt_on,
+        target_kind: existing.target_kind,
+        preempt_on: existing.preempt_on,
         granularity,
         max_steps: args.max_steps.unwrap_or(parent.max_steps),
         depth: args.depth,
@@ -1474,10 +2028,10 @@ pub fn execute_fork_sweep_with_backend(
         unmanaged_block_ms: unmanaged_block_ms_from_env(),
         wall_timeout_ms,
         snapshot: args.snapshot.to_run_config(),
-        no_warm_pool: args.no_warm_pool,
+        no_warm_pool: args.no_warm_pool || policy.no_warm_pool,
     };
 
-    let result = execute_fork_sweep(store, adapter.as_ref(), parent, &parent_dir, &cfg)?;
+    let result = execute_fork_sweep(store, existing.adapter.as_ref(), parent, &parent_dir, &cfg)?;
     Ok(ForkSweepOutcome {
         result,
         store_dir: store.root().to_path_buf(),
@@ -1615,36 +2169,40 @@ fn write_ls_output(
     out: &mut impl Write,
 ) -> Result<()> {
     if json {
+        let compact: Vec<serde_json::Value> = runs.iter().map(compact_run_record_json).collect();
         write_line_ignoring_broken_pipe(
             out,
-            format_args!("{}", serde_json::to_string_pretty(runs)?),
+            format_args!("{}", serde_json::to_string_pretty(&compact)?),
         )?;
     } else if runs.is_empty() {
         write_line_ignoring_broken_pipe(
             out,
             format_args!("no runs in {}", store_root.display()),
         )?;
-    } else if write_line_ignoring_broken_pipe(
-        out,
-        format_args!(
-            "{:<12} {:<15} {:<8} {:<10} {:<8} {}",
-            "RUN_ID", "STATUS", "STRAT", "SEED", "STEPS", "TARGET"
-        ),
-    )? {
-        for r in runs {
-            if !write_line_ignoring_broken_pipe(
-                out,
-                format_args!(
-                    "{:<12} {:<15} {:<8} {:<10} {:<8} {}",
-                    r.run_id,
-                    r.status.to_string(),
-                    r.strategy.to_string(),
-                    r.seed,
-                    r.steps,
-                    r.target
-                ),
-            )? {
-                break;
+    } else {
+        let id_w = runs.iter().map(|r| r.run_id.len()).max().unwrap_or(12).max(12);
+        if write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "{:<id_w$} {:<15} {:<8} {:<10} {:<8} {}",
+                "RUN_ID", "STATUS", "STRAT", "SEED", "STEPS", "TARGET"
+            ),
+        )? {
+            for r in runs {
+                if !write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "{:<id_w$} {:<15} {:<8} {:<10} {:<8} {}",
+                        r.run_id,
+                        r.status.to_string(),
+                        r.strategy.to_string(),
+                        r.seed,
+                        r.steps,
+                        r.target
+                    ),
+                )? {
+                    break;
+                }
             }
         }
     }
@@ -1652,6 +2210,11 @@ fn write_ls_output(
 }
 
 fn handle_events(args: &EventsArgs) -> Result<i32> {
+    if let (Some(from), Some(to)) = (args.from, args.to) {
+        if from > to {
+            anyhow::bail!("invalid step range: --from ({from}) must be <= --to ({to})");
+        }
+    }
     let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
     let (_rec, run_dir) = match store.read_run_record(&args.run_id) {
         Ok(res) => res,
@@ -1669,6 +2232,14 @@ fn handle_events(args: &EventsArgs) -> Result<i32> {
         None => None,
     };
 
+    let events_path = run_dir.join("events.jsonl");
+    if !events_path.is_file() && _rec.status == RunStatus::Pass {
+        anyhow::bail!(
+            "run {} has no events.jsonl (passing runs keep no events by default; re-run with --keep-passing)",
+            _rec.run_id
+        );
+    }
+
     let keep = |ev: &CanonicalEvent| {
         args.from.map_or(true, |from| ev.step >= from)
             && args.to.map_or(true, |to| ev.step <= to)
@@ -1677,7 +2248,7 @@ fn handle_events(args: &EventsArgs) -> Result<i32> {
     };
     // Stream the log (same validation and errors as `read_run_events`), retaining only matches.
     let mut filtered: Vec<CanonicalEvent> = Vec::new();
-    rewind_core::events::for_each_validated_event(&run_dir.join("events.jsonl"), |ev| {
+    rewind_core::events::for_each_validated_event(&events_path, |ev| {
         if keep(&ev) {
             filtered.push(ev);
         }
@@ -2612,18 +3183,18 @@ EOF
             remaining_bytes: 16,
             writes: 0,
         };
-        write_replay_output("run001", Some(true), &rec, true, false, &mut replay_writer).unwrap();
-        write_replay_output("run001", Some(true), &rec, true, true, &mut replay_writer).unwrap();
+        write_replay_output("run001", Some(true), &rec, true, None, false, &mut replay_writer).unwrap();
+        write_replay_output("run001", Some(true), &rec, true, None, true, &mut replay_writer).unwrap();
         let mut div_rec = fail_rec.clone();
         div_rec.status = RunStatus::Divergence;
-        write_replay_output("run001", Some(true), &div_rec, false, false, &mut replay_writer).unwrap();
+        write_replay_output("run001", Some(true), &div_rec, false, None, false, &mut replay_writer).unwrap();
 
         let mut fork_writer = BrokenPipeAfter {
             remaining_bytes: 16,
             writes: 0,
         };
-        write_fork_output("run001", 2, &fail_rec, false, &mut fork_writer).unwrap();
-        write_fork_output("run001", 2, &fail_rec, true, &mut fork_writer).unwrap();
+        write_fork_output("run001", 2, &fail_rec, None, false, &mut fork_writer).unwrap();
+        write_fork_output("run001", 2, &fail_rec, None, true, &mut fork_writer).unwrap();
     }
 
     #[test]
@@ -3470,7 +4041,7 @@ fi
 
         let mut replay_buf = Vec::new();
         rec1.replayable = Some(false);
-        write_replay_output("r1", Some(false), &rec1, true, false, &mut replay_buf).unwrap();
+        write_replay_output("r1", Some(false), &rec1, true, None, false, &mut replay_buf).unwrap();
         let replay_txt = String::from_utf8(replay_buf).unwrap();
         assert!(replay_txt.contains("(non-replayable: unmanaged block)"), "replay: {replay_txt}");
     }
@@ -5412,5 +5983,739 @@ EOF
             assert!(err.contains(expected), "{strategy}: {err}");
         }
         assert!(!store_path.exists(), "no run may start for a rejected strategy");
+    }
+
+    #[test]
+    fn replay_and_fork_restore_recorded_launch_policy_and_report_inputs_drift() {
+        use rewind_core::runner::WorkerCommand;
+        use rewind_core::schema::RunCalibration;
+        use std::sync::{Arc, Mutex};
+
+        struct CapturingAdapter {
+            captured: Arc<Mutex<Vec<RunRequest>>>,
+        }
+
+        impl WorkerAdapter for CapturingAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.captured.lock().unwrap().push(req.clone());
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cp "$cfg" "$run_dir/captured_config.json"
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":0,"virtualTimeNs":0,"failure":null}
+EOF
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        struct DriftedBackend {
+            captured: Arc<Mutex<Vec<RunRequest>>>,
+        }
+
+        impl CliBackend for DriftedBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindjvm"
+            }
+
+            fn resolve_for_check(
+                &self,
+                _args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                unreachable!()
+            }
+
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                unreachable!()
+            }
+
+            fn resolve_for_existing_detailed(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<ExistingRunContext> {
+                Ok(ExistingRunContext {
+                    adapter: Box::new(CapturingAdapter {
+                        captured: Arc::clone(&self.captured),
+                    }),
+                    target_kind: "junit".to_string(),
+                    preempt_on: "line".to_string(),
+                    inputs_hash: Some("sha256:changed".to_string()),
+                    runtime_version: None,
+                })
+            }
+        }
+
+        let dir = TempDir::new();
+        let store = RunStore::new(dir.path().join("runs"));
+        let (parent_id, parent_dir) = store.allocate_run_dir("parentpolicy").unwrap();
+
+        let mut parent = make_test_run_record(&parent_id, 11, RunStatus::Pass, 5, "sha256:ev");
+        parent.inputs_hash = "sha256:parent".to_string();
+        parent.virtual_cpus = 2;
+        parent.timezone = "America/New_York".to_string();
+        parent.locale = "en_US.UTF-8".to_string();
+        parent.perturbations.calibration = RunCalibration {
+            pct_horizon: Some(12),
+            first_concurrent_step: Some(1),
+            last_concurrent_step: Some(10),
+            ..RunCalibration::default()
+        };
+        store.write_run_record(&parent_dir, &parent).unwrap();
+        std::fs::write(
+            parent_dir.join("events.jsonl"),
+            "{\"step\":0,\"t\":0,\"tid\":\"T0\",\"kind\":\"RUN_START\",\"op\":\"start\",\"loc\":\"\",\"res\":\"\",\"detail\":\"ok\"}\n",
+        )
+        .unwrap();
+
+        let parent_wc = serde_json::json!({
+            "runId": parent_id,
+            "runDir": parent_dir.to_string_lossy(),
+            "mode": "run",
+            "strategy": "pct",
+            "seed": 11,
+            "depth": 3,
+            "maxSteps": 100,
+            "timeoutVirtualNs": 1_000_000,
+            "forkFromStep": null,
+            "parentSchedulePath": null,
+            "parentEventsPath": null,
+            "target": "SampleTest",
+            "targetKind": "junit",
+            "preemptOn": "line",
+            "debug": false,
+            "unmanagedBlockMs": 2000,
+            "portIsolation": true,
+            "portRangeStart": 21000,
+            "portRangeEnd": 21063,
+            "conflictSites": ["App.java:12", "App.java:24"],
+            "pctHorizon": 50,
+            "firstConcurrentStep": 4,
+            "lastConcurrentStep": 80
+        });
+        std::fs::write(
+            parent_dir.join(".worker_config.json"),
+            serde_json::to_string_pretty(&parent_wc).unwrap(),
+        )
+        .unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let backend = DriftedBackend {
+            captured: Arc::clone(&captured),
+        };
+
+        let replay_args = ReplayArgs {
+            run_id: parent_id.clone(),
+            store: Some(store.root().to_path_buf()),
+            debug: false,
+            max_steps: None,
+            timeout_virtual: None,
+            wall_timeout: None,
+            granularity: None,
+            json: true,
+        };
+        let replay_outcome = execute_replay_with_backend(
+            &replay_args,
+            &backend,
+            &store,
+            &parent,
+            parent_dir.clone(),
+        )
+        .unwrap();
+
+        let fork_args = ForkArgs {
+            run_id: parent_id,
+            step_pos: Some(0),
+            from_flag: None,
+            seed: Some(12),
+            strategy: None,
+            depth: None,
+            max_steps: None,
+            timeout_virtual: None,
+            wall_timeout: None,
+            granularity: None,
+            debug: false,
+            snapshot: SnapshotCliArgs::default(),
+            store: Some(store.root().to_path_buf()),
+            json: true,
+        };
+        let fork_outcome = execute_fork_with_backend(
+            &fork_args,
+            &backend,
+            &store,
+            &parent,
+            parent_dir,
+            0,
+        )
+        .unwrap();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        for req in reqs.iter() {
+            assert!(req.port_isolation);
+            assert_eq!(req.port_range_base, Some(21000));
+            assert_eq!(req.port_range_size, Some(64));
+            assert_eq!(
+                req.conflict_sites,
+                vec!["App.java:12".to_string(), "App.java:24".to_string()]
+            );
+            assert_eq!(req.pct_horizon, Some(50));
+            assert_eq!(req.first_concurrent_step, Some(4));
+            assert_eq!(req.last_concurrent_step, Some(80));
+            assert_eq!(req.inputs_hash, "sha256:changed");
+            assert_eq!(req.virtual_cpus, 2);
+            assert_eq!(req.timezone, "America/New_York");
+            assert_eq!(req.locale, "en_US.UTF-8");
+        }
+
+        let expected_drift = InputsDrift {
+            parent_inputs_hash: "sha256:parent".to_string(),
+            current_inputs_hash: "sha256:changed".to_string(),
+        };
+        assert_eq!(replay_outcome.inputs_drift.as_ref(), Some(&expected_drift));
+        assert_eq!(fork_outcome.inputs_drift.as_ref(), Some(&expected_drift));
+
+        let mut replay_json_buf = Vec::new();
+        write_replay_output(
+            &replay_outcome.parent_run_id,
+            replay_outcome.parent_replayable,
+            &replay_outcome.run,
+            replay_outcome.identical,
+            replay_outcome.inputs_drift.as_ref(),
+            true,
+            &mut replay_json_buf,
+        )
+        .unwrap();
+        let replay_json: serde_json::Value = serde_json::from_slice(&replay_json_buf).unwrap();
+        assert_eq!(replay_json["inputsDrift"]["parentInputsHash"], "sha256:parent");
+        assert_eq!(replay_json["inputsDrift"]["currentInputsHash"], "sha256:changed");
+
+        let mut fork_json_buf = Vec::new();
+        write_fork_output(
+            &fork_outcome.parent_run_id,
+            fork_outcome.from_step,
+            &fork_outcome.run,
+            fork_outcome.inputs_drift.as_ref(),
+            true,
+            &mut fork_json_buf,
+        )
+        .unwrap();
+        let fork_json: serde_json::Value = serde_json::from_slice(&fork_json_buf).unwrap();
+        assert_eq!(fork_json["inputsDrift"]["parentInputsHash"], "sha256:parent");
+        assert_eq!(fork_json["inputsDrift"]["currentInputsHash"], "sha256:changed");
+    }
+
+    #[test]
+    fn python_target_bci_set_accepted_by_shared_check_and_invalid_rejected() {
+        use crate::cli::{CliCommand, RewindCli};
+        use clap::Parser;
+
+        #[derive(Clone, Debug, Args)]
+        struct EmptyExtra {}
+
+        struct PySurgicalBackend;
+        impl CliBackend for PySurgicalBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindpy"
+            }
+            fn resolve_for_check(
+                &self,
+                args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                Ok(ResolvedRunContext {
+                    runtime: RuntimeKind::Python,
+                    runtime_version: "3.13.2".to_string(),
+                    target: "tests/test_race.py::test_counter".to_string(),
+                    target_kind: "pytest".to_string(),
+                    preempt_on: "line".to_string(),
+                    inputs_hash: "sha256:py".to_string(),
+                    virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                    timezone: DEFAULT_TIMEZONE.to_string(),
+                    locale: DEFAULT_LOCALE.to_string(),
+                    perturbations: args.perturbations.to_config(),
+                    adapter: Box::new(EchoConfigAdapter),
+                })
+            }
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                unreachable!()
+            }
+        }
+
+        let dir = TempDir::new();
+        let store_path = dir.path().join("runs");
+        let cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--seeds",
+            "1",
+            "--jobs",
+            "1",
+            "--no-cache",
+            "--no-analyze",
+            "--store",
+            store_path.to_str().unwrap(),
+            "--strategy",
+            "surgical",
+            "--target-bci-set",
+            "foo.py:12@4,bar.py:20,foo.py:12@4",
+            "--",
+            "tests/test_race.py::test_counter",
+        ])
+        .unwrap();
+        let CliCommand::Check(args) = cli.command else {
+            panic!("expected check");
+        };
+        let outcome = execute_check_with_backend(&args, &PySurgicalBackend).unwrap();
+        assert_eq!(outcome.batch.records.len(), 1);
+        let store = RunStore::new(store_path.clone());
+        let (_, run_dir) = store.resolve_run(&outcome.batch.records[0].run_id).unwrap();
+        let captured_cfg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(run_dir.join("captured_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(captured_cfg["strategy"], "surgical");
+        assert_eq!(
+            captured_cfg["conflictSites"],
+            serde_json::json!(["foo.py:12@4", "bar.py:20"])
+        );
+
+        // Invalid Python --target-bci-set specs produce a clear Python syntax error.
+        let bad_cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--seeds",
+            "1",
+            "--store",
+            store_path.to_str().unwrap(),
+            "--strategy",
+            "surgical",
+            "--target-bci-set",
+            "not_valid",
+            "--",
+            "tests/test_race.py::test_counter",
+        ])
+        .unwrap();
+        let CliCommand::Check(bad_args) = bad_cli.command else {
+            panic!("expected check");
+        };
+        let err = execute_check_with_backend(&bad_args, &PySurgicalBackend)
+            .err()
+            .expect("invalid Python surgical spec must fail")
+            .to_string();
+        assert!(err.contains("file.py:line"), "unexpected error: {err}");
+
+        assert!(validate_python_target_bci_set("").is_err());
+        assert!(validate_python_target_bci_set("foo.py:0").is_err());
+        assert!(validate_python_target_bci_set("foo.py:12@bad").is_err());
+        assert!(validate_python_target_bci_set(":12").is_err());
+    }
+
+    #[test]
+    fn check_exit_code_for_outcome_exits_2_on_exhaustive_inconclusive_and_prints_reason() {
+        let pass_rec = make_test_run_record("expass01", 0, RunStatus::Pass, 10, "sha256:ex");
+        let breakdown = OutcomeBreakdown::from_records(std::slice::from_ref(&pass_rec));
+        assert_eq!(breakdown.target_pass, 1);
+        assert_eq!(breakdown.target_failure, 0);
+
+        let inconclusive_reason =
+            "expass01: inconclusive: fairness quota demotion reached before bound";
+        let report = ExhaustiveReport {
+            max_preemptions: 2,
+            max_runs: 256,
+            explored: 1,
+            pruned_equivalent: 0,
+            pruned_equivalent_schedules: 0,
+            pruned_preemption_bound: 0,
+            exhaustive_proven: false,
+            budget_exhausted: false,
+            passed: 1,
+            failed: 0,
+            outcome_breakdown: breakdown.clone(),
+            records: vec![pass_rec.clone()],
+            retained_passing: vec![pass_rec.clone()],
+            failed_runs: vec![],
+            coverage_gaps: vec![inconclusive_reason.to_string()],
+        };
+
+        assert_eq!(
+            check_exit_code_for_outcome(&breakdown, Some(&report)),
+            CHECK_EXIT_INCONCLUSIVE
+        );
+        assert_eq!(CHECK_EXIT_INCONCLUSIVE, 2);
+
+        // Non-inconclusive passing exhaustive run exits 0.
+        let clean_report = ExhaustiveReport {
+            exhaustive_proven: true,
+            coverage_gaps: vec![],
+            ..report.clone()
+        };
+        assert_eq!(check_exit_code_for_outcome(&breakdown, Some(&clean_report)), 0);
+
+        // Failure still exits 1 even when inconclusive.
+        let fail_rec = make_test_run_record("exfail01", 1, RunStatus::Fail, 10, "sha256:exf");
+        let fail_breakdown = OutcomeBreakdown::from_records(&[pass_rec.clone(), fail_rec]);
+        assert_eq!(
+            check_exit_code_for_outcome(&fail_breakdown, Some(&report)),
+            1
+        );
+
+        let batch = CheckBatchResult {
+            records: vec![pass_rec.clone()],
+            retained_passing: vec![pass_rec],
+            failed_runs: vec![],
+        };
+
+        let mut txt = Vec::new();
+        write_check_output(
+            &batch,
+            None,
+            Some(&report),
+            None,
+            None,
+            "rewindjvm",
+            false,
+            &mut txt,
+        )
+        .unwrap();
+        let txt_str = String::from_utf8(txt).unwrap();
+        assert!(
+            txt_str.contains(&format!("exhaustive inconclusive: {inconclusive_reason}")),
+            "{txt_str}"
+        );
+
+        let mut json_buf = Vec::new();
+        write_check_output(
+            &batch,
+            None,
+            Some(&report),
+            None,
+            None,
+            "rewindjvm",
+            true,
+            &mut json_buf,
+        )
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["inconclusiveReason"], inconclusive_reason);
+    }
+
+    #[test]
+    fn check_json_and_ls_json_strip_command_and_ls_table_aligns_long_ids() {
+        use rewind_core::schema::FailureInfo;
+
+        let mut pass_rec = make_test_run_record("abcd1234ef567890-1", 0, RunStatus::Pass, 5, "sha256:p");
+        pass_rec.command = vec![
+            "java".to_string(),
+            "-cp".to_string(),
+            "/very/long/classpath.jar".to_string(),
+        ];
+
+        let mut failed_runs = Vec::new();
+        let mut records = vec![pass_rec.clone()];
+        for i in 0..25u64 {
+            let mut f = make_test_run_record(
+                &format!("failrun{i:02}"),
+                i + 1,
+                RunStatus::Fail,
+                8,
+                &format!("sha256:f{i}"),
+            );
+            f.command = vec!["java".to_string(), "-cp".to_string(), "big.jar".to_string()];
+            f.failure = Some(FailureInfo {
+                kind: "assertion".to_string(),
+                message: "boom".to_string(),
+                step: Some(7),
+                thread: Some("T0".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            });
+            records.push(f.clone());
+            failed_runs.push(f);
+        }
+        let mut he = make_test_run_record("herr0001", 99, RunStatus::HarnessError, 0, "");
+        he.command = vec!["java".to_string(), "-cp".to_string(), "big.jar".to_string()];
+        records.push(he);
+
+        let ex_report = ExhaustiveReport {
+            max_preemptions: 1,
+            max_runs: 256,
+            explored: 25,
+            pruned_equivalent: 0,
+            pruned_equivalent_schedules: 0,
+            pruned_preemption_bound: 0,
+            exhaustive_proven: false,
+            budget_exhausted: false,
+            passed: 1,
+            failed: 25,
+            outcome_breakdown: OutcomeBreakdown::from_records(&records),
+            records: records.clone(),
+            retained_passing: vec![pass_rec.clone()],
+            failed_runs: failed_runs.clone(),
+            coverage_gaps: vec![],
+        };
+
+        let batch = CheckBatchResult {
+            records: records.clone(),
+            retained_passing: vec![pass_rec.clone()],
+            failed_runs: failed_runs.clone(),
+        };
+
+        let mut check_json_buf = Vec::new();
+        write_check_output(
+            &batch,
+            None,
+            Some(&ex_report),
+            None,
+            None,
+            "rewindjvm",
+            true,
+            &mut check_json_buf,
+        )
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&check_json_buf).unwrap();
+
+        assert!(val["firstFailure"].get("command").is_none());
+        assert!(val["retainedPassing"][0].get("command").is_none());
+        assert_eq!(val["failedRuns"].as_array().unwrap().len(), 20);
+        assert_eq!(val["failedRunsTotal"], 25);
+        assert_eq!(val["failedRunsTruncated"], true);
+        for item in val["failedRuns"].as_array().unwrap() {
+            assert!(item.get("command").is_none());
+        }
+        for item in val["harnessErrorRuns"].as_array().unwrap() {
+            assert!(item.get("command").is_none());
+        }
+        assert_eq!(val["exhaustive"]["records"].as_array().unwrap().len(), 20);
+        assert_eq!(val["exhaustive"]["recordsTotal"], 27);
+        assert_eq!(val["exhaustive"]["recordsTruncated"], true);
+        for item in val["exhaustive"]["records"].as_array().unwrap() {
+            assert!(item.get("command").is_none());
+        }
+        for item in val["exhaustive"]["failedRuns"].as_array().unwrap() {
+            assert!(item.get("command").is_none());
+        }
+        assert_eq!(
+            val["next"],
+            serde_json::json!(["rewindjvm replay failrun00"])
+        );
+
+        let ls_runs = vec![
+            pass_rec,
+            make_test_run_record("short01", 1, RunStatus::Fail, 3, "sha256:s"),
+        ];
+        let mut ls_json_buf = Vec::new();
+        write_ls_output(&ls_runs, Path::new("/tmp/runs"), true, &mut ls_json_buf).unwrap();
+        let ls_val: serde_json::Value = serde_json::from_slice(&ls_json_buf).unwrap();
+        for item in ls_val.as_array().unwrap() {
+            assert!(item.get("command").is_none());
+        }
+
+        let mut ls_txt_buf = Vec::new();
+        write_ls_output(&ls_runs, Path::new("/tmp/runs"), false, &mut ls_txt_buf).unwrap();
+        let ls_txt = String::from_utf8(ls_txt_buf).unwrap();
+        let lines: Vec<&str> = ls_txt.lines().collect();
+        assert_eq!(lines.len(), 3);
+        let status_col_hdr = lines[0].find("STATUS").unwrap();
+        let status_col_long = lines[1].find("pass").unwrap();
+        let status_col_short = lines[2].find("fail").unwrap();
+        assert_eq!(status_col_hdr, status_col_long);
+        assert_eq!(status_col_hdr, status_col_short);
+    }
+
+    #[test]
+    fn events_rejects_inverted_range_and_missing_passing_events_and_fork_rejects_out_of_bounds_step() {
+        let dir = TempDir::new();
+        let store = RunStore::new(dir.path().join("runs"));
+        let (pass_id, pass_dir) = store.allocate_run_dir("passnoev").unwrap();
+        let pass_rec = make_test_run_record(&pass_id, 0, RunStatus::Pass, 5, "sha256:p");
+        store.write_run_record(&pass_dir, &pass_rec).unwrap();
+
+        let inverted_args = EventsArgs {
+            run_id: pass_id.clone(),
+            from: Some(10),
+            to: Some(5),
+            thread: None,
+            kind: None,
+            json: false,
+            store: Some(store.root().to_path_buf()),
+        };
+        let inv_err = handle_events(&inverted_args)
+            .err()
+            .expect("inverted step range must fail")
+            .to_string();
+        assert!(inv_err.contains("--from (10) must be <= --to (5)"), "{inv_err}");
+
+        let missing_ev_args = EventsArgs {
+            run_id: pass_id.clone(),
+            from: None,
+            to: None,
+            thread: None,
+            kind: None,
+            json: false,
+            store: Some(store.root().to_path_buf()),
+        };
+        let missing_err = handle_events(&missing_ev_args)
+            .err()
+            .expect("missing events.jsonl on pass run must fail")
+            .to_string();
+        assert!(missing_err.contains("events.jsonl"), "{missing_err}");
+        assert!(missing_err.contains("--keep-passing"), "{missing_err}");
+
+        struct UnusedBackend;
+        impl CliBackend for UnusedBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindjvm"
+            }
+            fn resolve_for_check(
+                &self,
+                _args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                unreachable!()
+            }
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                unreachable!()
+            }
+        }
+
+        let fork_args = ForkArgs {
+            run_id: pass_id,
+            step_pos: Some(6),
+            from_flag: None,
+            seed: Some(1),
+            strategy: None,
+            depth: None,
+            max_steps: None,
+            timeout_virtual: None,
+            wall_timeout: None,
+            granularity: None,
+            debug: false,
+            snapshot: SnapshotCliArgs::default(),
+            store: Some(store.root().to_path_buf()),
+            json: false,
+        };
+        let fork_err = execute_fork_with_backend(
+            &fork_args,
+            &UnusedBackend,
+            &store,
+            &pass_rec,
+            pass_dir,
+            6,
+        )
+        .err()
+        .expect("out-of-bounds fork step must fail")
+        .to_string();
+        assert!(
+            fork_err.contains("exceeds parent run") && fork_err.contains("total steps (5)"),
+            "{fork_err}"
+        );
+    }
+
+    #[test]
+    fn normalize_why_no_repro_report_fixes_python_label_and_preserves_flags() {
+        let dir = TempDir::new();
+        let venv = dir.path().join(".venv-base");
+        let venv_bin = venv.join("bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+
+        let store = RunStore::new(dir.path().join("runs"));
+        let mut py_rec = make_test_run_record("pyrun01", 0, RunStatus::Pass, 5, "sha256:py");
+        py_rec.runtime = RuntimeKind::Python;
+        py_rec.runtime_version = "3.13.18".to_string();
+        py_rec.target = "tests/test_app.py::test_ok".to_string();
+        py_rec.command = vec![
+            venv_bin.join("python3").to_string_lossy().into_owned(),
+            "-m".to_string(),
+            "pytest".to_string(),
+        ];
+
+        assert_eq!(
+            infer_python_flag_from_records(std::slice::from_ref(&py_rec)),
+            Some(("--venv", venv.to_string_lossy().into_owned()))
+        );
+
+        let mut bare_rec = py_rec.clone();
+        bare_rec.command = vec!["python3".to_string()];
+        assert_eq!(infer_python_flag_from_records(&[bare_rec]), None);
+
+        let mut sys_rec = py_rec.clone();
+        sys_rec.command = vec!["/usr/bin/python3.13".to_string()];
+        assert_eq!(
+            infer_python_flag_from_records(&[sys_rec]),
+            Some(("--python", "/usr/bin/python3.13".to_string()))
+        );
+
+        let breakdown = OutcomeBreakdown::from_records(std::slice::from_ref(&py_rec));
+        let mut report = build_why_no_repro_from_batch(
+            &store,
+            std::slice::from_ref(&py_rec),
+            &breakdown,
+            &py_rec.target,
+            None,
+        );
+        report.next_commands = vec![
+            "rewind check --seeds 200 -- tests/test_app.py::test_ok".to_string(),
+            "rewind why-no-repro --target tests/test_app.py::test_ok".to_string(),
+            "rewind triage -- tests/test_app.py::test_ok".to_string(),
+        ];
+
+        normalize_why_no_repro_report(
+            &mut report,
+            RuntimeKind::Python,
+            Some(Path::new("/tmp/s")),
+            Some(2),
+            Some(("--venv", ".venv-base")),
+        );
+
+        let env_diag = report
+            .diagnostics
+            .iter()
+            .find(|d| d.key == "environment")
+            .expect("environment diagnostic");
+        assert!(
+            env_diag.summary.contains("python=3.13.18"),
+            "{}",
+            env_diag.summary
+        );
+        assert!(!env_diag.summary.contains("jdk="), "{}", env_diag.summary);
+
+        assert_eq!(
+            report.next_commands[0],
+            "rewind check --seeds 200 --runtime python --venv .venv-base --store /tmp/s --jobs 2 -- tests/test_app.py::test_ok"
+        );
+        assert_eq!(
+            report.next_commands[1],
+            "rewind why-no-repro --target tests/test_app.py::test_ok --store /tmp/s"
+        );
+        assert_eq!(
+            report.next_commands[2],
+            "rewind triage --runtime python --venv .venv-base --store /tmp/s -- tests/test_app.py::test_ok"
+        );
     }
 }

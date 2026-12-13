@@ -5,7 +5,7 @@ use agent::{find_agent_jar, find_java_executable, resolve_cached_java_executable
 use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
 use rewind_cli_common::cli::CheckArgs;
-use rewind_cli_common::commands::{CliBackend, ResolvedRunContext};
+use rewind_cli_common::commands::{CliBackend, ExistingRunContext, ResolvedRunContext};
 use rewind_core::classpath_audit::{detect_classpath_duplicates, ClasspathDuplicate};
 use rewind_core::hash::hash_jvm_inputs_with_config;
 use rewind_core::jdk_toolchain::{validate_jdk_version, JdkVendor};
@@ -67,6 +67,18 @@ pub struct JvmCliExtra {
     #[arg(long = "gradle-task", global = true, value_name = "TASK")]
     pub gradle_task: Option<String>,
 
+    /// Extra Gradle CLI argument forwarded to the Gradle classpath probe (repeatable; values may start with `-`, e.g. `--gradle-arg -Pfoo=bar`).
+    #[arg(long = "gradle-arg", global = true, value_name = "ARG", allow_hyphen_values = true)]
+    pub gradle_args: Vec<String>,
+
+    /// Package prefix to include in Rewind bytecode instrumentation (repeatable; forwarded as `-Drewind.include=...`).
+    #[arg(long = "include-package", global = true, value_name = "PKG")]
+    pub include_packages: Vec<String>,
+
+    /// Package prefix to exclude from Rewind bytecode instrumentation (repeatable; forwarded as `-Drewind.exclude=...`).
+    #[arg(long = "exclude-package", global = true, value_name = "PKG")]
+    pub exclude_packages: Vec<String>,
+
     /// Precomputed class summary file path forwarded as `-Drewind.classSummaryFile=<PATH>`.
     #[arg(long = "class-summary-file", global = true, value_name = "PATH")]
     pub class_summary_file: Option<PathBuf>,
@@ -94,6 +106,37 @@ fn canonical_target_bci_set(spec: Option<&str>) -> Result<Option<String>> {
             .map(|set| set.to_canonical_wire())
     })
     .transpose()
+}
+
+fn split_package_items<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut items = Vec::new();
+    for entry in raw {
+        for part in entry.split([',', ';']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !items.iter().any(|existing| existing == trimmed) {
+                items.push(trimmed.to_string());
+            }
+        }
+    }
+    items
+}
+
+fn merge_package_scope_arg(jvm_args: &mut Vec<String>, prop_prefix: &str, packages: &[String]) {
+    let items = split_package_items(packages.iter().map(String::as_str));
+    if items.is_empty() {
+        return;
+    }
+    if let Some(existing_arg) = jvm_args.iter_mut().find(|a| a.starts_with(prop_prefix)) {
+        let mut merged = split_package_items([&existing_arg[prop_prefix.len()..]]);
+        for item in items {
+            if !merged.iter().any(|existing| existing == &item) {
+                merged.push(item);
+            }
+        }
+        *existing_arg = format!("{prop_prefix}{}", merged.join(","));
+    } else {
+        jvm_args.push(format!("{prop_prefix}{}", items.join(",")));
+    }
 }
 
 fn append_wave2b_jvm_args(
@@ -145,6 +188,8 @@ fn append_wave2b_jvm_args(
             }
         }
     }
+    merge_package_scope_arg(jvm_args, "-Drewind.include=", &extra.include_packages);
+    merge_package_scope_arg(jvm_args, "-Drewind.exclude=", &extra.exclude_packages);
 }
 
 pub struct JvmBackend {
@@ -230,7 +275,7 @@ impl CliBackend for JvmBackend {
         timeout_virtual_ns: u64,
     ) -> Result<ResolvedRunContext> {
         if args.target.is_empty() {
-            bail!("rewindjvm check requires a <TARGET> (e.g. dev.rewind.examples.CounterTest#testBuggy)");
+            bail!("check requires a <TARGET> (e.g. dev.rewind.examples.CounterTest#testBuggy)");
         }
         // Fail fast, before any JVM/Gradle launch.
         let mut checked_perturbations = args.try_resolved_perturbations()?;
@@ -265,6 +310,7 @@ impl CliBackend for JvmBackend {
             args.target.first().map(String::as_str),
             agent::ProbeContext {
                 no_cache: args.no_cache,
+                gradle_args: self.extra.gradle_args.clone(),
                 ..Default::default()
             },
         )?;
@@ -337,6 +383,11 @@ impl CliBackend for JvmBackend {
         &self,
         record: &RunRecord,
     ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+        let ctx = self.resolve_for_existing_detailed(record)?;
+        Ok((ctx.adapter, ctx.target_kind, ctx.preempt_on))
+    }
+
+    fn resolve_for_existing_detailed(&self, record: &RunRecord) -> Result<ExistingRunContext> {
         let work_dir = std::env::current_dir()?;
 
         // Recover java, agent_jar, classpath, jvm_args, junit_mode from recorded command unless overridden.
@@ -367,15 +418,8 @@ impl CliBackend for JvmBackend {
             .iter()
             .find_map(|arg| arg.strip_prefix("-Drewind.gradleTask="));
         let task = self.extra.gradle_task.as_deref().or(recorded_task);
-        let overrides = if self.extra.jvm_args.is_empty() && self.extra.gradle_task.is_none() {
-            rec_jvm_args
-                .iter()
-                .filter(|a| {
-                    !a.starts_with("-Drewind.gradleTask=")
-                        && !a.starts_with("-Drewind.classpathOrigin=")
-                })
-                .cloned()
-                .collect()
+        let overrides = if self.extra.gradle_task.is_none() {
+            merge_recorded_and_cli_jvm_args(&rec_jvm_args, &self.extra.jvm_args)
         } else {
             self.extra.jvm_args.clone()
         };
@@ -395,9 +439,10 @@ impl CliBackend for JvmBackend {
         let ctx = agent::ProbeContext {
             task_required: self.extra.gradle_task.is_some(),
             java_home: requested_java.as_deref().and_then(agent::java_home_of),
+            gradle_args: self.extra.gradle_args.clone(),
             ..Default::default()
         };
-        let (_, mut classpath, meta) = agent::resolve_launch(
+        let (mut classpath_entries, mut classpath, meta) = agent::resolve_launch(
             cp,
             &agent_jar,
             &work_dir,
@@ -411,6 +456,9 @@ impl CliBackend for JvmBackend {
         {
             if let Some(cp) = rec_cp {
                 classpath = cp;
+                classpath_entries = std::env::split_paths(&classpath)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect();
                 used_recorded_cp = true;
             }
         }
@@ -429,6 +477,8 @@ impl CliBackend for JvmBackend {
                 .map(Ok)
                 .unwrap_or_else(find_java_executable)?
         };
+        let resolved_java_version =
+            agent::query_java_version(&java_exe).unwrap_or_else(|_| record.runtime_version.clone());
         let junit_mode =
             self.extra.junit || record.target_kind().map_or(rec_junit, |k| k == "junit");
         let mut jvm_args = meta.jvm_args;
@@ -461,6 +511,36 @@ impl CliBackend for JvmBackend {
             "method".to_string()
         };
 
+        let effective_vcpus = if record.virtual_cpus == 0 {
+            DEFAULT_VIRTUAL_CPUS
+        } else {
+            record.virtual_cpus
+        };
+        let effective_tz = if record.timezone.is_empty() {
+            DEFAULT_TIMEZONE
+        } else {
+            record.timezone.as_str()
+        };
+        let effective_locale = if record.locale.is_empty() {
+            DEFAULT_LOCALE
+        } else {
+            record.locale.as_str()
+        };
+        let recomputed_inputs_hash = hash_jvm_inputs_with_config(
+            &agent_jar,
+            &classpath_entries,
+            &resolved_java_version,
+            &record.target,
+            record.max_steps,
+            record.timeout_virtual_ns,
+            &jvm_args,
+            effective_vcpus,
+            effective_tz,
+            effective_locale,
+            &record.perturbations,
+        )
+        .ok();
+
         let adapter = JvmWorker {
             java_exe,
             agent_jar,
@@ -471,12 +551,39 @@ impl CliBackend for JvmBackend {
             work_dir,
         };
 
-        Ok((
-            Box::new(adapter),
+        Ok(ExistingRunContext {
+            adapter: Box::new(adapter),
             target_kind,
-            record.preempt_on().unwrap_or("line").to_string(),
-        ))
+            preempt_on: record.preempt_on().unwrap_or("line").to_string(),
+            inputs_hash: recomputed_inputs_hash,
+            runtime_version: Some(resolved_java_version),
+        })
     }
+}
+
+pub fn merge_recorded_and_cli_jvm_args(recorded: &[String], cli_extra: &[String]) -> Vec<String> {
+    let mut merged: Vec<String> = recorded
+        .iter()
+        .filter(|a| {
+            !a.starts_with("-Drewind.gradleTask=") && !a.starts_with("-Drewind.classpathOrigin=")
+        })
+        .cloned()
+        .collect();
+
+    for arg in cli_extra {
+        if let Some(eq) = arg.starts_with("-D").then(|| arg.find('=')).flatten() {
+            let key_prefix = &arg[..=eq];
+            merged.retain(|existing| !existing.starts_with(key_prefix));
+        } else if arg.starts_with("-Xmx") || arg.starts_with("-Xms") || arg.starts_with("-Xss") {
+            let prefix = &arg[..4];
+            merged.retain(|existing| !existing.starts_with(prefix));
+        } else if merged.contains(arg) {
+            merged.retain(|existing| existing != arg);
+        }
+        merged.push(arg.clone());
+    }
+
+    merged
 }
 
 struct RecordedJvmArgs {
@@ -1183,6 +1290,178 @@ mod tests {
         assert_eq!(
             cli.extra.jvm_args,
             vec!["-Dseed.authorZone=UTC", "-Xmx256m", "-XX:+UseSerialGC"]
+        );
+    }
+
+    #[test]
+    fn merge_recorded_and_cli_jvm_args_preserves_recorded_and_overrides_same_key() {
+        let recorded = vec![
+            "-Xmx512m".to_string(),
+            "-Dapp=old".to_string(),
+            "-ea".to_string(),
+            "-Drewind.gradleTask=:test".to_string(),
+        ];
+        let merged = merge_recorded_and_cli_jvm_args(
+            &recorded,
+            &["-Dapp=new".to_string(), "-Dextra=1".to_string()],
+        );
+        assert_eq!(
+            merged,
+            vec!["-Xmx512m", "-ea", "-Dapp=new", "-Dextra=1"]
+        );
+
+        let mem_replaced =
+            merge_recorded_and_cli_jvm_args(&merged, &["-Xmx2g".to_string()]);
+        assert_eq!(
+            mem_replaced,
+            vec!["-ea", "-Dapp=new", "-Dextra=1", "-Xmx2g"]
+        );
+    }
+
+    #[test]
+    fn resolve_for_existing_detailed_merges_cli_jvm_args_and_detects_classpath_drift() {
+        use crate::agent::tests::{write_executable_java_stub, write_fake_file, TestTempDir};
+
+        let root = TestTempDir::new("existing-detailed-drift");
+        let java_exe = root.path().join("bin/java");
+        write_executable_java_stub(&java_exe, "17.0.99");
+
+        let agent_jar = root.path().join("agent.jar");
+        write_fake_file(&agent_jar, b"PK\x03\x04agent");
+
+        let classes_dir = root.path().join("classes");
+        let class_file = classes_dir.join("Foo.class");
+        write_fake_file(&class_file, b"v1");
+
+        let mut record = dummy_run_record(&java_exe, &agent_jar);
+        record.command = vec![
+            java_exe.to_string_lossy().into_owned(),
+            format!("-javaagent:{}", agent_jar.display()),
+            "-Xmx512m".to_string(),
+            "-Drecorded=1".to_string(),
+            "-cp".to_string(),
+            classes_dir.to_string_lossy().into_owned(),
+            "dev.rewind.agent.RewindRunner".to_string(),
+        ];
+        record.inputs_hash = hash_jvm_inputs_with_config(
+            &agent_jar,
+            &[classes_dir.clone()],
+            "17.0.99",
+            &record.target,
+            record.max_steps,
+            record.timeout_virtual_ns,
+            &[
+                "-Drewind.classpathOrigin=recorded".to_string(),
+                "-Xmx512m".to_string(),
+                "-Drecorded=1".to_string(),
+            ],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &record.perturbations,
+        )
+        .unwrap();
+
+        let ctx_merged = JvmBackend {
+            extra: JvmCliExtra {
+                jvm_args: vec!["-Dcli=2".to_string()],
+                ..Default::default()
+            },
+        }
+        .resolve_for_existing_detailed(&record)
+        .unwrap();
+        let cmd = ctx_merged
+            .adapter
+            .build_command(&dummy_run_request(&record.target), root.path(), root.path())
+            .unwrap();
+        assert!(cmd.args.contains(&"-Xmx512m".to_string()), "{:?}", cmd.args);
+        assert!(
+            cmd.args.contains(&"-Drecorded=1".to_string()),
+            "{:?}",
+            cmd.args
+        );
+        assert!(cmd.args.contains(&"-Dcli=2".to_string()), "{:?}", cmd.args);
+
+        write_fake_file(&class_file, b"v2");
+        let ctx_drifted = JvmBackend {
+            extra: JvmCliExtra::default(),
+        }
+        .resolve_for_existing_detailed(&record)
+        .unwrap();
+        let new_hash = ctx_drifted
+            .inputs_hash
+            .as_deref()
+            .expect("recomputed inputs_hash must be Some");
+        assert_ne!(new_hash, record.inputs_hash);
+    }
+
+    #[test]
+    fn jvm_cli_extra_parses_gradle_arg_package_scope_and_hyphen_jvm_arg() {
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--gradle-arg=-Pfoo=1",
+            "--gradle-arg",
+            "-Pbar=2",
+            "--include-package",
+            "com.x",
+            "--include-package",
+            "com.y",
+            "--exclude-package",
+            "com.z",
+            "--jvm-arg",
+            "-Xmx1g",
+            "--",
+            "com.x.T#m",
+        ])
+        .unwrap();
+
+        assert_eq!(cli.extra.gradle_args, vec!["-Pfoo=1", "-Pbar=2"]);
+        assert_eq!(cli.extra.include_packages, vec!["com.x", "com.y"]);
+        assert_eq!(cli.extra.exclude_packages, vec!["com.z"]);
+        assert_eq!(cli.extra.jvm_args, vec!["-Xmx1g"]);
+        match cli.command {
+            CliCommand::Check(check_args) => {
+                assert_eq!(check_args.target, vec!["com.x.T#m"]);
+            }
+            other => panic!("expected Check command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn append_wave2b_jvm_args_forwards_and_merges_package_scope() {
+        let extra = JvmCliExtra {
+            include_packages: vec!["com.x".to_string(), "com.y".to_string()],
+            exclude_packages: vec!["com.z".to_string()],
+            ..Default::default()
+        };
+
+        let mut fresh = Vec::new();
+        append_wave2b_jvm_args(&mut fresh, &extra, None, Some(21));
+        assert_eq!(
+            fresh,
+            vec![
+                "-Drewind.include=com.x,com.y",
+                "-Drewind.exclude=com.z",
+            ]
+        );
+
+        let extra_with_dup = JvmCliExtra {
+            include_packages: vec!["com.a,com.x".to_string(), "com.y".to_string()],
+            exclude_packages: vec!["com.z".to_string()],
+            ..Default::default()
+        };
+        let mut existing = vec!["-Drewind.include=com.a".to_string()];
+        append_wave2b_jvm_args(&mut existing, &extra_with_dup, None, Some(21));
+        assert_eq!(
+            existing,
+            vec![
+                "-Drewind.include=com.a,com.x,com.y",
+                "-Drewind.exclude=com.z",
+            ]
         );
     }
 }

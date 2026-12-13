@@ -328,7 +328,8 @@ class TrackBAtomicsAgentTest {
                 return new MethodVisitor(Opcodes.ASM9) {
                     @Override
                     public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean itf) {
-                        if ("dev/rewind/rt/RewindHooks".equals(owner)) {
+                        if ("dev/rewind/rt/RewindHooks".equals(owner)
+                                || "dev/rewind/rt/RewindRandomHooks".equals(owner)) {
                             hookCalls.add(mName);
                         }
                     }
@@ -338,7 +339,8 @@ class TrackBAtomicsAgentTest {
                         for (Object a : args) {
                             if (a instanceof Handle) {
                                 Handle h = (Handle) a;
-                                if ("dev/rewind/rt/RewindHooks".equals(h.getOwner())) {
+                                if ("dev/rewind/rt/RewindHooks".equals(h.getOwner())
+                                        || "dev/rewind/rt/RewindRandomHooks".equals(h.getOwner())) {
                                     indyHooks.add(h.getName());
                                 }
                             }
@@ -349,12 +351,12 @@ class TrackBAtomicsAgentTest {
         }, 0);
 
         assertTrue(hookCalls.containsAll(List.of(
-                "methodInvoke", "uuidRandomUUID",
+                "methodInvoke", "randomUUID",
                 "secureRandomNextBytes", "secureRandomNextInt", "secureRandomNextLong",
                 "objectHashCode", "objectsHash", "arraysHashCode",
                 "threadLocalSet", "threadLocalRemove"
         )));
-        assertTrue(indyHooks.containsAll(List.of("uuidRandomUUID", "secureRandomNextInt")));
+        assertTrue(indyHooks.containsAll(List.of("randomUUID", "secureRandomNextInt")));
 
         Class<?> cls = defineTransformed(binName, transformed);
         SessionConfig cfg = new SessionConfig();

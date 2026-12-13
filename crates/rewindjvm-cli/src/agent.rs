@@ -330,6 +330,15 @@ fn finalize_classpath_entries(entries: Vec<PathBuf>, agent_jar: &Path) -> (Vec<P
 }
 
 pub fn resolve_classpath(cli_cp: Option<&str>, agent_jar: &Path, work_dir: &Path) -> (Vec<PathBuf>, String) {
+    resolve_classpath_for_target(cli_cp, agent_jar, work_dir, None)
+}
+
+fn resolve_classpath_for_target(
+    cli_cp: Option<&str>,
+    agent_jar: &Path,
+    work_dir: &Path,
+    target: Option<&str>,
+) -> (Vec<PathBuf>, String) {
     let raw_cp = cli_cp
         .map(str::to_string)
         .or_else(|| env::var("CLASSPATH").ok().filter(|s| !s.trim().is_empty()));
@@ -354,21 +363,31 @@ pub fn resolve_classpath(cli_cp: Option<&str>, agent_jar: &Path, work_dir: &Path
         {
             push_unique_existing(&mut entries, custom_dir);
         }
-        for default_rel in [
-            "build/classes/java/main",
-            "build/classes/kotlin/main",
-            "target/test-classes",
-            "target/classes",
-            ".",
-        ] {
+        for default_rel in ["build/classes/java/main", "build/classes/kotlin/main"] {
             push_unique_existing(&mut entries, work_dir.join(default_rel));
         }
         if work_dir.join("pom.xml").is_file() {
-            for mod_dir in discover_maven_module_dirs(work_dir) {
-                push_unique_existing(&mut entries, mod_dir.join("target/test-classes"));
-                push_unique_existing(&mut entries, mod_dir.join("target/classes"));
+            let selected = select_maven_modules_for_target(work_dir, target)
+                .ok()
+                .filter(|dirs| !dirs.is_empty());
+            if let Some(mod_dirs) = selected {
+                for mod_dir in mod_dirs {
+                    push_unique_existing(&mut entries, mod_dir.join("target/test-classes"));
+                    push_unique_existing(&mut entries, mod_dir.join("target/classes"));
+                }
+            } else {
+                push_unique_existing(&mut entries, work_dir.join("target/test-classes"));
+                push_unique_existing(&mut entries, work_dir.join("target/classes"));
+                for mod_dir in discover_maven_module_dirs(work_dir) {
+                    push_unique_existing(&mut entries, mod_dir.join("target/test-classes"));
+                    push_unique_existing(&mut entries, mod_dir.join("target/classes"));
+                }
             }
+        } else {
+            push_unique_existing(&mut entries, work_dir.join("target/test-classes"));
+            push_unique_existing(&mut entries, work_dir.join("target/classes"));
         }
+        push_unique_existing(&mut entries, work_dir.join("."));
         if entries.is_empty() {
             entries.push(work_dir.to_path_buf());
         }
@@ -378,97 +397,234 @@ pub fn resolve_classpath(cli_cp: Option<&str>, agent_jar: &Path, work_dir: &Path
 }
 
 fn discover_maven_module_dirs(root: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut mods: Vec<(String, PathBuf)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if p.is_dir() && p.join("pom.xml").is_file() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if !name.starts_with('.') && name != "target" {
-                    return Some((name, p));
-                }
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
             }
-            None
-        })
-        .collect();
-    mods.sort_by(|a, b| a.0.cmp(&b.0));
-    mods.into_iter().map(|(_, p)| p).collect()
-}
-
-fn probe_maven_classpath(root: &Path) -> Vec<PathBuf> {
-    if env::var("REWIND_SKIP_MAVEN_PROBE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
-        return Vec::new();
-    }
-    let mut dirs_to_probe = Vec::new();
-    if root.join("target/test-classes").is_dir() || root.join("target/classes").is_dir() {
-        dirs_to_probe.push(root.to_path_buf());
-    }
-    for sub in discover_maven_module_dirs(root) {
-        if sub.join("target/test-classes").is_dir() || sub.join("target/classes").is_dir() {
-            dirs_to_probe.push(sub);
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.')
+                || matches!(name_str.as_ref(), "target" | "build" | "node_modules")
+            {
+                continue;
+            }
+            let path = entry.path();
+            if path.join("pom.xml").is_file() {
+                out.push(path.clone());
+            }
+            walk(&path, out);
         }
     }
-    if dirs_to_probe.is_empty() {
-        return Vec::new();
+
+    let mut mods = Vec::new();
+    walk(root, &mut mods);
+    mods.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+    mods
+}
+
+fn select_maven_modules_for_target(root: &Path, target: Option<&str>) -> Result<Vec<PathBuf>> {
+    let mut candidates = Vec::new();
+    if root.join("pom.xml").is_file() {
+        candidates.push(root.to_path_buf());
     }
-    let mvn_bin = if root.join("mvnw").is_file() {
-        root.join("mvnw").to_string_lossy().into_owned()
-    } else {
-        "mvn".to_string()
-    };
+    for sub in discover_maven_module_dirs(root) {
+        if !candidates.contains(&sub) {
+            candidates.push(sub);
+        }
+    }
+    let compiled_dirs: Vec<PathBuf> = candidates
+        .iter()
+        .filter(|dir| {
+            dir.join("target/test-classes").is_dir() || dir.join("target/classes").is_dir()
+        })
+        .cloned()
+        .collect();
+
+    if let Some(class_name) = target.and_then(gradle_target_class) {
+        let rel_path = class_name.replace('.', "/");
+        let class_rel = format!("{rel_path}.class");
+        let owning_compiled: Vec<PathBuf> = compiled_dirs
+            .iter()
+            .filter(|dir| {
+                dir.join("target/test-classes").join(&class_rel).is_file()
+                    || dir.join("target/classes").join(&class_rel).is_file()
+            })
+            .cloned()
+            .collect();
+        if !owning_compiled.is_empty() {
+            return Ok(owning_compiled);
+        }
+
+        let source_candidates = [
+            format!("src/test/java/{rel_path}.java"),
+            format!("src/test/kotlin/{rel_path}.kt"),
+            format!("src/main/java/{rel_path}.java"),
+            format!("src/main/kotlin/{rel_path}.kt"),
+        ];
+        for cand in &candidates {
+            if source_candidates.iter().any(|rel| cand.join(rel).is_file()) {
+                bail!(
+                    "target class '{}' found in source under {} but not compiled; run `mvn test-compile` first",
+                    class_name,
+                    cand.display()
+                );
+            }
+        }
+    }
+
+    Ok(compiled_dirs)
+}
+
+fn maven_pom_chain_hash(root: &Path, module_dir: &Path) -> String {
+    let canon_root = fs_canon(root);
+    let canon_mod = fs_canon(module_dir);
+    let mut files_to_hash: Vec<(String, PathBuf)> = Vec::new();
+    let mut cur: Option<&Path> = Some(canon_mod.as_path());
+    while let Some(dir) = cur {
+        let pom = dir.join("pom.xml");
+        if pom.is_file() {
+            let label = dir
+                .strip_prefix(&canon_root)
+                .ok()
+                .map(|rel| {
+                    if rel.as_os_str().is_empty() {
+                        "pom.xml".to_string()
+                    } else {
+                        format!("{}/pom.xml", rel.to_string_lossy())
+                    }
+                })
+                .unwrap_or_else(|| pom.to_string_lossy().into_owned());
+            files_to_hash.push((label, pom));
+        }
+        if dir == canon_root || !dir.starts_with(&canon_root) {
+            break;
+        }
+        cur = dir.parent();
+    }
+    for mvn_cfg in [
+        ".mvn/maven.config",
+        ".mvn/jvm.config",
+        ".mvn/extensions.xml",
+    ] {
+        let p = canon_root.join(mvn_cfg);
+        if p.is_file() {
+            files_to_hash.push((mvn_cfg.to_string(), p));
+        }
+    }
+    files_to_hash.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut buf = Vec::new();
+    for (name, path) in files_to_hash {
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(0);
+        if let Ok(bytes) = fs::read(&path) {
+            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&bytes);
+        }
+        buf.push(0);
+    }
+    let digest = sha256_hex(&buf);
+    digest[..digest.len().min(16)].to_string()
+}
+
+fn probe_maven_classpath(root: &Path, target: Option<&str>, no_cache: bool) -> Result<Vec<PathBuf>> {
+    if env::var("REWIND_SKIP_MAVEN_PROBE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return Ok(Vec::new());
+    }
+    let dirs_to_probe = select_maven_modules_for_target(root, target)?;
+    if dirs_to_probe.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mvn_bin = env::var("REWIND_MVN_BIN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            if root.join("mvnw").is_file() {
+                root.join("mvnw").to_string_lossy().into_owned()
+            } else {
+                "mvn".to_string()
+            }
+        });
     let mut entries = Vec::new();
     for dir in &dirs_to_probe {
         push_unique_existing(&mut entries, dir.join("target/test-classes"));
         push_unique_existing(&mut entries, dir.join("target/classes"));
     }
     for dir in &dirs_to_probe {
-        let out_file = dir.join("target").join(".rewind-mvn-test.cp");
-        let pom_mtime = fs::metadata(dir.join("pom.xml"))
-            .and_then(|m| m.modified())
-            .ok();
-        let cache_fresh = out_file.is_file()
-            && match (
-                pom_mtime,
-                fs::metadata(&out_file).and_then(|m| m.modified()).ok(),
-            ) {
-                (Some(pm), Some(cm)) => cm >= pm,
-                _ => false,
-            };
+        let pom_hash = maven_pom_chain_hash(root, dir);
+        let out_file = dir
+            .join("target")
+            .join(format!(".rewind-mvn-test-{pom_hash}.cp"));
+        let cache_fresh = !no_cache && out_file.is_file();
+        let module_rel = dir
+            .strip_prefix(root)
+            .ok()
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .map(|rel| rel.to_string_lossy().into_owned());
+        let module_label = module_rel
+            .clone()
+            .unwrap_or_else(|| dir.display().to_string());
         if !cache_fresh {
             let mut cmd = Command::new(&mvn_bin);
             cmd.current_dir(root);
             cmd.args(["-q", "-o"]);
-            if dir != root {
-                if let Ok(rel) = dir.strip_prefix(root) {
-                    cmd.args(["-pl", &rel.to_string_lossy()]);
-                }
+            if let Some(ref rel) = module_rel {
+                cmd.args(["-pl", rel]);
             }
-            let status = cmd
-                .args([
-                    "-DincludeScope=test",
-                    &format!("-Dmdep.outputFile={}", out_file.display()),
-                    "dependency:build-classpath",
-                ])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-            if !status.is_ok_and(|s| s.success()) {
-                continue;
+            cmd.args([
+                "-DincludeScope=test",
+                &format!("-Dmdep.outputFile={}", out_file.display()),
+                "dependency:build-classpath",
+            ]);
+            match cmd.output() {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let detail = stderr
+                        .lines()
+                        .chain(stdout.lines())
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("exit status {}", output.status));
+                    bail!(
+                        "Maven offline classpath probe (`mvn -o`) failed for {}: {}. Run `mvn test-compile dependency:go-offline` or pass `--cp`.",
+                        module_label,
+                        detail
+                    );
+                }
+                Err(err) => {
+                    bail!(
+                        "Maven offline classpath probe (`mvn -o`) failed for {}: {}. Run `mvn test-compile dependency:go-offline` or pass `--cp`.",
+                        module_label,
+                        err
+                    );
+                }
             }
         }
-        if let Ok(raw) = fs::read_to_string(&out_file) {
-            for part in env::split_paths(raw.trim()) {
-                if !part.as_os_str().is_empty() {
-                    push_unique_existing(&mut entries, part);
-                }
+        let raw = fs::read_to_string(&out_file).with_context(|| {
+            format!(
+                "failed to read Maven classpath output {}",
+                out_file.display()
+            )
+        })?;
+        for part in env::split_paths(raw.trim()) {
+            if !part.as_os_str().is_empty() {
+                push_unique_existing(&mut entries, part);
             }
         }
     }
-    entries
+    Ok(entries)
 }
 
 /// Resolve the JVM classpath, prioritizing `gradle_task`'s subproject/source-set classes
@@ -482,7 +638,7 @@ pub fn resolve_classpath_with_gradle_task(
     let ctx = ProbeContext::default();
     match resolve_launch(cli_cp, agent_jar, work_dir, gradle_task, &[], None, &ctx) {
         Ok((entries, cp, _)) => (entries, cp),
-        Err(_) => heuristic_classpath(cli_cp, agent_jar, work_dir, gradle_task),
+        Err(_) => heuristic_classpath(cli_cp, agent_jar, work_dir, gradle_task, None),
     }
 }
 
@@ -496,6 +652,8 @@ pub struct ProbeContext {
     pub java_home: Option<PathBuf>,
     /// Ignore the cached probe result (`rewind check --no-cache`).
     pub no_cache: bool,
+    /// Extra Gradle CLI arguments forwarded to the Gradle classpath probe (`--gradle-arg`).
+    pub gradle_args: Vec<String>,
 }
 
 /// `JAVA_HOME` for a `<home>/bin/java` executable.
@@ -529,7 +687,10 @@ pub(crate) fn resolve_launch(
         .any(|f| root.join(f).is_file());
     if task.is_some() || (!explicit_cp && is_gradle) {
         let info = resolve_gradle_test_task(root, task);
-        let props = extract_forwarded_gradle_properties(args);
+        let mut probe_prop_args = Vec::with_capacity(args.len() + ctx.gradle_args.len());
+        probe_prop_args.extend(args.iter().cloned());
+        probe_prop_args.extend(ctx.gradle_args.iter().cloned());
+        let props = extract_forwarded_gradle_properties(&probe_prop_args);
         let env = GradleProbeEnv {
             java_home: ctx.java_home.clone(),
             no_cache: ctx.no_cache,
@@ -560,10 +721,19 @@ pub(crate) fn resolve_launch(
             }
         }
     } else if !explicit_cp && root.join("pom.xml").is_file() {
-        let mvn_cp = probe_maven_classpath(root);
-        if !mvn_cp.is_empty() {
-            meta.classpath = mvn_cp;
-            probed_origin = Some("maven-probe");
+        match probe_maven_classpath(root, target, ctx.no_cache) {
+            Ok(mvn_cp) if !mvn_cp.is_empty() => {
+                meta.classpath = mvn_cp;
+                probed_origin = Some("maven-probe");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if msg.contains("not compiled; run `mvn test-compile`") {
+                    return Err(err);
+                }
+                eprintln!("warning: {msg}; falling back to heuristic classpath");
+            }
         }
     }
     let origin = match probed_origin {
@@ -572,7 +742,7 @@ pub(crate) fn resolve_launch(
         _ => "heuristic",
     };
     let (entries, cp) = if meta.classpath.is_empty() || cli_cp.is_some() {
-        heuristic_classpath(cli_cp, agent_jar, root, task)
+        heuristic_classpath(cli_cp, agent_jar, root, task, target)
     } else {
         let mut entries = meta.classpath.clone();
         for dir in &meta.test_classes_dirs {
@@ -641,13 +811,14 @@ fn heuristic_classpath(
     agent_jar: &Path,
     work_dir: &Path,
     gradle_task: Option<&str>,
+    target: Option<&str>,
 ) -> (Vec<PathBuf>, String) {
     let raw_cp = cli_cp
         .map(str::to_string)
         .or_else(|| env::var("CLASSPATH").ok().filter(|s| !s.trim().is_empty()));
     let trimmed_task = gradle_task.map(str::trim).filter(|s| !s.is_empty());
     if raw_cp.is_some() || trimmed_task.is_none() {
-        return resolve_classpath(cli_cp, agent_jar, work_dir);
+        return resolve_classpath_for_target(cli_cp, agent_jar, work_dir, target);
     }
 
     let task_info = rewind_core::gradle::resolve_gradle_test_task(work_dir, trimmed_task);
@@ -667,7 +838,7 @@ fn heuristic_classpath(
             }
         }
     }
-    let (default_entries, _) = resolve_classpath(None, agent_jar, work_dir);
+    let (default_entries, _) = resolve_classpath_for_target(None, agent_jar, work_dir, target);
     for p in default_entries {
         if !entries.contains(&p) {
             entries.push(p);
@@ -1529,5 +1700,308 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
             Some(Path::new("/jdk/Contents/Home"))
         );
         assert_eq!(java_home_of(Path::new("/usr/local/java")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn maven_probe_selects_owning_module_for_target_with_duplicate_class() {
+        use std::os::unix::fs::PermissionsExt;
+        let env_guard = EnvVarGuard::acquire(&[
+            "CLASSPATH",
+            "REWIND_SKIP_MAVEN_PROBE",
+            "REWIND_MVN_BIN",
+        ]);
+        env_guard.remove("CLASSPATH");
+        env_guard.remove("REWIND_SKIP_MAVEN_PROBE");
+        env_guard.remove("REWIND_MVN_BIN");
+
+        let dir = TestTempDir::new("mvn-multi-target");
+        let root = fs_canon(dir.path());
+        write_fake_file(&root.join("pom.xml"), b"<project/>");
+        write_fake_file(&root.join("services/mod-a/pom.xml"), b"<project/>");
+        write_fake_file(&root.join("services/mod-b/pom.xml"), b"<project/>");
+
+        write_fake_file(
+            &root.join("services/mod-a/target/test-classes/com/acme/AlphaTest.class"),
+            b"alpha",
+        );
+        write_fake_file(
+            &root.join("services/mod-a/target/classes/com/acme/SharedHelper.class"),
+            b"helper-a",
+        );
+        write_fake_file(
+            &root.join("services/mod-b/target/test-classes/com/acme/BetaTest.class"),
+            b"beta",
+        );
+        write_fake_file(
+            &root.join("services/mod-b/target/classes/com/acme/SharedHelper.class"),
+            b"helper-b",
+        );
+
+        let dep_a = root.join("deps/dep-a.jar");
+        let dep_b = root.join("deps/dep-b.jar");
+        write_fake_file(&dep_a, b"PK\x03\x04a");
+        write_fake_file(&dep_b, b"PK\x03\x04b");
+
+        let mvnw = root.join("mvnw");
+        fs::write(
+            &mvnw,
+            format!(
+                "#!/bin/sh\n\
+                 pl=''\n\
+                 out=''\n\
+                 while [ \"$#\" -gt 0 ]; do\n\
+                   case \"$1\" in\n\
+                     -pl) pl=\"$2\"; shift 2 ;;\n\
+                     -Dmdep.outputFile=*) out=\"${{1#-Dmdep.outputFile=}}\"; shift ;;\n\
+                     *) shift ;;\n\
+                   esac\n\
+                 done\n\
+                 case \"$pl\" in\n\
+                   services/mod-a) printf '%s\\n' '{}' > \"$out\" ;;\n\
+                   services/mod-b) printf '%s\\n' '{}' > \"$out\" ;;\n\
+                   *) exit 2 ;;\n\
+                 esac\n",
+                dep_a.display(),
+                dep_b.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mvnw, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (entries, _, meta) = resolve_launch(
+            None,
+            Path::new("/agent.jar"),
+            &root,
+            None,
+            &[],
+            Some("com.acme.AlphaTest#testOne"),
+            &ProbeContext::default(),
+        )
+        .unwrap();
+
+        assert!(meta
+            .jvm_args
+            .contains(&"-Drewind.classpathOrigin=maven-probe".to_string()));
+        assert!(entries.contains(&root.join("services/mod-a/target/test-classes")));
+        assert!(entries.contains(&root.join("services/mod-a/target/classes")));
+        assert!(entries.contains(&dep_a));
+        assert!(!entries.contains(&root.join("services/mod-b/target/test-classes")));
+        assert!(!entries.contains(&root.join("services/mod-b/target/classes")));
+        assert!(!entries.contains(&dep_b));
+
+        let (heur_entries, _) = heuristic_classpath(
+            None,
+            Path::new("/agent.jar"),
+            &root,
+            None,
+            Some("com.acme.AlphaTest#testOne"),
+        );
+        assert!(heur_entries.contains(&root.join("services/mod-a/target/test-classes")));
+        assert!(!heur_entries.contains(&root.join("services/mod-b/target/test-classes")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn maven_probe_cache_invalidates_when_parent_pom_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let env_guard = EnvVarGuard::acquire(&[
+            "CLASSPATH",
+            "REWIND_SKIP_MAVEN_PROBE",
+            "REWIND_MVN_BIN",
+        ]);
+        env_guard.remove("CLASSPATH");
+        env_guard.remove("REWIND_SKIP_MAVEN_PROBE");
+        env_guard.remove("REWIND_MVN_BIN");
+
+        let dir = TestTempDir::new("mvn-pom-cache");
+        let root = fs_canon(dir.path());
+        let parent_pom = root.join("pom.xml");
+        let child_dir = root.join("child");
+        write_fake_file(&parent_pom, b"<project><version>1</version></project>");
+        write_fake_file(&child_dir.join("pom.xml"), b"<project><artifactId>child</artifactId></project>");
+        write_fake_file(
+            &child_dir.join("target/test-classes/com/acme/ChildTest.class"),
+            b"child",
+        );
+        let dep = root.join("dep.jar");
+        write_fake_file(&dep, b"PK\x03\x04dep");
+
+        let mvnw = root.join("mvnw");
+        fs::write(
+            &mvnw,
+            format!(
+                "#!/bin/sh\n\
+                 echo invoked >> count\n\
+                 out=''\n\
+                 for arg in \"$@\"; do\n\
+                   case \"$arg\" in\n\
+                     -Dmdep.outputFile=*) out=\"${{arg#-Dmdep.outputFile=}}\" ;;\n\
+                   esac\n\
+                 done\n\
+                 printf '%s\\n' '{}' > \"$out\"\n",
+                dep.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mvnw, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let h1 = maven_pom_chain_hash(&root, &child_dir);
+        probe_maven_classpath(&root, Some("com.acme.ChildTest#m"), false).unwrap();
+        probe_maven_classpath(&root, Some("com.acme.ChildTest#m"), false).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("count"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        write_fake_file(&parent_pom, b"<project><version>2</version></project>");
+        let h2 = maven_pom_chain_hash(&root, &child_dir);
+        assert_ne!(h1, h2);
+        probe_maven_classpath(&root, Some("com.acme.ChildTest#m"), false).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("count"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn maven_probe_surfaces_offline_failure_and_falls_back_in_resolve_launch() {
+        use std::os::unix::fs::PermissionsExt;
+        let env_guard = EnvVarGuard::acquire(&[
+            "CLASSPATH",
+            "REWIND_SKIP_MAVEN_PROBE",
+            "REWIND_MVN_BIN",
+        ]);
+        env_guard.remove("CLASSPATH");
+        env_guard.remove("REWIND_SKIP_MAVEN_PROBE");
+        env_guard.remove("REWIND_MVN_BIN");
+
+        let dir = TestTempDir::new("mvn-offline-fail");
+        let root = fs_canon(dir.path());
+        write_fake_file(&root.join("pom.xml"), b"<project/>");
+        write_fake_file(
+            &root.join("target/test-classes/com/acme/OfflineTest.class"),
+            b"cls",
+        );
+
+        let mvnw = root.join("mvnw");
+        fs::write(
+            &mvnw,
+            "#!/bin/sh\n\
+             echo '[ERROR] Cannot access central in offline mode' >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mvnw, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = probe_maven_classpath(&root, Some("com.acme.OfflineTest#m"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mvn -o"), "{err}");
+        assert!(err.contains("Cannot access central in offline mode"), "{err}");
+
+        let (entries, _, meta) = resolve_launch(
+            None,
+            Path::new("/agent.jar"),
+            &root,
+            None,
+            &[],
+            Some("com.acme.OfflineTest#m"),
+            &ProbeContext::default(),
+        )
+        .unwrap();
+        assert!(meta
+            .jvm_args
+            .contains(&"-Drewind.classpathOrigin=heuristic".to_string()));
+        assert!(entries.contains(&root.join("target/test-classes")));
+    }
+
+    #[test]
+    fn maven_probe_errors_when_target_source_is_uncompiled() {
+        let env_guard = EnvVarGuard::acquire(&[
+            "CLASSPATH",
+            "REWIND_SKIP_MAVEN_PROBE",
+            "REWIND_MVN_BIN",
+        ]);
+        env_guard.remove("CLASSPATH");
+        env_guard.remove("REWIND_SKIP_MAVEN_PROBE");
+        env_guard.remove("REWIND_MVN_BIN");
+
+        let dir = TestTempDir::new("mvn-uncompiled");
+        let root = fs_canon(dir.path());
+        write_fake_file(&root.join("pom.xml"), b"<project/>");
+        write_fake_file(&root.join("mod-a/pom.xml"), b"<project/>");
+        write_fake_file(
+            &root.join("mod-a/src/test/java/com/acme/UncompiledTest.java"),
+            b"class UncompiledTest {}",
+        );
+
+        let err = resolve_launch(
+            None,
+            Path::new("/agent.jar"),
+            &root,
+            None,
+            &[],
+            Some("com.acme.UncompiledTest#testRun"),
+            &ProbeContext::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("mvn test-compile"), "{err}");
+        assert!(err.contains("com.acme.UncompiledTest"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gradle_args_in_probe_context_forward_properties_without_leaking_to_worker_jvm_args() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env_guard = EnvVarGuard::acquire(&["JAVA_HOME"]);
+        let dir = TestTempDir::new("probe-gradle-args");
+        let root = fs_canon(dir.path());
+        let wrapper = root.join("gradlew");
+        let lib_jar = root.join("lib.jar");
+        write_fake_file(&lib_jar, b"PK\x03\x04lib");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" > args.seen\n\
+                 echo 'REWIND_TEST_TASK_PATH=:test'\n\
+                 echo 'REWIND_TEST_CLASSES_DIRS={r}/classes'\n\
+                 echo 'REWIND_TEST_CLASSPATH={r}/classes:{r}/lib.jar'\n",
+                r = root.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ctx = ProbeContext {
+            gradle_args: vec!["-Pfoo=bar".to_string(), "--offline".to_string()],
+            ..Default::default()
+        };
+        let worker_args = vec!["-Xmx256m".to_string()];
+        let (_, _, meta) = resolve_launch(
+            None,
+            Path::new("/agent.jar"),
+            &root,
+            None,
+            &worker_args,
+            Some("p.T#m"),
+            &ctx,
+        )
+        .unwrap();
+
+        let seen = fs::read_to_string(root.join("args.seen")).unwrap();
+        assert!(seen.contains("-Pfoo=bar"), "{seen}");
+        assert!(meta.jvm_args.contains(&"-Xmx256m".to_string()));
+        assert!(!meta.jvm_args.iter().any(|a| a.contains("foo=bar")), "{:?}", meta.jvm_args);
+        assert!(!meta.jvm_args.contains(&"--offline".to_string()), "{:?}", meta.jvm_args);
     }
 }

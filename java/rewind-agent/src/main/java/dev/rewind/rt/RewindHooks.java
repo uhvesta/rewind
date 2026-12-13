@@ -64,28 +64,45 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.AbstractCollection;
 import java.util.AbstractSet;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.ConcurrentModificationException;
 import java.util.Date;
+import java.util.DoubleSummaryStatistics;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.IntSummaryStatistics;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
+import java.util.LongSummaryStatistics;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalDouble;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
+import java.util.PriorityQueue;
 import java.util.Properties;
 import java.util.Random;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.Spliterator;
 import java.util.TimeZone;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -112,16 +129,28 @@ import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.BinaryOperator;
 import java.util.function.Consumer;
+import java.util.function.DoubleBinaryOperator;
 import java.util.function.DoubleConsumer;
+import java.util.function.IntBinaryOperator;
 import java.util.function.IntConsumer;
+import java.util.function.IntFunction;
+import java.util.function.LongBinaryOperator;
 import java.util.function.LongConsumer;
+import java.util.function.ObjDoubleConsumer;
+import java.util.function.ObjIntConsumer;
+import java.util.function.ObjLongConsumer;
 import java.util.function.Supplier;
+import java.util.stream.BaseStream;
+import java.util.stream.Collector;
 import java.util.stream.Collectors;
 import java.util.stream.DoubleStream;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 
 /**
  * Static hook methods called by ASM-instrumented user/test bytecode.
@@ -243,6 +272,15 @@ public final class RewindHooks {
             expungeStaleSelectorsLocked();
             AtomicBoolean flag = SELECTOR_WAKEUPS.get(new WeakIdentityKey(sel, null));
             return flag != null && flag.getAndSet(false);
+        }
+    }
+
+    static boolean hasSelectorWakeup(Selector sel) {
+        if (sel == null) return false;
+        synchronized (SELECTOR_LOCK) {
+            expungeStaleSelectorsLocked();
+            AtomicBoolean flag = SELECTOR_WAKEUPS.get(new WeakIdentityKey(sel, null));
+            return flag != null && flag.get();
         }
     }
 
@@ -1773,7 +1811,7 @@ public final class RewindHooks {
         if (!RewindScheduler.isActive()) return System.nanoTime();
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return System.nanoTime();
-        long val = sched.nanoTime();
+        long val = sched.nanoTime(true);
         sched.recordClockReadForFragileAndManifest("System.nanoTime", val, true, false);
         return val;
     }
@@ -3373,11 +3411,7 @@ public final class RewindHooks {
             String sourceFile,
             int line) throws java.io.IOException {
         SocketAddress target = prepareSocketConnect(null, endpoint, sourceFile, line);
-        boolean connected = channel.connect(target);
-        if (connected) {
-            RewindIoReactor.onChannelConnected(channel);
-        }
-        return connected;
+        return RewindIoReactor.connectChannel(channel, target, fileLoc(sourceFile, line));
     }
 
     public static java.nio.channels.SocketChannel serverSocketChannelAccept(
@@ -3396,7 +3430,7 @@ public final class RewindHooks {
                 sched.onNetworkIo("socket.accept", fileLoc(sourceFile, line), detail);
             }
         }
-        return channel.accept();
+        return RewindIoReactor.acceptChannel(channel, fileLoc(sourceFile, line));
     }
 
     public static java.net.Socket serverSocketAccept(
@@ -3628,6 +3662,7 @@ public final class RewindHooks {
             if (phys > 0) {
                 onServerSocketClosed(phys);
             }
+            RewindIoReactor.onChannelClosed(ch);
         }
     }
 
@@ -3749,6 +3784,7 @@ public final class RewindHooks {
             }
         }
         recordPortBind(channel, local, sourceFile, line);
+        RewindIoReactor.onChannelListening(bound);
         return bound;
     }
 
@@ -3845,28 +3881,92 @@ public final class RewindHooks {
 
     public static int socketChannelRead(SocketChannel channel, ByteBuffer dst, String sourceFile, int line)
             throws IOException {
-        if (dst == null || !RewindScheduler.isActive()) {
+        if (!RewindScheduler.isActive()) {
             return channel.read(dst);
         }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched == null || !sched.isTcpPartialReadEnabled()) {
-            return channel.read(dst);
+        return RewindIoReactor.readChannel(channel, dst, fileLoc(sourceFile, line));
+    }
+
+    public static long socketChannelRead(SocketChannel channel, ByteBuffer[] dsts, String sourceFile, int line)
+            throws IOException {
+        if (dsts == null) {
+            return channel.read(dsts);
         }
-        int rem = dst.remaining();
-        if (rem <= 1) {
-            return channel.read(dst);
+        return socketChannelRead(channel, dsts, 0, dsts.length, sourceFile, line);
+    }
+
+    public static long socketChannelRead(
+            SocketChannel channel, ByteBuffer[] dsts, int offset, int length, String sourceFile, int line)
+            throws IOException {
+        if (!RewindScheduler.isActive()) {
+            return channel.read(dsts, offset, length);
         }
-        int cap = sched.choosePartialReadCap(rem, fileLoc(sourceFile, line));
-        if (cap >= rem) {
-            return channel.read(dst);
+        return RewindIoReactor.readChannel(channel, dsts, offset, length, fileLoc(sourceFile, line));
+    }
+
+    public static int socketChannelWrite(SocketChannel channel, ByteBuffer src) throws IOException {
+        return socketChannelWrite(channel, src, "", 0);
+    }
+
+    public static int socketChannelWrite(SocketChannel channel, ByteBuffer src, String sourceFile, int line)
+            throws IOException {
+        if (!RewindScheduler.isActive()) {
+            return channel.write(src);
         }
-        int oldLimit = dst.limit();
-        dst.limit(dst.position() + cap);
+        return RewindIoReactor.writeChannel(channel, src, fileLoc(sourceFile, line));
+    }
+
+    public static long socketChannelWrite(SocketChannel channel, ByteBuffer[] srcs, String sourceFile, int line)
+            throws IOException {
+        if (srcs == null) {
+            return channel.write(srcs);
+        }
+        return socketChannelWrite(channel, srcs, 0, srcs.length, sourceFile, line);
+    }
+
+    public static long socketChannelWrite(
+            SocketChannel channel, ByteBuffer[] srcs, int offset, int length, String sourceFile, int line)
+            throws IOException {
+        if (!RewindScheduler.isActive()) {
+            return channel.write(srcs, offset, length);
+        }
+        return RewindIoReactor.writeChannel(channel, srcs, offset, length, fileLoc(sourceFile, line));
+    }
+
+    public static boolean socketChannelFinishConnect(SocketChannel channel, String sourceFile, int line)
+            throws IOException {
+        if (!RewindScheduler.isActive()) {
+            return channel.finishConnect();
+        }
+        return RewindIoReactor.finishConnectChannel(channel, fileLoc(sourceFile, line));
+    }
+
+    public static SocketChannel socketChannelOpen(SocketAddress remote, String sourceFile, int line)
+            throws IOException {
+        SocketChannel ch = SocketChannel.open();
         try {
-            return channel.read(dst);
-        } finally {
-            dst.limit(oldLimit);
+            socketChannelConnect(ch, remote, sourceFile, line);
+            return ch;
+        } catch (IOException | RuntimeException | Error t) {
+            try {
+                ch.close();
+            } catch (Throwable suppressed) {
+                t.addSuppressed(suppressed);
+            }
+            throw t;
         }
+    }
+
+    public static SocketChannel socketChannelShutdownOutput(SocketChannel channel) throws IOException {
+        SocketChannel res = channel.shutdownOutput();
+        RewindIoReactor.onChannelShutdownOutput(channel);
+        return res;
+    }
+
+    public static SocketChannel socketChannelShutdownInput(SocketChannel channel) throws IOException {
+        SocketChannel res = channel.shutdownInput();
+        RewindIoReactor.onChannelShutdownInput(channel);
+        return res;
     }
 
     public static DatagramChannel datagramChannelConnect(
@@ -3923,7 +4023,11 @@ public final class RewindHooks {
         if (sel != null) {
             markSelectorWokenUp(sel);
         }
-        return sel.wakeup();
+        Selector res = sel.wakeup();
+        if (sel != null && RewindScheduler.isActive()) {
+            RewindIoReactor.onSelectorWakeup(RewindScheduler.current(), sel);
+        }
+        return res;
     }
 
     public static int selectorSelect(Selector sel, String sourceFile, int line) throws java.io.IOException {
@@ -3935,7 +4039,7 @@ public final class RewindHooks {
         }
         if (RewindScheduler.isActive()) {
             RewindScheduler sched = RewindScheduler.current();
-            if (sched != null && sched.liveThreadCount > 1) {
+            if (sched != null) {
                 return sched.cooperativeSelect(sel, null, 0L, fileLoc(sourceFile, line));
             }
         }
@@ -3951,7 +4055,7 @@ public final class RewindHooks {
         }
         if (RewindScheduler.isActive()) {
             RewindScheduler sched = RewindScheduler.current();
-            if (sched != null && sched.liveThreadCount > 1) {
+            if (sched != null) {
                 return sched.cooperativeSelect(sel, null, timeout, fileLoc(sourceFile, line));
             }
         }
@@ -3968,7 +4072,7 @@ public final class RewindHooks {
         }
         if (RewindScheduler.isActive()) {
             RewindScheduler sched = RewindScheduler.current();
-            if (sched != null && sched.liveThreadCount > 1) {
+            if (sched != null) {
                 return sched.cooperativeSelect(sel, action, 0L, fileLoc(sourceFile, line));
             }
         }
@@ -3986,7 +4090,7 @@ public final class RewindHooks {
         }
         if (RewindScheduler.isActive()) {
             RewindScheduler sched = RewindScheduler.current();
-            if (sched != null && sched.liveThreadCount > 1) {
+            if (sched != null) {
                 return sched.cooperativeSelect(sel, action, timeout, fileLoc(sourceFile, line));
             }
         }
@@ -4000,6 +4104,7 @@ public final class RewindHooks {
                 sched.onNetworkIo("selector.selectNow", fileLoc(sourceFile, line), "");
             }
         }
+        consumeSelectorWakeup(sel);
         return sel.selectNow();
     }
 
@@ -4011,6 +4116,7 @@ public final class RewindHooks {
                 sched.onNetworkIo("selector.selectNow", fileLoc(sourceFile, line), "");
             }
         }
+        consumeSelectorWakeup(sel);
         return RewindCompat.selectorSelectNow(sel, action);
     }
 
@@ -5011,9 +5117,85 @@ public final class RewindHooks {
         }
     }
 
-    // ---- Map check-then-act hooks ----
+    // ---- Map check-then-act & non-thread-safe container hooks ----
+
+    private static final ClassValue<Boolean> USES_DEFAULT_OBJECT_HASHCODE = new ClassValue<Boolean>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            if (type.isPrimitive() || type.isArray()) {
+                return Boolean.TRUE;
+            }
+            try {
+                return type.getMethod("hashCode").getDeclaringClass() == Object.class;
+            } catch (NoSuchMethodException e) {
+                return Boolean.TRUE;
+            }
+        }
+    };
+
+    private static boolean usesDefaultObjectHashCode(Class<?> cls) {
+        return cls != null && USES_DEFAULT_OBJECT_HASHCODE.get(cls).booleanValue();
+    }
+
+    private static int peekIdentityHashCode(Object obj) {
+        if (obj == null || !RewindScheduler.isActive()) {
+            return 0;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null ? sched.peekIdentityHashCode(obj) : 0;
+    }
+
+    private static String padUnsignedHex(int v) {
+        char[] chars = new char[8];
+        for (int i = 7; i >= 0; i--) {
+            int nibble = v & 0xF;
+            chars[i] = (char) (nibble < 10 ? ('0' + nibble) : ('a' + nibble - 10));
+            v >>>= 4;
+        }
+        return new String(chars);
+    }
+
+    private static boolean isNonThreadSafeMap(Object obj) {
+        if (obj == null) {
+            return false;
+        }
+        Class<?> cls = obj.getClass();
+        return cls == HashMap.class
+                || cls == LinkedHashMap.class
+                || cls == TreeMap.class
+                || cls == IdentityHashMap.class
+                || cls == WeakHashMap.class;
+    }
+
+    private static boolean isNonThreadSafeContainer(Object obj) {
+        if (isNonThreadSafeMap(obj)) {
+            return true;
+        }
+        if (obj == null) {
+            return false;
+        }
+        Class<?> cls = obj.getClass();
+        return cls == ArrayList.class
+                || cls == LinkedList.class
+                || cls == HashSet.class
+                || cls == LinkedHashSet.class
+                || cls == TreeSet.class
+                || cls == ArrayDeque.class
+                || cls == PriorityQueue.class
+                || cls == StringBuilder.class;
+    }
 
     static void recordMapCta(Map<?, ?> map, Object key, boolean isWrite, String sourceFile, int line) {
+        if (map != null && isWrite && key != null && RewindScheduler.isActive()
+                && (map instanceof IdentityHashMap || usesDefaultObjectHashCode(key.getClass()))) {
+            identityHashCode(key);
+        }
+        if (map != null && RewindScheduler.isActive() && isNonThreadSafeMap(map)) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNonThreadSafeCollectionAccess(map, isWrite, fileLoc(sourceFile, line));
+            }
+        }
         if (map != null && RewindScheduler.isDetectCheckThenActEnabled()) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
@@ -5031,24 +5213,184 @@ public final class RewindHooks {
     }
 
     public static <K, V> V mapPut(Map<K, V> map, K key, V value, String sourceFile, int line) {
+        if (isNonThreadSafeMap(map) && RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                boolean entered = sched.beginUnsafeCollectionMutation(map, "put", fileLoc(sourceFile, line));
+                try {
+                    return RewindCollectionHooks.mapPut(map, key, value, sourceFile, line);
+                } finally {
+                    if (entered) {
+                        sched.endUnsafeCollectionMutation(map);
+                    }
+                }
+            }
+        }
         return RewindCollectionHooks.mapPut(map, key, value, sourceFile, line);
     }
 
     public static Object mapRemove(Map<?, ?> map, Object key, String sourceFile, int line) {
+        if (isNonThreadSafeMap(map) && RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                boolean entered = sched.beginUnsafeCollectionMutation(map, "remove", fileLoc(sourceFile, line));
+                try {
+                    return RewindCollectionHooks.mapRemove(map, key, sourceFile, line);
+                } finally {
+                    if (entered) {
+                        sched.endUnsafeCollectionMutation(map);
+                    }
+                }
+            }
+        }
         return RewindCollectionHooks.mapRemove(map, key, sourceFile, line);
     }
 
     public static boolean mapRemove(Map<?, ?> map, Object key, Object value, String sourceFile, int line) {
+        if (isNonThreadSafeMap(map) && RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                boolean entered = sched.beginUnsafeCollectionMutation(map, "remove", fileLoc(sourceFile, line));
+                try {
+                    return RewindCollectionHooks.mapRemove(map, key, value, sourceFile, line);
+                } finally {
+                    if (entered) {
+                        sched.endUnsafeCollectionMutation(map);
+                    }
+                }
+            }
+        }
         return RewindCollectionHooks.mapRemove(map, key, value, sourceFile, line);
     }
 
     public static <K, V> V mapReplace(Map<K, V> map, K key, V value, String sourceFile, int line) {
+        if (isNonThreadSafeMap(map) && RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                boolean entered = sched.beginUnsafeCollectionMutation(map, "replace", fileLoc(sourceFile, line));
+                try {
+                    return RewindCollectionHooks.mapReplace(map, key, value, sourceFile, line);
+                } finally {
+                    if (entered) {
+                        sched.endUnsafeCollectionMutation(map);
+                    }
+                }
+            }
+        }
         return RewindCollectionHooks.mapReplace(map, key, value, sourceFile, line);
     }
 
     public static <K, V> boolean mapReplace(
             Map<K, V> map, K key, V oldValue, V newValue, String sourceFile, int line) {
+        if (isNonThreadSafeMap(map) && RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                boolean entered = sched.beginUnsafeCollectionMutation(map, "replace", fileLoc(sourceFile, line));
+                try {
+                    return RewindCollectionHooks.mapReplace(map, key, oldValue, newValue, sourceFile, line);
+                } finally {
+                    if (entered) {
+                        sched.endUnsafeCollectionMutation(map);
+                    }
+                }
+            }
+        }
         return RewindCollectionHooks.mapReplace(map, key, oldValue, newValue, sourceFile, line);
+    }
+
+    public static <E> boolean unsafeCollectionAdd(
+            Collection<E> col, E element, String sourceFile, int line) {
+        if (isNonThreadSafeContainer(col) && RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                boolean entered = sched.beginUnsafeCollectionMutation(col, "add", fileLoc(sourceFile, line));
+                try {
+                    return col.add(element);
+                } finally {
+                    if (entered) {
+                        sched.endUnsafeCollectionMutation(col);
+                    }
+                }
+            }
+        }
+        return col.add(element);
+    }
+
+    public static <K, V> V unsafeMapMerge(
+            Map<K, V> map,
+            K key,
+            V value,
+            BiFunction<? super V, ? super V, ? extends V> remappingFunction,
+            String sourceFile,
+            int line) {
+        if (isNonThreadSafeContainer(map) && RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                boolean entered = sched.beginUnsafeCollectionMutation(map, "merge", fileLoc(sourceFile, line));
+                try {
+                    return map.merge(key, value, remappingFunction);
+                } finally {
+                    if (entered) {
+                        sched.endUnsafeCollectionMutation(map);
+                    }
+                }
+            }
+        }
+        return map.merge(key, value, remappingFunction);
+    }
+
+    public static StringBuilder unsafeStringBuilderAppend(
+            StringBuilder sb, CharSequence s, String sourceFile, int line) {
+        if (isNonThreadSafeContainer(sb) && RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                boolean entered = sched.beginUnsafeCollectionMutation(sb, "append", fileLoc(sourceFile, line));
+                try {
+                    return sb.append(s);
+                } finally {
+                    if (entered) {
+                        sched.endUnsafeCollectionMutation(sb);
+                    }
+                }
+            }
+        }
+        return sb.append(s);
+    }
+
+    public static StringBuilder unsafeStringBuilderAppend(
+            StringBuilder sb, char c, String sourceFile, int line) {
+        if (isNonThreadSafeContainer(sb) && RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                boolean entered = sched.beginUnsafeCollectionMutation(sb, "append", fileLoc(sourceFile, line));
+                try {
+                    return sb.append(c);
+                } finally {
+                    if (entered) {
+                        sched.endUnsafeCollectionMutation(sb);
+                    }
+                }
+            }
+        }
+        return sb.append(c);
+    }
+
+    public static StringBuilder unsafeStringBuilderAppend(
+            StringBuilder sb, Object obj, String sourceFile, int line) {
+        if (isNonThreadSafeContainer(sb) && RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                boolean entered = sched.beginUnsafeCollectionMutation(sb, "append", fileLoc(sourceFile, line));
+                try {
+                    return sb.append(obj);
+                } finally {
+                    if (entered) {
+                        sched.endUnsafeCollectionMutation(sb);
+                    }
+                }
+            }
+        }
+        return sb.append(obj);
     }
 
     // ---- Collection shuffle hooks ----
@@ -5100,7 +5442,21 @@ public final class RewindHooks {
         }
         if (obj instanceof Map.Entry<?, ?>) {
             Map.Entry<?, ?> e = (Map.Entry<?, ?>) obj;
-            return canonicalSortKey(e.getKey()) + "\u0001" + canonicalSortKey(e.getValue());
+            Object key = e.getKey();
+            int existingKeyId = peekIdentityHashCode(key);
+            String keyPart;
+            if (key == null) {
+                keyPart = "\u0000";
+            } else if (usesDefaultObjectHashCode(key.getClass())) {
+                keyPart = existingKeyId != 0
+                        ? ("I:" + padUnsignedHex(existingKeyId))
+                        : ("U:" + key.getClass().getName());
+            } else {
+                keyPart = existingKeyId != 0
+                        ? (canonicalSortKey(key) + "@" + padUnsignedHex(existingKeyId))
+                        : canonicalSortKey(key);
+            }
+            return keyPart + "\u0001" + canonicalSortKey(e.getValue());
         }
         if (obj instanceof String || obj instanceof Number || obj instanceof Boolean
                 || obj instanceof Character || obj instanceof Enum<?>) {
@@ -5109,21 +5465,95 @@ public final class RewindHooks {
         if (obj instanceof Class<?>) {
             return "Class:" + ((Class<?>) obj).getName();
         }
+        Class<?> cls = obj.getClass();
+        String clsName = cls.getName();
+        if (usesDefaultObjectHashCode(cls)) {
+            int existingId = peekIdentityHashCode(obj);
+            if (existingId != 0) {
+                return clsName + "@I" + padUnsignedHex(existingId);
+            }
+            String str;
+            try {
+                str = String.valueOf(obj);
+            } catch (Throwable t) {
+                str = clsName + "@";
+            }
+            if (!str.startsWith(clsName + "@")) {
+                return clsName + ":" + str;
+            }
+            return clsName + "@U";
+        }
         String str;
         try {
             str = String.valueOf(obj);
         } catch (Throwable t) {
-            str = obj.getClass().getName();
+            str = clsName;
         }
         int detHash = objectHashCode(obj);
-        if (detHash != obj.hashCode() || str.startsWith(obj.getClass().getName() + "@")) {
-            return obj.getClass().getName() + "@" + detHash;
-        }
-        return obj.getClass().getName() + ":" + str + "#" + detHash;
+        return clsName + ":" + str + "#" + padUnsignedHex(detHash);
     }
 
     private static final Comparator<Object> CANONICAL_COMPARATOR =
             (a, b) -> canonicalSortKey(a).compareTo(canonicalSortKey(b));
+
+    private static boolean isIdentityHashOrderedMap(Map<?, ?> map) {
+        if (!isUnorderedMap(map)) {
+            return false;
+        }
+        if (map instanceof IdentityHashMap) {
+            return true;
+        }
+        if (map.size() <= 1) {
+            return false;
+        }
+        if (map.getClass().getName().startsWith("java.util.ImmutableCollections$Map")) {
+            return true;
+        }
+        for (Object k : map.keySet()) {
+            if (k != null && usesDefaultObjectHashCode(k.getClass())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isIdentityHashOrderedCollection(Collection<?> col) {
+        if (!isUnorderedCollection(col)) {
+            return false;
+        }
+        if (col.size() <= 1) {
+            return false;
+        }
+        String name = col.getClass().getName();
+        if (name.startsWith("java.util.IdentityHashMap$")
+                || name.startsWith("java.util.ImmutableCollections$")) {
+            return true;
+        }
+        for (Object e : col) {
+            Object k = (e instanceof Map.Entry<?, ?>) ? ((Map.Entry<?, ?>) e).getKey() : e;
+            if (k != null && usesDefaultObjectHashCode(k.getClass())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static <T> List<T> canonicalOrderedList(Collection<T> src) {
+        ArrayList<T> list = new ArrayList<>(src);
+        if (list.size() > 1) {
+            list.sort(CANONICAL_COMPARATOR);
+        }
+        return list;
+    }
+
+    static <K, V> List<V> canonicalOrderedMapValues(Map<K, V> map) {
+        List<Map.Entry<K, V>> entries = canonicalOrderedList(map.entrySet());
+        ArrayList<V> values = new ArrayList<>(entries.size());
+        for (int i = 0; i < entries.size(); i++) {
+            values.add(entries.get(i).getValue());
+        }
+        return values;
+    }
 
     static <T> List<T> canonicalShuffledList(Collection<T> src, String typeName) {
         ArrayList<T> list = new ArrayList<>(src);
@@ -5372,40 +5802,249 @@ public final class RewindHooks {
         }
     }
 
+    private static final class CanonicalSetView<E> extends AbstractSet<E> {
+        private final Set<E> backing;
+
+        CanonicalSetView(Set<E> backing) {
+            this.backing = backing;
+        }
+
+        @Override
+        public Iterator<E> iterator() {
+            if (!RewindScheduler.isActive() || backing.size() <= 1) {
+                return backing.iterator();
+            }
+            return new ShuffledRemovingIterator<>(canonicalOrderedList(backing), backing);
+        }
+
+        @Override
+        public int size() {
+            return backing.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return backing.isEmpty();
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            return backing.contains(o);
+        }
+
+        @Override
+        public boolean add(E e) {
+            return backing.add(e);
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            return backing.remove(o);
+        }
+
+        @Override
+        public boolean containsAll(Collection<?> c) {
+            return backing.containsAll(c);
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends E> c) {
+            return backing.addAll(c);
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> c) {
+            return backing.removeAll(c);
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> c) {
+            return backing.retainAll(c);
+        }
+
+        @Override
+        public void clear() {
+            backing.clear();
+        }
+
+        @Override
+        public Object[] toArray() {
+            if (!RewindScheduler.isActive() || backing.size() <= 1) {
+                return backing.toArray();
+            }
+            return canonicalOrderedList(backing).toArray();
+        }
+
+        @Override
+        public <T> T[] toArray(T[] a) {
+            if (!RewindScheduler.isActive() || backing.size() <= 1) {
+                return backing.toArray(a);
+            }
+            return canonicalOrderedList(backing).toArray(a);
+        }
+
+        @Override
+        public Stream<E> stream() {
+            if (!RewindScheduler.isActive() || backing.size() <= 1) {
+                return backing.stream();
+            }
+            return canonicalOrderedList(backing).stream();
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return o == this || backing.equals(o);
+        }
+
+        @Override
+        public int hashCode() {
+            return backing.hashCode();
+        }
+    }
+
+    private static final class CanonicalMapValuesView<K, V> extends AbstractCollection<V> {
+        private final Map<K, V> map;
+        private final Collection<V> backing;
+
+        CanonicalMapValuesView(Map<K, V> map, Collection<V> backing) {
+            this.map = map;
+            this.backing = backing;
+        }
+
+        @Override
+        public Iterator<V> iterator() {
+            if (!RewindScheduler.isActive() || map.size() <= 1) {
+                return backing.iterator();
+            }
+            return new ShuffledRemovingIterator<>(canonicalOrderedMapValues(map), backing);
+        }
+
+        @Override
+        public int size() {
+            return backing.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return backing.isEmpty();
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            return backing.contains(o);
+        }
+
+        @Override
+        public boolean add(V e) {
+            return backing.add(e);
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            return backing.remove(o);
+        }
+
+        @Override
+        public boolean containsAll(Collection<?> c) {
+            return backing.containsAll(c);
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends V> c) {
+            return backing.addAll(c);
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> c) {
+            return backing.removeAll(c);
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> c) {
+            return backing.retainAll(c);
+        }
+
+        @Override
+        public void clear() {
+            backing.clear();
+        }
+
+        @Override
+        public Object[] toArray() {
+            if (!RewindScheduler.isActive() || map.size() <= 1) {
+                return backing.toArray();
+            }
+            return canonicalOrderedMapValues(map).toArray();
+        }
+
+        @Override
+        public <T> T[] toArray(T[] a) {
+            if (!RewindScheduler.isActive() || map.size() <= 1) {
+                return backing.toArray(a);
+            }
+            return canonicalOrderedMapValues(map).toArray(a);
+        }
+
+        @Override
+        public Stream<V> stream() {
+            if (!RewindScheduler.isActive() || map.size() <= 1) {
+                return backing.stream();
+            }
+            return canonicalOrderedMapValues(map).stream();
+        }
+    }
+
     static <K, V> Set<Map.Entry<K, V>> wrapMapEntrySetIfShuffle(
             Map<K, V> map, Set<Map.Entry<K, V>> set) {
-        if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedMap(map)) {
-            return set;
+        if (RewindScheduler.isCollectionShuffleActive() && isUnorderedMap(map)) {
+            return new ShuffledSetView<>(set, map.getClass().getSimpleName() + ".entrySet");
         }
-        return new ShuffledSetView<>(set, map.getClass().getSimpleName() + ".entrySet");
+        if (RewindScheduler.isActive() && isIdentityHashOrderedMap(map)) {
+            return new CanonicalSetView<>(set);
+        }
+        return set;
     }
 
     static <K, V> Set<K> wrapMapKeySetIfShuffle(Map<K, V> map, Set<K> set) {
-        if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedMap(map)) {
-            return set;
+        if (RewindScheduler.isCollectionShuffleActive() && isUnorderedMap(map)) {
+            return new ShuffledSetView<>(set, map.getClass().getSimpleName() + ".keySet");
         }
-        return new ShuffledSetView<>(set, map.getClass().getSimpleName() + ".keySet");
+        if (RewindScheduler.isActive() && isIdentityHashOrderedMap(map)) {
+            return new CanonicalSetView<>(set);
+        }
+        return set;
     }
 
     static <K, V> Collection<V> wrapMapValuesIfShuffle(Map<K, V> map, Collection<V> values) {
-        if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedMap(map)) {
-            return values;
+        if (RewindScheduler.isCollectionShuffleActive() && isUnorderedMap(map)) {
+            return new ShuffledCollectionView<>(values, map.getClass().getSimpleName() + ".values");
         }
-        return new ShuffledCollectionView<>(values, map.getClass().getSimpleName() + ".values");
+        if (RewindScheduler.isActive() && isIdentityHashOrderedMap(map)) {
+            return new CanonicalMapValuesView<>(map, values);
+        }
+        return values;
     }
 
     static <K, V> void runMapForEachBody(Map<K, V> map, BiConsumer<? super K, ? super V> action) {
         Objects.requireNonNull(action);
-        if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedMap(map)) {
-            map.forEach(action);
+        if (RewindScheduler.isCollectionShuffleActive() && isUnorderedMap(map)) {
+            List<Map.Entry<K, V>> entries = canonicalShuffledList(
+                    map.entrySet(), map.getClass().getSimpleName() + ".forEach");
+            for (int i = 0; i < entries.size(); i++) {
+                Map.Entry<K, V> e = entries.get(i);
+                action.accept(e.getKey(), e.getValue());
+            }
             return;
         }
-        List<Map.Entry<K, V>> entries = canonicalShuffledList(
-                map.entrySet(), map.getClass().getSimpleName() + ".forEach");
-        for (int i = 0; i < entries.size(); i++) {
-            Map.Entry<K, V> e = entries.get(i);
-            action.accept(e.getKey(), e.getValue());
+        if (RewindScheduler.isActive() && isIdentityHashOrderedMap(map)) {
+            List<Map.Entry<K, V>> entries = canonicalOrderedList(map.entrySet());
+            for (int i = 0; i < entries.size(); i++) {
+                Map.Entry<K, V> e = entries.get(i);
+                action.accept(e.getKey(), e.getValue());
+            }
+            return;
         }
+        map.forEach(action);
     }
 
     public static <K, V> Set<Map.Entry<K, V>> mapEntrySet(Map<K, V> map) {
@@ -5424,36 +6063,52 @@ public final class RewindHooks {
         RewindCollectionHooks.mapForEach(map, action, "", 0);
     }
 
+    @SuppressWarnings("unchecked")
     public static <T> Iterator<T> iterableIterator(Iterable<T> iterable) {
-        if (!RewindScheduler.isCollectionShuffleActive()
-                || !(iterable instanceof Collection<?>)
-                || !isUnorderedCollection((Collection<?>) iterable)) {
-            return iterable.iterator();
+        if (RewindScheduler.isCollectionShuffleActive()
+                && iterable instanceof Collection<?>
+                && isUnorderedCollection((Collection<?>) iterable)) {
+            Collection<T> col = (Collection<T>) iterable;
+            return new ShuffledRemovingIterator<>(
+                    canonicalShuffledList(col, col.getClass().getSimpleName() + ".iterator"), col);
         }
-        Collection<T> col = (Collection<T>) iterable;
-        return new ShuffledRemovingIterator<>(
-                canonicalShuffledList(col, col.getClass().getSimpleName() + ".iterator"), col);
+        if (RewindScheduler.isActive()
+                && iterable instanceof Collection<?>
+                && isIdentityHashOrderedCollection((Collection<?>) iterable)) {
+            Collection<T> col = (Collection<T>) iterable;
+            return new ShuffledRemovingIterator<>(canonicalOrderedList(col), col);
+        }
+        return iterable.iterator();
     }
 
     public static <T> Object[] collectionToArray(Collection<T> col) {
-        if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedCollection(col)) {
-            return col.toArray();
+        if (RewindScheduler.isCollectionShuffleActive() && isUnorderedCollection(col)) {
+            return canonicalShuffledList(col, col.getClass().getSimpleName() + ".toArray").toArray();
         }
-        return canonicalShuffledList(col, col.getClass().getSimpleName() + ".toArray").toArray();
+        if (RewindScheduler.isActive() && isIdentityHashOrderedCollection(col)) {
+            return canonicalOrderedList(col).toArray();
+        }
+        return col.toArray();
     }
 
     public static <T> T[] collectionToArray(Collection<?> col, T[] a) {
-        if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedCollection(col)) {
-            return col.toArray(a);
+        if (RewindScheduler.isCollectionShuffleActive() && isUnorderedCollection(col)) {
+            return canonicalShuffledList(col, col.getClass().getSimpleName() + ".toArray").toArray(a);
         }
-        return canonicalShuffledList(col, col.getClass().getSimpleName() + ".toArray").toArray(a);
+        if (RewindScheduler.isActive() && isIdentityHashOrderedCollection(col)) {
+            return canonicalOrderedList(col).toArray(a);
+        }
+        return col.toArray(a);
     }
 
     public static <T> Stream<T> collectionStream(Collection<T> col) {
-        if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedCollection(col)) {
-            return col.stream();
+        if (RewindScheduler.isCollectionShuffleActive() && isUnorderedCollection(col)) {
+            return canonicalShuffledList(col, col.getClass().getSimpleName() + ".stream").stream();
         }
-        return canonicalShuffledList(col, col.getClass().getSimpleName() + ".stream").stream();
+        if (RewindScheduler.isActive() && isIdentityHashOrderedCollection(col)) {
+            return canonicalOrderedList(col).stream();
+        }
+        return col.stream();
     }
 
     private static String methodSignatureKey(Method m) {
@@ -5734,42 +6389,273 @@ public final class RewindHooks {
 
     @SuppressWarnings("unchecked")
     private static <S> S wrapParallelStream(Class<S> iface, Object sequentialDelegate) {
+        return wrapParallelStream(
+                iface, iface, sequentialDelegate, Collections.<StageOp>emptyList(), true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <S> S wrapParallelStream(
+            Class<S> iface,
+            Class<?> sourceIface,
+            Object sourceDelegate,
+            List<StageOp> ops,
+            boolean splittable) {
         return (S) Proxy.newProxyInstance(
                 iface.getClassLoader(),
                 new Class<?>[] { iface },
-                new ParallelStreamHandler(iface, sequentialDelegate));
+                new ParallelStreamHandler(iface, sourceIface, sourceDelegate, ops, splittable));
     }
 
-    private static void runChunkedParallel(int size, IntConsumer indexAction) {
-        if (size <= 0) {
-            return;
+    private static final class StageOp {
+        final Method method;
+        final Object[] args;
+
+        StageOp(Method method, Object[] args) {
+            this.method = method;
+            this.args = args;
         }
-        if (size == 1 || !RewindScheduler.isActive() || CURRENT_FJ_EXECUTOR.get() != null) {
-            for (int i = 0; i < size; i++) {
-                indexAction.accept(i);
+    }
+
+    private static final class UnsafeContainerSnapshot {
+        final Object container;
+        final int beforeSize;
+        final Object[] beforeValues;
+
+        UnsafeContainerSnapshot(Object container, int beforeSize, Object[] beforeValues) {
+            this.container = container;
+            this.beforeSize = beforeSize;
+            this.beforeValues = beforeValues;
+        }
+    }
+
+    private static boolean isStatelessStreamOp(String name) {
+        return "filter".equals(name)
+                || "map".equals(name)
+                || "mapToInt".equals(name)
+                || "mapToLong".equals(name)
+                || "mapToDouble".equals(name)
+                || "mapToObj".equals(name)
+                || "flatMap".equals(name)
+                || "flatMapToInt".equals(name)
+                || "flatMapToLong".equals(name)
+                || "flatMapToDouble".equals(name)
+                || "peek".equals(name)
+                || "boxed".equals(name)
+                || "asLongStream".equals(name)
+                || "asDoubleStream".equals(name)
+                || "unordered".equals(name);
+    }
+
+    private static boolean isParallelTerminalOp(String name, int paramCount) {
+        return ("forEach".equals(name) && paramCount == 1)
+                || ("forEachOrdered".equals(name) && paramCount == 1)
+                || ("count".equals(name) && paramCount == 0)
+                || ("sum".equals(name) && paramCount == 0)
+                || ("toArray".equals(name) && (paramCount == 0 || paramCount == 1))
+                || ("collect".equals(name) && (paramCount == 1 || paramCount == 3))
+                || ("reduce".equals(name) && (paramCount == 1 || paramCount == 2 || paramCount == 3))
+                || ("anyMatch".equals(name) && paramCount == 1)
+                || ("allMatch".equals(name) && paramCount == 1)
+                || ("noneMatch".equals(name) && paramCount == 1)
+                || ("findFirst".equals(name) && paramCount == 0)
+                || ("findAny".equals(name) && paramCount == 0)
+                || ("min".equals(name) && (paramCount == 0 || paramCount == 1))
+                || ("max".equals(name) && (paramCount == 0 || paramCount == 1))
+                || ("summaryStatistics".equals(name) && paramCount == 0)
+                || ("average".equals(name) && paramCount == 0);
+    }
+
+    private static Class<?> streamInterfaceOf(Class<?> cls) {
+        if (cls == Stream.class) return Stream.class;
+        if (cls == IntStream.class) return IntStream.class;
+        if (cls == LongStream.class) return LongStream.class;
+        if (cls == DoubleStream.class) return DoubleStream.class;
+        return null;
+    }
+
+    private static Class<?> streamInterfaceOfResult(Object result) {
+        if (result instanceof Stream) return Stream.class;
+        if (result instanceof IntStream) return IntStream.class;
+        if (result instanceof LongStream) return LongStream.class;
+        if (result instanceof DoubleStream) return DoubleStream.class;
+        return null;
+    }
+
+    private static Object invokeMethod(Method method, Object target, Object[] args) throws Throwable {
+        try {
+            return method.invoke(target, args);
+        } catch (InvocationTargetException ite) {
+            throw ite.getCause();
+        }
+    }
+
+    private static Object applyOps(Object stream, List<StageOp> ops) throws Throwable {
+        Object cur = stream;
+        for (int i = 0; i < ops.size(); i++) {
+            StageOp op = ops.get(i);
+            cur = invokeMethod(op.method, cur, op.args);
+        }
+        return cur;
+    }
+
+    private static Object sliceStream(Class<?> sourceIface, Object arr, int start, int end) {
+        if (sourceIface == Stream.class) {
+            return Arrays.stream((Object[]) arr, start, end);
+        }
+        if (sourceIface == IntStream.class) {
+            return Arrays.stream((int[]) arr, start, end);
+        }
+        if (sourceIface == LongStream.class) {
+            return Arrays.stream((long[]) arr, start, end);
+        }
+        return Arrays.stream((double[]) arr, start, end);
+    }
+
+    private static void addUniqueIdentity(List<Object> list, Object item) {
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i) == item) {
+                return;
             }
+        }
+        list.add(item);
+    }
+
+    private static void collectUnsafeContainersFromArg(Object arg, List<Object> out) {
+        if (arg == null
+                || arg instanceof Class<?>
+                || arg instanceof String
+                || arg instanceof Number
+                || arg instanceof Boolean
+                || arg instanceof Character
+                || arg instanceof Enum<?>) {
             return;
         }
-        int chunks = Math.min(Math.max(2, availableProcessors()), size);
-        List<Callable<Void>> tasks = new ArrayList<>(chunks);
-        int base = size / chunks;
-        int rem = size % chunks;
-        int pos = 0;
-        for (int c = 0; c < chunks; c++) {
-            final int start = pos;
-            final int end = start + base + (c < rem ? 1 : 0);
-            pos = end;
-            tasks.add(() -> {
-                for (int i = start; i < end; i++) {
-                    indexAction.accept(i);
-                }
-                return null;
-            });
+        if (isNonThreadSafeContainer(arg)) {
+            addUniqueIdentity(out, arg);
+            return;
         }
-        List<Future<Void>> futures = forkJoinCommonPool().invokeAll(tasks);
+        for (Class<?> cls = arg.getClass(); cls != null && cls != Object.class; cls = cls.getSuperclass()) {
+            String clsName = cls.getName();
+            if (clsName.startsWith("java.")
+                    || clsName.startsWith("javax.")
+                    || clsName.startsWith("sun.")
+                    || clsName.startsWith("jdk.")) {
+                break;
+            }
+            Field[] fields;
+            try {
+                fields = cls.getDeclaredFields();
+            } catch (Throwable ignored) {
+                break;
+            }
+            for (int i = 0; i < fields.length; i++) {
+                Field f = fields[i];
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                try {
+                    f.setAccessible(true);
+                    Object val = f.get(arg);
+                    if (isNonThreadSafeContainer(val)) {
+                        addUniqueIdentity(out, val);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static List<Object> extractCapturedUnsafeContainers(
+            List<StageOp> ops, Object[] terminalArgs) {
+        List<Object> out = new ArrayList<>();
+        if (ops != null) {
+            for (int i = 0; i < ops.size(); i++) {
+                Object[] stageArgs = ops.get(i).args;
+                if (stageArgs != null) {
+                    for (int j = 0; j < stageArgs.length; j++) {
+                        collectUnsafeContainersFromArg(stageArgs[j], out);
+                    }
+                }
+            }
+        }
+        if (terminalArgs != null) {
+            for (int i = 0; i < terminalArgs.length; i++) {
+                collectUnsafeContainersFromArg(terminalArgs[i], out);
+            }
+        }
+        return out;
+    }
+
+    private static int containerSize(Object c) {
+        if (c instanceof Collection<?>) {
+            return ((Collection<?>) c).size();
+        }
+        if (c instanceof Map<?, ?>) {
+            return ((Map<?, ?>) c).size();
+        }
+        if (c instanceof StringBuilder) {
+            return ((StringBuilder) c).length();
+        }
+        return -1;
+    }
+
+    private static List<UnsafeContainerSnapshot> snapshotUnsafeContainers(List<Object> containers) {
+        if (containers == null || containers.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<UnsafeContainerSnapshot> snaps = new ArrayList<>(containers.size());
+        for (int i = 0; i < containers.size(); i++) {
+            Object c = containers.get(i);
+            int size = containerSize(c);
+            Object[] vals = null;
+            if (c instanceof Map<?, ?> && size > 0 && size <= 64) {
+                try {
+                    vals = ((Map<?, ?>) c).values().toArray();
+                } catch (Throwable ignored) {
+                    vals = null;
+                }
+            }
+            snaps.add(new UnsafeContainerSnapshot(c, size, vals));
+        }
+        return snaps;
+    }
+
+    private static void checkUnsafeContainerMutations(
+            List<UnsafeContainerSnapshot> snaps, RewindScheduler sched, String op, long beforeEpoch) {
+        if (sched == null || snaps.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < snaps.size(); i++) {
+            UnsafeContainerSnapshot s = snaps.get(i);
+            Object c = s.container;
+            boolean mutated = false;
+            try {
+                int afterSize = containerSize(c);
+                if (afterSize != s.beforeSize) {
+                    mutated = true;
+                } else if (c instanceof Map<?, ?> && s.beforeValues != null && afterSize <= 64) {
+                    Object[] afterVals = ((Map<?, ?>) c).values().toArray();
+                    if (!Arrays.equals(s.beforeValues, afterVals)) {
+                        mutated = true;
+                    }
+                }
+            } catch (ConcurrentModificationException cme) {
+                mutated = true;
+            } catch (Throwable ignored) {
+                mutated = true;
+            }
+            if (mutated) {
+                sched.recordParallelStreamUnsafeMutation(c, op, "", beforeEpoch);
+            }
+        }
+    }
+
+    private static List<Object> invokeParallelChunks(List<Callable<Object>> tasks) {
+        List<Future<Object>> futures = forkJoinCommonPool().invokeAll(tasks);
+        List<Object> results = new ArrayList<>(futures.size());
         for (int i = 0; i < futures.size(); i++) {
             try {
-                futures.get(i).get();
+                results.add(futures.get(i).get());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new CompletionException(e);
@@ -5784,22 +6670,640 @@ public final class RewindHooks {
                 throw new CompletionException(cause);
             }
         }
+        return results;
     }
 
     private static final class ParallelStreamHandler implements InvocationHandler {
         private final Class<?> iface;
-        private final Object delegate;
+        private final Class<?> sourceIface;
+        private final Object sourceDelegate;
+        private final List<StageOp> ops;
+        private final boolean splittable;
 
-        ParallelStreamHandler(Class<?> iface, Object delegate) {
+        ParallelStreamHandler(
+                Class<?> iface,
+                Class<?> sourceIface,
+                Object sourceDelegate,
+                List<StageOp> ops,
+                boolean splittable) {
             this.iface = iface;
-            this.delegate = delegate;
+            this.sourceIface = sourceIface;
+            this.sourceDelegate = sourceDelegate;
+            this.ops = ops;
+            this.splittable = splittable;
+        }
+
+        private Object materializeSequential() throws Throwable {
+            return applyOps(sourceDelegate, ops);
+        }
+
+        @SuppressWarnings("unchecked")
+        private static Object runChunkTerminal(
+                Method method,
+                Class<?> iface,
+                String name,
+                int paramCount,
+                Object[] args,
+                Object appliedChunk)
+                throws Throwable {
+            if ("forEach".equals(name) && paramCount == 1) {
+                invokeMethod(method, appliedChunk, args);
+                return null;
+            }
+            if ("forEachOrdered".equals(name) && paramCount == 1) {
+                if (iface == Stream.class) return ((Stream<Object>) appliedChunk).toArray();
+                if (iface == IntStream.class) return ((IntStream) appliedChunk).toArray();
+                if (iface == LongStream.class) return ((LongStream) appliedChunk).toArray();
+                return ((DoubleStream) appliedChunk).toArray();
+            }
+            if ("toArray".equals(name) && paramCount == 1 && iface == Stream.class) {
+                return ((Stream<Object>) appliedChunk).toArray();
+            }
+            if ("collect".equals(name) && paramCount == 1 && iface == Stream.class) {
+                Collector<Object, Object, Object> collector =
+                        (Collector<Object, Object, Object>) args[0];
+                Object acc = collector.supplier().get();
+                BiConsumer<Object, Object> accFn = collector.accumulator();
+                ((Stream<Object>) appliedChunk).forEach(e -> accFn.accept(acc, e));
+                return acc;
+            }
+            if ("collect".equals(name) && paramCount == 3) {
+                Supplier<Object> supplier = (Supplier<Object>) args[0];
+                Object acc = supplier.get();
+                if (iface == Stream.class) {
+                    BiConsumer<Object, Object> accFn = (BiConsumer<Object, Object>) args[1];
+                    ((Stream<Object>) appliedChunk).forEach(e -> accFn.accept(acc, e));
+                } else if (iface == IntStream.class) {
+                    ObjIntConsumer<Object> accFn = (ObjIntConsumer<Object>) args[1];
+                    ((IntStream) appliedChunk).forEach(e -> accFn.accept(acc, e));
+                } else if (iface == LongStream.class) {
+                    ObjLongConsumer<Object> accFn = (ObjLongConsumer<Object>) args[1];
+                    ((LongStream) appliedChunk).forEach(e -> accFn.accept(acc, e));
+                } else {
+                    ObjDoubleConsumer<Object> accFn = (ObjDoubleConsumer<Object>) args[1];
+                    ((DoubleStream) appliedChunk).forEach(e -> accFn.accept(acc, e));
+                }
+                return acc;
+            }
+            if ("reduce".equals(name) && paramCount == 2) {
+                if (iface == Stream.class) {
+                    return ((Stream<Object>) appliedChunk).reduce((BinaryOperator<Object>) args[1]);
+                }
+                if (iface == IntStream.class) {
+                    return ((IntStream) appliedChunk).reduce((IntBinaryOperator) args[1]);
+                }
+                if (iface == LongStream.class) {
+                    return ((LongStream) appliedChunk).reduce((LongBinaryOperator) args[1]);
+                }
+                return ((DoubleStream) appliedChunk).reduce((DoubleBinaryOperator) args[1]);
+            }
+            if ("reduce".equals(name) && paramCount == 3 && iface == Stream.class) {
+                return ((Stream<Object>) appliedChunk).reduce(
+                        args[0],
+                        (BiFunction<Object, Object, Object>) args[1],
+                        (BinaryOperator<Object>) args[2]);
+            }
+            if ("average".equals(name) && paramCount == 0) {
+                if (iface == IntStream.class) return ((IntStream) appliedChunk).summaryStatistics();
+                if (iface == LongStream.class) return ((LongStream) appliedChunk).summaryStatistics();
+                return ((DoubleStream) appliedChunk).summaryStatistics();
+            }
+            return invokeMethod(method, appliedChunk, args);
+        }
+
+        @SuppressWarnings("unchecked")
+        private static Object combineChunkResults(
+                Class<?> iface,
+                String name,
+                int paramCount,
+                Object[] args,
+                List<Object> results) {
+            if ("forEach".equals(name)) {
+                return null;
+            }
+            if ("forEachOrdered".equals(name)) {
+                if (iface == Stream.class) {
+                    Consumer<Object> action = (Consumer<Object>) args[0];
+                    for (int i = 0; i < results.size(); i++) {
+                        Object[] chunk = (Object[]) results.get(i);
+                        for (int j = 0; j < chunk.length; j++) {
+                            action.accept(chunk[j]);
+                        }
+                    }
+                } else if (iface == IntStream.class) {
+                    IntConsumer action = (IntConsumer) args[0];
+                    for (int i = 0; i < results.size(); i++) {
+                        int[] chunk = (int[]) results.get(i);
+                        for (int j = 0; j < chunk.length; j++) {
+                            action.accept(chunk[j]);
+                        }
+                    }
+                } else if (iface == LongStream.class) {
+                    LongConsumer action = (LongConsumer) args[0];
+                    for (int i = 0; i < results.size(); i++) {
+                        long[] chunk = (long[]) results.get(i);
+                        for (int j = 0; j < chunk.length; j++) {
+                            action.accept(chunk[j]);
+                        }
+                    }
+                } else {
+                    DoubleConsumer action = (DoubleConsumer) args[0];
+                    for (int i = 0; i < results.size(); i++) {
+                        double[] chunk = (double[]) results.get(i);
+                        for (int j = 0; j < chunk.length; j++) {
+                            action.accept(chunk[j]);
+                        }
+                    }
+                }
+                return null;
+            }
+            if ("count".equals(name)) {
+                long total = 0L;
+                for (int i = 0; i < results.size(); i++) {
+                    total += ((Long) results.get(i)).longValue();
+                }
+                return Long.valueOf(total);
+            }
+            if ("sum".equals(name)) {
+                if (iface == IntStream.class) {
+                    int total = 0;
+                    for (int i = 0; i < results.size(); i++) {
+                        total += ((Integer) results.get(i)).intValue();
+                    }
+                    return Integer.valueOf(total);
+                }
+                if (iface == LongStream.class) {
+                    long total = 0L;
+                    for (int i = 0; i < results.size(); i++) {
+                        total += ((Long) results.get(i)).longValue();
+                    }
+                    return Long.valueOf(total);
+                }
+                double total = 0.0d;
+                for (int i = 0; i < results.size(); i++) {
+                    total += ((Double) results.get(i)).doubleValue();
+                }
+                return Double.valueOf(total);
+            }
+            if ("toArray".equals(name)) {
+                if (iface == Stream.class) {
+                    int total = 0;
+                    for (int i = 0; i < results.size(); i++) {
+                        total += ((Object[]) results.get(i)).length;
+                    }
+                    Object[] out = paramCount == 1
+                            ? ((IntFunction<Object[]>) args[0]).apply(total)
+                            : new Object[total];
+                    int pos = 0;
+                    for (int i = 0; i < results.size(); i++) {
+                        Object[] chunk = (Object[]) results.get(i);
+                        System.arraycopy(chunk, 0, out, pos, chunk.length);
+                        pos += chunk.length;
+                    }
+                    return out;
+                }
+                if (iface == IntStream.class) {
+                    int total = 0;
+                    for (int i = 0; i < results.size(); i++) {
+                        total += ((int[]) results.get(i)).length;
+                    }
+                    int[] out = new int[total];
+                    int pos = 0;
+                    for (int i = 0; i < results.size(); i++) {
+                        int[] chunk = (int[]) results.get(i);
+                        System.arraycopy(chunk, 0, out, pos, chunk.length);
+                        pos += chunk.length;
+                    }
+                    return out;
+                }
+                if (iface == LongStream.class) {
+                    int total = 0;
+                    for (int i = 0; i < results.size(); i++) {
+                        total += ((long[]) results.get(i)).length;
+                    }
+                    long[] out = new long[total];
+                    int pos = 0;
+                    for (int i = 0; i < results.size(); i++) {
+                        long[] chunk = (long[]) results.get(i);
+                        System.arraycopy(chunk, 0, out, pos, chunk.length);
+                        pos += chunk.length;
+                    }
+                    return out;
+                }
+                int total = 0;
+                for (int i = 0; i < results.size(); i++) {
+                    total += ((double[]) results.get(i)).length;
+                }
+                double[] out = new double[total];
+                int pos = 0;
+                for (int i = 0; i < results.size(); i++) {
+                    double[] chunk = (double[]) results.get(i);
+                    System.arraycopy(chunk, 0, out, pos, chunk.length);
+                    pos += chunk.length;
+                }
+                return out;
+            }
+            if ("collect".equals(name)) {
+                if (paramCount == 1) {
+                    Collector<Object, Object, Object> collector =
+                            (Collector<Object, Object, Object>) args[0];
+                    BinaryOperator<Object> combiner = collector.combiner();
+                    Object acc = results.get(0);
+                    for (int i = 1; i < results.size(); i++) {
+                        acc = combiner.apply(acc, results.get(i));
+                    }
+                    return collector.finisher().apply(acc);
+                }
+                BiConsumer<Object, Object> combiner = (BiConsumer<Object, Object>) args[2];
+                Object acc = results.get(0);
+                for (int i = 1; i < results.size(); i++) {
+                    combiner.accept(acc, results.get(i));
+                }
+                return acc;
+            }
+            if ("reduce".equals(name)) {
+                if (paramCount == 1) {
+                    if (iface == Stream.class) {
+                        BinaryOperator<Object> op = (BinaryOperator<Object>) args[0];
+                        boolean has = false;
+                        Object acc = null;
+                        for (int i = 0; i < results.size(); i++) {
+                            Optional<Object> opt = (Optional<Object>) results.get(i);
+                            if (opt.isPresent()) {
+                                acc = has ? op.apply(acc, opt.get()) : opt.get();
+                                has = true;
+                            }
+                        }
+                        return has ? Optional.of(acc) : Optional.empty();
+                    }
+                    if (iface == IntStream.class) {
+                        IntBinaryOperator op = (IntBinaryOperator) args[0];
+                        boolean has = false;
+                        int acc = 0;
+                        for (int i = 0; i < results.size(); i++) {
+                            OptionalInt opt = (OptionalInt) results.get(i);
+                            if (opt.isPresent()) {
+                                acc = has ? op.applyAsInt(acc, opt.getAsInt()) : opt.getAsInt();
+                                has = true;
+                            }
+                        }
+                        return has ? OptionalInt.of(acc) : OptionalInt.empty();
+                    }
+                    if (iface == LongStream.class) {
+                        LongBinaryOperator op = (LongBinaryOperator) args[0];
+                        boolean has = false;
+                        long acc = 0L;
+                        for (int i = 0; i < results.size(); i++) {
+                            OptionalLong opt = (OptionalLong) results.get(i);
+                            if (opt.isPresent()) {
+                                acc = has ? op.applyAsLong(acc, opt.getAsLong()) : opt.getAsLong();
+                                has = true;
+                            }
+                        }
+                        return has ? OptionalLong.of(acc) : OptionalLong.empty();
+                    }
+                    DoubleBinaryOperator op = (DoubleBinaryOperator) args[0];
+                    boolean has = false;
+                    double acc = 0.0d;
+                    for (int i = 0; i < results.size(); i++) {
+                        OptionalDouble opt = (OptionalDouble) results.get(i);
+                        if (opt.isPresent()) {
+                            acc = has ? op.applyAsDouble(acc, opt.getAsDouble()) : opt.getAsDouble();
+                            has = true;
+                        }
+                    }
+                    return has ? OptionalDouble.of(acc) : OptionalDouble.empty();
+                }
+                if (paramCount == 2) {
+                    if (iface == Stream.class) {
+                        Object acc = args[0];
+                        BinaryOperator<Object> op = (BinaryOperator<Object>) args[1];
+                        for (int i = 0; i < results.size(); i++) {
+                            Optional<Object> opt = (Optional<Object>) results.get(i);
+                            if (opt.isPresent()) {
+                                acc = op.apply(acc, opt.get());
+                            }
+                        }
+                        return acc;
+                    }
+                    if (iface == IntStream.class) {
+                        int acc = ((Integer) args[0]).intValue();
+                        IntBinaryOperator op = (IntBinaryOperator) args[1];
+                        for (int i = 0; i < results.size(); i++) {
+                            OptionalInt opt = (OptionalInt) results.get(i);
+                            if (opt.isPresent()) {
+                                acc = op.applyAsInt(acc, opt.getAsInt());
+                            }
+                        }
+                        return Integer.valueOf(acc);
+                    }
+                    if (iface == LongStream.class) {
+                        long acc = ((Long) args[0]).longValue();
+                        LongBinaryOperator op = (LongBinaryOperator) args[1];
+                        for (int i = 0; i < results.size(); i++) {
+                            OptionalLong opt = (OptionalLong) results.get(i);
+                            if (opt.isPresent()) {
+                                acc = op.applyAsLong(acc, opt.getAsLong());
+                            }
+                        }
+                        return Long.valueOf(acc);
+                    }
+                    double acc = ((Double) args[0]).doubleValue();
+                    DoubleBinaryOperator op = (DoubleBinaryOperator) args[1];
+                    for (int i = 0; i < results.size(); i++) {
+                        OptionalDouble opt = (OptionalDouble) results.get(i);
+                        if (opt.isPresent()) {
+                            acc = op.applyAsDouble(acc, opt.getAsDouble());
+                        }
+                    }
+                    return Double.valueOf(acc);
+                }
+                BinaryOperator<Object> combiner = (BinaryOperator<Object>) args[2];
+                Object acc = results.get(0);
+                for (int i = 1; i < results.size(); i++) {
+                    acc = combiner.apply(acc, results.get(i));
+                }
+                return acc;
+            }
+            if ("anyMatch".equals(name)) {
+                for (int i = 0; i < results.size(); i++) {
+                    if (Boolean.TRUE.equals(results.get(i))) {
+                        return Boolean.TRUE;
+                    }
+                }
+                return Boolean.FALSE;
+            }
+            if ("allMatch".equals(name) || "noneMatch".equals(name)) {
+                for (int i = 0; i < results.size(); i++) {
+                    if (!Boolean.TRUE.equals(results.get(i))) {
+                        return Boolean.FALSE;
+                    }
+                }
+                return Boolean.TRUE;
+            }
+            if ("findFirst".equals(name) || "findAny".equals(name)) {
+                if (iface == Stream.class) {
+                    for (int i = 0; i < results.size(); i++) {
+                        Optional<Object> opt = (Optional<Object>) results.get(i);
+                        if (opt.isPresent()) {
+                            return opt;
+                        }
+                    }
+                    return Optional.empty();
+                }
+                if (iface == IntStream.class) {
+                    for (int i = 0; i < results.size(); i++) {
+                        OptionalInt opt = (OptionalInt) results.get(i);
+                        if (opt.isPresent()) {
+                            return opt;
+                        }
+                    }
+                    return OptionalInt.empty();
+                }
+                if (iface == LongStream.class) {
+                    for (int i = 0; i < results.size(); i++) {
+                        OptionalLong opt = (OptionalLong) results.get(i);
+                        if (opt.isPresent()) {
+                            return opt;
+                        }
+                    }
+                    return OptionalLong.empty();
+                }
+                for (int i = 0; i < results.size(); i++) {
+                    OptionalDouble opt = (OptionalDouble) results.get(i);
+                    if (opt.isPresent()) {
+                        return opt;
+                    }
+                }
+                return OptionalDouble.empty();
+            }
+            if ("min".equals(name) || "max".equals(name)) {
+                boolean isMin = "min".equals(name);
+                if (iface == Stream.class) {
+                    Comparator<Object> comp = (Comparator<Object>) args[0];
+                    boolean has = false;
+                    Object best = null;
+                    for (int i = 0; i < results.size(); i++) {
+                        Optional<Object> opt = (Optional<Object>) results.get(i);
+                        if (opt.isPresent()) {
+                            Object cur = opt.get();
+                            if (!has || (isMin ? comp.compare(best, cur) > 0 : comp.compare(best, cur) < 0)) {
+                                best = cur;
+                                has = true;
+                            }
+                        }
+                    }
+                    return has ? Optional.of(best) : Optional.empty();
+                }
+                if (iface == IntStream.class) {
+                    boolean has = false;
+                    int best = 0;
+                    for (int i = 0; i < results.size(); i++) {
+                        OptionalInt opt = (OptionalInt) results.get(i);
+                        if (opt.isPresent()) {
+                            int cur = opt.getAsInt();
+                            best = has ? (isMin ? Math.min(best, cur) : Math.max(best, cur)) : cur;
+                            has = true;
+                        }
+                    }
+                    return has ? OptionalInt.of(best) : OptionalInt.empty();
+                }
+                if (iface == LongStream.class) {
+                    boolean has = false;
+                    long best = 0L;
+                    for (int i = 0; i < results.size(); i++) {
+                        OptionalLong opt = (OptionalLong) results.get(i);
+                        if (opt.isPresent()) {
+                            long cur = opt.getAsLong();
+                            best = has ? (isMin ? Math.min(best, cur) : Math.max(best, cur)) : cur;
+                            has = true;
+                        }
+                    }
+                    return has ? OptionalLong.of(best) : OptionalLong.empty();
+                }
+                boolean has = false;
+                double best = 0.0d;
+                for (int i = 0; i < results.size(); i++) {
+                    OptionalDouble opt = (OptionalDouble) results.get(i);
+                    if (opt.isPresent()) {
+                        double cur = opt.getAsDouble();
+                        best = has ? (isMin ? Math.min(best, cur) : Math.max(best, cur)) : cur;
+                        has = true;
+                    }
+                }
+                return has ? OptionalDouble.of(best) : OptionalDouble.empty();
+            }
+            boolean isAvg = "average".equals(name);
+            if (iface == IntStream.class) {
+                IntSummaryStatistics acc = (IntSummaryStatistics) results.get(0);
+                for (int i = 1; i < results.size(); i++) {
+                    acc.combine((IntSummaryStatistics) results.get(i));
+                }
+                if (isAvg) {
+                    return acc.getCount() > 0
+                            ? OptionalDouble.of(acc.getAverage())
+                            : OptionalDouble.empty();
+                }
+                return acc;
+            }
+            if (iface == LongStream.class) {
+                LongSummaryStatistics acc = (LongSummaryStatistics) results.get(0);
+                for (int i = 1; i < results.size(); i++) {
+                    acc.combine((LongSummaryStatistics) results.get(i));
+                }
+                if (isAvg) {
+                    return acc.getCount() > 0
+                            ? OptionalDouble.of(acc.getAverage())
+                            : OptionalDouble.empty();
+                }
+                return acc;
+            }
+            DoubleSummaryStatistics acc = (DoubleSummaryStatistics) results.get(0);
+            for (int i = 1; i < results.size(); i++) {
+                acc.combine((DoubleSummaryStatistics) results.get(i));
+            }
+            if (isAvg) {
+                return acc.getCount() > 0
+                        ? OptionalDouble.of(acc.getAverage())
+                        : OptionalDouble.empty();
+            }
+            return acc;
+        }
+
+        @SuppressWarnings("unchecked")
+        private Object executeParallelTerminal(
+                Method method, String name, int paramCount, Object[] args) throws Throwable {
+            if ("forEach".equals(name)
+                    || "forEachOrdered".equals(name)
+                    || "anyMatch".equals(name)
+                    || "allMatch".equals(name)
+                    || "noneMatch".equals(name)
+                    || ("toArray".equals(name) && paramCount == 1)
+                    || ("min".equals(name) && paramCount == 1)
+                    || ("max".equals(name) && paramCount == 1)
+                    || ("reduce".equals(name) && paramCount == 1)) {
+                Objects.requireNonNull(args[0]);
+            } else if ("collect".equals(name)) {
+                if (paramCount == 1) {
+                    Objects.requireNonNull(args[0]);
+                } else {
+                    Objects.requireNonNull(args[0]);
+                    Objects.requireNonNull(args[1]);
+                    Objects.requireNonNull(args[2]);
+                }
+            } else if ("reduce".equals(name)) {
+                if (paramCount == 2) {
+                    Objects.requireNonNull(args[1]);
+                } else if (paramCount == 3) {
+                    Objects.requireNonNull(args[1]);
+                    Objects.requireNonNull(args[2]);
+                }
+            }
+
+            Object seqFromSpliterator;
+            long est;
+            if (sourceIface == Stream.class) {
+                Spliterator<Object> sp = ((Stream<Object>) sourceDelegate).spliterator();
+                est = sp.estimateSize();
+                seqFromSpliterator = StreamSupport.stream(sp, false);
+            } else if (sourceIface == IntStream.class) {
+                Spliterator.OfInt sp = ((IntStream) sourceDelegate).spliterator();
+                est = sp.estimateSize();
+                seqFromSpliterator = StreamSupport.intStream(sp, false);
+            } else if (sourceIface == LongStream.class) {
+                Spliterator.OfLong sp = ((LongStream) sourceDelegate).spliterator();
+                est = sp.estimateSize();
+                seqFromSpliterator = StreamSupport.longStream(sp, false);
+            } else {
+                Spliterator.OfDouble sp = ((DoubleStream) sourceDelegate).spliterator();
+                est = sp.estimateSize();
+                seqFromSpliterator = StreamSupport.doubleStream(sp, false);
+            }
+            boolean bounded = est >= 0L && est < Long.MAX_VALUE && est <= 1_000_000L;
+            if (!bounded) {
+                Object applied = applyOps(seqFromSpliterator, ops);
+                return invokeMethod(method, applied, args);
+            }
+
+            Object arr;
+            int len;
+            if (sourceIface == Stream.class) {
+                Object[] a = ((Stream<Object>) seqFromSpliterator).toArray();
+                arr = a;
+                len = a.length;
+            } else if (sourceIface == IntStream.class) {
+                int[] a = ((IntStream) seqFromSpliterator).toArray();
+                arr = a;
+                len = a.length;
+            } else if (sourceIface == LongStream.class) {
+                long[] a = ((LongStream) seqFromSpliterator).toArray();
+                arr = a;
+                len = a.length;
+            } else {
+                double[] a = ((DoubleStream) seqFromSpliterator).toArray();
+                arr = a;
+                len = a.length;
+            }
+            if (len <= 1) {
+                Object singleStream = sliceStream(sourceIface, arr, 0, len);
+                Object applied = applyOps(singleStream, ops);
+                return invokeMethod(method, applied, args);
+            }
+
+            final List<Object> capturedUnsafe = extractCapturedUnsafeContainers(
+                    ops, "forEachOrdered".equals(name) ? null : args);
+            int chunks = Math.min(Math.max(2, availableProcessors()), len);
+            List<Callable<Object>> tasks = new ArrayList<>(chunks);
+            int base = len / chunks;
+            int rem = len % chunks;
+            int pos = 0;
+            for (int c = 0; c < chunks; c++) {
+                final int start = pos;
+                final int end = start + base + (c < rem ? 1 : 0);
+                pos = end;
+                tasks.add(() -> {
+                    RewindScheduler sched = RewindScheduler.current();
+                    long beforeEpoch = (sched != null && !capturedUnsafe.isEmpty())
+                            ? sched.currentThreadHbEpoch()
+                            : 0L;
+                    List<UnsafeContainerSnapshot> snaps = snapshotUnsafeContainers(capturedUnsafe);
+                    Object chunkStream = sliceStream(sourceIface, arr, start, end);
+                    try {
+                        Object appliedChunk = applyOps(chunkStream, ops);
+                        Object chunkResult =
+                                runChunkTerminal(method, iface, name, paramCount, args, appliedChunk);
+                        checkUnsafeContainerMutations(snaps, sched, name, beforeEpoch);
+                        return chunkResult;
+                    } catch (Throwable t) {
+                        if (t instanceof Exception) {
+                            throw (Exception) t;
+                        }
+                        if (t instanceof Error) {
+                            throw (Error) t;
+                        }
+                        throw new CompletionException(t);
+                    }
+                });
+            }
+            List<Object> results = invokeParallelChunks(tasks);
+            return combineChunkResults(iface, name, paramCount, args, results);
         }
 
         @Override
-        @SuppressWarnings("unchecked")
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
             String name = method.getName();
             int paramCount = method.getParameterCount();
+            if (method.getDeclaringClass() == Object.class) {
+                if ("equals".equals(name) && paramCount == 1) {
+                    return Boolean.valueOf(proxy == args[0]);
+                }
+                if ("hashCode".equals(name) && paramCount == 0) {
+                    return Integer.valueOf(System.identityHashCode(proxy));
+                }
+                if ("toString".equals(name) && paramCount == 0) {
+                    return sourceDelegate.toString();
+                }
+            }
             if ("isParallel".equals(name) && paramCount == 0) {
                 return Boolean.TRUE;
             }
@@ -5807,54 +7311,37 @@ public final class RewindHooks {
                 return proxy;
             }
             if ("sequential".equals(name) && paramCount == 0) {
-                return delegate;
+                return materializeSequential();
             }
-            if ("forEach".equals(name) && paramCount == 1) {
-                if (iface == Stream.class) {
-                    Consumer<Object> action = Objects.requireNonNull((Consumer<Object>) args[0]);
-                    List<Object> items = ((Stream<Object>) delegate).collect(Collectors.toList());
-                    runChunkedParallel(items.size(), i -> action.accept(items.get(i)));
-                    return null;
+            if (splittable && isStatelessStreamOp(name)) {
+                Class<?> nextIface = streamInterfaceOf(method.getReturnType());
+                if (nextIface == null && method.getReturnType() == BaseStream.class) {
+                    nextIface = iface;
                 }
-                if (iface == IntStream.class) {
-                    IntConsumer action = Objects.requireNonNull((IntConsumer) args[0]);
-                    int[] arr = ((IntStream) delegate).toArray();
-                    runChunkedParallel(arr.length, i -> action.accept(arr[i]));
-                    return null;
-                }
-                if (iface == LongStream.class) {
-                    LongConsumer action = Objects.requireNonNull((LongConsumer) args[0]);
-                    long[] arr = ((LongStream) delegate).toArray();
-                    runChunkedParallel(arr.length, i -> action.accept(arr[i]));
-                    return null;
-                }
-                if (iface == DoubleStream.class) {
-                    DoubleConsumer action = Objects.requireNonNull((DoubleConsumer) args[0]);
-                    double[] arr = ((DoubleStream) delegate).toArray();
-                    runChunkedParallel(arr.length, i -> action.accept(arr[i]));
-                    return null;
+                if (nextIface != null) {
+                    List<StageOp> nextOps = new ArrayList<>(ops.size() + 1);
+                    nextOps.addAll(ops);
+                    nextOps.add(new StageOp(method, args != null ? args.clone() : null));
+                    return wrapParallelStream(nextIface, sourceIface, sourceDelegate, nextOps, true);
                 }
             }
-            Object result;
-            try {
-                result = method.invoke(delegate, args);
-            } catch (InvocationTargetException ite) {
-                throw ite.getCause();
+            if (splittable
+                    && RewindScheduler.isActive()
+                    && CURRENT_FJ_EXECUTOR.get() == null
+                    && isParallelTerminalOp(name, paramCount)) {
+                return executeParallelTerminal(method, name, paramCount, args);
             }
-            if (result == delegate) {
-                return proxy;
-            }
-            if (result instanceof Stream) {
-                return wrapParallelStream(Stream.class, result);
-            }
-            if (result instanceof IntStream) {
-                return wrapParallelStream(IntStream.class, result);
-            }
-            if (result instanceof LongStream) {
-                return wrapParallelStream(LongStream.class, result);
-            }
-            if (result instanceof DoubleStream) {
-                return wrapParallelStream(DoubleStream.class, result);
+            Object cur = materializeSequential();
+            Object result = invokeMethod(method, cur, args);
+            Class<?> nextIface = streamInterfaceOfResult(result);
+            if (nextIface != null) {
+                boolean nextSplittable = splittable && !"onClose".equals(name);
+                return wrapParallelStream(
+                        nextIface,
+                        nextIface,
+                        result,
+                        Collections.<StageOp>emptyList(),
+                        nextSplittable);
             }
             return result;
         }

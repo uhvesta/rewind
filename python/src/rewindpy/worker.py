@@ -830,6 +830,10 @@ def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> Wo
         dns_chaos=cfg.dns_chaos,
         net_record=cfg.net_record,
         net_replay=cfg.net_replay,
+        net_replay_path=cfg.net_replay_path,
+        net_replay_frames=cfg.net_replay_frames,
+        replay_reseed_after_step=cfg.replay_reseed_after_step,
+        replay_reseed_seed=cfg.replay_reseed_seed,
         propagate_children=cfg.propagate_children,
     )
     had_order_env = "REWIND_TEST_ORDER_SEED" in os.environ

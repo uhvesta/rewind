@@ -24,7 +24,6 @@ import org.objectweb.asm.tree.TryCatchBlockNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -73,6 +72,7 @@ public final class TwoPassMethodAnalyzer {
             "java/util/concurrent/ArrayBlockingQueue",
             "java/util/concurrent/LinkedBlockingQueue",
             "java/util/concurrent/LinkedBlockingDeque",
+            "java/util/concurrent/LinkedTransferQueue",
             "java/util/concurrent/SynchronousQueue",
             "java/util/concurrent/DelayQueue",
             "java/util/concurrent/PriorityBlockingQueue",
@@ -110,7 +110,8 @@ public final class TwoPassMethodAnalyzer {
             "java/util/ArrayList",
             "java/util/HashMap",
             "java/util/HashSet",
-            "java/util/LinkedList"
+            "java/util/LinkedList",
+            "java/lang/StringBuilder"
     );
 
     private static final Set<String> COLLECTION_ITERATION_OR_VIEW_METHODS = unmodifiableSet(
@@ -172,6 +173,140 @@ public final class TwoPassMethodAnalyzer {
             "get",
             "putIfAbsent",
             "computeIfAbsent"
+    );
+
+    private static final Set<String> YIELDING_THREAD_METHODS = unmodifiableSet(
+            "sleep",
+            "yield",
+            "join",
+            "start",
+            "interrupt",
+            "onSpinWait",
+            "startVirtualThread"
+    );
+
+    private static final Set<String> YIELDING_LOCK_METHODS = unmodifiableSet(
+            "lock",
+            "lockInterruptibly",
+            "tryLock",
+            "unlock",
+            "await",
+            "awaitNanos",
+            "awaitUninterruptibly",
+            "awaitUntil",
+            "signal",
+            "signalAll",
+            "readLock",
+            "writeLock",
+            "tryReadLock",
+            "tryWriteLock",
+            "readLockInterruptibly",
+            "writeLockInterruptibly",
+            "unlockRead",
+            "unlockWrite",
+            "tryUnlockRead",
+            "tryUnlockWrite",
+            "tryConvertToWriteLock",
+            "tryConvertToReadLock"
+    );
+
+    private static final Set<String> YIELDING_QUEUE_OWNERS = unmodifiableSet(
+            "java/util/concurrent/BlockingQueue",
+            "java/util/concurrent/BlockingDeque",
+            "java/util/concurrent/TransferQueue",
+            "java/util/concurrent/ArrayBlockingQueue",
+            "java/util/concurrent/LinkedBlockingQueue",
+            "java/util/concurrent/LinkedBlockingDeque",
+            "java/util/concurrent/SynchronousQueue",
+            "java/util/concurrent/DelayQueue",
+            "java/util/concurrent/PriorityBlockingQueue",
+            "java/util/concurrent/LinkedTransferQueue"
+    );
+
+    private static final Set<String> YIELDING_QUEUE_METHODS = unmodifiableSet(
+            "put",
+            "putFirst",
+            "putLast",
+            "take",
+            "takeFirst",
+            "takeLast",
+            "offer",
+            "offerFirst",
+            "offerLast",
+            "poll",
+            "pollFirst",
+            "pollLast",
+            "transfer",
+            "tryTransfer",
+            "add",
+            "remove",
+            "drainTo"
+    );
+
+    private static final Set<String> YIELDING_FUTURE_OWNERS = unmodifiableSet(
+            "java/util/concurrent/Future",
+            "java/util/concurrent/ScheduledFuture",
+            "java/util/concurrent/RunnableFuture",
+            "java/util/concurrent/RunnableScheduledFuture",
+            "java/util/concurrent/FutureTask",
+            "java/util/concurrent/CompletableFuture",
+            "java/util/concurrent/ForkJoinTask",
+            "java/util/concurrent/RecursiveTask",
+            "java/util/concurrent/RecursiveAction",
+            "java/util/concurrent/CountedCompleter"
+    );
+
+    private static final Set<String> YIELDING_FUTURE_METHODS = unmodifiableSet(
+            "get",
+            "join",
+            "getNow",
+            "complete",
+            "completeExceptionally",
+            "obtrudeValue",
+            "obtrudeException",
+            "cancel",
+            "fork",
+            "invoke",
+            "invokeAll",
+            "completeAsync",
+            "runAsync",
+            "supplyAsync",
+            "thenApply",
+            "thenAccept",
+            "thenRun",
+            "thenCompose",
+            "thenCombine",
+            "whenComplete",
+            "handle",
+            "allOf",
+            "anyOf"
+    );
+
+    private static final Set<String> YIELDING_EXECUTOR_OWNERS = unmodifiableSet(
+            "java/util/concurrent/Executor",
+            "java/util/concurrent/ExecutorService",
+            "java/util/concurrent/ScheduledExecutorService",
+            "java/util/concurrent/ThreadPoolExecutor",
+            "java/util/concurrent/ScheduledThreadPoolExecutor",
+            "java/util/concurrent/ForkJoinPool",
+            "java/util/concurrent/AbstractExecutorService",
+            "java/util/concurrent/CompletionService",
+            "java/util/concurrent/ExecutorCompletionService"
+    );
+
+    private static final Set<String> YIELDING_EXECUTOR_METHODS = unmodifiableSet(
+            "execute",
+            "submit",
+            "invokeAll",
+            "invokeAny",
+            "schedule",
+            "scheduleAtFixedRate",
+            "scheduleWithFixedDelay",
+            "shutdown",
+            "shutdownNow",
+            "awaitTermination",
+            "take",
+            "poll"
     );
 
     private TwoPassMethodAnalyzer() {
@@ -290,13 +425,41 @@ public final class TwoPassMethodAnalyzer {
             boolean staticUndoLogEnabled,
             RewindSurgicalStrategy.TargetSpec surgicalSpec
     ) {
+        return analyze(
+                new ClassReader(classfileBuffer),
+                classfileBuffer,
+                summaryIndex,
+                syncGranularity,
+                staleReadsEnabled,
+                lineStepsEnabled,
+                jniObserve,
+                staticUndoLogEnabled,
+                surgicalSpec,
+                true
+        );
+    }
+
+    static ClassAnalysis analyze(
+            ClassReader cr,
+            byte[] classfileBuffer,
+            ClassSummaryIndex summaryIndex,
+            boolean syncGranularity,
+            boolean staleReadsEnabled,
+            boolean lineStepsEnabled,
+            boolean jniObserve,
+            boolean staticUndoLogEnabled,
+            RewindSurgicalStrategy.TargetSpec surgicalSpec,
+            boolean extractBcis
+    ) {
         ClassNode classNode = new ClassNode(Opcodes.ASM9);
-        ClassReader cr = new ClassReader(classfileBuffer);
         cr.accept(classNode, 0);
 
         String className = classNode.name != null ? classNode.name : "";
         ClassSummaryIndex safeSummary = summaryIndex != null ? summaryIndex : ClassSummaryIndex.empty();
-        Map<String, int[]> methodBcisMap = extractMethodBcis(classfileBuffer);
+        Map<String, int[]> methodBcisMap = extractBcis
+                ? extractMethodBcis(classfileBuffer)
+                : Collections.<String, int[]>emptyMap();
+        boolean surgicalMode = surgicalSpec != null && !surgicalSpec.isEmpty();
 
         Set<String> finalFields = new HashSet<>();
         Set<String> volatileFields = new HashSet<>();
@@ -340,9 +503,11 @@ public final class TwoPassMethodAnalyzer {
             privateInstanceCandidates.clear();
         }
 
-        // Pass 1: Local effectively-final field detection.
-        Set<String> localEfFields = detectLocalEffectivelyFinalFields(
-                classNode, className, privateStaticCandidates, privateInstanceCandidates);
+        // Pass 1: Local effectively-final field detection (skipped in surgical mode: only volatile fields are tracked).
+        Set<String> localEfFields = surgicalMode
+                ? Collections.<String>emptySet()
+                : detectLocalEffectivelyFinalFields(
+                        classNode, className, privateStaticCandidates, privateInstanceCandidates);
 
         // Pass 2: Per-method analysis & computeMaxs check.
         int classMajorVersion = classNode.version & 0xFFFF;
@@ -367,8 +532,10 @@ public final class TwoPassMethodAnalyzer {
                         syntheticFields,
                         localEfFields,
                         syncGranularity,
+                        staleReadsEnabled,
                         lineStepsEnabled,
                         jniObserve,
+                        surgicalMode,
                         surgicalSpec
                 );
                 methodResults.put(m.name + m.desc, res.analysis);
@@ -1315,13 +1482,18 @@ public final class TwoPassMethodAnalyzer {
             Set<String> syntheticFields,
             Set<String> localEfFields,
             boolean syncGranularity,
+            boolean staleReadsEnabled,
             boolean lineStepsEnabled,
             boolean jniObserve,
+            boolean surgicalMode,
             RewindSurgicalStrategy.TargetSpec surgicalSpec
     ) {
         List<AbstractInsnNode> insns = new ArrayList<>();
         Map<LabelNode, Integer> labelToOrdinal = new HashMap<>();
         boolean hasFrames = false;
+        boolean hasArrayAccess = false;
+        boolean hasLcmp = false;
+        boolean hasTrackedCollectionNew = false;
 
         if (m.instructions != null) {
             int ord = 0;
@@ -1330,9 +1502,21 @@ public final class TwoPassMethodAnalyzer {
                     labelToOrdinal.put((LabelNode) insn, Integer.valueOf(ord));
                 } else if (insn instanceof FrameNode) {
                     hasFrames = true;
-                } else if (insn.getOpcode() >= 0) {
-                    insns.add(insn);
-                    ord++;
+                } else {
+                    int op = insn.getOpcode();
+                    if (op >= 0) {
+                        if (isArrayLoadOpcode(op) || isArrayStoreOpcode(op)) {
+                            hasArrayAccess = true;
+                        } else if (op == Opcodes.LCMP) {
+                            hasLcmp = true;
+                        } else if (op == Opcodes.NEW
+                                && insn instanceof TypeInsnNode
+                                && TRACKED_LOCAL_COLLECTION_TYPES.contains(((TypeInsnNode) insn).desc)) {
+                            hasTrackedCollectionNew = true;
+                        }
+                        insns.add(insn);
+                        ord++;
+                    }
                 }
             }
         }
@@ -1350,7 +1534,9 @@ public final class TwoPassMethodAnalyzer {
         }
 
         // Pass 2A/2B/2C: Combined dataflow for arrays, collections, and time-tainted LCMP.
-        DataflowResult df = runMethodDataflow(m, insns, labelToOrdinal, summaryIndex);
+        DataflowResult df = (hasLcmp || hasTrackedCollectionNew || (!syncGranularity && !surgicalMode && hasArrayAccess))
+                ? runMethodDataflow(m, insns, labelToOrdinal, summaryIndex)
+                : new DataflowResult();
 
         Set<Integer> sharedArrayInsns = new HashSet<>();
         Set<Integer> freshArrayInsns = new HashSet<>();
@@ -1382,29 +1568,51 @@ public final class TwoPassMethodAnalyzer {
             }
         }
 
-        // Pass 2D: Sync-free loop back-edge detection.
-        Set<Integer> syncFreeLoopBackEdges = new HashSet<>();
-        for (int j = 0; j < n; j++) {
-            AbstractInsnNode insn = insns.get(j);
-            if (insn instanceof JumpInsnNode) {
-                Integer targetObj = labelToOrdinal.get(((JumpInsnNode) insn).label);
-                if (targetObj != null) {
-                    int t = targetObj.intValue();
-                    if (t >= 0 && t <= j) {
-                        if (isLoopSyncFree(
-                                t,
-                                j,
-                                insns,
-                                className,
-                                summaryIndex,
-                                finalFields,
-                                volatileFields,
-                                syntheticFields,
-                                localEfFields,
-                                sharedArrayInsns,
-                                syncGranularity
-                        )) {
+        // Pass 2D: Sync-free loop back-edge detection (O(N) prefix sums; skipped in surgical mode).
+        Set<Integer> syncFreeLoopBackEdges = surgicalMode
+                ? Collections.<Integer>emptySet()
+                : new HashSet<Integer>();
+        boolean hasConditionalSyncFreeBackEdge = false;
+        if (!surgicalMode) {
+            int[] syncPrefix = null;
+            for (int j = 0; j < n; j++) {
+                AbstractInsnNode insn = insns.get(j);
+                if (insn instanceof JumpInsnNode) {
+                    int t = backwardTargetOrdinal(((JumpInsnNode) insn).label, j, labelToOrdinal);
+                    if (t >= 0) {
+                        if (syncPrefix == null) {
+                            syncPrefix = buildLoopYieldPrefix(
+                                    insns, className, summaryIndex, finalFields, volatileFields,
+                                    syntheticFields, localEfFields, sharedArrayInsns, syncGranularity);
+                        }
+                        if (syncPrefix[j + 1] - syncPrefix[t] == 0) {
                             syncFreeLoopBackEdges.add(Integer.valueOf(j));
+                            if (insn.getOpcode() != Opcodes.GOTO) {
+                                hasConditionalSyncFreeBackEdge = true;
+                            }
+                        }
+                    }
+                } else if (insn instanceof TableSwitchInsnNode || insn instanceof LookupSwitchInsnNode) {
+                    LabelNode dflt = insn instanceof TableSwitchInsnNode
+                            ? ((TableSwitchInsnNode) insn).dflt
+                            : ((LookupSwitchInsnNode) insn).dflt;
+                    List<LabelNode> labels = insn instanceof TableSwitchInsnNode
+                            ? ((TableSwitchInsnNode) insn).labels
+                            : ((LookupSwitchInsnNode) insn).labels;
+                    int labelCount = (labels != null ? labels.size() : 0) + 1;
+                    for (int li = -1; li < labelCount - 1; li++) {
+                        LabelNode lbl = li < 0 ? dflt : labels.get(li);
+                        int t = backwardTargetOrdinal(lbl, j, labelToOrdinal);
+                        if (t >= 0) {
+                            if (syncPrefix == null) {
+                                syncPrefix = buildLoopYieldPrefix(
+                                        insns, className, summaryIndex, finalFields, volatileFields,
+                                        syntheticFields, localEfFields, sharedArrayInsns, syncGranularity);
+                            }
+                            if (syncPrefix[j + 1] - syncPrefix[t] == 0) {
+                                syncFreeLoopBackEdges.add(Integer.valueOf(j));
+                                break;
+                            }
                         }
                     }
                 }
@@ -1486,7 +1694,11 @@ public final class TwoPassMethodAnalyzer {
                         flags |= ClassSummaryIndex.FLAG_READS_SHARED;
                     } else if (op == Opcodes.PUTFIELD || op == Opcodes.PUTSTATIC) {
                         flags |= ClassSummaryIndex.FLAG_WRITES_SHARED;
-                        if (op == Opcodes.PUTFIELD) {
+                        if (op == Opcodes.PUTFIELD
+                                && (!syncGranularity
+                                        || staleReadsEnabled
+                                        || !className.equals(fin.owner)
+                                        || volatileFields.contains(fin.name))) {
                             usesNewLocal = true;
                         }
                     }
@@ -1507,7 +1719,10 @@ public final class TwoPassMethodAnalyzer {
                             | ClassSummaryIndex.FLAG_WRITES_SHARED
                             | ClassSummaryIndex.FLAG_HAS_SYNC
                             | ClassSummaryIndex.FLAG_HAS_ENV_OR_CLOCK));
-                } else if (!isPureJdkValueMethod(min.owner, min.name, min.desc)) {
+                } else if (!isPureJdkValueMethod(min.owner, min.name, min.desc)
+                        && !("java/lang/StringBuilder".equals(min.owner)
+                                && ("<init>".equals(min.name)
+                                        || nonEscapingCollectionInsns.contains(Integer.valueOf(i))))) {
                     flags |= ClassSummaryIndex.FLAG_READS_SHARED | ClassSummaryIndex.FLAG_WRITES_SHARED;
                 }
 
@@ -1532,6 +1747,9 @@ public final class TwoPassMethodAnalyzer {
             }
         }
         if (hasBranches && usesNewLocal) {
+            methodAllowsComputeMaxs = false;
+        }
+        if (hasConditionalSyncFreeBackEdge) {
             methodAllowsComputeMaxs = false;
         }
 
@@ -1646,9 +1864,23 @@ public final class TwoPassMethodAnalyzer {
         return false;
     }
 
-    private static boolean isLoopSyncFree(
-            int startOrd,
-            int endOrd,
+    private static int backwardTargetOrdinal(
+            LabelNode lbl,
+            int backEdgeOrd,
+            Map<LabelNode, Integer> labelToOrdinal
+    ) {
+        if (lbl == null) {
+            return -1;
+        }
+        Integer targetObj = labelToOrdinal.get(lbl);
+        if (targetObj == null) {
+            return -1;
+        }
+        int t = targetObj.intValue();
+        return (t >= 0 && t <= backEdgeOrd) ? t : -1;
+    }
+
+    private static int[] buildLoopYieldPrefix(
             List<AbstractInsnNode> insns,
             String className,
             ClassSummaryIndex summaryIndex,
@@ -1659,50 +1891,138 @@ public final class TwoPassMethodAnalyzer {
             Set<Integer> sharedArrayInsns,
             boolean syncGranularity
     ) {
-        for (int k = startOrd; k <= endOrd; k++) {
-            AbstractInsnNode insn = insns.get(k);
-            int op = insn.getOpcode();
-            if (op == Opcodes.MONITORENTER || op == Opcodes.MONITOREXIT) {
-                return false;
+        int n = insns.size();
+        int[] prefix = new int[n + 1];
+        for (int k = 0; k < n; k++) {
+            int yield = isInsnLoopYieldPoint(
+                    k,
+                    insns.get(k),
+                    className,
+                    summaryIndex,
+                    finalFields,
+                    volatileFields,
+                    syntheticFields,
+                    localEfFields,
+                    sharedArrayInsns,
+                    syncGranularity
+            ) ? 1 : 0;
+            prefix[k + 1] = prefix[k] + yield;
+        }
+        return prefix;
+    }
+
+    private static boolean isInsnLoopYieldPoint(
+            int ord,
+            AbstractInsnNode insn,
+            String className,
+            ClassSummaryIndex summaryIndex,
+            Set<String> finalFields,
+            Set<String> volatileFields,
+            Set<String> syntheticFields,
+            Set<String> localEfFields,
+            Set<Integer> sharedArrayInsns,
+            boolean syncGranularity
+    ) {
+        int op = insn.getOpcode();
+        if (op == Opcodes.MONITORENTER || op == Opcodes.MONITOREXIT) {
+            return true;
+        }
+        if (insn instanceof MethodInsnNode) {
+            MethodInsnNode min = (MethodInsnNode) insn;
+            if (isLoopYieldingCall(min.owner, min.name, min.desc)
+                    || "java/lang/invoke/VarHandle".equals(min.owner)
+                    || (min.owner != null && min.owner.startsWith("dev/rewind/rt/"))) {
+                return true;
             }
-            if (insn instanceof MethodInsnNode) {
-                MethodInsnNode min = (MethodInsnNode) insn;
-                if (isSyncCall(min.owner, min.name, min.desc)
-                        || "java/lang/invoke/VarHandle".equals(min.owner)
-                        || (min.owner != null && min.owner.startsWith("dev/rewind/rt/"))) {
-                    return false;
-                }
-                if (!summaryIndex.isEmpty()) {
-                    int cf = summaryIndex.getMethodFlags(min.owner, min.name, min.desc);
-                    if (cf >= 0) {
-                        if ((cf & ClassSummaryIndex.FLAG_HAS_SYNC) != 0) {
-                            return false;
-                        }
-                        if (!syncGranularity
-                                && (cf & (ClassSummaryIndex.FLAG_READS_SHARED | ClassSummaryIndex.FLAG_WRITES_SHARED)) != 0) {
-                            return false;
-                        }
+            if (!summaryIndex.isEmpty()) {
+                int cf = summaryIndex.getMethodFlags(min.owner, min.name, min.desc);
+                if (cf >= 0) {
+                    if ((cf & ClassSummaryIndex.FLAG_HAS_SYNC) != 0) {
+                        return true;
+                    }
+                    if (!syncGranularity
+                            && (cf & (ClassSummaryIndex.FLAG_READS_SHARED | ClassSummaryIndex.FLAG_WRITES_SHARED)) != 0) {
+                        return true;
                     }
                 }
-            } else if (insn instanceof FieldInsnNode) {
-                FieldInsnNode fin = (FieldInsnNode) insn;
-                if (syncGranularity) {
-                    if (className.equals(fin.owner) && volatileFields.contains(fin.name)) {
-                        return false;
-                    }
-                } else {
-                    if (!isSkippedNonSharedField(
-                            className, fin.owner, fin.name, finalFields, syntheticFields, localEfFields, summaryIndex)) {
-                        return false;
-                    }
+            }
+        } else if (insn instanceof FieldInsnNode) {
+            FieldInsnNode fin = (FieldInsnNode) insn;
+            if (syncGranularity) {
+                if (className.equals(fin.owner) && volatileFields.contains(fin.name)) {
+                    return true;
                 }
-            } else if (!syncGranularity && (isArrayLoadOpcode(op) || isArrayStoreOpcode(op))) {
-                if (sharedArrayInsns.contains(Integer.valueOf(k))) {
-                    return false;
+            } else {
+                if (!isSkippedNonSharedField(
+                        className, fin.owner, fin.name, finalFields, syntheticFields, localEfFields, summaryIndex)) {
+                    return true;
                 }
+            }
+        } else if (!syncGranularity && (isArrayLoadOpcode(op) || isArrayStoreOpcode(op))) {
+            if (sharedArrayInsns.contains(Integer.valueOf(ord))) {
+                return true;
             }
         }
-        return true;
+        return false;
+    }
+
+    private static boolean isLoopYieldingCall(String owner, String name, String desc) {
+        if (owner == null || name == null) {
+            return false;
+        }
+        if ("wait".equals(name) && ("()V".equals(desc) || "(J)V".equals(desc) || "(JI)V".equals(desc))) {
+            return true;
+        }
+        if (("notify".equals(name) || "notifyAll".equals(name)) && "()V".equals(desc)) {
+            return true;
+        }
+        if (AqsCallSiteRewriter.entryPointArgKind(name, desc) != 0) {
+            return true;
+        }
+        if ("java/lang/Thread".equals(owner)) {
+            return YIELDING_THREAD_METHODS.contains(name);
+        }
+        if ("java/util/concurrent/locks/LockSupport".equals(owner)) {
+            return name.startsWith("park") || "unpark".equals(name);
+        }
+        if (owner.startsWith("java/util/concurrent/atomic/")) {
+            return true;
+        }
+        if (owner.startsWith("java/util/concurrent/locks/")) {
+            return YIELDING_LOCK_METHODS.contains(name);
+        }
+        if ("java/util/concurrent/CountDownLatch".equals(owner)) {
+            return "await".equals(name) || "countDown".equals(name);
+        }
+        if ("java/util/concurrent/Semaphore".equals(owner)) {
+            return name.startsWith("acquire")
+                    || name.startsWith("tryAcquire")
+                    || "release".equals(name)
+                    || "drainPermits".equals(name);
+        }
+        if ("java/util/concurrent/CyclicBarrier".equals(owner)) {
+            return "await".equals(name) || "reset".equals(name);
+        }
+        if ("java/util/concurrent/Phaser".equals(owner)) {
+            return name.startsWith("arrive")
+                    || name.startsWith("await")
+                    || "register".equals(name)
+                    || "bulkRegister".equals(name)
+                    || "forceTermination".equals(name);
+        }
+        if ("java/util/concurrent/Exchanger".equals(owner)) {
+            return "exchange".equals(name);
+        }
+        if (YIELDING_QUEUE_OWNERS.contains(owner)) {
+            return YIELDING_QUEUE_METHODS.contains(name);
+        }
+        if (YIELDING_FUTURE_OWNERS.contains(owner)) {
+            return YIELDING_FUTURE_METHODS.contains(name);
+        }
+        if (YIELDING_EXECUTOR_OWNERS.contains(owner)) {
+            return YIELDING_EXECUTOR_METHODS.contains(name);
+        }
+        return false;
     }
 
     private static boolean isSkippedNonSharedField(
@@ -1838,9 +2158,6 @@ public final class TwoPassMethodAnalyzer {
         }
         if ("java/lang/String".equals(owner)) {
             return !"intern".equals(name) && !"format".equals(name);
-        }
-        if ("java/lang/StringBuilder".equals(owner)) {
-            return true;
         }
         if ("java/lang/Objects".equals(owner)) {
             return "equals".equals(name)
@@ -2306,8 +2623,10 @@ public final class TwoPassMethodAnalyzer {
                         wordCursor += sz;
                     }
                     sp = argStart;
+                    long recvVal = VAL_SHARED;
                     if (op != Opcodes.INVOKESTATIC) {
                         long recv = stack[--sp];
+                        recvVal = recv;
                         if (isFreshCollection(recv)) {
                             if ((op == Opcodes.INVOKEVIRTUAL || op == Opcodes.INVOKEINTERFACE)
                                     && isTrackableCollectionCall(min.name)) {
@@ -2328,7 +2647,12 @@ public final class TwoPassMethodAnalyzer {
                         boolean isTimeSeed = isTimeSourceMethod(op, min.owner, min.name, min.desc);
                         long retVal = VAL_NONE;
                         if (isRefType(retType)) {
-                            if (retType.getSort() == Type.ARRAY
+                            if (op == Opcodes.INVOKEVIRTUAL
+                                    && "java/lang/StringBuilder".equals(min.owner)
+                                    && isFreshCollection(recvVal)
+                                    && "Ljava/lang/StringBuilder;".equals(retType.getDescriptor())) {
+                                retVal = recvVal;
+                            } else if (retType.getSort() == Type.ARRAY
                                     && summaryIndex != null
                                     && !summaryIndex.isEmpty()
                                     && (summaryIndex.getMethodFlags(min.owner, min.name, min.desc)
@@ -3277,13 +3601,61 @@ public final class TwoPassMethodAnalyzer {
         }
 
         String readUtf8(int len) {
-            if (len < 0 || pos + len > buf.length) {
-                throw new IndexOutOfBoundsException("EOF");
-            }
-            String s = new String(buf, pos, len, StandardCharsets.UTF_8);
+            String s = decodeModifiedUtf8(buf, pos, len);
             pos += len;
             return s;
         }
+    }
+
+    /** Decodes JVM Modified UTF-8 (JVMS §4.4.7) from {@code buf[offset .. offset + len)}. */
+    static String decodeModifiedUtf8(byte[] buf, int offset, int len) {
+        if (buf == null || len < 0 || offset < 0 || offset + len > buf.length) {
+            throw new IndexOutOfBoundsException("EOF");
+        }
+        int end = offset + len;
+        char[] chars = new char[len];
+        int charIdx = 0;
+        int p = offset;
+        while (p < end) {
+            int b1 = buf[p] & 0xFF;
+            if ((b1 & 0x80) == 0) {
+                chars[charIdx++] = (char) b1;
+                p++;
+            } else if ((b1 & 0xE0) == 0xC0) {
+                if (p + 1 >= end) {
+                    chars[charIdx++] = '\uFFFD';
+                    p++;
+                } else {
+                    int b2 = buf[p + 1] & 0xFF;
+                    if ((b2 & 0xC0) != 0x80) {
+                        chars[charIdx++] = '\uFFFD';
+                        p++;
+                    } else {
+                        chars[charIdx++] = (char) (((b1 & 0x1F) << 6) | (b2 & 0x3F));
+                        p += 2;
+                    }
+                }
+            } else if ((b1 & 0xF0) == 0xE0) {
+                if (p + 2 >= end) {
+                    chars[charIdx++] = '\uFFFD';
+                    p++;
+                } else {
+                    int b2 = buf[p + 1] & 0xFF;
+                    int b3 = buf[p + 2] & 0xFF;
+                    if ((b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
+                        chars[charIdx++] = '\uFFFD';
+                        p++;
+                    } else {
+                        chars[charIdx++] = (char) (((b1 & 0x0F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F));
+                        p += 3;
+                    }
+                }
+            } else {
+                chars[charIdx++] = '\uFFFD';
+                p++;
+            }
+        }
+        return new String(chars, 0, charIdx);
     }
 
     private static Set<String> unmodifiableSet(String... values) {

@@ -4,8 +4,11 @@ import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -92,6 +95,8 @@ public final class EventLog implements AutoCloseable {
         }
     }
 
+    public static final long DEFAULT_MAX_DEFERRED_BYTES = 4L * 1024L * 1024L;
+
     private static final int DEFERRED_CHUNK_SIZE = 16384;
     private static final int MAX_FIELD_CACHE_SIZE = 4096;
 
@@ -116,10 +121,13 @@ public final class EventLog implements AutoCloseable {
     }
 
     private final Path path;
+    private final long maxDeferredBytes;
     private OutputStream out;
+    private Path spillPath = null;
     private List<byte[]> deferredChunks;
     private byte[] currentChunk;
     private int currentChunkPos = 0;
+    private long deferredBytes = 0L;
     private final MessageDigest digest;
     private long eventCount = 0;
     private String cachedHash = null;
@@ -133,11 +141,19 @@ public final class EventLog implements AutoCloseable {
     private final HashMap<String, byte[]> tidCache = new HashMap<>();
 
     public EventLog(Path path) throws IOException {
-        this(path, false);
+        this(path, false, DEFAULT_MAX_DEFERRED_BYTES);
     }
 
     public EventLog(Path path, boolean deferFileWrite) throws IOException {
+        this(path, deferFileWrite, DEFAULT_MAX_DEFERRED_BYTES);
+    }
+
+    public EventLog(Path path, boolean deferFileWrite, long maxDeferredBytes) throws IOException {
+        if (maxDeferredBytes < 0L) {
+            throw new IllegalArgumentException("maxDeferredBytes must be >= 0");
+        }
         this.path = path;
+        this.maxDeferredBytes = maxDeferredBytes;
         if (deferFileWrite) {
             this.deferredChunks = new ArrayList<>();
             this.currentChunk = new byte[DEFERRED_CHUNK_SIZE];
@@ -153,6 +169,14 @@ public final class EventLog implements AutoCloseable {
         } catch (NoSuchAlgorithmException e) {
             throw new IOException("SHA-256 unavailable", e);
         }
+    }
+
+    public synchronized long getDeferredBytesInMemory() {
+        return deferredBytes;
+    }
+
+    public synchronized boolean isDeferredSpilled() {
+        return spillPath != null;
     }
 
     public synchronized void append(CanonicalEvent event) throws IOException {
@@ -199,7 +223,12 @@ public final class EventLog implements AutoCloseable {
                 throw e;
             }
         } else if (deferredChunks != null) {
-            writeDeferred(scratch, 0, len);
+            if (len > maxDeferredBytes - deferredBytes) {
+                spillDeferredToDiskLocked(scratch, 0, len);
+            } else {
+                writeDeferred(scratch, 0, len);
+                deferredBytes += len;
+            }
         }
     }
 
@@ -211,6 +240,39 @@ public final class EventLog implements AutoCloseable {
         return firstIoError;
     }
 
+    private void spillDeferredToDiskLocked(byte[] src, int off, int len) throws IOException {
+        try {
+            Path parent = path.getParent();
+            Path spillDir;
+            if (parent != null) {
+                Files.createDirectories(parent);
+                spillDir = parent;
+            } else {
+                spillDir = path.toAbsolutePath().getParent();
+            }
+            String baseName = path.getFileName() != null ? path.getFileName().toString() : "events.jsonl";
+            Path side = Files.createTempFile(spillDir, "." + baseName + ".", ".defer.tmp");
+            spillPath = side;
+            out = new BufferedOutputStream(Files.newOutputStream(side), 8192);
+            if (deferredChunks != null) {
+                for (byte[] chunk : deferredChunks) {
+                    out.write(chunk);
+                }
+            }
+            if (currentChunk != null && currentChunkPos > 0) {
+                out.write(currentChunk, 0, currentChunkPos);
+            }
+            out.write(src, off, len);
+            deferredChunks = null;
+            currentChunk = null;
+            currentChunkPos = 0;
+            deferredBytes = 0L;
+        } catch (IOException e) {
+            abandonFileLocked(e);
+            throw e;
+        }
+    }
+
     private void abandonFileLocked(IOException e) {
         if (firstIoError == null) {
             firstIoError = e;
@@ -220,11 +282,21 @@ public final class EventLog implements AutoCloseable {
         deferredChunks = null;
         currentChunk = null;
         currentChunkPos = 0;
+        deferredBytes = 0L;
+        Path side = spillPath;
+        spillPath = null;
         if (stream != null) {
             try {
                 stream.close();
             } catch (IOException ignored) {
                 // already failed; the first error is kept
+            }
+        }
+        if (side != null) {
+            try {
+                Files.deleteIfExists(side);
+            } catch (IOException ignored) {
+                // already failed; best-effort spill cleanup
             }
         }
     }
@@ -233,7 +305,28 @@ public final class EventLog implements AutoCloseable {
         if (closed) {
             return;
         }
-        if (out == null && deferredChunks != null) {
+        if (spillPath != null) {
+            try {
+                if (out != null) {
+                    OutputStream stream = out;
+                    out = null;
+                    stream.flush();
+                    stream.close();
+                }
+                Path side = spillPath;
+                try {
+                    Files.move(side, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(side, path, StandardCopyOption.REPLACE_EXISTING);
+                }
+                spillPath = null;
+                out = new BufferedOutputStream(
+                        Files.newOutputStream(path, StandardOpenOption.WRITE, StandardOpenOption.APPEND), 8192);
+            } catch (IOException e) {
+                abandonFileLocked(e);
+                throw e;
+            }
+        } else if (out == null && deferredChunks != null) {
             Path parent = path.getParent();
             try {
                 if (parent != null) {
@@ -249,6 +342,7 @@ public final class EventLog implements AutoCloseable {
                 deferredChunks = null;
                 currentChunk = null;
                 currentChunkPos = 0;
+                deferredBytes = 0L;
                 out.flush();
             } catch (IOException e) {
                 abandonFileLocked(e);
@@ -301,9 +395,29 @@ public final class EventLog implements AutoCloseable {
         deferredChunks = null;
         currentChunk = null;
         currentChunkPos = 0;
-        if (out != null) {
-            OutputStream stream = out;
-            out = null;
+        deferredBytes = 0L;
+        Path side = spillPath;
+        spillPath = null;
+        OutputStream stream = out;
+        out = null;
+        if (side != null) {
+            try {
+                if (stream != null) {
+                    stream.close();
+                }
+            } catch (IOException e) {
+                if (firstIoError == null) {
+                    firstIoError = e;
+                }
+                throw e;
+            } finally {
+                try {
+                    Files.deleteIfExists(side);
+                } catch (IOException ignored) {
+                    // best-effort spill cleanup
+                }
+            }
+        } else if (stream != null) {
             try {
                 stream.flush();
                 stream.close();

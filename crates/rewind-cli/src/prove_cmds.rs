@@ -6,7 +6,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
 use rewind_cli_common::cli::{CliUnmanagedPolicy, SnapshotCliArgs};
 use rewind_cli_common::commands::{
-    flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe, CliBackend,
+    detect_inputs_drift, flush_ignoring_broken_pipe, load_recorded_launch_policy,
+    write_line_ignoring_broken_pipe, CliBackend, ExistingRunContext,
 };
 use rewind_core::analysis::recommended_verify_seeds;
 use rewind_core::fault_spec::parse_fault_spec_args;
@@ -15,7 +16,7 @@ use rewind_core::prove::{
     prove_schedule_causation, verify_proof, CausalProof, ProofVerdict, ProveBuildConfig,
     ProveConfig,
 };
-use rewind_core::runner::{wall_timeout_ms_from_env, RunMode, RunRequest, WorkerAdapter};
+use rewind_core::runner::{wall_timeout_ms_from_env, RunMode, RunRequest};
 #[cfg(test)]
 use rewind_core::schema::PerturbationConfig;
 use rewind_core::schema::{
@@ -107,7 +108,7 @@ pub struct ProveArgs {
     pub executor_descriptors: Option<PathBuf>,
 
     /// Maximum artificial queue dispatch delay in milliseconds for executor/queue tasks.
-    #[arg(long, value_name = "MS")]
+    #[arg(long, alias = "queue-delay", value_name = "MS")]
     pub queue_delay_max_ms: Option<u64>,
 
     /// Deterministic fault-injection specification (JSON file path, inline JSON, or inline rule).
@@ -209,39 +210,107 @@ pub struct ProveBuildArgs {
     /// Gradle tasks to prove (`:sub-a:gen :sub-b:use` or `check`).
     #[arg(
         trailing_var_arg = true,
-        allow_hyphen_values = true,
         value_name = "TASKS",
         help_heading = "Arguments"
     )]
     pub tasks: Vec<String>,
 }
 
-fn resolve_adapter(
+fn resolve_adapter_detailed(
     choice: RuntimeChoice,
     rec: &RunRecord,
     jvm: &JvmCliExtra,
     python: &PythonCliExtra,
-) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+) -> Result<ExistingRunContext> {
     let runtime = match choice {
         RuntimeChoice::Auto => rec.runtime,
         RuntimeChoice::Jvm => RuntimeKind::Jvm,
         RuntimeChoice::Python => RuntimeKind::Python,
     };
     match runtime {
-        RuntimeKind::Jvm => JvmBackend { extra: jvm.clone() }.resolve_for_existing(rec),
+        RuntimeKind::Jvm => JvmBackend { extra: jvm.clone() }.resolve_for_existing_detailed(rec),
         RuntimeKind::Python => PythonBackend {
             extra: python.clone(),
         }
-        .resolve_for_existing(rec),
+        .resolve_for_existing_detailed(rec),
     }
 }
 
-fn build_prove_template_req(
+fn extract_flag_path_from_command(command: &[String], flag: &str) -> Option<PathBuf> {
+    let eq_prefix = format!("{flag}=");
+    let mut iter = command.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            if let Some(val) = iter.next() {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(PathBuf::from(trimmed));
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix(&eq_prefix) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    None
+}
+
+fn extract_project_root_from_command(command: &[String]) -> Option<PathBuf> {
+    extract_flag_path_from_command(command, "--project-root")
+        .or_else(|| extract_flag_path_from_command(command, "--cwd"))
+}
+
+fn apply_proof_replay_config(rec: &mut RunRecord, proof: &CausalProof) {
+    let Some(rc) = proof.replay_config.as_ref() else {
+        return;
+    };
+    if rec.command.is_empty() && !rc.command.is_empty() {
+        rec.command = rc.command.clone();
+    } else if !rc.command.is_empty() {
+        if rec.command.first().map(Path::new).is_none_or(|p| !p.is_file())
+            && rc.command.first().map(Path::new).is_some_and(|p| p.is_file())
+        {
+            let existing_proj_root = extract_project_root_from_command(&rec.command);
+            rec.command = rc.command.clone();
+            if extract_project_root_from_command(&rec.command).is_none() {
+                if let Some(proj_root) = existing_proj_root {
+                    rec.command.push("--project-root".to_string());
+                    rec.command
+                        .push(proj_root.to_string_lossy().into_owned());
+                }
+            }
+        } else if extract_project_root_from_command(&rec.command).is_none() {
+            if let Some(proj_root) = extract_project_root_from_command(&rc.command) {
+                rec.command.push("--project-root".to_string());
+                rec.command
+                    .push(proj_root.to_string_lossy().into_owned());
+            }
+        }
+    }
+}
+
+fn build_prove_template_req_with_dir(
     args: &ProveArgs,
     rec: &RunRecord,
+    parent_dir: Option<&Path>,
     target_kind: String,
     preempt_on: String,
+    current_inputs_hash: Option<String>,
+    current_runtime_version: Option<String>,
 ) -> Result<Option<RunRequest>> {
+    let policy = load_recorded_launch_policy(rec, parent_dir);
+    let effective_inputs_hash = current_inputs_hash.unwrap_or_else(|| rec.inputs_hash.clone());
+    let effective_runtime_version =
+        current_runtime_version.unwrap_or_else(|| rec.runtime_version.clone());
+    if let Some(drift) = detect_inputs_drift(&rec.inputs_hash, &effective_inputs_hash) {
+        eprintln!(
+            "warning: inputsDrift detected in prove for {} (parent={} current={})",
+            rec.run_id, drift.parent_inputs_hash, drift.current_inputs_hash
+        );
+    }
+
     let fault_specs = parse_fault_spec_args(&args.fault_spec)?;
     let executor_descriptors = args.executor_descriptors.as_ref().map(|path| {
         if path.exists() {
@@ -286,8 +355,8 @@ fn build_prove_template_req(
         max_steps: rec.max_steps,
         timeout_virtual_ns: rec.timeout_virtual_ns,
         debug: false,
-        inputs_hash: rec.inputs_hash.clone(),
-        runtime_version: rec.runtime_version.clone(),
+        inputs_hash: effective_inputs_hash,
+        runtime_version: effective_runtime_version,
         unmanaged_block_ms: std::env::var("REWIND_UNMANAGED_BLOCK_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -318,23 +387,33 @@ fn build_prove_template_req(
             rec.locale.clone()
         },
         perturbations,
-        pct_horizon: None,
-        conflict_sites: Vec::new(),
-        first_concurrent_step: None,
-        last_concurrent_step: None,
+        pct_horizon: policy.pct_horizon,
+        conflict_sites: policy.conflict_sites,
+        first_concurrent_step: policy.first_concurrent_step,
+        last_concurrent_step: policy.last_concurrent_step,
         pass_fast: false,
         no_cache: true,
         wall_timeout_ms: wall_timeout_ms_from_env(),
         forced_step: None,
         forced_tid: None,
         record_branch_points: false,
-        port_isolation: false,
-        port_range_base: None,
-        port_range_size: None,
-        netns: false,
+        port_isolation: policy.port_isolation,
+        port_range_base: policy.port_range_base,
+        port_range_size: policy.port_range_size,
+        netns: policy.netns,
         snapshot: args.snapshot.to_run_config(),
-        no_warm_pool: args.no_warm_pool,
+        no_warm_pool: args.no_warm_pool || policy.no_warm_pool,
     }))
+}
+
+#[cfg(test)]
+fn build_prove_template_req(
+    args: &ProveArgs,
+    rec: &RunRecord,
+    target_kind: String,
+    preempt_on: String,
+) -> Result<Option<RunRequest>> {
+    build_prove_template_req_with_dir(args, rec, None, target_kind, preempt_on, None, None)
 }
 
 fn normalize_task_order(order: &Option<Vec<String>>) -> Option<Vec<String>> {
@@ -757,7 +836,7 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
                 .or(input_proof.original_run_id.as_deref())
                 .or_else(|| input_proof.fail_twin.as_ref().map(|t| t.run_id.as_str()))
                 .or_else(|| input_proof.pass_twin.as_ref().map(|t| t.run_id.as_str()));
-            let (store, rec) =
+            let (store, mut rec) =
                 match ref_id.map(|id| resolve_store_for_run(id, args.store.as_deref(), None)) {
                     Some(Ok((store, rec, _, _))) => (store, rec),
                     _ => {
@@ -768,9 +847,11 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
                         (store, synth_rec)
                     }
                 };
-            let (adapter, _, _) =
-                resolve_adapter(args.runtime, &rec, &args.jvm, &args.python.extra())?;
-            let res = verify_proof(Some(&store), Some(adapter.as_ref()), &input_proof, None)?;
+            apply_proof_replay_config(&mut rec, &input_proof);
+            let existing =
+                resolve_adapter_detailed(args.runtime, &rec, &args.jvm, &args.python.extra())?;
+            let res =
+                verify_proof(Some(&store), Some(existing.adapter.as_ref()), &input_proof, None)?;
             resolved_store = Some(store);
             res
         };
@@ -829,13 +910,21 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
         .as_deref()
         .context("RUN_ID is required unless --verify is provided")?;
     let (store, rec, run_dir, _) = resolve_store_for_run(run_id, args.store.as_deref(), None)?;
-    let (adapter, target_kind, preempt_on) =
-        resolve_adapter(args.runtime, &rec, &args.jvm, &args.python.extra())?;
+    let existing = resolve_adapter_detailed(args.runtime, &rec, &args.jvm, &args.python.extra())?;
     let expected_sig = crate::commands::load_expected_signature(
         &args.expected_signature,
         args.signature_file.as_deref(),
     )?;
-    let template_req = build_prove_template_req(args, &rec, target_kind, preempt_on)?;
+    let template_req = build_prove_template_req_with_dir(
+        args,
+        &rec,
+        Some(&run_dir),
+        existing.target_kind,
+        existing.preempt_on,
+        existing.inputs_hash,
+        existing.runtime_version,
+    )?;
+    let no_warm_pool = args.no_warm_pool || template_req.as_ref().is_some_and(|r| r.no_warm_pool);
     let cfg = ProveConfig {
         max_probes: args.max_probes,
         out_path: args.out.clone(),
@@ -844,20 +933,22 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
         deciding_step: args.deciding_step,
         snapshot: args.snapshot.to_run_config(),
         jobs: args.jobs,
-        no_warm_pool: args.no_warm_pool,
+        no_warm_pool,
         debug: false,
         expected_signature: expected_sig,
     };
 
     let proof = match args.mode {
-        ProveModeArg::Auto => prove_auto(&store, adapter.as_ref(), &rec.run_id, &cfg)?,
+        ProveModeArg::Auto => prove_auto(&store, existing.adapter.as_ref(), &rec.run_id, &cfg)?,
         ProveModeArg::Schedule => {
-            prove_schedule_causation(&store, adapter.as_ref(), &rec.run_id, &cfg)?
+            prove_schedule_causation(&store, existing.adapter.as_ref(), &rec.run_id, &cfg)?
         }
         ProveModeArg::Perturbation => {
-            prove_perturbation_causation(&store, adapter.as_ref(), &rec.run_id, &cfg)?
+            prove_perturbation_causation(&store, existing.adapter.as_ref(), &rec.run_id, &cfg)?
         }
-        ProveModeArg::Env => prove_env_causation(&store, adapter.as_ref(), &rec.run_id, &cfg)?,
+        ProveModeArg::Env => {
+            prove_env_causation(&store, existing.adapter.as_ref(), &rec.run_id, &cfg)?
+        }
     };
 
     let proof_path = args
@@ -1920,5 +2011,365 @@ fi
             txt_false.contains("signature_matched: false"),
             "txt_false={txt_false}"
         );
+    }
+
+    #[test]
+    fn build_prove_template_req_with_dir_restores_recorded_launch_policy_and_updates_inputs_hash() {
+        use clap::Parser;
+        use tempfile::tempdir;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: ProveArgs,
+        }
+
+        let parsed = Wrap::try_parse_from(["prove", "orig0001"]).unwrap();
+        let dir = tempdir().unwrap();
+        let wc = serde_json::json!({
+            "runId": "orig0001",
+            "runDir": dir.path().to_string_lossy(),
+            "mode": "run",
+            "strategy": "pct",
+            "seed": 5,
+            "depth": 3,
+            "maxSteps": 1000,
+            "timeoutVirtualNs": 30_000_000_000_u64,
+            "forkFromStep": null,
+            "parentSchedulePath": null,
+            "parentEventsPath": null,
+            "target": "com.example.RaceTest#testRace",
+            "targetKind": "junit",
+            "preemptOn": "line",
+            "debug": false,
+            "unmanagedBlockMs": 2000,
+            "portIsolation": true,
+            "portRangeStart": 22000,
+            "portRangeEnd": 22063,
+            "conflictSites": ["Race.java:42"],
+            "pctHorizon": 33,
+            "firstConcurrentStep": 2,
+            "lastConcurrentStep": 40
+        });
+        std::fs::write(
+            dir.path().join(".worker_config.json"),
+            serde_json::to_string_pretty(&wc).unwrap(),
+        )
+        .unwrap();
+
+        let rec = RunRecord {
+            format_version: 1,
+            run_id: "orig0001".to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21.0.1".to_string(),
+            target: "com.example.RaceTest#testRace".to_string(),
+            command: vec!["java".to_string()],
+            inputs_hash: "sha256:orig".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 5,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps: 40,
+            virtual_time_ns: 0,
+            event_count: 2,
+            event_hash: "sha256:ev".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-11T00:00:00Z".to_string(),
+            duration_ms: 10,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        };
+
+        let tmpl = build_prove_template_req_with_dir(
+            &parsed.args,
+            &rec,
+            Some(dir.path()),
+            "junit".to_string(),
+            "line".to_string(),
+            Some("sha256:drifted".to_string()),
+            Some("21.0.2".to_string()),
+        )
+        .unwrap()
+        .expect("template_req expected");
+
+        assert!(tmpl.port_isolation);
+        assert_eq!(tmpl.port_range_base, Some(22000));
+        assert_eq!(tmpl.port_range_size, Some(64));
+        assert_eq!(tmpl.conflict_sites, vec!["Race.java:42"]);
+        assert_eq!(tmpl.pct_horizon, Some(33));
+        assert_eq!(tmpl.first_concurrent_step, Some(2));
+        assert_eq!(tmpl.last_concurrent_step, Some(40));
+        assert_eq!(tmpl.inputs_hash, "sha256:drifted");
+        assert_eq!(tmpl.runtime_version, "21.0.2");
+    }
+
+    #[test]
+    fn prove_args_accept_queue_delay_alias() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: ProveArgs,
+        }
+
+        let parsed = Wrap::try_parse_from(["prove", "orig0001", "--queue-delay", "250"]).unwrap();
+        assert_eq!(parsed.args.queue_delay_max_ms, Some(250));
+    }
+
+    #[test]
+    fn apply_proof_replay_config_extracts_project_root_and_preserves_recorded_cwd() {
+        use rewind_core::prove::ProofReplayConfig;
+        use rewind_core::schema::{
+            PerturbationConfig, RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+            DEFAULT_VIRTUAL_CPUS,
+        };
+
+        assert_eq!(
+            extract_project_root_from_command(&[
+                "python".into(),
+                "-m".into(),
+                "rewindpy.fork_server".into(),
+                "--project-root".into(),
+                "/tmp/proj".into(),
+            ]),
+            Some(PathBuf::from("/tmp/proj"))
+        );
+        assert_eq!(
+            extract_project_root_from_command(&[
+                "python".into(),
+                "--project-root=/tmp/proj".into(),
+            ]),
+            Some(PathBuf::from("/tmp/proj"))
+        );
+        assert_eq!(
+            extract_project_root_from_command(&[
+                "python".into(),
+                "--cwd".into(),
+                "/tmp/proj".into(),
+            ]),
+            Some(PathBuf::from("/tmp/proj"))
+        );
+        assert_eq!(
+            extract_project_root_from_command(&[
+                "python".into(),
+                "--cwd".into(),
+                "/tmp/other".into(),
+                "--project-root".into(),
+                "/tmp/proj".into(),
+            ]),
+            Some(PathBuf::from("/tmp/proj"))
+        );
+
+        let make_rec = |command: Vec<String>| RunRecord {
+            format_version: 1,
+            run_id: "orig0001".to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.13.18".to_string(),
+            target: "test_sample.py::test_race".to_string(),
+            command,
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 7,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps: 4,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: "sha256:ev".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-13T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        };
+
+        let make_replay_cfg = |command: Vec<String>| ProofReplayConfig {
+            runtime: RuntimeKind::Python,
+            target: "test_sample.py::test_race".to_string(),
+            target_kind: "pytest".to_string(),
+            preempt_on: "shared-op".to_string(),
+            command,
+            inputs_hash: "sha256:00".to_string(),
+            runtime_version: "3.13.18".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 7,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            perturbations: PerturbationConfig::default(),
+        };
+
+        // a) Empty rec.command adopts proof.replay_config.command verbatim.
+        let mut proof = sample_schedule_proof();
+        let expected_cmd = vec![
+            "/tmp/venv/bin/python".to_string(),
+            "-m".to_string(),
+            "rewindpy.fork_server".to_string(),
+            "--project-root".to_string(),
+            "/tmp/myproj".to_string(),
+        ];
+        proof.replay_config = Some(make_replay_cfg(expected_cmd.clone()));
+        let mut rec_empty = make_rec(Vec::new());
+        apply_proof_replay_config(&mut rec_empty, &proof);
+        assert_eq!(rec_empty.command, expected_cmd);
+
+        // b) Non-empty rec.command without --project-root gets --project-root appended from replay_config.
+        let mut rec_worker = make_rec(vec![
+            "/path/py".to_string(),
+            "-m".to_string(),
+            "rewindpy.worker".to_string(),
+        ]);
+        apply_proof_replay_config(&mut rec_worker, &proof);
+        assert_eq!(
+            rec_worker.command,
+            vec![
+                "/path/py".to_string(),
+                "-m".to_string(),
+                "rewindpy.worker".to_string(),
+                "--project-root".to_string(),
+                "/tmp/myproj".to_string(),
+            ]
+        );
+
+        // c) End-to-end adapter resolution preserves recorded cwd and python_exe.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use tempfile::tempdir;
+
+            let tmp = tempdir().unwrap();
+            let proj_dir = std::fs::canonicalize(tmp.path()).unwrap();
+            let fake_py = proj_dir.join("python");
+            std::fs::write(&fake_py, "#!/bin/sh\necho '3.13.18'\necho '1'\n").unwrap();
+            let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_py, perms).unwrap();
+            std::fs::write(proj_dir.join("test_sample.py"), "def test_race(): pass\n").unwrap();
+
+            let mut unix_proof = sample_schedule_proof();
+            unix_proof.replay_config = Some(make_replay_cfg(vec![
+                fake_py.to_string_lossy().into_owned(),
+                "-m".to_string(),
+                "rewindpy.fork_server".to_string(),
+                "--project-root".to_string(),
+                proj_dir.to_string_lossy().into_owned(),
+            ]));
+
+            let mut rec = make_rec(Vec::new());
+            apply_proof_replay_config(&mut rec, &unix_proof);
+            let existing = resolve_adapter_detailed(
+                RuntimeChoice::Auto,
+                &rec,
+                &JvmCliExtra::default(),
+                &PythonCliExtra::default(),
+            )
+            .unwrap();
+
+            let req = RunRequest {
+                runtime: RuntimeKind::Python,
+                target: rec.target.clone(),
+                mode: RunMode::Check,
+                strategy: StrategyKind::Pct,
+                seed: 7,
+                depth: 3,
+                max_steps: 1000,
+                timeout_virtual_ns: 30_000_000_000,
+                debug: false,
+                inputs_hash: "sha256:00".to_string(),
+                runtime_version: "3.13.18".to_string(),
+                unmanaged_block_ms: 2000,
+                target_kind: existing.target_kind,
+                preempt_on: existing.preempt_on,
+                detect_external_io: false,
+                fail_on_external_io: false,
+                fault_inject: Vec::new(),
+                granularity: "full".to_string(),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                perturbations: PerturbationConfig::default(),
+                pct_horizon: None,
+                conflict_sites: Vec::new(),
+                first_concurrent_step: None,
+                last_concurrent_step: None,
+                pass_fast: false,
+                no_cache: true,
+                wall_timeout_ms: wall_timeout_ms_from_env(),
+                forced_step: None,
+                forced_tid: None,
+                record_branch_points: false,
+                port_isolation: false,
+                port_range_base: None,
+                port_range_size: None,
+                netns: false,
+                snapshot: Default::default(),
+                no_warm_pool: false,
+            };
+            let run_dir = proj_dir.join("run");
+            let cfg_path = run_dir.join(".worker_config.json");
+            let cmd = existing.adapter.build_command(&req, &run_dir, &cfg_path).unwrap();
+            assert_eq!(cmd.cwd, Some(proj_dir));
+            assert_eq!(cmd.program, fake_py.to_string_lossy());
+        }
     }
 }

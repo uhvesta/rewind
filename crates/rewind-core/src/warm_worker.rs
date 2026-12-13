@@ -92,6 +92,8 @@ pub struct WarmWorkerStats {
     pub retired_workers: usize,
     /// Retirements by reason code (the part of `retireReason` before the first `:`).
     pub retire_reasons: BTreeMap<String, usize>,
+    /// First reason warm execution fell back to one-shot workers, if any.
+    pub fallback_reason: Option<String>,
 }
 
 /// Sidecar written into the run directory of the run after which a warm worker was retired.
@@ -168,6 +170,42 @@ fn write_lifecycle_sidecar(run_dir: &std::path::Path, reason: &str, surviving_th
     if let Ok(mut text) = serde_json::to_string_pretty(&doc) {
         text.push('\n');
         let _ = std::fs::write(run_dir.join(WORKER_LIFECYCLE_FILE), text);
+    }
+}
+
+const MAX_SKIPPED_NOISE_LINES: usize = 5;
+
+fn is_valid_ping_json(val: &serde_json::Value) -> bool {
+    val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+        || val
+            .get("op")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("pong") || s.eq_ignore_ascii_case("ready"))
+        || val.get("status").and_then(|v| v.as_str()).is_some_and(|s| {
+            s.eq_ignore_ascii_case("pong")
+                || s.eq_ignore_ascii_case("ready")
+                || s.eq_ignore_ascii_case("ok")
+        })
+}
+
+fn is_protocol_error_json(val: &serde_json::Value) -> bool {
+    val.get("op")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+        || val.get("ok").and_then(|v| v.as_bool()) == Some(false)
+}
+
+fn push_skipped_noise(skipped_lines: &mut Vec<String>, line: &str) {
+    if skipped_lines.len() < MAX_SKIPPED_NOISE_LINES {
+        skipped_lines.push(line.to_string());
+    }
+}
+
+fn format_skipped_noise(skipped_lines: &[String]) -> String {
+    if skipped_lines.is_empty() {
+        String::new()
+    } else {
+        format!(" (skipped stdout sample: {})", skipped_lines.join(" | "))
     }
 }
 
@@ -299,28 +337,47 @@ impl WarmWorkerClient {
     /// Send `{"op":"ping"}` and validate a `pong` / `ready` / `{"ok":true}` handshake reply.
     pub fn ping(&mut self) -> Result<()> {
         self.send_request(&WarmWorkerRequest::Ping)?;
-        let line = self
-            .read_non_empty_line_timeout(Duration::from_millis(self.wall_timeout_ms))
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        if line.eq_ignore_ascii_case("pong") || line.eq_ignore_ascii_case("ready") {
-            return Ok(());
+        let timeout = Duration::from_millis(self.wall_timeout_ms);
+        let deadline = Instant::now() + timeout;
+        let mut skipped_lines: Vec<String> = Vec::new();
+        loop {
+            let remaining = match deadline.checked_duration_since(Instant::now()) {
+                Some(rem) if !rem.is_zero() => rem,
+                _ => {
+                    self.guard.kill_and_reap();
+                    bail!(
+                        "warm worker ping timed out after {}ms{}",
+                        self.wall_timeout_ms,
+                        format_skipped_noise(&skipped_lines)
+                    );
+                }
+            };
+            let line = match self.read_non_empty_line_timeout(remaining) {
+                Ok(l) => l,
+                Err(e) => {
+                    return Err(anyhow::anyhow!(
+                        "{e}{}",
+                        format_skipped_noise(&skipped_lines)
+                    ));
+                }
+            };
+            if line.eq_ignore_ascii_case("pong") || line.eq_ignore_ascii_case("ready") {
+                return Ok(());
+            }
+            if line.starts_with('{') {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
+                    if val.is_object() {
+                        if is_valid_ping_json(&val) {
+                            return Ok(());
+                        }
+                        if is_protocol_error_json(&val) {
+                            bail!("unexpected warm worker ping response: {line}");
+                        }
+                    }
+                }
+            }
+            push_skipped_noise(&mut skipped_lines, &line);
         }
-        let val: serde_json::Value = serde_json::from_str(&line)
-            .with_context(|| format!("invalid warm worker ping response: {line}"))?;
-        let ok = val.get("ok").and_then(|v| v.as_bool()) == Some(true)
-            || val
-                .get("op")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case("pong") || s.eq_ignore_ascii_case("ready"))
-            || val.get("status").and_then(|v| v.as_str()).is_some_and(|s| {
-                s.eq_ignore_ascii_case("pong")
-                    || s.eq_ignore_ascii_case("ready")
-                    || s.eq_ignore_ascii_case("ok")
-            });
-        if !ok {
-            bail!("unexpected warm worker ping response: {line}");
-        }
-        Ok(())
     }
 
     /// Send a `Run` request and decode the resulting `WorkerResult` line with an explicit timeout.
@@ -346,31 +403,65 @@ impl WarmWorkerClient {
             env: env.clone(),
         })
         .map_err(WarmRunError::Transport)?;
-        let line = self.read_non_empty_line_timeout(timeout)?;
-        let val: serde_json::Value = serde_json::from_str(&line)
-            .with_context(|| format!("invalid warm worker result JSON: {line}"))
-            .map_err(WarmRunError::Transport)?;
-        if val
-            .get("op")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s == "result")
-        {
-            let inner = val
-                .get("result")
-                .cloned()
-                .context("warm worker result wrapper missing 'result' field")
-                .map_err(WarmRunError::Transport)?;
-            let lifecycle = WarmRunLifecycle::from_rpc(&val, &inner);
-            let result = serde_json::from_value(inner)
-                .context("failed to decode wrapped WorkerResult")
-                .map_err(WarmRunError::Transport)?;
-            Ok(WarmRunReply { result, lifecycle })
-        } else {
-            let lifecycle = WarmRunLifecycle::from_rpc(&val, &val);
-            let result = serde_json::from_value(val)
-                .context("failed to decode WorkerResult")
-                .map_err(WarmRunError::Transport)?;
-            Ok(WarmRunReply { result, lifecycle })
+        let deadline = Instant::now() + timeout;
+        let mut skipped_lines: Vec<String> = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.guard.kill_and_reap();
+                return Err(WarmRunError::Timeout(
+                    timeout.as_millis().min(u64::MAX as u128) as u64,
+                ));
+            }
+            let line = match self.read_non_empty_line_timeout(remaining) {
+                Ok(l) => l,
+                Err(WarmRunError::Transport(err)) if !skipped_lines.is_empty() => {
+                    return Err(WarmRunError::Transport(anyhow::anyhow!(
+                        "{err}{}",
+                        format_skipped_noise(&skipped_lines)
+                    )));
+                }
+                Err(e) => return Err(e),
+            };
+            if !line.starts_with('{') {
+                push_skipped_noise(&mut skipped_lines, &line);
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                push_skipped_noise(&mut skipped_lines, &line);
+                continue;
+            };
+            if !val.is_object() {
+                push_skipped_noise(&mut skipped_lines, &line);
+                continue;
+            }
+            if val.get("op").and_then(|v| v.as_str()) == Some("result") {
+                let inner = val
+                    .get("result")
+                    .cloned()
+                    .context("warm worker result wrapper missing 'result' field")
+                    .map_err(WarmRunError::Transport)?;
+                let lifecycle = WarmRunLifecycle::from_rpc(&val, &inner);
+                let result = serde_json::from_value(inner)
+                    .context("failed to decode wrapped WorkerResult")
+                    .map_err(WarmRunError::Transport)?;
+                return Ok(WarmRunReply { result, lifecycle });
+            } else if is_protocol_error_json(&val) {
+                return Err(WarmRunError::Transport(anyhow::anyhow!(
+                    "warm worker returned error frame: {line}"
+                )));
+            } else if val.get("op").is_none()
+                && val.get("status").and_then(|v| v.as_str()).is_some()
+                && val.get("exitCode").is_some()
+            {
+                if let Ok(result) = serde_json::from_value::<WorkerResult>(val.clone()) {
+                    let lifecycle = WarmRunLifecycle::from_rpc(&val, &val);
+                    return Ok(WarmRunReply { result, lifecycle });
+                }
+                push_skipped_noise(&mut skipped_lines, &line);
+            } else {
+                push_skipped_noise(&mut skipped_lines, &line);
+            }
         }
     }
 
@@ -453,6 +544,8 @@ pub struct WarmWorkerPool {
     verification_mismatches: AtomicUsize,
     retired_workers: AtomicUsize,
     retire_reasons: Mutex<BTreeMap<String, usize>>,
+    warned_fallback: AtomicBool,
+    fallback_reason: Mutex<Option<String>>,
 }
 
 impl WarmWorkerPool {
@@ -473,6 +566,33 @@ impl WarmWorkerPool {
             verification_mismatches: AtomicUsize::new(0),
             retired_workers: AtomicUsize::new(0),
             retire_reasons: Mutex::new(BTreeMap::new()),
+            warned_fallback: AtomicBool::new(false),
+            fallback_reason: Mutex::new(None),
+        }
+    }
+
+    /// Returns the first reason warm execution fell back to one-shot workers, if any.
+    pub fn fallback_reason(&self) -> Option<String> {
+        self.fallback_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn record_fallback_warning(&self, reason: &str) {
+        {
+            let mut guard = self
+                .fallback_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(reason.to_string());
+            }
+        }
+        if !self.warned_fallback.swap(true, Ordering::AcqRel) {
+            eprintln!(
+                "[rewind] warm worker pool unavailable, falling back to one-shot workers: {reason}"
+            );
         }
     }
 
@@ -489,6 +609,7 @@ impl WarmWorkerPool {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            fallback_reason: self.fallback_reason(),
         }
     }
 
@@ -569,7 +690,8 @@ impl WarmWorkerPool {
             match WarmWorkerClient::spawn_with_timeout(&self.server_cmd, self.config.wall_timeout_ms)
             {
                 Ok(client) => CheckoutOutcome::Client(client),
-                Err(_) => {
+                Err(err) => {
+                    self.record_fallback_warning(&format!("{err:#}"));
                     self.release_slot(None);
                     CheckoutOutcome::Fallback
                 }
@@ -906,6 +1028,9 @@ impl WarmWorkerPool {
             Ok(warm_outcome)
         } else {
             self.verification_mismatches.fetch_add(1, Ordering::Relaxed);
+            self.record_fallback_warning(
+                "sampled fresh-process verification mismatch; warm pool disabled",
+            );
             self.disable();
             let _ = store.delete_run(&warm_outcome.record.run_id);
             Ok(fresh_outcome)
@@ -1825,5 +1950,286 @@ for line in sys.stdin:
         let l = WarmRunLifecycle::from_rpc(&w, &res);
         assert!(!l.reusable);
         assert_eq!(l.retire_reason.as_deref(), Some("scheduler_abort:deadlock"));
+    }
+
+    #[test]
+    fn warm_worker_skips_jvm_stdout_noise_during_handshake_and_runs() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+        let pid_log = dir.path().join("noise_pids.log");
+        let pid_log_str = pid_log.to_string_lossy().replace('\\', "\\\\");
+        let server_script = format!(
+            r#"
+import sys, json, pathlib, os, hashlib
+
+pid_log = pathlib.Path("{pid_log_str}")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    op = msg.get("op")
+    if op == "ping":
+        print("[0.012s][info][gc] Using G1", flush=True)
+        print("Started recording 1. No limit specified.", flush=True)
+        print("WARNING: A Java agent has been loaded dynamically", flush=True)
+        print('{{"unrelated":"json"}}', flush=True)
+        print(json.dumps({{"op": "pong"}}), flush=True)
+    elif op == "run":
+        with pid_log.open("a") as f:
+            f.write(f"{{os.getpid()}}\n")
+        cfg = msg["config"]
+        run_dir = pathlib.Path(cfg["runDir"])
+        ev = json.dumps({{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}, separators=(",", ":")) + "\n"
+        h = "sha256:" + hashlib.sha256(ev.encode("utf-8")).hexdigest()
+        if not cfg.get("passFast", False):
+            (run_dir / "events.jsonl").write_text(ev, encoding="utf-8")
+        print("[0.045s][info][gc] Pause Young (Normal)", flush=True)
+        print("Started recording 2.", flush=True)
+        print(f"user stdout for seed {{cfg['seed']}}", flush=True)
+        print('{{"userLog":"hello","count":42}}', flush=True)
+        res = {{
+            "status": "pass",
+            "exitCode": 0,
+            "steps": 1,
+            "virtualTimeNs": 0,
+            "eventCount": 1,
+            "eventHash": h,
+            "failure": None,
+        }}
+        print(json.dumps({{"op": "result", "ok": True, "result": res}}), flush=True)
+    elif op == "shutdown":
+        break
+"#
+        );
+
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = MockWarmAdapter {
+            python: py,
+            server_script,
+            oneshot_script: standard_oneshot_script(),
+            enable_server: true,
+        };
+        let server_cmd = adapter.build_server_command(&sample_req(0)).unwrap().unwrap();
+        let pool = WarmWorkerPool::new(
+            server_cmd,
+            WarmWorkerPoolConfig {
+                max_workers: 1,
+                verify_sample_interval: None,
+                ..WarmWorkerPoolConfig::default()
+            },
+        );
+
+        for idx in 0..4 {
+            let mut req = sample_req(idx as u64);
+            req.pass_fast = idx > 0;
+            req.no_cache = true;
+            let outcome = pool.execute_run(&store, &adapter, &req, idx).unwrap();
+            assert_eq!(outcome.record.status, RunStatus::Pass);
+            assert_eq!(outcome.record.event_count, 1);
+            assert!(!outcome.cache_hit);
+        }
+
+        let stats = pool.stats();
+        assert_eq!(stats.warm_runs, 4);
+        assert_eq!(stats.fallback_runs, 0);
+        assert!(stats.fallback_reason.is_none());
+        assert!(pool.fallback_reason().is_none());
+
+        let pids = read_pids(&pid_log);
+        assert_eq!(pids.len(), 4);
+        assert!(
+            pids.windows(2).all(|w| w[0] == w[1]),
+            "expected all 4 seeds to reuse one server PID, got {pids:?}"
+        );
+    }
+
+    #[test]
+    fn warm_worker_pool_records_fallback_reason_when_spawn_fails() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        // Case 1: server prints only JVM stdout noise and exits EOF without replying pong
+        let noisy_eof_server = r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg.get("op") == "ping":
+        print("[0.012s][info][gc] Using G1", flush=True)
+        print("Started recording 1.", flush=True)
+        sys.exit(0)
+"#
+        .to_string();
+        let adapter = MockWarmAdapter {
+            python: py,
+            server_script: noisy_eof_server,
+            oneshot_script: standard_oneshot_script(),
+            enable_server: true,
+        };
+        let server_cmd = adapter.build_server_command(&sample_req(0)).unwrap().unwrap();
+        let pool = WarmWorkerPool::new(server_cmd, WarmWorkerPoolConfig::default());
+        let mut req0 = sample_req(0);
+        req0.no_cache = true;
+        let out0 = pool.execute_run(&store, &adapter, &req0, 0).unwrap();
+        assert_eq!(out0.record.status, RunStatus::Pass);
+        let stats0 = pool.stats();
+        assert_eq!(stats0.fallback_runs, 1);
+        assert_eq!(stats0.warm_runs, 0);
+        assert!(pool.fallback_reason().is_some());
+        assert_eq!(stats0.fallback_reason, pool.fallback_reason());
+        assert!(
+            stats0
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Using G1")),
+            "expected skipped stdout sample in fallback_reason, got {:?}",
+            stats0.fallback_reason
+        );
+
+        // Case 2: nonexistent server binary records spawn error in fallback_reason
+        let broken_cmd = WorkerCommand {
+            program: "/nonexistent/rewind-warm-server-binary".to_string(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+        };
+        let broken_pool = WarmWorkerPool::new(broken_cmd, WarmWorkerPoolConfig::default());
+        let mut req1 = sample_req(1);
+        req1.no_cache = true;
+        let out1 = broken_pool.execute_run(&store, &adapter, &req1, 0).unwrap();
+        assert_eq!(out1.record.status, RunStatus::Pass);
+        let stats1 = broken_pool.stats();
+        assert_eq!(stats1.fallback_runs, 1);
+        assert!(broken_pool.fallback_reason().is_some());
+        assert_eq!(stats1.fallback_reason, broken_pool.fallback_reason());
+    }
+
+    #[test]
+    fn warm_worker_protocol_frame_helpers_and_error_frames() {
+        assert!(is_valid_ping_json(&serde_json::json!({"ok": true})));
+        assert!(is_valid_ping_json(&serde_json::json!({"op": "pong"})));
+        assert!(is_valid_ping_json(&serde_json::json!({"op": "READY"})));
+        assert!(is_valid_ping_json(&serde_json::json!({"status": "ok"})));
+        assert!(!is_valid_ping_json(&serde_json::json!({"unrelated": "json"})));
+
+        assert!(is_protocol_error_json(&serde_json::json!({"op": "error", "message": "bad"})));
+        assert!(is_protocol_error_json(&serde_json::json!({"ok": false})));
+        assert!(!is_protocol_error_json(&serde_json::json!({"unrelated": "json"})));
+
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+        let error_server = r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    if msg.get("op") == "ping":
+        print(json.dumps({"op": "pong"}), flush=True)
+    elif msg.get("op") == "run":
+        print(json.dumps({"op": "error", "message": "boom"}), flush=True)
+    elif msg.get("op") == "shutdown":
+        break
+"#;
+        let cmd = WorkerCommand {
+            program: py,
+            args: vec!["-u".to_string(), "-c".to_string(), error_server.to_string()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let mut client = WarmWorkerClient::spawn_with_timeout(&cmd, 5_000).unwrap();
+        let cfg = WorkerConfig {
+            run_id: "r_err".to_string(),
+            run_dir: dir.path().to_string_lossy().into_owned(),
+            mode: "run".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1000,
+            fork_from_step: None,
+            parent_schedule_path: None,
+            parent_events_path: None,
+            target: "t".to_string(),
+            target_kind: "pytest".to_string(),
+            preempt_on: "line".to_string(),
+            debug: false,
+            unmanaged_block_ms: 2000,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: 4,
+            timezone: "UTC".to_string(),
+            locale: "ROOT".to_string(),
+            clock_chaos: false,
+            clock_epoch: None,
+            clock_epoch_preset: None,
+            listdir_shuffle: false,
+            hermetic_fs: false,
+            fail_on_unhermetic_fs: false,
+            scrub_env: false,
+            gc_chaos: false,
+            test_order_seed: None,
+            check_state_leak: false,
+            detect_subprocess: false,
+            detect_lock_cycles: false,
+            detect_races: false,
+            check_resource_leaks: false,
+            cancel_chaos: false,
+            seed_entropy: false,
+            spurious_wakeups: false,
+            stale_reads: false,
+            timeout_chaos: false,
+            interrupt_chaos: false,
+            collection_shuffle: false,
+            check_static_mutation: false,
+            detect_port_leaks: false,
+            detect_check_then_act: false,
+            detect_fragile_asserts: false,
+            shuffle_classpath: false,
+            step_cost_ns: None,
+            sleep_jitter_pct: None,
+            fail_on_unmanaged: false,
+            unmanaged_policy: None,
+            executor_descriptors: None,
+            queue_delay_max_ms: None,
+            fault_specs: Vec::new(),
+            sql_row_shuffle: false,
+            detect_fs_case_mismatch: false,
+            check_obstruction_freedom: false,
+            tz_chaos: false,
+            locale_chaos: false,
+            fs_chaos: false,
+            dns_chaos: false,
+            net_record: false,
+            net_replay: false,
+            propagate_children: false,
+            port_isolation: false,
+            port_range_start: None,
+            port_range_end: None,
+            pass_fast: false,
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            turbo_prefix_until_step: None,
+            protocol_version: Some(crate::schema::CLI_PROTOCOL_VERSION),
+        };
+        let err = client
+            .run_reply(&cfg, &BTreeMap::new(), Duration::from_secs(5))
+            .unwrap_err();
+        assert!(
+            matches!(err, WarmRunError::Transport(_)),
+            "expected Transport error for error frame, got {err:?}"
+        );
     }
 }

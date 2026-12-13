@@ -158,6 +158,7 @@ abstract class RewindCheckTask : DefaultTask() {
 
         val store = storeDir.get().asFile
         store.mkdirs()
+        RewindTaskSupport.ensureSelfIgnoringRewindDir(store)
 
         val effectiveGranularity = granularity.orNull?.takeIf { it.isNotBlank() } ?: "full"
         val useAutoSeed = autoSeed.getOrElse(false)
@@ -256,10 +257,7 @@ abstract class RewindCheckTask : DefaultTask() {
                 }
             }
             val proc = pb.start()
-            // Drain stderr on its own thread: reading stdout to EOF first deadlocks once the CLI
-            // fills the stderr pipe buffer before closing stdout.
-            val (stdout, stderr) = RewindTaskSupport.drainProcessOutput(proc)
-            val exitCode = proc.waitFor()
+            val (exitCode, stdout, stderr) = RewindTaskSupport.runProcessWithOutput(proc)
 
             if (stderr.isNotBlank()) {
                 logger.warn(stderr.trim())
@@ -349,7 +347,7 @@ abstract class RewindReplayTask : DefaultTask() {
         cmd.add(id)
 
         val proc = ProcessBuilder(cmd).directory(projectDirProp.get().asFile).inheritIO().start()
-        val exitCode = proc.waitFor()
+        val exitCode = RewindTaskSupport.waitForInheritedProcess(proc)
         if (exitCode != 0) {
             throw GradleException("rewindReplay exited with code $exitCode for runId=$id")
         }
@@ -416,7 +414,7 @@ abstract class RewindForkTask : DefaultTask() {
         if (debug.get()) cmd.add("--debug")
 
         val proc = ProcessBuilder(cmd).directory(projectDirProp.get().asFile).inheritIO().start()
-        val exitCode = proc.waitFor()
+        val exitCode = RewindTaskSupport.waitForInheritedProcess(proc)
         if (exitCode != 0) {
             throw GradleException("rewindFork exited with code $exitCode for runId=$id from=$from")
         }
@@ -2177,6 +2175,129 @@ internal object RewindTaskSupport {
         val stdoutText = proc.inputStream.bufferedReader().readText()
         stderrThread.join()
         return stdoutText to stderrText
+    }
+
+    /** Ensures `.rewind` / `.rewind-rt` directories contain a self-ignoring `.gitignore` without clobbering existing files. */
+    fun ensureSelfIgnoringRewindDir(dir: File) {
+        for (candidate in listOfNotNull(dir, dir.parentFile)) {
+            if (candidate.name == ".rewind" || candidate.name == ".rewind-rt") {
+                runCatching {
+                    candidate.mkdirs()
+                    val gitignore = File(candidate, ".gitignore")
+                    if (!gitignore.exists()) {
+                        gitignore.writeText("# Automatically created by RewindJVM.\n*\n")
+                    }
+                }
+            }
+        }
+    }
+
+    /** Terminates [proc] and all of its descendants gracefully, falling back to forcible destruction after 2s. */
+    fun destroyProcessTree(proc: Process) {
+        val descendants: List<ProcessHandle> = runCatching {
+            proc.toHandle().descendants().use { stream ->
+                stream.collect(java.util.stream.Collectors.toList())
+            }
+        }.getOrElse { emptyList() }
+
+        for (child in descendants.asReversed()) {
+            runCatching { child.destroy() }
+        }
+        runCatching { proc.destroy() }
+
+        val deadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2L)
+        var interrupted = false
+        try {
+            while (System.nanoTime() < deadlineNs) {
+                val anyAlive = runCatching { proc.isAlive }.getOrDefault(false) ||
+                    descendants.any { runCatching { it.isAlive }.getOrDefault(false) }
+                if (!anyAlive) break
+                try {
+                    Thread.sleep(25L)
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                    break
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt()
+            }
+        }
+
+        for (child in descendants.asReversed()) {
+            runCatching {
+                if (child.isAlive) child.destroyForcibly()
+            }
+        }
+        runCatching {
+            if (proc.isAlive) proc.destroyForcibly()
+        }
+    }
+
+    /**
+     * Drains stdout and stderr concurrently while blocking in `proc.waitFor()`, ensuring child and
+     * descendant processes are destroyed on Gradle cancellation, interruption, or JVM shutdown.
+     */
+    fun runProcessWithOutput(proc: Process): Triple<Int, String, String> {
+        val shutdownHook = Thread({ destroyProcessTree(proc) }, "rewind-proc-shutdown")
+        runCatching { Runtime.getRuntime().addShutdownHook(shutdownHook) }
+
+        var stdoutText = ""
+        var stderrText = ""
+        val stdoutThread = Thread({
+            stdoutText = runCatching { proc.inputStream.bufferedReader().use { it.readText() } }.getOrDefault("")
+        }, "rewind-check-stdout").apply {
+            isDaemon = true
+            start()
+        }
+        val stderrThread = Thread({
+            stderrText = runCatching { proc.errorStream.bufferedReader().use { it.readText() } }.getOrDefault("")
+        }, "rewind-check-stderr").apply {
+            isDaemon = true
+            start()
+        }
+
+        val exitCode = try {
+            proc.waitFor()
+        } catch (ie: InterruptedException) {
+            destroyProcessTree(proc)
+            Thread.currentThread().interrupt()
+            throw ie
+        } catch (t: Throwable) {
+            destroyProcessTree(proc)
+            throw t
+        } finally {
+            if (proc.isAlive) {
+                destroyProcessTree(proc)
+            }
+            runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
+        }
+
+        runCatching { stdoutThread.join(5_000L) }
+        runCatching { stderrThread.join(5_000L) }
+        return Triple(exitCode, stdoutText, stderrText)
+    }
+
+    /** Waits for an inherited-IO process while destroying its process tree on interruption or shutdown. */
+    fun waitForInheritedProcess(proc: Process): Int {
+        val shutdownHook = Thread({ destroyProcessTree(proc) }, "rewind-proc-shutdown")
+        runCatching { Runtime.getRuntime().addShutdownHook(shutdownHook) }
+        return try {
+            proc.waitFor()
+        } catch (ie: InterruptedException) {
+            destroyProcessTree(proc)
+            Thread.currentThread().interrupt()
+            throw ie
+        } catch (t: Throwable) {
+            destroyProcessTree(proc)
+            throw t
+        } finally {
+            if (proc.isAlive) {
+                destroyProcessTree(proc)
+            }
+            runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
+        }
     }
 
     /**

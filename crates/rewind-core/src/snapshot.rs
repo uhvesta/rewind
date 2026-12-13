@@ -1389,7 +1389,7 @@ impl SnapshotBackend for CriuSnapshotBackend {
             workspace_dir,
             cfg,
             toolchains_root,
-            &HostCapabilityProber,
+            global_host_capability_prober(),
             host_os_str(),
             JdkArch::host_default(),
         )
@@ -1776,7 +1776,7 @@ impl SnapshotBackend for VmSnapshotBackend {
             workspace_dir,
             cfg,
             toolchains_root,
-            &HostCapabilityProber,
+            global_host_capability_prober(),
             host_os_str(),
             JdkArch::host_default(),
         )
@@ -1785,7 +1785,7 @@ impl SnapshotBackend for VmSnapshotBackend {
     fn capture_checkpoint(&self, req: &SnapshotCaptureRequest) -> Result<SnapshotHandle> {
         self.capture_checkpoint_with(
             req,
-            &HostCapabilityProber,
+            global_host_capability_prober(),
             host_os_str(),
             JdkArch::host_default(),
             req.checkpoint_dir.as_path(),
@@ -1800,7 +1800,7 @@ impl SnapshotBackend for VmSnapshotBackend {
         self.restore_checkpoint_with(
             handle,
             req,
-            &HostCapabilityProber,
+            global_host_capability_prober(),
             host_os_str(),
             JdkArch::host_default(),
             req.run_dir.as_path(),
@@ -1963,6 +1963,92 @@ impl CapabilityProber for HostCapabilityProber {
     }
 }
 
+/// Memoising wrapper around any [`CapabilityProber`] that caches tool probes,
+/// Lima instance listings, and per-filesystem-ancestor CoW probes for the lifetime
+/// of the wrapper (typically per process).
+#[derive(Debug)]
+pub struct CachedCapabilityProber<P: CapabilityProber> {
+    inner: P,
+    tools: std::sync::Mutex<std::collections::HashMap<String, ToolProbeStatus>>,
+    lima_instances: std::sync::Mutex<Option<Vec<String>>>,
+    cow_fs: std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>,
+}
+
+impl<P: CapabilityProber> CachedCapabilityProber<P> {
+    /// Wrap `inner` with an empty per-prober capability cache.
+    pub fn new(inner: P) -> Self {
+        Self {
+            inner,
+            tools: std::sync::Mutex::new(std::collections::HashMap::new()),
+            lima_instances: std::sync::Mutex::new(None),
+            cow_fs: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Borrow the underlying [`CapabilityProber`].
+    pub fn inner(&self) -> &P {
+        &self.inner
+    }
+
+    /// Clear all cached tool, Lima instance, and CoW filesystem probe results.
+    pub fn clear(&self) {
+        self.tools.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self
+            .lima_instances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.cow_fs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+impl<P: CapabilityProber> CapabilityProber for CachedCapabilityProber<P> {
+    fn probe_tool(&self, binary: &str) -> ToolProbeStatus {
+        {
+            let guard = self.tools.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(binary) {
+                return cached.clone();
+            }
+        }
+        let probed = self.inner.probe_tool(binary);
+        let mut guard = self.tools.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(binary.to_string()).or_insert(probed).clone()
+    }
+
+    fn list_lima_instances(&self) -> Vec<String> {
+        {
+            let guard = self
+                .lima_instances
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                return cached.clone();
+            }
+        }
+        let instances = self.inner.list_lima_instances();
+        let mut guard = self
+            .lima_instances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get_or_insert_with(|| instances).clone()
+    }
+
+    fn probe_cow_fs(&self, path: &Path) -> bool {
+        let key = existing_ancestor(path).unwrap_or_else(|| path.to_path_buf());
+        {
+            let guard = self.cow_fs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&cached) = guard.get(&key) {
+                return cached;
+            }
+        }
+        let supported = self.inner.probe_cow_fs(path);
+        let mut guard = self.cow_fs.lock().unwrap_or_else(|e| e.into_inner());
+        *guard.entry(key).or_insert(supported)
+    }
+}
+
 fn license_for_tool(binary: &str) -> Option<&'static str> {
     match binary {
         "limactl" | "container" | "vfkit" | "firecracker" => Some("Apache-2.0"),
@@ -2101,13 +2187,114 @@ fn is_macos_os(host_os: &str) -> bool {
     )
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct SnapshotCapabilityCacheKey {
+    host_os: String,
+    host_arch: JdkArch,
+    criu_vm: Option<String>,
+    toolchains_root: PathBuf,
+}
+
+/// Thread-safe per-session/per-process cache of [`SnapshotDoctorReport`] results.
+#[derive(Debug, Default)]
+pub struct SnapshotCapabilityCache {
+    reports: std::sync::Mutex<
+        std::collections::HashMap<SnapshotCapabilityCacheKey, SnapshotDoctorReport>,
+    >,
+}
+
+impl SnapshotCapabilityCache {
+    /// Create an empty snapshot capability report cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return a cached [`SnapshotDoctorReport`] for the normalized key, or probe
+    /// using `prober` (outside the cache lock) and store the resulting report.
+    pub fn get_or_probe_with(
+        &self,
+        prober: &dyn CapabilityProber,
+        host_os: &str,
+        host_arch: JdkArch,
+        criu_vm: Option<&str>,
+        toolchains_root: &Path,
+    ) -> SnapshotDoctorReport {
+        let key = SnapshotCapabilityCacheKey {
+            host_os: if is_macos_os(host_os) {
+                "macos".to_string()
+            } else {
+                host_os.trim().to_ascii_lowercase()
+            },
+            host_arch,
+            criu_vm: criu_vm
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            toolchains_root: toolchains_root.to_path_buf(),
+        };
+        {
+            let guard = self.reports.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(&key) {
+                return cached.clone();
+            }
+        }
+        let report = probe_snapshot_capabilities_with(
+            prober,
+            host_os,
+            host_arch,
+            criu_vm,
+            toolchains_root,
+        );
+        let mut guard = self.reports.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(key).or_insert(report).clone()
+    }
+
+    /// Number of cached [`SnapshotDoctorReport`] entries.
+    pub fn len(&self) -> usize {
+        self.reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Returns `true` when the cache holds no reports.
+    pub fn is_empty(&self) -> bool {
+        self.reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// Clear all cached [`SnapshotDoctorReport`] entries.
+    pub fn clear(&self) {
+        self.reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+/// Process-wide memoised [`HostCapabilityProber`] so repeated snapshot preparations
+/// do not re-spawn tool version checks, `limactl list`, or CoW probes every run.
+pub fn global_host_capability_prober() -> &'static CachedCapabilityProber<HostCapabilityProber> {
+    static PROBER: std::sync::OnceLock<CachedCapabilityProber<HostCapabilityProber>> =
+        std::sync::OnceLock::new();
+    PROBER.get_or_init(|| CachedCapabilityProber::new(HostCapabilityProber))
+}
+
+/// Process-wide cache of [`SnapshotDoctorReport`] results for live host probing.
+pub fn global_snapshot_capability_cache() -> &'static SnapshotCapabilityCache {
+    static CACHE: std::sync::OnceLock<SnapshotCapabilityCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(SnapshotCapabilityCache::new)
+}
+
 /// Probe host capabilities on the current machine for `rewind snapshot-doctor`.
 pub fn probe_snapshot_capabilities(
     criu_vm: Option<&str>,
     toolchains_root: &Path,
 ) -> SnapshotDoctorReport {
-    probe_snapshot_capabilities_with(
-        &HostCapabilityProber,
+    global_snapshot_capability_cache().get_or_probe_with(
+        global_host_capability_prober(),
         host_os_str(),
         JdkArch::host_default(),
         criu_vm,
@@ -3368,5 +3555,167 @@ mod tests {
             .to_string();
         assert!(err.contains("not implemented"), "{err}");
         assert!(!cp_dir.join("vm-checkpoint.json").exists());
+    }
+
+    struct CountingProber {
+        inner: MockProber,
+        tool_calls: std::sync::atomic::AtomicUsize,
+        lima_calls: std::sync::atomic::AtomicUsize,
+        cow_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingProber {
+        fn new(inner: MockProber) -> Self {
+            Self {
+                inner,
+                tool_calls: std::sync::atomic::AtomicUsize::new(0),
+                lima_calls: std::sync::atomic::AtomicUsize::new(0),
+                cow_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn counts(&self) -> (usize, usize, usize) {
+            (
+                self.tool_calls.load(Ordering::Relaxed),
+                self.lima_calls.load(Ordering::Relaxed),
+                self.cow_calls.load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    impl CapabilityProber for CountingProber {
+        fn probe_tool(&self, binary: &str) -> ToolProbeStatus {
+            self.tool_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.probe_tool(binary)
+        }
+
+        fn list_lima_instances(&self) -> Vec<String> {
+            self.lima_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.list_lima_instances()
+        }
+
+        fn probe_cow_fs(&self, path: &Path) -> bool {
+            self.cow_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.probe_cow_fs(path)
+        }
+    }
+
+    #[test]
+    fn cached_capability_prober_memoizes_tools_lima_and_cow_probes() {
+        let tc_dir = tempdir().unwrap();
+        let ws = tempdir().unwrap();
+        create_mock_cached_jdk(
+            tc_dir.path(),
+            JdkVendor::ZuluCrac,
+            21,
+            JdkOs::Linux,
+            JdkArch::Arm64,
+        );
+        let counting = CountingProber::new(
+            MockProber::empty()
+                .with_tool("limactl", "1.0.0")
+                .with_lima_instances(vec!["rewind-criu"])
+                .with_cow_fs(true),
+        );
+        let cached = CachedCapabilityProber::new(counting);
+
+        let mut first_report = None;
+        for _ in 0..5 {
+            let report = probe_snapshot_capabilities_with(
+                &cached,
+                "macos",
+                JdkArch::Arm64,
+                None,
+                tc_dir.path(),
+            );
+            if let Some(prev) = &first_report {
+                assert_eq!(&report, prev);
+            } else {
+                first_report = Some(report);
+            }
+        }
+
+        let cmd = SnapshotCommandSpec {
+            program: "java".to_string(),
+            args: vec!["-version".to_string()],
+            env: Vec::new(),
+            cwd: Some(ws.path().to_path_buf()),
+        };
+        let cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Criu,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let bridged = CriuSnapshotBackend
+                .build_guest_bridge_command_with(
+                    &cmd,
+                    ws.path(),
+                    &cfg,
+                    tc_dir.path(),
+                    &cached,
+                    "macos",
+                    JdkArch::Arm64,
+                )
+                .unwrap();
+            assert_eq!(bridged.program, "limactl");
+        }
+
+        // Probing a non-existent child under tc_dir resolves to the same existing ancestor.
+        assert!(cached.probe_cow_fs(&tc_dir.path().join("nested-nonexistent")));
+        assert_eq!(cached.inner().counts(), (6, 1, 1));
+
+        cached.clear();
+        let _ = probe_snapshot_capabilities_with(
+            &cached,
+            "macos",
+            JdkArch::Arm64,
+            None,
+            tc_dir.path(),
+        );
+        assert_eq!(cached.inner().counts(), (12, 2, 2));
+    }
+
+    #[test]
+    fn snapshot_capability_cache_memoizes_reports_by_key_and_invalidates_on_clear() {
+        let tc_dir = tempdir().unwrap();
+        let prober = CountingProber::new(
+            MockProber::empty()
+                .with_tool("limactl", "1.0.0")
+                .with_lima_instances(vec!["rewind-criu"])
+                .with_cow_fs(true),
+        );
+        let cache = SnapshotCapabilityCache::new();
+        assert!(cache.is_empty());
+
+        let rep1 = cache.get_or_probe_with(&prober, "macos", JdkArch::Arm64, None, tc_dir.path());
+        let rep2 = cache.get_or_probe_with(&prober, "macos", JdkArch::Arm64, None, tc_dir.path());
+        let rep3 = cache.get_or_probe_with(&prober, "Darwin", JdkArch::Arm64, Some("  "), tc_dir.path());
+        let rep4 = cache.get_or_probe_with(&prober, " mac ", JdkArch::Arm64, None, tc_dir.path());
+
+        assert_eq!(rep1, rep2);
+        assert_eq!(rep1, rep3);
+        assert_eq!(rep1, rep4);
+        assert_eq!(prober.counts(), (6, 1, 1));
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.is_empty());
+
+        let other_vm_rep = cache.get_or_probe_with(
+            &prober,
+            "macos",
+            JdkArch::Arm64,
+            Some("other-vm"),
+            tc_dir.path(),
+        );
+        assert_eq!(other_vm_rep.selected_criu_vm.as_deref(), Some("other-vm"));
+        assert_eq!(prober.counts(), (12, 2, 2));
+        assert_eq!(cache.len(), 2);
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+
+        let _ = cache.get_or_probe_with(&prober, "macos", JdkArch::Arm64, None, tc_dir.path());
+        assert_eq!(prober.counts(), (18, 3, 3));
+        assert_eq!(cache.len(), 1);
     }
 }

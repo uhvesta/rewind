@@ -1,3 +1,4 @@
+use crate::schema::OutcomeClass;
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -29,8 +30,33 @@ impl Default for BisectParallelConfig {
 pub struct BisectParallelSingleOutcome {
     pub test: String,
     pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_class: Option<OutcomeClass>,
     pub run_id: Option<String>,
     pub failure_message: Option<String>,
+}
+
+impl BisectParallelSingleOutcome {
+    /// Return the effective [`OutcomeClass`], falling back to `TargetPass`/`TargetFailure`
+    /// derived from `passed` when `outcome_class` is `None`.
+    pub fn effective_outcome_class(&self) -> OutcomeClass {
+        self.outcome_class.unwrap_or(if self.passed {
+            OutcomeClass::TargetPass
+        } else {
+            OutcomeClass::TargetFailure
+        })
+    }
+
+    /// Returns `true` when this probe is invalid (infrastructure, harness, instrumentation,
+    /// target-not-reached, or step-budget exhaustion).
+    pub fn is_invalid_probe(&self) -> bool {
+        !self.effective_outcome_class().is_valid_run()
+    }
+
+    /// Returns `true` iff this probe represents a valid `TargetPass`.
+    pub fn is_valid_pass(&self) -> bool {
+        self.effective_outcome_class() == OutcomeClass::TargetPass
+    }
 }
 
 /// Aggregated outcome of executing a candidate subset of tests concurrently.
@@ -41,6 +67,17 @@ pub struct BisectParallelSubsetOutcome {
     pub outcomes: Vec<BisectParallelSingleOutcome>,
     pub failing_run_ids: Vec<String>,
     pub failure_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_outcome_class: Option<OutcomeClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_run_id: Option<String>,
+}
+
+impl BisectParallelSubsetOutcome {
+    /// Returns `true` when this subset evaluation observed an invalid probe outcome.
+    pub fn is_invalid_probe(&self) -> bool {
+        self.invalid_outcome_class.is_some()
+    }
 }
 
 /// Single step recorded in the parallel bisection evaluation history.
@@ -52,13 +89,15 @@ pub struct BisectParallelTraceEntry {
     pub passed: bool,
     pub cached: bool,
     pub failing_run_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_outcome_class: Option<OutcomeClass>,
 }
 
 /// Final delta-debugging report identifying a minimal concurrent-colliding test subset.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BisectParallelReport {
-    /// `"found_pair" | "found_minimal_set" | "standalone_failure" | "all_passed" | "budget_exhausted"`
+    /// `"found_pair" | "found_minimal_set" | "standalone_failure" | "all_passed" | "budget_exhausted" | "inconclusive"`
     pub status: String,
     pub jobs: usize,
     pub initial_tests: Vec<String>,
@@ -68,6 +107,10 @@ pub struct BisectParallelReport {
     pub cache_hits: usize,
     pub truncated_by_budget: bool,
     pub failing_run_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_outcome_class: Option<OutcomeClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_run_id: Option<String>,
     pub failure_message: Option<String>,
     pub history: Vec<BisectParallelTraceEntry>,
 }
@@ -75,11 +118,26 @@ pub struct BisectParallelReport {
 fn aggregate_subset_outcome(
     outcomes: Vec<BisectParallelSingleOutcome>,
 ) -> BisectParallelSubsetOutcome {
-    let passed = outcomes.iter().all(|o| o.passed);
+    if let Some(first_invalid) = outcomes.iter().find(|o| o.is_invalid_probe()) {
+        let invalid_outcome_class = Some(first_invalid.effective_outcome_class());
+        let invalid_run_id = first_invalid.run_id.clone();
+        let failure_message = first_invalid.failure_message.clone();
+        let failing_run_ids = invalid_run_id.iter().cloned().collect();
+        return BisectParallelSubsetOutcome {
+            passed: false,
+            outcomes,
+            failing_run_ids,
+            failure_message,
+            invalid_outcome_class,
+            invalid_run_id,
+        };
+    }
+
+    let passed = outcomes.iter().all(|o| o.is_valid_pass());
     let mut failing_run_ids = Vec::new();
     let mut failure_message = None;
     for o in &outcomes {
-        if !o.passed {
+        if !o.is_valid_pass() {
             if let Some(ref run_id) = o.run_id {
                 failing_run_ids.push(run_id.clone());
             }
@@ -93,6 +151,8 @@ fn aggregate_subset_outcome(
         outcomes,
         failing_run_ids,
         failure_message,
+        invalid_outcome_class: None,
+        invalid_run_id: None,
     }
 }
 
@@ -116,6 +176,8 @@ where
             outcomes: Vec::new(),
             failing_run_ids: Vec::new(),
             failure_message: None,
+            invalid_outcome_class: None,
+            invalid_run_id: None,
         });
     }
 
@@ -167,6 +229,7 @@ where
 
 enum EvalResult {
     Outcome(BisectParallelSubsetOutcome),
+    InvalidProbe(BisectParallelSubsetOutcome),
     BudgetExhausted,
 }
 
@@ -206,6 +269,7 @@ where
                 passed: cached.passed,
                 cached: true,
                 failing_run_ids: cached.failing_run_ids.clone(),
+                invalid_outcome_class: cached.invalid_outcome_class,
             });
             return Ok(EvalResult::Outcome(cached.clone()));
         }
@@ -216,14 +280,37 @@ where
 
         self.runs_executed += 1;
         let outcome = (self.runner)(subset)?;
-        self.cache.insert(key, outcome.clone());
         self.history.push(BisectParallelTraceEntry {
             step: self.history.len() + 1,
             tests: subset.to_vec(),
-            passed: outcome.passed,
+            passed: outcome.passed && !outcome.is_invalid_probe(),
             cached: false,
             failing_run_ids: outcome.failing_run_ids.clone(),
+            invalid_outcome_class: outcome.invalid_outcome_class,
         });
+
+        if outcome.is_invalid_probe() {
+            if self.runs_executed < self.max_runs {
+                self.runs_executed += 1;
+                let retry = (self.runner)(subset)?;
+                self.history.push(BisectParallelTraceEntry {
+                    step: self.history.len() + 1,
+                    tests: subset.to_vec(),
+                    passed: retry.passed && !retry.is_invalid_probe(),
+                    cached: false,
+                    failing_run_ids: retry.failing_run_ids.clone(),
+                    invalid_outcome_class: retry.invalid_outcome_class,
+                });
+                if !retry.is_invalid_probe() {
+                    self.cache.insert(key, retry.clone());
+                    return Ok(EvalResult::Outcome(retry));
+                }
+                return Ok(EvalResult::InvalidProbe(retry));
+            }
+            return Ok(EvalResult::InvalidProbe(outcome));
+        }
+
+        self.cache.insert(key, outcome.clone());
         Ok(EvalResult::Outcome(outcome))
     }
 
@@ -248,6 +335,49 @@ where
             cache_hits: self.cache_hits,
             truncated_by_budget,
             failing_run_ids,
+            invalid_outcome_class: None,
+            invalid_run_id: None,
+            failure_message,
+            history: self.history,
+        }
+    }
+
+    fn build_inconclusive_report(
+        self,
+        jobs: usize,
+        initial_tests: Vec<String>,
+        invalid: BisectParallelSubsetOutcome,
+    ) -> BisectParallelReport {
+        let invalid_outcome_class = invalid.invalid_outcome_class;
+        let cls_str = invalid_outcome_class
+            .map(|c| c.as_str())
+            .unwrap_or("unknown_invalid_outcome");
+        let invalid_run_id = invalid
+            .invalid_run_id
+            .or_else(|| invalid.failing_run_ids.first().cloned());
+        let rid_display = invalid_run_id.as_deref().unwrap_or("none");
+        let detail = invalid
+            .failure_message
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .map(|m| format!(": {m}"))
+            .unwrap_or_default();
+        let failure_message = Some(format!(
+            "inconclusive: probe returned invalid outcome '{}' (run_id={}{})",
+            cls_str, rid_display, detail
+        ));
+        BisectParallelReport {
+            status: "inconclusive".to_string(),
+            jobs,
+            initial_tests,
+            minimal_set: Vec::new(),
+            colliding_pair: None,
+            runs_executed: self.runs_executed,
+            cache_hits: self.cache_hits,
+            truncated_by_budget: false,
+            failing_run_ids: Vec::new(),
+            invalid_outcome_class,
+            invalid_run_id,
             failure_message,
             history: self.history,
         }
@@ -289,6 +419,9 @@ where
                 Vec::new(),
                 None,
             ));
+        }
+        EvalResult::InvalidProbe(bad) => {
+            return Ok(eval.build_inconclusive_report(cfg.jobs, initial_tests, bad));
         }
         EvalResult::Outcome(out) => out,
     };
@@ -338,6 +471,9 @@ where
                     truncated = true;
                     break 'outer;
                 }
+                EvalResult::InvalidProbe(bad) => {
+                    return Ok(eval.build_inconclusive_report(cfg.jobs, initial_tests, bad));
+                }
                 EvalResult::Outcome(out) if !out.passed => {
                     best = chunk.to_vec();
                     best_failing_run_ids = out.failing_run_ids;
@@ -360,6 +496,9 @@ where
                     EvalResult::BudgetExhausted => {
                         truncated = true;
                         break 'outer;
+                    }
+                    EvalResult::InvalidProbe(bad) => {
+                        return Ok(eval.build_inconclusive_report(cfg.jobs, initial_tests, bad));
                     }
                     EvalResult::Outcome(out) if !out.passed => {
                         best = comp;
@@ -386,6 +525,9 @@ where
                 EvalResult::BudgetExhausted => {
                     truncated = true;
                     break;
+                }
+                EvalResult::InvalidProbe(bad) => {
+                    return Ok(eval.build_inconclusive_report(cfg.jobs, initial_tests, bad));
                 }
                 EvalResult::Outcome(out) if !out.passed => {
                     best = vec![test.clone()];
@@ -481,6 +623,7 @@ mod tests {
                         Ok(BisectParallelSingleOutcome {
                             test: test.to_string(),
                             passed: true,
+                            outcome_class: Some(OutcomeClass::TargetPass),
                             run_id: Some(format!("run-{test}-ok")),
                             failure_message: None,
                         })
@@ -489,6 +632,7 @@ mod tests {
                         Ok(BisectParallelSingleOutcome {
                             test: test.to_string(),
                             passed: false,
+                            outcome_class: Some(OutcomeClass::TargetFailure),
                             run_id: Some(format!("run-{test}-fail")),
                             failure_message: Some(format!(
                                 "{test} collided on shared lock file"
@@ -501,6 +645,7 @@ mod tests {
                 Ok(BisectParallelSingleOutcome {
                     test: test.to_string(),
                     passed: true,
+                    outcome_class: Some(OutcomeClass::TargetPass),
                     run_id: Some(format!("run-{test}-ok")),
                     failure_message: None,
                 })
@@ -537,6 +682,7 @@ mod tests {
                     BisectParallelSingleOutcome {
                         test: test.to_string(),
                         passed: true,
+                        outcome_class: Some(OutcomeClass::TargetPass),
                         run_id: None,
                         failure_message: None,
                     }
@@ -570,6 +716,7 @@ mod tests {
                 Ok(BisectParallelSingleOutcome {
                     test: test.to_string(),
                     passed: !saw_three,
+                    outcome_class: None,
                     run_id: Some(format!("run-{test}")),
                     failure_message: if saw_three {
                         Some(format!("{test} observed 3-way concurrency"))
@@ -581,6 +728,7 @@ mod tests {
                 Ok(BisectParallelSingleOutcome {
                     test: test.to_string(),
                     passed: true,
+                    outcome_class: None,
                     run_id: Some(format!("run-{test}")),
                     failure_message: None,
                 })
@@ -609,6 +757,7 @@ mod tests {
             Ok(BisectParallelSingleOutcome {
                 test: test.to_string(),
                 passed,
+                outcome_class: None,
                 run_id: Some(format!("run-{test}")),
                 failure_message: if passed {
                     None
@@ -630,6 +779,7 @@ mod tests {
             Ok(BisectParallelSingleOutcome {
                 test: test.to_string(),
                 passed: false,
+                outcome_class: None,
                 run_id: Some("run-single".to_string()),
                 failure_message: Some("single failed".to_string()),
             })
@@ -644,6 +794,7 @@ mod tests {
             Ok(BisectParallelSingleOutcome {
                 test: test.to_string(),
                 passed: true,
+                outcome_class: None,
                 run_id: Some(format!("run-{test}")),
                 failure_message: None,
             })
@@ -675,6 +826,8 @@ mod tests {
                 } else {
                     None
                 },
+                invalid_outcome_class: None,
+                invalid_run_id: None,
             })
         })
         .expect("budget exhausted");
@@ -719,6 +872,8 @@ mod tests {
                     outcomes: Vec::new(),
                     failing_run_ids: Vec::new(),
                     failure_message: None,
+                    invalid_outcome_class: None,
+                    invalid_run_id: None,
                 })
             },
             10,
@@ -736,5 +891,113 @@ mod tests {
         assert_eq!(eval.history[0].tests, vec!["b".to_string(), "a".to_string()]);
         assert_eq!(eval.history[1].tests, vec!["a".to_string(), "b".to_string()]);
         assert!(eval.history[1].cached);
+    }
+
+    #[test]
+    fn harness_error_and_target_not_reached_in_parallel_probe_yield_inconclusive() {
+        let tests = test_names(6);
+        let cfg = BisectParallelConfig {
+            jobs: 2,
+            max_runs: 50,
+        };
+
+        for (idx, cls) in [OutcomeClass::HarnessError, OutcomeClass::TargetNotReached]
+            .into_iter()
+            .enumerate()
+        {
+            let calls = AtomicUsize::new(0);
+            let report = bisect_parallel_tests(&tests, &cfg, |test| {
+                if test == "t2" {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    // Return invalid outcome once the subset is narrowed (when t2 is evaluated
+                    // without t0), so we verify mid-bisection invalid probes yield inconclusive.
+                    if n >= 2 {
+                        return Ok(BisectParallelSingleOutcome {
+                            test: test.to_string(),
+                            passed: false,
+                            outcome_class: Some(cls),
+                            run_id: Some(format!("run-invalid-{idx}-{n}")),
+                            failure_message: Some(format!("bad probe {cls}")),
+                        });
+                    }
+                }
+                let passed = !(test == "t1" || test == "t4");
+                Ok(BisectParallelSingleOutcome {
+                    test: test.to_string(),
+                    passed,
+                    outcome_class: Some(if passed {
+                        OutcomeClass::TargetPass
+                    } else {
+                        OutcomeClass::TargetFailure
+                    }),
+                    run_id: Some(format!("run-{test}")),
+                    failure_message: (!passed).then(|| format!("{test} failed")),
+                })
+            })
+            .expect("bisect_parallel_tests should succeed");
+
+            assert!(calls.load(Ordering::SeqCst) >= 3);
+            assert_eq!(report.status, "inconclusive");
+            assert_eq!(report.colliding_pair, None);
+            assert!(report.minimal_set.is_empty());
+            assert!(report.failing_run_ids.is_empty());
+            assert_eq!(report.invalid_outcome_class, Some(cls));
+            let rid = report.invalid_run_id.as_deref().expect("invalid_run_id");
+            assert!(rid.starts_with(&format!("run-invalid-{idx}-")));
+            let msg = report.failure_message.as_deref().expect("failure_message");
+            assert!(msg.contains(rid));
+            assert!(msg.contains(cls.as_str()));
+        }
+    }
+
+    #[test]
+    fn transient_invalid_probe_recovers_on_retry_in_parallel_bisect() {
+        let tests = test_names(6);
+        let cfg = BisectParallelConfig {
+            jobs: 2,
+            max_runs: 50,
+        };
+        let mut t1_t4_pair_calls = 0usize;
+
+        let report = bisect_parallel_subsets(&tests, &cfg, |subset| {
+            if subset.contains(&"t1".to_string())
+                && subset.contains(&"t4".to_string())
+                && subset.len() == 3
+            {
+                t1_t4_pair_calls += 1;
+                if t1_t4_pair_calls == 1 {
+                    return Ok(aggregate_subset_outcome(vec![BisectParallelSingleOutcome {
+                        test: "t1".to_string(),
+                        passed: false,
+                        outcome_class: Some(OutcomeClass::EnvironmentFailure),
+                        run_id: Some("run-transient-env".to_string()),
+                        failure_message: Some("ephemeral port in use".to_string()),
+                    }]));
+                }
+            }
+            let has_pair = subset.contains(&"t1".to_string()) && subset.contains(&"t4".to_string());
+            Ok(BisectParallelSubsetOutcome {
+                passed: !has_pair,
+                outcomes: Vec::new(),
+                failing_run_ids: if has_pair {
+                    vec!["run-t1-t4".to_string()]
+                } else {
+                    Vec::new()
+                },
+                failure_message: has_pair.then(|| "collision t1 <-> t4".to_string()),
+                invalid_outcome_class: None,
+                invalid_run_id: None,
+            })
+        })
+        .expect("transient invalid probe should recover");
+
+        assert_eq!(t1_t4_pair_calls, 2);
+        assert_eq!(report.status, "found_pair");
+        assert_eq!(
+            report.colliding_pair,
+            Some(("t1".to_string(), "t4".to_string()))
+        );
+        assert_eq!(report.invalid_outcome_class, None);
+        assert_eq!(report.invalid_run_id, None);
     }
 }

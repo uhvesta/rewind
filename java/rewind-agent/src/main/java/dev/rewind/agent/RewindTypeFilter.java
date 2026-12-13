@@ -64,7 +64,13 @@ final class RewindTypeFilter {
             "ch/qos/logback/",
             "org/slf4j/",
             "org/apache/log4j/",
-            "java/util/logging/"
+            "java/util/logging/",
+            "io/github/classgraph/",
+            "nonapi/io/github/classgraph/",
+            "io/kotest/",
+            "net/jqwik/",
+            "org/spockframework/",
+            "org/spekframework/"
     };
 
     static class TypeInfo {
@@ -140,17 +146,8 @@ final class RewindTypeFilter {
             return true;
         }
 
-        int includeLen = longestPrefixMatch(internalName, agentIncludes);
-        String sysInclude = System.getProperty("rewind.include");
-        if (sysInclude != null && !sysInclude.isEmpty()) {
-            includeLen = Math.max(includeLen, longestPrefixMatch(internalName, parsePrefixList(sysInclude)));
-        }
-
-        int excludeLen = longestPrefixMatch(internalName, agentExcludes);
-        String sysExclude = System.getProperty("rewind.exclude");
-        if (sysExclude != null && !sysExclude.isEmpty()) {
-            excludeLen = Math.max(excludeLen, longestPrefixMatch(internalName, parsePrefixList(sysExclude)));
-        }
+        int includeLen = maxPrefixMatch(internalName, agentIncludes, "rewind.include");
+        int excludeLen = maxPrefixMatch(internalName, agentExcludes, "rewind.exclude");
 
         if (includeLen > excludeLen) {
             return false;
@@ -159,6 +156,28 @@ final class RewindTypeFilter {
             return true;
         }
         return isExcludedByDefaultRules(internalName);
+    }
+
+    static boolean isExplicitlyIncluded(
+            String internalName,
+            List<String> agentIncludes,
+            List<String> agentExcludes
+    ) {
+        if (internalName == null || isRewindInternal(internalName) || isJdkCore(internalName)) {
+            return false;
+        }
+        int includeLen = maxPrefixMatch(internalName, agentIncludes, "rewind.include");
+        int excludeLen = maxPrefixMatch(internalName, agentExcludes, "rewind.exclude");
+        return includeLen > 0 && includeLen > excludeLen;
+    }
+
+    private static int maxPrefixMatch(String internalName, List<String> agentRules, String sysPropName) {
+        int best = longestPrefixMatch(internalName, agentRules);
+        String sys = System.getProperty(sysPropName);
+        if (sys != null && !sys.isEmpty()) {
+            best = Math.max(best, longestPrefixMatch(internalName, parsePrefixList(sys)));
+        }
+        return best;
     }
 
     private static boolean isExcludedByDefaultRules(String internalName) {

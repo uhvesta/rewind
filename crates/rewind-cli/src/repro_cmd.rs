@@ -25,9 +25,7 @@ use rewind_core::schema::{
     DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
 use rewind_core::store::{resolve_store_with_workdir, RunStore};
-use rewindjvm_cli::agent::{
-    find_agent_jar, find_java_executable, query_java_version, resolve_classpath,
-};
+use rewindjvm_cli::agent::{find_agent_jar, find_java_executable, resolve_classpath};
 use rewindjvm_cli::worker::JvmWorker;
 use std::env;
 #[cfg(test)]
@@ -279,6 +277,14 @@ impl JvmReproExecutor {
     }
 
     fn resolve_runtime_version(&self, plan: &ReproLaunchPlan, java_exe: &Path) -> String {
+        if let Some(ver) = probe_java_exe_version(java_exe) {
+            return ver;
+        }
+        if let Some(home) = plan.jdk_home.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(ver) = read_jdk_version_from_release(Path::new(home)) {
+                return ver;
+            }
+        }
         if let Some(ver) = plan
             .jdk_version
             .as_deref()
@@ -287,28 +293,7 @@ impl JvmReproExecutor {
         {
             return ver.to_string();
         }
-        if let Some(home) = plan.jdk_home.as_deref().filter(|s| !s.trim().is_empty()) {
-            if let Some(ver) = read_jdk_version_from_release(Path::new(home)) {
-                return ver;
-            }
-        }
-        if let Some(ver) = java_exe
-            .parent()
-            .and_then(Path::parent)
-            .and_then(read_jdk_version_from_release)
-        {
-            return ver;
-        }
-        if let Ok(canon) = java_exe.canonicalize() {
-            if let Some(ver) = canon
-                .parent()
-                .and_then(Path::parent)
-                .and_then(read_jdk_version_from_release)
-            {
-                return ver;
-            }
-        }
-        query_java_version(java_exe).unwrap_or_else(|_| "17".to_string())
+        "17".to_string()
     }
 
     fn build_worker_and_request(
@@ -350,7 +335,16 @@ impl JvmReproExecutor {
             DEFAULT_LOCALE,
             &perturbations,
         )
-        .unwrap_or_else(|_| "sha256:capsule".to_string());
+        .unwrap_or_else(|_| {
+            let fallback = format!(
+                "{runtime_version}\0{target}\0{}\0{classpath_string}",
+                jvm_args.join("\0")
+            );
+            format!(
+                "sha256:{}",
+                rewind_core::hash::sha256_hex(fallback.as_bytes())
+            )
+        });
 
         let worker = JvmWorker {
             java_exe,
@@ -431,7 +425,15 @@ impl ReproExecutor for JvmReproExecutor {
         std::fs::create_dir_all(&run_dir).context("create uninstrumented run dir")?;
         let stdout_path = argfile_dir.join("stdout.log");
         let stderr_path = argfile_dir.join("stderr.log");
-        let mut cmd = Command::new(self.resolve_java_exe(plan)?);
+        let java_exe = self.resolve_java_exe(plan)?;
+        let runtime_version = self.resolve_runtime_version(plan, &java_exe);
+        let jdk_major = rewindjvm_cli::worker::parse_java_major_version(&runtime_version)
+            .or_else(|| {
+                rewindjvm_cli::worker::read_jdk_release_version_string(&java_exe)
+                    .as_deref()
+                    .and_then(rewindjvm_cli::worker::parse_java_major_version)
+            });
+        let mut cmd = Command::new(&java_exe);
         cmd.current_dir(work_dir)
             .env_remove("REWIND_CONFIG")
             .env("REWIND_RUN_DIR", &run_dir)
@@ -439,9 +441,10 @@ impl ReproExecutor for JvmReproExecutor {
             .stdout(std::fs::File::create(&stdout_path)?)
             .stderr(std::fs::File::create(&stderr_path)?)
             .args(Self::safe_jvm_args_and_props(plan))
-            .args(rewindjvm_cli::worker::classpath_args(
+            .args(rewindjvm_cli::worker::classpath_args_for_jdk(
                 &classpath,
                 &argfile_dir,
+                jdk_major,
             )?)
             .args([
                 "dev.rewind.agent.RewindRunner",
@@ -784,7 +787,7 @@ pub fn handle_repro(args: &ReproArgs) -> Result<i32> {
         v2::PreparedCapsule::Run(capsule) => *capsule,
         v2::PreparedCapsule::DiagnosisOnly(report) => {
             emit_repro_output(&report, args.json, &mut std::io::stdout().lock())?;
-            return Ok(0);
+            return Ok(repro_verdict_exit_code(&report.verdict));
         }
         // F-TRUST-05: replayed through the local Bazel, never through the JVM pipeline.
         v2::PreparedCapsule::BazelReplay(cap) => {
@@ -831,15 +834,128 @@ pub fn handle_repro(args: &ReproArgs) -> Result<i32> {
     };
 
     let mut report = execute_repro(&capsule, &cfg, &executor)?;
+    let actual_java_and_version = if let Some(plan) = report.launch_plan.as_ref() {
+        executor.resolve_java_exe(plan).ok().map(|java_exe| {
+            let ver = executor.resolve_runtime_version(plan, &java_exe);
+            (java_exe, ver)
+        })
+    } else {
+        let java_bin = if cfg!(windows) { "java.exe" } else { "java" };
+        let java_res = match executor.java_home_override.as_ref() {
+            Some(home) => {
+                let candidate = home.join("bin").join(java_bin);
+                if candidate.is_file() {
+                    Ok(candidate)
+                } else {
+                    find_java_executable()
+                }
+            }
+            None => find_java_executable(),
+        };
+        java_res
+            .ok()
+            .and_then(|java_exe| probe_java_exe_version(&java_exe).map(|ver| (java_exe, ver)))
+    };
+    if let Some((actual_java, actual_version)) = actual_java_and_version {
+        if let Some(msg) = detect_actual_jdk_mismatch(
+            &capsule,
+            report.launch_plan.as_ref(),
+            &actual_java,
+            &actual_version,
+            &report.env_mismatches,
+        ) {
+            report.env_mismatches.push(msg);
+        }
+    }
     report.stages.insert(0, trust_stage_record(&trust));
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     emit_repro_output_with_trust(&report, Some(&trust), args.json, &mut out)?;
-    Ok(0)
+    Ok(repro_verdict_exit_code(&report.verdict))
 }
+
+/// Probe the JDK version directly from the chosen `java_exe` (`<jdk>/release` then fast `-version`).
+fn probe_java_exe_version(java_exe: &Path) -> Option<String> {
+    if let Some(ver) = java_exe
+        .parent()
+        .and_then(Path::parent)
+        .and_then(read_jdk_version_from_release)
+    {
+        return Some(ver);
+    }
+    if let Some(ver) = java_exe
+        .canonicalize()
+        .ok()
+        .and_then(|c| {
+            c.parent()
+                .and_then(Path::parent)
+                .and_then(read_jdk_version_from_release)
+        })
+    {
+        return Some(ver);
+    }
+    rewindjvm_cli::worker::detect_jdk_version_fast(java_exe)
+}
+
+fn detect_actual_jdk_mismatch(
+    capsule: &CapsuleV1,
+    plan: Option<&ReproLaunchPlan>,
+    actual_java: &Path,
+    actual_version: &str,
+    existing_mismatches: &[String],
+) -> Option<String> {
+    if existing_mismatches
+        .iter()
+        .any(|m| m.starts_with("jdkMismatch:"))
+    {
+        return None;
+    }
+    fn non_empty(opt: Option<&str>) -> Option<&str> {
+        opt.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let recorded = non_empty(plan.and_then(|p| p.jdk_version.as_deref()))
+        .or_else(|| {
+            capsule
+                .test_launches
+                .iter()
+                .find_map(|l| non_empty(l.jdk_version.as_deref()))
+        })
+        .or_else(|| non_empty(capsule.host.jvm_version.as_deref()))?;
+    let compatible = match (
+        rewindjvm_cli::worker::parse_java_major_version(recorded),
+        rewindjvm_cli::worker::parse_java_major_version(actual_version),
+    ) {
+        (Some(rec_major), Some(act_major)) => rec_major == act_major,
+        _ => recorded.trim() == actual_version.trim(),
+    };
+    if compatible {
+        None
+    } else {
+        Some(format!(
+            "jdkMismatch: capsule={recorded}, actual={actual_version} ({})",
+            actual_java.display()
+        ))
+    }
+}
+
+/// Exit code of `rewind repro` when the verdict is inconclusive (nothing proven / diagnosis-only / untrusted).
+pub const REPRO_EXIT_INCONCLUSIVE: i32 = 2;
 
 /// Exit code of `rewind repro` when the capsule trust policy blocked the launch (nothing ran).
 pub const REPRO_EXIT_UNTRUSTED_CAPSULE: i32 = 2;
+
+/// Map a [`ReproVerdict`] to the CLI process exit code:
+/// - `1` when a failure or flake was reproduced/classified (`deterministic_failure`, `flake_proven`, `flake_suspected`, `infrastructure`)
+/// - `2` when the run was inconclusive (`inconclusive`, diagnosis-only, or blocked by trust policy)
+pub fn repro_verdict_exit_code(verdict: &ReproVerdict) -> i32 {
+    match verdict {
+        ReproVerdict::DeterministicFailure
+        | ReproVerdict::FlakeProven { .. }
+        | ReproVerdict::FlakeSuspected { .. }
+        | ReproVerdict::Infrastructure { .. } => 1,
+        ReproVerdict::Inconclusive { .. } => REPRO_EXIT_INCONCLUSIVE,
+    }
+}
 
 fn build_trust_policy(args: &ReproArgs, capsule_path: &Path) -> CapsuleTrustPolicy {
     CapsuleTrustPolicy::discover(
@@ -1353,15 +1469,130 @@ mod tests {
             capsule_path: PathBuf::from("capsule-v1.json"),
         };
 
-        assert_eq!(executor.resolve_runtime_version(&plan, &stub_java_17), "23.0.1");
-
-        plan.jdk_version = None;
-        assert_eq!(executor.resolve_runtime_version(&plan, &stub_java_17), "21.0.3");
-
-        plan.jdk_home = None;
         assert_eq!(
             executor.resolve_runtime_version(&plan, &stub_java_17),
             "Temurin-17.0.9+9"
+        );
+        assert_eq!(
+            executor.resolve_runtime_version(&plan, &stub_java_21),
+            "21.0.3"
+        );
+
+        let missing_java = jdk_missing.join("bin/java");
+        fs::create_dir_all(missing_java.parent().unwrap()).unwrap();
+        fs::write(&missing_java, "not-executable").unwrap();
+        assert_eq!(
+            executor.resolve_runtime_version(&plan, &missing_java),
+            "21.0.3"
+        );
+
+        plan.jdk_home = None;
+        assert_eq!(
+            executor.resolve_runtime_version(&plan, &missing_java),
+            "23.0.1"
+        );
+
+        plan.jdk_version = None;
+        assert_eq!(
+            executor.resolve_runtime_version(&plan, &missing_java),
+            "17"
+        );
+    }
+
+    #[test]
+    fn detect_actual_jdk_mismatch_reports_major_mismatch_and_skips_when_already_present() {
+        let make_capsule = |host_jvm: Option<&str>, launch_jdk: Option<&str>| CapsuleV1 {
+            schema_version: rewind_core::capsule::CAPSULE_SCHEMA_VERSION.to_string(),
+            created_at: "2026-12-13T00:00:00Z".to_string(),
+            profile_tier: None,
+            requested_tasks: Vec::new(),
+            build_outcome: None,
+            host: rewind_core::capsule::CapsuleHostInfo {
+                os: "Linux".to_string(),
+                jvm_version: host_jvm.map(str::to_string),
+                ..Default::default()
+            },
+            git: None,
+            tasks: Vec::new(),
+            test_launches: launch_jdk
+                .map(|v| {
+                    vec![rewind_core::capsule::CapsuleTestLaunch {
+                        task_path: ":test".to_string(),
+                        jdk_version: Some(v.to_string()),
+                        ..Default::default()
+                    }]
+                })
+                .unwrap_or_default(),
+            test_runs: Vec::new(),
+            failures: Vec::new(),
+            tier1_events_path: None,
+            tier2_sketch_path: None,
+            truncation: None,
+        };
+
+        let cap = make_capsule(Some("17.0.1"), Some("17.0.1"));
+        let java_path = Path::new("/opt/jdk/bin/java");
+
+        assert_eq!(
+            detect_actual_jdk_mismatch(&cap, None, java_path, "17.0.9", &[]),
+            None
+        );
+
+        let mismatch_cap = make_capsule(None, Some("17.0.9"));
+        let actual_21 = Path::new("/opt/jdk21/bin/java");
+        assert_eq!(
+            detect_actual_jdk_mismatch(&mismatch_cap, None, actual_21, "21.0.3", &[]),
+            Some("jdkMismatch: capsule=17.0.9, actual=21.0.3 (/opt/jdk21/bin/java)".to_string())
+        );
+
+        let host_only_cap = make_capsule(Some("1.8.0_412"), None);
+        assert_eq!(
+            detect_actual_jdk_mismatch(&host_only_cap, None, java_path, "8.0.402", &[]),
+            None
+        );
+        assert_eq!(
+            detect_actual_jdk_mismatch(
+                &host_only_cap,
+                None,
+                actual_21,
+                "21.0.3",
+                &["jdkMismatch: capsule=1.8.0_412, actual=17.0.9".to_string()],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn repro_verdict_exit_code_maps_every_verdict() {
+        assert_eq!(REPRO_EXIT_INCONCLUSIVE, 2);
+        assert_eq!(
+            repro_verdict_exit_code(&ReproVerdict::DeterministicFailure),
+            1
+        );
+        assert_eq!(
+            repro_verdict_exit_code(&ReproVerdict::FlakeProven {
+                kind: FlakeKind::Schedule,
+            }),
+            1
+        );
+        assert_eq!(
+            repro_verdict_exit_code(&ReproVerdict::FlakeSuspected {
+                reason: "suspected".to_string(),
+            }),
+            1
+        );
+        assert_eq!(
+            repro_verdict_exit_code(&ReproVerdict::Infrastructure {
+                signature_ids: vec!["SIG-1".to_string()],
+                summary: "infra".to_string(),
+            }),
+            1
+        );
+        assert_eq!(
+            repro_verdict_exit_code(&ReproVerdict::Inconclusive {
+                reason: "inconclusive".to_string(),
+            }),
+            2
         );
     }
 
@@ -1474,6 +1705,77 @@ mod tests {
             "dev.rewind.agent.RewindRunner\n--uninstrumented\n--junit\ncom.example.T#m"
         ));
         assert!(!out.stdout.contains("gradlew"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_uninstrumented_uses_direct_cp_for_java_8_even_with_large_classpath() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(&work_dir).unwrap();
+        let jdk8 = dir.path().join("jdk8");
+        fs::create_dir_all(jdk8.join("bin")).unwrap();
+        fs::write(jdk8.join("release"), "JAVA_VERSION=\"1.8.0_412\"\n").unwrap();
+        let java = jdk8.join("bin/java");
+        let agent = dir.path().join("agent.jar");
+        fs::write(&agent, []).unwrap();
+        fs::write(
+            &java,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  printf '%s\\n' \"$a\"\ndone\n",
+        )
+        .unwrap();
+        fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cp: Vec<String> = (0..40)
+            .map(|i| dir.path().join(format!("dep-{i}.jar")).to_string_lossy().into_owned())
+            .collect();
+
+        let plan = ReproLaunchPlan {
+            task_path: ":test".to_string(),
+            target: "com.example.T#m".to_string(),
+            failing_class: Some("com.example.T".to_string()),
+            failing_method: Some("m".to_string()),
+            failing_fork: None,
+            test_order: vec![],
+            jdk_version: Some("21.0.3".to_string()),
+            jdk_home: None,
+            executable: Some(java.to_string_lossy().into_owned()),
+            jvm_args: vec!["-Xmx256m".to_string()],
+            classpath: cp,
+            system_properties: std::collections::BTreeMap::new(),
+            working_dir: Some(work_dir.to_string_lossy().into_owned()),
+            max_parallel_forks: None,
+            fork_every: None,
+            redacted_args_filtered: 0,
+            redacted_props_filtered: 0,
+            capsule_path: PathBuf::from("capsule-v1.json"),
+        };
+
+        let executor = JvmReproExecutor {
+            jobs: None,
+            expected_signature: None,
+            project_dir: dir.path().to_path_buf(),
+            store_dir: dir.path().join("runs"),
+            agent_jar_override: Some(agent),
+            cp_override: None,
+            trust_policy: None,
+            java_home_override: None,
+        };
+        let out = executor.run_uninstrumented(&plan).unwrap();
+        assert!(out.passed, "stderr={}", out.stderr);
+        let lines: Vec<&str> = out.stdout.lines().collect();
+        assert!(
+            lines.iter().any(|&l| l == "-cp"),
+            "expected direct -cp for Java 8, got:\n{}",
+            out.stdout
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with('@') && l.ends_with(".args")),
+            "Java 8 must never receive @argfile, got:\n{}",
+            out.stdout
+        );
     }
 
     /// Inert "malicious" capsule fixture: `outside/evil.sh` appends to `outside/marker.txt`.

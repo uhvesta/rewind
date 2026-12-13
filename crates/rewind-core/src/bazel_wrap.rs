@@ -61,8 +61,13 @@ const SECRET_KEY_PATTERNS: &[&str] = &[
     "private",
 ];
 /// Names that match a pattern above but are known not to hold secrets (the shell's working
-/// directory and bazel-wrap's own session-report property).
-const NON_SECRET_NAMES: &[&str] = &["pwd", "oldpwd", "rewind.sessionreport"];
+/// directory and bazel-wrap's own session-report property / environment variable).
+const NON_SECRET_NAMES: &[&str] = &[
+    "pwd",
+    "oldpwd",
+    "rewind.sessionreport",
+    "rewind_session_report",
+];
 
 /// Whether a variable / flag / key name looks like it carries a secret.
 pub fn is_sensitive_name(name: &str) -> bool {
@@ -588,7 +593,8 @@ pub struct BazelWrappedInvocation {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub injected_args: Vec<String>,
-    /// JVM targets: where the agent writes its per-process session handshake (`-Drewind.sessionReport`).
+    /// JVM (`-Drewind.sessionReport`) and Python (`REWIND_SESSION_REPORT`) targets: where the
+    /// runtime writes its per-process session receipt.
     pub session_report: Option<PathBuf>,
 }
 
@@ -634,12 +640,16 @@ impl BazelPublicInvocation {
     }
 }
 
-/// Per-process handshake written by the JVM agent at exit (`rewind-session-report/v1`).
+/// Per-process receipt written by the JVM agent or Python bootstrap at exit (`rewind-session-report/v1`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BazelSessionReport {
     pub schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
     pub activation_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activated: Option<bool>,
     pub sessions_started: u64,
     pub sessions_ended: u64,
     pub status_counts: BTreeMap<String, u64>,
@@ -702,7 +712,7 @@ pub struct BazelWrapReport {
     /// Exit code of the wrapped test process itself.
     #[serde(default)]
     pub wrapped_exit_code: i32,
-    /// JVM targets: the agent's session handshake (`None` when the agent never wrote one).
+    /// JVM agent or Python bootstrap session receipt (`None` when none was written).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<BazelSessionReport>,
     /// Why a passing JVM run was not accepted as an instrumented success.
@@ -924,9 +934,15 @@ pub fn build_bazel_wrap_invocation(
             }
         }
         BazelTargetKind::Python => {
+            let report_path = session_report_path(bazel_env);
             env.insert("REWINDPY_AUTO_PATCH".to_string(), "1".to_string());
             env.insert("REWIND_SEED".to_string(), cfg.seed.to_string());
             env.insert("REWIND_STRATEGY".to_string(), cfg.strategy.clone());
+            env.insert(
+                SESSION_REPORT_ENV.to_string(),
+                report_path.display().to_string(),
+            );
+            session_report = Some(report_path);
 
             if bazel_env.existing_pythonhashseed.is_none() {
                 let derived_hash_seed = (cfg.seed % 4_294_967_295).max(1);
@@ -934,13 +950,10 @@ pub fn build_bazel_wrap_invocation(
             }
 
             if let Some(rewindpy_dir) = resolve_rewindpy_path(cfg) {
-                let sep = if cfg!(windows) { ";" } else { ":" };
-                let pythonpath = match bazel_env.existing_pythonpath.as_deref() {
-                    Some(existing) if !existing.trim().is_empty() => {
-                        format!("{}{sep}{existing}", rewindpy_dir.display())
-                    }
-                    _ => rewindpy_dir.display().to_string(),
-                };
+                let pythonpath = python_bootstrap_pythonpath(
+                    &rewindpy_dir,
+                    bazel_env.existing_pythonpath.as_deref(),
+                );
                 env.insert("PYTHONPATH".to_string(), pythonpath);
             }
         }
@@ -1062,7 +1075,8 @@ fn build_reproduce_argv(
     (argv, note)
 }
 
-/// Map the runtime and the JVM agent handshake to an honest activation status.
+/// Map the runtime and the JVM agent handshake or Python bootstrap receipt to an honest
+/// activation status.
 fn bazel_instrumentation(
     cfg: &BazelWrapConfig,
     kind: BazelTargetKind,
@@ -1111,12 +1125,49 @@ fn bazel_instrumentation(
         }
         BazelTargetKind::Python => {
             out.rewindpy_path_resolved = resolve_rewindpy_path(cfg).is_some();
-            (
-                "not_supported",
-                "rewindpy has no reader for REWINDPY_AUTO_PATCH: the wrapped Python test runs without \
-                 the Rewind scheduler (F-TRUST-07)"
-                    .to_string(),
-            )
+            match sessions {
+                _ if !requested_handshake => (
+                    "requested_unconfirmed",
+                    "REWINDPY_AUTO_PATCH=1 set; no session receipt was requested".to_string(),
+                ),
+                None => (
+                    "requested_unconfirmed",
+                    if out.rewindpy_path_resolved {
+                        "REWINDPY_AUTO_PATCH=1 set and rewindpy path added to PYTHONPATH, but \
+                         rewindpy bootstrap wrote no session receipt"
+                            .to_string()
+                    } else {
+                        "REWINDPY_AUTO_PATCH=1 set, but rewindpy path was not resolved and no \
+                         session receipt was written"
+                            .to_string()
+                    },
+                ),
+                Some(s) if s.activated == Some(false) => (
+                    "requested_unconfirmed",
+                    "rewindpy bootstrap receipt reported activated=false".to_string(),
+                ),
+                Some(s) if s.sessions_started == 0 => (
+                    "zero_sessions",
+                    format!(
+                        "rewindpy bootstrap loaded but 0 sessions started ({} unmanaged test starts)",
+                        s.unmanaged_test_starts
+                    ),
+                ),
+                Some(s) if s.unmanaged_test_starts > 0 => (
+                    "partial",
+                    format!(
+                        "rewindpy bootstrap: {} session(s) started, {} test start(s) outside a session",
+                        s.sessions_started, s.unmanaged_test_starts
+                    ),
+                ),
+                Some(s) => (
+                    "confirmed",
+                    format!(
+                        "rewindpy bootstrap receipt: {} session(s) started, {} ended",
+                        s.sessions_started, s.sessions_ended
+                    ),
+                ),
+            }
         }
         BazelTargetKind::Unknown => (
             "passthrough",
@@ -1194,7 +1245,10 @@ where
         let _ = fs::remove_dir(dir);
     }
     let output = output?;
-    let refusal = if output.exit_code == 0 && invocation.session_report.is_some() {
+    let refusal = if output.exit_code == 0
+        && invocation.target_kind == BazelTargetKind::Jvm
+        && invocation.session_report.is_some()
+    {
         session_refusal(sessions.as_ref())
     } else {
         None
@@ -1350,13 +1404,6 @@ pub fn run_bazel_wrap_with_opts(
 ) -> Result<BazelWrapReport> {
     let bazel_env = BazelTestEnv::from_env();
     let scrubber = SecretScrubber::for_wrap(cfg, &bazel_env);
-    if detect_bazel_target_kind(&cfg.test_command, cfg.runtime_override) == BazelTargetKind::Python
-    {
-        eprintln!(
-            "[rewind] bazel-wrap: warning: Python targets run WITHOUT the Rewind scheduler \
-             (rewindpy has no REWINDPY_AUTO_PATCH bootstrap yet); only PYTHONHASHSEED/env are set"
-        );
-    }
     let child_stdout_to_stderr = opts.child_stdout_to_stderr;
     run_bazel_wrap_with_options(cfg, opts, &bazel_env, |invocation| {
         let result = if child_stdout_to_stderr {
@@ -1374,6 +1421,14 @@ pub fn run_bazel_wrap_with_opts(
     .inspect(|report| {
         if let Some(ref why) = report.refusal {
             eprintln!("[rewind] bazel-wrap: {why}");
+        }
+        if report.target_kind == BazelTargetKind::Python
+            && report.instrumentation.scheduler_activation != "confirmed"
+        {
+            eprintln!(
+                "[rewind] bazel-wrap: warning: Python scheduler activation {} ({})",
+                report.instrumentation.scheduler_activation, report.instrumentation.reason
+            );
         }
     })
 }
@@ -1484,6 +1539,8 @@ where
 
 /// JVM system property through which bazel-wrap asks the agent for its session handshake.
 pub const SESSION_REPORT_PROPERTY: &str = "rewind.sessionReport";
+/// Environment variable through which bazel-wrap asks rewindpy bootstrap for its session receipt.
+pub const SESSION_REPORT_ENV: &str = "REWIND_SESSION_REPORT";
 
 fn session_report_path(bazel_env: &BazelTestEnv) -> PathBuf {
     match bazel_env.test_tmpdir {
@@ -1645,6 +1702,28 @@ fn resolve_agent_jar(cfg: &BazelWrapConfig) -> Result<PathBuf> {
          Rewind; pass --agent-jar <path> or set REWIND_AGENT_JAR (or REWIND_HOME containing \
          lib/rewind-agent-all.jar)"
     )
+}
+
+fn python_bootstrap_pythonpath(rewindpy_dir: &Path, existing: Option<&str>) -> String {
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let is_rewindpy_pkg =
+        rewindpy_dir.file_name().and_then(|s| s.to_str()) == Some("rewindpy");
+    let mut entries: Vec<String> = Vec::new();
+    if rewindpy_dir.join("sitecustomize.py").is_file() || is_rewindpy_pkg {
+        entries.push(rewindpy_dir.display().to_string());
+        if is_rewindpy_pkg {
+            if let Some(parent) = rewindpy_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                entries.push(parent.display().to_string());
+            }
+        }
+    } else {
+        entries.push(rewindpy_dir.join("rewindpy").display().to_string());
+        entries.push(rewindpy_dir.display().to_string());
+    }
+    if let Some(existing) = existing.filter(|s| !s.trim().is_empty()) {
+        entries.push(existing.to_string());
+    }
+    entries.join(sep)
 }
 
 fn resolve_rewindpy_path(cfg: &BazelWrapConfig) -> Option<PathBuf> {
@@ -2040,6 +2119,11 @@ mod tests {
     fn builds_python_invocation_with_and_without_existing_pythonpath() {
         let sep = if cfg!(windows) { ";" } else { ":" };
         let rewindpy = PathBuf::from("/opt/rewind/python/src");
+        let expected_base = format!(
+            "{}{sep}{}",
+            rewindpy.join("rewindpy").display(),
+            rewindpy.display()
+        );
 
         let cfg = BazelWrapConfig {
             seed: 0,
@@ -2058,11 +2142,21 @@ mod tests {
         );
         assert_eq!(
             inv_empty.env.get("PYTHONPATH").map(String::as_str),
-            Some("/opt/rewind/python/src")
+            Some(expected_base.as_str())
         );
         assert_eq!(
             inv_empty.env.get("PYTHONHASHSEED").map(String::as_str),
             Some("1")
+        );
+        let expected_report = inv_empty
+            .session_report
+            .as_ref()
+            .expect("Python invocation should allocate a session report path")
+            .display()
+            .to_string();
+        assert_eq!(
+            inv_empty.env.get(SESSION_REPORT_ENV).map(String::as_str),
+            Some(expected_report.as_str())
         );
 
         let populated_env = BazelTestEnv {
@@ -2073,9 +2167,20 @@ mod tests {
         let inv_pop = build_bazel_wrap_invocation(&cfg, &populated_env).unwrap();
         assert_eq!(
             inv_pop.env.get("PYTHONPATH").map(String::as_str),
-            Some(format!("/opt/rewind/python/src{sep}/runfiles/dep_a:/runfiles/dep_b").as_str())
+            Some(format!("{expected_base}{sep}/runfiles/dep_a:/runfiles/dep_b").as_str())
         );
         assert!(!inv_pop.env.contains_key("PYTHONHASHSEED"));
+
+        // Passing the `rewindpy` package directory directly must not double `rewindpy/rewindpy`.
+        let pkg_cfg = BazelWrapConfig {
+            rewindpy_path: Some(rewindpy.join("rewindpy")),
+            ..cfg
+        };
+        let inv_pkg = build_bazel_wrap_invocation(&pkg_cfg, &empty_env).unwrap();
+        assert_eq!(
+            inv_pkg.env.get("PYTHONPATH").map(String::as_str),
+            Some(expected_base.as_str())
+        );
     }
 
     #[test]
@@ -2229,7 +2334,7 @@ mod tests {
         for name in ["DB_PASS", "PGPASSWORD", "API_PIN", "SESSION_ID", "DB_PWD", "REQ_SIGNATURE", "PRIVATE_KEY"] {
             assert!(is_sensitive_name(name), "{name}");
         }
-        for name in ["PWD", "OLDPWD", "-Drewind.sessionReport", "PATH", "HOME"] {
+        for name in ["PWD", "OLDPWD", "-Drewind.sessionReport", "REWIND_SESSION_REPORT", "PATH", "HOME"] {
             assert!(!is_sensitive_name(name), "{name}");
         }
         assert_eq!(
@@ -2643,8 +2748,8 @@ mod tests {
         assert!(run_under.contains("'API_TOKEN=<value of API_TOKEN>'"), "{run_under}");
         assert!(report.reproduce_argv.contains(&"--test_filter=FooTest#bar".to_string()));
         assert!(report.reproduce_note.as_deref().unwrap().contains("shard 2 of 3"));
-        // Python: honest about the missing activation path.
-        assert_eq!(report.instrumentation.scheduler_activation, "not_supported");
+        // Python: receipt was requested, mock runner wrote none.
+        assert_eq!(report.instrumentation.scheduler_activation, "requested_unconfirmed");
         assert!(report.instrumentation.rewindpy_path_resolved);
         // Fields reach the capsule and the serialized report; no secret anywhere.
         let capsule = fs::read_to_string(report.capsule_path.as_ref().unwrap()).unwrap();
@@ -2723,6 +2828,126 @@ mod tests {
             report.testlogs_capsule_path,
             derive_bazel_testlogs_capsule_path(Some("//pkg:t"))
         );
+    }
+
+    fn python_receipt_run(
+        report_json: Option<&str>,
+        exit_code: i32,
+        with_rewindpy_path: bool,
+    ) -> (BazelWrapReport, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let tmpdir = dir.path().join("tmp");
+        fs::create_dir_all(&tmpdir).unwrap();
+        // A stale receipt from an earlier run must be discarded before the test starts.
+        fs::write(
+            tmpdir.join("rewind-session-report.json"),
+            r#"{"sessionsStarted":9,"sessionsEnded":9}"#,
+        )
+        .unwrap();
+        let bazel_env = BazelTestEnv {
+            test_undeclared_outputs_dir: Some(dir.path().join("undeclared")),
+            test_target: Some("//pkg:py_test".to_string()),
+            test_tmpdir: Some(tmpdir),
+            ..Default::default()
+        };
+        let cfg = BazelWrapConfig {
+            seed: 7,
+            strategy: "pct".to_string(),
+            rewindpy_path: with_rewindpy_path.then(|| PathBuf::from("/opt/rewind/python/src")),
+            test_command: vec!["/tmp/py_test.py".to_string()],
+            ..Default::default()
+        };
+        let report = run_bazel_wrap_with(&cfg, &bazel_env, |inv| {
+            let path = inv
+                .session_report
+                .as_ref()
+                .expect("Python run requests a session receipt");
+            assert_eq!(
+                inv.env.get(SESSION_REPORT_ENV).map(String::as_str),
+                Some(path.display().to_string().as_str())
+            );
+            assert!(!path.exists(), "stale session receipt must be removed before the run");
+            if let Some(json) = report_json {
+                fs::write(path, json).unwrap();
+            }
+            Ok(BazelProcessOutput {
+                exit_code,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        (report, dir)
+    }
+
+    #[test]
+    fn bazel_wrap_python_instrumentation_follows_bootstrap_receipt() {
+        let (ok, _d1) = python_receipt_run(
+            Some(
+                r#"{"schema":"rewind-session-report/v1","runtime":"python","activationRequested":true,"activated":true,"seed":7,"strategy":"pct","sessionsStarted":1,"sessionsEnded":1,"statusCounts":{"pass":1},"unmanagedTestStarts":0,"unmanagedTests":[],"integrations":{"rewindpyBootstrap":"completed"}}"#,
+            ),
+            0,
+            true,
+        );
+        assert!(ok.passed, "{ok:?}");
+        assert_eq!(ok.exit_code, 0);
+        assert!(ok.refusal.is_none());
+        assert_eq!(ok.instrumentation.scheduler_activation, "confirmed");
+        assert!(ok.instrumentation.rewindpy_path_resolved);
+        let sessions = ok.sessions.as_ref().expect("bootstrap receipt should be parsed");
+        assert_eq!(sessions.sessions_started, 1);
+        assert_eq!(sessions.runtime.as_deref(), Some("python"));
+        assert_eq!(sessions.activated, Some(true));
+        let shown_report = ok
+            .invocation
+            .env
+            .get(SESSION_REPORT_ENV)
+            .expect("REWIND_SESSION_REPORT should be present in public invocation env");
+        assert_ne!(shown_report, REDACTED);
+        assert!(!shown_report.contains("[REDACTED"), "{shown_report}");
+        assert!(
+            shown_report.ends_with("rewind-session-report.json"),
+            "{shown_report}"
+        );
+
+        let (missing, _d2) = python_receipt_run(None, 0, true);
+        assert!(missing.passed);
+        assert_eq!(missing.exit_code, 0);
+        assert!(missing.refusal.is_none());
+        assert!(missing.sessions.is_none());
+        assert_eq!(
+            missing.instrumentation.scheduler_activation,
+            "requested_unconfirmed"
+        );
+
+        let (inactive, _d3) = python_receipt_run(
+            Some(
+                r#"{"schema":"rewind-session-report/v1","runtime":"python","activationRequested":true,"activated":false,"sessionsStarted":0,"sessionsEnded":0}"#,
+            ),
+            0,
+            true,
+        );
+        assert_eq!(
+            inactive.instrumentation.scheduler_activation,
+            "requested_unconfirmed"
+        );
+
+        let (zero, _d4) = python_receipt_run(
+            Some(
+                r#"{"schema":"rewind-session-report/v1","runtime":"python","activated":true,"sessionsStarted":0,"sessionsEnded":0}"#,
+            ),
+            0,
+            false,
+        );
+        assert_eq!(zero.instrumentation.scheduler_activation, "zero_sessions");
+
+        let (partial, _d5) = python_receipt_run(
+            Some(
+                r#"{"schema":"rewind-session-report/v1","runtime":"python","activated":true,"sessionsStarted":1,"sessionsEnded":1,"unmanagedTestStarts":2}"#,
+            ),
+            0,
+            true,
+        );
+        assert_eq!(partial.instrumentation.scheduler_activation, "partial");
     }
 
     #[test]

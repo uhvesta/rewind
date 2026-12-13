@@ -1,6 +1,7 @@
 mod bisect_diff;
 mod bisect_parallel;
 mod build_cmds;
+#[allow(dead_code)]
 mod commands;
 mod diff_minimize;
 mod fault_spec_cmd;
@@ -11,7 +12,9 @@ mod search_cmds;
 mod skills;
 mod snapshot_cmd;
 mod toolchain_cmd;
+#[allow(dead_code)]
 mod triage_cmd;
+#[allow(dead_code)]
 mod wave3_cmds;
 
 use bisect_diff::{
@@ -31,9 +34,9 @@ use clap::{Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 use commands::{
     handle_check_build, handle_check_unified, handle_diagnose, handle_events_unified,
     handle_fork_sweep_unified, handle_fork_unified, handle_jvm_namespace, handle_ls_unified,
-    handle_py_namespace, handle_replay_unified, handle_where, handle_why_no_repro,
-    CheckBuildArgs, DiagnoseArgs, JvmNamespaceArgs, PyNamespaceArgs, UnifiedCheckArgs,
-    UnifiedForkArgs, UnifiedForkSweepArgs, UnifiedReplayArgs, WhereArgs, WhyNoReproArgs,
+    handle_py_namespace, handle_replay_unified, handle_where, CheckBuildArgs, DiagnoseArgs,
+    JvmNamespaceArgs, PyNamespaceArgs, UnifiedCheckArgs, UnifiedForkArgs, UnifiedForkSweepArgs,
+    UnifiedReplayArgs, WhereArgs, WhyNoReproArgs,
 };
 use diff_minimize::{handle_diff_runs, handle_minimize, DiffRunsArgs, MinimizeArgs};
 use fault_spec_cmd::{handle_fault_spec, FaultSpecArgs};
@@ -53,12 +56,12 @@ use skills::{
 };
 use snapshot_cmd::{handle_snapshot_doctor, SnapshotDoctorArgs};
 use toolchain_cmd::{handle_jdk_fetch, JdkFetchArgs};
-use triage_cmd::{handle_triage, TriageArgs};
+use triage_cmd::TriageArgs;
 use wave3_cmds::{
-    handle_bazel_wrap, handle_classify_diff, handle_import_failure, handle_install_maven,
-    handle_install_pytest, handle_unleash, handle_verify_config_cache, handle_verify_ic,
-    BazelWrapArgs, ClassifyDiffArgs, ImportFailureArgs, InstallMavenArgs, InstallPytestArgs,
-    UnleashArgs, VerifyConfigCacheArgs, VerifyIcArgs,
+    handle_bazel_wrap, handle_classify_diff, handle_install_maven, handle_install_pytest,
+    handle_unleash, handle_verify_config_cache, handle_verify_ic, BazelWrapArgs,
+    ClassifyDiffArgs, ImportFailureArgs, InstallMavenArgs, InstallPytestArgs, UnleashArgs,
+    VerifyConfigCacheArgs, VerifyIcArgs,
 };
 
 const TOP_LEVEL_HELP_TEMPLATE: &str = "\
@@ -234,8 +237,8 @@ Capsule Trust:
   `--allow-jvm-arg`, `--java-home`, or `--trust-capsule` (verbatim launch, with a warning).
 
 Exit Codes:
-  0  Report produced (see `verdict`).
-  2  Launch blocked by the capsule trust policy; nothing was executed (`trust.blocked`).",
+  1  Failure or flake reproduced/classified (`deterministic_failure`, `flake_proven`, `flake_suspected`, `infrastructure`).
+  2  Inconclusive, diagnosis-only, or launch blocked by the capsule trust policy (`trust.blocked`).",
         after_help = "\
 Examples:
   rewind repro --last
@@ -1783,10 +1786,10 @@ fn dispatch(cli: RewindUnifiedCli) -> anyhow::Result<i32> {
     match cli.command {
         RewindCommand::Diagnose(args) => handle_diagnose(&args),
         RewindCommand::Repro(args) => handle_repro(&args),
-        RewindCommand::Triage(args) => handle_triage(&args),
-        RewindCommand::Check(args) => handle_check_unified(&args),
+        RewindCommand::Triage(args) => dispatch_triage(&args),
+        RewindCommand::Check(args) => dispatch_check(&args),
         RewindCommand::Where(args) => handle_where(&args),
-        RewindCommand::WhyNoRepro(args) => handle_why_no_repro(&args),
+        RewindCommand::WhyNoRepro(args) => dispatch_why_no_repro(&args),
         RewindCommand::Events(args) => handle_events_unified(&args),
         RewindCommand::Replay(args) => handle_replay_unified(&args),
         RewindCommand::Fork(args) => handle_fork_unified(&args),
@@ -1798,8 +1801,8 @@ fn dispatch(cli: RewindUnifiedCli) -> anyhow::Result<i32> {
         RewindCommand::DiffRuns(args) => handle_diff_runs(&args),
         RewindCommand::DiffArtifacts(args) => handle_diff_artifacts(&args),
         RewindCommand::Ls(args) => handle_ls_unified(&args),
-        RewindCommand::Jvm(args) => handle_jvm_namespace(&args),
-        RewindCommand::Py(args) => handle_py_namespace(&args),
+        RewindCommand::Jvm(args) => dispatch_jvm(&args),
+        RewindCommand::Py(args) => dispatch_py(&args),
         RewindCommand::InstallSkills(args) => handle_install_skills(&args),
         RewindCommand::UninstallPlugin(args) => handle_uninstall_skills(&args),
         RewindCommand::InstallGradle(args) => handle_install_gradle(&args),
@@ -1836,7 +1839,7 @@ fn dispatch(cli: RewindUnifiedCli) -> anyhow::Result<i32> {
         RewindCommand::InstallPytest(args) => handle_install_pytest(&args),
         RewindCommand::VerifyConfigCache(args) => handle_verify_config_cache(&args),
         RewindCommand::VerifyIc(args) => handle_verify_ic(&args),
-        RewindCommand::ImportFailure(args) => handle_import_failure(&args),
+        RewindCommand::ImportFailure(args) => dispatch_import_failure(&args),
         RewindCommand::ClassifyDiff(args) => handle_classify_diff(&args),
         RewindCommand::AuditBytecode(args) => handle_audit_bytecode(&args),
         RewindCommand::SliceCrash(args) => handle_slice_crash(&args),
@@ -1851,6 +1854,15 @@ fn runtime_arg_help_fallback(id: &str) -> Option<&'static str> {
         "jvm_args" => Some("Extra JVM option passed to the target process (repeatable)"),
         "gradle_task" => {
             Some("Gradle test task name or path (e.g. `integrationTest` or `:app:integrationTest`)")
+        }
+        "gradle_args" => {
+            Some("Extra Gradle CLI argument forwarded to the Gradle classpath probe (repeatable)")
+        }
+        "include_packages" => {
+            Some("Package prefix to include in JVM bytecode instrumentation (repeatable)")
+        }
+        "exclude_packages" => {
+            Some("Package prefix to exclude from JVM bytecode instrumentation (repeatable)")
         }
         "runner" => Some("Python execution mode (`auto`, `pytest`, or raw `script`)"),
         "preempt_on" => {
@@ -1877,25 +1889,1219 @@ fn enrich_runtime_arg_helps(cmd: &mut Command) {
     }
 }
 
+fn finalize_check_exit(code: i32, json_mode: bool) -> i32 {
+    let inconclusive = rewind_cli_common::commands::take_last_exhaustive_inconclusive_reason();
+    if code == 0 {
+        if let Some(reason) = inconclusive {
+            if !json_mode {
+                println!("exhaustive inconclusive: {reason}");
+            }
+            return rewind_cli_common::commands::CHECK_EXIT_INCONCLUSIVE;
+        }
+    }
+    code
+}
+
+fn dispatch_check(args: &UnifiedCheckArgs) -> anyhow::Result<i32> {
+    let _ = rewind_cli_common::commands::take_last_exhaustive_inconclusive_reason();
+    let code = handle_check_unified(args)?;
+    Ok(finalize_check_exit(code, args.check.json))
+}
+
+fn dispatch_jvm(args: &JvmNamespaceArgs) -> anyhow::Result<i32> {
+    if let commands::RuntimeSubcommand::Check(ref check_args) = args.command {
+        let _ = rewind_cli_common::commands::take_last_exhaustive_inconclusive_reason();
+        let code = handle_jvm_namespace(args)?;
+        Ok(finalize_check_exit(code, check_args.json))
+    } else {
+        handle_jvm_namespace(args)
+    }
+}
+
+fn dispatch_py(args: &PyNamespaceArgs) -> anyhow::Result<i32> {
+    if let commands::RuntimeSubcommand::Check(ref check_args) = args.command {
+        let _ = rewind_cli_common::commands::take_last_exhaustive_inconclusive_reason();
+        let code = handle_py_namespace(args)?;
+        Ok(finalize_check_exit(code, check_args.json))
+    } else {
+        handle_py_namespace(args)
+    }
+}
+
+fn sanitize_why_no_repro_human_line(
+    line: &str,
+    runtime: rewind_core::schema::RuntimeKind,
+) -> String {
+    let mut out = line
+        .replace("targetReached=Some(true)", "targetReached=true")
+        .replace("targetReached=Some(false)", "targetReached=false")
+        .replace("targetReached=None", "targetReached=unknown")
+        .replace("CPUs=None", "CPUs=unknown");
+    while let Some(start) = out.find("CPUs=Some(") {
+        let after = start + "CPUs=Some(".len();
+        let Some(close) = out[after..].find(')') else {
+            break;
+        };
+        let replacement = format!("CPUs={}", &out[after..after + close]);
+        out.replace_range(start..after + close + 1, &replacement);
+    }
+    if runtime == rewind_core::schema::RuntimeKind::Python {
+        out = out.replace("jdk=", "python=");
+    }
+    out
+}
+
+fn infer_runtime_from_target_str(target: &str) -> rewind_core::schema::RuntimeKind {
+    if target.ends_with(".py") || target.contains(".py::") || target.contains("::") {
+        rewind_core::schema::RuntimeKind::Python
+    } else {
+        rewind_core::schema::RuntimeKind::Jvm
+    }
+}
+
+fn resolve_why_no_repro_runtime_and_python_flag(
+    args: &WhyNoReproArgs,
+    report: &rewind_core::why_no_repro::WhyNoReproReport,
+) -> (rewind_core::schema::RuntimeKind, Option<(&'static str, String)>) {
+    if let Some(rid) = args.run_id.as_deref().or(report.run_id.as_deref()) {
+        if let Ok((_, rec, _, _)) =
+            rewind_core::store::resolve_store_for_run(rid, args.store.as_deref(), None)
+        {
+            let python_flag = rewind_cli_common::commands::infer_python_flag_from_records(
+                std::slice::from_ref(&rec),
+            );
+            return (rec.runtime, python_flag);
+        }
+    }
+
+    if let Ok(ls) = rewind_core::store::list_runs_across_stores(
+        args.store.as_deref(),
+        None,
+        None,
+        Some(report.target.as_str()),
+        0,
+    ) {
+        if !ls.runs.is_empty() {
+            let matching: Vec<rewind_core::schema::RunRecord> = ls
+                .runs
+                .iter()
+                .filter(|r| r.target == report.target)
+                .cloned()
+                .collect();
+            let slice = if matching.is_empty() {
+                ls.runs.as_slice()
+            } else {
+                matching.as_slice()
+            };
+            if let Some(first) = slice.first() {
+                let python_flag = rewind_cli_common::commands::infer_python_flag_from_records(slice);
+                return (first.runtime, python_flag);
+            }
+        }
+    }
+
+    (infer_runtime_from_target_str(&report.target), None)
+}
+
+fn dispatch_why_no_repro(args: &WhyNoReproArgs) -> anyhow::Result<i32> {
+    use rewind_cli_common::commands::{
+        flush_ignoring_broken_pipe, normalize_why_no_repro_report, write_line_ignoring_broken_pipe,
+    };
+
+    let mut report = rewind_core::why_no_repro::inspect_why_no_repro_with(
+        args.store.as_deref(),
+        None,
+        args.run_id.as_deref(),
+        args.target.as_deref(),
+        args.capsule.as_deref(),
+        args.all_runs,
+    )?;
+
+    let (runtime, python_flag) = resolve_why_no_repro_runtime_and_python_flag(args, &report);
+    normalize_why_no_repro_report(
+        &mut report,
+        runtime,
+        args.store.as_deref(),
+        None,
+        python_flag.as_ref().map(|(f, v)| (*f, v.as_str())),
+    );
+
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    if args.json {
+        let next = report.next_commands.clone();
+        let val = pointers::attach_next_json(serde_json::to_value(&report)?, next);
+        write_line_ignoring_broken_pipe(
+            &mut out,
+            format_args!("{}", serde_json::to_string_pretty(&val)?),
+        )?;
+    } else {
+        for line in report.render_human_lines() {
+            let cleaned = sanitize_why_no_repro_human_line(&line, runtime);
+            if !write_line_ignoring_broken_pipe(&mut out, format_args!("{cleaned}"))? {
+                flush_ignoring_broken_pipe(&mut out)?;
+                return Ok(0);
+            }
+        }
+        pointers::print_next_pointers(&mut out, &report.next_commands)?;
+    }
+    flush_ignoring_broken_pipe(&mut out)?;
+    Ok(0)
+}
+
+const CLEAN_PASS_TRIAGE_SUMMARY: &str = "No failure observed during triage probes (baseline passed cleanly); run a wider schedule sweep to search for intermittent concurrency or timing bugs.";
+
+fn is_clean_pass_triage(report: &rewind_core::triage::TriageReport) -> bool {
+    report.category == rewind_core::triage::TriageCategory::ConcurrencyOrTiming
+        && report.failing_run_id.is_none()
+        && report.isolated_status == Some(rewind_core::schema::RunStatus::Pass)
+        && !report.order_dependent
+        && report.signatures.is_empty()
+}
+
+fn insert_flags_before_dashdash(cmd: &str, extra_flags: &[String]) -> String {
+    if extra_flags.is_empty() {
+        return cmd.to_string();
+    }
+    let joined = extra_flags.join(" ");
+    if let Some(pos) = cmd.find(" -- ") {
+        format!("{} {joined}{}", &cmd[..pos], &cmd[pos..])
+    } else {
+        format!("{cmd} {joined}")
+    }
+}
+
+fn cmd_has_flag(cmd: &str, flag: &str) -> bool {
+    let pre = cmd.split(" -- ").next().unwrap_or(cmd);
+    pre.split_whitespace().any(|tok| {
+        tok == flag || tok.starts_with(&format!("{flag}="))
+    })
+}
+
+fn rewrite_triage_next_commands(
+    commands: &mut [String],
+    runtime: rewind_core::schema::RuntimeKind,
+    python: &rewindpy_cli::PythonCliExtra,
+    store: Option<&std::path::Path>,
+) {
+    for cmd in commands.iter_mut() {
+        let is_check = cmd.starts_with("rewind check ");
+        let is_bisect_order = cmd.starts_with("rewind bisect-order ");
+        let is_why_no_repro = cmd == "rewind why-no-repro" || cmd.starts_with("rewind why-no-repro ");
+        if !(is_check || is_bisect_order || is_why_no_repro) {
+            continue;
+        }
+
+        let mut extra = Vec::new();
+        if (is_check || is_bisect_order) && runtime == rewind_core::schema::RuntimeKind::Python {
+            if !cmd_has_flag(cmd, "--runtime") {
+                extra.push("--runtime python".to_string());
+            }
+            if let Some(venv) = python.venv.as_ref() {
+                if !cmd_has_flag(cmd, "--venv") && !cmd_has_flag(cmd, "--python") {
+                    extra.push(format!(
+                        "--venv {}",
+                        pointers::shell_quote_arg(&venv.to_string_lossy())
+                    ));
+                }
+            } else if let Some(py) = python.python.as_ref() {
+                if !cmd_has_flag(cmd, "--python") && !cmd_has_flag(cmd, "--venv") {
+                    extra.push(format!(
+                        "--python {}",
+                        pointers::shell_quote_arg(&py.to_string_lossy())
+                    ));
+                }
+            }
+        }
+        if let Some(store_path) = store {
+            if !cmd_has_flag(cmd, "--store") {
+                extra.push(format!(
+                    "--store {}",
+                    pointers::shell_quote_arg(&store_path.to_string_lossy())
+                ));
+            }
+        }
+
+        if !extra.is_empty() {
+            *cmd = insert_flags_before_dashdash(cmd, &extra);
+        }
+    }
+}
+
+fn format_triage_output(
+    report: &rewind_core::triage::TriageReport,
+    json_mode: bool,
+) -> anyhow::Result<String> {
+    let clean_pass = is_clean_pass_triage(report);
+    if json_mode {
+        let mut val = serde_json::to_value(report)?;
+        if clean_pass {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "category".to_string(),
+                    serde_json::json!("no_failure_observed"),
+                );
+                obj.insert(
+                    "summary".to_string(),
+                    serde_json::json!(CLEAN_PASS_TRIAGE_SUMMARY),
+                );
+            }
+        }
+        let val = pointers::attach_next_json(val, report.next_commands.clone());
+        return Ok(serde_json::to_string_pretty(&val)?);
+    }
+
+    let mut rendered = triage_cmd::render_triage_human(report);
+    if clean_pass {
+        rendered = rendered.replacen(
+            "category=concurrency_or_timing",
+            "category=no_failure_observed",
+            1,
+        );
+        let mut lines: Vec<String> = rendered.lines().map(str::to_string).collect();
+        for line in &mut lines {
+            if line.starts_with("summary: ") {
+                *line = format!("summary: {CLEAN_PASS_TRIAGE_SUMMARY}");
+                break;
+            }
+        }
+        rendered = lines.join("\n");
+    }
+
+    let mut lines: Vec<String> = if rendered.is_empty() {
+        Vec::new()
+    } else {
+        rendered.lines().map(str::to_string).collect()
+    };
+    for cmd in &report.next_commands {
+        lines.push(format!("next: {cmd}"));
+    }
+    Ok(lines.join("\n"))
+}
+
+struct PassiveTriageDispatchAdapter;
+
+impl rewind_core::runner::WorkerAdapter for PassiveTriageDispatchAdapter {
+    fn build_command(
+        &self,
+        _req: &rewind_core::runner::RunRequest,
+        _config_path: &std::path::Path,
+        _run_dir: &std::path::Path,
+    ) -> anyhow::Result<rewind_core::runner::WorkerCommand> {
+        anyhow::bail!("passive triage adapter cannot launch live worker processes")
+    }
+}
+
+fn triage_unmanaged_block_ms_from_env() -> u64 {
+    std::env::var("REWIND_UNMANAGED_BLOCK_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(2000)
+}
+
+fn triage_records_indicate_unloadable_target(records: &[rewind_core::schema::RunRecord]) -> bool {
+    !records.is_empty()
+        && records.iter().all(|r| {
+            matches!(
+                rewind_core::schema::classify_outcome(r),
+                rewind_core::schema::OutcomeClass::TargetNotReached
+                    | rewind_core::schema::OutcomeClass::HarnessError
+            ) || rewind_core::triage::class_not_found_target(r).is_some()
+        })
+}
+
+fn dispatch_triage(args: &TriageArgs) -> anyhow::Result<i32> {
+    use anyhow::Context;
+    use rewind_cli_common::cli::{
+        parse_duration_ns, resolve_wall_timeout_ms, CheckArgs, CliGranularity, CliStrategy,
+        PerturbationArgs,
+    };
+    use rewind_cli_common::commands::{
+        flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe, CliBackend,
+    };
+    use rewind_core::runner::{RunMode, RunRequest, WorkerAdapter};
+    use rewind_core::schema::{
+        RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    };
+    use rewind_core::store::{resolve_store_dir, resolve_store_for_run, RunStore};
+    use rewind_core::triage::{
+        classify_triage_observations, run_triage, TriageObservations, TriageRequest,
+    };
+    use rewindjvm_cli::JvmBackend;
+    use rewindpy_cli::PythonBackend;
+
+    if args.run_id.is_none() && args.log.is_none() && args.target.is_empty() {
+        anyhow::bail!("triage requires at least one of --run-id, --log, or <TARGET>");
+    }
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let mut unloadable_target = false;
+
+    let (mut report, runtime) = if let Some(rid) =
+        args.run_id.as_deref().filter(|_| args.target.is_empty())
+    {
+        let (store, rec, _, _) = resolve_store_for_run(rid, args.store.as_deref(), None)?;
+        unloadable_target = triage_records_indicate_unloadable_target(std::slice::from_ref(&rec));
+        let wall_timeout_ms = resolve_wall_timeout_ms(args.wall_timeout.as_deref())?;
+        let runtime = match args.runtime {
+            commands::RuntimeChoice::Auto => rec.runtime,
+            commands::RuntimeChoice::Jvm => RuntimeKind::Jvm,
+            commands::RuntimeChoice::Python => RuntimeKind::Python,
+        };
+        let resolved = match runtime {
+            RuntimeKind::Jvm => JvmBackend {
+                extra: args.jvm.clone(),
+            }
+            .resolve_for_existing(&rec),
+            RuntimeKind::Python => PythonBackend {
+                extra: args.python.clone(),
+            }
+            .resolve_for_existing(&rec),
+        };
+        let (adapter, target_kind, preempt_on): (Box<dyn WorkerAdapter>, String, String) =
+            match resolved {
+                Ok(tuple) => tuple,
+                Err(_) => (
+                    Box::new(PassiveTriageDispatchAdapter),
+                    "unknown".to_string(),
+                    "line".to_string(),
+                ),
+            };
+        let mut base_req = RunRequest {
+            runtime: rec.runtime,
+            target: rec.target.clone(),
+            mode: RunMode::Check,
+            strategy: rec.strategy,
+            seed: rec.seed,
+            depth: rec.depth,
+            max_steps: rec.max_steps.max(1),
+            timeout_virtual_ns: rec.timeout_virtual_ns,
+            debug: false,
+            inputs_hash: rec.inputs_hash.clone(),
+            runtime_version: rec.runtime_version.clone(),
+            unmanaged_block_ms: triage_unmanaged_block_ms_from_env(),
+            target_kind,
+            preempt_on,
+            detect_external_io: rec.detect_external_io,
+            fail_on_external_io: rec.fail_on_external_io,
+            fault_inject: rec.fault_inject.clone(),
+            granularity: if rec.granularity.is_empty() {
+                "full".to_string()
+            } else {
+                rec.granularity.clone()
+            },
+            virtual_cpus: if rec.virtual_cpus == 0 {
+                DEFAULT_VIRTUAL_CPUS
+            } else {
+                rec.virtual_cpus
+            },
+            timezone: if rec.timezone.is_empty() {
+                DEFAULT_TIMEZONE.to_string()
+            } else {
+                rec.timezone.clone()
+            },
+            locale: if rec.locale.is_empty() {
+                DEFAULT_LOCALE.to_string()
+            } else {
+                rec.locale.clone()
+            },
+            perturbations: rec.perturbations.clone(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
+        };
+        if args.seed != 0 {
+            base_req.seed = args.seed;
+        }
+        let req = TriageRequest {
+            base_req,
+            suite_target: args.suite.clone(),
+            suite_tests: Vec::new(),
+            order_seeds: args.order_seeds,
+            extra_log_path: args.log.clone(),
+            existing_run_id: Some(rec.run_id),
+            project_dir: cwd,
+        };
+        (run_triage(&store, adapter.as_ref(), &req)?, runtime)
+    } else if let Some(log_path) = args
+        .log
+        .as_deref()
+        .filter(|_| args.target.is_empty() && args.run_id.is_none())
+    {
+        let content = std::fs::read_to_string(log_path)
+            .with_context(|| format!("failed to read triage log {}", log_path.display()))?;
+        let target = args
+            .suite
+            .clone()
+            .unwrap_or_else(|| log_path.display().to_string());
+        let runtime = commands::infer_check_runtime(
+            args.runtime,
+            &args.target,
+            &args.jvm,
+            &args.python,
+            &cwd,
+        );
+        let obs = TriageObservations {
+            target,
+            suite_target: args.suite.clone(),
+            suite_tests: Vec::new(),
+            project_dir: cwd,
+            runs_executed: 0,
+            isolated_run: None,
+            suite_run: None,
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: Some((log_path.display().to_string(), content)),
+            prior_runs: Vec::new(),
+        };
+        (classify_triage_observations(&obs), runtime)
+    } else {
+        let timeout_virtual_ns = parse_duration_ns(&args.timeout_virtual)?;
+        let wall_timeout_ms = resolve_wall_timeout_ms(args.wall_timeout.as_deref())?;
+        let runtime = commands::infer_check_runtime(
+            args.runtime,
+            &args.target,
+            &args.jvm,
+            &args.python,
+            &cwd,
+        );
+        let check_args = CheckArgs {
+            seeds: 1,
+            seed: args.seed,
+            strategy: CliStrategy::Pct,
+            depth: 3,
+            max_preemptions: 2,
+            max_steps: args.max_steps,
+            timeout_virtual: args.timeout_virtual.clone(),
+            wall_timeout: args.wall_timeout.clone(),
+            granularity: CliGranularity::Full,
+            keep_passing: 1,
+            jobs: Some(1),
+            debug: false,
+            store: args.store.clone(),
+            json: false,
+            junit_xml: None,
+            no_analyze: true,
+            no_cache: true,
+            replay_failures_first: Some(false),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            all_deterministic: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            no_warm_pool: false,
+            perturbations: PerturbationArgs::default(),
+            target: args.target.clone(),
+        };
+        let ctx = match runtime {
+            RuntimeKind::Jvm => JvmBackend {
+                extra: args.jvm.clone(),
+            }
+            .resolve_for_check(&check_args, timeout_virtual_ns)?,
+            RuntimeKind::Python => PythonBackend {
+                extra: args.python.clone(),
+            }
+            .resolve_for_check(&check_args, timeout_virtual_ns)?,
+        };
+        let base_req = RunRequest {
+            runtime: ctx.runtime,
+            target: ctx.target,
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: args.seed,
+            depth: 3,
+            max_steps: args.max_steps,
+            timeout_virtual_ns,
+            debug: false,
+            inputs_hash: ctx.inputs_hash,
+            runtime_version: ctx.runtime_version,
+            unmanaged_block_ms: triage_unmanaged_block_ms_from_env(),
+            target_kind: ctx.target_kind,
+            preempt_on: ctx.preempt_on,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: if ctx.virtual_cpus == 0 {
+                DEFAULT_VIRTUAL_CPUS
+            } else {
+                ctx.virtual_cpus
+            },
+            timezone: if ctx.timezone.is_empty() {
+                DEFAULT_TIMEZONE.to_string()
+            } else {
+                ctx.timezone
+            },
+            locale: if ctx.locale.is_empty() {
+                DEFAULT_LOCALE.to_string()
+            } else {
+                ctx.locale
+            },
+            perturbations: ctx.perturbations,
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
+        };
+        let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
+        let before_ids: std::collections::HashSet<String> = store
+            .list_runs(None, None, usize::MAX)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.run_id)
+            .collect();
+        let suite_tests = if args.target.len() > 1 && args.suite.is_none() {
+            args.target.clone()
+        } else {
+            Vec::new()
+        };
+        let req = TriageRequest {
+            base_req,
+            suite_target: args.suite.clone(),
+            suite_tests,
+            order_seeds: args.order_seeds,
+            extra_log_path: args.log.clone(),
+            existing_run_id: None,
+            project_dir: cwd,
+        };
+        let report = run_triage(&store, ctx.adapter.as_ref(), &req)?;
+        let new_runs: Vec<rewind_core::schema::RunRecord> = store
+            .list_runs(None, None, usize::MAX)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| !before_ids.contains(&r.run_id))
+            .collect();
+        unloadable_target = triage_records_indicate_unloadable_target(&new_runs);
+        (report, runtime)
+    };
+
+    rewrite_triage_next_commands(
+        &mut report.next_commands,
+        runtime,
+        &args.python,
+        args.store.as_deref(),
+    );
+    let formatted = format_triage_output(&report, args.json)?;
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for line in formatted.lines() {
+        if !write_line_ignoring_broken_pipe(&mut out, format_args!("{line}"))? {
+            break;
+        }
+    }
+    flush_ignoring_broken_pipe(&mut out)?;
+
+    Ok(if unloadable_target { 1 } else { 0 })
+}
+
+fn format_flake_axis_display(axis: Option<rewind_core::capsule_v2::FlakeAxis>) -> &'static str {
+    use rewind_core::capsule_v2::FlakeAxis;
+    match axis {
+        None => "none",
+        Some(FlakeAxis::TestOrderPollution) => "test_order_pollution",
+        Some(FlakeAxis::BrittleTest) => "brittle_test",
+        Some(FlakeAxis::CollectionHashOrder) => "collection_hash_order",
+        Some(FlakeAxis::UnseededRandomness) => "unseeded_randomness",
+        Some(FlakeAxis::StatisticalHypothesis) => "statistical_hypothesis",
+        Some(FlakeAxis::TimeOrDeadlineMargin) => "time_or_deadline_margin",
+        Some(FlakeAxis::ThreadOrAsyncScheduleRace) => "thread_or_async_schedule_race",
+        Some(FlakeAxis::JmmMemoryVisibility) => "jmm_memory_visibility",
+        Some(FlakeAxis::ExternalIoOrNetworkFault) => "external_io_or_network_fault",
+    }
+}
+
+fn is_import_framework_frame(cls: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "org.junit.",
+        "junit.",
+        "org.opentest4j.",
+        "java.",
+        "javax.",
+        "jdk.",
+        "sun.",
+        "org.gradle.",
+        "worker.org.gradle.",
+        "org.assertj.",
+        "org.hamcrest.",
+        "org.mockito.",
+    ];
+    PREFIXES.iter().any(|p| cls.starts_with(p))
+}
+
+fn recover_fqcn_target_from_frames(target_id: &str, stack_frames: &[String]) -> Option<String> {
+    let (cls, method) = target_id.split_once('#')?;
+    if cls.is_empty() || method.is_empty() || cls.starts_with(':') || cls.contains('.') {
+        return None;
+    }
+    let dot_suffix = format!(".{cls}");
+    let dollar_suffix = format!("${cls}");
+    for frame in stack_frames {
+        let frame = frame.trim();
+        let frame = frame
+            .strip_prefix("at ")
+            .map(str::trim_start)
+            .unwrap_or(frame);
+        let before_paren = frame.split('(').next().unwrap_or(frame).trim();
+        let clean = before_paren
+            .split_once("//")
+            .or_else(|| before_paren.split_once('/'))
+            .map(|(_, after)| after)
+            .unwrap_or(before_paren);
+        let Some((frame_cls, _frame_method)) = clean.rsplit_once('.') else {
+            continue;
+        };
+        if is_import_framework_frame(frame_cls) {
+            continue;
+        }
+        if frame_cls.ends_with(&dot_suffix) || frame_cls.ends_with(&dollar_suffix) {
+            return Some(format!("{frame_cls}#{method}"));
+        }
+    }
+    None
+}
+
+fn normalize_volatile_assertion_text(s: &str) -> Option<String> {
+    let lower = s.to_ascii_lowercase();
+    let has_expected_was = (lower.contains("expected:") && lower.contains("but was:"))
+        || (lower.contains("expected ") && lower.contains("but was "))
+        || (lower.contains("expected ") && lower.contains("actual "));
+    if has_expected_was {
+        if let Some(idx) = lower.find("expected") {
+            let tail = &s[idx..];
+            if tail.bytes().any(|b| b.is_ascii_digit()) {
+                let prefix = s[..idx]
+                    .trim()
+                    .trim_end_matches(|c: char| c == ':' || c == '-' || c.is_whitespace());
+                if prefix.is_empty() {
+                    return None;
+                }
+                return Some(prefix.to_string());
+            }
+        }
+    }
+    Some(s.to_string())
+}
+
+fn sanitize_imported_failure(item: &mut rewind_core::import_failure::ImportedFailure) {
+    if let Some(fqcn) = recover_fqcn_target_from_frames(
+        &item.capsule.failure_anchor.target_id,
+        &item.capsule.failure_anchor.stack_frames,
+    ) {
+        item.capsule.failure_anchor.target_id = fqcn;
+    }
+
+    for flag in &mut item.recommended_flags {
+        if flag == "--queue-delay" {
+            *flag = "--queue-delay-max-ms".to_string();
+        }
+    }
+
+    if item.detected_format == rewind_core::import_failure::CiLogFormat::JunitXml
+        && item.inferred_axis == Some(rewind_core::capsule_v2::FlakeAxis::TestOrderPollution)
+        && item.recommended_flags == ["--test-order-seed", "1"]
+    {
+        let summary_lower = item.summary.to_ascii_lowercase();
+        let msg_lower = item.capsule.failure_anchor.message.to_ascii_lowercase();
+        let mentions_order = summary_lower.contains("order")
+            || summary_lower.contains("pollut")
+            || summary_lower.contains("leak")
+            || msg_lower.contains("order")
+            || msg_lower.contains("pollut")
+            || msg_lower.contains("leak")
+            || item.expected_signature.assertion_contains.iter().any(|a| {
+                let al = a.to_ascii_lowercase();
+                al.contains("order") || al.contains("pollut") || al.contains("leak")
+            });
+        if !mentions_order {
+            item.inferred_axis = None;
+            item.recommended_flags.clear();
+        }
+    }
+
+    let exc = item.expected_signature.exception_type.as_deref();
+    let mut normalized_assertions = Vec::new();
+    for entry in std::mem::take(&mut item.expected_signature.assertion_contains) {
+        if let Some(norm) = normalize_volatile_assertion_text(&entry) {
+            let is_bare_exc = exc.is_some_and(|e| {
+                e == norm || e.rsplit('.').next().is_some_and(|short| short == norm)
+            });
+            if !is_bare_exc && !normalized_assertions.contains(&norm) {
+                normalized_assertions.push(norm);
+            }
+        }
+    }
+    item.expected_signature.assertion_contains = normalized_assertions;
+
+    let target_trimmed = item.capsule.failure_anchor.target_id.trim();
+    if target_trimmed.is_empty() || target_trimmed == "unknown_target" {
+        item.recommended_flags.clear();
+    }
+}
+
+fn build_sanitized_import_failure_next(
+    selected: Option<&rewind_core::import_failure::ImportedFailure>,
+    input_path: Option<&std::path::Path>,
+    capsule_path: Option<&std::path::Path>,
+    signature_path: Option<&std::path::Path>,
+) -> Vec<String> {
+    let mut next = Vec::new();
+    let Some(item) = selected else {
+        return next;
+    };
+    let target = item.capsule.failure_anchor.target_id.trim();
+    if target.is_empty() || target == "unknown_target" {
+        return next;
+    }
+    if target.starts_with(':') {
+        if let Some(inp) = input_path {
+            next.push(format!(
+                "rewind diagnose --log {}",
+                pointers::shell_quote_arg(&inp.to_string_lossy())
+            ));
+        } else {
+            next.push("rewind diagnose --dir .".to_string());
+        }
+        let leaf_task = target.rsplit(':').next().unwrap_or(target);
+        if !leaf_task.starts_with("compile") {
+            next.push(format!(
+                "rewind check-build --seeds 10 -- {}",
+                pointers::shell_quote_arg(target)
+            ));
+        }
+        return next;
+    }
+
+    if repro_cmd::v2::validate_target(target).is_err() {
+        return next;
+    }
+    let is_jvm = repro_cmd::v2::is_jvm_test_target(target);
+    let is_python = repro_cmd::v2::is_pytest_target(target);
+
+    if let Some(cap) = capsule_path.filter(|_| is_jvm) {
+        let cmd = format!(
+            "rewind repro {}",
+            pointers::shell_quote_arg(&cap.to_string_lossy())
+        );
+        if !next.contains(&cmd) {
+            next.push(cmd);
+        }
+    }
+    if is_jvm || is_python {
+        let mut cmd = "rewind check --seeds 200".to_string();
+        if item.recommended_flags.is_empty() {
+            cmd.push_str(" --all-deterministic");
+        } else {
+            for flag in &item.recommended_flags {
+                cmd.push(' ');
+                cmd.push_str(&pointers::shell_quote_arg(flag));
+            }
+        }
+        if let Some(sig) = signature_path {
+            cmd.push_str(&format!(
+                " --signature-file {}",
+                pointers::shell_quote_arg(&sig.to_string_lossy())
+            ));
+        }
+        cmd.push_str(&format!(" -- {}", pointers::shell_quote_arg(target)));
+        if !next.contains(&cmd) {
+            next.push(cmd);
+        }
+    }
+    next
+}
+
+fn render_sanitized_import_failure_lines(
+    imported: &[rewind_core::import_failure::ImportedFailure],
+    capsule_path: Option<&std::path::Path>,
+    signature_path: Option<&std::path::Path>,
+    fault_spec_path: Option<&std::path::Path>,
+) -> Vec<String> {
+    let mut lines = vec![format!("import-failure: count={}", imported.len())];
+    for (idx, item) in imported.iter().enumerate() {
+        lines.push(format!(
+            "  [{idx}] format={} target={} axis={} flags=[{}]",
+            item.detected_format,
+            if item.capsule.failure_anchor.target_id.is_empty() {
+                "unknown"
+            } else {
+                item.capsule.failure_anchor.target_id.as_str()
+            },
+            format_flake_axis_display(item.inferred_axis),
+            item.recommended_flags.join(" ")
+        ));
+        if !item.summary.is_empty() {
+            lines.push(format!("      summary: {}", item.summary));
+        }
+    }
+    if let Some(p) = capsule_path {
+        lines.push(format!("wrote capsule-v2: {}", p.display()));
+    }
+    if let Some(p) = signature_path {
+        lines.push(format!("wrote expected-signature: {}", p.display()));
+    }
+    if let Some(p) = fault_spec_path {
+        lines.push(format!("wrote fault-spec: {}", p.display()));
+    }
+    lines
+}
+
+fn ensure_import_parent_dir(path: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn dispatch_import_failure(args: &ImportFailureArgs) -> anyhow::Result<i32> {
+    use anyhow::{bail, Context};
+    use rewind_cli_common::commands::{
+        flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe,
+    };
+    use rewind_core::import_failure::{
+        detect_ci_log_format, import_from_file, import_from_junit_xml, import_from_log,
+        CiLogFormat, ImportedFailure,
+    };
+
+    let mut imported: Vec<ImportedFailure> = match (&args.input, &args.log) {
+        (Some(_), Some(_)) => {
+            bail!("import-failure takes --input <PATH> or --log <TEXT>, not both")
+        }
+        (Some(path), None) => import_from_file(path)?,
+        (None, Some(text)) => {
+            if detect_ci_log_format(text) == CiLogFormat::JunitXml {
+                import_from_junit_xml(text)?
+            } else {
+                vec![import_from_log(text)?]
+            }
+        }
+        (None, None) => bail!("import-failure requires either --input <PATH> or --log <TEXT>"),
+    };
+
+    for item in &mut imported {
+        sanitize_imported_failure(item);
+    }
+
+    let selected_index = match args.select.as_deref().map(str::trim) {
+        None => 0,
+        Some(sel) => sel
+            .parse::<usize>()
+            .ok()
+            .filter(|i| *i < imported.len())
+            .or_else(|| {
+                imported
+                    .iter()
+                    .position(|f| f.capsule.failure_anchor.target_id.trim() == sel)
+            })
+            .with_context(|| {
+                let ids: Vec<String> = imported
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| format!("[{i}] {}", f.capsule.failure_anchor.target_id))
+                    .collect();
+                format!(
+                    "--select '{sel}' matches none of the {} imported failure(s): {}",
+                    imported.len(),
+                    ids.join(", ")
+                )
+            })?,
+    };
+    let selection_note = (imported.len() > 1 && args.select.is_none()).then(|| {
+        format!(
+            "{} failures imported; outputs hold failure [0] ({}) only. Export another with --select <N|TEST_ID> (N = 0..{})",
+            imported.len(),
+            imported[0].capsule.failure_anchor.target_id,
+            imported.len() - 1
+        )
+    });
+
+    let mut capsule_path: Option<std::path::PathBuf> = None;
+    let mut signature_path: Option<std::path::PathBuf> = None;
+    let mut fault_spec_path: Option<std::path::PathBuf> = None;
+    let mut stale_fault_spec_removed = false;
+    let fault_spec_status = match (&args.out_fault_spec, imported.get(selected_index)) {
+        (None, _) => "not_requested",
+        (Some(_), Some(item)) if item.fault_spec.is_some() => "written",
+        (Some(_), _) => "not_inferred",
+    };
+
+    if let Some(first) = imported.get(selected_index) {
+        if let Some(ref out_cap) = args.out_capsule {
+            ensure_import_parent_dir(out_cap)?;
+            std::fs::write(out_cap, first.capsule.encode_binary()).with_context(|| {
+                format!("failed to write capsule-v2 binary to '{}'", out_cap.display())
+            })?;
+            capsule_path = Some(out_cap.clone());
+        }
+
+        if let Some(ref out_sig) = args.out_signature {
+            ensure_import_parent_dir(out_sig)?;
+            let sig_json = format!("{}\n", serde_json::to_string_pretty(&first.expected_signature)?);
+            std::fs::write(out_sig, sig_json).with_context(|| {
+                format!("failed to write signature JSON to '{}'", out_sig.display())
+            })?;
+            signature_path = Some(out_sig.clone());
+        }
+
+        if let Some(ref out_spec) = args.out_fault_spec {
+            if let Some(ref spec) = first.fault_spec {
+                ensure_import_parent_dir(out_spec)?;
+                let spec_json = format!("{}\n", serde_json::to_string_pretty(spec)?);
+                std::fs::write(out_spec, spec_json).with_context(|| {
+                    format!("failed to write fault spec JSON to '{}'", out_spec.display())
+                })?;
+                fault_spec_path = Some(out_spec.clone());
+            } else if out_spec.is_file() {
+                std::fs::remove_file(out_spec).with_context(|| {
+                    format!("failed to remove stale fault spec '{}'", out_spec.display())
+                })?;
+                stale_fault_spec_removed = true;
+            }
+        }
+    }
+
+    let next = build_sanitized_import_failure_next(
+        imported.get(selected_index),
+        args.input.as_deref(),
+        capsule_path.as_deref(),
+        signature_path.as_deref(),
+    );
+
+    if args.json {
+        let value = serde_json::json!({
+            "count": imported.len(),
+            "selectedIndex": (!imported.is_empty()).then_some(selected_index),
+            "selectionNote": selection_note,
+            "imported": imported,
+            "capsulePath": capsule_path,
+            "signaturePath": signature_path,
+            "faultSpecPath": fault_spec_path,
+            "faultSpecStatus": fault_spec_status,
+            "staleFaultSpecRemoved": stale_fault_spec_removed,
+        });
+        let payload = pointers::attach_next_json(value, next);
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        write_line_ignoring_broken_pipe(
+            &mut out,
+            format_args!("{}", serde_json::to_string_pretty(&payload)?),
+        )?;
+        flush_ignoring_broken_pipe(&mut out)?;
+    } else {
+        let mut lines = render_sanitized_import_failure_lines(
+            &imported,
+            capsule_path.as_deref(),
+            signature_path.as_deref(),
+            fault_spec_path.as_deref(),
+        );
+        if imported.len() > 1 {
+            lines.insert(1, format!("selected: [{selected_index}]"));
+        }
+        if let Some(ref note) = selection_note {
+            lines.insert(1, format!("NOTE: {note}"));
+        }
+        if fault_spec_status == "not_inferred" {
+            lines.push(format!(
+                "fault-spec: none inferred for the selected failure; nothing written{}",
+                if stale_fault_spec_removed {
+                    " (removed a stale file left at that path by an earlier run)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        if imported.is_empty() {
+            lines.push("no failing testcases found; nothing written".to_string());
+        }
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        let mut broken = false;
+        for line in &lines {
+            if !write_line_ignoring_broken_pipe(&mut out, format_args!("{line}"))? {
+                broken = true;
+                break;
+            }
+        }
+        if !broken {
+            pointers::print_next_pointers(&mut out, &next)?;
+        }
+        flush_ignoring_broken_pipe(&mut out)?;
+    }
+
+    Ok(0)
+}
+
 fn cli_command() -> Command {
     let mut cmd = RewindUnifiedCli::command();
     enrich_runtime_arg_helps(&mut cmd);
+    rewind_cli_common::cli::harden_trailing_target_args(&mut cmd);
     cmd
 }
 
-fn main() {
-    let matches = cli_command().get_matches();
-    let mut cli = RewindUnifiedCli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    if let RewindCommand::Check(c) = &mut cli.command {
-        c.check.apply_seeds_source(rewind_cli_common::cli::subcommand_arg_from_command_line(
-            &matches, "check", "seeds",
-        ));
+#[derive(Debug)]
+struct CliParseError {
+    exit_code: i32,
+    message: String,
+    is_stdout: bool,
+}
+
+fn extract_unknown_flag_token(err: &clap::Error, raw_args: &[String]) -> Option<String> {
+    if let Some(clap::error::ContextValue::String(s)) =
+        err.get(clap::error::ContextKind::InvalidArg)
+    {
+        let t = s.trim();
+        if t.starts_with('-') && t != "-" && t != "--" {
+            return Some(t.to_string());
+        }
     }
+    let pre_end = raw_args
+        .iter()
+        .position(|a| a == "--")
+        .unwrap_or(raw_args.len());
+    raw_args
+        .get(1..pre_end)
+        .unwrap_or(&[])
+        .iter()
+        .find(|a| a.starts_with("--") && err.to_string().contains(a.as_str()))
+        .cloned()
+}
+
+fn parse_cli_from<I, T>(args: I) -> std::result::Result<RewindUnifiedCli, CliParseError>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<String>,
+{
+    let raw_args: Vec<String> = args.into_iter().map(Into::into).collect();
+    let cmd = cli_command();
+    let matches = match cmd.clone().try_get_matches_from(&raw_args) {
+        Ok(m) => m,
+        Err(err) => {
+            if err.kind() == clap::error::ErrorKind::UnknownArgument {
+                if let Some(tok) = extract_unknown_flag_token(&err, &raw_args) {
+                    return Err(CliParseError {
+                        exit_code: 2,
+                        message: format!(
+                            "error: {}\n",
+                            rewind_cli_common::cli::format_unknown_flag_error(&tok)
+                        ),
+                        is_stdout: false,
+                    });
+                }
+            }
+            let is_stdout = matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            );
+            return Err(CliParseError {
+                exit_code: err.exit_code(),
+                message: err.to_string(),
+                is_stdout,
+            });
+        }
+    };
+    if let Some(tok) =
+        rewind_cli_common::cli::find_unknown_flag_before_dashdash(&cmd, &matches, &raw_args)
+    {
+        return Err(CliParseError {
+            exit_code: 2,
+            message: format!(
+                "error: {}\n",
+                rewind_cli_common::cli::format_unknown_flag_error(&tok)
+            ),
+            is_stdout: false,
+        });
+    }
+    let mut cli = RewindUnifiedCli::from_arg_matches(&matches).map_err(|err| CliParseError {
+        exit_code: err.exit_code(),
+        message: err.to_string(),
+        is_stdout: false,
+    })?;
+    if let RewindCommand::Check(c) = &mut cli.command {
+        c.check.apply_seeds_source(
+            rewind_cli_common::cli::subcommand_arg_from_command_line(&matches, "check", "seeds"),
+        );
+    }
+    Ok(cli)
+}
+
+fn args_request_json(raw_args: &[String]) -> bool {
+    let pre_end = raw_args
+        .iter()
+        .position(|a| a == "--")
+        .unwrap_or(raw_args.len());
+    raw_args[..pre_end].iter().any(|a| a == "--json")
+}
+
+fn is_usage_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("requires a <TARGET>")
+        || msg.contains("requires <")
+        || msg.contains("requires at least one of")
+}
+
+fn main() {
+    let raw_args: Vec<String> = std::env::args().collect();
+    let json_mode = args_request_json(&raw_args);
+    let cli = match parse_cli_from(raw_args.clone()) {
+        Ok(cli) => cli,
+        Err(e) => {
+            if e.is_stdout {
+                print!("{}", e.message);
+            } else {
+                eprint!("{}", e.message);
+            }
+            std::process::exit(e.exit_code);
+        }
+    };
     let code = match dispatch(cli) {
         Ok(c) => c,
         Err(err) => {
+            let exit_code = if is_usage_error(&err) { 2 } else { 1 };
+            if json_mode {
+                if let Ok(json_str) = serde_json::to_string_pretty(&serde_json::json!({
+                    "error": {
+                        "kind": if exit_code == 2 { "usage_error" } else { "error" },
+                        "message": format!("{err:#}"),
+                    },
+                    "next": [],
+                })) {
+                    println!("{json_str}");
+                }
+            }
             eprintln!("error: {err:#}");
-            1
+            exit_code
         }
     };
     std::process::exit(code);
@@ -2838,5 +4044,493 @@ mod tests {
         let check_cmd = root.find_subcommand_mut("check").expect("check subcommand");
         let help = check_cmd.render_long_help().to_string();
         assert!(help.contains("--gradle-task"), "help={help}");
+    }
+
+    #[test]
+    fn unknown_flags_before_dashdash_rejected_with_exit_2_across_all_19_subcommands() {
+        let subcommands = [
+            "triage",
+            "sweep-env",
+            "audit-blindspots",
+            "sleep-sweep",
+            "bisect-time",
+            "sweep-queue-delay",
+            "bisect-order",
+            "bisect-parallel",
+            "prove-build",
+            "check-build",
+            "bisect-tasks",
+            "verify-cache",
+            "verify-inputs",
+            "verify-normalizers",
+            "fuzz-inputs",
+            "audit-relocatability",
+            "check-history",
+            "audit-build-syscalls",
+            "bazel-wrap",
+            "check",
+        ];
+
+        for cmd in subcommands {
+            let err1 = parse_cli_from(["rewind", cmd, "--bogus-flag-xyz"])
+                .expect_err(&format!("expected unknown flag rejection for `{cmd}`"));
+            assert_eq!(err1.exit_code, 2, "cmd={cmd} err={err1:?}");
+            assert!(
+                err1.message.contains("unknown flag '--bogus-flag-xyz'"),
+                "cmd={cmd} msg={}",
+                err1.message
+            );
+            assert!(
+                err1.message.contains("after '--'"),
+                "cmd={cmd} msg={}",
+                err1.message
+            );
+
+            let err2 = parse_cli_from(["rewind", cmd, "SomeTarget", "--bogus-flag-xyz"])
+                .expect_err(&format!(
+                    "expected trailing unknown flag rejection for `{cmd}`"
+                ));
+            assert_eq!(err2.exit_code, 2, "cmd={cmd} err={err2:?}");
+            assert!(
+                err2.message.contains("unknown flag '--bogus-flag-xyz'"),
+                "cmd={cmd} msg={}",
+                err2.message
+            );
+            assert!(
+                err2.message.contains("after '--'"),
+                "cmd={cmd} msg={}",
+                err2.message
+            );
+
+            assert!(
+                parse_cli_from(["rewind", cmd, "--", "-k", "foo"]).is_ok(),
+                "expected `-- -k foo` to parse for `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn triage_unloadable_target_exit_code_is_nonzero() {
+        use rewind_core::schema::{
+            BlockerInfo, PerturbationConfig, RunRecord, RunStatus, RuntimeKind, StrategyKind,
+            DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+        };
+
+        let make_rec = |id: &str, status: RunStatus, target_reached: Option<bool>| RunRecord {
+            format_version: 1,
+            run_id: id.to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21".to_string(),
+            target: "com.example.MissingTest#testIt".to_string(),
+            command: vec!["java".to_string()],
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 1_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status,
+            exit_code: if status.is_pass() { 0 } else { 1 },
+            steps: 0,
+            virtual_time_ns: 0,
+            event_count: 0,
+            event_hash: String::new(),
+            failure: None,
+            started_at_utc: "2026-12-13T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached,
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        };
+
+        let mut cnf = make_rec("cnf1", RunStatus::Fail, Some(false));
+        cnf.first_blocker = Some(BlockerInfo {
+            phase: "setup".to_string(),
+            class_name: Some("com.example.MissingTest".to_string()),
+            exception_type: Some("java.lang.ClassNotFoundException".to_string()),
+            message: "com.example.MissingTest".to_string(),
+            stack_top: None,
+        });
+
+        let harness_err = make_rec("he1", RunStatus::HarnessError, Some(false));
+        let mut normal_fail = make_rec("fail1", RunStatus::Fail, Some(true));
+        normal_fail.steps = 5;
+        let mut normal_pass = make_rec("pass1", RunStatus::Pass, Some(true));
+        normal_pass.steps = 5;
+
+        assert!(!triage_records_indicate_unloadable_target(&[]));
+        assert!(triage_records_indicate_unloadable_target(&[cnf.clone()]));
+        assert!(triage_records_indicate_unloadable_target(&[
+            harness_err.clone()
+        ]));
+        assert!(triage_records_indicate_unloadable_target(&[
+            cnf.clone(),
+            harness_err
+        ]));
+        assert!(!triage_records_indicate_unloadable_target(&[normal_fail]));
+        assert!(!triage_records_indicate_unloadable_target(&[
+            normal_pass.clone()
+        ]));
+        assert!(!triage_records_indicate_unloadable_target(&[
+            cnf,
+            normal_pass
+        ]));
+    }
+
+    fn split_shell_words_for_test(cmd: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut cur = String::new();
+        let mut in_single = false;
+        for c in cmd.chars() {
+            if in_single {
+                if c == '\'' {
+                    in_single = false;
+                } else {
+                    cur.push(c);
+                }
+            } else if c == '\'' {
+                in_single = true;
+            } else if c.is_whitespace() {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(c);
+            }
+        }
+        if !cur.is_empty() {
+            words.push(cur);
+        }
+        words
+    }
+
+    #[test]
+    fn import_failure_sanitizes_fqcn_volatile_assertions_tasks_flags_and_display() {
+        use rewind_core::capsule_v2::FlakeAxis;
+        use rewind_core::import_failure::import_from_log;
+
+        // 1. Gradle test-fail log: FQCN recovery + volatile numeric assertion removal + parseable check cmd
+        let test_log = "\
+> Task :test FAILED
+CounterTest > counterBuggy() FAILED
+    org.opentest4j.AssertionFailedError: expected: <20> but was: <19>
+        at dev.rewind.examples.CounterTest.counterBuggy(CounterTest.java:42)
+";
+        let mut item1 = import_from_log(test_log).expect("import test_log");
+        sanitize_imported_failure(&mut item1);
+        assert_eq!(
+            item1.capsule.failure_anchor.target_id,
+            "dev.rewind.examples.CounterTest#counterBuggy"
+        );
+        assert!(
+            item1
+                .expected_signature
+                .assertion_contains
+                .iter()
+                .all(|a| !a.contains("<20>") && !a.contains("<19>")),
+            "volatile numbers leaked into assertion_contains: {:?}",
+            item1.expected_signature.assertion_contains
+        );
+        let next1 = build_sanitized_import_failure_next(
+            Some(&item1),
+            None,
+            Some(std::path::Path::new("cap.bin")),
+            None,
+        );
+        let check_cmd1 = next1
+            .iter()
+            .find(|c| c.starts_with("rewind check "))
+            .expect("expected rewind check in next1");
+        assert!(
+            check_cmd1.ends_with(" -- dev.rewind.examples.CounterTest#counterBuggy"),
+            "check_cmd1={check_cmd1}"
+        );
+        assert!(
+            parse_cli_from(split_shell_words_for_test(check_cmd1)).is_ok(),
+            "failed to parse emitted command: {check_cmd1}"
+        );
+
+        // 2. Gradle compile-fail log: emits `rewind diagnose` and NEVER `rewind check`
+        let compile_log = "\
+> Task :subproject-a:compileJava FAILED
+Foo.java:5: error: cannot find symbol
+";
+        let mut item2 = import_from_log(compile_log).expect("import compile_log");
+        sanitize_imported_failure(&mut item2);
+        let next2 = build_sanitized_import_failure_next(
+            Some(&item2),
+            Some(std::path::Path::new("build.log")),
+            None,
+            None,
+        );
+        assert!(
+            next2.iter().any(|c| c.starts_with("rewind diagnose ")),
+            "expected rewind diagnose in next2: {next2:?}"
+        );
+        assert!(
+            !next2.iter().any(|c| c.starts_with("rewind check")),
+            "unexpected rewind check in compile next2: {next2:?}"
+        );
+
+        // 3. Unknown target: clears flags and produces empty `next`
+        let mut item3 = import_from_log("something went wrong without stack trace").expect("import unknown");
+        item3.recommended_flags = vec!["--port-isolation".to_string()];
+        sanitize_imported_failure(&mut item3);
+        assert!(item3.recommended_flags.is_empty());
+        assert!(build_sanitized_import_failure_next(Some(&item3), None, None, None).is_empty());
+
+        // 4. Timeout log: normalizes `--queue-delay` -> `--queue-delay-max-ms` and parses cleanly
+        let timeout_log = "\
+CounterTest > counterTimeout() FAILED
+    java.net.SocketTimeoutException: Read timed out
+        at dev.rewind.examples.CounterTest.counterTimeout(CounterTest.java:55)
+";
+        let mut item4 = import_from_log(timeout_log).expect("import timeout_log");
+        sanitize_imported_failure(&mut item4);
+        assert_eq!(item4.inferred_axis, Some(FlakeAxis::TimeOrDeadlineMargin));
+        assert!(
+            item4
+                .recommended_flags
+                .iter()
+                .any(|f| f == "--queue-delay-max-ms"),
+            "flags={:?}",
+            item4.recommended_flags
+        );
+        assert!(
+            !item4.recommended_flags.iter().any(|f| f == "--queue-delay"),
+            "legacy --queue-delay leaked: {:?}",
+            item4.recommended_flags
+        );
+        let next4 = build_sanitized_import_failure_next(Some(&item4), None, None, None);
+        let check_cmd4 = next4
+            .iter()
+            .find(|c| c.starts_with("rewind check "))
+            .expect("expected rewind check in next4");
+        assert!(
+            parse_cli_from(split_shell_words_for_test(check_cmd4)).is_ok(),
+            "failed to parse timeout check command: {check_cmd4}"
+        );
+
+        // 5. Text rendering prints `axis=none` / `axis=time_or_deadline_margin` with no Debug leak
+        let lines = render_sanitized_import_failure_lines(&[item1, item4], None, None, None);
+        let joined = lines.join("\n");
+        assert!(joined.contains("axis=none"), "lines=\n{joined}");
+        assert!(
+            joined.contains("axis=time_or_deadline_margin"),
+            "lines=\n{joined}"
+        );
+        assert!(!joined.contains("Some("), "Debug leak in:\n{joined}");
+        assert!(!joined.contains("None"), "Debug leak in:\n{joined}");
+    }
+
+    #[test]
+    fn args_request_json_checks_before_dashdash_only() {
+        let to_vec = |items: &[&str]| -> Vec<String> {
+            items.iter().map(|s| (*s).to_string()).collect()
+        };
+        assert!(args_request_json(&to_vec(&[
+            "rewind", "check", "--json", "--", "com.x.T#m"
+        ])));
+        assert!(args_request_json(&to_vec(&["rewind", "triage", "--json"])));
+        assert!(!args_request_json(&to_vec(&[
+            "rewind", "check", "--", "script.py", "--json"
+        ])));
+        assert!(!args_request_json(&to_vec(&["rewind", "check", "--", "t.py"])));
+    }
+
+    #[test]
+    fn is_usage_error_matches_missing_required_target_or_arg() {
+        assert!(is_usage_error(&anyhow::anyhow!("check requires a <TARGET>")));
+        assert!(is_usage_error(&anyhow::anyhow!("replay requires <RUN_ID>")));
+        assert!(is_usage_error(&anyhow::anyhow!(
+            "triage requires at least one of --run-id, --log, or <TARGET>"
+        )));
+        assert!(!is_usage_error(&anyhow::anyhow!("worker failed with exit 1")));
+    }
+
+    #[test]
+    fn sanitize_why_no_repro_human_line_removes_debug_wrappers_and_replaces_python_jdk() {
+        use rewind_core::schema::RuntimeKind;
+
+        assert_eq!(
+            sanitize_why_no_repro_human_line(
+                "status=passed, targetReached=Some(true), CPUs=Some(8)",
+                RuntimeKind::Jvm
+            ),
+            "status=passed, targetReached=true, CPUs=8"
+        );
+        assert_eq!(
+            sanitize_why_no_repro_human_line(
+                "targetReached=Some(false), jdk=21",
+                RuntimeKind::Jvm
+            ),
+            "targetReached=false, jdk=21"
+        );
+        assert_eq!(
+            sanitize_why_no_repro_human_line(
+                "targetReached=None, jdk=3.13.18, cpus=4",
+                RuntimeKind::Python
+            ),
+            "targetReached=unknown, python=3.13.18, cpus=4"
+        );
+    }
+
+    #[test]
+    fn is_clean_pass_triage_and_format_triage_output_distinguish_clean_pass_from_failure() {
+        use rewind_core::log_signatures::{LogSignatureMatch, SignatureCategory};
+        use rewind_core::schema::RunStatus;
+        use rewind_core::triage::{TriageCategory, TriageReport};
+
+        let clean = TriageReport {
+            category: TriageCategory::ConcurrencyOrTiming,
+            target: "tests/test_a.py::test_ok".to_string(),
+            summary: "Baseline passed; try concurrency sweep.".to_string(),
+            runs_executed: 1,
+            order_dependent: false,
+            zero_steps: false,
+            unmanaged_threads_observed: 0,
+            unmanaged_thread_names: Vec::new(),
+            isolated_status: Some(RunStatus::Pass),
+            isolated_run_id: Some("pass0001".to_string()),
+            failing_run_id: None,
+            signatures: Vec::new(),
+            recommended_verify_seeds: 50,
+            diagnostics: Vec::new(),
+            next_commands: vec![
+                "rewind check --all-deterministic --seeds 50 -- tests/test_a.py::test_ok"
+                    .to_string(),
+            ],
+        };
+        assert!(is_clean_pass_triage(&clean));
+
+        let human = format_triage_output(&clean, false).unwrap();
+        assert!(human.contains("category=no_failure_observed"), "human:\n{human}");
+        assert!(!human.contains("category=concurrency_or_timing"), "human:\n{human}");
+        assert!(human.contains(CLEAN_PASS_TRIAGE_SUMMARY), "human:\n{human}");
+        assert!(human.contains("next: rewind check"), "human:\n{human}");
+
+        let json_str = format_triage_output(&clean, true).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(val["category"], "no_failure_observed");
+        assert_eq!(val["summary"], CLEAN_PASS_TRIAGE_SUMMARY);
+        assert_eq!(val["next"][0], clean.next_commands[0]);
+
+        let real_fail = TriageReport {
+            isolated_status: Some(RunStatus::Fail),
+            failing_run_id: Some("fail0001".to_string()),
+            signatures: vec![LogSignatureMatch {
+                id: "sig".to_string(),
+                category: SignatureCategory::Code,
+                label: "Race".to_string(),
+                matched_text: "AssertionError".to_string(),
+                remediation: "check".to_string(),
+                next_commands: Vec::new(),
+                source: "stderr".to_string(),
+            }],
+            ..clean
+        };
+        assert!(!is_clean_pass_triage(&real_fail));
+
+        let fail_human = format_triage_output(&real_fail, false).unwrap();
+        assert!(
+            fail_human.contains("category=concurrency_or_timing"),
+            "fail_human:\n{fail_human}"
+        );
+        let fail_json: serde_json::Value =
+            serde_json::from_str(&format_triage_output(&real_fail, true).unwrap()).unwrap();
+        assert_eq!(fail_json["category"], "concurrency_or_timing");
+    }
+
+    #[test]
+    fn rewrite_triage_next_commands_preserves_python_venv_and_store_flags() {
+        use rewind_core::schema::RuntimeKind;
+
+        let mut cmds = vec![
+            "rewind check --all-deterministic --seeds 50 -- tests/test_a.py::test_x".to_string(),
+            "rewind why-no-repro --target tests/test_a.py::test_x".to_string(),
+            "rewind bisect-order -- tests/test_a.py::test_x tests/test_b.py::test_y".to_string(),
+            "rewind ls".to_string(),
+        ];
+        let py = rewindpy_cli::PythonCliExtra {
+            venv: Some(std::path::PathBuf::from(".venv-base")),
+            ..Default::default()
+        };
+        rewrite_triage_next_commands(
+            &mut cmds,
+            RuntimeKind::Python,
+            &py,
+            Some(std::path::Path::new("/tmp/s")),
+        );
+
+        assert_eq!(
+            cmds[0],
+            "rewind check --all-deterministic --seeds 50 --runtime python --venv .venv-base --store /tmp/s -- tests/test_a.py::test_x"
+        );
+        assert_eq!(
+            cmds[1],
+            "rewind why-no-repro --target tests/test_a.py::test_x --store /tmp/s"
+        );
+        assert_eq!(
+            cmds[2],
+            "rewind bisect-order --runtime python --venv .venv-base --store /tmp/s -- tests/test_a.py::test_x tests/test_b.py::test_y"
+        );
+        assert_eq!(cmds[3], "rewind ls");
+
+        for cmd in &cmds[..3] {
+            assert!(
+                parse_cli_from(split_shell_words_for_test(cmd)).is_ok(),
+                "rewritten command failed to parse: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_parses_gradle_arg_package_scope_and_jvm_arg() {
+        let parsed = parse_cli_from([
+            "rewind",
+            "check",
+            "--gradle-arg=-Pfoo=1",
+            "--include-package",
+            "com.x",
+            "--exclude-package",
+            "com.y",
+            "--jvm-arg",
+            "-Xmx1g",
+            "--",
+            "com.x.T#m",
+        ])
+        .unwrap();
+        match parsed.command {
+            RewindCommand::Check(c) => {
+                assert_eq!(c.jvm.gradle_args, vec!["-Pfoo=1"]);
+                assert_eq!(c.jvm.include_packages, vec!["com.x"]);
+                assert_eq!(c.jvm.exclude_packages, vec!["com.y"]);
+                assert_eq!(c.jvm.jvm_args, vec!["-Xmx1g"]);
+                assert_eq!(c.check.target, vec!["com.x.T#m"]);
+            }
+            _ => panic!("expected check command"),
+        }
     }
 }

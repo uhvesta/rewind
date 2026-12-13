@@ -143,8 +143,9 @@ class _RawFdFile:
 
 def open_raw_fd_file(path: str | Path, *, append: bool = False) -> _RawFdFile:
     p = Path(path)
-    _orig.orig_os_makedirs(p.parent, exist_ok=True)
-    return _RawFdFile(p, append=append)
+    with _orig.suspend_blockbuster():
+        _orig.orig_os_makedirs(p.parent, exist_ok=True)
+        return _RawFdFile(p, append=append)
 
 
 class ScheduleWriter:
@@ -202,7 +203,8 @@ class ScheduleWriter:
 
 def read_schedule_bin(path: str | Path) -> tuple[ScheduleHeader, list[ScheduleDecision]]:
     """Read and validate a schedule.bin file."""
-    data = Path(path).read_bytes()
+    with _orig.suspend_blockbuster():
+        data = Path(path).read_bytes()
     if len(data) < SCHEDULE_HEADER_SIZE:
         raise ValueError(f"schedule.bin too short: {len(data)} bytes")
     magic, version, flags, seed = struct.unpack(SCHEDULE_HEADER_FMT, data[:SCHEDULE_HEADER_SIZE])
@@ -312,25 +314,26 @@ class EventWriter:
         """Materialize spooled events to events.jsonl on disk."""
         if self._closed or self._fp is not None:
             return
-        if self._spool_fp is not None:
-            self._spool_fp.flush()
-            self._spool_fp.close()
-            self._spool_fp = None
-            assert self._spool_path is not None
-            _orig.orig_os_replace(self._spool_path, self.path)
-            self._spool_path = None
-            self._fp = open_raw_fd_file(self.path, append=True)
-            self.defer_write = False
-        elif self._spool_mem is not None:
-            out_fp = open_raw_fd_file(self.path, append=False)
-            try:
-                out_fp.write(self._spool_mem.getvalue())
-            finally:
-                out_fp.close()
-            self._spool_mem.close()
-            self._spool_mem = None
-            self._fp = open_raw_fd_file(self.path, append=True)
-            self.defer_write = False
+        with _orig.suspend_blockbuster():
+            if self._spool_fp is not None:
+                self._spool_fp.flush()
+                self._spool_fp.close()
+                self._spool_fp = None
+                assert self._spool_path is not None
+                _orig.orig_os_replace(self._spool_path, self.path)
+                self._spool_path = None
+                self._fp = open_raw_fd_file(self.path, append=True)
+                self.defer_write = False
+            elif self._spool_mem is not None:
+                out_fp = open_raw_fd_file(self.path, append=False)
+                try:
+                    out_fp.write(self._spool_mem.getvalue())
+                finally:
+                    out_fp.close()
+                self._spool_mem.close()
+                self._spool_mem = None
+                self._fp = open_raw_fd_file(self.path, append=True)
+                self.defer_write = False
 
     def flush(self) -> None:
         if self._closed:
@@ -342,23 +345,24 @@ class EventWriter:
 
     def close(self, *, discard: bool = False) -> str:
         if not self._closed:
-            if not discard and (self._spool_mem is not None or self._spool_fp is not None):
-                self.materialize()
-            if self._spool_mem is not None:
-                self._spool_mem.close()
-                self._spool_mem = None
-            if self._spool_fp is not None:
-                self._spool_fp.close()
-                self._spool_fp = None
-            if self._spool_path is not None:
-                try:
-                    _orig.orig_os_unlink(self._spool_path)
-                except OSError:
-                    pass
-                self._spool_path = None
-            if self._fp is not None and not self._fp.closed:
-                self._fp.flush()
-                self._fp.close()
+            with _orig.suspend_blockbuster():
+                if not discard and (self._spool_mem is not None or self._spool_fp is not None):
+                    self.materialize()
+                if self._spool_mem is not None:
+                    self._spool_mem.close()
+                    self._spool_mem = None
+                if self._spool_fp is not None:
+                    self._spool_fp.close()
+                    self._spool_fp = None
+                if self._spool_path is not None:
+                    try:
+                        _orig.orig_os_unlink(self._spool_path)
+                    except OSError:
+                        pass
+                    self._spool_path = None
+                if self._fp is not None and not self._fp.closed:
+                    self._fp.flush()
+                    self._fp.close()
             self._closed = True
         return f"sha256:{self._hasher.hexdigest()}"
 
@@ -369,9 +373,10 @@ class EventWriter:
 def compute_event_hash(path: str | Path) -> str:
     """Compute canonical SHA-256 eventHash over an events.jsonl file."""
     h = hashlib.sha256()
-    with open(path, "rb") as fp:
-        while chunk := fp.read(65536):
-            h.update(chunk)
+    with _orig.suspend_blockbuster():
+        with _orig.orig_builtins_open(path, "rb") as fp:
+            while chunk := fp.read(65536):
+                h.update(chunk)
     return f"sha256:{h.hexdigest()}"
 
 
@@ -400,15 +405,15 @@ def normalize_loc(filename: str | None, lineno: int | None, project_root: str | 
     if not filename:
         return ""
     try:
-        abs_file = os.path.abspath(filename)
+        abs_file = _orig.safe_abspath(filename)
         if project_root is not None:
-            root_str = os.path.abspath(os.fspath(project_root))
+            root_str = _orig.safe_abspath(os.fspath(project_root))
             try:
-                rel = os.path.relpath(abs_file, root_str)
+                rel = _orig.safe_relpath(abs_file, root_str)
             except ValueError:
                 rel = abs_file
         else:
-            rel = os.path.relpath(abs_file)
+            rel = _orig.safe_relpath(abs_file)
         posix_path = rel.replace(os.sep, "/")
     except Exception:
         posix_path = filename.replace("\\", "/")
@@ -497,6 +502,10 @@ class WorkerConfig:
     dns_chaos: bool = False
     net_record: bool = False
     net_replay: bool = False
+    net_replay_path: Path | None = None
+    net_replay_frames: list[Any] | None = None
+    replay_reseed_after_step: int | None = None
+    replay_reseed_seed: int | None = None
     propagate_children: bool = False
 
 
@@ -549,7 +558,8 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
     """Load .worker_config.json produced by rewindpy CLI."""
     cfg_path = Path(path)
     try:
-        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        with _orig.suspend_blockbuster():
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise HarnessConfigError(f"Failed to read worker config {cfg_path}: {exc}") from exc
     except json.JSONDecodeError as exc:
@@ -736,6 +746,55 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         if probe_outcome_slot < 0:
             raise ValueError("probeOutcomeSlot must be >= 0")
 
+    net_replay_path: Path | None = None
+    net_replay_frames: list[Any] | None = None
+    raw_net_replay = raw.get("netReplay")
+    if (
+        isinstance(raw_net_replay, str)
+        and raw_net_replay.strip()
+        and raw_net_replay.strip().lower() not in ("true", "false", "0", "1", "yes", "no")
+    ):
+        net_replay = True
+        net_replay_path = Path(raw_net_replay.strip())
+    elif isinstance(raw_net_replay, list):
+        net_replay = True
+        net_replay_frames = list(raw_net_replay)
+    elif isinstance(raw_net_replay, str):
+        net_replay = raw_net_replay.strip().lower() in ("1", "true", "yes")
+    else:
+        net_replay = bool(raw_net_replay)
+
+    raw_net_replay_path = raw.get("netReplayPath")
+    if not (isinstance(raw_net_replay_path, str) and raw_net_replay_path.strip()):
+        raw_net_replay_path = raw.get("netReplayFile")
+    has_explicit_net_replay_path = False
+    if isinstance(raw_net_replay_path, str) and raw_net_replay_path.strip():
+        net_replay_path = Path(raw_net_replay_path.strip())
+        has_explicit_net_replay_path = True
+
+    if net_replay_path is None and net_replay:
+        env_net_replay_path = os.environ.get("REWIND_NET_REPLAY_PATH")
+        if env_net_replay_path is not None and env_net_replay_path.strip():
+            net_replay_path = Path(env_net_replay_path.strip())
+
+    if raw_net_replay is None and has_explicit_net_replay_path:
+        net_replay = True
+
+    raw_net_replay_frames = raw.get("netReplayFrames")
+    if isinstance(raw_net_replay_frames, list):
+        net_replay_frames = list(raw_net_replay_frames)
+        if raw_net_replay is None:
+            net_replay = True
+
+    replay_reseed_after_step = _parse_optional_nonneg_int(raw, "replayReseedAfterStep")
+    raw_reseed_seed = raw.get("replayReseedSeed")
+    if raw_reseed_seed is not None and not (
+        isinstance(raw_reseed_seed, str) and not raw_reseed_seed.strip()
+    ):
+        replay_reseed_seed: int | None = int(raw_reseed_seed)
+    else:
+        replay_reseed_seed = None
+
     return WorkerConfig(
         run_id=str(raw["runId"]),
         run_dir=run_dir,
@@ -818,7 +877,11 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         fs_chaos=bool(raw.get("fsChaos", False)),
         dns_chaos=bool(raw.get("dnsChaos", False)),
         net_record=bool(raw.get("netRecord", False)),
-        net_replay=bool(raw.get("netReplay", False)),
+        net_replay=net_replay,
+        net_replay_path=net_replay_path,
+        net_replay_frames=net_replay_frames,
+        replay_reseed_after_step=replay_reseed_after_step,
+        replay_reseed_seed=replay_reseed_seed,
         propagate_children=bool(raw.get("propagateChildren", False)),
     )
 
@@ -970,10 +1033,13 @@ class WorkerResult:
 def write_worker_result(path: str | Path, result: WorkerResult) -> None:
     """Write .worker_result.json atomically."""
     out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(result.to_dict(), indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, out)
+    payload = json.dumps(result.to_dict(), indent=2) + "\n"
+    with _orig.suspend_blockbuster():
+        _orig.orig_os_makedirs(out.parent, exist_ok=True)
+        with _orig.orig_builtins_open(tmp, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(payload)
+        _orig.orig_os_replace(tmp, out)
 
 
 PROBE_OUTCOME_MAGIC = b"RWPO0001"
@@ -1131,20 +1197,21 @@ def write_probe_outcome(path: str | Path, outcome: ProbeOutcome, *, slot_index: 
     if slot_index < 0:
         raise ValueError(f"slot_index must be >= 0, got {slot_index}")
     out = Path(path)
-    _orig.orig_os_makedirs(out.parent, exist_ok=True)
     payload = outcome.pack()
     offset = slot_index * PROBE_OUTCOME_SIZE
     needed_size = offset + PROBE_OUTCOME_SIZE
-    fd = _orig.orig_os_open(str(out), os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        cur_size = _orig.orig_os_fstat(fd).st_size
-        if cur_size < needed_size:
-            os.ftruncate(fd, needed_size)
-        with mmap.mmap(fd, needed_size, access=mmap.ACCESS_WRITE) as mm:
-            mm[offset:needed_size] = payload
-            mm.flush()
-    finally:
-        os.close(fd)
+    with _orig.suspend_blockbuster():
+        _orig.orig_os_makedirs(out.parent, exist_ok=True)
+        fd = _orig.orig_os_open(str(out), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            cur_size = _orig.orig_os_fstat(fd).st_size
+            if cur_size < needed_size:
+                os.ftruncate(fd, needed_size)
+            with mmap.mmap(fd, needed_size, access=mmap.ACCESS_WRITE) as mm:
+                mm[offset:needed_size] = payload
+                mm.flush()
+        finally:
+            _orig.orig_os_close(fd)
 
 
 def invalidate_probe_outcome(path: str | Path, *, slot_index: int = 0) -> None:
@@ -1157,19 +1224,20 @@ def invalidate_probe_outcome(path: str | Path, *, slot_index: int = 0) -> None:
     if slot_index < 0:
         raise ValueError(f"slot_index must be >= 0, got {slot_index}")
     offset = slot_index * PROBE_OUTCOME_SIZE
-    try:
-        fd = _orig.orig_os_open(os.fspath(path), os.O_RDWR)
-    except FileNotFoundError:
-        return
-    try:
-        if _orig.orig_os_fstat(fd).st_size < offset + PROBE_OUTCOME_SIZE:
+    with _orig.suspend_blockbuster():
+        try:
+            fd = _orig.orig_os_open(os.fspath(path), os.O_RDWR)
+        except FileNotFoundError:
             return
-        os.lseek(fd, offset, os.SEEK_SET)
-        view = memoryview(bytes(PROBE_OUTCOME_SIZE))
-        while view:
-            view = view[_orig.orig_os_write(fd, view):]
-    finally:
-        os.close(fd)
+        try:
+            if _orig.orig_os_fstat(fd).st_size < offset + PROBE_OUTCOME_SIZE:
+                return
+            os.lseek(fd, offset, os.SEEK_SET)
+            view = memoryview(bytes(PROBE_OUTCOME_SIZE))
+            while view:
+                view = view[_orig.orig_os_write(fd, view):]
+        finally:
+            _orig.orig_os_close(fd)
 
 
 def read_probe_outcome(path: str | Path, *, slot_index: int = 0) -> ProbeOutcome:
@@ -1178,12 +1246,13 @@ def read_probe_outcome(path: str | Path, *, slot_index: int = 0) -> ProbeOutcome
         raise ValueError(f"slot_index must be >= 0, got {slot_index}")
     offset = slot_index * PROBE_OUTCOME_SIZE
     needed_size = offset + PROBE_OUTCOME_SIZE
-    fd = _orig.orig_os_open(os.fspath(path), os.O_RDONLY)
-    try:
-        cur_size = _orig.orig_os_fstat(fd).st_size
-        if cur_size < needed_size:
-            raise ValueError(f"ProbeOutcome file {path} too small ({cur_size} < {needed_size})")
-        with mmap.mmap(fd, needed_size, access=mmap.ACCESS_READ) as mm:
-            return ProbeOutcome.unpack(mm[offset:needed_size])
-    finally:
-        os.close(fd)
+    with _orig.suspend_blockbuster():
+        fd = _orig.orig_os_open(os.fspath(path), os.O_RDONLY)
+        try:
+            cur_size = _orig.orig_os_fstat(fd).st_size
+            if cur_size < needed_size:
+                raise ValueError(f"ProbeOutcome file {path} too small ({cur_size} < {needed_size})")
+            with mmap.mmap(fd, needed_size, access=mmap.ACCESS_READ) as mm:
+                return ProbeOutcome.unpack(mm[offset:needed_size])
+        finally:
+            _orig.orig_os_close(fd)

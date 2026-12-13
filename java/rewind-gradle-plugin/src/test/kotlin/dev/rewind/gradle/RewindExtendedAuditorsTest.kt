@@ -852,30 +852,7 @@ class RewindExtendedAuditorsTest {
     fun `auditConfigIo ingests CC HTML report, catches direct config leaks, and passes on clean project`(@TempDir tempDir: File) {
         val dirtyDir = File(tempDir, "dirty-config-io").apply { mkdirs() }
         File(dirtyDir, "settings.gradle.kts").writeText("rootProject.name = \"dirty-config-io\"\n")
-        File(dirtyDir, "build.gradle.kts").writeText(
-            """
-            plugins {
-                java
-                id("dev.rewind.jvm")
-            }
-
-            val directSysProp = System.getProperty("app.test.config.host.key", "unset")
-            extra["hostLeakPath"] = "/tmp/config-io-leak-dir"
-
-            val sample by tasks.registering {
-                inputs.property("cfgProp", directSysProp)
-                inputs.property("projAbsLeak", project.projectDir.absolutePath + "/src")
-                val out = layout.buildDirectory.file("sample.txt")
-                outputs.file(out)
-                doLast {
-                    out.get().asFile.apply { parentFile.mkdirs(); writeText("ok") }
-                }
-            }
-            """.trimIndent()
-        )
-
-        val ccReportDir = File(dirtyDir, "build/reports/configuration-cache/abc/def").apply { mkdirs() }
-        File(ccReportDir, "configuration-cache-report.html").writeText(
+        File(dirtyDir, "cc-report-fixture.html").writeText(
             """
             <html><body>
             <script>
@@ -895,6 +872,33 @@ class RewindExtendedAuditorsTest {
             // end-report-data
             </script>
             </body></html>
+            """.trimIndent()
+        )
+        File(dirtyDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            val directSysProp = System.getProperty("app.test.config.host.key", "unset")
+            extra["hostLeakPath"] = "/tmp/config-io-leak-dir"
+
+            val sample by tasks.registering {
+                inputs.property("cfgProp", directSysProp)
+                inputs.property("projAbsLeak", project.projectDir.absolutePath + "/src")
+                val out = layout.buildDirectory.file("sample.txt")
+                val ccFixture = layout.projectDirectory.file("cc-report-fixture.html")
+                val ccReportFile = layout.buildDirectory.file("reports/configuration-cache/abc/def/configuration-cache-report.html")
+                outputs.file(out)
+                doLast {
+                    out.get().asFile.apply { parentFile.mkdirs(); writeText("ok") }
+                    ccReportFile.get().asFile.apply {
+                        parentFile.mkdirs()
+                        writeText(ccFixture.asFile.readText())
+                    }
+                }
+            }
             """.trimIndent()
         )
 

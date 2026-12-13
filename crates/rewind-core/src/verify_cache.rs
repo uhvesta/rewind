@@ -257,14 +257,15 @@ pub(crate) fn should_skip_copy_entry(root: &Path, path: &Path, is_dir: bool) -> 
     (is_dir
         && matches!(name.as_ref(), "build" | "target")
         && path.parent().is_some_and(|dir| is_project_dir(root, dir)))
-        || matches!(name.as_ref(), ".git" | ".gradle")
+        || name.as_ref() == ".gradle"
         || name.starts_with(".rewind")
 }
 
 /// Recursively copy a project directory for isolated build execution.
 ///
-/// Skips project outputs and `.git`, `.gradle` and `.rewind*` entries,
-/// and preserves file permissions (including the executable bit on `gradlew`).
+/// Preserves `.git` for git-aware build plugins while skipping project outputs
+/// (`build`, `target`), `.gradle`, and `.rewind*` entries, and preserves file
+/// permissions (including the executable bit on `gradlew`).
 pub fn copy_project_for_build(src: &Path, dst: &Path) -> Result<()> {
     if !src.is_dir() {
         bail!("project_dir '{}' is not a directory", src.display());
@@ -561,6 +562,27 @@ pub(crate) fn compare_build_outputs(
     explicit_outputs: &[String],
     max_diff_entries: usize,
 ) -> Result<OutputComparisonSummary> {
+    compare_build_outputs_with_extra_roots(
+        dir_a,
+        dir_b,
+        &[],
+        &[],
+        explicit_outputs,
+        max_diff_entries,
+    )
+}
+
+/// Compare outputs between `dir_a` and `dir_b`, additionally checking `extra_roots_a` /
+/// `extra_roots_b` when scanning for embedded workspace roots (for example `dirA` inside a
+/// cached build output restored into `dirB`).
+pub(crate) fn compare_build_outputs_with_extra_roots(
+    dir_a: &Path,
+    dir_b: &Path,
+    extra_roots_a: &[&Path],
+    extra_roots_b: &[&Path],
+    explicit_outputs: &[String],
+    max_diff_entries: usize,
+) -> Result<OutputComparisonSummary> {
     let rel_paths = collect_output_paths(dir_a, dir_b, explicit_outputs)?;
     let max_entries = if max_diff_entries == 0 {
         default_max_diff_entries()
@@ -577,7 +599,7 @@ pub(crate) fn compare_build_outputs(
         let path_b = dir_b.join(&rel);
         match (path_a.exists(), path_b.exists()) {
             (true, true) => {
-                let report = diff_artifacts(&path_a, &path_b, max_entries)?;
+                let mut report = diff_artifacts(&path_a, &path_b, max_entries)?;
                 let identical =
                     report.bytes_identical || report.kind == ArtifactDiffKind::Identical;
                 if !identical {
@@ -590,16 +612,40 @@ pub(crate) fn compare_build_outputs(
                 let status = report.kind.to_string();
                 let mut summary = report.summary.clone();
                 if !identical {
-                    // Each side's own workspace root embedded in its output (manifests unwrapped,
+                    // Each side's own workspace root (and any extra roots like dirA for cached
+                    // outputs restored in dirB) embedded in its output (manifests unwrapped,
                     // archives decompressed) is path dependence even when the byte diff hides it.
-                    let evidence = workspace_root_evidence(&path_a, dir_a)
-                        .into_iter()
-                        .chain(workspace_root_evidence(&path_b, dir_b))
-                        .collect::<Vec<_>>();
+                    let mut evidence = Vec::new();
+                    for root in std::iter::once(dir_a).chain(extra_roots_a.iter().copied()) {
+                        for item in workspace_root_evidence(&path_a, root) {
+                            if evidence.len() < 6 && !evidence.contains(&item) {
+                                evidence.push(item);
+                            }
+                        }
+                    }
+                    for root in std::iter::once(dir_b).chain(extra_roots_b.iter().copied()) {
+                        for item in workspace_root_evidence(&path_b, root) {
+                            if evidence.len() < 6 && !evidence.contains(&item) {
+                                evidence.push(item);
+                            }
+                        }
+                    }
                     if !evidence.is_empty() {
                         category_set.insert(DiffCategory::EmbeddedAbsolutePath);
                         if !categories.contains(&DiffCategory::EmbeddedAbsolutePath) {
                             categories.push(DiffCategory::EmbeddedAbsolutePath);
+                        }
+                        if !report
+                            .categories
+                            .contains(&DiffCategory::EmbeddedAbsolutePath)
+                        {
+                            report.categories.push(DiffCategory::EmbeddedAbsolutePath);
+                        }
+                        let path_rem =
+                            remediation_for_category(DiffCategory::EmbeddedAbsolutePath)
+                                .to_string();
+                        if !report.remediations.contains(&path_rem) {
+                            report.remediations.push(path_rem);
                         }
                         summary.push_str(&format!(
                             "; embeds its workspace path: {}",
@@ -869,9 +915,11 @@ where
         });
     }
 
-    let cmp = compare_build_outputs(
+    let cmp = compare_build_outputs_with_extra_roots(
         &dir_b,
         &dir_b_clean,
+        &[&dir_a],
+        &[],
         &cfg.output_paths,
         cfg.max_diff_entries,
     )?;
@@ -1344,7 +1392,8 @@ mod tests {
         assert!(dst.path().join("settings.gradle").is_file());
         assert!(dst.path().join("src/main/java/App.java").is_file());
         assert!(dst.path().join("gradlew").is_file());
-        assert!(!dst.path().join(".git").exists());
+        assert!(dst.path().join(".git").is_dir());
+        assert!(dst.path().join(".git/HEAD").is_file());
         assert!(!dst.path().join(".gradle").exists());
         assert!(!dst.path().join("build").exists());
         assert!(!dst.path().join("target").exists());
@@ -2076,5 +2125,207 @@ mod tests {
         );
         assert!(report.relocatable);
         assert_eq!(report.diffs[0].status, "timestamp_only");
+    }
+
+    #[test]
+    fn verify_build_cache_detects_wrapped_manifest_with_build_time_and_build_dir_from_dir_a() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["jar".to_string()],
+            output_paths: Vec::new(),
+            gradle_args: Vec::new(),
+            max_diff_entries: 32,
+        };
+
+        let wrap_manifest = |dir: &Path, time: &str| {
+            let line = format!("Build-Dir: {}", dir.display());
+            let mut wrapped = String::from("Manifest-Version: 1.0\r\n");
+            let bytes = line.as_bytes();
+            wrapped.push_str(std::str::from_utf8(&bytes[..bytes.len().min(72)]).unwrap());
+            let mut pos = 72;
+            while pos < bytes.len() {
+                let end = (pos + 71).min(bytes.len());
+                wrapped.push_str("\r\n ");
+                wrapped.push_str(std::str::from_utf8(&bytes[pos..end]).unwrap());
+                pos = end;
+            }
+            wrapped.push_str(&format!("\r\nBuild-Time: {time}\r\n"));
+            wrapped
+        };
+
+        let report = verify_build_cache_with_runner(&cfg, |inv| {
+            let jar_path = inv.work_dir.join("build/libs/app.jar");
+            fs::create_dir_all(jar_path.parent().unwrap())?;
+
+            if inv.args.contains(&"--build-cache".to_string()) {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                let cached = cache_dir.join("app.jar");
+                if inv.args.contains(&"--rerun-tasks".to_string()) {
+                    let manifest = wrap_manifest(&inv.work_dir, "2026-12-13T01:00:00Z");
+                    let jar = build_test_stored_zip(&[(
+                        "META-INF/MANIFEST.MF",
+                        manifest.as_bytes(),
+                        0,
+                        0,
+                        33,
+                    )]);
+                    fs::write(&cached, &jar)?;
+                    fs::write(&jar_path, &jar)?;
+                    return Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :jar\n".to_string(),
+                        stderr: String::new(),
+                    });
+                } else {
+                    let jar = fs::read(&cached)?;
+                    fs::write(&jar_path, jar)?;
+                    return Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :jar FROM-CACHE\n".to_string(),
+                        stderr: String::new(),
+                    });
+                }
+            }
+
+            let manifest = wrap_manifest(&inv.work_dir, "2026-12-13T02:00:00Z");
+            let jar = build_test_stored_zip(&[(
+                "META-INF/MANIFEST.MF",
+                manifest.as_bytes(),
+                0,
+                0,
+                33,
+            )]);
+            fs::write(&jar_path, jar)?;
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :jar\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert!(!report.relocatable);
+        assert_eq!(report.verdict, CacheRelocationVerdict::NotRelocatable);
+        assert!(report.embedded_absolute_path);
+        assert!(report
+            .categories
+            .contains(&DiffCategory::EmbeddedAbsolutePath));
+        assert!(report.categories.contains(&DiffCategory::Timestamp));
+
+        let diff = report
+            .diffs
+            .iter()
+            .find(|d| d.relative_path == "build/libs/app.jar")
+            .expect("app.jar diff");
+        assert!(
+            diff.summary.contains("META-INF/MANIFEST.MF: Build-Dir:")
+                && diff.summary.contains(&report.dir_a)
+                && diff.summary.contains(&report.dir_b_clean),
+            "{}",
+            diff.summary
+        );
+    }
+
+    #[test]
+    fn verify_cache_and_audit_preserve_git_dir_in_cloned_workspaces() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        fs::write(
+            proj.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
+
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["jar".to_string()],
+            output_paths: vec!["build/libs/app.jar".to_string()],
+            gradle_args: Vec::new(),
+            max_diff_entries: 32,
+        };
+
+        let valid_empty_zip: &[u8] =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let mut verify_dirs: Vec<PathBuf> = Vec::new();
+        let verify_report = verify_build_cache_with_runner(&cfg, |inv| {
+            assert!(
+                inv.work_dir.join(".git/HEAD").is_file(),
+                ".git/HEAD missing in {}",
+                inv.work_dir.display()
+            );
+            assert!(
+                inv.work_dir.join(".git/config").is_file(),
+                ".git/config missing in {}",
+                inv.work_dir.display()
+            );
+            verify_dirs.push(inv.work_dir.clone());
+
+            write_out(&inv.work_dir, "build/libs/app.jar", valid_empty_zip)?;
+            if inv.args.contains(&"--build-cache".to_string()) {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                let cached = cache_dir.join("jar-entry.bin");
+                if inv.args.contains(&"--rerun-tasks".to_string()) {
+                    fs::write(&cached, valid_empty_zip)?;
+                    return Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :jar\nBUILD SUCCESSFUL\n".to_string(),
+                        stderr: String::new(),
+                    });
+                }
+                let _ = fs::read(&cached)?;
+                return Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar FROM-CACHE\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                });
+            }
+
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :jar\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert!(verify_report.relocatable);
+        assert_eq!(
+            verify_dirs,
+            vec![
+                PathBuf::from(&verify_report.dir_a),
+                PathBuf::from(&verify_report.dir_b),
+                PathBuf::from(&verify_report.dir_b_clean),
+            ]
+        );
+
+        let mut audit_dirs: Vec<PathBuf> = Vec::new();
+        let audit_report = audit_relocatability_with_runner(&audit_cfg(proj.path()), |inv| {
+            assert!(
+                inv.work_dir.join(".git/HEAD").is_file(),
+                ".git/HEAD missing in {}",
+                inv.work_dir.display()
+            );
+            assert!(
+                inv.work_dir.join(".git/config").is_file(),
+                ".git/config missing in {}",
+                inv.work_dir.display()
+            );
+            audit_dirs.push(inv.work_dir.clone());
+            write_out(&inv.work_dir, "build/libs/app.jar", valid_empty_zip)?;
+            Ok(GradleInvocationOutput::default())
+        })
+        .unwrap();
+
+        assert!(audit_report.relocatable);
+        assert_eq!(
+            audit_dirs,
+            vec![
+                PathBuf::from(&audit_report.dir_a),
+                PathBuf::from(&audit_report.dir_b),
+            ]
+        );
     }
 }

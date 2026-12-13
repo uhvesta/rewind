@@ -99,6 +99,72 @@ pub fn subcommand_arg_from_command_line(
         .is_some_and(|src| src == clap::parser::ValueSource::CommandLine)
 }
 
+/// Format an actionable error message when an unknown flag appears before `--`.
+pub fn format_unknown_flag_error(tok: &str) -> String {
+    format!("unknown flag '{tok}'; pass target arguments after '--'")
+}
+
+/// Recursively set `allow_hyphen_values(false)` on every positional `trailing_var_arg` argument
+/// across `cmd` and its subcommands so flag-like tokens before `--` are rejected as unknown flags.
+pub fn harden_trailing_target_args(cmd: &mut clap::Command) {
+    let trailing_ids: Vec<String> = cmd
+        .get_arguments()
+        .filter(|arg| arg.is_positional() && arg.is_trailing_var_arg_set())
+        .map(|arg| arg.get_id().as_str().to_string())
+        .collect();
+    for id in trailing_ids {
+        *cmd = std::mem::take(cmd).mut_arg(id, |a| a.allow_hyphen_values(false));
+    }
+    for sub in cmd.get_subcommands_mut() {
+        harden_trailing_target_args(sub);
+    }
+}
+
+/// Inspect matched values of any positional `trailing_var_arg` argument on the active subcommand
+/// that appeared before `--`, returning the first flag-like token (excluding bare `"-"` and `"--"`).
+pub fn find_unknown_flag_before_dashdash(
+    cmd: &clap::Command,
+    matches: &clap::ArgMatches,
+    raw_args: &[String],
+) -> Option<String> {
+    let mut cur_cmd = cmd;
+    let mut cur_matches = matches;
+    while let Some((sub_name, sub_matches)) = cur_matches.subcommand() {
+        if let Some(sub_cmd) = cur_cmd.find_subcommand(sub_name) {
+            cur_cmd = sub_cmd;
+            cur_matches = sub_matches;
+        } else {
+            break;
+        }
+    }
+
+    let dashdash_pos = raw_args.iter().position(|a| a == "--");
+    let after_dashdash_count = dashdash_pos
+        .map(|pos| raw_args.len().saturating_sub(pos + 1))
+        .unwrap_or(0);
+
+    for arg in cur_cmd.get_arguments() {
+        if !(arg.is_positional() && arg.is_trailing_var_arg_set()) {
+            continue;
+        }
+        let Some(raw_vals) = cur_matches.get_raw(arg.get_id().as_str()) else {
+            continue;
+        };
+        let vals: Vec<String> = raw_vals
+            .map(|v| v.to_string_lossy().into_owned())
+            .collect();
+        let pre_count = vals.len().saturating_sub(after_dashdash_count);
+        if let Some(tok) = vals[..pre_count]
+            .iter()
+            .find(|tok| tok.starts_with('-') && tok.as_str() != "-" && tok.as_str() != "--")
+        {
+            return Some(tok.clone());
+        }
+    }
+
+    None
+}
+
 impl<E: Args> RewindCli<E> {
     /// Parse `std::env::args`, then apply defaults that depend on which flags were typed.
     pub fn parse_with_arg_sources() -> Self {
@@ -125,8 +191,8 @@ pub fn reject_unimplemented_strategy(strategy: CliStrategy) -> Result<()> {
 
 /// Validate a user-selected strategy before any run starts: unimplemented names are rejected and
 /// `surgical` requires a target set (`--target-bci-set`, or `REWIND_TARGET_BCI_SET` which both
-/// workers read), because with an empty target set the JVM surgical scheduler never parks a
-/// thread at a BCI window and degenerates to plain PCT while being labelled `surgical`.
+/// workers read), because with an empty target set the surgical scheduler never parks a
+/// thread at a breakpoint window and degenerates to plain PCT while being labelled `surgical`.
 pub fn validate_cli_strategy(strategy: CliStrategy, target_bci_set: Option<&str>) -> Result<()> {
     reject_unimplemented_strategy(strategy)?;
     if strategy == CliStrategy::Surgical {
@@ -134,9 +200,10 @@ pub fn validate_cli_strategy(strategy: CliStrategy, target_bci_set: Option<&str>
         let has_env = std::env::var("REWIND_TARGET_BCI_SET").is_ok_and(|s| !s.trim().is_empty());
         if !has_flag && !has_env {
             bail!(
-                "--strategy surgical requires --target-bci-set <PATH_OR_JSON> (produce one with `rewind slice-crash \
-                 --output-bci-set target-bci.json`) or REWIND_TARGET_BCI_SET: with an empty target set the JVM \
-                 worker's surgical scheduler has no BCI window to park a thread at and behaves like plain `pct`. \
+                "--strategy surgical requires --target-bci-set <PATH_OR_JSON> (for JVM: `rewind slice-crash \
+                 --output-bci-set target-bci.json`, inline JSON, or `Class#method#desc@bci:ROLE`; for Python: \
+                 `file.py:line@offset`) or REWIND_TARGET_BCI_SET: with an empty target set the surgical \
+                 scheduler has no breakpoint window to park a thread at and behaves like plain `pct`. \
                  Use `--strategy pct` or `--strategy conflict` when you have no target set."
             );
         }
@@ -369,14 +436,14 @@ pub struct PerturbationArgs {
     pub executor_descriptors: Option<PathBuf>,
 
     /// Maximum artificial queue dispatch delay in milliseconds for executor/queue tasks.
-    #[arg(long, value_name = "MS")]
+    #[arg(long, alias = "queue-delay", value_name = "MS")]
     pub queue_delay_max_ms: Option<u64>,
 
     /// Deterministic fault-injection specification (JSON file path, inline JSON, or inline rule).
     #[arg(long = "fault-spec", value_name = "PATH_OR_INLINE")]
     pub fault_spec: Vec<String>,
 
-    /// Surgical breakpoints: a `rewind slice-crash --output-bci-set` file, inline JSON (object or array), or `Class#method#desc@bci:ROLE[,...]`; validated before any JVM starts.
+    /// Surgical breakpoints: for JVM, a `rewind slice-crash --output-bci-set` file, inline JSON (object or array), or `Class#method#desc@bci:ROLE[,...]`; for Python, a comma-separated `file.py:line[@offset][,...]` list.
     #[arg(long, value_name = "PATH_OR_JSON")]
     pub target_bci_set: Option<String>,
 
@@ -619,14 +686,14 @@ pub struct CommonPerturbationArgs {
     pub executor_descriptors: Option<PathBuf>,
 
     /// Maximum artificial queue dispatch delay in milliseconds for executor/queue tasks.
-    #[arg(long, value_name = "MS")]
+    #[arg(long, alias = "queue-delay", value_name = "MS")]
     pub queue_delay_max_ms: Option<u64>,
 
     /// Deterministic fault-injection specification (JSON file path, inline JSON, or inline rule).
     #[arg(long = "fault-spec", value_name = "PATH_OR_INLINE")]
     pub fault_spec: Vec<String>,
 
-    /// Surgical breakpoints: a `rewind slice-crash --output-bci-set` file, inline JSON (object or array), or `Class#method#desc@bci:ROLE[,...]`; validated before any JVM starts.
+    /// Surgical breakpoints: for JVM, a `rewind slice-crash --output-bci-set` file, inline JSON (object or array), or `Class#method#desc@bci:ROLE[,...]`; for Python, a comma-separated `file.py:line[@offset][,...]` list.
     #[arg(long, value_name = "PATH_OR_JSON")]
     pub target_bci_set: Option<String>,
 
@@ -2705,5 +2772,102 @@ mod tests {
             parse(&["r", "check", "--strategy", "exhaustive", "--seeds", "7", "--", "T"]),
             7
         );
+    }
+
+    #[test]
+    fn queue_delay_alias_parses_into_queue_delay_max_ms() {
+        let cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewind",
+            "check",
+            "--queue-delay",
+            "500",
+            "--",
+            "t.py",
+        ])
+        .unwrap();
+        let CliCommand::Check(c) = cli.command else {
+            panic!("expected check");
+        };
+        assert_eq!(c.perturbations.queue_delay_max_ms, Some(500));
+    }
+
+    #[test]
+    fn harden_trailing_target_args_and_find_unknown_flag_before_dashdash() {
+        use clap::CommandFactory;
+
+        let mut cmd = RewindCli::<EmptyExtra>::command();
+        harden_trailing_target_args(&mut cmd);
+
+        // Unknown flag alone before `--` is rejected by clap.
+        let err_alone = cmd
+            .clone()
+            .try_get_matches_from(["rewind", "check", "--bogus-flag-xyz", "--", "t.py"]);
+        assert!(err_alone.is_err(), "expected unknown flag before '--' to fail");
+
+        // Unknown flag after a positional target without `--` is rejected either by clap
+        // or by `find_unknown_flag_before_dashdash`.
+        let raw_after_target: Vec<String> = ["rewind", "check", "MyTest", "--bogus-flag-xyz"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        match cmd.clone().try_get_matches_from(&raw_after_target) {
+            Err(_) => {}
+            Ok(matches) => {
+                let tok = find_unknown_flag_before_dashdash(&cmd, &matches, &raw_after_target);
+                assert_eq!(tok.as_deref(), Some("--bogus-flag-xyz"));
+                assert_eq!(
+                    format_unknown_flag_error("--bogus-flag-xyz"),
+                    "unknown flag '--bogus-flag-xyz'; pass target arguments after '--'"
+                );
+            }
+        }
+
+        // Hyphenated target arguments after `--` are accepted and return `None`.
+        let raw_after_dashdash: Vec<String> = ["rewind", "check", "--", "-k", "foo"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let matches = cmd
+            .clone()
+            .try_get_matches_from(&raw_after_dashdash)
+            .expect("target args after '--' must be accepted");
+        assert_eq!(
+            find_unknown_flag_before_dashdash(&cmd, &matches, &raw_after_dashdash),
+            None
+        );
+    }
+
+    #[test]
+    fn surgical_python_target_bci_set_parses_and_validates() {
+        let cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewind",
+            "check",
+            "--strategy",
+            "surgical",
+            "--target-bci-set",
+            "foo.py:12@4",
+            "--",
+            "test_sample.py",
+        ])
+        .unwrap();
+        let CliCommand::Check(c) = cli.command else {
+            panic!("expected check");
+        };
+        assert_eq!(c.strategy, CliStrategy::Surgical);
+        assert_eq!(c.perturbations.target_bci_set.as_deref(), Some("foo.py:12@4"));
+        assert!(validate_cli_strategy(
+            c.strategy,
+            c.perturbations.target_bci_set.as_deref(),
+        )
+        .is_ok());
+
+        let missing_err = validate_cli_strategy(CliStrategy::Surgical, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_err.contains("rewind slice-crash --output-bci-set target-bci.json"),
+            "{missing_err}"
+        );
+        assert!(missing_err.contains("file.py:line@offset"), "{missing_err}");
     }
 }

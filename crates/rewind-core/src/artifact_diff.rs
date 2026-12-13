@@ -777,6 +777,9 @@ pub struct ArtifactEntryDiff {
     /// Every category that applies to this entry (e.g. `timestamp` AND `embedded_absolute_path`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub categories: Vec<DiffCategory>,
+    /// Human-readable differing lines / key-value pairs for small UTF-8 text entries (e.g. MANIFEST.MF, .properties).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_diffs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -942,7 +945,17 @@ fn is_timestamp_key_line(line: &str) -> bool {
         .unwrap_or("");
     matches!(
         key.to_ascii_lowercase().as_str(),
-        "built-date" | "build-date" | "build-time" | "built-time" | "build-timestamp" | "built-timestamp"
+        "built-date"
+            | "build-date"
+            | "build-date-utc"
+            | "build-time"
+            | "built-time"
+            | "build-timestamp"
+            | "built-timestamp"
+            | "bnd-lastmodified"
+            | "created-time"
+            | "implementation-timestamp"
+            | "last-modified"
     )
 }
 
@@ -1342,15 +1355,368 @@ fn classify_content_categories(entry_name: &str, bytes_a: &[u8], bytes_b: &[u8])
         let frags = collect_differing_fragments(bytes_a, bytes_b);
         if has_embedded_absolute_path(&frags) {
             cats.insert(DiffCategory::EmbeddedAbsolutePath);
-        } else if has_embedded_hostname_or_user(&frags) {
+        }
+        if has_embedded_hostname_or_user(&frags) {
             cats.insert(DiffCategory::EmbeddedHostnameOrUser);
-        } else {
+        }
+        if cats.is_empty() {
             cats.insert(DiffCategory::ContentDiff);
         }
     }
     let mut out: Vec<DiffCategory> = cats.into_iter().collect();
     out.sort_by_key(|c| category_severity(*c));
     out
+}
+
+fn classify_single_entry_categories(
+    entry_name: &str,
+    data: &[u8],
+    is_lambda_pair: bool,
+) -> Vec<DiffCategory> {
+    if is_lambda_pair {
+        return vec![DiffCategory::LambdaNumbering];
+    }
+    let mut cats = BTreeSet::new();
+    if let Some(text) = entry_text(entry_name, data) {
+        for line in text.lines() {
+            let owned = line.to_string();
+            let one = std::slice::from_ref(&owned);
+            if has_absolute_path_token(line) || has_embedded_absolute_path(one) {
+                cats.insert(DiffCategory::EmbeddedAbsolutePath);
+            }
+            if has_embedded_hostname_or_user(one) {
+                cats.insert(DiffCategory::EmbeddedHostnameOrUser);
+            }
+        }
+    } else {
+        let frags = collect_differing_fragments(data, &[]);
+        if has_embedded_absolute_path(&frags) {
+            cats.insert(DiffCategory::EmbeddedAbsolutePath);
+        }
+        if has_embedded_hostname_or_user(&frags) {
+            cats.insert(DiffCategory::EmbeddedHostnameOrUser);
+        }
+    }
+    if cats.is_empty() {
+        cats.insert(DiffCategory::ContentDiff);
+    }
+    let mut out: Vec<DiffCategory> = cats.into_iter().collect();
+    out.sort_by_key(|c| category_severity(*c));
+    out
+}
+
+const SMALL_TEXT_DIFF_MAX_BYTES: usize = 64 * 1024;
+const MAX_TEXT_DIFF_ITEMS: usize = 8;
+const MAX_TEXT_DIFF_LINE_CHARS: usize = 200;
+
+fn has_binary_extension(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".class", ".jar", ".zip", ".war", ".ear", ".aar", ".jmod", ".gz", ".tgz", ".xz", ".zst",
+        ".bz2", ".tar", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf",
+        ".wasm", ".so", ".dylib", ".dll", ".exe", ".o", ".a",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn has_binary_control_chars(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+}
+
+fn is_small_text_entry(name: &str, bytes_a: &[u8], bytes_b: &[u8]) -> bool {
+    if has_binary_extension(name)
+        || bytes_a.len() > SMALL_TEXT_DIFF_MAX_BYTES
+        || bytes_b.len() > SMALL_TEXT_DIFF_MAX_BYTES
+        || bytes_a.contains(&0u8)
+        || bytes_b.contains(&0u8)
+    {
+        return false;
+    }
+    let (Ok(ta), Ok(tb)) = (std::str::from_utf8(bytes_a), std::str::from_utf8(bytes_b)) else {
+        return false;
+    };
+    !has_binary_control_chars(ta) && !has_binary_control_chars(tb)
+}
+
+fn is_kv_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')
+}
+
+fn parse_kv_line(line: &str, is_manifest: bool) -> Option<(&str, char, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+        return None;
+    }
+    let sep_idx = if is_manifest {
+        trimmed.find(':')?
+    } else {
+        match (trimmed.find('='), trimmed.find(':')) {
+            (Some(e), Some(c)) => e.min(c),
+            (Some(e), None) => e,
+            (None, Some(c)) => c,
+            (None, None) => return None,
+        }
+    };
+    let sep = trimmed.as_bytes()[sep_idx] as char;
+    let key = trimmed[..sep_idx].trim_end();
+    if key.is_empty() || !key.chars().all(is_kv_key_char) {
+        return None;
+    }
+    let rest = &trimmed[sep_idx + 1..];
+    if sep == ':' && rest.starts_with("//") {
+        return None;
+    }
+    Some((key, sep, rest.trim_start()))
+}
+
+fn targeted_remediation_for_key(key: &str) -> Option<&'static str> {
+    match key.to_ascii_lowercase().as_str() {
+        "bnd-lastmodified" => Some(
+            "Bnd-LastModified: configure bnd with '-noextraheaders: true' or '-reproducible: true' to suppress build timestamp headers.",
+        ),
+        "build-time"
+        | "built-time"
+        | "build-date"
+        | "built-date"
+        | "build-timestamp"
+        | "built-timestamp"
+        | "build-date-utc"
+        | "created-time"
+        | "implementation-timestamp" => Some(
+            "Manifest timestamp attributes (e.g. Build-Time/Built-Date): remove them or pin to a fixed value / SOURCE_DATE_EPOCH.",
+        ),
+        "built-by" | "build-jdk" | "build-jdk-spec" | "build-host" | "created-by" => Some(
+            "Host/JDK manifest attributes (e.g. Built-By/Build-Jdk): remove or pin them for reproducible archives.",
+        ),
+        "build-dir" | "build-path" | "project-dir" | "workspace" => Some(
+            "Manifest/config path attribute: remove absolute workspace paths or write relative paths instead.",
+        ),
+        _ => None,
+    }
+}
+
+const PATH_ATTRIBUTE_REMEDIATION: &str =
+    "Manifest/config path attribute: remove absolute workspace paths or write relative paths instead.";
+
+fn push_unique_remediation(out: &mut Vec<String>, msg: &str) {
+    if !out.iter().any(|existing| existing == msg) {
+        out.push(msg.to_string());
+    }
+}
+
+fn truncate_diff_line(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let prefix: String = taken.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{prefix}...")
+    } else {
+        taken
+    }
+}
+
+fn collect_kv_and_plain_lines<'a>(
+    text: &'a str,
+    is_manifest: bool,
+) -> (
+    BTreeMap<(String, usize), (char, String, String)>,
+    Vec<&'a str>,
+) {
+    let mut kv = BTreeMap::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut plain = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((key, sep, val)) = parse_kv_line(trimmed, is_manifest) {
+            let idx = counts.entry(key.to_string()).or_insert(0);
+            kv.insert(
+                (key.to_string(), *idx),
+                (sep, val.to_string(), trimmed.to_string()),
+            );
+            *idx += 1;
+        } else {
+            plain.push(trimmed);
+        }
+    }
+    (kv, plain)
+}
+
+fn compute_text_diff_and_remediation(
+    entry_name: &str,
+    bytes_a: &[u8],
+    bytes_b: &[u8],
+) -> (Vec<String>, Option<String>) {
+    if !is_small_text_entry(entry_name, bytes_a, bytes_b) {
+        return (Vec::new(), None);
+    }
+    let (Some(ta), Some(tb)) = (entry_text(entry_name, bytes_a), entry_text(entry_name, bytes_b))
+    else {
+        return (Vec::new(), None);
+    };
+
+    let is_manifest = is_manifest_entry(entry_name);
+    let (kv_a, plain_a) = collect_kv_and_plain_lines(&ta, is_manifest);
+    let (kv_b, plain_b) = collect_kv_and_plain_lines(&tb, is_manifest);
+
+    let all_kv_keys: BTreeSet<(String, usize)> =
+        kv_a.keys().chain(kv_b.keys()).cloned().collect();
+    let mut diffs = Vec::new();
+    let mut targeted = Vec::new();
+
+    for k in all_kv_keys {
+        let key = &k.0;
+        match (kv_a.get(&k), kv_b.get(&k)) {
+            (Some((sep, va, raw_a)), Some((_, vb, raw_b))) => {
+                if va != vb {
+                    let formatted = if *sep == ':' {
+                        format!("{key}: {va} -> {vb}")
+                    } else {
+                        format!("{key}={va} -> {vb}")
+                    };
+                    diffs.push(truncate_diff_line(&formatted, MAX_TEXT_DIFF_LINE_CHARS));
+                    if let Some(rem) = targeted_remediation_for_key(key) {
+                        push_unique_remediation(&mut targeted, rem);
+                    }
+                    if has_absolute_path_token(raw_a) || has_absolute_path_token(raw_b) {
+                        push_unique_remediation(&mut targeted, PATH_ATTRIBUTE_REMEDIATION);
+                    }
+                }
+            }
+            (Some((_, _, raw_a)), None) => {
+                diffs.push(truncate_diff_line(
+                    &format!("- {raw_a}"),
+                    MAX_TEXT_DIFF_LINE_CHARS,
+                ));
+                if let Some(rem) = targeted_remediation_for_key(key) {
+                    push_unique_remediation(&mut targeted, rem);
+                }
+                if has_absolute_path_token(raw_a) {
+                    push_unique_remediation(&mut targeted, PATH_ATTRIBUTE_REMEDIATION);
+                }
+            }
+            (None, Some((_, _, raw_b))) => {
+                diffs.push(truncate_diff_line(
+                    &format!("+ {raw_b}"),
+                    MAX_TEXT_DIFF_LINE_CHARS,
+                ));
+                if let Some(rem) = targeted_remediation_for_key(key) {
+                    push_unique_remediation(&mut targeted, rem);
+                }
+                if has_absolute_path_token(raw_b) {
+                    push_unique_remediation(&mut targeted, PATH_ATTRIBUTE_REMEDIATION);
+                }
+            }
+            (None, None) => unreachable!(),
+        }
+    }
+
+    let plain_len = plain_a.len().max(plain_b.len());
+    for i in 0..plain_len {
+        match (plain_a.get(i), plain_b.get(i)) {
+            (Some(&la), Some(&lb)) => {
+                if la != lb {
+                    diffs.push(truncate_diff_line(
+                        &format!("{la} -> {lb}"),
+                        MAX_TEXT_DIFF_LINE_CHARS,
+                    ));
+                    if has_absolute_path_token(la) || has_absolute_path_token(lb) {
+                        push_unique_remediation(&mut targeted, PATH_ATTRIBUTE_REMEDIATION);
+                    }
+                }
+            }
+            (Some(&la), None) => {
+                diffs.push(truncate_diff_line(
+                    &format!("- {la}"),
+                    MAX_TEXT_DIFF_LINE_CHARS,
+                ));
+                if has_absolute_path_token(la) {
+                    push_unique_remediation(&mut targeted, PATH_ATTRIBUTE_REMEDIATION);
+                }
+            }
+            (None, Some(&lb)) => {
+                diffs.push(truncate_diff_line(
+                    &format!("+ {lb}"),
+                    MAX_TEXT_DIFF_LINE_CHARS,
+                ));
+                if has_absolute_path_token(lb) {
+                    push_unique_remediation(&mut targeted, PATH_ATTRIBUTE_REMEDIATION);
+                }
+            }
+            (None, None) => unreachable!(),
+        }
+    }
+
+    if diffs.is_empty() {
+        let lines_a: Vec<&str> = ta.lines().collect();
+        let lines_b: Vec<&str> = tb.lines().collect();
+        let max_lines = lines_a.len().max(lines_b.len());
+        for i in 0..max_lines {
+            match (lines_a.get(i), lines_b.get(i)) {
+                (Some(&la), Some(&lb)) if la != lb => {
+                    diffs.push(truncate_diff_line(
+                        &format!("{la} -> {lb}"),
+                        MAX_TEXT_DIFF_LINE_CHARS,
+                    ));
+                }
+                (Some(&la), None) => {
+                    diffs.push(truncate_diff_line(
+                        &format!("- {la}"),
+                        MAX_TEXT_DIFF_LINE_CHARS,
+                    ));
+                }
+                (None, Some(&lb)) => {
+                    diffs.push(truncate_diff_line(
+                        &format!("+ {lb}"),
+                        MAX_TEXT_DIFF_LINE_CHARS,
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if diffs.len() > MAX_TEXT_DIFF_ITEMS {
+        let extra = diffs.len() - MAX_TEXT_DIFF_ITEMS;
+        diffs.truncate(MAX_TEXT_DIFF_ITEMS);
+        diffs.push(format!("... (+{extra} more differing line(s))"));
+    }
+
+    let remediation = if targeted.is_empty() {
+        None
+    } else {
+        Some(targeted.join(" "))
+    };
+    (diffs, remediation)
+}
+
+fn build_content_changed_detail_and_remediation(
+    entry_name: &str,
+    bytes_a: &[u8],
+    bytes_b: &[u8],
+    base_detail: String,
+    primary_cat: DiffCategory,
+) -> (String, Vec<String>, String) {
+    let (text_diffs, targeted_remediation) =
+        compute_text_diff_and_remediation(entry_name, bytes_a, bytes_b);
+    let detail = if text_diffs.is_empty() {
+        base_detail
+    } else {
+        let preview = text_diffs
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!("{base_detail}; {preview}")
+    };
+    let remediation = targeted_remediation
+        .unwrap_or_else(|| remediation_for_category(primary_cat).to_string());
+    (detail, text_diffs, remediation)
 }
 
 /// One place where a root directory string occurs inside an artifact.
@@ -1519,6 +1885,7 @@ fn finalize_diff_metadata(
 ) -> (Vec<DiffCategory>, Vec<String>, BTreeMap<String, String>, usize, bool) {
     let mut category_set = BTreeSet::new();
     let mut writer_attribution = BTreeMap::new();
+    let mut targeted_remediations: Vec<String> = Vec::new();
 
     for diff in diffs.iter_mut() {
         category_set.extend(diff.categories.iter().copied());
@@ -1526,6 +1893,18 @@ fn finalize_diff_metadata(
             category_set.insert(cat);
             if diff.remediation.is_none() {
                 diff.remediation = Some(remediation_for_category(cat).to_string());
+            }
+        }
+        if let Some(ref rem) = diff.remediation {
+            let is_category_default = diff
+                .category
+                .is_some_and(|c| remediation_for_category(c) == rem.as_str())
+                || diff
+                    .categories
+                    .iter()
+                    .any(|&c| remediation_for_category(c) == rem.as_str());
+            if !is_category_default && !targeted_remediations.contains(rem) {
+                targeted_remediations.push(rem.clone());
             }
         }
         if diff.writer_task.is_none() {
@@ -1537,10 +1916,13 @@ fn finalize_diff_metadata(
     }
 
     let categories: Vec<DiffCategory> = category_set.into_iter().collect();
-    let remediations: Vec<String> = categories
-        .iter()
-        .map(|&c| remediation_for_category(c).to_string())
-        .collect();
+    let mut remediations = targeted_remediations;
+    for &c in &categories {
+        let rem = remediation_for_category(c).to_string();
+        if !remediations.contains(&rem) {
+            remediations.push(rem);
+        }
+    }
     let total_diffs = diffs.len();
     let truncated = total_diffs > max_entries;
     if truncated {
@@ -1846,20 +2228,10 @@ fn diff_archive_bytes(
         match (map_a.get(&key), map_b.get(&key)) {
             (Some((ea, data_a)), None) => {
                 only_in_a += 1;
-                let cat = if has_lambda_token(&ea.name)
-                    && only_b_lambda_norm.contains(&normalize_lambda_str(&ea.name))
-                {
-                    DiffCategory::LambdaNumbering
-                } else {
-                    let frags = collect_differing_fragments(data_a, &[]);
-                    if has_embedded_absolute_path(&frags) {
-                        DiffCategory::EmbeddedAbsolutePath
-                    } else if has_embedded_hostname_or_user(&frags) {
-                        DiffCategory::EmbeddedHostnameOrUser
-                    } else {
-                        DiffCategory::ContentDiff
-                    }
-                };
+                let is_lambda_pair = has_lambda_token(&ea.name)
+                    && only_b_lambda_norm.contains(&normalize_lambda_str(&ea.name));
+                let cats = classify_single_entry_categories(&ea.name, data_a, is_lambda_pair);
+                let cat = primary_category(&cats);
                 diffs.push(ArtifactEntryDiff {
                     path: ea.name.clone(),
                     kind: EntryDiffKind::OnlyInA,
@@ -1871,27 +2243,18 @@ fn diff_archive_bytes(
                     index_a: Some(ea.index),
                     index_b: None,
                     category: Some(cat),
-                    categories: Vec::new(),
+                    categories: cats,
+                    text_diffs: Vec::new(),
                     remediation: Some(remediation_for_category(cat).to_string()),
                     writer_task: None,
                 });
             }
             (None, Some((eb, data_b))) => {
                 only_in_b += 1;
-                let cat = if has_lambda_token(&eb.name)
-                    && only_a_lambda_norm.contains(&normalize_lambda_str(&eb.name))
-                {
-                    DiffCategory::LambdaNumbering
-                } else {
-                    let frags = collect_differing_fragments(&[], data_b);
-                    if has_embedded_absolute_path(&frags) {
-                        DiffCategory::EmbeddedAbsolutePath
-                    } else if has_embedded_hostname_or_user(&frags) {
-                        DiffCategory::EmbeddedHostnameOrUser
-                    } else {
-                        DiffCategory::ContentDiff
-                    }
-                };
+                let is_lambda_pair = has_lambda_token(&eb.name)
+                    && only_a_lambda_norm.contains(&normalize_lambda_str(&eb.name));
+                let cats = classify_single_entry_categories(&eb.name, data_b, is_lambda_pair);
+                let cat = primary_category(&cats);
                 diffs.push(ArtifactEntryDiff {
                     path: eb.name.clone(),
                     kind: EntryDiffKind::OnlyInB,
@@ -1903,7 +2266,8 @@ fn diff_archive_bytes(
                     index_a: None,
                     index_b: Some(eb.index),
                     category: Some(cat),
-                    categories: Vec::new(),
+                    categories: cats,
+                    text_diffs: Vec::new(),
                     remediation: Some(remediation_for_category(cat).to_string()),
                     writer_task: None,
                 });
@@ -1922,13 +2286,22 @@ fn diff_archive_bytes(
                     content_changed += 1;
                     let cats = classify_content_categories(&ea.name, data_a, data_b);
                     let cat = primary_category(&cats);
+                    let base_detail = format!(
+                        "uncompressed content differs ({} vs {} bytes, crc {:#010x} vs {:#010x})",
+                        ea.uncompressed_size, eb.uncompressed_size, ea.crc32, eb.crc32
+                    );
+                    let (detail, text_diffs, remediation) =
+                        build_content_changed_detail_and_remediation(
+                            &ea.name,
+                            data_a,
+                            data_b,
+                            base_detail,
+                            cat,
+                        );
                     diffs.push(ArtifactEntryDiff {
                         path: ea.name.clone(),
                         kind: EntryDiffKind::ContentChanged,
-                        detail: format!(
-                            "uncompressed content differs ({} vs {} bytes, crc {:#010x} vs {:#010x})",
-                            ea.uncompressed_size, eb.uncompressed_size, ea.crc32, eb.crc32
-                        ),
+                        detail,
                         sha256_a: ea.content_sha256.clone().or_else(|| Some(ea.compressed_sha256.clone())),
                         sha256_b: eb.content_sha256.clone().or_else(|| Some(eb.compressed_sha256.clone())),
                         timestamp_a: Some(ea.timestamp.clone()),
@@ -1937,7 +2310,8 @@ fn diff_archive_bytes(
                         index_b: Some(eb.index),
                         category: Some(cat),
                         categories: cats,
-                        remediation: Some(remediation_for_category(cat).to_string()),
+                        text_diffs,
+                        remediation: Some(remediation),
                         writer_task: None,
                     });
                     continue;
@@ -1988,6 +2362,7 @@ fn diff_archive_bytes(
                         index_b: Some(eb.index),
                         category: Some(cat),
                         categories: Vec::new(),
+                        text_diffs: Vec::new(),
                         remediation: Some(remediation_for_category(cat).to_string()),
                         writer_task: None,
                     });
@@ -2008,6 +2383,7 @@ fn diff_archive_bytes(
                         index_b: Some(eb.index),
                         category: Some(cat),
                         categories: Vec::new(),
+                        text_diffs: Vec::new(),
                         remediation: Some(remediation_for_category(cat).to_string()),
                         writer_task: None,
                     });
@@ -2028,6 +2404,7 @@ fn diff_archive_bytes(
                         index_b: Some(eb.index),
                         category: Some(cat),
                         categories: Vec::new(),
+                        text_diffs: Vec::new(),
                         remediation: Some(remediation_for_category(cat).to_string()),
                         writer_task: None,
                     });
@@ -2067,6 +2444,7 @@ fn diff_archive_bytes(
                 index_b: None,
                 category: Some(cause.category()),
                 categories: Vec::new(),
+                text_diffs: Vec::new(),
                 remediation: Some(remediation),
                 writer_task: None,
             });
@@ -2171,13 +2549,20 @@ fn diff_regular_files(
             .unwrap_or_else(|| path_a.to_string_lossy().into_owned());
         let cats = classify_content_categories(&rel, bytes_a, bytes_b);
         let cat = primary_category(&cats);
+        let (detail, text_diffs, remediation) = build_content_changed_detail_and_remediation(
+            &rel,
+            bytes_a,
+            bytes_b,
+            describe_file_diff(bytes_a, bytes_b),
+            cat,
+        );
         (
             ArtifactDiffKind::ContentDiff,
             1,
             vec![ArtifactEntryDiff {
                 path: rel,
                 kind: EntryDiffKind::ContentChanged,
-                detail: describe_file_diff(bytes_a, bytes_b),
+                detail,
                 sha256_a: Some(sha256_a.clone()),
                 sha256_b: Some(sha256_b.clone()),
                 timestamp_a: None,
@@ -2186,7 +2571,8 @@ fn diff_regular_files(
                 index_b: None,
                 category: Some(cat),
                 categories: cats,
-                remediation: Some(remediation_for_category(cat).to_string()),
+                text_diffs,
+                remediation: Some(remediation),
                 writer_task: None,
             }],
         )
@@ -2293,20 +2679,10 @@ fn diff_directories(
                 only_in_a += 1;
                 let bytes_a = fs::read(full_a).unwrap_or_default();
                 let size = bytes_a.len() as u64;
-                let cat = if has_lambda_token(&rel)
-                    && only_b_lambda_norm.contains(&normalize_lambda_str(&rel))
-                {
-                    DiffCategory::LambdaNumbering
-                } else {
-                    let frags = collect_differing_fragments(&bytes_a, &[]);
-                    if has_embedded_absolute_path(&frags) {
-                        DiffCategory::EmbeddedAbsolutePath
-                    } else if has_embedded_hostname_or_user(&frags) {
-                        DiffCategory::EmbeddedHostnameOrUser
-                    } else {
-                        DiffCategory::ContentDiff
-                    }
-                };
+                let is_lambda_pair = has_lambda_token(&rel)
+                    && only_b_lambda_norm.contains(&normalize_lambda_str(&rel));
+                let cats = classify_single_entry_categories(&rel, &bytes_a, is_lambda_pair);
+                let cat = primary_category(&cats);
                 diffs.push(ArtifactEntryDiff {
                     path: rel,
                     kind: EntryDiffKind::OnlyInA,
@@ -2318,7 +2694,8 @@ fn diff_directories(
                     index_a: None,
                     index_b: None,
                     category: Some(cat),
-                    categories: Vec::new(),
+                    categories: cats,
+                    text_diffs: Vec::new(),
                     remediation: Some(remediation_for_category(cat).to_string()),
                     writer_task: None,
                 });
@@ -2327,20 +2704,10 @@ fn diff_directories(
                 only_in_b += 1;
                 let bytes_b = fs::read(full_b).unwrap_or_default();
                 let size = bytes_b.len() as u64;
-                let cat = if has_lambda_token(&rel)
-                    && only_a_lambda_norm.contains(&normalize_lambda_str(&rel))
-                {
-                    DiffCategory::LambdaNumbering
-                } else {
-                    let frags = collect_differing_fragments(&[], &bytes_b);
-                    if has_embedded_absolute_path(&frags) {
-                        DiffCategory::EmbeddedAbsolutePath
-                    } else if has_embedded_hostname_or_user(&frags) {
-                        DiffCategory::EmbeddedHostnameOrUser
-                    } else {
-                        DiffCategory::ContentDiff
-                    }
-                };
+                let is_lambda_pair = has_lambda_token(&rel)
+                    && only_a_lambda_norm.contains(&normalize_lambda_str(&rel));
+                let cats = classify_single_entry_categories(&rel, &bytes_b, is_lambda_pair);
+                let cat = primary_category(&cats);
                 diffs.push(ArtifactEntryDiff {
                     path: rel,
                     kind: EntryDiffKind::OnlyInB,
@@ -2352,7 +2719,8 @@ fn diff_directories(
                     index_a: None,
                     index_b: None,
                     category: Some(cat),
-                    categories: Vec::new(),
+                    categories: cats,
+                    text_diffs: Vec::new(),
                     remediation: Some(remediation_for_category(cat).to_string()),
                     writer_task: None,
                 });
@@ -2396,10 +2764,18 @@ fn diff_directories(
                     content_changed += 1;
                     let cats = classify_content_categories(&rel, &bytes_a, &bytes_b);
                     let cat = primary_category(&cats);
+                    let (detail, text_diffs, remediation) =
+                        build_content_changed_detail_and_remediation(
+                            &rel,
+                            &bytes_a,
+                            &bytes_b,
+                            describe_file_diff(&bytes_a, &bytes_b),
+                            cat,
+                        );
                     diffs.push(ArtifactEntryDiff {
                         path: rel,
                         kind: EntryDiffKind::ContentChanged,
-                        detail: describe_file_diff(&bytes_a, &bytes_b),
+                        detail,
                         sha256_a: Some(ha.clone()),
                         sha256_b: Some(hb.clone()),
                         timestamp_a: None,
@@ -2408,7 +2784,8 @@ fn diff_directories(
                         index_b: None,
                         category: Some(cat),
                         categories: cats,
-                        remediation: Some(remediation_for_category(cat).to_string()),
+                        text_diffs,
+                        remediation: Some(remediation),
                         writer_task: None,
                     });
                 }
@@ -3364,5 +3741,141 @@ mod tests {
             extra.extend([2, 0, 1, 2]);
         }
         assert_eq!(strip_timestamp_extra_fields(&extra), [1, 0, 1, 0, 9]);
+    }
+
+    #[test]
+    fn wrapped_manifest_with_bnd_build_time_and_build_dir_reports_text_diffs_and_targeted_remediation() {
+        let man_a = wrap_manifest(&[
+            "Manifest-Version: 1.0",
+            "Bnd-LastModified: 1700000000001",
+            "Build-Time: 2026-12-13T01:00:00Z",
+            &format!("Build-Dir: {SHARED_ROOT}/checkout-a"),
+        ]);
+        let man_b = wrap_manifest(&[
+            "Manifest-Version: 1.0",
+            "Bnd-LastModified: 1700000000002",
+            "Build-Time: 2026-12-13T02:00:00Z",
+            &format!("Build-Dir: {SHARED_ROOT}/checkout-b"),
+        ]);
+
+        let spec = |data: &'static [u8]| ZipSpec {
+            name: "META-INF/MANIFEST.MF",
+            data,
+            dos_time: 0x0800,
+            dos_date: 0x5821,
+            external_attr: 0o100644 << 16,
+            deflate: true,
+        };
+        let a_bytes: &'static [u8] = Box::leak(man_a.into_bytes().into_boxed_slice());
+        let b_bytes: &'static [u8] = Box::leak(man_b.into_bytes().into_boxed_slice());
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.jar");
+        let b = dir.path().join("b.jar");
+        fs::write(&a, build_zip(&[spec(a_bytes)])).unwrap();
+        fs::write(&b, build_zip(&[spec(b_bytes)])).unwrap();
+
+        let r = diff_artifacts(&a, &b, 50).unwrap();
+        assert_eq!(r.content_changed, 1);
+        let entry = &r.entry_diffs[0];
+        assert!(entry.categories.contains(&DiffCategory::EmbeddedAbsolutePath));
+        assert!(entry.categories.contains(&DiffCategory::Timestamp));
+        assert!(r.categories.contains(&DiffCategory::EmbeddedAbsolutePath));
+        assert!(r.categories.contains(&DiffCategory::Timestamp));
+
+        assert!(
+            entry
+                .text_diffs
+                .iter()
+                .any(|d| d == "Bnd-LastModified: 1700000000001 -> 1700000000002"),
+            "{:?}",
+            entry.text_diffs
+        );
+        assert!(
+            entry
+                .text_diffs
+                .iter()
+                .any(|d| d == "Build-Time: 2026-12-13T01:00:00Z -> 2026-12-13T02:00:00Z"),
+            "{:?}",
+            entry.text_diffs
+        );
+        assert!(
+            entry.text_diffs.iter().any(|d| d
+                == &format!(
+                    "Build-Dir: {SHARED_ROOT}/checkout-a -> {SHARED_ROOT}/checkout-b"
+                )),
+            "{:?}",
+            entry.text_diffs
+        );
+        assert!(entry.detail.contains("Bnd-LastModified:"));
+        assert!(
+            r.remediations
+                .iter()
+                .any(|m| m.contains("-noextraheaders: true") && m.contains("-reproducible: true")),
+            "{:?}",
+            r.remediations
+        );
+    }
+
+    #[test]
+    fn binary_classification_collects_both_path_and_host_and_only_in_entries_populate_categories() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.jar");
+        let b = dir.path().join("b.jar");
+
+        let only_a_manifest = wrap_manifest(&[
+            "Manifest-Version: 1.0",
+            "Built-By: alice",
+            &format!("Build-Dir: {SHARED_ROOT}/only-a"),
+        ]);
+        let only_a_bytes: &'static [u8] =
+            Box::leak(only_a_manifest.into_bytes().into_boxed_slice());
+
+        let specs_a = [
+            ZipSpec {
+                name: "META-INF/ONLY_A.MF",
+                data: only_a_bytes,
+                dos_time: 0x0800,
+                dos_date: 0x5821,
+                external_attr: 0o100644 << 16,
+                deflate: true,
+            },
+            ZipSpec {
+                name: "data/blob.bin",
+                data: b"\xff\xfe/Users/alice/work\0Built-By: alice\0",
+                dos_time: 0x0800,
+                dos_date: 0x5821,
+                external_attr: 0o100644 << 16,
+                deflate: true,
+            },
+        ];
+        let specs_b = [ZipSpec {
+            name: "data/blob.bin",
+            data: b"\xff\xfe/Users/bob/work\0Built-By: bob\0",
+            dos_time: 0x0800,
+            dos_date: 0x5821,
+            external_attr: 0o100644 << 16,
+            deflate: true,
+        }];
+        fs::write(&a, build_zip(&specs_a)).unwrap();
+        fs::write(&b, build_zip(&specs_b)).unwrap();
+
+        let r = diff_artifacts(&a, &b, 50).unwrap();
+        let only_a = r
+            .entry_diffs
+            .iter()
+            .find(|d| d.path == "META-INF/ONLY_A.MF")
+            .unwrap();
+        assert_eq!(only_a.category, Some(DiffCategory::EmbeddedAbsolutePath));
+        assert!(only_a.categories.contains(&DiffCategory::EmbeddedAbsolutePath));
+        assert!(only_a.categories.contains(&DiffCategory::EmbeddedHostnameOrUser));
+
+        let blob = r
+            .entry_diffs
+            .iter()
+            .find(|d| d.path == "data/blob.bin")
+            .unwrap();
+        assert!(blob.text_diffs.is_empty());
+        assert!(blob.categories.contains(&DiffCategory::EmbeddedAbsolutePath));
+        assert!(blob.categories.contains(&DiffCategory::EmbeddedHostnameOrUser));
     }
 }

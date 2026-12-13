@@ -254,6 +254,21 @@ _AGENT_TEST_CLASSES = [
     ("rewind_shuffle_sinks_test", "dev.rewind.rt.RewindShuffleSinksTest"),
     ("sleep_starve_rt_test", "dev.rewind.rt.SleepStarveRtTest"),
     ("uncaught_handler_body_exit_rt_test", "dev.rewind.rt.UncaughtHandlerBodyExitRtTest"),
+    ("pct_progress_demotion_rt_test", "dev.rewind.rt.PctProgressDemotionRtTest"),
+    ("same_instant_timer_coalesce_rt_test", "dev.rewind.rt.SameInstantTimerCoalesceRtTest"),
+    ("replay_fork_reseed_rt_test", "dev.rewind.rt.ReplayForkReseedRtTest"),
+    ("identity_hash_determinism_rt_test", "dev.rewind.rt.IdentityHashDeterminismRtTest"),
+    ("parallel_stream_race_rt_test", "dev.rewind.rt.ParallelStreamRaceRtTest"),
+    ("live_thread_index_rt_test", "dev.rewind.rt.LiveThreadIndexRtTest"),
+    ("bytecode_cache_transformer_key_test", "dev.rewind.agent.BytecodeCacheTransformerKeyTest"),
+    ("instrumentation_downgrade_and_surgical_test", "dev.rewind.agent.InstrumentationDowngradeAndSurgicalTest"),
+    ("test_framework_discovery_exclusion_test", "dev.rewind.agent.TestFrameworkDiscoveryExclusionTest"),
+    ("nio_cooperative_reactor_rt_test", "dev.rewind.rt.NioCooperativeReactorRtTest"),
+    ("unsafe_collection_race_rewrite_test", "dev.rewind.agent.UnsafeCollectionRaceRewriteTest"),
+    ("linked_transfer_queue_agent_test", "dev.rewind.agent.LinkedTransferQueueAgentTest"),
+    ("loop_analysis_and_transform_perf_test", "dev.rewind.agent.LoopAnalysisAndTransformPerfTest"),
+    ("uuid_and_secure_random_determinism_test", "dev.rewind.agent.UuidAndSecureRandomDeterminismTest"),
+    ("event_log_bounded_defer_test", "dev.rewind.agent.EventLogBoundedDeferTest"),
 ]
 
 [

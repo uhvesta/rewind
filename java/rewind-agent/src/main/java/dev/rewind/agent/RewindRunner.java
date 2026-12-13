@@ -2138,6 +2138,7 @@ public final class RewindRunner {
         if (timeoutNs != null) cfg.timeoutVirtualNs = timeoutNs;
 
         cfg.forkFromStep = parseLongOrNull(m.get("forkFromStep"));
+        cfg.replayReseedAfterStep = parseLongOrNull(m.get("replayReseedAfterStep"));
 
         String pSched = strVal(m.get("parentSchedulePath"));
         if (pSched != null) cfg.parentSchedulePath = Paths.get(pSched);

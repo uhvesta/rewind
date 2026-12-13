@@ -803,7 +803,81 @@ pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String
 
 const DEFAULT_PARENT_EVENTS_CACHE_CAPACITY: usize = 32;
 
-type ParentEventsCacheKey = (PathBuf, std::time::SystemTime, u64);
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct ParentEventsCacheKey {
+    path: PathBuf,
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    content_sample_hash: [u8; 32],
+}
+
+fn parent_events_cache_key(path: &Path) -> Result<ParentEventsCacheKey> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+
+    let canonical = path.canonicalize()?;
+    let mut file = File::open(&canonical)?;
+    let meta = file.metadata()?;
+    let len = meta.len();
+    let modified = meta.modified()?;
+
+    const SAMPLE_LEN: u64 = 4096;
+    let mut hasher = Sha256::new();
+    hasher.update(len.to_le_bytes());
+    if len <= SAMPLE_LEN * 3 {
+        let mut buf = [0u8; (SAMPLE_LEN * 3) as usize];
+        let slice = &mut buf[..len as usize];
+        file.read_exact(slice)?;
+        hasher.update(slice);
+    } else {
+        let mut buf = [0u8; SAMPLE_LEN as usize];
+        let offsets = [0u64, (len - SAMPLE_LEN) / 2, len - SAMPLE_LEN];
+        for offset in offsets {
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut buf)?;
+            hasher.update(buf);
+        }
+    }
+    let content_sample_hash: [u8; 32] = hasher.finalize().into();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(ParentEventsCacheKey {
+            path: canonical,
+            len,
+            modified,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            content_sample_hash,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(ParentEventsCacheKey {
+            path: canonical,
+            len,
+            modified,
+            content_sample_hash,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct InFlightSlot {
+    state: Mutex<Option<std::result::Result<std::sync::Arc<Vec<CanonicalEvent>>, String>>>,
+    cvar: std::sync::Condvar,
+}
 
 #[derive(Debug, Default)]
 struct ParentEventsCacheState {
@@ -811,12 +885,38 @@ struct ParentEventsCacheState {
         ParentEventsCacheKey,
         std::sync::Arc<Vec<CanonicalEvent>>,
     )>,
+    in_flight: std::collections::HashMap<ParentEventsCacheKey, std::sync::Arc<InFlightSlot>>,
     hits: usize,
     misses: usize,
 }
 
+struct InFlightCleanupGuard<'a> {
+    cache: &'a ParentEventsCache,
+    key: Option<ParentEventsCacheKey>,
+    slot: std::sync::Arc<InFlightSlot>,
+    completed: bool,
+}
+
+impl Drop for InFlightCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Some(key) = self.key.take() {
+            let mut state = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.in_flight.remove(&key);
+        }
+        let mut slot_guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if slot_guard.is_none() {
+            *slot_guard = Some(Err("parent events loader panicked".to_string()));
+        }
+        self.slot.cvar.notify_all();
+    }
+}
+
 /// Thread-safe bounded LRU cache of validated parent event traces keyed by
-/// `(canonical_path, mtime, len)`.
+/// `(canonical_path, len, modified, unix metadata, content_sample_hash)` with
+/// single-flight coalescing of concurrent loads.
 #[derive(Debug)]
 pub struct ParentEventsCache {
     max_entries: usize,
@@ -831,10 +931,16 @@ impl ParentEventsCache {
         }
     }
 
-    pub fn get_or_load(&self, path: &Path) -> Result<std::sync::Arc<Vec<CanonicalEvent>>> {
-        let meta = path.metadata()?;
-        let key = (path.canonicalize()?, meta.modified()?, meta.len());
-        {
+    pub(crate) fn get_or_load_with<F>(
+        &self,
+        path: &Path,
+        loader: F,
+    ) -> Result<std::sync::Arc<Vec<CanonicalEvent>>>
+    where
+        F: FnOnce(&Path) -> Result<Vec<CanonicalEvent>>,
+    {
+        let key = parent_events_cache_key(path)?;
+        let slot = {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = state.entries.iter().position(|(k, _)| k == &key) {
                 let (k, events) = state.entries.remove(pos).expect("valid cache index");
@@ -843,21 +949,76 @@ impl ParentEventsCache {
                 state.hits += 1;
                 return Ok(out);
             }
+            if let Some(existing_slot) = state.in_flight.get(&key).cloned() {
+                drop(state);
+                let mut slot_guard = existing_slot
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while slot_guard.is_none() {
+                    slot_guard = existing_slot
+                        .cvar
+                        .wait(slot_guard)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                match slot_guard.as_ref().expect("in-flight slot populated") {
+                    Ok(events) => {
+                        let out = events.clone();
+                        drop(slot_guard);
+                        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        state.hits += 1;
+                        return Ok(out);
+                    }
+                    Err(msg) => return Err(anyhow::anyhow!("{msg}")),
+                }
+            }
+            let slot = std::sync::Arc::new(InFlightSlot {
+                state: Mutex::new(None),
+                cvar: std::sync::Condvar::new(),
+            });
+            state.in_flight.insert(key.clone(), slot.clone());
             state.misses += 1;
+            slot
+        };
+
+        let mut guard = InFlightCleanupGuard {
+            cache: self,
+            key: Some(key.clone()),
+            slot: slot.clone(),
+            completed: false,
+        };
+
+        let loaded = loader(path).map(std::sync::Arc::new);
+
+        {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.in_flight.remove(&key);
+            if let Ok(ref events) = loaded {
+                if let Some(pos) = state.entries.iter().position(|(k, _)| k == &key) {
+                    state.entries.remove(pos);
+                } else {
+                    while state.entries.len() >= self.max_entries {
+                        state.entries.pop_front();
+                    }
+                }
+                state.entries.push_back((key.clone(), events.clone()));
+            }
         }
-        let events = std::sync::Arc::new(read_and_validate_events(path)?.0);
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = state.entries.iter().position(|(k, _)| k == &key) {
-            let (k, existing) = state.entries.remove(pos).expect("valid cache index");
-            let out = existing.clone();
-            state.entries.push_back((k, existing));
-            return Ok(out);
+        {
+            let mut slot_guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            *slot_guard = Some(match &loaded {
+                Ok(ev) => Ok(ev.clone()),
+                Err(e) => Err(format!("{e:#}")),
+            });
+            slot.cvar.notify_all();
         }
-        while state.entries.len() >= self.max_entries {
-            state.entries.pop_front();
-        }
-        state.entries.push_back((key, events.clone()));
-        Ok(events)
+        guard.completed = true;
+        drop(guard);
+        loaded
+    }
+
+    pub fn get_or_load(&self, path: &Path) -> Result<std::sync::Arc<Vec<CanonicalEvent>>> {
+        self.get_or_load_with(path, |p| read_and_validate_events(p).map(|(evs, _)| evs))
     }
 
     pub fn hits(&self) -> usize {
@@ -1266,6 +1427,7 @@ pub(crate) struct PreparedRun {
     pub(crate) worker_config: WorkerConfig,
     pub(crate) parent_run_id: Option<String>,
     pub(crate) fork_from_step: Option<u64>,
+    pub(crate) replay_reseed_after_step: Option<u64>,
     pub(crate) effective_pass_fast: bool,
     pub(crate) virtual_cpus: u32,
     pub(crate) timezone: String,
@@ -1515,6 +1677,19 @@ pub(crate) fn prepare_run_with_port_range(
             }
         };
 
+    let (replay_reseed_after_step, replay_seed_override) = match &req.mode {
+        RunMode::Replay { parent_dir, .. } => {
+            let parent_rec = fs::read_to_string(parent_dir.join("run.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<RunRecord>(&raw).ok());
+            match parent_rec {
+                Some(rec) if rec.fork_from_step.is_some() => (rec.fork_from_step, Some(rec.seed)),
+                _ => (None, None),
+            }
+        }
+        RunMode::Check | RunMode::Fork { .. } => (None, None),
+    };
+
     let (virtual_cpus, timezone, locale) = normalize_run_env_defaults(req);
     let effective_pass_fast = req.pass_fast && req.mode == RunMode::Check && !req.debug;
 
@@ -1523,7 +1698,7 @@ pub(crate) fn prepare_run_with_port_range(
         run_dir: abs_run_dir.to_string_lossy().into_owned(),
         mode: mode_str,
         strategy: req.strategy,
-        seed: req.seed,
+        seed: replay_seed_override.unwrap_or(req.seed),
         depth: req.depth,
         max_steps: req.max_steps,
         timeout_virtual_ns: req.timeout_virtual_ns,
@@ -1624,6 +1799,7 @@ pub(crate) fn prepare_run_with_port_range(
         worker_config,
         parent_run_id,
         fork_from_step,
+        replay_reseed_after_step,
         effective_pass_fast,
         virtual_cpus,
         timezone,
@@ -1671,6 +1847,7 @@ pub(crate) fn finalize_worker_run(
         worker_config: _,
         parent_run_id,
         fork_from_step,
+        replay_reseed_after_step: _,
         effective_pass_fast,
         virtual_cpus,
         timezone,
@@ -2033,6 +2210,22 @@ pub(crate) fn finalize_worker_run(
     })
 }
 
+fn serialize_worker_config_json(
+    worker_config: &WorkerConfig,
+    replay_reseed_after_step: Option<u64>,
+) -> Result<String> {
+    let mut val = serde_json::to_value(worker_config)?;
+    if let Some(step) = replay_reseed_after_step {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "replayReseedAfterStep".to_string(),
+                serde_json::Value::from(step),
+            );
+        }
+    }
+    Ok(serde_json::to_string_pretty(&val)?)
+}
+
 fn execute_single_run_once(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
@@ -2049,7 +2242,7 @@ fn execute_single_run_once(
     let config_path = prepared.abs_run_dir.join(".worker_config.json");
     fs::write(
         &config_path,
-        serde_json::to_string_pretty(&prepared.worker_config)?,
+        serialize_worker_config_json(&prepared.worker_config, prepared.replay_reseed_after_step)?,
     )
     .with_context(|| format!("failed to write {}", config_path.display()))?;
 
@@ -2342,12 +2535,22 @@ pub fn execute_single_run(
     Ok(execute_single_run_detailed(store, adapter, req)?.record)
 }
 
+fn is_non_validated_fork_prefix_op(op: &str) -> bool {
+    op.starts_with("diag.")
+        || matches!(
+            op,
+            "replay.reseed" | "pytest.item" | "step_cost.timing_margin"
+        )
+}
+
 fn verify_fork_prefix(
     parent_events: &[CanonicalEvent],
     actual_events: &[CanonicalEvent],
     from_step: u64,
 ) -> Option<DivergenceInfo> {
-    let in_prefix = |e: &&CanonicalEvent| e.step >= 1 && e.step <= from_step;
+    let in_prefix = |e: &&CanonicalEvent| {
+        e.step >= 1 && e.step <= from_step && !is_non_validated_fork_prefix_op(&e.op)
+    };
     let (_shared, div) = schedule_divergence_iter(
         parent_events.iter().filter(in_prefix),
         actual_events.iter().filter(in_prefix),
@@ -3768,6 +3971,82 @@ fi
             extract_conflict_sites(&base),
             vec!["f:x", "lock:1"]
         );
+    }
+
+    #[test]
+    fn verify_fork_prefix_ignores_replay_reseed_at_from_step() {
+        fn ev(
+            step: u64,
+            tid: &str,
+            kind: EventKind,
+            op: &str,
+            loc: &str,
+            res: &str,
+        ) -> CanonicalEvent {
+            CanonicalEvent {
+                step,
+                t: step * 10,
+                tid: tid.to_string(),
+                kind,
+                op: op.to_string(),
+                loc: loc.to_string(),
+                res: res.to_string(),
+                detail: String::new(),
+            }
+        }
+
+        let from_step = 3;
+        let parent = vec![
+            ev(0, "T0", EventKind::RunStart, "start", "", ""),
+            ev(1, "T1", EventKind::Step, "line", "app.py:10", ""),
+            ev(2, "T2", EventKind::MemWrite, "mem.write", "app.py:20", "x"),
+            ev(3, "T3", EventKind::SyncTry, "lock.acquire", "app.py:30", "lock:1"),
+            ev(4, "T1", EventKind::MemRead, "mem.read", "app.py:12", "x"),
+        ];
+
+        // Extra `replay.reseed` emitted before the `from_step` event, plus divergence after `from_step`.
+        let child_reseed_before = vec![
+            ev(0, "T0", EventKind::RunStart, "start", "", ""),
+            ev(1, "T1", EventKind::Step, "line", "app.py:10", ""),
+            ev(2, "T2", EventKind::MemWrite, "mem.write", "app.py:20", "x"),
+            ev(3, "T3", EventKind::Step, "replay.reseed", "", "seed=99"),
+            ev(3, "T3", EventKind::SyncTry, "lock.acquire", "app.py:30", "lock:1"),
+            ev(4, "T2", EventKind::Step, "line", "app.py:99", ""),
+        ];
+        assert_eq!(
+            verify_fork_prefix(&parent, &child_reseed_before, from_step),
+            None
+        );
+
+        // Extra `replay.reseed` emitted after the `from_step` event (and other non-validated ops),
+        // plus divergence after `from_step`.
+        let child_reseed_after = vec![
+            ev(0, "T0", EventKind::RunStart, "start", "", ""),
+            ev(1, "T1", EventKind::Step, "pytest.item", "app.py:1", ""),
+            ev(1, "T1", EventKind::Step, "line", "app.py:10", ""),
+            ev(2, "T2", EventKind::Step, "diag.note", "", ""),
+            ev(2, "T2", EventKind::MemWrite, "mem.write", "app.py:20", "x"),
+            ev(3, "T3", EventKind::SyncTry, "lock.acquire", "app.py:30", "lock:1"),
+            ev(3, "T3", EventKind::Step, "replay.reseed", "", "seed=99"),
+            ev(3, "T3", EventKind::Step, "step_cost.timing_margin", "", ""),
+            ev(4, "T2", EventKind::Step, "line", "app.py:99", ""),
+        ];
+        assert_eq!(
+            verify_fork_prefix(&parent, &child_reseed_after, from_step),
+            None
+        );
+
+        // Genuine prefix divergence at `step <= from_step` alongside `replay.reseed` still fails.
+        let child_diverges_at_2 = vec![
+            ev(0, "T0", EventKind::RunStart, "start", "", ""),
+            ev(1, "T1", EventKind::Step, "line", "app.py:10", ""),
+            ev(2, "T9", EventKind::MemWrite, "mem.write", "app.py:20", "x"),
+            ev(3, "T3", EventKind::Step, "replay.reseed", "", "seed=99"),
+            ev(3, "T3", EventKind::SyncTry, "lock.acquire", "app.py:30", "lock:1"),
+        ];
+        let div = verify_fork_prefix(&parent, &child_diverges_at_2, from_step)
+            .expect("genuine prefix divergence should still be reported");
+        assert_eq!(div.step, 2);
     }
 
     struct CrashBeforeEventsAdapter {
@@ -7739,6 +8018,139 @@ fi
     }
 
     #[test]
+    fn parent_events_cache_single_flight_coalesces_concurrent_loads() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("events.jsonl");
+        let line = r#"{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}"#;
+        fs::write(&file, format!("{line}\n")).unwrap();
+
+        let cache = std::sync::Arc::new(ParentEventsCache::new(4));
+        let load_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+
+        let mut handles = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let cache = std::sync::Arc::clone(&cache);
+            let file = file.clone();
+            let load_count = std::sync::Arc::clone(&load_count);
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                cache
+                    .get_or_load_with(&file, |p| {
+                        load_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        read_and_validate_events(p).map(|(evs, _)| evs)
+                    })
+                    .unwrap()
+            }));
+        }
+
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(load_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 5);
+        for r in &results[1..] {
+            assert!(std::sync::Arc::ptr_eq(&results[0], r));
+        }
+    }
+
+    #[test]
+    fn parent_events_cache_invalidates_replaced_file_with_same_len_and_mtime() {
+        use std::io::Write;
+
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("events.jsonl");
+        let line_a = r#"{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"aaa"}"#;
+        let line_b = r#"{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"bbb"}"#;
+        let line_c = r#"{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ccc"}"#;
+        assert_eq!(line_a.len(), line_b.len());
+        assert_eq!(line_a.len(), line_c.len());
+
+        fs::write(&file, format!("{line_a}\n")).unwrap();
+        let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+
+        let cache = ParentEventsCache::new(4);
+        let first = cache.get_or_load(&file).unwrap();
+        assert_eq!(first[0].detail, "aaa");
+
+        // In-place overwrite with equal length and restored original mtime.
+        {
+            let mut f = File::options()
+                .write(true)
+                .truncate(true)
+                .open(&file)
+                .unwrap();
+            f.write_all(format!("{line_b}\n").as_bytes()).unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(mtime).unwrap();
+        }
+        assert_eq!(fs::metadata(&file).unwrap().len(), (line_a.len() + 1) as u64);
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
+
+        let second = cache.get_or_load(&file).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(second[0].detail, "bbb");
+
+        // Atomic rename replacement with equal length and restored original mtime.
+        let tmp = dir.path().join("events.jsonl.tmp");
+        {
+            let mut f = File::create(&tmp).unwrap();
+            f.write_all(format!("{line_c}\n").as_bytes()).unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(mtime).unwrap();
+        }
+        fs::rename(&tmp, &file).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
+
+        let third = cache.get_or_load(&file).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&second, &third));
+        assert_eq!(third[0].detail, "ccc");
+
+        // Large file (> SAMPLE_LEN * 3) with only middle bytes changed and restored mtime.
+        let large_file = dir.path().join("large_events.jsonl");
+        let make_large = |mid_detail: &str| {
+            let mut out = String::new();
+            for step in 0..160 {
+                let detail = if step == 80 { mid_detail } else { "aaa" };
+                out.push_str(&format!(
+                    r#"{{"step":{step},"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"{detail}"}}"#
+                ));
+                out.push('\n');
+            }
+            out
+        };
+        let large_a = make_large("aaa");
+        let large_b = make_large("bbb");
+        assert_eq!(large_a.len(), large_b.len());
+        assert!(large_a.len() > 4096 * 3);
+        fs::write(&large_file, &large_a).unwrap();
+        let large_mtime = fs::metadata(&large_file).unwrap().modified().unwrap();
+
+        let large_first = cache.get_or_load(&large_file).unwrap();
+        assert_eq!(large_first[80].detail, "aaa");
+
+        {
+            let mut f = File::options()
+                .write(true)
+                .truncate(true)
+                .open(&large_file)
+                .unwrap();
+            f.write_all(large_b.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(large_mtime).unwrap();
+        }
+        assert_eq!(
+            fs::metadata(&large_file).unwrap().modified().unwrap(),
+            large_mtime
+        );
+
+        let large_second = cache.get_or_load(&large_file).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&large_first, &large_second));
+        assert_eq!(large_second[80].detail, "bbb");
+    }
+
+    #[test]
     fn probe_outcome_slot_96_byte_roundtrip_and_file_io() {
         assert_eq!(
             std::mem::size_of::<[u8; PROBE_OUTCOME_SLOT_SIZE]>(),
@@ -7857,5 +8269,216 @@ fi
         let outcome = guard.wait_with_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(outcome, WaitOutcome::Exited(s) if s.success()));
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn replay_worker_config_emits_replay_reseed_after_step_only_for_fork_children() {
+        struct CaptureConfigAdapter {
+            captured_config: Mutex<Option<String>>,
+        }
+
+        impl WorkerAdapter for CaptureConfigAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let raw = fs::read_to_string(config_path)?;
+                *self.captured_config.lock().unwrap() = Some(raw);
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+printf '%s\n' '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}' > "$run_dir/events.jsonl"
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let make_run_record = |run_id: &str,
+                               parent_run_id: Option<String>,
+                               fork_from_step: Option<u64>,
+                               seed: u64,
+                               event_hash: String| RunRecord {
+            format_version: 1,
+            run_id: run_id.to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.12.0".to_string(),
+            target: "x.py::test_fn".to_string(),
+            command: vec![],
+            inputs_hash: "sha256:abc".to_string(),
+            strategy: StrategyKind::Pct,
+            seed,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            parent_run_id,
+            fork_from_step,
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 1,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash,
+            failure: None,
+            started_at_utc: "2026-01-01T00:00:00Z".to_string(),
+            duration_ms: 5,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: vec![],
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        };
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let events_content = "{\"step\":0,\"t\":0,\"tid\":\"T0\",\"kind\":\"RUN_START\",\"op\":\"start\",\"loc\":\"\",\"res\":\"\",\"detail\":\"ok\"}\n";
+        let event_hash = compute_event_hash(events_content.as_bytes());
+
+        // 1. Fork child with fork_from_step = Some(39), child seed = 77, schedule.bin header seed = 11.
+        let (fork_id, fork_dir) = store.allocate_run_dir("fork-child-39").unwrap();
+        Schedule::new(11, Vec::new())
+            .write_to_file(&fork_dir.join("schedule.bin"))
+            .unwrap();
+        fs::write(fork_dir.join("events.jsonl"), events_content).unwrap();
+        let fork_rec = make_run_record(
+            &fork_id,
+            Some("parent-1".to_string()),
+            Some(39),
+            77,
+            event_hash.clone(),
+        );
+        fs::write(
+            fork_dir.join("run.json"),
+            serde_json::to_string_pretty(&fork_rec).unwrap(),
+        )
+        .unwrap();
+
+        let adapter = CaptureConfigAdapter {
+            captured_config: Mutex::new(None),
+        };
+        let replay_rec = execute_single_run(
+            &store,
+            &adapter,
+            &test_req(
+                RunMode::Replay {
+                    parent_run_id: fork_id.clone(),
+                    parent_dir: fork_dir.clone(),
+                },
+                11,
+            ),
+        )
+        .unwrap();
+        assert_eq!(replay_rec.status, RunStatus::Pass);
+
+        let cfg_raw = adapter.captured_config.lock().unwrap().take().unwrap();
+        let val: serde_json::Value = serde_json::from_str(&cfg_raw).unwrap();
+        assert_eq!(val["mode"], "replay");
+        assert_eq!(val["replayReseedAfterStep"], 39);
+        assert_eq!(val["seed"], 77);
+        assert_eq!(
+            Schedule::read_from_file(&fork_dir.join("schedule.bin"))
+                .unwrap()
+                .seed,
+            11
+        );
+
+        // 2. Fork child with fork_from_step = Some(0) still emits replayReseedAfterStep: 0.
+        let (fork0_id, fork0_dir) = store.allocate_run_dir("fork-child-0").unwrap();
+        Schedule::new(11, Vec::new())
+            .write_to_file(&fork0_dir.join("schedule.bin"))
+            .unwrap();
+        fs::write(fork0_dir.join("events.jsonl"), events_content).unwrap();
+        let fork0_rec = make_run_record(
+            &fork0_id,
+            Some("parent-1".to_string()),
+            Some(0),
+            77,
+            event_hash.clone(),
+        );
+        fs::write(
+            fork0_dir.join("run.json"),
+            serde_json::to_string_pretty(&fork0_rec).unwrap(),
+        )
+        .unwrap();
+
+        let replay0_rec = execute_single_run(
+            &store,
+            &adapter,
+            &test_req(
+                RunMode::Replay {
+                    parent_run_id: fork0_id,
+                    parent_dir: fork0_dir,
+                },
+                11,
+            ),
+        )
+        .unwrap();
+        assert_eq!(replay0_rec.status, RunStatus::Pass);
+
+        let cfg0_raw = adapter.captured_config.lock().unwrap().take().unwrap();
+        let val0: serde_json::Value = serde_json::from_str(&cfg0_raw).unwrap();
+        assert_eq!(val0["mode"], "replay");
+        assert_eq!(val0["replayReseedAfterStep"], 0);
+        assert_eq!(val0["seed"], 77);
+
+        // 3. Non-fork run with fork_from_step = None does not emit replayReseedAfterStep.
+        let (non_fork_id, non_fork_dir) = store.allocate_run_dir("non-fork").unwrap();
+        Schedule::new(42, Vec::new())
+            .write_to_file(&non_fork_dir.join("schedule.bin"))
+            .unwrap();
+        fs::write(non_fork_dir.join("events.jsonl"), events_content).unwrap();
+        let non_fork_rec = make_run_record(&non_fork_id, None, None, 42, event_hash);
+        fs::write(
+            non_fork_dir.join("run.json"),
+            serde_json::to_string_pretty(&non_fork_rec).unwrap(),
+        )
+        .unwrap();
+
+        let non_fork_replay_rec = execute_single_run(
+            &store,
+            &adapter,
+            &test_req(
+                RunMode::Replay {
+                    parent_run_id: non_fork_id,
+                    parent_dir: non_fork_dir,
+                },
+                42,
+            ),
+        )
+        .unwrap();
+        assert_eq!(non_fork_replay_rec.status, RunStatus::Pass);
+
+        let non_fork_cfg_raw = adapter.captured_config.lock().unwrap().take().unwrap();
+        let non_fork_val: serde_json::Value = serde_json::from_str(&non_fork_cfg_raw).unwrap();
+        assert_eq!(non_fork_val["mode"], "replay");
+        assert!(non_fork_val.get("replayReseedAfterStep").is_none());
+        assert_eq!(non_fork_val["seed"], 42);
     }
 }

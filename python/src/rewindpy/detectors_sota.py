@@ -5,8 +5,11 @@ PYTEST_DONT_REWRITE
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import errno
 import gc
+import json
 import locale as _locale
 import os
 import socket
@@ -18,6 +21,7 @@ import warnings
 import weakref
 from dataclasses import dataclass, field
 from enum import IntEnum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 from urllib.parse import unquote, urlparse
 
@@ -87,6 +91,7 @@ class SotaRuntimeConfig:
     net_record: bool = False
     net_replay: bool = False
     net_replay_frames: list[Any] | None = None
+    net_replay_path: str | Path | None = None
     free_threaded_delay: bool = False
 
     @property
@@ -1483,6 +1488,7 @@ class TimezoneChaosController:
     def __init__(self) -> None:
         self._lock = _orig.orig_Lock()
         self._saved: tuple[bool, str | None] | None = None
+        self.active_timezone: str | None = None
 
     @staticmethod
     def pick_timezone(seed: int) -> str:
@@ -1498,10 +1504,12 @@ class TimezoneChaosController:
             os.environ["TZ"] = tz
             if hasattr(time, "tzset"):
                 time.tzset()
+            self.active_timezone = tz
         return tz
 
     def restore(self) -> None:
         with self._lock:
+            self.active_timezone = None
             if self._saved is None:
                 return
             had_tz, prev_tz = self._saved
@@ -1537,6 +1545,8 @@ class LocaleChaosController:
     def __init__(self) -> None:
         self._lock = _orig.orig_Lock()
         self._saved_locale: str | None = None
+        self._saved_env: tuple[bool, str | None] | None = None
+        self.active_locale: str | None = None
 
     @staticmethod
     def pick_locale(seed: int) -> str:
@@ -1560,21 +1570,38 @@ class LocaleChaosController:
                     self._saved_locale = _locale.setlocale(_locale.LC_ALL, None)
                 except _locale.Error:
                     self._saved_locale = "C"
+            if self._saved_env is None:
+                self._saved_env = ("LC_ALL" in os.environ, os.environ.get("LC_ALL"))
+            os.environ["LC_ALL"] = loc
             try:
                 _locale.setlocale(_locale.LC_ALL, loc)
             except _locale.Error:
-                pass
+                if loc.endswith(".UTF-8"):
+                    try:
+                        _locale.setlocale(_locale.LC_ALL, loc[:-6] + ".utf8")
+                    except _locale.Error:
+                        pass
+            self.active_locale = loc
         return loc
 
     def restore(self) -> None:
         with self._lock:
             saved = self._saved_locale
             self._saved_locale = None
+            saved_env = self._saved_env
+            self._saved_env = None
+            self.active_locale = None
             if saved is not None:
                 try:
                     _locale.setlocale(_locale.LC_ALL, saved)
                 except _locale.Error:
                     pass
+            if saved_env is not None:
+                had_lc, prev_lc = saved_env
+                if had_lc and prev_lc is not None:
+                    os.environ["LC_ALL"] = prev_lc
+                else:
+                    os.environ.pop("LC_ALL", None)
 
 
 class _ChaosFileWrapper:
@@ -1747,6 +1774,113 @@ def _is_inbound_direction(direction: Any) -> bool:
     return str(direction).strip().lower() == "inbound"
 
 
+def _decode_wire_payload(item: dict[str, Any]) -> bytes:
+    if item.get("payload_bytes") is not None:
+        raw = item["payload_bytes"]
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            return bytes(raw)
+        if isinstance(raw, list):
+            return bytes(int(b) & 0xFF for b in raw)
+        if isinstance(raw, str):
+            return raw.encode("utf-8")
+        return bytes(raw)
+    b64_val = item.get("payload_b64")
+    if b64_val is None:
+        b64_val = item.get("payloadB64")
+    if b64_val is not None:
+        if isinstance(b64_val, (bytes, bytearray, memoryview)):
+            return base64.b64decode(bytes(b64_val))
+        return base64.b64decode(str(b64_val))
+    hex_val = item.get("payload_hex")
+    if hex_val is None:
+        hex_val = item.get("payloadHex")
+    if hex_val is not None:
+        return bytes.fromhex(str(hex_val))
+    if item.get("payload") is not None:
+        raw = item["payload"]
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            return bytes(raw)
+        if isinstance(raw, list):
+            return bytes(int(b) & 0xFF for b in raw)
+        if isinstance(raw, str):
+            return raw.encode("utf-8")
+        return bytes(raw)
+    return b""
+
+
+def _normalize_wire_frame(item: Any) -> Any:
+    if not isinstance(item, dict) and hasattr(item, "payload_bytes"):
+        return item
+    if isinstance(item, dict):
+        wire_frame_cls, wire_proto_cls, wire_dir_cls, _ = _import_capsule_v2_symbols()
+        raw_cid = item.get("conn_id", item.get("connId", 0))
+        cid = 0 if raw_cid is None else int(raw_cid)
+        proto = _normalize_wire_enum(item.get("protocol"), wire_proto_cls, "TCP")
+        direction = _normalize_wire_enum(item.get("direction"), wire_dir_cls, "INBOUND")
+        raw_seq = item.get("seq", 0)
+        seq = 0 if raw_seq is None else int(raw_seq)
+        payload = _decode_wire_payload(item)
+        return wire_frame_cls(
+            conn_id=cid,
+            protocol=proto,
+            direction=direction,
+            seq=seq,
+            payload_bytes=payload,
+        )
+    raise TypeError(f"Unsupported wire frame entry: {type(item).__name__}")
+
+
+def load_net_replay_frames(source: Any) -> list[Any]:
+    """Load and normalize WireFrame objects from a CapsuleV2 binary, JSON file, or frame list."""
+    if source is None:
+        return []
+    if isinstance(source, (str, Path, os.PathLike)):
+        path = Path(source)
+        raw = path.read_bytes()
+        if path.suffix.lower() == ".json" or raw.lstrip()[:1] in (b"{", b"["):
+            parsed = json.loads(raw.decode("utf-8"))
+            if isinstance(parsed, dict):
+                raw_items: Any = None
+                for key in ("wireFrames", "wire_frames", "frames"):
+                    if key in parsed:
+                        raw_items = parsed[key]
+                        break
+                if raw_items is None:
+                    raise ValueError(
+                        f"JSON replay file {path} missing 'wireFrames', 'wire_frames', or 'frames'"
+                    )
+            elif isinstance(parsed, list):
+                raw_items = parsed
+            else:
+                raise ValueError(
+                    f"JSON replay file {path} must decode to a list or object"
+                )
+            return [_normalize_wire_frame(item) for item in raw_items]
+        from .capsule_v2 import CapsuleV2
+
+        return list(CapsuleV2.decode_binary(raw).wire_frames)
+    if isinstance(source, (list, tuple)):
+        return [_normalize_wire_frame(item) for item in source]
+    if isinstance(source, dict):
+        for key in ("wireFrames", "wire_frames", "frames"):
+            if key in source and isinstance(source[key], (list, tuple)):
+                return [_normalize_wire_frame(item) for item in source[key]]
+        return [_normalize_wire_frame(source)]
+    raise TypeError(f"Unsupported replay frame source: {type(source).__name__}")
+
+
+def _is_socket_closed(sock: Any) -> bool:
+    if getattr(sock, "_closed", False):
+        return True
+    fileno_fn = getattr(sock, "fileno", None)
+    if callable(fileno_fn):
+        try:
+            return fileno_fn() == -1
+        except OSError:
+            return True
+    return False
+
+
 class WireFrameNetController:
     """Thread-safe recorder and replayer for capsule_v2 WireFrame payloads."""
 
@@ -1756,6 +1890,14 @@ class WireFrameNetController:
         self._seq_by_conn: dict[int, int] = {}
         self._replay_frames: list[Any] = []
         self._replay_consumed: set[int] = set()
+        self._replay_loaded: bool = False
+        self._conn_id_by_sock: dict[int, int] = {}
+        self._next_conn_ordinal: int = 1
+        self._virtual_conns: dict[int, tuple[int, Any, Any]] = {}
+        self._pinned_conn_ids: set[int] = set()
+        self._recv_buffers: dict[int, bytearray] = {}
+        self._replay_sent: list[tuple[int, Any, bytes]] = []
+        self._closed_socks: set[int] = set()
 
     def record(
         self,
@@ -1789,7 +1931,9 @@ class WireFrameNetController:
             recorder = get_recorder_fn()
             if recorder is not None:
                 if callable(getattr(recorder, "record_wire_frame", None)):
-                    recorder.record_wire_frame(frame)
+                    recorder.record_wire_frame(
+                        cid, norm_proto, norm_dir, payload, seq=seq
+                    )
                 elif callable(getattr(recorder, "add_wire_frame", None)):
                     recorder.add_wire_frame(frame)
 
@@ -1800,11 +1944,245 @@ class WireFrameNetController:
         with self._lock:
             return list(self._recorded)
 
+    @property
+    def has_replay_frames(self) -> bool:
+        with self._lock:
+            return bool(self._replay_frames)
+
+    @property
+    def has_replay_session(self) -> bool:
+        with self._lock:
+            return self._replay_loaded
+
+    @property
+    def is_replay_ready(self) -> bool:
+        with self._lock:
+            return self._replay_loaded
+
     def load_replay_frames(self, frames: list[Any]) -> None:
         """Load recorded WireFrame sequence for deterministic inbound payload replay."""
+        normalized = load_net_replay_frames(frames) if frames else []
         with self._lock:
-            self._replay_frames = list(frames)
+            self._replay_frames = normalized
             self._replay_consumed.clear()
+            self._replay_loaded = True
+            self._conn_id_by_sock.clear()
+            self._next_conn_ordinal = 1
+            self._virtual_conns.clear()
+            self._pinned_conn_ids.clear()
+            self._recv_buffers.clear()
+            self._replay_sent.clear()
+            self._closed_socks.clear()
+
+    def get_or_assign_conn_id(self, sock: Any) -> int:
+        """Return a deterministic 1-based connection ordinal for a socket."""
+        sock_key = id(sock)
+        with self._lock:
+            cid = self._conn_id_by_sock.get(sock_key)
+            if cid is None:
+                cid = self._next_conn_ordinal
+                self._next_conn_ordinal += 1
+                self._conn_id_by_sock[sock_key] = cid
+            return cid
+
+    def _check_socket_open_locked(self, sock: Any) -> None:
+        if id(sock) in self._closed_socks or _is_socket_closed(sock):
+            raise OSError(errno.EBADF, "Bad file descriptor")
+
+    def _pin_virtual_socket_locked(
+        self, sock: Any, address: Any, protocol: Any
+    ) -> tuple[int, Any, Any]:
+        self._check_socket_open_locked(sock)
+        if not self._replay_loaded:
+            raise OSError(
+                errno.ENETUNREACH,
+                "net_replay enabled without recorded wire frames",
+            )
+        _, wire_proto_cls, _, _ = _import_capsule_v2_symbols()
+        norm_proto = _normalize_wire_enum(protocol, wire_proto_cls, "TCP")
+        target_proto_key = _protocol_key(norm_proto)
+        sock_key = id(sock)
+
+        existing = self._virtual_conns.get(sock_key)
+        if existing is not None:
+            mapped_conn_id, prev_addr, prev_proto = existing
+            final_addr = prev_addr if address is None else address
+            final_proto = prev_proto if protocol is None else norm_proto
+            entry = (mapped_conn_id, final_addr, final_proto)
+            self._virtual_conns[sock_key] = entry
+            self._recv_buffers.setdefault(sock_key, bytearray())
+            return entry
+
+        ordinal = self._conn_id_by_sock.get(sock_key)
+        if ordinal is None:
+            ordinal = self._next_conn_ordinal
+            self._next_conn_ordinal += 1
+            self._conn_id_by_sock[sock_key] = ordinal
+
+        recorded_conn_ids: list[int] = []
+        seen_cids: set[int] = set()
+        protos_by_cid: dict[int, set[str]] = {}
+        for frame in self._replay_frames:
+            rcid = int(getattr(frame, "conn_id", -1))
+            if rcid not in seen_cids:
+                seen_cids.add(rcid)
+                recorded_conn_ids.append(rcid)
+            protos_by_cid.setdefault(rcid, set()).add(
+                _protocol_key(getattr(frame, "protocol", None))
+            )
+
+        mapped_conn_id: int | None = None
+        if ordinal in seen_cids and ordinal not in self._pinned_conn_ids:
+            mapped_conn_id = ordinal
+        else:
+            for rcid in recorded_conn_ids:
+                if rcid in self._pinned_conn_ids:
+                    continue
+                if target_proto_key in protos_by_cid.get(rcid, set()):
+                    mapped_conn_id = rcid
+                    break
+            if mapped_conn_id is None and protocol is None:
+                for rcid in recorded_conn_ids:
+                    if rcid not in self._pinned_conn_ids:
+                        mapped_conn_id = rcid
+                        break
+            if mapped_conn_id is None:
+                mapped_conn_id = ordinal
+
+        self._pinned_conn_ids.add(mapped_conn_id)
+        entry = (mapped_conn_id, address, norm_proto)
+        self._virtual_conns[sock_key] = entry
+        self._recv_buffers.setdefault(sock_key, bytearray())
+        return entry
+
+    def replay_connect(
+        self, sock: Any, address: Any, protocol: Any = None
+    ) -> int:
+        """Bind a socket to a deterministic virtual replay connection without OS I/O."""
+        with self._lock:
+            mapped_conn_id, _, _ = self._pin_virtual_socket_locked(
+                sock, address, protocol
+            )
+            return mapped_conn_id
+
+    def is_virtual_socket(self, sock: Any) -> bool:
+        """Return True if sock is registered as a virtual replay socket."""
+        with self._lock:
+            return id(sock) in self._virtual_conns
+
+    def replay_send(
+        self,
+        sock: Any,
+        data: bytes,
+        flags: int = 0,
+        protocol: Any = None,
+    ) -> int:
+        """Handle outbound send on a virtual replay socket without OS I/O."""
+        del flags
+        payload = bytes(data)
+        with self._lock:
+            conn_id, _, conn_proto = self._pin_virtual_socket_locked(
+                sock, None, protocol
+            )
+            if protocol is not None:
+                _, wire_proto_cls, _, _ = _import_capsule_v2_symbols()
+                norm_proto = _normalize_wire_enum(protocol, wire_proto_cls, "TCP")
+            else:
+                norm_proto = conn_proto
+            target_proto_key = _protocol_key(norm_proto)
+
+            for idx, frame in enumerate(self._replay_frames):
+                if idx in self._replay_consumed:
+                    continue
+                if _is_inbound_direction(getattr(frame, "direction", None)):
+                    continue
+                if int(getattr(frame, "conn_id", -1)) != conn_id:
+                    continue
+                if (
+                    protocol is None
+                    or _protocol_key(getattr(frame, "protocol", None))
+                    == target_proto_key
+                ):
+                    self._replay_consumed.add(idx)
+                    break
+
+            self._replay_sent.append((conn_id, norm_proto, payload))
+            return len(payload)
+
+    def replay_recv(
+        self,
+        sock: Any,
+        bufsize: int,
+        flags: int = 0,
+        protocol: Any = None,
+    ) -> bytes:
+        """Read bytes from pinned virtual replay inbound frames without OS I/O."""
+        peek = bool(flags & getattr(socket, "MSG_PEEK", 0))
+        with self._lock:
+            conn_id, _, conn_proto = self._pin_virtual_socket_locked(
+                sock, None, protocol
+            )
+            if bufsize <= 0:
+                return b""
+            sock_key = id(sock)
+            buf = self._recv_buffers.setdefault(sock_key, bytearray())
+            if protocol is not None:
+                _, wire_proto_cls, _, _ = _import_capsule_v2_symbols()
+                norm_proto = _normalize_wire_enum(protocol, wire_proto_cls, "TCP")
+                target_proto_key = _protocol_key(norm_proto)
+            else:
+                target_proto_key = _protocol_key(conn_proto)
+
+            if not buf:
+                matched_idx: int | None = None
+                for idx, frame in enumerate(self._replay_frames):
+                    if idx in self._replay_consumed:
+                        continue
+                    if not _is_inbound_direction(getattr(frame, "direction", None)):
+                        continue
+                    if int(getattr(frame, "conn_id", -1)) != conn_id:
+                        continue
+                    if _protocol_key(getattr(frame, "protocol", None)) == target_proto_key:
+                        matched_idx = idx
+                        break
+                if matched_idx is None and protocol is None:
+                    for idx, frame in enumerate(self._replay_frames):
+                        if idx in self._replay_consumed:
+                            continue
+                        if not _is_inbound_direction(getattr(frame, "direction", None)):
+                            continue
+                        if int(getattr(frame, "conn_id", -1)) == conn_id:
+                            matched_idx = idx
+                            break
+                if matched_idx is not None:
+                    self._replay_consumed.add(matched_idx)
+                    frame_bytes = bytes(
+                        getattr(self._replay_frames[matched_idx], "payload_bytes", b"")
+                    )
+                    if frame_bytes:
+                        buf.extend(frame_bytes)
+
+            if not buf:
+                return b""
+
+            chunk = bytes(buf[:bufsize])
+            if not peek:
+                del buf[:bufsize]
+            return chunk
+
+    def close_virtual_socket(self, sock: Any) -> None:
+        """Clean up virtual replay socket state and mark the socket closed."""
+        sock_key = id(sock)
+        with self._lock:
+            self._virtual_conns.pop(sock_key, None)
+            self._recv_buffers.pop(sock_key, None)
+            self._conn_id_by_sock.pop(sock_key, None)
+            if sock_key not in self._closed_socks:
+                self._closed_socks.add(sock_key)
+                try:
+                    _orig.orig_weakref_finalize(sock, self._closed_socks.discard, sock_key)
+                except TypeError:
+                    pass
 
     def next_replay_payload(
         self, conn_id: int, protocol: Any = None
@@ -1847,6 +2225,14 @@ class WireFrameNetController:
             self._seq_by_conn.clear()
             self._replay_frames.clear()
             self._replay_consumed.clear()
+            self._replay_loaded = False
+            self._conn_id_by_sock.clear()
+            self._next_conn_ordinal = 1
+            self._virtual_conns.clear()
+            self._pinned_conn_ids.clear()
+            self._recv_buffers.clear()
+            self._replay_sent.clear()
+            self._closed_socks.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -1879,8 +2265,11 @@ def set_sota_config(cfg: SotaRuntimeConfig | None) -> SotaRuntimeConfig:
         _SOTA_CONFIG = new_cfg
         _SOTA_ENABLED = bool(new_cfg.any_enabled)
         wire = _ACTIVE_WIRE
-    if new_cfg.net_replay and new_cfg.net_replay_frames is not None:
-        wire.load_replay_frames(new_cfg.net_replay_frames)
+    if new_cfg.net_replay:
+        if new_cfg.net_replay_frames is not None:
+            wire.load_replay_frames(load_net_replay_frames(new_cfg.net_replay_frames))
+        elif new_cfg.net_replay_path is not None:
+            wire.load_replay_frames(load_net_replay_frames(new_cfg.net_replay_path))
     return new_cfg
 
 

@@ -3,15 +3,17 @@ pub mod worker;
 
 use anyhow::Result;
 use clap::Args;
-use project::{classify_target_kind, discover_project, PreemptOn, RunnerMode};
+use project::{
+    classify_target_kind, discover_project, discover_project_in, PreemptOn, RunnerMode,
+};
 use rewind_cli_common::cli::{CheckArgs, CliStrategy};
-use rewind_cli_common::commands::{CliBackend, ResolvedRunContext};
+use rewind_cli_common::commands::{CliBackend, ExistingRunContext, ResolvedRunContext};
 use rewind_core::hash::hash_python_inputs_with_config;
 use rewind_core::runner::WorkerAdapter;
 use rewind_core::schema::{
     RunRecord, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use worker::PythonWorker;
 
 #[derive(Clone, Debug, Args)]
@@ -125,6 +127,41 @@ fn resolve_preempt_on(cli: PreemptOn, pyproject_preempt_on: Option<&str>) -> Str
     }
 }
 
+pub fn extract_recorded_project_root(command: &[String]) -> Option<PathBuf> {
+    let mut iter = command.iter();
+    while let Some(arg) = iter.next() {
+        let raw = if arg == "--project-root" {
+            iter.next().map(String::as_str)
+        } else {
+            arg.strip_prefix("--project-root=")
+        };
+        if let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(val);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_recorded_python(command: &[String], project_root: Option<&Path>) -> Option<PathBuf> {
+    let cmd0 = command.first().map(|s| s.trim()).filter(|s| !s.is_empty())?;
+    let p = PathBuf::from(cmd0);
+    if p.is_file() {
+        return Some(p);
+    }
+    if p.is_relative() {
+        if let Some(root) = project_root {
+            let joined = root.join(&p);
+            if joined.is_file() {
+                return Some(joined);
+            }
+        }
+    }
+    None
+}
+
 pub struct PythonBackend {
     pub extra: PythonCliExtra,
 }
@@ -217,17 +254,39 @@ impl CliBackend for PythonBackend {
         &self,
         record: &RunRecord,
     ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
-        let proj = discover_project(
-            self.extra.python.as_deref(),
-            self.extra.venv.as_deref(),
-            Some(&record.target),
-        )?;
+        let ctx = self.resolve_for_existing_detailed(record)?;
+        Ok((ctx.adapter, ctx.target_kind, ctx.preempt_on))
+    }
+
+    fn resolve_for_existing_detailed(&self, record: &RunRecord) -> Result<ExistingRunContext> {
+        let recorded_project_root = extract_recorded_project_root(&record.command);
+        let recorded_python = if self.extra.python.is_none() && self.extra.venv.is_none() {
+            extract_recorded_python(&record.command, recorded_project_root.as_deref())
+        } else {
+            None
+        };
+        let effective_python = self.extra.python.as_deref().or(recorded_python.as_deref());
+        let proj = match recorded_project_root.as_deref() {
+            Some(root) => discover_project_in(
+                root,
+                effective_python,
+                self.extra.venv.as_deref(),
+                Some(&record.target),
+            )?,
+            None => discover_project(
+                effective_python,
+                self.extra.venv.as_deref(),
+                Some(&record.target),
+            )?,
+        };
+        let project_root = recorded_project_root.unwrap_or(proj.project_root);
+
         let target_kind = if self.extra.runner == RunnerMode::Auto {
             record.target_kind().map(|s| s.to_string()).unwrap_or_else(|| {
                 classify_target_kind(
                     self.extra.runner,
                     &proj.tool_config,
-                    &proj.project_root,
+                    &project_root,
                     &record.target,
                 )
             })
@@ -235,7 +294,7 @@ impl CliBackend for PythonBackend {
             classify_target_kind(
                 self.extra.runner,
                 &proj.tool_config,
-                &proj.project_root,
+                &project_root,
                 &record.target,
             )
         };
@@ -253,26 +312,11 @@ impl CliBackend for PythonBackend {
             )
         };
 
-        let python_exe = if self.extra.python.is_none() && self.extra.venv.is_none() {
-            if let Some(cmd_py) = record.command.first() {
-                let p = PathBuf::from(cmd_py);
-                if p.is_file() {
-                    p
-                } else {
-                    proj.python_exe
-                }
-            } else {
-                proj.python_exe
-            }
-        } else {
-            proj.python_exe
-        };
-
         let runtime_opts = PythonRuntimeOptions::from_env();
         let adapter = PythonWorker {
-            python_exe,
+            python_exe: proj.python_exe,
             venv_dir: proj.venv_dir,
-            project_root: proj.project_root,
+            project_root,
             has_rewindpy: proj.has_rewindpy,
             pythonpath_entries: proj.pythonpath_entries,
             use_stacklets: runtime_opts.use_stacklets,
@@ -280,7 +324,13 @@ impl CliBackend for PythonBackend {
             surgical: runtime_opts.surgical,
         };
 
-        Ok((Box::new(adapter), target_kind, preempt_on))
+        Ok(ExistingRunContext {
+            adapter: Box::new(adapter),
+            target_kind,
+            preempt_on,
+            inputs_hash: None,
+            runtime_version: Some(proj.python_version),
+        })
     }
 }
 
@@ -479,5 +529,206 @@ mod tests {
         let default_opts = PythonRuntimeOptions::for_check_args(&parsed.check);
         assert!(!default_opts.surgical);
         assert!(default_opts.target_bci_set.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_for_existing_recovers_recorded_venv_python_and_project_root() {
+        use rewind_core::runner::{RunMode, RunRequest};
+        use rewind_core::schema::{
+            PerturbationConfig, RunStatus, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+            DEFAULT_VIRTUAL_CPUS, DEFAULT_WALL_TIMEOUT_MS,
+        };
+        use rewind_core::snapshot::SnapshotRunConfig;
+        use std::os::unix::fs::PermissionsExt;
+
+        let proj_dir = std::env::temp_dir().join(format!(
+            "rewindpy_existing_venv_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&proj_dir);
+        let venv_dir = proj_dir.join(".venv-live");
+        let venv_bin = venv_dir.join("bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        std::fs::create_dir_all(proj_dir.join("tests")).unwrap();
+        std::fs::write(proj_dir.join("tests/test_a.py"), "def test_x(): pass\n").unwrap();
+        std::fs::write(venv_dir.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+
+        let fake_venv_py = venv_bin.join("python");
+        std::fs::write(&fake_venv_py, "#!/bin/sh\necho '3.13.18'\necho '1'\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_venv_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_venv_py, perms).unwrap();
+
+        let other_py = proj_dir.join("other_python");
+        std::fs::write(&other_py, "#!/bin/sh\necho '3.12.9'\necho '0'\n").unwrap();
+        let mut other_perms = std::fs::metadata(&other_py).unwrap().permissions();
+        other_perms.set_mode(0o755);
+        std::fs::set_permissions(&other_py, other_perms).unwrap();
+
+        let make_record = |command: Vec<String>| RunRecord {
+            format_version: 1,
+            run_id: "rec-venv-001".to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.13.18".to_string(),
+            target: "tests/test_a.py::test_x".to_string(),
+            command,
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 1,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: "sha256:11".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        };
+
+        let make_req = || RunRequest {
+            runtime: RuntimeKind::Python,
+            target: "tests/test_a.py::test_x".to_string(),
+            mode: RunMode::Replay {
+                parent_run_id: "rec-venv-001".to_string(),
+                parent_dir: proj_dir.clone(),
+            },
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:00".to_string(),
+            runtime_version: "3.13.18".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "pytest".to_string(),
+            preempt_on: "shared-op".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: false,
+            wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: SnapshotRunConfig::default(),
+            no_warm_pool: false,
+        };
+
+        // 1. Absolute recorded venv python + two-arg `--project-root <dir>`
+        let record_abs = make_record(vec![
+            fake_venv_py.to_string_lossy().into_owned(),
+            "-m".to_string(),
+            "rewindpy.fork_server".to_string(),
+            "--project-root".to_string(),
+            proj_dir.to_string_lossy().into_owned(),
+        ]);
+        let backend_default = PythonBackend {
+            extra: PythonCliExtra::default(),
+        };
+        let ctx_abs = backend_default
+            .resolve_for_existing_detailed(&record_abs)
+            .unwrap();
+        let req = make_req();
+        let cmd_abs = ctx_abs
+            .adapter
+            .build_command(&req, &proj_dir, &proj_dir.join(".worker_config.json"))
+            .unwrap();
+        assert_eq!(cmd_abs.program, fake_venv_py.to_string_lossy());
+        assert!(cmd_abs
+            .env
+            .iter()
+            .any(|(k, v)| k == "VIRTUAL_ENV" && v.as_str() == venv_dir.to_string_lossy().as_ref()));
+        assert_eq!(cmd_abs.cwd.as_deref(), Some(proj_dir.as_path()));
+        assert_eq!(ctx_abs.runtime_version.as_deref(), Some("3.13.18"));
+
+        // 2. Relative recorded venv python resolved via `--project-root=<dir>`
+        let record_rel = make_record(vec![
+            ".venv-live/bin/python".to_string(),
+            "-m".to_string(),
+            "rewindpy.fork_server".to_string(),
+            format!("--project-root={}", proj_dir.display()),
+        ]);
+        let ctx_rel = backend_default
+            .resolve_for_existing_detailed(&record_rel)
+            .unwrap();
+        let cmd_rel = ctx_rel
+            .adapter
+            .build_command(&req, &proj_dir, &proj_dir.join(".worker_config.json"))
+            .unwrap();
+        assert_eq!(cmd_rel.program, fake_venv_py.to_string_lossy());
+        assert!(cmd_rel
+            .env
+            .iter()
+            .any(|(k, v)| k == "VIRTUAL_ENV" && v.as_str() == venv_dir.to_string_lossy().as_ref()));
+        assert_eq!(cmd_rel.cwd.as_deref(), Some(proj_dir.as_path()));
+        assert_eq!(ctx_rel.runtime_version.as_deref(), Some("3.13.18"));
+
+        // 3. Explicit CLI `--python` overrides `record.command[0]`
+        let backend_override = PythonBackend {
+            extra: PythonCliExtra {
+                python: Some(other_py.clone()),
+                ..PythonCliExtra::default()
+            },
+        };
+        let ctx_override = backend_override
+            .resolve_for_existing_detailed(&record_abs)
+            .unwrap();
+        let cmd_override = ctx_override
+            .adapter
+            .build_command(&req, &proj_dir, &proj_dir.join(".worker_config.json"))
+            .unwrap();
+        assert_eq!(cmd_override.program, other_py.to_string_lossy());
+        assert_eq!(ctx_override.runtime_version.as_deref(), Some("3.12.9"));
+
+        let _ = std::fs::remove_dir_all(&proj_dir);
     }
 }

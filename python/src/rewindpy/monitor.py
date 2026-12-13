@@ -438,9 +438,9 @@ class RewindMonitor:
         self.scheduler = scheduler
         self.preempt_on = normalize_preempt_on(preempt_on)
         self.granularity = str(granularity or "full").strip().lower()
-        self.project_root = os.path.abspath(os.fspath(project_root)) if project_root else None
-        self.include_paths = tuple(os.path.abspath(os.fspath(p)) for p in (include_paths or ()))
-        self._real_include_paths = tuple(os.path.realpath(p) for p in self.include_paths)
+        self.project_root = _orig.safe_abspath(os.fspath(project_root)) if project_root else None
+        self.include_paths = tuple(_orig.safe_abspath(os.fspath(p)) for p in (include_paths or ()))
+        self._real_include_paths = tuple(_orig.safe_realpath(p) for p in self.include_paths)
         self._force_settrace = bool(force_settrace)
         self._use_settrace = False
         self._tool_id: int | None = None
@@ -575,37 +575,38 @@ class RewindMonitor:
         if not filename or filename.startswith("<"):
             return True
 
-        abs_path = os.path.abspath(filename)
+        with _orig.suspend_blockbuster():
+            abs_path = _orig.safe_abspath(filename)
 
-        # Always ignore rewindpy itself
-        if abs_path == _REWINDPY_DIR or abs_path.startswith(_REWINDPY_DIR + os.sep):
-            return True
-
-        # Ignore stdlib
-        for sdir in _STDLIB_DIRS:
-            if abs_path == sdir or abs_path.startswith(sdir + os.sep):
-                # Unless explicitly under site-packages? No, site-packages is also ignored
+            # Always ignore rewindpy itself
+            if abs_path == _REWINDPY_DIR or abs_path.startswith(_REWINDPY_DIR + os.sep):
                 return True
 
-        # Ignore virtualenvs, site-packages, pytest, pluggy
-        parts = abs_path.split(os.sep)
-        for marker in (".venv", "venv", "site-packages", "dist-packages", "_pytest", "pytest", "pluggy"):
-            if marker in parts:
+            # Ignore stdlib
+            for sdir in _STDLIB_DIRS:
+                if abs_path == sdir or abs_path.startswith(sdir + os.sep):
+                    # Unless explicitly under site-packages? No, site-packages is also ignored
+                    return True
+
+            # Ignore virtualenvs, site-packages, pytest, pluggy
+            parts = abs_path.split(os.sep)
+            for marker in (".venv", "venv", "site-packages", "dist-packages", "_pytest", "pytest", "pluggy"):
+                if marker in parts:
+                    return True
+
+            # If include_paths specified, require file to live under one of them
+            # (check both abspath and realpath so symlinked runfiles trees like Bazel work seamlessly).
+            if self.include_paths:
+                for inc in self.include_paths:
+                    if abs_path == inc or abs_path.startswith(inc + os.sep):
+                        return False
+                real_path = _orig.safe_realpath(abs_path)
+                for real_inc in self._real_include_paths:
+                    if real_path == real_inc or real_path.startswith(real_inc + os.sep):
+                        return False
                 return True
 
-        # If include_paths specified, require file to live under one of them
-        # (check both abspath and realpath so symlinked runfiles trees like Bazel work seamlessly).
-        if self.include_paths:
-            for inc in self.include_paths:
-                if abs_path == inc or abs_path.startswith(inc + os.sep):
-                    return False
-            real_path = os.path.realpath(abs_path)
-            for real_inc in self._real_include_paths:
-                if real_path == real_inc or real_path.startswith(real_inc + os.sep):
-                    return False
-            return True
-
-        return False
+            return False
 
     def _format_loc(self, filename: str, lineno: int) -> str:
         key = (filename, lineno)
@@ -1246,7 +1247,12 @@ class RewindMonitor:
     def _can_skip_race_check(self) -> bool:
         if getattr(self.scheduler, "_in_turbo_prefix", False):
             return True
-        if self.scheduler._next_tid <= 1 and getattr(self.scheduler, "_active_asyncio_tasks", 0) <= 1:
+        if (
+            getattr(self.scheduler, "_active_asyncio_tasks", 0) > 1
+            or getattr(self.scheduler, "_saw_multiple_asyncio_tasks", False)
+        ):
+            return False
+        if self.scheduler._next_tid <= 1:
             return True
         return not self._has_peers() and not getattr(
             self.scheduler, "_has_unjoined_finished_threads", True
@@ -1800,7 +1806,14 @@ class RewindMonitor:
             self._has_peers()
             or self.scheduler.gc_chaos
             or self.preempt_on == "instruction"
-            or (self._race_monitoring_active() and self.scheduler._next_tid > 1)
+            or (
+                self._race_monitoring_active()
+                and (
+                    self.scheduler._next_tid > 1
+                    or getattr(self.scheduler, "_active_asyncio_tasks", 0) > 1
+                    or getattr(self.scheduler, "_saw_multiple_asyncio_tasks", False)
+                )
+            )
         )
 
     def _eligible(self, code: Any) -> bool:
@@ -1845,7 +1858,13 @@ class RewindMonitor:
     def on_concurrency_epoch_changed(self, concurrent: bool) -> None:
         previous = self._concurrent_epoch
         self._concurrent_epoch = bool(
-            concurrent or self.scheduler.gc_chaos or self.preempt_on == "instruction"
+            concurrent
+            or self.scheduler.gc_chaos
+            or self.preempt_on == "instruction"
+            or (
+                self._race_monitoring_active()
+                and getattr(self.scheduler, "_saw_multiple_asyncio_tasks", False)
+            )
         )
         if self._tool_id is None or self._use_settrace or previous == self._concurrent_epoch:
             return

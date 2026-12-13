@@ -636,6 +636,7 @@ fn dependency_matches_task(coord: &str, fp: &RawTaskFingerprint) -> bool {
 
 fn derive_execution_order(
     failure_report: Option<&RawFailureReport>,
+    capsule_executed_tasks: &[String],
     task_io: Option<&RawTaskIoManifest>,
     curr_fp: Option<&RawFingerprintsDoc>,
     cache_explain: Option<&RawCacheExplainDoc>,
@@ -648,6 +649,13 @@ fn derive_execution_order(
     if let Some(fr) = failure_report {
         for entry in &fr.executed_tasks {
             let p = entry.as_path().trim();
+            if !p.is_empty() && seen.insert(p.to_string()) {
+                order.push(p.to_string());
+            }
+        }
+    } else if !capsule_executed_tasks.is_empty() {
+        for entry in capsule_executed_tasks {
+            let p = entry.trim();
             if !p.is_empty() && seen.insert(p.to_string()) {
                 order.push(p.to_string());
             }
@@ -1430,6 +1438,11 @@ pub fn analyze_why_failed_with_options(
     .ok();
     let report_stale = diagnosed.as_ref().is_some_and(|d| d.report_stale);
     let failure_report = failure_report.filter(|_| !report_stale);
+    let capsule_report = if failure_report.is_none() && !report_stale {
+        crate::gradle::load_latest_capsule_for_project(&canonical_dir)
+    } else {
+        None
+    };
 
     // Collect failed tasks and failure texts.
     let mut failed_tasks: Vec<String> = Vec::new();
@@ -1499,6 +1512,188 @@ pub fn analyze_why_failed_with_options(
                 failure_texts.push((tp.clone(), msg));
             }
             if let Some(st) = test.stack_trace.as_ref().map(RawStackTrace::as_string) {
+                if !st.trim().is_empty() {
+                    failure_texts.push((tp, st));
+                }
+            }
+        }
+    } else if let Some((ref cap_path, ref cap)) = capsule_report {
+        let label = cap_path
+            .strip_prefix(&canonical_dir)
+            .ok()
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "capsule-v1.json".to_string());
+        reports_read.push(label);
+
+        let record_capsule_texts =
+            |src: &str,
+             summary: Option<&str>,
+             exception_chain: &[crate::capsule::CapsuleExceptionEntry],
+             failure_texts: &mut Vec<(String, String)>,
+             cause_texts: &mut Vec<(String, String)>| {
+                let (ftype, wrapper, root, chain) =
+                    crate::gradle::capsule_exception_chain_messages(summary, exception_chain);
+                if let Some(ref ft) = ftype {
+                    failure_texts.push((src.to_string(), ft.clone()));
+                }
+                if let Some(msg) = root.as_ref().or(wrapper.as_ref()) {
+                    failure_texts.push((src.to_string(), msg.clone()));
+                }
+                for c in &chain {
+                    cause_texts.push((src.to_string(), c.clone()));
+                }
+                for entry in exception_chain {
+                    if let (Some(ty), Some(m)) = (
+                        entry
+                            .r#type
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                        entry
+                            .message
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                    ) {
+                        cause_texts.push((src.to_string(), format!("{ty}: {m}")));
+                    }
+                }
+                (root, chain)
+            };
+
+        for f in &cap.failures {
+            let tp = f.task_path.trim().to_string();
+            if tp.is_empty() {
+                let (root, chain) = record_capsule_texts(
+                    ":build",
+                    f.summary.as_deref(),
+                    &f.exception_chain,
+                    &mut failure_texts,
+                    &mut cause_texts,
+                );
+                if (!chain.is_empty() || root.is_some())
+                    && !failure_causes.iter().any(|c| c.task_path.is_none())
+                {
+                    let kind = crate::gradle::failure::classify_cause_chain(
+                        None,
+                        &chain,
+                        root.as_deref(),
+                        false,
+                    );
+                    failure_causes.push(FailureCause {
+                        task_path: None,
+                        root_cause: root,
+                        kind,
+                        where_location: None,
+                        compiler_errors: Vec::new(),
+                    });
+                }
+                continue;
+            }
+
+            if failed_set.insert(tp.clone()) {
+                failed_tasks.push(tp.clone());
+            }
+            let (root, chain) = record_capsule_texts(
+                &tp,
+                f.summary.as_deref(),
+                &f.exception_chain,
+                &mut failure_texts,
+                &mut cause_texts,
+            );
+            let is_test_entry = f
+                .class_name
+                .as_deref()
+                .is_some_and(|c| !c.trim().is_empty())
+                && f.method_name
+                    .as_deref()
+                    .is_some_and(|m| !m.trim().is_empty());
+            if !is_test_entry
+                && !chain.is_empty()
+                && !failure_causes
+                    .iter()
+                    .any(|c| c.task_path.as_deref() == Some(tp.as_str()))
+            {
+                let kind = crate::gradle::failure::classify_cause_chain(
+                    Some(&tp),
+                    &chain,
+                    root.as_deref(),
+                    false,
+                );
+                failure_causes.push(FailureCause {
+                    task_path: Some(tp),
+                    root_cause: root,
+                    kind,
+                    where_location: None,
+                    compiler_errors: Vec::new(),
+                });
+            }
+        }
+
+        for t in cap
+            .tasks
+            .iter()
+            .filter(|t| t.outcome.eq_ignore_ascii_case("FAILED"))
+        {
+            let tp = t.task_path.trim().to_string();
+            if tp.is_empty() {
+                continue;
+            }
+            if failed_set.insert(tp.clone()) {
+                failed_tasks.push(tp.clone());
+            }
+            let (root, chain) = record_capsule_texts(
+                &tp,
+                t.failure_summary.as_deref(),
+                &t.exception_chain,
+                &mut failure_texts,
+                &mut cause_texts,
+            );
+            if !chain.is_empty()
+                && !failure_causes
+                    .iter()
+                    .any(|c| c.task_path.as_deref() == Some(tp.as_str()))
+            {
+                let kind = crate::gradle::failure::classify_cause_chain(
+                    Some(&tp),
+                    &chain,
+                    root.as_deref(),
+                    false,
+                );
+                failure_causes.push(FailureCause {
+                    task_path: Some(tp),
+                    root_cause: root,
+                    kind,
+                    where_location: None,
+                    compiler_errors: Vec::new(),
+                });
+            }
+        }
+
+        for tr in cap
+            .test_runs
+            .iter()
+            .filter(|tr| tr.outcome.eq_ignore_ascii_case("FAILED"))
+        {
+            let tp = non_empty(Some(tr.task_path.as_str())).unwrap_or_else(|| ":test".to_string());
+            let cls = tr.class_name.as_deref().unwrap_or("");
+            let src = format!("{tp} ({cls}#{})", tr.method_name);
+            let (ftype, _wrapper, root, chain) = crate::gradle::capsule_exception_chain_messages(
+                tr.failure_message.as_deref(),
+                &tr.exception_chain,
+            );
+            if let Some(ft) = ftype {
+                failure_texts.push((src, ft));
+            }
+            if let Some(msg) = non_empty(tr.failure_message.as_deref()).or(root) {
+                failure_texts.push((tp.clone(), msg));
+            }
+            for c in chain {
+                cause_texts.push((tp.clone(), c));
+            }
+            if !tr.failure_stack.is_empty() {
+                let st = tr.failure_stack.join("\n");
                 if !st.trim().is_empty() {
                     failure_texts.push((tp, st));
                 }
@@ -1606,12 +1801,27 @@ pub fn analyze_why_failed_with_options(
     }
     let mut signatures = classify_failure_signatures(&sig_slices, &canonical_dir);
 
-    // Failure evidence: a failed task, a failed test, a failure report that says failed, or a
+    // Failure evidence: a failed task, a failed test, a failure report/capsule that says failed, or a
     // classified failure signature. Static bytecode lint is never failure evidence.
     let log_says_failed = log_analysis.as_ref().is_some_and(|la| la.build_failed);
+    let capsule_says_failed = capsule_report.as_ref().is_some_and(|(_, cap)| {
+        cap.build_outcome
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case("FAILED"))
+            || !cap.failures.is_empty()
+            || cap
+                .tasks
+                .iter()
+                .any(|t| t.outcome.eq_ignore_ascii_case("FAILED"))
+            || cap
+                .test_runs
+                .iter()
+                .any(|t| t.outcome.eq_ignore_ascii_case("FAILED"))
+    });
     let has_failures = !failed_tasks.is_empty()
         || !failure_causes.is_empty()
         || log_says_failed
+        || capsule_says_failed
         || failure_report
             .as_ref()
             .is_some_and(|f| !f.failed_tests.is_empty())
@@ -1720,8 +1930,21 @@ pub fn analyze_why_failed_with_options(
     }
 
     // Build causal chain across executed tasks in topological/execution order.
+    let capsule_executed_tasks: Vec<String> = capsule_report
+        .as_ref()
+        .map(|(_, cap)| {
+            let mut tasks: Vec<&crate::capsule::CapsuleTaskRecord> = cap.tasks.iter().collect();
+            tasks.sort_by_key(|t| t.order);
+            tasks
+                .into_iter()
+                .map(|t| t.task_path.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let execution_order = derive_execution_order(
         failure_report.as_ref(),
+        &capsule_executed_tasks,
         task_io.as_ref(),
         curr_fp.as_ref(),
         cache_explain.as_ref(),
@@ -2000,7 +2223,7 @@ pub fn analyze_why_failed_with_options(
         !f.failed_tasks.is_empty()
             || !f.failed_tests.is_empty()
             || f.status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("failed"))
-    });
+    }) || capsule_says_failed;
     let summary = if log_says_failed && !report_says_failed {
         format!(
             "{summary}. Evidence: {}; the console log shows the build failed (the log wins)",
@@ -2008,6 +2231,8 @@ pub fn analyze_why_failed_with_options(
                 "failure-report.json is stale (written by a previous build; its failed tasks are absent from this log) and was ignored"
             } else if failure_report.is_some() {
                 "failure-report.json records no failure"
+            } else if capsule_report.is_some() {
+                "capsule-v1.json records no failure"
             } else {
                 "no failure-report.json (configuration-time failures leave none)"
             }
@@ -3210,5 +3435,151 @@ mod tests {
             .all(|s| s.id != "bytecode_crash_slice"
                 && !s.id.starts_with("static_bytecode_")
                 && !s.id.starts_with("gradle_static_")));
+    }
+
+    fn sample_missing_file_capsule_json() -> Value {
+        json!({
+            "schemaVersion": "rewind-capsule/v1",
+            "createdAt": "2026-12-13T18:00:00Z",
+            "profileTier": "tier0",
+            "requestedTasks": [":verifyBuildInfo"],
+            "buildOutcome": "FAILED",
+            "host": {
+                "os": "Mac OS X",
+                "jvmVersion": "17.0.10"
+            },
+            "tasks": [
+                {
+                    "order": 0,
+                    "taskPath": ":genBuildInfo",
+                    "startMs": 10,
+                    "durationMs": 20,
+                    "outcome": "EXECUTED"
+                },
+                {
+                    "order": 1,
+                    "taskPath": ":verifyBuildInfo",
+                    "startMs": 30,
+                    "durationMs": 5,
+                    "outcome": "FAILED",
+                    "failureSummary": "Execution failed for task ':verifyBuildInfo'.",
+                    "exceptionChain": [
+                        {
+                            "type": "org.gradle.api.tasks.TaskExecutionException",
+                            "message": "Execution failed for task ':verifyBuildInfo'."
+                        },
+                        {
+                            "type": "java.io.FileNotFoundException",
+                            "message": "build/generated/build-info.txt (No such file or directory)"
+                        }
+                    ]
+                }
+            ],
+            "failures": [
+                {
+                    "kind": "task",
+                    "taskPath": ":verifyBuildInfo",
+                    "summary": "Execution failed for task ':verifyBuildInfo'.",
+                    "exceptionChain": [
+                        {
+                            "type": "org.gradle.api.tasks.TaskExecutionException",
+                            "message": "Execution failed for task ':verifyBuildInfo'."
+                        },
+                        {
+                            "type": "java.io.FileNotFoundException",
+                            "message": "build/generated/build-info.txt (No such file or directory)"
+                        }
+                    ]
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn why_failed_falls_back_to_capsule_v1_when_failure_report_absent() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let report_dir = proj.join("build/reports/rewind");
+        fs::create_dir_all(&report_dir).unwrap();
+
+        fs::write(
+            report_dir.join("capsule-v1.json"),
+            serde_json::to_string_pretty(&sample_missing_file_capsule_json()).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            report_dir.join("task-io-manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "tasks": [
+                    {
+                        "taskPath": ":genBuildInfo",
+                        "inputFiles": {},
+                        "outputFiles": {
+                            "build/generated/build-info.txt": "sha256:abc"
+                        }
+                    },
+                    {
+                        "taskPath": ":verifyBuildInfo",
+                        "inputFiles": {},
+                        "outputFiles": {}
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let full = analyze_full(proj, None).unwrap();
+        assert_eq!(full.report.status, "failed");
+        assert_eq!(full.report.failed_tasks, vec![":verifyBuildInfo"]);
+        assert!(
+            full.report
+                .reports_read
+                .iter()
+                .any(|r| r.contains("capsule-v1.json")),
+            "{:?}",
+            full.report.reports_read
+        );
+        assert_eq!(full.failure_causes.len(), 1);
+        assert_eq!(
+            full.failure_causes[0].task_path.as_deref(),
+            Some(":verifyBuildInfo")
+        );
+        assert_eq!(
+            full.failure_causes[0].root_cause.as_deref(),
+            Some("build/generated/build-info.txt (No such file or directory)")
+        );
+        assert_eq!(full.report.missing_producers.len(), 1);
+        let mp = &full.report.missing_producers[0];
+        assert_eq!(mp.consumer_task, ":verifyBuildInfo");
+        assert_eq!(mp.producer_task.as_deref(), Some(":genBuildInfo"));
+        assert!(mp.depends_on_fix.is_some());
+        assert!(mp.groovy_fix.is_some());
+        assert!(!full.report.upstream_causal_chain.is_empty());
+    }
+
+    #[test]
+    fn why_failed_falls_back_to_capsule_v1_in_dot_rewind_dir() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let dot_rewind = proj.join(".rewind");
+        fs::create_dir_all(&dot_rewind).unwrap();
+        fs::write(
+            dot_rewind.join("capsule-v1.json"),
+            serde_json::to_string_pretty(&sample_missing_file_capsule_json()).unwrap(),
+        )
+        .unwrap();
+
+        let report = analyze_why_failed(proj, None).unwrap();
+        assert_eq!(report.status, "failed");
+        assert_eq!(report.failed_tasks, vec![":verifyBuildInfo"]);
+        assert!(
+            report
+                .reports_read
+                .iter()
+                .any(|r| r.contains(".rewind/capsule-v1.json")),
+            "{:?}",
+            report.reports_read
+        );
     }
 }

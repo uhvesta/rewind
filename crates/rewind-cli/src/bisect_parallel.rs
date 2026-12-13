@@ -12,7 +12,10 @@ use rewind_core::bisect_parallel::{
     bisect_parallel_tests, BisectParallelConfig, BisectParallelReport, BisectParallelSingleOutcome,
 };
 use rewind_core::runner::{execute_single_run, RunMode, RunRequest};
-use rewind_core::schema::{RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS};
+use rewind_core::schema::{
+    classify_outcome, OutcomeClass, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+    DEFAULT_VIRTUAL_CPUS,
+};
 use rewind_core::store::{resolve_store_dir, RunStore};
 use rewindjvm_cli::{JvmBackend, JvmCliExtra};
 use rewindpy_cli::{PythonBackend, PythonCliExtra};
@@ -247,9 +250,11 @@ pub fn execute_bisect_parallel_with_backend(
             guard.push(rec.run_id.clone());
         }
 
+        let outcome_class = classify_outcome(&rec);
         Ok(BisectParallelSingleOutcome {
             test: t.to_string(),
-            passed: rec.status.is_pass(),
+            passed: outcome_class == OutcomeClass::TargetPass,
+            outcome_class: Some(outcome_class),
             run_id: Some(rec.run_id),
             failure_message: rec.failure.map(|f| f.message),
         })
@@ -258,8 +263,11 @@ pub fn execute_bisect_parallel_with_backend(
     let created = created_run_ids.into_inner().unwrap_or_default();
     let report = match report_res {
         Ok(report) => {
-            let retained: HashSet<&str> =
+            let mut retained: HashSet<&str> =
                 report.failing_run_ids.iter().map(|s| s.as_str()).collect();
+            if let Some(ref invalid_id) = report.invalid_run_id {
+                retained.insert(invalid_id.as_str());
+            }
             for run_id in &created {
                 if !retained.contains(run_id.as_str()) {
                     let _ = store.delete_run(run_id);
@@ -307,6 +315,11 @@ fn build_bisect_parallel_next_pointers(
             ));
         }
         next
+    } else if let Some(ref run_id) = report.invalid_run_id {
+        vec![
+            format!("rewind where {run_id}{sflag}"),
+            format!("rewind ls{sflag}"),
+        ]
     } else {
         vec![format!("rewind ls{sflag}")]
     }
@@ -359,6 +372,17 @@ fn write_bisect_parallel_output(
         keep = write_line_ignoring_broken_pipe(
             out,
             format_args!("failing runs: {}", r.failing_run_ids.join(" ")),
+        )?;
+    }
+    if keep && (r.invalid_outcome_class.is_some() || r.invalid_run_id.is_some()) {
+        let outcome = r
+            .invalid_outcome_class
+            .map(|c| c.as_str())
+            .unwrap_or("unknown");
+        let run_id = r.invalid_run_id.as_deref().unwrap_or("none");
+        keep = write_line_ignoring_broken_pipe(
+            out,
+            format_args!("invalid probe: outcome={outcome} run={run_id}"),
         )?;
     }
     if keep {
@@ -645,5 +669,46 @@ mod tests {
             assert!(!rec.status.is_pass());
             assert!(rec.target == "test_b" || rec.target == "test_e");
         }
+    }
+
+    #[test]
+    fn bisect_parallel_inconclusive_output_and_next_pointers_surface_invalid_probe() {
+        let report = BisectParallelReport {
+            status: "inconclusive".to_string(),
+            jobs: 2,
+            initial_tests: vec!["t0".to_string(), "t1".to_string()],
+            minimal_set: Vec::new(),
+            colliding_pair: None,
+            runs_executed: 2,
+            cache_hits: 0,
+            truncated_by_budget: false,
+            failing_run_ids: Vec::new(),
+            invalid_outcome_class: Some(OutcomeClass::TargetNotReached),
+            invalid_run_id: Some("run_invalid_par_7".to_string()),
+            failure_message: Some(
+                "inconclusive: probe returned invalid outcome 'target_not_reached' (run_id=run_invalid_par_7)"
+                    .to_string(),
+            ),
+            history: Vec::new(),
+        };
+        let next = build_bisect_parallel_next_pointers(&report, RuntimeKind::Python, false, None);
+        assert_eq!(
+            next,
+            vec![
+                "rewind where run_invalid_par_7".to_string(),
+                "rewind ls".to_string(),
+            ]
+        );
+
+        let exec = BisectParallelExecution {
+            report,
+            store_dir: PathBuf::from(".rewind-rt/runs"),
+        };
+        let mut buf = Vec::new();
+        write_bisect_parallel_output(&exec, RuntimeKind::Python, &next, false, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("status=inconclusive"));
+        assert!(text.contains("invalid probe: outcome=target_not_reached run=run_invalid_par_7"));
+        assert!(text.contains("next: rewind where run_invalid_par_7"));
     }
 }

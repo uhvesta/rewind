@@ -13,6 +13,7 @@ import concurrent.futures
 import concurrent.futures._base
 import concurrent.futures.thread
 import datetime as _datetime
+import glob as _glob
 import io as _io
 import multiprocessing.connection as _mp_connection
 import multiprocessing.pool as _mp_pool
@@ -21,6 +22,7 @@ import multiprocessing.queues as _mp_queues
 import multiprocessing.resource_tracker as _mp_resource_tracker
 import multiprocessing.util as _mp_util
 import os as _os
+import pathlib as _pathlib
 import queue as _queue
 import random as _random
 import secrets as _secrets
@@ -28,9 +30,11 @@ import select as _select
 import selectors as _selectors
 import socket as _socket
 import subprocess as _subprocess
+import sys as _sys
 import _thread as _raw_thread
 import concurrent.futures.process as _cf_process
 import ssl as _ssl
+from typing import Any
 
 try:
     import _queue as _c_queue
@@ -45,8 +49,47 @@ import time as _time
 import uuid as _uuid
 import weakref as _weakref
 
+# BlockBuster thread-local suspension helpers
+def _bb_suspend() -> tuple[Any, bool] | None:
+    mod = _sys.modules.get("blockbuster.blockbuster")
+    if mod is None:
+        return None
+    skip = getattr(mod, "_skip", None)
+    if skip is None:
+        return None
+    prev = bool(getattr(skip, "value", False))
+    skip.value = True
+    return (skip, prev)
+
+
+def _bb_restore(token: tuple[Any, bool] | None) -> None:
+    if token is not None:
+        token[0].value = token[1]
+
+
+class _SuspendBlockBuster:
+    __slots__ = ("_token",)
+
+    def __init__(self) -> None:
+        self._token: tuple[Any, bool] | None = None
+
+    def __enter__(self) -> None:
+        self._token = _bb_suspend()
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        _bb_restore(self._token)
+        self._token = None
+
+
+def suspend_blockbuster() -> _SuspendBlockBuster:
+    return _SuspendBlockBuster()
+
+
 # Original threading primitives
 orig_Thread = _threading.Thread
+orig_Thread_start = _threading.Thread.start
+orig_Thread_join = _threading.Thread.join
+orig_Thread_is_alive = _threading.Thread.is_alive
 orig_Timer = _threading.Timer
 orig_raw_RLock = getattr(_raw_thread, "RLock", None)
 orig_c_SimpleQueue = getattr(_c_queue, "SimpleQueue", None)
@@ -73,6 +116,24 @@ orig_active_count = _threading.active_count
 orig_local = _threading.local
 
 
+class RawCondition(orig_Condition):  # type: ignore[misc]
+    """Condition wrapper that suspends BlockBuster while acquiring or waiting."""
+
+    def __enter__(self) -> Any:
+        token = _bb_suspend()
+        try:
+            return self._lock.__enter__()
+        finally:
+            _bb_restore(token)
+
+    def wait(self, timeout: float | None = None) -> bool:
+        token = _bb_suspend()
+        try:
+            return super().wait(timeout)
+        finally:
+            _bb_restore(token)
+
+
 class RawEvent:
     """Unpatched OS-level Event using only _thread.allocate_lock and Condition(Lock())."""
 
@@ -80,36 +141,48 @@ class RawEvent:
 
     def __init__(self) -> None:
         self._lock = orig_Lock()
-        self._cond = orig_Condition(self._lock)
+        self._cond = RawCondition(self._lock)
         self._flag = False
 
     def is_set(self) -> bool:
         return self._flag
 
     def set(self) -> None:
-        with self._cond:
-            self._flag = True
-            self._cond.notify_all()
+        token = _bb_suspend()
+        try:
+            with self._cond:
+                self._flag = True
+                self._cond.notify_all()
+        finally:
+            _bb_restore(token)
 
     def clear(self) -> None:
-        with self._cond:
-            self._flag = False
+        token = _bb_suspend()
+        try:
+            with self._cond:
+                self._flag = False
+        finally:
+            _bb_restore(token)
 
     def wait(self, timeout: float | None = None) -> bool:
-        with self._cond:
-            if self._flag:
-                return True
-            if timeout is None:
+        token = _bb_suspend()
+        try:
+            with self._cond:
+                if self._flag:
+                    return True
+                if timeout is None:
+                    while not self._flag:
+                        self._cond.wait()
+                    return True
+                deadline = orig_monotonic() + timeout
                 while not self._flag:
-                    self._cond.wait()
-                return True
-            deadline = orig_monotonic() + timeout
-            while not self._flag:
-                rem = deadline - orig_monotonic()
-                if rem <= 0:
-                    return self._flag
-                self._cond.wait(rem)
-            return self._flag
+                    rem = deadline - orig_monotonic()
+                    if rem <= 0:
+                        return self._flag
+                    self._cond.wait(rem)
+                return self._flag
+        finally:
+            _bb_restore(token)
 
 
 orig_Event = RawEvent
@@ -216,14 +289,23 @@ orig_asyncio_tasks_sleep = _asyncio_tasks.sleep
 orig_asyncio_cancel_all_tasks = getattr(_asyncio_runners, "_cancel_all_tasks", None)
 orig_asyncio_wait_for = _asyncio.wait_for
 orig_asyncio_tasks_wait_for = _asyncio_tasks.wait_for
+orig_asyncio_all_tasks = _asyncio.all_tasks
+orig_asyncio_tasks_all_tasks = _asyncio_tasks.all_tasks
+orig_asyncio_Lock_acquire = _asyncio_locks.Lock.acquire
+orig_asyncio_Lock_release = _asyncio_locks.Lock.release
 orig_asyncio_Lock_wake_up_first = _asyncio_locks.Lock._wake_up_first
+orig_asyncio_Event_wait = _asyncio_locks.Event.wait
 orig_asyncio_Event_set = _asyncio_locks.Event.set
+orig_asyncio_Event_clear = _asyncio_locks.Event.clear
+orig_asyncio_Event_is_set = _asyncio_locks.Event.is_set
 orig_asyncio_Condition_notify = getattr(_asyncio_locks.Condition, "_notify", None) or getattr(
     _asyncio_locks.Condition, "notify", None
 )
 # The member that actually wakes waiters: private ``_notify`` on 3.13+, public ``notify`` on 3.10-3.12.
 orig_asyncio_Condition_notify_attr = "_notify" if hasattr(_asyncio_locks.Condition, "_notify") else "notify"
 orig_asyncio_Condition_wait = _asyncio_locks.Condition.wait
+orig_asyncio_Semaphore_acquire = _asyncio_locks.Semaphore.acquire
+orig_asyncio_Semaphore_release = _asyncio_locks.Semaphore.release
 orig_asyncio_Semaphore_wake_up_next = _asyncio_locks.Semaphore._wake_up_next
 orig_asyncio_Barrier_cls = getattr(_asyncio_locks, "Barrier", None)
 orig_asyncio_Barrier_release = (
@@ -251,6 +333,7 @@ orig_socket_close = _socket.socket.close
 orig_socket_detach = _socket.socket.detach
 orig_socket_bind = _socket.socket.bind
 orig_socket_connect = _socket.socket.connect
+orig_socket_connect_ex = _socket.socket.connect_ex
 orig_socket_accept = _socket.socket.accept
 orig_socket_recv = _socket.socket.recv
 orig_socket_recv_into = _socket.socket.recv_into
@@ -272,6 +355,80 @@ orig_cpu_count = _os.cpu_count
 orig_process_cpu_count = getattr(_os, "process_cpu_count", None)
 orig_listdir = _os.listdir
 orig_scandir = _os.scandir
+orig_glob_glob = _glob.glob
+orig_glob_iglob = _glob.iglob
+_glob_StringGlobber = getattr(_glob, "_StringGlobber", None)
+orig_glob_StringGlobber_scandir = (
+    getattr(_glob_StringGlobber, "scandir", None) if _glob_StringGlobber is not None else None
+)
+orig_Path_iterdir = _pathlib.Path.iterdir
+orig_Path_glob = _pathlib.Path.glob
+orig_Path_rglob = _pathlib.Path.rglob
+_pathlib_NormalAccessor = getattr(_pathlib, "_NormalAccessor", None)
+orig_Path_NormalAccessor_listdir = (
+    getattr(_pathlib_NormalAccessor, "listdir", None) if _pathlib_NormalAccessor is not None else None
+)
+orig_Path_NormalAccessor_scandir = (
+    getattr(_pathlib_NormalAccessor, "scandir", None) if _pathlib_NormalAccessor is not None else None
+)
+orig_os_getcwd = _os.getcwd
+orig_path_abspath = _os.path.abspath
+orig_path_relpath = _os.path.relpath
+orig_path_realpath = _os.path.realpath
+orig_path_normpath = _os.path.normpath
+orig_path_isabs = _os.path.isabs
+orig_path_join = _os.path.join
+orig_path_commonpath = _os.path.commonpath
+orig_path_expanduser = _os.path.expanduser
+
+
+def safe_abspath(path: str | _os.PathLike[str]) -> str:
+    p = _os.fspath(path)
+    if orig_path_isabs(p):
+        return orig_path_normpath(p)
+    token = _bb_suspend()
+    try:
+        return orig_path_normpath(orig_path_join(orig_os_getcwd(), p))
+    finally:
+        _bb_restore(token)
+
+
+def safe_relpath(path: str | _os.PathLike[str], start: str | _os.PathLike[str] | None = None) -> str:
+    abs_path = safe_abspath(path)
+    if start is None:
+        token = _bb_suspend()
+        try:
+            abs_start = orig_path_normpath(orig_os_getcwd())
+        finally:
+            _bb_restore(token)
+    else:
+        abs_start = safe_abspath(start)
+    if _os.name == "nt":
+        token = _bb_suspend()
+        try:
+            return orig_path_relpath(abs_path, abs_start)
+        finally:
+            _bb_restore(token)
+    if abs_path == abs_start:
+        return "."
+    sep = _os.sep
+    start_parts = [p for p in abs_start.split(sep) if p]
+    path_parts = [p for p in abs_path.split(sep) if p]
+    common = 0
+    limit = min(len(start_parts), len(path_parts))
+    while common < limit and start_parts[common] == path_parts[common]:
+        common += 1
+    rel_parts = [".."] * (len(start_parts) - common) + path_parts[common:]
+    return sep.join(rel_parts) if rel_parts else "."
+
+
+def safe_realpath(path: str | _os.PathLike[str]) -> str:
+    p = _os.fspath(path)
+    token = _bb_suspend()
+    try:
+        return orig_path_realpath(p)
+    finally:
+        _bb_restore(token)
 orig_builtins_open = _builtins.open
 orig_io_open = _io.open
 orig_os_open = _os.open

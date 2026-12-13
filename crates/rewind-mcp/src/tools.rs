@@ -167,6 +167,9 @@ fn common_prop(name: &str) -> Option<Value> {
         "agent_jar" => d("JVM: path to `rewind-agent-all.jar` (default: the embedded jar)."),
         "junit" => d("JVM: launch the target through the JUnit Platform / JUnitCore runner."),
         "jvm_args" => d("JVM: extra JVM option(s) for the target process."),
+        "include_packages" => d("JVM: package prefix(es) to include in Rewind bytecode instrumentation (--include-package)."),
+        "exclude_packages" => d("JVM: package prefix(es) to exclude from Rewind bytecode instrumentation (--exclude-package)."),
+        "target_bci_set" => d("Surgical breakpoints: JVM TargetBciSet path/JSON/spec, or Python file.py:line[@offset][,...] list (--target-bci-set)."),
         "jdk_vendor" => e("JVM: hermetic JDK vendor (cached via `rewind jdk-fetch`).", &["temurin", "zulu", "zulu-crac", "microsoft", "corretto", "openjdk"]),
         "jdk_version" => d("JVM: hermetic JDK major version (8, 11, 17, 19, 21, 25)."),
         "gradle_task" => d("JVM: Gradle test task (name or path, e.g. `:app:test`) used to resolve the test classpath."),
@@ -538,7 +541,7 @@ pub fn tool_definitions() -> Value {
             "type": "string",
             "enum": SUPPORTED_CHECK_STRATEGIES,
             "default": "pct",
-            "description": "Scheduling strategy (`pct`, `pct-sync`, `surgical` (requires `REWIND_TARGET_BCI_SET` in the server environment; use the CLI `--target-bci-set` otherwise), `wakeup`, `conflict`, `starve`, `exhaustive`, `guided`, `random`, or `all` for deterministic portfolio)."
+            "description": "Scheduling strategy (`pct`, `pct-sync`, `surgical` (pass `target_bci_set` or set `REWIND_TARGET_BCI_SET` in the server environment), `wakeup`, `conflict`, `starve`, `exhaustive`, `guided`, `random`, or `all` for deterministic portfolio)."
         },
         "depth": {
             "type": "integer",
@@ -595,6 +598,11 @@ pub fn tool_definitions() -> Value {
             "description": "Wall-clock watchdog timeout per worker run (e.g. `5000`, `10s`, `2m`)."
         },
         "gradle_task": {"type":"string"},
+        "gradle_args": strings_schema(),
+        "include_packages": strings_schema(),
+        "exclude_packages": strings_schema(),
+        "jvm_args": strings_schema(),
+        "target_bci_set": {"type":"string"},
         "preempt_on": {"type":"string"},
         "fault_spec": strings_schema(),
         "queue_delay_max_ms": {"type":"integer","minimum":0},
@@ -886,7 +894,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "rewind_gradle_diagnose",
-            "description": "Diagnose a failed or flaky Gradle build by reading `<project_dir>/build/reports/rewind/failure-report.json` (when `dev.rewind.diagnose` is applied) and scanning `<project_dir>/**/build/test-results/**/TEST-*.xml` (works on plain Gradle builds too).\nWhen to call: First when a Gradle build or test suite fails, before guessing which Rewind check to run.\nReturns: `status` (`failed` or `no_failures_found`), `kind`, Gradle/Java versions, `task_order_seed`, `rewind_seed`, `executed_tasks`, `failed_tasks` (each with the concrete `root_cause`, `root_cause_kind` and, with `log`, the `where` script location), deduplicated `failed_tests` (stack traces truncated to `max_stack_frames`), `log_failures`, and `next_actions`.\nWhat to do next: Run the synthesized `next_actions` — `rewind_check` (`runtime=\"jvm\"`, `seeds=50`) for failed tests to locate `decidingStep`; `rewind_why_failed` for a failed task (a missing file/class suggests an undeclared task dependency), followed by `rewind_gradle_check_build` (`seeds=10`) when the cause is unclassified or a missing file/class (a task-order flake is still plausible); `fix_compile_error` / `fix_build_script` point at the file and line to edit.",
+            "description": "Diagnose a failed or flaky Gradle build by reading `<project_dir>/build/reports/rewind/failure-report.json` (when `dev.rewind.diagnose` is applied), scanning `<project_dir>/**/build/test-results/**/TEST-*.xml` (works on plain Gradle builds too), and/or parsing a raw CI/Gradle console log directly via `log` / `log_path` even without `failure-report.json` or JUnit XML on disk.\nWhen to call: First when a Gradle build or test suite fails, before guessing which Rewind check to run.\nReturns: `status` (`failed` or `no_failures_found`), `kind`, Gradle/Java versions, `task_order_seed`, `rewind_seed`, `executed_tasks`, `failed_tasks` (each with the concrete `root_cause`, `root_cause_kind` and, with `log` / `log_path`, the `where` script location), deduplicated `failed_tests` (stack traces truncated to `max_stack_frames`), `log_failures`, and `next_actions`.\nWhat to do next: Run the synthesized `next_actions` — `rewind_check` (`runtime=\"jvm\"`, `seeds=50`) for failed tests to locate `decidingStep`; `rewind_why_failed` for a failed task (a missing file/class suggests an undeclared task dependency), followed by `rewind_gradle_check_build` (`seeds=10`) when the cause is unclassified or a missing file/class (a task-order flake is still plausible); `fix_compile_error` / `fix_build_script` point at the file and line to edit.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -907,6 +915,10 @@ pub fn tool_definitions() -> Value {
                     "log": {
                         "type": "string",
                         "description": "Optional Gradle console log file path. Its failure block supplies each failed task's `root_cause`, `where` (script + line) and `root_cause_kind`, and configuration-time failures that never produce failure-report.json (reported in `log_failures`, kind `configuration_failure`)."
+                    },
+                    "log_path": {
+                        "type": "string",
+                        "description": "Alias for `log`: optional Gradle console log file path to diagnose directly without `failure-report.json` or JUnit XML."
                     }
                 },
                 "additionalProperties": false
@@ -1255,16 +1267,26 @@ pub fn execute_tool(name: &str, args: Value) -> std::result::Result<Value, ToolD
             serde_json::to_value(report).map_err(err_exec)
         }
         "rewind_gradle_diagnose" => {
-            // `log` mirrors `rewind diagnose --log`; it is not part of GradleDiagnoseParams.
+            // `log` / `log_path` mirror `rewind diagnose --log`; neither is part of GradleDiagnoseParams.
             let mut args = args;
-            let log = match args.as_object_mut().and_then(|o| o.remove("log")) {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(std::path::PathBuf::from(s)),
-                Some(_) => {
+            let take_path = |args: &mut Value, key: &str| -> std::result::Result<Option<std::path::PathBuf>, ToolDispatchError> {
+                match args.as_object_mut().and_then(|o| o.remove(key)) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) => Ok(Some(std::path::PathBuf::from(s))),
+                    Some(_) => Err(ToolDispatchError::InvalidParams(format!(
+                        "`{key}` must be a string path"
+                    ))),
+                }
+            };
+            let log = take_path(&mut args, "log")?;
+            let log_path = take_path(&mut args, "log_path")?;
+            let log = match (log, log_path) {
+                (Some(_), Some(_)) => {
                     return Err(ToolDispatchError::InvalidParams(
-                        "`log` must be a string path".to_string(),
+                        "pass either `log` or `log_path`, not both".to_string(),
                     ))
                 }
+                (a, b) => a.or(b),
             };
             let p: GradleDiagnoseParams = parse_params(args)?;
             let report = rewind_core::gradle::run_gradle_diagnose_with_log(&p, log.as_deref())
@@ -1457,6 +1479,40 @@ struct CheckParams {
     expected_signature: Vec<String>,
     #[serde(default, alias = "signatureFile")]
     signature_file: Option<String>,
+    #[serde(
+        default,
+        alias = "gradleArgs",
+        alias = "gradle_arg",
+        alias = "gradleArg",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    gradle_args: Vec<String>,
+    #[serde(
+        default,
+        alias = "includePackages",
+        alias = "include_package",
+        alias = "includePackage",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    include_packages: Vec<String>,
+    #[serde(
+        default,
+        alias = "excludePackages",
+        alias = "exclude_package",
+        alias = "excludePackage",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    exclude_packages: Vec<String>,
+    #[serde(
+        default,
+        alias = "jvmArgs",
+        alias = "jvm_arg",
+        alias = "jvmArg",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    jvm_args: Vec<String>,
+    #[serde(default, alias = "targetBciSet")]
+    target_bci_set: Option<String>,
 }
 
 fn default_check_seeds() -> u64 {
@@ -1866,7 +1922,13 @@ fn run_cli_json(bin: &Path, args: &[String], working_dir: Option<&str>) -> Resul
     // while emitting valid structured JSON to stdout.
     if !trimmed.is_empty() && !finished.stdout_overflow {
         if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-            return Ok(parsed);
+            // Structured CLI `--json` error envelopes exit non-zero with a top-level `"error"` object;
+            // surface them as MCP tool errors rather than successful JSON payloads.
+            let is_error_envelope = !finished.status.success()
+                && parsed.as_object().is_some_and(|o| o.contains_key("error"));
+            if !is_error_envelope {
+                return Ok(parsed);
+            }
         }
     }
 
@@ -1945,6 +2007,42 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
         }
         if p.junit.unwrap_or(false) {
             args.push("--junit".to_string());
+        }
+        for item in p.gradle_args {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                if trimmed.starts_with('-') {
+                    args.push(format!("--gradle-arg={trimmed}"));
+                } else {
+                    args.push("--gradle-arg".to_string());
+                    args.push(trimmed.to_string());
+                }
+            }
+        }
+        for item in p.include_packages {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                args.push("--include-package".to_string());
+                args.push(trimmed.to_string());
+            }
+        }
+        for item in p.exclude_packages {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                args.push("--exclude-package".to_string());
+                args.push(trimmed.to_string());
+            }
+        }
+        for item in p.jvm_args {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                if trimmed.starts_with('-') {
+                    args.push(format!("--jvm-arg={trimmed}"));
+                } else {
+                    args.push("--jvm-arg".to_string());
+                    args.push(trimmed.to_string());
+                }
+            }
         }
     }
 
@@ -2110,6 +2208,16 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
         }
     }
 
+    if let Some(spec) = p
+        .target_bci_set
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--target-bci-set".to_string());
+        args.push(spec.to_string());
+    }
+
     append_signature_cli_args(&mut args, &p.expected_signature, p.signature_file.as_deref());
 
     args.push("--".to_string());
@@ -2201,7 +2309,12 @@ fn run_rewind_check(p: CheckParams) -> Result<Value> {
     let unified = !p.expected_signature.is_empty()
         || p.signature_file.is_some()
         || (runtime == RuntimeKind::Jvm && p.preempt_on.is_some())
-        || (runtime == RuntimeKind::Python && p.gradle_task.is_some());
+        || (runtime == RuntimeKind::Python
+            && (p.gradle_task.is_some()
+                || !p.gradle_args.is_empty()
+                || !p.include_packages.is_empty()
+                || !p.exclude_packages.is_empty()
+                || !p.jvm_args.is_empty()));
     let working_dir = p.working_dir.clone();
     let mut args = build_check_args(runtime, p)?;
     let bin = if unified {
@@ -2279,8 +2392,21 @@ fn run_rewind_fork(p: ForkParams) -> Result<Value> {
 }
 
 fn run_rewind_events(p: EventsParams) -> Result<Value> {
+    if let (Some(from), Some(to)) = (p.from, p.to) {
+        if from > to {
+            bail!("invalid step range: from ({from}) must be <= to ({to})");
+        }
+    }
+
     let (_store, rec, run_dir, _store_dir) =
         resolve_store_for_run(&p.run_id, p.store.as_deref(), p.working_dir.as_deref())?;
+
+    if !run_dir.join("events.jsonl").is_file() && rec.status == RunStatus::Pass {
+        bail!(
+            "run {} has no events.jsonl (passing runs keep no events by default; re-run with --keep-passing)",
+            rec.run_id
+        );
+    }
 
     let kind_filter = match &p.kind {
         Some(k) => match EventKind::from_str_name(k) {
@@ -5148,5 +5274,209 @@ echo '{{"ok":true}}'
         // timeout_s is published on every tool and consumed before dispatch.
         call_tool("rewind_ls", json!({"working_dir": wd, "timeout_s": 5})).unwrap();
         assert!(call_tool("rewind_ls", json!({"timeout_s": 0})).is_err());
+    }
+
+    #[test]
+    fn rewind_gradle_diagnose_accepts_log_and_log_path_for_raw_ci_log() {
+        let dir = tempdir().unwrap();
+        let log_file = dir.path().join("test-fail.log");
+        std::fs::write(
+            &log_file,
+            "\
+> Task :test FAILED
+CounterTest > counterBuggy() FAILED
+    org.opentest4j.AssertionFailedError: expected: <20> but was: <19>
+        at dev.rewind.examples.CounterTest.counterBuggy(CounterTest.java:42)
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':test'.
+> There were failing tests.
+
+BUILD FAILED in 2s
+",
+        )
+        .unwrap();
+
+        let project_dir = dir.path().to_string_lossy().into_owned();
+        let log_str = log_file.to_string_lossy().into_owned();
+
+        for args in [
+            json!({"project_dir": project_dir, "log": log_str}),
+            json!({"project_dir": project_dir, "log_path": log_str}),
+        ] {
+            let val = call_tool("rewind_gradle_diagnose", args).unwrap();
+            assert_eq!(val["status"], "failed");
+            assert_eq!(val["failed_tasks"][0]["task_path"], ":test");
+            assert_eq!(
+                val["failed_tests"][0]["class_name"],
+                "dev.rewind.examples.CounterTest"
+            );
+            assert_eq!(val["failed_tests"][0]["method_name"], "counterBuggy");
+            let has_check = val["next_actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| {
+                    a["tool"] == "rewind_check"
+                        && a["args"]["target"] == "dev.rewind.examples.CounterTest#counterBuggy"
+                });
+            assert!(
+                has_check,
+                "expected rewind_check next_action in {}",
+                val["next_actions"]
+            );
+        }
+    }
+
+    #[test]
+    fn rewind_gradle_diagnose_rejects_conflicting_or_non_string_log_params() {
+        assert!(matches!(
+            call_tool(
+                "rewind_gradle_diagnose",
+                json!({"log": "a.log", "log_path": "b.log"})
+            ),
+            Err(ToolDispatchError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            call_tool("rewind_gradle_diagnose", json!({"log_path": 123})),
+            Err(ToolDispatchError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            execute_tool("rewind_gradle_diagnose", json!({"log_path": 123})),
+            Err(ToolDispatchError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            execute_tool("rewind_gradle_diagnose", json!({"log": 123})),
+            Err(ToolDispatchError::InvalidParams(_))
+        ));
+    }
+
+    #[test]
+    fn build_check_args_forwards_gradle_args_package_scope_jvm_args_and_target_bci_set() {
+        let jvm_params: CheckParams = parse_params(json!({
+            "target": "com.example.AppTest#testRace",
+            "gradle_args": ["-Pfoo=1", "bar"],
+            "include_packages": ["com.x"],
+            "exclude_packages": ["com.y"],
+            "jvm_args": ["-Xmx1g", "ea"],
+            "target_bci_set": "target-bci.json"
+        }))
+        .unwrap();
+        let jvm_args = build_check_args(RuntimeKind::Jvm, jvm_params).unwrap();
+        assert_eq!(
+            jvm_args,
+            vec![
+                "check",
+                "--gradle-arg=-Pfoo=1",
+                "--gradle-arg",
+                "bar",
+                "--include-package",
+                "com.x",
+                "--exclude-package",
+                "com.y",
+                "--jvm-arg=-Xmx1g",
+                "--jvm-arg",
+                "ea",
+                "--json",
+                "--seeds",
+                "50",
+                "--target-bci-set",
+                "target-bci.json",
+                "--",
+                "com.example.AppTest#testRace",
+            ]
+        );
+
+        let py_params: CheckParams = parse_params(json!({
+            "target": "tests/test_race.py::test_x",
+            "gradle_args": ["-Pignored"],
+            "include_packages": ["com.ignored"],
+            "exclude_packages": ["com.ignored2"],
+            "jvm_args": ["-Xmx512m"],
+            "target_bci_set": "tests/test_race.py:12@0,tests/test_race.py:20"
+        }))
+        .unwrap();
+        let py_args = build_check_args(RuntimeKind::Python, py_params).unwrap();
+        assert_eq!(
+            py_args,
+            vec![
+                "check",
+                "--json",
+                "--seeds",
+                "50",
+                "--target-bci-set",
+                "tests/test_race.py:12@0,tests/test_race.py:20",
+                "--",
+                "tests/test_race.py::test_x",
+            ]
+        );
+    }
+
+    #[test]
+    fn rewind_check_schema_exposes_gradle_args_and_package_scope_flags() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        let check_tool = tools
+            .iter()
+            .find(|t| t["name"] == "rewind_check")
+            .expect("rewind_check tool");
+        let props = &check_tool["inputSchema"]["properties"];
+
+        for key in [
+            "gradle_args",
+            "include_packages",
+            "exclude_packages",
+            "jvm_args",
+        ] {
+            assert!(
+                props[key]["oneOf"].is_array(),
+                "expected oneOf string/array schema on {key}: {}",
+                props[key]
+            );
+            assert!(
+                !props[key]["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty(),
+                "missing description on {key}"
+            );
+        }
+        assert_eq!(props["target_bci_set"]["type"], "string");
+        assert!(
+            !props["target_bci_set"]["description"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .is_empty(),
+            "missing description on target_bci_set"
+        );
+        let strategy_desc = props["strategy"]["description"].as_str().unwrap();
+        assert!(
+            strategy_desc.contains("target_bci_set"),
+            "strategy description should mention target_bci_set: {strategy_desc}"
+        );
+    }
+
+    #[test]
+    fn run_rewind_events_rejects_inverted_step_range() {
+        let err = run_rewind_events(EventsParams {
+            run_id: "abcd1234".to_string(),
+            store: None,
+            working_dir: None,
+            from: Some(20),
+            to: Some(10),
+            thread: None,
+            kind: None,
+            limit: None,
+        })
+        .expect_err("inverted [from, to] range must be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("invalid step range: from (20) must be <= to (10)"),
+            "unexpected error: {msg}"
+        );
     }
 }

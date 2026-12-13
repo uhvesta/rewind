@@ -1157,6 +1157,8 @@ def _execute_checkpoint_mid_exec(
                 virtual_cpus=eff_cfg.virtual_cpus,
                 timezone=eff_cfg.timezone,
                 locale=eff_cfg.locale,
+                tz_chaos=eff_cfg.tz_chaos,
+                locale_chaos=eff_cfg.locale_chaos,
                 granularity=eff_cfg.granularity,
                 clock_chaos=eff_cfg.clock_chaos,
                 clock_epoch_preset=eff_cfg.clock_epoch_preset,

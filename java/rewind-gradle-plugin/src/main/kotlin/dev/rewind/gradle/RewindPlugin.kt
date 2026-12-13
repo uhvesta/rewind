@@ -2119,6 +2119,7 @@ abstract class RewindPlugin @Inject constructor(
         ext: RewindExtension,
         isolatedProjects: Boolean
     ) {
+        val buildStartEpochMs = System.currentTimeMillis()
         val registerAction: (Project) -> Unit = { _ ->
             val auditCaptureDir = localOrGradleProperty(rootProject, "rewind.auditCaptureDir")?.takeIf { it.isNotBlank() }
             val auditCacheCaptureFile = localOrGradleProperty(rootProject, "rewind.auditCacheCaptureFile")?.takeIf { it.isNotBlank() }
@@ -2328,6 +2329,7 @@ abstract class RewindPlugin @Inject constructor(
                     parameters.cacheFingerprintsFile.set(cacheFingerprintsFile)
                     parameters.cachePrevFingerprintsFile.set(cachePrevFingerprintsFile)
                     parameters.cacheExplainFile.set(cacheExplainFile)
+                    parameters.buildStartEpochMs.set(buildStartEpochMs)
                 }
                 listenerRegistry.onTaskCompletion(serviceProvider)
 

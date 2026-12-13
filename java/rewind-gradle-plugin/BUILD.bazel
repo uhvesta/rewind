@@ -29,6 +29,12 @@ alias(
     actual = ":rewind_io_tracer_jar",
 )
 
+genrule(
+    name = "rewind_plugin_version_resource",
+    outs = ["generated/dev/rewind/gradle/rewind-plugin-version.txt"],
+    cmd = "echo 0.1.0 > $@",
+)
+
 kt_jvm_library(
     name = "rewind_gradle_plugin_lib",
     srcs = glob(["src/main/kotlin/**/*.kt"]),
@@ -41,9 +47,16 @@ kt_jvm_library(
     ],
 )
 
+java_library(
+    name = "rewind_plugin_version_lib",
+    resource_strip_prefix = "java/rewind-gradle-plugin/generated",
+    resources = [":rewind_plugin_version_resource"],
+)
+
 gradle_plugin_jar(
     name = "rewind_gradle_plugin_jar",
     extra_files = {
+        "dev/rewind/gradle/rewind-plugin-version.txt": ":rewind_plugin_version_resource",
         "rewind-agent-all.jar": "//java/rewind-agent:rewind-agent-all.jar",
         "rewind-io-tracer.jar": ":rewind-io-tracer.jar",
         "rewind-junit.jar": "//java/rewind-agent:rewind-junit.jar",
@@ -67,6 +80,7 @@ kt_jvm_library(
     kotlinc_opts = "//bazel/gradle:kt_jvm11",
     plugins = ["//bazel/gradle:gradle_sam_with_receiver"],
     deps = [
+        ":rewind_plugin_version_lib",
         "@gradle_dist//:gradle_testkit",
         "@maven//:org_junit_jupiter_junit_jupiter",
         "@maven//:org_junit_jupiter_junit_jupiter_api",
@@ -97,5 +111,6 @@ kt_jvm_library(
         ("rewind_nested_build_forwarding_test", "dev.rewind.gradle.RewindNestedBuildForwardingTest"),
         ("rewind_requested_task_closure_and_stale_outputs_test", "dev.rewind.gradle.RewindRequestedTaskClosureAndStaleOutputsTest"),
         ("rewind_stale_output_cleaner_guard_test", "dev.rewind.gradle.RewindStaleOutputCleanerGuardTest"),
+        ("rewind_config_io_self_filter_and_stale_report_test", "dev.rewind.gradle.RewindConfigIoSelfFilterAndStaleReportTest"),
     ]
 ]

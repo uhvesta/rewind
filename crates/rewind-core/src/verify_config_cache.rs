@@ -754,11 +754,16 @@ where
         remediation_set.insert(finding.remediation.clone());
     }
 
-    let incompatible_tasks: Vec<String> = incompatible_task_set.into_iter().collect();
-    let undeclared_inputs: Vec<String> = undeclared_input_set.into_iter().collect();
-    let remediations: Vec<String> = remediation_set.into_iter().collect();
+    let execution_coverage = match (cold_run.executed_tasks, cold_run.skipped_tasks) {
+        (Some(0), Some(_)) => ExecutionCoverage::None,
+        (Some(_), Some(0)) => ExecutionCoverage::Full,
+        (Some(_), Some(_)) => ExecutionCoverage::Partial,
+        _ => ExecutionCoverage::Unknown,
+    };
+    let no_tasks_executed =
+        execution_coverage == ExecutionCoverage::None && cold_run.skipped_tasks.unwrap_or(0) > 0;
 
-    let passed = cold_run.exit_code == 0
+    let store_and_reuse_ok = cold_run.exit_code == 0
         && (cold_run.cache_stored || cold_run.cache_reused)
         && !cold_run.cache_discarded
         && warm_run.exit_code == 0
@@ -767,6 +772,18 @@ where
         && cold_run.reported_problem_count == 0
         && warm_run.reported_problem_count == 0
         && findings.is_empty();
+    let passed = store_and_reuse_ok && !no_tasks_executed;
+
+    if store_and_reuse_ok && no_tasks_executed {
+        remediation_set.insert(
+            "No tasks executed in the cold run (all tasks were UP-TO-DATE / FROM-CACHE / SKIPPED); rerun `rewind verify-config-cache --rerun-tasks` so execution-time configuration cache problems are checked."
+                .to_string(),
+        );
+    }
+
+    let incompatible_tasks: Vec<String> = incompatible_task_set.into_iter().collect();
+    let undeclared_inputs: Vec<String> = undeclared_input_set.into_iter().collect();
+    let remediations: Vec<String> = remediation_set.into_iter().collect();
 
     let proof_mode = if cold_run.cache_stored {
         ConfigCacheProofMode::StoreThenReuse
@@ -776,24 +793,28 @@ where
         ConfigCacheProofMode::NotEstablished
     };
 
-    let summary = build_summary(
-        passed,
-        proof_mode,
-        &cfg.tasks,
-        &cold_run,
-        &warm_run,
-        &findings,
-        &incompatible_tasks,
-        &undeclared_inputs,
-    );
-
-    let execution_coverage = match (cold_run.executed_tasks, cold_run.skipped_tasks) {
-        (Some(0), Some(_)) => ExecutionCoverage::None,
-        (Some(_), Some(0)) => ExecutionCoverage::Full,
-        (Some(_), Some(_)) => ExecutionCoverage::Partial,
-        _ => ExecutionCoverage::Unknown,
+    let mut summary = if store_and_reuse_ok && no_tasks_executed {
+        let skipped = cold_run.skipped_tasks.unwrap_or(0);
+        let named = if cold_run.skipped_task_paths.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", cold_run.skipped_task_paths.join(", "))
+        };
+        format!(
+            "Configuration cache proof INCONCLUSIVE: store/reuse succeeded, but NO task executed in the cold run (executionCoverage=none, {skipped} skipped task(s){named}): execution-time configuration cache problems were not checked; rerun with --rerun-tasks."
+        )
+    } else {
+        build_summary(
+            passed,
+            proof_mode,
+            &cfg.tasks,
+            &cold_run,
+            &warm_run,
+            &findings,
+            &incompatible_tasks,
+            &undeclared_inputs,
+        )
     };
-    let mut summary = summary;
     if passed && execution_coverage == ExecutionCoverage::None {
         summary = format!(
             "Configuration cache store/reuse PASSED, but NO task executed in the cold run (executionCoverage=none): execution-time configuration cache problems were not checked; rerun with --rerun-tasks. {summary}"
@@ -2031,7 +2052,7 @@ mod tests {
     }
 
     #[test]
-    fn all_up_to_date_cold_run_passes_with_execution_coverage_none() {
+    fn all_up_to_date_cold_run_is_inconclusive_with_execution_coverage_none() {
         let dir = make_project_dir();
         let cfg = VerifyConfigCacheConfig {
             project_dir: dir.path().to_path_buf(),
@@ -2042,7 +2063,7 @@ mod tests {
             "> Task :compileJava UP-TO-DATE\n> Task :jar UP-TO-DATE\nBUILD SUCCESSFUL in 1s\n2 actionable tasks: 2 up-to-date\nConfiguration cache entry stored.",
             "Reusing configuration cache.\nBUILD SUCCESSFUL in 1s\n2 actionable tasks: 2 up-to-date\nConfiguration cache entry reused.",
         );
-        assert!(report.passed);
+        assert!(!report.passed);
         assert_eq!(report.execution_coverage, ExecutionCoverage::None);
         assert_eq!(report.executed_tasks, Some(0));
         assert_eq!(report.skipped_tasks, Some(2));
@@ -2050,12 +2071,39 @@ mod tests {
             report.cold_run.skipped_task_paths,
             vec![":compileJava".to_string(), ":jar".to_string()]
         );
+        assert!(report.summary.contains("INCONCLUSIVE"));
+        assert!(report.summary.contains("executionCoverage=none"));
         assert!(report
             .summary
-            .starts_with("Configuration cache store/reuse PASSED, but NO task executed"));
+            .contains("2 skipped task(s) (:compileJava, :jar)"));
         assert!(report.summary.contains("--rerun-tasks"));
+        assert!(!report.summary.contains("PASSED"));
+        assert!(!report.summary.contains("FAILED"));
+        assert!(report
+            .remediations
+            .iter()
+            .any(|r| r.contains("--rerun-tasks")));
         let json = serde_json::to_value(&report).expect("serialize report");
+        assert_eq!(json["passed"], false);
         assert_eq!(json["executionCoverage"], "none");
+    }
+
+    #[test]
+    fn all_up_to_date_cold_run_with_failure_keeps_failed_summary() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let report = two_run_report(
+            &cfg,
+            "> Task :compileJava UP-TO-DATE\n1 actionable task: 1 up-to-date\nConfiguration cache entry stored.",
+            "Calculating task graph as no cached configuration is available for tasks: build\nConfiguration cache entry stored.",
+        );
+        assert!(!report.passed);
+        assert_eq!(report.execution_coverage, ExecutionCoverage::None);
+        assert!(report.summary.starts_with("Configuration cache proof FAILED:"));
+        assert!(!report.summary.contains("INCONCLUSIVE"));
     }
 
     #[test]

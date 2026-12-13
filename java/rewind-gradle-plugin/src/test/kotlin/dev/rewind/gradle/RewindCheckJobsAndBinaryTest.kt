@@ -6,9 +6,11 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * F-FRAME-03 items 1 and 2: `rewindCheck` caps `rewindjvm check --jobs` (default Gradle's
@@ -97,5 +99,93 @@ class RewindCheckJobsAndBinaryTest {
         assertTrue(warning!!.contains("97.98.99") && warning.contains(pluginVersion), warning)
         assertTrue(warning.contains("-Prewind.rewindBinary=<path>"), warning)
         assertFalse(argsFile.readLines().contains("--version"), "version probe must not replace the check run")
+    }
+
+    @Test
+    fun `rewindCheck writes a self-ignoring gitignore inside rewind dir without clobbering existing content`(@TempDir projectDir: File) {
+        val argsFile = File(projectDir, "argv.txt")
+        val bin = writeFakeRewindjvm(projectDir, argsFile, pluginVersion)
+        writeProject(projectDir)
+
+        val first = run(projectDir, bin)
+        assertEquals(TaskOutcome.SUCCESS, first.task(":rewindCheck")?.outcome, first.output)
+
+        val gitignore = File(projectDir, ".rewind/.gitignore")
+        assertTrue(gitignore.isFile, ".rewind/.gitignore should be created")
+        assertTrue(gitignore.readText().contains("*"), ".rewind/.gitignore should ignore contents: ${gitignore.readText()}")
+
+        val customContent = "# custom\nruns/\n"
+        gitignore.writeText(customContent)
+
+        val second = run(projectDir, bin)
+        assertEquals(TaskOutcome.SUCCESS, second.task(":rewindCheck")?.outcome, second.output)
+        assertEquals(customContent, gitignore.readText(), "existing .rewind/.gitignore must not be overwritten")
+    }
+
+    @Test
+    fun `runProcessWithOutput kills child and descendant subprocesses when interrupted`(@TempDir tempDir: File) {
+        val isWindows = System.getProperty("os.name").lowercase().contains("win")
+        val shell = File("/bin/sh")
+        assumeTrue(!isWindows && shell.canExecute(), "/bin/sh required")
+
+        val pidFile = File(tempDir, "child.pid")
+        val proc = ProcessBuilder(
+            shell.absolutePath,
+            "-c",
+            "sleep 60 & echo ${'$'}! > \"${'$'}1\"; wait",
+            "sh",
+            pidFile.absolutePath
+        ).start()
+
+        val interruptedObserved = AtomicBoolean(false)
+        val worker = Thread({
+            try {
+                RewindTaskSupport.runProcessWithOutput(proc)
+            } catch (_: InterruptedException) {
+                interruptedObserved.set(true)
+            }
+        }, "test-run-process-worker").apply {
+            isDaemon = true
+            start()
+        }
+
+        var childPid: Long? = null
+        try {
+            val startDeadline = System.nanoTime() + 5_000_000_000L
+            while (System.nanoTime() < startDeadline) {
+                if (pidFile.isFile) {
+                    val parsed = pidFile.readText().trim().toLongOrNull()
+                    if (parsed != null && ProcessHandle.of(parsed).map { it.isAlive }.orElse(false)) {
+                        childPid = parsed
+                        break
+                    }
+                }
+                Thread.sleep(25L)
+            }
+            assertNotNull(childPid, "descendant sleep process should have started and recorded PID")
+
+            worker.interrupt()
+            worker.join(5_000L)
+            assertFalse(worker.isAlive, "worker thread should exit promptly after interruption")
+            assertTrue(interruptedObserved.get(), "runProcessWithOutput should rethrow InterruptedException")
+
+            val exitDeadline = System.nanoTime() + 5_000_000_000L
+            while (System.nanoTime() < exitDeadline) {
+                val parentAlive = proc.isAlive
+                val childAlive = ProcessHandle.of(childPid!!).map { it.isAlive }.orElse(false)
+                if (!parentAlive && !childAlive) break
+                Thread.sleep(25L)
+            }
+            assertFalse(proc.isAlive, "parent process should be terminated on interrupt")
+            assertFalse(
+                ProcessHandle.of(childPid!!).map { it.isAlive }.orElse(false),
+                "descendant sleep process ($childPid) should be terminated on interrupt"
+            )
+        } finally {
+            if (proc.isAlive) proc.destroyForcibly()
+            childPid?.let { pid ->
+                ProcessHandle.of(pid).ifPresent { if (it.isAlive) it.destroyForcibly() }
+            }
+        }
     }
 }

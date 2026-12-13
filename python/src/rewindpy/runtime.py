@@ -298,6 +298,10 @@ class RewindSession:
         dns_chaos: bool = False,
         net_record: bool = False,
         net_replay: bool = False,
+        net_replay_path: str | Path | None = None,
+        net_replay_frames: list[Any] | None = None,
+        replay_reseed_after_step: int | None = None,
+        replay_reseed_seed: int | None = None,
         propagate_children: bool = False,
     ) -> None:
         ensure_supported_python()
@@ -305,7 +309,8 @@ class RewindSession:
             raise RuntimeError("Nested RewindSession is not supported")
 
         self.run_dir = Path(run_dir)
-        self.run_dir.mkdir(parents=True, exist_ok=True)
+        with _orig.suspend_blockbuster():
+            _orig.orig_os_makedirs(self.run_dir, exist_ok=True)
         self.mode = mode
         norm_strategy = str(strategy or "pct").strip().lower() or "pct"
         if norm_strategy == "pct_sync":
@@ -320,11 +325,16 @@ class RewindSession:
         self.max_steps = max_steps
         self.timeout_virtual_ns = timeout_virtual_ns
         self.preempt_on = normalize_preempt_on(preempt_on)
-        self.project_root = os.path.abspath(os.fspath(project_root)) if project_root else os.getcwd()
-        if include_paths is not None:
-            self.include_paths = [os.path.abspath(os.fspath(p)) for p in include_paths]
-        else:
-            self.include_paths = [self.project_root]
+        with _orig.suspend_blockbuster():
+            self.project_root = (
+                _orig.safe_abspath(os.fspath(project_root))
+                if project_root
+                else _orig.orig_os_getcwd()
+            )
+            if include_paths is not None:
+                self.include_paths = [_orig.safe_abspath(os.fspath(p)) for p in include_paths]
+            else:
+                self.include_paths = [self.project_root]
         self.fork_from_step = fork_from_step
         self.parent_schedule_path = str(parent_schedule_path) if parent_schedule_path else None
         if unmanaged_block_ms is None:
@@ -466,7 +476,23 @@ class RewindSession:
         self.fs_chaos = bool(fs_chaos)
         self.dns_chaos = bool(dns_chaos)
         self.net_record = bool(net_record)
-        self.net_replay = bool(net_replay)
+        self.net_replay_path: Path | None = Path(net_replay_path) if net_replay_path else None
+        self.net_replay_frames: list[Any] | None = (
+            list(net_replay_frames) if net_replay_frames is not None else None
+        )
+        self.net_replay = bool(
+            net_replay or self.net_replay_path is not None or self.net_replay_frames is not None
+        )
+        if replay_reseed_after_step is not None:
+            reseed_step_val = int(replay_reseed_after_step)
+            if reseed_step_val < 0:
+                raise ValueError("replay_reseed_after_step must be >= 0")
+            self.replay_reseed_after_step: int | None = reseed_step_val
+        else:
+            self.replay_reseed_after_step = None
+        self.replay_reseed_seed: int | None = (
+            int(replay_reseed_seed) if replay_reseed_seed is not None else None
+        )
         self.propagate_children = bool(propagate_children)
         self._prev_sota_config: Any = None
         self.crash_slice: PythonCrashSlice | None = None
@@ -477,6 +503,10 @@ class RewindSession:
         self.monitor: RewindMonitor | None = None
         self.result: WorkerResult | None = None
         self._tz_state: tuple[bool, str | None] | None = None
+        self._tz_chaos_ctrl: Any = None
+        self._locale_chaos_ctrl: Any = None
+        self.effective_timezone: str = self.timezone
+        self.effective_locale: str = self.locale
         self._state_snapshot: StateLeakSnapshot | None = None
         self._static_snapshot: StaticMutationSnapshot | None = None
         self._fn_name: str | None = None
@@ -498,9 +528,16 @@ class RewindSession:
             or self.dns_chaos
             or self.net_record
             or self.net_replay
+            or self.net_replay_path is not None
+            or self.net_replay_frames is not None
         ):
             from . import detectors_sota as _sota
 
+            eff_net_replay = bool(
+                self.net_replay
+                or self.net_replay_path is not None
+                or self.net_replay_frames is not None
+            )
             self._prev_sota_config = _sota.get_sota_config()
             _sota_cfg = _sota.SotaRuntimeConfig(
                 seed=self.seed,
@@ -511,7 +548,9 @@ class RewindSession:
                 fs_chaos=self.fs_chaos,
                 dns_chaos=self.dns_chaos,
                 net_record=self.net_record,
-                net_replay=self.net_replay,
+                net_replay=eff_net_replay,
+                net_replay_path=self.net_replay_path,
+                net_replay_frames=self.net_replay_frames,
             )
             with _sota._SOTA_LOCK:
                 _sota._ACTIVE_FS_CHAOS = _sota.FsChaosController(seed=self.seed)
@@ -524,6 +563,7 @@ class RewindSession:
             # link), and opening the writers below truncates those files.
             parent_schedule = None
             parent_events_text: str | None = None
+            resolved_parent_events_path: str | Path | None = self.parent_events_path
             if self.parent_schedule_path is not None and self.mode in ("replay", "fork"):
                 parent_schedule = read_schedule_bin(self.parent_schedule_path)
                 if self.mode == "replay" or (self.fork_from_step is not None and self.fork_from_step > 0):
@@ -533,12 +573,28 @@ class RewindSession:
                     if self.parent_events_path is not None
                     else Path(self.parent_schedule_path).with_name("events.jsonl")
                 )
-                try:
-                    events_aliased = os.path.samefile(parent_events, self.run_dir / "events.jsonl")
-                except OSError:
-                    events_aliased = False
-                if events_aliased:
-                    parent_events_text = parent_events.read_text(encoding="utf-8")
+                with _orig.suspend_blockbuster():
+                    if parent_events.is_file():
+                        resolved_parent_events_path = parent_events
+                        try:
+                            events_aliased = os.path.samefile(parent_events, self.run_dir / "events.jsonl")
+                        except OSError:
+                            events_aliased = False
+                        if events_aliased:
+                            parent_events_text = parent_events.read_text(encoding="utf-8")
+            self.effective_timezone = self.timezone
+            self.effective_locale = self.locale
+            if self.tz_chaos or self.locale_chaos:
+                from . import detectors_sota as _sota
+
+                if self.tz_chaos:
+                    tz_ctrl = _sota.TimezoneChaosController()
+                    self.effective_timezone = tz_ctrl.apply(schedule_seed)
+                    self._tz_chaos_ctrl = tz_ctrl
+                if self.locale_chaos:
+                    loc_ctrl = _sota.LocaleChaosController()
+                    self.effective_locale = loc_ctrl.apply(schedule_seed)
+                    self._locale_chaos_ctrl = loc_ctrl
             self._schedule_writer = ScheduleWriter(self.run_dir / "schedule.bin", seed=schedule_seed)
             defer_events = bool(self.pass_fast and self.mode in ("run", "check") and not self.debug)
             self._event_writer = EventWriter(self.run_dir / "events.jsonl", defer_write=defer_events)
@@ -562,8 +618,8 @@ class RewindSession:
                 fail_on_external_io=self.fail_on_external_io,
                 fault_inject=self.fault_inject,
                 virtual_cpus=self.virtual_cpus,
-                timezone=self.timezone,
-                locale=self.locale,
+                timezone=self.effective_timezone,
+                locale=self.effective_locale,
                 granularity=self.granularity,
                 clock_chaos=self.clock_chaos,
                 clock_epoch_preset=self.clock_epoch_preset,
@@ -603,7 +659,9 @@ class RewindSession:
                 forced_step=self.forced_step,
                 forced_tid=self.forced_tid,
                 record_branch_points=self.record_branch_points,
-                parent_events_path=self.parent_events_path,
+                parent_events_path=resolved_parent_events_path,
+                replay_reseed_after_step=self.replay_reseed_after_step,
+                replay_reseed_seed=self.replay_reseed_seed,
                 pass_fast=self.pass_fast,
                 debug=self.debug,
                 turbo_prefix_until_step=self.turbo_prefix_until_step,
@@ -636,11 +694,8 @@ class RewindSession:
                     extra_roots=tuple(self.include_paths),
                 )
         except BaseException:
-            if self._prev_sota_config is not None:
-                from . import detectors_sota as _sota
-
-                _sota.set_sota_config(self._prev_sota_config)
-                self._prev_sota_config = None
+            self._restore_sota_config()
+            self._restore_chaos_controllers()
             if self._tz_state is not None:
                 had_tz, prev_tz = self._tz_state
                 self._tz_state = None
@@ -649,6 +704,33 @@ class RewindSession:
         with _ACTIVE_SESSION_LOCK:
             _ACTIVE_SESSION_STACK.append(self)
         return self
+
+    def _restore_chaos_controllers(self) -> None:
+        """Restore timezone and locale chaos perturbations cleanly."""
+        loc_ctrl = self._locale_chaos_ctrl
+        self._locale_chaos_ctrl = None
+        if loc_ctrl is not None:
+            loc_ctrl.restore()
+        tz_ctrl = self._tz_chaos_ctrl
+        self._tz_chaos_ctrl = None
+        if tz_ctrl is not None:
+            tz_ctrl.restore()
+
+    def _restore_sota_config(self) -> None:
+        """Restore the previous SOTA config and clear wire replay state when leaving replay/record."""
+        if self._prev_sota_config is not None:
+            from . import detectors_sota as _sota
+
+            prev_cfg = self._prev_sota_config
+            self._prev_sota_config = None
+            _sota.set_sota_config(prev_cfg)
+            if (
+                self.net_replay
+                or self.net_record
+                or self.net_replay_path is not None
+                or self.net_replay_frames is not None
+            ) and not getattr(prev_cfg, "net_replay", False):
+                _sota.get_active_wire_controller().clear()
 
     def mark_target_reached(self, name: str | None = None) -> None:
         """Record that execution reached the requested target."""
@@ -776,11 +858,8 @@ class RewindSession:
                     _ACTIVE_SESSION_STACK.pop()
                 elif self in _ACTIVE_SESSION_STACK:
                     _ACTIVE_SESSION_STACK.remove(self)
-            if self._prev_sota_config is not None:
-                from . import detectors_sota as _sota
-
-                _sota.set_sota_config(self._prev_sota_config)
-                self._prev_sota_config = None
+            self._restore_sota_config()
+            self._restore_chaos_controllers()
             if self._tz_state is not None:
                 had_tz, prev_tz = self._tz_state
                 self._tz_state = None
@@ -809,7 +888,7 @@ class RewindSession:
             self.scheduler.record_module_loaded(mod_name, mod_file or co_filename)
         if co_filename:
             try:
-                abs_co = os.path.realpath(co_filename)
+                abs_co = _orig.safe_realpath(co_filename)
             except OSError:
                 abs_co = co_filename
             for m_name, m_obj in list(sys.modules.items()):
@@ -819,7 +898,7 @@ class RewindSession:
                 if not m_file:
                     continue
                 try:
-                    if os.path.realpath(m_file) == abs_co:
+                    if _orig.safe_realpath(m_file) == abs_co:
                         self.scheduler.record_module_loaded(m_name, m_file)
                 except OSError:
                     continue

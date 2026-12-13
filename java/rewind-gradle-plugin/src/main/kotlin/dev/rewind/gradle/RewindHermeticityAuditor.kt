@@ -1857,7 +1857,7 @@ internal object RewindHermeticityAuditor {
         "awt.", "apple.", "org.gradle.", "gradle.", "rewind.", "kotlin.", "org.jetbrains.",
         "groovy.", "org.codehaus.groovy.", "org.slf4j.", "org.apache.", "jna.", "junit.",
         "org.junit.", "testng.", "net.bytebuddy.", "worker.org.gradle.", "polyglot.",
-        "http.", "https.", "socks", "ftp.", "networkaddress."
+        "http.", "https.", "socks", "ftp.", "networkaddress.", "idea.", "zip.handler."
     )
     private val STANDARD_SYSPROP_EXACT = setOf(
         "user.language", "user.country", "user.script", "user.variant",
@@ -3634,13 +3634,17 @@ internal object RewindHermeticityAuditor {
         return null
     }
 
-    internal fun ingestConfigurationCacheReports(rootDir: File): List<ConfigIoFinding> {
+    internal fun ingestConfigurationCacheReports(
+        rootDir: File,
+        minLastModifiedMs: Long = 0L
+    ): List<ConfigIoFinding> {
         val ccReportsRoot = File(rootDir, "build/reports/configuration-cache")
         if (!ccReportsRoot.isDirectory) return emptyList()
 
         val findings = mutableListOf<ConfigIoFinding>()
         val reportFiles = ccReportsRoot.walkTopDown()
             .filter { it.isFile && (it.name.endsWith(".html") || it.name.endsWith(".json")) }
+            .filter { minLastModifiedMs <= 0L || it.lastModified() >= minLastModifiedMs }
             .sortedBy { it.absolutePath }
             .toList()
 
@@ -3657,12 +3661,14 @@ internal object RewindHermeticityAuditor {
                     RewindJson.asArray(rootObj["problems"])
                 for (item in diagnostics) {
                     val diag = item as? Map<*, *> ?: continue
+                    val trace = RewindJson.asArray(diag["trace"])
+                    if (isRewindOriginCcTrace(trace)) continue
                     val problemText = formatCcMessageFragments(diag["problem"])
                     val errorText = RewindJson.asString(diag["error"])
                     val inputText = formatCcMessageFragments(diag["input"])
                     val messageText = formatCcMessageFragments(diag["message"])
                         ?: RewindJson.asString(diag["message"])
-                    val traceLoc = formatCcTrace(RewindJson.asArray(diag["trace"]))
+                    val traceLoc = formatCcTrace(trace)
 
                     if (!problemText.isNullOrBlank() || !errorText.isNullOrBlank()) {
                         val msg = listOfNotNull(problemText, errorText, messageText).joinToString(": ")
@@ -3725,10 +3731,46 @@ internal object RewindHermeticityAuditor {
         val parts = trace.mapNotNull { item ->
             val m = item as? Map<*, *> ?: return@mapNotNull null
             RewindJson.asString(m["location"])
+                ?: RewindJson.asString(m["type"])
+                ?: RewindJson.asString(m["class"])
+                ?: RewindJson.asString(m["name"])
                 ?: RewindJson.asString(m["path"])
                 ?: RewindJson.asString(m["kind"])
         }
         return parts.takeIf { it.isNotEmpty() }?.joinToString(" -> ")
+    }
+
+    internal fun isRewindOriginCcTrace(trace: List<Any?>): Boolean {
+        for (item in trace) {
+            when (item) {
+                is String -> if (isRewindOriginTraceText(item)) return true
+                is Map<*, *> -> {
+                    for (entryVal in item.values) {
+                        val s = entryVal as? String ?: continue
+                        if (isRewindOriginTraceText(s)) return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isRewindOriginTraceText(value: String): Boolean {
+        if (value.isBlank()) return false
+        val lower = value.lowercase()
+        if (lower.contains("rewind-init.gradle") ||
+            lower.contains("rewind-diagnose-init.gradle") ||
+            lower.contains("rewind-profile-init.gradle")
+        ) {
+            return true
+        }
+        return value.contains("dev.rewind.gradle.") ||
+            value.contains("dev/rewind/gradle/") ||
+            value.contains("dev.rewind.agent.") ||
+            value.contains("dev/rewind/agent/") ||
+            value.contains("dev.rewind.rt.") ||
+            value.contains("dev/rewind/rt/") ||
+            lower.contains("rewind-gradle-plugin")
     }
 
     private fun isHostStateCcInput(inputText: String): Boolean {
@@ -3872,7 +3914,10 @@ abstract class RewindAuditService :
         val cacheFingerprintsFile: RegularFileProperty
         val cachePrevFingerprintsFile: RegularFileProperty
         val cacheExplainFile: RegularFileProperty
+        val buildStartEpochMs: Property<Long>
     }
+
+    private val serviceStartEpochMs: Long = System.currentTimeMillis()
 
     private val graphTasks = Collections.synchronizedList(mutableListOf<Task>())
     private val testTaskPaths = ConcurrentHashMap<String, Boolean>()
@@ -4518,7 +4563,14 @@ abstract class RewindAuditService :
             synchronized(executionConfigIoFindings) {
                 combined.addAll(executionConfigIoFindings)
             }
-            combined.addAll(RewindHermeticityAuditor.ingestConfigurationCacheReports(rootDir))
+            val minCcReportLastModifiedMs = parameters.buildStartEpochMs.orNull?.takeIf { it > 0L }
+                ?: serviceStartEpochMs
+            combined.addAll(
+                RewindHermeticityAuditor.ingestConfigurationCacheReports(
+                    rootDir,
+                    minCcReportLastModifiedMs
+                )
+            )
             RewindHermeticityAuditor.deduplicateConfigIoFindings(combined)
         } else {
             emptyList()

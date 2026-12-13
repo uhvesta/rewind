@@ -3916,6 +3916,7 @@ fn append_signature_next_actions(
     classifications: &[crate::log_signatures::LogSignatureMatch],
     failed_tests: &[DiagnosedFailedTest],
     project_dir_str: &str,
+    extra_log_path: Option<&str>,
     next_actions: &mut Vec<DiagnoseNextAction>,
 ) {
     use crate::log_signatures::SignatureCategory;
@@ -3945,17 +3946,21 @@ fn append_signature_next_actions(
                 });
             }
             SignatureCategory::Code => {
-                // Preserve existing `rewind_check` / `rewind_gradle_check_build` actions when
-                // test assertion failures are already covered by `failed_tests`.
+                // Preserve existing `rewind_check` / `rewind_gradle_check_build` / `fix_compile_error`
+                // actions when test assertion or compiler errors are already covered.
                 let is_compile_msg = m
                     .matched_text
                     .to_ascii_lowercase()
                     .contains("compilation failed");
-                if failed_tests.is_empty() && (next_actions.is_empty() || is_compile_msg) {
+                if failed_tests.is_empty()
+                    && !next_actions.iter().any(|a| a.tool == "fix_compile_error")
+                    && (next_actions.is_empty() || is_compile_msg)
+                {
                     next_actions.push(DiagnoseNextAction {
                         tool: "rewind_why_failed".to_string(),
                         args: json!({
                             "project_dir": project_dir_str,
+                            "log": extra_log_path,
                             "signature_id": m.id,
                             "command": m.next_commands.first().cloned().unwrap_or_default(),
                         }),
@@ -3965,6 +3970,330 @@ fn append_signature_next_actions(
             }
         }
     }
+}
+
+fn is_gradle_log_framework_frame(class_name: &str) -> bool {
+    const FRAMEWORK_PREFIXES: &[&str] = &[
+        "org.junit.",
+        "junit.",
+        "org.opentest4j.",
+        "java.",
+        "javax.",
+        "jdk.",
+        "sun.",
+        "org.gradle.",
+        "worker.org.gradle.",
+        "org.assertj.",
+        "org.hamcrest.",
+        "org.mockito.",
+    ];
+    FRAMEWORK_PREFIXES
+        .iter()
+        .any(|prefix| class_name.starts_with(prefix))
+}
+
+fn parse_stack_frame_class_and_method(line: &str) -> Option<(String, String)> {
+    let rest = line.trim().strip_prefix("at ")?;
+    let before_paren = rest.split('(').next()?.trim();
+    if before_paren.is_empty() {
+        return None;
+    }
+    let without_module = before_paren
+        .rsplit_once('/')
+        .map(|(_, right)| right)
+        .unwrap_or(before_paren);
+    let (class_name, method_name) = without_module.rsplit_once('.')?;
+    let class_name = class_name.trim();
+    let method_name = method_name.trim();
+    if class_name.is_empty()
+        || method_name.is_empty()
+        || class_name.contains(char::is_whitespace)
+        || method_name.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    Some((class_name.to_string(), method_name.to_string()))
+}
+
+fn recover_fqcn_from_log_block(
+    simple_class: &str,
+    method_name: &str,
+    block_lines: &[String],
+) -> String {
+    if simple_class.contains('.') || simple_class.starts_with("Gradle Test Executor") {
+        return simple_class.to_string();
+    }
+    let dot_suffix = format!(".{simple_class}");
+    let dollar_suffix = format!("${simple_class}");
+    for line in block_lines {
+        if let Some((cls, _)) = parse_stack_frame_class_and_method(line) {
+            if !is_gradle_log_framework_frame(&cls)
+                && (cls == simple_class
+                    || cls.ends_with(&dot_suffix)
+                    || cls.ends_with(&dollar_suffix))
+            {
+                return cls;
+            }
+        }
+    }
+    for line in block_lines {
+        if let Some((cls, frame_method)) = parse_stack_frame_class_and_method(line) {
+            if !is_gradle_log_framework_frame(&cls)
+                && frame_method == method_name
+                && cls.contains('.')
+            {
+                return cls;
+            }
+        }
+    }
+    simple_class.to_string()
+}
+
+fn parse_gradle_log_failed_tests(
+    body: &str,
+    default_task: Option<&str>,
+) -> Vec<TestFailureCandidate> {
+    let lines: Vec<&str> = body.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let mut out = Vec::new();
+    let mut current_task: Option<String> = None;
+    let mut i = 0;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+
+        if let Some(rest) = trimmed.strip_prefix("> Task ") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                if tok.starts_with(':') {
+                    current_task = Some(tok.to_string());
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some(without_failed) = trimmed.strip_suffix(" FAILED") {
+            if let Some((raw_lhs, raw_rhs)) = without_failed.split_once(" > ") {
+                let lhs = raw_lhs.trim();
+                let rhs = raw_rhs.trim();
+                if !lhs.is_empty()
+                    && !rhs.is_empty()
+                    && (!lhs.contains(char::is_whitespace)
+                        || lhs.starts_with("Gradle Test Executor"))
+                {
+                    let method_name = normalize_junit_method_name(rhs);
+                    let mut j = i + 1;
+                    let mut block_lines: Vec<String> = Vec::new();
+                    while j < lines.len() {
+                        let next = lines[j];
+                        if next.starts_with(' ') || next.starts_with('\t') {
+                            block_lines.push(next.trim_end().to_string());
+                            j += 1;
+                        } else if next.trim().is_empty() {
+                            let keep_blank = lines.get(j + 1).is_some_and(|after| {
+                                (after.starts_with(' ') || after.starts_with('\t')) && {
+                                    let t = after.trim_start();
+                                    t.starts_with("at ")
+                                        || t.starts_with("Caused by:")
+                                        || t.starts_with("Suppressed:")
+                                }
+                            });
+                            if keep_blank {
+                                block_lines.push(String::new());
+                                j += 1;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+
+                    let mut failure_type: Option<String> = None;
+                    let mut message: Option<String> = None;
+                    if let Some(first_trimmed) = block_lines
+                        .iter()
+                        .map(|l| l.trim())
+                        .find(|t| !t.is_empty() && !t.starts_with("at "))
+                    {
+                        let looks_like_exception_type = |s: &str| -> bool {
+                            !s.contains(char::is_whitespace)
+                                && (s.contains('.')
+                                    || s.ends_with("Error")
+                                    || s.ends_with("Exception")
+                                    || s.ends_with("Failure"))
+                        };
+                        if let Some((ty, msg)) = first_trimmed.split_once(": ") {
+                            if looks_like_exception_type(ty) {
+                                failure_type = Some(ty.to_string());
+                                message = non_empty_opt(Some(msg.to_string()));
+                            } else {
+                                message = Some(first_trimmed.to_string());
+                            }
+                        } else if looks_like_exception_type(first_trimmed) {
+                            failure_type = Some(first_trimmed.to_string());
+                            message = Some(first_trimmed.to_string());
+                        } else {
+                            message = Some(first_trimmed.to_string());
+                        }
+                    }
+
+                    let class_name =
+                        recover_fqcn_from_log_block(lhs, &method_name, &block_lines);
+                    let raw_stack_trace =
+                        (!block_lines.is_empty()).then(|| block_lines.join("\n"));
+                    let task_path = current_task
+                        .clone()
+                        .or_else(|| default_task.map(str::to_string));
+                    if !method_name.is_empty() {
+                        out.push(TestFailureCandidate {
+                            class_name,
+                            method_name,
+                            task_path,
+                            failure_type,
+                            message,
+                            raw_stack_trace,
+                        });
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    out
+}
+
+pub(crate) fn find_latest_capsule_for_project(project_dir: &Path) -> Option<PathBuf> {
+    if !project_dir.exists() {
+        return None;
+    }
+
+    let mut candidates: BTreeSet<PathBuf> = BTreeSet::new();
+    let root_candidate = project_dir.join("build/reports/rewind/capsule-v1.json");
+    if root_candidate.is_file() {
+        candidates.insert(root_candidate);
+    }
+
+    if let Ok(Some(subproject_cap)) = crate::capsule::find_latest_capsule(project_dir) {
+        if subproject_cap.is_file() {
+            candidates.insert(subproject_cap);
+        }
+    }
+
+    let dot_rewind_dir = project_dir.join(".rewind");
+    let dot_rewind_cap = dot_rewind_dir.join("capsule-v1.json");
+    if dot_rewind_cap.is_file() {
+        candidates.insert(dot_rewind_cap);
+    }
+    if dot_rewind_dir.is_dir() {
+        for entry in walkdir::WalkDir::new(&dot_rewind_dir)
+            .max_depth(4)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if entry.file_type().is_file()
+                && entry.file_name().to_str() == Some("capsule-v1.json")
+            {
+                candidates.insert(entry.into_path());
+            }
+        }
+    }
+
+    let mut ranked: Vec<(std::time::SystemTime, PathBuf)> = candidates
+        .into_iter()
+        .map(|p| {
+            let mtime = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            (mtime, p)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().next().map(|(_, p)| p)
+}
+
+pub(crate) fn load_latest_capsule_for_project(
+    project_dir: &Path,
+) -> Option<(PathBuf, crate::capsule::CapsuleV1)> {
+    let path = find_latest_capsule_for_project(project_dir)?;
+    let raw = fs::read_to_string(&path).ok()?;
+    let capsule = crate::capsule::CapsuleV1::from_json_str(&raw).ok()?;
+    Some((path, capsule))
+}
+
+pub(crate) fn capsule_exception_chain_messages(
+    summary: Option<&str>,
+    chain: &[crate::capsule::CapsuleExceptionEntry],
+) -> (Option<String>, Option<String>, Option<String>, Vec<String>) {
+    let first_line = |s: &str| -> String {
+        s.lines()
+            .next()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .unwrap_or(s)
+            .to_string()
+    };
+
+    let mut full_chain: Vec<String> = Vec::new();
+    let mut push_unique = |msg: &str| {
+        let owned = msg.to_string();
+        if !full_chain.contains(&owned) {
+            full_chain.push(owned);
+        }
+    };
+
+    let mut non_wrapper_type: Option<String> = None;
+    let mut last_type: Option<String> = None;
+    let mut last_non_wrapper_msg: Option<String> = None;
+    let mut last_msg: Option<String> = None;
+
+    if let Some(s) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(s);
+        let line = first_line(s);
+        last_msg = Some(line.clone());
+        if !crate::gradle::failure::is_wrapper_message(s) {
+            last_non_wrapper_msg = Some(line);
+        }
+    }
+
+    for entry in chain {
+        let msg_trimmed = entry
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ty_trimmed = entry
+            .r#type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(m) = msg_trimmed {
+            push_unique(m);
+            let line = first_line(m);
+            last_msg = Some(line.clone());
+            if !crate::gradle::failure::is_wrapper_message(m) {
+                last_non_wrapper_msg = Some(line);
+            }
+        }
+
+        if let Some(ty) = ty_trimmed {
+            last_type = Some(ty.to_string());
+            let is_wrapper_entry =
+                msg_trimmed.is_some_and(crate::gradle::failure::is_wrapper_message);
+            if !is_wrapper_entry {
+                non_wrapper_type = Some(ty.to_string());
+            }
+        }
+    }
+
+    let failure_type = non_wrapper_type.or(last_type);
+    let wrapper_message = full_chain.first().cloned();
+    let root_cause = last_non_wrapper_msg.or(last_msg);
+
+    (failure_type, wrapper_message, root_cause, full_chain)
 }
 
 pub fn run_gradle_diagnose(params: &GradleDiagnoseParams) -> Result<GradleDiagnoseReport> {
@@ -3987,6 +4316,12 @@ pub fn run_gradle_diagnose_with_log(
             format!("failed to parse failure report '{}'", report_path.display())
         })?;
         Some(parsed)
+    } else {
+        None
+    };
+
+    let capsule_loaded = if raw_report.is_none() && params.report_path.is_none() {
+        load_latest_capsule_for_project(&project_dir)
     } else {
         None
     };
@@ -4073,6 +4408,126 @@ pub fn run_gradle_diagnose_with_log(
                 worker_exit: None,
             });
         }
+    } else if let Some((_, ref cap)) = capsule_loaded {
+        for tr in cap
+            .test_runs
+            .iter()
+            .filter(|tr| tr.outcome.eq_ignore_ascii_case("FAILED"))
+        {
+            let class_name = tr.class_name.as_deref().unwrap_or("").trim().to_string();
+            let method_name = normalize_junit_method_name(&tr.method_name);
+            if class_name.is_empty() || method_name.is_empty() {
+                continue;
+            }
+            let (failure_type, _wrapper, root, _chain) = capsule_exception_chain_messages(
+                tr.failure_message.as_deref(),
+                &tr.exception_chain,
+            );
+            let raw_stack = (!tr.failure_stack.is_empty()).then(|| tr.failure_stack.join("\n"));
+            test_candidates.push(TestFailureCandidate {
+                class_name,
+                method_name,
+                task_path: non_empty_opt(Some(tr.task_path.clone())),
+                failure_type,
+                message: non_empty_opt(tr.failure_message.clone()).or(root),
+                raw_stack_trace: non_empty_opt(raw_stack),
+            });
+        }
+
+        for f in &cap.failures {
+            let class_name = f.class_name.as_deref().unwrap_or("").trim().to_string();
+            let method_name =
+                normalize_junit_method_name(f.method_name.as_deref().unwrap_or(""));
+            if class_name.is_empty() || method_name.is_empty() {
+                continue;
+            }
+            let (failure_type, _wrapper, root, _chain) =
+                capsule_exception_chain_messages(f.summary.as_deref(), &f.exception_chain);
+            test_candidates.push(TestFailureCandidate {
+                class_name,
+                method_name,
+                task_path: non_empty_opt(Some(f.task_path.clone())),
+                failure_type,
+                message: root.or_else(|| non_empty_opt(f.summary.clone())),
+                raw_stack_trace: None,
+            });
+        }
+
+        let mut push_capsule_task =
+            |task_path: &str,
+             summary: Option<&str>,
+             exception_chain: &[crate::capsule::CapsuleExceptionEntry]| {
+                let tp = task_path.trim().to_string();
+                if tp.is_empty() || !seen_failed_tasks.insert(tp.clone()) {
+                    return;
+                }
+                let (failure_type, wrapper, root, chain) =
+                    capsule_exception_chain_messages(summary, exception_chain);
+                let root_cause_kind = (!chain.is_empty()).then(|| {
+                    crate::gradle::failure::classify_cause_chain(
+                        Some(&tp),
+                        &chain,
+                        root.as_deref(),
+                        false,
+                    )
+                });
+                failed_tasks.push(DiagnosedFailedTask {
+                    task_path: tp,
+                    failure_type,
+                    message: root.clone().or_else(|| wrapper.clone()),
+                    stack_trace: None,
+                    stack_frames_omitted: None,
+                    wrapper_message: wrapper.filter(|w| Some(w) != root.as_ref()),
+                    root_cause: root,
+                    root_cause_kind,
+                    where_location: None,
+                    compiler_errors: Vec::new(),
+                    worker_exit: None,
+                });
+            };
+
+        for f in cap.failures.iter().filter(|f| {
+            let has_test_id = f
+                .class_name
+                .as_deref()
+                .is_some_and(|c| !c.trim().is_empty())
+                && f.method_name
+                    .as_deref()
+                    .is_some_and(|m| !m.trim().is_empty());
+            !has_test_id && !f.task_path.trim().is_empty()
+        }) {
+            let tp = f.task_path.trim();
+            let (_, _, _, chain) =
+                capsule_exception_chain_messages(f.summary.as_deref(), &f.exception_chain);
+            let task_has_richer = chain.is_empty()
+                && cap.tasks.iter().any(|t| {
+                    t.task_path.trim() == tp
+                        && t.outcome.eq_ignore_ascii_case("FAILED")
+                        && (t.failure_summary
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                            || !t.exception_chain.is_empty())
+                });
+            if !task_has_richer {
+                push_capsule_task(tp, f.summary.as_deref(), &f.exception_chain);
+            }
+        }
+
+        for t in cap
+            .tasks
+            .iter()
+            .filter(|t| t.outcome.eq_ignore_ascii_case("FAILED"))
+        {
+            push_capsule_task(&t.task_path, t.failure_summary.as_deref(), &t.exception_chain);
+        }
+
+        for f in cap
+            .failures
+            .iter()
+            .filter(|f| !f.task_path.trim().is_empty())
+        {
+            push_capsule_task(&f.task_path, f.summary.as_deref(), &f.exception_chain);
+        }
     }
 
     let xml_files = collect_junit_xml_files(&project_dir)?;
@@ -4111,9 +4566,9 @@ pub fn run_gradle_diagnose_with_log(
     let log_analysis = extra_log
         .as_ref()
         .map(|(_, body)| crate::gradle::failure::parse_gradle_log(body));
-    // A failure-report.json left by a previous build (this build failed before Layer 0 wrote
-    // one, e.g. at configuration time) is not this build's evidence.
-    let report_stale = match (&log_analysis, &extra_log, &raw_report) {
+    // A failure-report.json or capsule-v1.json left by a previous build (this build failed
+    // before Layer 0 wrote one, e.g. at configuration time, or passed) is not this build's evidence.
+    let raw_report_stale = match (&log_analysis, &extra_log, &raw_report) {
         (Some(la), Some((_, body)), Some(_)) => {
             let report_tasks: Vec<String> =
                 failed_tasks.iter().map(|t| t.task_path.clone()).collect();
@@ -4121,6 +4576,26 @@ pub fn run_gradle_diagnose_with_log(
         }
         _ => false,
     };
+    let capsule_stale = match (&log_analysis, &extra_log, &capsule_loaded) {
+        (Some(la), Some((_, body)), Some((_, cap))) => {
+            let cap_has_failure = cap
+                .build_outcome
+                .as_deref()
+                .is_some_and(|o| o.eq_ignore_ascii_case("FAILED"))
+                || !cap.failures.is_empty()
+                || !failed_tasks.is_empty()
+                || !failed_tests.is_empty();
+            if la.build_succeeded && !la.build_failed && cap_has_failure {
+                true
+            } else {
+                let report_tasks: Vec<String> =
+                    failed_tasks.iter().map(|t| t.task_path.clone()).collect();
+                !crate::gradle::failure::report_matches_log(la, body, &report_tasks)
+            }
+        }
+        _ => false,
+    };
+    let report_stale = raw_report_stale || capsule_stale;
     let stale_report_tasks: Vec<String> = if report_stale {
         let tasks = failed_tasks.iter().map(|t| t.task_path.clone()).collect();
         failed_tasks.clear();
@@ -4130,7 +4605,8 @@ pub fn run_gradle_diagnose_with_log(
     } else {
         Vec::new()
     };
-    let raw_report = raw_report.filter(|_| !report_stale);
+    let raw_report = raw_report.filter(|_| !raw_report_stale);
+    let active_capsule = capsule_loaded.filter(|_| !capsule_stale);
     let mut log_failures: Vec<crate::gradle::failure::GradleLogFailure> = Vec::new();
     if let Some(ref la) = log_analysis {
         log_failures = la.failures.clone();
@@ -4225,6 +4701,28 @@ pub fn run_gradle_diagnose_with_log(
         }
     }
 
+    let default_test_task: Option<&str> = failed_tasks
+        .iter()
+        .find(|t| is_test_task_path(&t.task_path))
+        .map(|t| t.task_path.as_str());
+    if let Some((_, body)) = &extra_log {
+        let log_test_candidates = parse_gradle_log_failed_tests(body, default_test_task);
+        let new_candidates: Vec<TestFailureCandidate> = log_test_candidates
+            .into_iter()
+            .filter(|cand| {
+                !failed_tests.iter().any(|ft| {
+                    ft.method_name == cand.method_name
+                        && (ft.class_name == cand.class_name
+                            || (!cand.class_name.contains('.')
+                                && ft.class_name.ends_with(&format!(".{}", cand.class_name))))
+                })
+            })
+            .collect();
+        if !new_candidates.is_empty() {
+            failed_tests.extend(merge_test_candidates(new_candidates, params.max_stack_frames));
+        }
+    }
+
     // Worker deaths: `processLedger` / `crashDiagnostics` name the signal and exit code that
     // Gradle's own message ("finished with non-zero exit value 143") only hints at.
     let hang_analysis = raw_report
@@ -4264,6 +4762,40 @@ pub fn run_gradle_diagnose_with_log(
     }
 
     let mut owned_sig_sources: Vec<(String, String)> = Vec::new();
+    if let Some((_, ref cap)) = active_capsule {
+        for f in cap.failures.iter().filter(|f| f.task_path.trim().is_empty()) {
+            let (ftype, _wrapper, root, chain) =
+                capsule_exception_chain_messages(f.summary.as_deref(), &f.exception_chain);
+            let kind_label = if f.kind.trim().is_empty() {
+                "build"
+            } else {
+                f.kind.trim()
+            };
+            let src = format!("capsule:{kind_label}");
+            if let Some(ft) = ftype {
+                owned_sig_sources.push((src.clone(), ft));
+            }
+            for msg in &chain {
+                owned_sig_sources.push((src.clone(), msg.clone()));
+            }
+            if !chain.is_empty() && !log_failures.iter().any(|lf| lf.task_path.is_none()) {
+                let kind = crate::gradle::failure::classify_cause_chain(
+                    None,
+                    &chain,
+                    root.as_deref(),
+                    false,
+                );
+                log_failures.push(crate::gradle::failure::GradleLogFailure {
+                    task_path: None,
+                    where_location: None,
+                    what_went_wrong: chain,
+                    root_cause: root,
+                    kind,
+                    details: Vec::new(),
+                });
+            }
+        }
+    }
     // Keyword signatures only see failure-relevant log text (failure block, failed task and
     // failed test output), never the lines of passing tests or a successful build.
     let sig_log: Option<(String, String)> = match (&extra_log, &log_analysis) {
@@ -4392,10 +4924,33 @@ pub fn run_gradle_diagnose_with_log(
         });
     }
 
+    if failed_tasks.is_empty() {
+        if let Some(la) = log_analysis.as_ref().filter(|la| la.compiler_error_count > 0) {
+            let first = la.compiler_errors.first();
+            next_actions.push(DiagnoseNextAction {
+                tool: "fix_compile_error".to_string(),
+                args: json!({
+                    "project_dir": project_dir_str,
+                    "file": first.map(|c| c.file.clone()),
+                    "line": first.map(|c| c.line),
+                    "message": first.map(|c| c.message.clone()),
+                }),
+                reason: match first {
+                    Some(c) => format!("Compilation failed: fix {}", c.display()),
+                    None => {
+                        "Compilation failed: check the compiler error output in the console log"
+                            .to_string()
+                    }
+                },
+            });
+        }
+    }
+
     append_signature_next_actions(
         &failure_classifications,
         &failed_tests,
         &project_dir_str,
+        extra_log.as_ref().map(|(p, _)| p.as_str()),
         &mut next_actions,
     );
 
@@ -4403,25 +4958,70 @@ pub fn run_gradle_diagnose_with_log(
         .as_ref()
         .and_then(|r| non_empty_opt(r.status.clone()));
     let log_says_failed = log_analysis.as_ref().is_some_and(|la| la.build_failed);
+    let capsule_says_failed = active_capsule.as_ref().is_some_and(|(_, cap)| {
+        cap.build_outcome
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case("FAILED"))
+            || !cap.failures.is_empty()
+            || cap
+                .tasks
+                .iter()
+                .any(|t| t.outcome.eq_ignore_ascii_case("FAILED"))
+            || cap
+                .test_runs
+                .iter()
+                .any(|t| t.outcome.eq_ignore_ascii_case("FAILED"))
+    });
     let has_failures = !failed_tests.is_empty()
         || !failed_tasks.is_empty()
         || !failure_classifications.is_empty()
         || !log_failures.is_empty()
-        || log_says_failed;
+        || log_says_failed
+        || capsule_says_failed
+        || log_analysis
+            .as_ref()
+            .is_some_and(|la| la.compiler_error_count > 0);
     let report_indicates_pass = matches!(
         report_status.as_deref().map(str::to_ascii_lowercase).as_deref(),
         Some("passed" | "pass" | "success" | "ok" | "no_failures_found")
     );
+    let capsule_indicates_pass = active_capsule.as_ref().is_some_and(|(_, cap)| {
+        !capsule_says_failed
+            && matches!(
+                cap.build_outcome
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("passed" | "pass" | "success" | "ok")
+            )
+    });
     let mut evidence: Vec<String> = Vec::new();
-    if report_stale {
+    if raw_report_stale {
         evidence.push(format!(
             "failure-report.json is stale: its failed task(s) {} do not appear in this console log (a previous build wrote it); ignored",
             stale_report_tasks.join(", ")
         ));
+    } else if capsule_stale {
+        let detail = if stale_report_tasks.is_empty() {
+            "capsule-v1.json is stale against this console log (a previous build wrote it); ignored"
+                .to_string()
+        } else {
+            format!(
+                "capsule-v1.json is stale: its failed task(s) {} do not match this console log (a previous build wrote it); ignored",
+                stale_report_tasks.join(", ")
+            )
+        };
+        evidence.push(detail);
     } else if report_found {
         evidence.push(format!(
             "failure-report.json (status={})",
             report_status.as_deref().unwrap_or("unset")
+        ));
+    } else if let Some((_, ref cap)) = active_capsule {
+        evidence.push(format!(
+            "capsule-v1.json (buildOutcome={})",
+            cap.build_outcome.as_deref().unwrap_or("unset")
         ));
     }
     if hang_analysis.is_some() {
@@ -4448,9 +5048,16 @@ pub fn run_gradle_diagnose_with_log(
             "console log {src} ({outcome}, {} failure block(s))",
             la.failures.len()
         ));
-        if la.build_failed && !report_stale && (!report_found || report_indicates_pass) {
+        if la.build_failed
+            && !report_stale
+            && ((!report_found && active_capsule.is_none())
+                || report_indicates_pass
+                || capsule_indicates_pass)
+        {
             evidence.push(if report_found {
                 "failure-report.json says the build passed but the console log shows a failure; the log wins".to_string()
+            } else if active_capsule.is_some() {
+                "capsule-v1.json says the build passed but the console log shows a failure; the log wins".to_string()
             } else {
                 "no failure-report.json (configuration-time failures and stale-report cleanup leave none); status comes from the console log".to_string()
             });
@@ -4485,6 +5092,14 @@ pub fn run_gradle_diagnose_with_log(
             .or_else(|| {
                 if !failed_tests.is_empty() {
                     Some("test_failure".to_string())
+                } else if failed_tasks
+                    .iter()
+                    .any(|t| t.root_cause_kind.as_deref() == Some("compilation"))
+                    || log_analysis
+                        .as_ref()
+                        .is_some_and(|la| la.compiler_error_count > 0)
+                {
+                    Some("compilation_failure".to_string())
                 } else if !failed_tasks.is_empty() {
                     Some("build_failure".to_string())
                 } else if log_failures.iter().any(|f| f.task_path.is_none()) {
@@ -4493,7 +5108,10 @@ pub fn run_gradle_diagnose_with_log(
                     m.category == crate::log_signatures::SignatureCategory::Infra
                 }) {
                     Some("infra_failure".to_string())
-                } else if !failure_classifications.is_empty() || log_says_failed {
+                } else if !failure_classifications.is_empty()
+                    || log_says_failed
+                    || capsule_says_failed
+                {
                     Some("build_failure".to_string())
                 } else {
                     None
@@ -4501,26 +5119,51 @@ pub fn run_gradle_diagnose_with_log(
             })
     };
 
-    let executed_tasks = raw_report
-        .as_ref()
-        .map(|r| {
-            r.executed_tasks
-                .iter()
-                .map(|t| t.as_path().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+    let (executed_tasks, final_report_path, final_report_found, schema_version, java_version) =
+        if let Some((ref cap_path, ref cap)) = active_capsule {
+            let mut tasks: Vec<&crate::capsule::CapsuleTaskRecord> = cap.tasks.iter().collect();
+            tasks.sort_by_key(|t| t.order);
+            let executed = tasks
+                .into_iter()
+                .map(|t| t.task_path.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+            (
+                executed,
+                cap_path.to_string_lossy().into_owned(),
+                true,
+                Some(cap.schema_version.clone()),
+                cap.host.jvm_version.clone(),
+            )
+        } else {
+            let executed = raw_report
+                .as_ref()
+                .map(|r| {
+                    r.executed_tasks
+                        .iter()
+                        .map(|t| t.as_path().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                executed,
+                report_path.to_string_lossy().into_owned(),
+                report_found,
+                raw_report.as_ref().and_then(|r| r.schema_version.clone()),
+                raw_report.as_ref().and_then(|r| r.java_version.clone()),
+            )
+        };
 
     Ok(GradleDiagnoseReport {
         status,
         kind,
         project_dir: project_dir_str,
-        report_path: report_path.to_string_lossy().into_owned(),
-        report_found,
+        report_path: final_report_path,
+        report_found: final_report_found,
         xml_files_scanned,
-        schema_version: raw_report.as_ref().and_then(|r| r.schema_version.clone()),
+        schema_version,
         gradle_version: raw_report.as_ref().and_then(|r| r.gradle_version.clone()),
-        java_version: raw_report.as_ref().and_then(|r| r.java_version.clone()),
+        java_version,
         task_order_seed: raw_report.as_ref().and_then(|r| r.task_order_seed.clone()),
         rewind_seed: raw_report.as_ref().and_then(|r| r.rewind_seed.clone()),
         executed_tasks,
@@ -8588,6 +9231,104 @@ fi
         assert_eq!(rep.next_actions[0].args["line"], 17);
     }
 
+    #[test]
+    fn diagnose_log_only_extracts_failed_test_fqcn_and_check_next_action() {
+        let log = "> Task :test\n\nCounterTest > counterBuggy() FAILED\n    java.lang.AssertionError: expected:<2> but was:<1>\n        at org.junit.jupiter.api.AssertionUtils.fail(AssertionUtils.java:55)\n        at app//dev.rewind.examples.CounterTest.counterBuggy(CounterTest.java:42)\n\n> Task :test FAILED\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':test'.\n> There were failing tests. See the report at: file:///w/build/reports/tests/test/index.html\n\nBUILD FAILED in 3s\n";
+        let (_d, rep) = diagnose_dir_with_log(None, log);
+        assert_eq!(rep.status, "failed");
+        assert_eq!(rep.kind.as_deref(), Some("test_failure"));
+        assert_eq!(rep.failed_tests.len(), 1);
+        let ft = &rep.failed_tests[0];
+        assert_eq!(ft.class_name, "dev.rewind.examples.CounterTest");
+        assert_eq!(ft.method_name, "counterBuggy");
+        assert_eq!(ft.task_path.as_deref(), Some(":test"));
+        assert_eq!(ft.failure_type.as_deref(), Some("java.lang.AssertionError"));
+        assert_eq!(ft.message.as_deref(), Some("expected:<2> but was:<1>"));
+        assert!(ft.stack_trace.is_some());
+        assert_eq!(rep.next_actions[0].tool, "rewind_check");
+        assert_eq!(
+            rep.next_actions[0].args["target"],
+            "dev.rewind.examples.CounterTest#counterBuggy"
+        );
+        assert_eq!(rep.next_actions[0].args["gradle_task"], ":test");
+    }
+
+    #[test]
+    fn diagnose_log_only_compile_error_is_distinct_compilation_failure() {
+        let gradle_compile_log = "> Task :core:compileJava FAILED\n/w/core/src/main/java/a/B.java:17: error: incompatible types: String cannot be converted to int\n        int x = \"s\";\n                ^\n1 error\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':core:compileJava'.\n> Compilation failed; see the compiler error output for details.\n\nBUILD FAILED in 3s\n";
+        let (_d, rep) = diagnose_dir_with_log(None, gradle_compile_log);
+        assert_eq!(rep.status, "failed");
+        assert_eq!(rep.kind.as_deref(), Some("compilation_failure"));
+        assert_eq!(rep.next_actions[0].tool, "fix_compile_error");
+        assert!(rep
+            .next_actions
+            .iter()
+            .all(|a| a.tool != "rewind_why_failed" && a.tool != "rewind_gradle_check_build"));
+
+        let raw_javac_log = "/w/core/src/main/java/a/B.java:21: error: cannot find symbol\n  symbol:   variable missing\n";
+        let (_d, raw_rep) = diagnose_dir_with_log(None, raw_javac_log);
+        assert_eq!(raw_rep.status, "failed");
+        assert_eq!(raw_rep.kind.as_deref(), Some("compilation_failure"));
+        assert!(raw_rep.failed_tasks.is_empty());
+        assert_eq!(raw_rep.next_actions[0].tool, "fix_compile_error");
+        assert_eq!(
+            raw_rep.next_actions[0].args["file"],
+            "/w/core/src/main/java/a/B.java"
+        );
+        assert_eq!(raw_rep.next_actions[0].args["line"], 21);
+        assert!(raw_rep
+            .next_actions
+            .iter()
+            .all(|a| a.tool != "rewind_why_failed"));
+    }
+
+    #[test]
+    fn diagnose_log_only_task_failure_carries_log_and_never_self_loops() {
+        let task_log = "> Task :app:generateConfig FAILED\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':app:generateConfig'.\n> Cannot read template /w/build/gen/schema.json (No such file or directory)\n\nBUILD FAILED in 1s\n";
+        let (dir, rep) = diagnose_dir_with_log(None, task_log);
+        let expected_log = dir.path().join("console.log").to_string_lossy().into_owned();
+        assert_eq!(rep.status, "failed");
+        assert_eq!(rep.kind.as_deref(), Some("build_failure"));
+        let why_actions: Vec<&DiagnoseNextAction> = rep
+            .next_actions
+            .iter()
+            .filter(|a| a.tool == "rewind_why_failed")
+            .collect();
+        assert!(!why_actions.is_empty(), "{:?}", rep.next_actions);
+        for action in why_actions {
+            assert_eq!(action.args["log"], expected_log);
+        }
+        assert!(rep.next_actions.iter().any(|a| {
+            a.tool == "rewind_gradle_check_build"
+                && a.args["tasks"] == json!([":app:generateConfig"])
+        }));
+        assert!(rep
+            .next_actions
+            .iter()
+            .all(|a| a.tool != "rewind_gradle_diagnose"));
+
+        let sig_only_log = "FAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed.\n> Compilation failed during custom script\n\nBUILD FAILED in 1s\n";
+        let (sig_dir, sig_rep) = diagnose_dir_with_log(None, sig_only_log);
+        let expected_sig_log = sig_dir
+            .path()
+            .join("console.log")
+            .to_string_lossy()
+            .into_owned();
+        let sig_why: Vec<&DiagnoseNextAction> = sig_rep
+            .next_actions
+            .iter()
+            .filter(|a| a.tool == "rewind_why_failed")
+            .collect();
+        assert!(!sig_why.is_empty(), "{:?}", sig_rep.next_actions);
+        for action in sig_why {
+            assert_eq!(action.args["log"], expected_sig_log);
+        }
+        assert!(sig_rep
+            .next_actions
+            .iter()
+            .all(|a| a.tool != "rewind_gradle_diagnose"));
+    }
+
     /// Like `diagnose_dir_with_log`, plus extra files (JUnit XML) relative to the project.
     fn diagnose_dir_with_files(
         report: Option<serde_json::Value>,
@@ -9732,5 +10473,165 @@ REWIND_TEST_JAVA_EXE=/bin/java"#;
         assert!(!init_script.contains("sun.net."));
         assert!(!init_script.contains("rewind.taskOrderSeed"));
         assert!(!init_script.contains("rewind.junit"));
+    }
+
+    fn sample_missing_file_capsule_json() -> Value {
+        json!({
+            "schemaVersion": "rewind-capsule/v1",
+            "createdAt": "2026-12-13T18:00:00Z",
+            "profileTier": "tier0",
+            "requestedTasks": [":verifyBuildInfo"],
+            "buildOutcome": "FAILED",
+            "host": {
+                "os": "Mac OS X",
+                "jvmVersion": "17.0.10"
+            },
+            "tasks": [
+                {
+                    "order": 0,
+                    "taskPath": ":genBuildInfo",
+                    "startMs": 10,
+                    "durationMs": 20,
+                    "outcome": "EXECUTED"
+                },
+                {
+                    "order": 1,
+                    "taskPath": ":verifyBuildInfo",
+                    "startMs": 30,
+                    "durationMs": 5,
+                    "outcome": "FAILED",
+                    "failureSummary": "Execution failed for task ':verifyBuildInfo'.",
+                    "exceptionChain": [
+                        {
+                            "type": "org.gradle.api.tasks.TaskExecutionException",
+                            "message": "Execution failed for task ':verifyBuildInfo'."
+                        },
+                        {
+                            "type": "java.io.FileNotFoundException",
+                            "message": "build/generated/build-info.txt (No such file or directory)"
+                        }
+                    ]
+                }
+            ],
+            "failures": [
+                {
+                    "kind": "task",
+                    "taskPath": ":verifyBuildInfo",
+                    "summary": "Execution failed for task ':verifyBuildInfo'.",
+                    "exceptionChain": [
+                        {
+                            "type": "org.gradle.api.tasks.TaskExecutionException",
+                            "message": "Execution failed for task ':verifyBuildInfo'."
+                        },
+                        {
+                            "type": "java.io.FileNotFoundException",
+                            "message": "build/generated/build-info.txt (No such file or directory)"
+                        }
+                    ]
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn diagnose_falls_back_to_capsule_v1_in_build_reports_when_failure_report_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path();
+        let report_dir = proj.join("build/reports/rewind");
+        fs::create_dir_all(&report_dir).unwrap();
+        fs::write(
+            report_dir.join("capsule-v1.json"),
+            serde_json::to_string_pretty(&sample_missing_file_capsule_json()).unwrap(),
+        )
+        .unwrap();
+
+        let report = run_gradle_diagnose(&GradleDiagnoseParams {
+            project_dir: Some(proj.to_string_lossy().into_owned()),
+            report_path: None,
+            max_stack_frames: 15,
+        })
+        .unwrap();
+
+        assert_eq!(report.status, "failed");
+        assert!(report.report_found);
+        assert!(report.report_path.ends_with("capsule-v1.json"));
+        assert_eq!(report.schema_version.as_deref(), Some("rewind-capsule/v1"));
+        assert_eq!(report.java_version.as_deref(), Some("17.0.10"));
+        assert_eq!(report.executed_tasks, vec![":genBuildInfo", ":verifyBuildInfo"]);
+        assert_eq!(report.failed_tasks.len(), 1);
+        let ft = &report.failed_tasks[0];
+        assert_eq!(ft.task_path, ":verifyBuildInfo");
+        assert_eq!(
+            ft.root_cause.as_deref(),
+            Some("build/generated/build-info.txt (No such file or directory)")
+        );
+        assert_eq!(
+            ft.wrapper_message.as_deref(),
+            Some("Execution failed for task ':verifyBuildInfo'.")
+        );
+        assert_eq!(ft.root_cause_kind.as_deref(), Some("missing_file"));
+        assert!(!report.next_actions.is_empty());
+        assert!(
+            report.evidence.iter().any(|e| e.contains("capsule-v1.json")),
+            "{:?}",
+            report.evidence
+        );
+    }
+
+    #[test]
+    fn diagnose_falls_back_to_capsule_v1_in_dot_rewind_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path();
+        let dot_rewind = proj.join(".rewind");
+        fs::create_dir_all(&dot_rewind).unwrap();
+        fs::write(
+            dot_rewind.join("capsule-v1.json"),
+            serde_json::to_string_pretty(&sample_missing_file_capsule_json()).unwrap(),
+        )
+        .unwrap();
+
+        let report = run_gradle_diagnose(&GradleDiagnoseParams {
+            project_dir: Some(proj.to_string_lossy().into_owned()),
+            report_path: None,
+            max_stack_frames: 15,
+        })
+        .unwrap();
+
+        assert_eq!(report.status, "failed");
+        assert!(report.report_found);
+        assert!(report.report_path.contains(".rewind"));
+        assert_eq!(report.failed_tasks.len(), 1);
+        assert_eq!(report.failed_tasks[0].task_path, ":verifyBuildInfo");
+    }
+
+    #[test]
+    fn diagnose_ignores_stale_capsule_v1_against_passing_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path();
+        let report_dir = proj.join("build/reports/rewind");
+        fs::create_dir_all(&report_dir).unwrap();
+        fs::write(
+            report_dir.join("capsule-v1.json"),
+            serde_json::to_string_pretty(&sample_missing_file_capsule_json()).unwrap(),
+        )
+        .unwrap();
+        let log = proj.join("passing.log");
+        fs::write(&log, "> Task :verifyBuildInfo\nBUILD SUCCESSFUL in 1s\n").unwrap();
+
+        let report = run_gradle_diagnose_with_log(
+            &GradleDiagnoseParams {
+                project_dir: Some(proj.to_string_lossy().into_owned()),
+                report_path: None,
+                max_stack_frames: 15,
+            },
+            Some(&log),
+        )
+        .unwrap();
+
+        assert_eq!(report.status, "no_failures_found");
+        assert!(report.report_stale);
+        assert!(!report.report_found);
+        assert!(report.failed_tasks.is_empty());
+        assert!(report.evidence.iter().any(|e| e.contains("capsule-v1.json is stale")));
     }
 }

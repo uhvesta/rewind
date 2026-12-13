@@ -301,10 +301,12 @@ pub fn analyze_failure(
             confidence_warning,
         });
     }
-    let (failing_events, _) = store.read_run_events(failing_dir)?;
-    if is_blocker_or_non_target_run(failing_run, &failing_events) {
+    let failing_events_arc = crate::runner::global_parent_events_cache()
+        .get_or_load(&failing_dir.join("events.jsonl"))?;
+    let failing_events: &[CanonicalEvent] = failing_events_arc.as_slice();
+    if is_blocker_or_non_target_run(failing_run, failing_events) {
         let confidence_warning =
-            Some(format_blocker_or_non_target_warning(failing_run, &failing_events));
+            Some(format_blocker_or_non_target_warning(failing_run, failing_events));
         return Ok(AnalysisResult {
             failing_run_id: failing_run.run_id.clone(),
             deciding_step: None,
@@ -667,7 +669,7 @@ pub fn analyze_failure(
         let Ok((pass_events, _)) = store.read_run_events(&pass_dir) else {
             continue;
         };
-        let (shared_prefix, div_opt) = find_schedule_divergence(&pass_events, &failing_events);
+        let (shared_prefix, div_opt) = find_schedule_divergence(&pass_events, failing_events);
         if let Some(div) = div_opt {
             let replace = match &best_div {
                 None => true,
@@ -690,7 +692,7 @@ pub fn analyze_failure(
     let confidence_warning = compute_confidence_warning(
         failing_run,
         true,
-        &failing_events,
+        failing_events,
         deciding_step,
         deciding_range,
         divergence_aborted.get(),
