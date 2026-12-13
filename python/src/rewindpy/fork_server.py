@@ -318,15 +318,17 @@ def _describe_exit(wait_status: int | None, returncode: int | None = None) -> tu
         code = os.WEXITSTATUS(wait_status)
     else:
         return None, f"has wait status {wait_status}"
+    # Keep the raw status machine-readable ("wait_status=N" / "returncode=N"): callers parse it.
+    raw = f"returncode={returncode}" if returncode is not None else f"wait_status={wait_status}"
     if sig is not None:
         try:
             name = signal.Signals(sig).name
         except ValueError:
             name = f"signal {sig}"
-        return None, f"was killed by {name} ({sig})"
+        return None, f"was killed by {name} ({sig}, {raw})"
     assert code is not None
-    hint = " (Rewind process watchdog: wall-clock timeout or parent death)" if code == 137 else ""
-    return code, f"exited with code {code}{hint}"
+    hint = ": Rewind process watchdog, wall-clock timeout or parent death" if code == 137 else ""
+    return code, f"exited with code {code} ({raw}{hint})"
 
 
 def _reconcile_attempt_result(
