@@ -200,6 +200,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     );
 
     private static final String VARHANDLE_OWNER = "java/lang/invoke/VarHandle";
+    private static final String VARHANDLES = "dev/rewind/rt/RewindVarHandles";
 
     private static final Set<String> VARHANDLE_METHODS = unmodifiableSet(
             "get", "getVolatile", "getAcquire", "getOpaque", "getPlain",
@@ -3763,6 +3764,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
 
             tryEmitReflectiveInvalidationHook(opcode, owner, name, descriptor);
+            if (tryRegisterVarHandleFactory(opcode, owner, name, descriptor, isInterface)) {
+                return;
+            }
 
             if (!isClinit && tryRewriteCollectionShadowLock(opcode, owner, name, descriptor)) {
                 return;
@@ -4144,7 +4148,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicTarget",
                         "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
                 if (isWeakCas) {
-                    emitWeakCasOrInvoke(opcode, owner, name, descriptor, isInterface);
+                    emitWeakCasOrInvoke(opcode, owner, name, descriptor, isInterface, targetLocal, argLocals, argTypes);
                 } else {
                     super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                 }
@@ -5017,11 +5021,39 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 String owner,
                 String name,
                 String descriptor,
-                boolean isInterface
+                boolean isInterface,
+                int receiverLocal,
+                int[] argLocals,
+                Type[] argTypes
         ) {
             if (enclosing.computeMaxsMode) {
                 throw new RequiresComputeFramesException();
             }
+            // Receiver and arguments are on the stack and also in the given locals.
+            // A1:BC-13: a spurious failure may replace the real access only when that access would not throw
+            // (receiver, coordinates, index, access mode, value types); otherwise the real access runs.
+            Label doRealLabel = new Label();
+            Label endLabel = new Label();
+            Label noInjectLabel = new Label();
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "armed", "()Z", false);
+            super.visitJumpInsn(Opcodes.IFEQ, doRealLabel);
+            loadLocal(receiverLocal);
+            push(argLocals.length);
+            newArray(Type.getType(Object.class));
+            for (int i = 0; i < argLocals.length; i++) {
+                dup();
+                push(i);
+                loadLocal(argLocals[i]);
+                box(argTypes[i]);
+                arrayStore(Type.getType(Object.class));
+            }
+            super.visitLdcInsn(owner);
+            super.visitLdcInsn(name);
+            super.visitLdcInsn(descriptor);
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "weakCasLegal",
+                    "(Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z",
+                    false);
+            super.visitJumpInsn(Opcodes.IFEQ, noInjectLabel);
             super.visitLdcInsn(owner);
             super.visitLdcInsn(name);
             pushFileLine();
@@ -5032,11 +5064,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Z",
                     false
             );
-            Label doRealLabel = new Label();
-            Label endLabel = new Label();
             super.visitJumpInsn(Opcodes.IFEQ, doRealLabel);
 
-            Type[] argTypes = Type.getArgumentTypes(descriptor);
             for (int i = argTypes.length - 1; i >= 0; i--) {
                 super.visitInsn(argTypes[i].getSize() == 2 ? Opcodes.POP2 : Opcodes.POP);
             }
@@ -5044,9 +5073,86 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             super.visitInsn(Opcodes.ICONST_0);
             super.visitJumpInsn(Opcodes.GOTO, endLabel);
 
+            // Same scheduling point the injection probe would have taken.
+            super.visitLabel(noInjectLabel);
+            super.visitLdcInsn(owner);
+            super.visitLdcInsn(name);
+            pushFileLine();
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "weakCasAccess",
+                    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
+
             super.visitLabel(doRealLabel);
             super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
             super.visitLabel(endLabel);
+        }
+
+        /**
+         * A1:BC-11: records the memory location of every VarHandle created in instrumented code (also in
+         * {@code <clinit>}, where {@code static final} handles are made), so VarHandle accesses get canonical
+         * location ids. The program's own factory call is emitted unchanged; the hook only observes its
+         * arguments and result.
+         */
+        private boolean tryRegisterVarHandleFactory(
+                int opcode,
+                String owner,
+                String name,
+                String descriptor,
+                boolean isInterface
+        ) {
+            if (opcode == Opcodes.INVOKEVIRTUAL && "java/lang/invoke/MethodHandles$Lookup".equals(owner)) {
+                if (("findVarHandle".equals(name) || "findStaticVarHandle".equals(name))
+                        && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;"
+                        .equals(descriptor)) {
+                    int typeLocal = newLocal(Type.getType(Class.class));
+                    storeLocal(typeLocal);
+                    int nameLocal = newLocal(Type.getType(String.class));
+                    storeLocal(nameLocal);
+                    int recvLocal = newLocal(Type.getType(Class.class));
+                    storeLocal(recvLocal);
+                    loadLocal(recvLocal);
+                    loadLocal(nameLocal);
+                    loadLocal(typeLocal);
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    super.visitInsn(Opcodes.DUP);
+                    loadLocal(recvLocal);
+                    loadLocal(nameLocal);
+                    push("findStaticVarHandle".equals(name));
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "registerFieldHandle",
+                            "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/String;Z)V", false);
+                    return true;
+                }
+                if ("unreflectVarHandle".equals(name)
+                        && "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;".equals(descriptor)) {
+                    super.visitInsn(Opcodes.DUP_X1);                                   // f, lookup, f
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface); // f, vh
+                    super.visitInsn(Opcodes.DUP_X1);                                   // vh, f, vh
+                    super.visitInsn(Opcodes.SWAP);                                     // vh, vh, f
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "registerReflectedFieldHandle",
+                            "(Ljava/lang/Object;Ljava/lang/reflect/Field;)V", false);
+                    return true;
+                }
+                return false;
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "java/lang/invoke/MethodHandles".equals(owner)
+                    && "arrayElementVarHandle".equals(name)
+                    && "(Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;".equals(descriptor)) {
+                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                super.visitInsn(Opcodes.DUP);
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "registerArrayElementHandle",
+                        "(Ljava/lang/Object;)V", false);
+                return true;
+            }
+            if (opcode == Opcodes.INVOKEVIRTUAL && VARHANDLE_OWNER.equals(owner)
+                    && ("withInvokeExactBehavior".equals(name) || "withInvokeBehavior".equals(name))
+                    && "()Ljava/lang/invoke/VarHandle;".equals(descriptor)) {
+                super.visitInsn(Opcodes.DUP);                                          // vh, vh
+                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);   // vh, vh2
+                super.visitInsn(Opcodes.DUP_X1);                                       // vh2, vh, vh2
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "registerDerivedHandle",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)V", false);
+                return true;
+            }
+            return false;
         }
 
         private boolean tryRewriteVarHandle(
@@ -5093,48 +5199,54 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             boolean establishHb = !name.endsWith("Opaque") && !name.endsWith("Plain")
                     && !"get".equals(name) && !"set".equals(name);
             int coordinates = argTypes.length - (read ? 0 : cas || exchange ? 2 : 1);
-            boolean instrument = staleReadsEnabled && coordinates >= 0
+            // A1:BC-12: the target-aware path is emitted whatever the transform-time staleReads flag; the runtime
+            // guard (RewindVarHandles.tracking: stale reads or race detection, both per session) selects it.
+            boolean instrument = coordinates >= 0
                     && (write || retType.getSort() != Type.VOID)
                     && (!cas || retType.equals(Type.BOOLEAN_TYPE))
                     && (!exchange || retType.equals(argTypes[coordinates])
                             || (isReference(retType) && isReference(argTypes[coordinates])))
                     && (!read || isSupportedVarHandleStaleType(retType));
+            if (!instrument && !weak) {
+                super.visitLdcInsn(owner);
+                super.visitLdcInsn(name);
+                pushFileLine();
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onVarHandleAccess",
+                        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
+                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                return true;
+            }
+            int[] args = new int[argTypes.length];
+            for (int i = args.length - 1; i >= 0; i--) {
+                args[i] = newLocal(argTypes[i]);
+                storeLocal(args[i]);
+            }
+            int handle = newLocal(Type.getObjectType(owner));
+            storeLocal(handle);
             Label normal = new Label();
             Label done = new Label();
             if (instrument) {
-                super.visitFieldInsn(Opcodes.GETSTATIC, HOOKS, "STALE_READS_ACTIVE", "Z");
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "tracking", "()Z", false);
                 super.visitJumpInsn(Opcodes.IFEQ, normal);
-                int[] args = new int[argTypes.length];
-                for (int i = args.length - 1; i >= 0; i--) {
-                    args[i] = newLocal(argTypes[i]);
-                    storeLocal(args[i]);
-                }
-                int handle = newLocal(Type.getObjectType(owner));
-                dup();
-                storeLocal(handle);
-                int target = coordinates > 0 && isReference(argTypes[0]) ? args[0] : handle;
+                // Location = (handle, first reference coordinate, second coordinate boxed): A1:BC-11.
+                int c0 = coordinates > 0 && isReference(argTypes[0]) ? args[0] : -1;
+                int c1 = coordinates > 1 ? args[1] : -1;
+                Type c1Type = coordinates > 1 ? argTypes[1] : null;
                 int oldVal = -1;
                 if (write) {
-                    // Capture the real prior value before set* mutates the location so stale-read
-                    // history has the actual pre-write value without fabricating 0/null.
+                    // A1:BC-06: the prior value is read inside the hook (toMethodHandle(GET), only for known
+                    // stale-eligible locations), never by a synthetic signature-polymorphic call whose guessed
+                    // descriptor an exact handle rejects.
                     oldVal = newLocal(Type.getType(Object.class));
                     loadLocal(handle);
-                    Type[] coordTypes = new Type[coordinates];
-                    for (int i = 0; i < coordinates; i++) {
-                        coordTypes[i] = argTypes[i];
-                        loadLocal(args[i]);
-                    }
-                    super.visitMethodInsn(
-                            Opcodes.INVOKEVIRTUAL,
-                            VARHANDLE_OWNER,
-                            "get",
-                            Type.getMethodDescriptor(Type.getType(Object.class), coordTypes),
-                            false
-                    );
+                    pushVarHandleCoordinates(c0, c1, c1Type);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "captureOld",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", false);
                     storeLocal(oldVal);
                 }
+                loadLocal(handle);
                 for (int arg : args) loadLocal(arg);
-                if (weak) emitWeakCasOrInvoke(opcode, owner, name, descriptor, isInterface);
+                if (weak) emitWeakCasOrInvoke(opcode, owner, name, descriptor, isInterface, handle, args, argTypes);
                 else super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
 
                 int result = -1;
@@ -5143,7 +5255,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     storeLocal(result);
                     if (read || establishHb) {
                         loadLocal(handle);
-                        loadLocal(target);
+                        pushVarHandleCoordinates(c0, c1, c1Type);
                         loadLocal(result);
                         if (!read) box(retType);
                         push(establishHb);
@@ -5164,7 +5276,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         ifCmp(retType, NE, skipWrite);
                     }
                     loadLocal(handle);
-                    loadLocal(target);
+                    pushVarHandleCoordinates(c0, c1, c1Type);
                     if (write) {
                         loadLocal(oldVal);
                     } else if (cas) {
@@ -5193,8 +5305,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     super.visitLdcInsn(name);
                     push(establishHb);
                     pushFileLine();
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "varHandleRecordWrite",
-                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;ZLjava/lang/String;I)V",
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "varHandleRecordWrite",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;ZLjava/lang/String;I)V",
                             false);
                     mark(skipWrite);
                     if (!write) loadLocal(result);
@@ -5202,8 +5314,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 goTo(done);
                 mark(normal);
             }
+            loadLocal(handle);
+            for (int arg : args) loadLocal(arg);
             if (weak) {
-                emitWeakCasOrInvoke(opcode, owner, name, descriptor, isInterface);
+                emitWeakCasOrInvoke(opcode, owner, name, descriptor, isInterface, handle, args, argTypes);
             } else {
                 super.visitLdcInsn(owner);
                 super.visitLdcInsn(name);
@@ -5229,41 +5343,56 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     || sort == Type.ARRAY;
         }
 
+        /** Pushes (first reference coordinate or null, second coordinate boxed or null) for RewindVarHandles. */
+        private void pushVarHandleCoordinates(int c0, int c1, Type c1Type) {
+            if (c0 >= 0) {
+                loadLocal(c0);
+            } else {
+                super.visitInsn(Opcodes.ACONST_NULL);
+            }
+            if (c1 >= 0) {
+                loadLocal(c1);
+                box(c1Type);
+            } else {
+                super.visitInsn(Opcodes.ACONST_NULL);
+            }
+        }
+
         private void emitVarHandleMaybeStaleCall(Type retType) {
             switch (retType.getSort()) {
                 case Type.INT:
                     super.visitMethodInsn(
                             Opcodes.INVOKESTATIC,
-                            HOOKS,
+                            VARHANDLES,
                             "varHandleMaybeStaleInt",
-                            "(Ljava/lang/Object;Ljava/lang/Object;IZLjava/lang/String;I)I",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;IZLjava/lang/String;I)I",
                             false
                     );
                     break;
                 case Type.LONG:
                     super.visitMethodInsn(
                             Opcodes.INVOKESTATIC,
-                            HOOKS,
+                            VARHANDLES,
                             "varHandleMaybeStaleLong",
-                            "(Ljava/lang/Object;Ljava/lang/Object;JZLjava/lang/String;I)J",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;JZLjava/lang/String;I)J",
                             false
                     );
                     break;
                 case Type.BOOLEAN:
                     super.visitMethodInsn(
                             Opcodes.INVOKESTATIC,
-                            HOOKS,
+                            VARHANDLES,
                             "varHandleMaybeStaleBoolean",
-                            "(Ljava/lang/Object;Ljava/lang/Object;ZZLjava/lang/String;I)Z",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;ZZLjava/lang/String;I)Z",
                             false
                     );
                     break;
                 default:
                     super.visitMethodInsn(
                             Opcodes.INVOKESTATIC,
-                            HOOKS,
+                            VARHANDLES,
                             "varHandleMaybeStaleObject",
-                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;ZLjava/lang/String;I)Ljava/lang/Object;",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;ZLjava/lang/String;I)Ljava/lang/Object;",
                             false
                     );
                     if (!"java/lang/Object".equals(retType.getInternalName())) {

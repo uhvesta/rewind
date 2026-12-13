@@ -3900,6 +3900,19 @@ public final class RewindScheduler {
             boolean establishHb,
             String loc
     ) {
+        recordWeakWrite(target, fieldId, oldVal, newVal, establishHb, loc, true);
+    }
+
+    /** {@code staleHistory == false}: location of unknown identity (A1:BC-11); happens-before only. */
+    public void recordWeakWrite(
+            Object target,
+            String fieldId,
+            Object oldVal,
+            Object newVal,
+            boolean establishHb,
+            String loc,
+            boolean staleHistory
+    ) {
         if (Thread.currentThread() == FAST_SINGLE_THREAD || !active || target == null
                 || !(config.staleReads || (establishHb && config.detectRaces))) {
             return;
@@ -3912,7 +3925,7 @@ public final class RewindScheduler {
             expungeStaleFieldWritesLocked();
             String safeFieldId = fieldId != null ? fieldId : "";
             FieldKey lookup = new FieldKey(target, safeFieldId, null);
-            if (config.staleReads) {
+            if (config.staleReads && staleHistory) {
                 ArrayDeque<WriteRecord> history = staleFieldWrites.get(lookup);
                 if (history == null) {
                     history = new ArrayDeque<>(MAX_WRITE_HISTORY);
@@ -3981,6 +3994,18 @@ public final class RewindScheduler {
             boolean establishHb,
             String loc
     ) {
+        return maybeStaleWeakRead(target, fieldId, actualVal, establishHb, loc, true);
+    }
+
+    /** {@code allowStale == false}: location of unknown identity (A1:BC-11); happens-before only. */
+    public Object maybeStaleWeakRead(
+            Object target,
+            String fieldId,
+            Object actualVal,
+            boolean establishHb,
+            String loc,
+            boolean allowStale
+    ) {
         if (Thread.currentThread() == FAST_SINGLE_THREAD || !active || target == null
                 || !(config.staleReads || (establishHb && config.detectRaces))) {
             return actualVal;
@@ -4000,7 +4025,7 @@ public final class RewindScheduler {
                     me.hbClock = vcMerge(me.hbClock, writeClock);
                 }
             }
-            if (!config.staleReads) return actualVal;
+            if (!config.staleReads || !allowStale) return actualVal;
             ArrayDeque<WriteRecord> history = staleFieldWrites.get(lookup);
             if (history == null || history.isEmpty()) {
                 return actualVal;

@@ -1,0 +1,479 @@
+package dev.rewind.rt;
+
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+
+/**
+ * VarHandle memory-location identity and the weak-memory hooks of rewritten VarHandle / atomic call sites
+ * (A1:BC-06, BC-11, BC-12, BC-13).
+ *
+ * <p>A VarHandle names a memory location only together with its coordinates. The transformer registers every
+ * handle created by instrumented code ({@code Lookup.findVarHandle}, {@code findStaticVarHandle},
+ * {@code unreflectVarHandle}, {@code MethodHandles.arrayElementVarHandle}, and {@code withInvoke*Behavior}
+ * derivations), and the location of an access is then canonical:
+ * <ul>
+ *   <li>field handles use the same {@code (receiver, "owner#name")} key as the plain field hooks (static fields:
+ *   the interned owner name as target), so VarHandle and plain accesses of one field share one history and
+ *   distinct handles for the same field do not split it;</li>
+ *   <li>array element handles use {@code (array, "[index]")}, so distinct elements never alias;</li>
+ *   <li>handles of any other origin (created in uninstrumented code, byte-array/ByteBuffer views, memory segments)
+ *   have no known location: they keep happens-before edges keyed by handle identity but never take part in
+ *   stale-read substitution (a recorded coverage gap instead of a possibly wrong value).</li>
+ * </ul>
+ *
+ * <p>The old value of a {@code set*} is read here, never by a synthetic signature-polymorphic call in the program
+ * (an exact handle rejects any guessed call-site type), and only for known, stale-eligible locations.
+ */
+public final class RewindVarHandles {
+
+    static final String VARHANDLE_OWNER = "java/lang/invoke/VarHandle";
+
+    static final int KIND_INSTANCE_FIELD = 1;
+    static final int KIND_STATIC_FIELD = 2;
+    static final int KIND_ARRAY_ELEMENT = 3;
+
+    /** Canonical location family of one registered VarHandle. */
+    static final class Location {
+        final int kind;
+        /** Owner internal name for field handles, null for array element handles. */
+        final String owner;
+        final String fieldId;
+        /** Interned owner name: the target the plain static-field hooks use ({@code ldc owner}). */
+        final Object staticTarget;
+
+        Location(int kind, String owner, String fieldName) {
+            this.kind = kind;
+            this.owner = owner;
+            this.fieldId = owner != null ? owner + "#" + fieldName : null;
+            this.staticTarget = kind == KIND_STATIC_FIELD && owner != null ? owner.intern() : null;
+        }
+
+        /**
+         * Known locations take part in stale reads. (Open, pre-existing: plain writes of a volatile field are not
+         * recorded in stale history, so a VarHandle plain-mode read of a volatile field that is also written
+         * plainly can be offered a value a happens-before-later volatile write overwrote; see F-JVMSEM-06.)
+         */
+        boolean staleEligible() {
+            return true;
+        }
+    }
+
+    private static final class Key extends WeakReference<Object> {
+        private final int hash;
+
+        Key(Object referent, ReferenceQueue<Object> queue) {
+            super(referent, queue);
+            this.hash = System.identityHashCode(referent);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof Key)) {
+                return false;
+            }
+            Object a = get();
+            return a != null && a == ((Key) o).get();
+        }
+    }
+
+    private static final Object LOCK = new Object();
+    private static final ReferenceQueue<Object> QUEUE = new ReferenceQueue<Object>();
+    private static final Map<Key, Location> REGISTRY = new HashMap<Key, Location>();
+    /** Unknown handles already reported as a coverage gap (identity, weak). */
+    private static final Map<Key, Boolean> REPORTED_UNKNOWN = new HashMap<Key, Boolean>();
+
+    private RewindVarHandles() {
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Registration (emitted right after the program's own factory call; never changes its result)
+    // ---------------------------------------------------------------------------------------------------------
+
+    /** After {@code Lookup.findVarHandle} / {@code findStaticVarHandle}. */
+    public static void registerFieldHandle(Object vh, Class<?> recv, String name, boolean isStatic) {
+        if (vh == null || recv == null || name == null) {
+            return;
+        }
+        put(vh, new Location(isStatic ? KIND_STATIC_FIELD : KIND_INSTANCE_FIELD,
+                recv.getName().replace('.', '/'), name));
+    }
+
+    /** After {@code Lookup.unreflectVarHandle}. */
+    public static void registerReflectedFieldHandle(Object vh, Field field) {
+        if (vh == null || field == null) {
+            return;
+        }
+        boolean isStatic = Modifier.isStatic(field.getModifiers());
+        put(vh, new Location(isStatic ? KIND_STATIC_FIELD : KIND_INSTANCE_FIELD,
+                field.getDeclaringClass().getName().replace('.', '/'), field.getName()));
+    }
+
+    /** After {@code MethodHandles.arrayElementVarHandle}. */
+    public static void registerArrayElementHandle(Object vh) {
+        if (vh == null) {
+            return;
+        }
+        put(vh, new Location(KIND_ARRAY_ELEMENT, null, null));
+    }
+
+    /** After {@code VarHandle.withInvokeExactBehavior()} / {@code withInvokeBehavior()}: same location. */
+    public static void registerDerivedHandle(Object source, Object derived) {
+        if (source == null || derived == null || source == derived) {
+            return;
+        }
+        Location loc = lookup(source);
+        if (loc != null) {
+            put(derived, loc);
+        }
+    }
+
+    static Location lookup(Object vh) {
+        if (vh == null) {
+            return null;
+        }
+        synchronized (LOCK) {
+            return REGISTRY.get(new Key(vh, null));
+        }
+    }
+
+    private static void put(Object vh, Location loc) {
+        synchronized (LOCK) {
+            expungeLocked();
+            REGISTRY.put(new Key(vh, QUEUE), loc);
+        }
+    }
+
+    private static void expungeLocked() {
+        java.lang.ref.Reference<?> r;
+        while ((r = QUEUE.poll()) != null) {
+            REGISTRY.remove(r);
+            REPORTED_UNKNOWN.remove(r);
+        }
+    }
+
+    /** Test-only. */
+    static void resetForTest() {
+        synchronized (LOCK) {
+            REGISTRY.clear();
+            REPORTED_UNKNOWN.clear();
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Location resolution
+    // ---------------------------------------------------------------------------------------------------------
+
+    /** Resolved (target, fieldId, staleEligible) of one access; {@code target == null} means "no location". */
+    static final class Resolved {
+        final Object target;
+        final String fieldId;
+        final boolean stale;
+
+        Resolved(Object target, String fieldId, boolean stale) {
+            this.target = target;
+            this.fieldId = fieldId;
+            this.stale = stale;
+        }
+    }
+
+    /**
+     * @param c0 first coordinate when it is a reference (receiver / array), else null
+     * @param c1 second coordinate, boxed (array index), else null
+     */
+    static Resolved resolve(Object vh, Object c0, Object c1, String sourceFile, int line) {
+        Location loc = lookup(vh);
+        if (loc != null) {
+            switch (loc.kind) {
+                case KIND_STATIC_FIELD:
+                    return new Resolved(loc.staticTarget, loc.fieldId, loc.staleEligible());
+                case KIND_INSTANCE_FIELD:
+                    return new Resolved(c0, loc.fieldId, loc.staleEligible());
+                case KIND_ARRAY_ELEMENT: {
+                    Integer index = arrayIndex(c1);
+                    if (c0 != null && index != null) {
+                        return new Resolved(c0, "[" + index + "]", true);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        reportUnknown(vh, sourceFile, line);
+        // Unknown location: happens-before edges keyed by handle identity (as before), no stale substitution.
+        Object target = c0 != null ? c0 : vh;
+        return new Resolved(target, "vh#" + RewindHooks.identityHashCode(vh), false);
+    }
+
+    /** An int index coordinate as the access converts it ({@code asType} widening of byte/short/char). */
+    static Integer arrayIndex(Object c1) {
+        if (c1 instanceof Integer) {
+            return (Integer) c1;
+        }
+        if (c1 instanceof Short || c1 instanceof Byte) {
+            return ((Number) c1).intValue();
+        }
+        if (c1 instanceof Character) {
+            return (int) ((Character) c1).charValue();
+        }
+        return null;
+    }
+
+    private static void reportUnknown(Object vh, String sourceFile, int line) {
+        if (vh == null || !RewindHooks.STALE_READS_ACTIVE) {
+            return;
+        }
+        synchronized (LOCK) {
+            expungeLocked();
+            if (REPORTED_UNKNOWN.put(new Key(vh, QUEUE), Boolean.TRUE) != null) {
+                return;
+            }
+        }
+        String where = sourceFile != null ? sourceFile : "unknown";
+        RewindInstrumentationCoverage.record(where, RewindInstrumentationCoverage.KIND_DEGRADED,
+                "varhandle_unknown_location: handle not created by instrumented findVarHandle/"
+                        + "findStaticVarHandle/unreflectVarHandle/arrayElementVarHandle (" + describe(vh)
+                        + ") at " + RewindHooks.fileLoc(sourceFile, line)
+                        + "; no stale-read substitution for it", null);
+    }
+
+    private static String describe(Object vh) {
+        try {
+            return String.valueOf(vh);
+        } catch (Throwable t) {
+            return vh.getClass().getName();
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Hooks of the rewritten VarHandle access (only reached when tracking() was true at the call site)
+    // ---------------------------------------------------------------------------------------------------------
+
+    /** Runtime guard of the target-aware VarHandle path: stale reads or race detection (A1:BC-12). */
+    public static boolean tracking() {
+        return RewindHooks.STALE_READS_ACTIVE || RewindScheduler.isDetectRacesActive();
+    }
+
+    /** Scheduler on: weak-CAS injection is possible (args are boxed only then). */
+    public static boolean armed() {
+        return RewindScheduler.isActive();
+    }
+
+    /**
+     * The value a {@code set*} is about to overwrite, read without a program-visible signature-polymorphic call,
+     * or {@link RewindScheduler#UNKNOWN_OLD_VALUE}.
+     */
+    public static Object captureOld(Object vh, Object c0, Object c1) {
+        if (!RewindHooks.STALE_READS_ACTIVE || !RewindScheduler.isActive() || vh == null) {
+            return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        Location loc = lookup(vh);
+        if (loc == null || !loc.staleEligible()) {
+            return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+        switch (loc.kind) {
+            case KIND_ARRAY_ELEMENT: {
+                Integer index = arrayIndex(c1);
+                if (c0 == null || index == null) {
+                    return RewindScheduler.UNKNOWN_OLD_VALUE;
+                }
+                try {
+                    return java.lang.reflect.Array.get(c0, index);
+                } catch (Throwable t) {
+                    return RewindScheduler.UNKNOWN_OLD_VALUE;
+                }
+            }
+            case KIND_INSTANCE_FIELD:
+                if (c0 == null) {
+                    return RewindScheduler.UNKNOWN_OLD_VALUE;
+                }
+                return RewindVarHandleSupport.readPlain(vh, new Object[] {c0});
+            case KIND_STATIC_FIELD:
+                return RewindVarHandleSupport.readPlain(vh, new Object[0]);
+            default:
+                return RewindScheduler.UNKNOWN_OLD_VALUE;
+        }
+    }
+
+    public static void varHandleRecordWrite(
+            Object vh, Object c0, Object c1, Object oldVal, Object newVal, String methodName,
+            boolean establishHb, String sourceFile, int line) {
+        String opName = (methodName != null && !methodName.isEmpty()) ? methodName : "set";
+        Object checkTarget = c0 != null ? c0 : vh;
+        RewindHooks.onVarHandleAccess(VARHANDLE_OWNER, opName, sourceFile, line);
+        RewindHooks.onAtomicTarget(checkTarget, VARHANDLE_OWNER, opName, sourceFile, line);
+        if ((!RewindHooks.STALE_READS_ACTIVE && !(establishHb && RewindScheduler.isDetectRacesActive()))
+                || !RewindScheduler.isActive() || vh == null) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return;
+        }
+        Resolved r = resolve(vh, c0, c1, sourceFile, line);
+        if (r.target == null) {
+            return;
+        }
+        sched.recordWeakWrite(r.target, r.fieldId, oldVal, newVal, establishHb,
+                RewindHooks.fileLoc(sourceFile, line), r.stale);
+    }
+
+    public static Object varHandleMaybeStaleObject(
+            Object vh, Object c0, Object c1, Object actualVal, boolean establishHb, String sourceFile, int line) {
+        String opName = establishHb ? "getVolatile" : "get";
+        Object checkTarget = c0 != null ? c0 : vh;
+        RewindHooks.onVarHandleAccess(VARHANDLE_OWNER, opName, sourceFile, line);
+        RewindHooks.onAtomicTarget(checkTarget, VARHANDLE_OWNER, opName, sourceFile, line);
+        if ((!RewindHooks.STALE_READS_ACTIVE && !(establishHb && RewindScheduler.isDetectRacesActive()))
+                || !RewindScheduler.isActive() || vh == null) {
+            return actualVal;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return actualVal;
+        }
+        Resolved r = resolve(vh, c0, c1, sourceFile, line);
+        if (r.target == null) {
+            return actualVal;
+        }
+        return sched.maybeStaleWeakRead(r.target, r.fieldId, actualVal, establishHb,
+                RewindHooks.fileLoc(sourceFile, line), r.stale);
+    }
+
+    public static int varHandleMaybeStaleInt(
+            Object vh, Object c0, Object c1, int actualVal, boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(vh, c0, c1, Integer.valueOf(actualVal), establishHb, sourceFile, line);
+        return res instanceof Integer ? (Integer) res : actualVal;
+    }
+
+    public static long varHandleMaybeStaleLong(
+            Object vh, Object c0, Object c1, long actualVal, boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(vh, c0, c1, Long.valueOf(actualVal), establishHb, sourceFile, line);
+        return res instanceof Long ? (Long) res : actualVal;
+    }
+
+    public static boolean varHandleMaybeStaleBoolean(
+            Object vh, Object c0, Object c1, boolean actualVal, boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(vh, c0, c1, Boolean.valueOf(actualVal), establishHb, sourceFile, line);
+        return res instanceof Boolean ? (Boolean) res : actualVal;
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Weak CAS spurious-failure injection (A1:BC-13)
+    // ---------------------------------------------------------------------------------------------------------
+
+    /**
+     * Whether a spurious failure may replace this weak CAS: only when the real operation would not throw
+     * (receiver/coordinates/index/access mode/types valid). Otherwise the real access must run and throw.
+     *
+     * @param receiver the VarHandle or the atomic object
+     * @param args     every call argument, boxed (coordinates, expected, new value)
+     */
+    public static boolean weakCasLegal(Object receiver, Object[] args, String owner, String name, String descriptor) {
+        if (receiver == null || args == null) {
+            return false;
+        }
+        try {
+            if (VARHANDLE_OWNER.equals(owner)) {
+                // Only field / array-element handles: their failure modes are fully checked below. View and
+                // memory-segment handles add others (alignment, bounds of the backing buffer, liveness).
+                return lookup(receiver) != null
+                        && RewindVarHandleSupport.weakCasLegal(receiver, args, name, descriptor);
+            }
+            return atomicWeakCasLegal(receiver, args);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    static boolean atomicWeakCasLegal(Object receiver, Object[] args) {
+        String cn = receiver.getClass().getName();
+        // Subclasses or custom updater implementations run user code; never second-guess them.
+        if (!cn.startsWith("java.util.concurrent.atomic.")) {
+            return false;
+        }
+        if (receiver instanceof AtomicIntegerArray) {
+            return inBounds(args, ((AtomicIntegerArray) receiver).length());
+        }
+        if (receiver instanceof AtomicLongArray) {
+            return inBounds(args, ((AtomicLongArray) receiver).length());
+        }
+        if (receiver instanceof AtomicReferenceArray) {
+            return inBounds(args, ((AtomicReferenceArray<?>) receiver).length());
+        }
+        try {
+            if (receiver instanceof AtomicIntegerFieldUpdater) {
+                if (args.length < 1) {
+                    return false;
+                }
+                @SuppressWarnings("unchecked")
+                AtomicIntegerFieldUpdater<Object> u = (AtomicIntegerFieldUpdater<Object>) receiver;
+                u.get(args[0]); // the same receiver access check the CAS performs
+                return true;
+            }
+            if (receiver instanceof AtomicLongFieldUpdater) {
+                if (args.length < 1) {
+                    return false;
+                }
+                @SuppressWarnings("unchecked")
+                AtomicLongFieldUpdater<Object> u = (AtomicLongFieldUpdater<Object>) receiver;
+                u.get(args[0]);
+                return true;
+            }
+            if (receiver instanceof AtomicReferenceFieldUpdater) {
+                if (args.length < 3) {
+                    return false;
+                }
+                @SuppressWarnings("unchecked")
+                AtomicReferenceFieldUpdater<Object, Object> u = (AtomicReferenceFieldUpdater<Object, Object>) receiver;
+                // A fresh expected value can never match: a side-effect-free CAS that performs the receiver and
+                // new-value type checks of the real one.
+                u.compareAndSet(args[0], new Object(), args[2]);
+                return true;
+            }
+        } catch (Throwable t) {
+            return false;
+        }
+        // AtomicInteger/Long/Boolean/Reference, AtomicStamped/MarkableReference: only the receiver can be invalid.
+        return true;
+    }
+
+    private static boolean inBounds(Object[] args, int length) {
+        if (args.length < 1 || !(args[0] instanceof Integer)) {
+            return false;
+        }
+        int i = (Integer) args[0];
+        return i >= 0 && i < length;
+    }
+
+    /** The scheduling point of a weak CAS whose failure may not be injected (same as the injection probe's). */
+    public static void weakCasAccess(String owner, String methodName, String sourceFile, int line) {
+        if (!RewindScheduler.isActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return;
+        }
+        String prefix = (owner != null && owner.contains("VarHandle")) ? "varhandle." : "atomic.";
+        sched.onWeakMemOpAccess(prefix, owner, methodName, RewindHooks.fileLoc(sourceFile, line));
+    }
+}
