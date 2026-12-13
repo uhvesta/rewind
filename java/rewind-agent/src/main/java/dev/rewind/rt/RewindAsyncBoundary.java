@@ -271,7 +271,12 @@ public final class RewindAsyncBoundary {
         int busyWorkersForPool = getPoolBusyCount(executor);
         if (executor instanceof ThreadPoolExecutor) {
             ThreadPoolExecutor tpe = (ThreadPoolExecutor) executor;
-            return !tpe.isShutdown() && busyWorkersForPool < tpe.getMaximumPoolSize();
+            // Compare against the live worker count, not the maximum: a TPE grows past its core size
+            // only when the queue refuses a task, so a task queued behind workers that are busy with
+            // tracked tasks (which need this thread's turn to finish) cannot arrive while we hold the
+            // turn; waiting would only burn the full timeout (A1:AS-03). A worker created for this
+            // task by execute() is already counted in getPoolSize() when this runs.
+            return !tpe.isShutdown() && busyWorkersForPool < tpe.getPoolSize();
         }
         if (executor instanceof ForkJoinPool) {
             ForkJoinPool fjp = (ForkJoinPool) executor;

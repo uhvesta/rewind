@@ -1333,4 +1333,59 @@ class ManagedAsyncBoundaryTest {
         assertEquals(2, events.stream().filter(e -> "ASYNC_ENQUEUE".equals(e.op)).count());
         assertEquals(2, events.stream().filter(e -> "ASYNC_DEQUEUE".equals(e.op)).count());
     }
+
+    @Test
+    void submissionQueuedBehindTrackedBusyWorkerDoesNotBurnExternalDispatchTimeout(@TempDir Path dir)
+            throws Exception {
+        Class<?> sites = loadSubmitSites(dir);
+        // External pool (created outside instrumented code): core 1, max 4, unbounded queue, so it never
+        // grows past one worker and later tasks queue behind the first.
+        java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(
+                1, 4, 60L, TimeUnit.SECONDS, new java.util.concurrent.LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "as03-external-worker");
+                    t.setDaemon(true);
+                    return t;
+                });
+        RewindScheduler sched = startSubmitSession(dir.resolve("queued")); // unmanagedBlockMs = 2000
+        SessionResult res;
+        Throwable err = null;
+        long submitMs;
+        int queuedBehind = 3;
+        try {
+            dev.rewind.rt.RewindCountDownLatch gate = new dev.rewind.rt.RewindCountDownLatch(1);
+            dev.rewind.rt.RewindCountDownLatch done = new dev.rewind.rt.RewindCountDownLatch(queuedBehind + 1);
+            long t0 = System.nanoTime();
+            submit(sites, pool, () -> {
+                try {
+                    gate.await();
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+                done.countDown();
+            });
+            for (int i = 0; i < queuedBehind; i++) {
+                submit(sites, pool, done::countDown);
+            }
+            submitMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            gate.countDown();
+            // Timed (virtual) polling wait rather than await(): see ledger F-NET-07 (false deadlock when the
+            // only runnable work is a task the idling single worker will pick up next).
+            for (int spins = 0; done.getCount() > 0 && spins < 100_000; spins++) {
+                RewindHooks.threadSleep(1L, "ManagedAsyncBoundaryTest.java", 1);
+            }
+            assertEquals(0L, done.getCount(), "all queued tasks must run");
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            res = sched.endSession(err);
+            pool.shutdownNow();
+        }
+        assertEquals("pass", res.status, "session failed: "
+                + (res.failure != null ? res.failure.message : null));
+        // Before the fix each queued submission waited the full 2000 ms for a dispatch that cannot happen
+        // while the submitter holds the turn (measured: 0, 2005, 2000, 2000 ms). Now none of them waits.
+        assertTrue(submitMs < 1500L, "queued submissions burned the external-dispatch timeout: " + submitMs + " ms");
+    }
 }
