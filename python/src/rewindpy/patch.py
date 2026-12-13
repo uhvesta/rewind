@@ -1881,7 +1881,7 @@ def _rewind_date_today(cls: type[Any], base_cls: type[Any]) -> Any:
         wall_ns = sched.read_time_ns(loc=loc)
         _record_clock_manifest_only(sched, "datetime.date.today", start_depth=4)
         return cls.fromtimestamp(wall_ns // 1_000_000_000)
-    if cls is base_cls:
+    if cls is base_cls and base_cls not in (_RewindDatePlain, _RewindDatetimePlain):
         return _orig.orig_date.today()
     if base_cls in getattr(cls, "__mro__", ()):
         return super(base_cls, cls).today()
@@ -1896,7 +1896,7 @@ def _rewind_datetime_now(cls: type[Any], base_cls: type[Any], tz: datetime.tzinf
         _record_clock_manifest_only(sched, "datetime.now", start_depth=4)
         sec, rem_ns = divmod(wall_ns, 1_000_000_000)
         return cls.fromtimestamp(sec, tz=tz) + _orig.orig_timedelta(microseconds=rem_ns // 1_000)
-    if cls is base_cls:
+    if cls is base_cls and base_cls not in (_RewindDatePlain, _RewindDatetimePlain):
         return _orig.orig_datetime.now(tz)
     if base_cls in getattr(cls, "__mro__", ()):
         return super(base_cls, cls).now(tz)
@@ -1920,7 +1920,7 @@ def _rewind_datetime_utcnow(cls: type[Any], base_cls: type[Any]) -> Any:
             utc_dt.second,
             rem_ns // 1_000,
         )
-    if cls is base_cls:
+    if cls is base_cls and base_cls not in (_RewindDatePlain, _RewindDatetimePlain):
         return _orig.orig_datetime.utcnow()
     if base_cls in getattr(cls, "__mro__", ()):
         return super(base_cls, cls).utcnow()
@@ -1935,7 +1935,7 @@ def _rewind_datetime_today(cls: type[Any], base_cls: type[Any]) -> Any:
         _record_clock_manifest_only(sched, "datetime.today", start_depth=4)
         sec, rem_ns = divmod(wall_ns, 1_000_000_000)
         return cls.fromtimestamp(sec) + _orig.orig_timedelta(microseconds=rem_ns // 1_000)
-    if cls is base_cls:
+    if cls is base_cls and base_cls not in (_RewindDatePlain, _RewindDatetimePlain):
         return _orig.orig_datetime.today()
     if base_cls in getattr(cls, "__mro__", ()):
         return super(base_cls, cls).today()
@@ -1994,7 +1994,7 @@ class _RewindDatetime(_orig.orig_datetime, metaclass=_make_delegating_meta(_orig
         return _wrap_fragile_timedelta(_orig.orig_datetime.__rsub__(self, other))
 
 
-class _RewindDatetimePlain(_orig.orig_datetime):  # type: ignore[misc]
+class _RewindDatetimePlain(_orig.orig_datetime, _RewindDatePlain):  # type: ignore[misc]
     """Plain-metaclass deterministic replacement for datetime.datetime (freezegun-compatible)."""
 
     @classmethod

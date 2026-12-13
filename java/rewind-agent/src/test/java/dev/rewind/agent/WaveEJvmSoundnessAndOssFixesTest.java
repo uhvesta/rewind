@@ -31,6 +31,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -47,6 +48,7 @@ import java.security.CodeSource;
 import java.security.ProtectionDomain;
 import java.security.cert.Certificate;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -55,12 +57,15 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
@@ -1398,5 +1403,96 @@ public class WaveEJvmSoundnessAndOssFixesTest {
                 throw new AssertionError("replay01-end");
             }
         };
+    }
+
+    // ---- 12. Lock-free pendingSchedulerInterrupt lookup & Logback daemon thread recognition ----
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void lockFreePendingSchedulerInterruptAndLogbackDaemonThreadRecognition(@TempDir Path dir) throws Exception {
+        // Part 1: Lock-free hasPendingSchedulerInterrupt(target) & RewindThread.isInterrupted() while schedLock is held
+        RewindScheduler.SessionResult res = runSession(baseConfig(dir.resolve("lockfree-int"), 1L), sched -> {
+            RewindThread target = new RewindThread(() -> {}, "lockfree-target");
+            Field schedLockField = RewindScheduler.class.getDeclaredField("schedLock");
+            schedLockField.setAccessible(true);
+            ReentrantLock schedLock = (ReentrantLock) schedLockField.get(sched);
+
+            Field pendingThreadsField = RewindScheduler.class.getDeclaredField("pendingSchedulerInterruptThreads");
+            pendingThreadsField.setAccessible(true);
+            Set<Thread> pendingThreads = (Set<Thread>) pendingThreadsField.get(sched);
+
+            Field pendingCountField = RewindScheduler.class.getDeclaredField("pendingSchedulerInterruptCount");
+            pendingCountField.setAccessible(true);
+
+            CountDownLatch locked = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            Thread helper = new Thread(() -> {
+                schedLock.lock();
+                try {
+                    locked.countDown();
+                    try {
+                        release.await();
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                } finally {
+                    schedLock.unlock();
+                }
+            }, "schedLock-holder");
+            helper.setDaemon(true);
+
+            pendingThreads.add(target);
+            pendingCountField.setInt(sched, 1);
+            helper.start();
+            try {
+                assertTrue(locked.await(5, TimeUnit.SECONDS), "Helper thread failed to acquire schedLock");
+                assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+                    assertTrue(sched.hasPendingSchedulerInterrupt(target),
+                            "hasPendingSchedulerInterrupt must succeed lock-free while schedLock is held");
+                    assertTrue(target.isInterrupted(),
+                            "RewindThread.isInterrupted() must succeed lock-free while schedLock is held");
+                    assertFalse(sched.hasPendingSchedulerInterrupt(new RewindThread(() -> {}, "other")),
+                            "Non-pending thread must return false lock-free while schedLock is held");
+                });
+            } finally {
+                pendingThreads.remove(target);
+                pendingCountField.setInt(sched, 0);
+                release.countDown();
+                helper.join(5000L);
+            }
+        });
+        assertEquals("pass", res.status, describe(res));
+
+        // Part 2: isJvmInternalThreadObj Logback daemon thread recognition
+        Method isJvmInternal = RewindScheduler.class.getDeclaredMethod("isJvmInternalThreadObj", Thread.class);
+        isJvmInternal.setAccessible(true);
+
+        Thread logbackDaemon1 = new Thread(() -> {}, "logback-1");
+        logbackDaemon1.setDaemon(true);
+        assertTrue((Boolean) isJvmInternal.invoke(null, logbackDaemon1));
+
+        Thread logbackDaemon42 = new Thread(() -> {}, "logback-42");
+        logbackDaemon42.setDaemon(true);
+        assertTrue((Boolean) isJvmInternal.invoke(null, logbackDaemon42));
+
+        Thread logbackNonDaemon = new Thread(() -> {}, "logback-1");
+        logbackNonDaemon.setDaemon(false);
+        assertFalse((Boolean) isJvmInternal.invoke(null, logbackNonDaemon));
+
+        RewindThread logbackRewindDaemon = new RewindThread(() -> {}, "logback-1");
+        logbackRewindDaemon.setDaemon(true);
+        assertFalse((Boolean) isJvmInternal.invoke(null, logbackRewindDaemon));
+
+        Thread logbackWorkerDaemon = new Thread(() -> {}, "logback-worker");
+        logbackWorkerDaemon.setDaemon(true);
+        assertFalse((Boolean) isJvmInternal.invoke(null, logbackWorkerDaemon));
+
+        Thread logbackDashOnly = new Thread(() -> {}, "logback-");
+        logbackDashOnly.setDaemon(true);
+        assertFalse((Boolean) isJvmInternal.invoke(null, logbackDashOnly));
+
+        Thread requestHandlerDaemon = new Thread(() -> {}, "request handler");
+        requestHandlerDaemon.setDaemon(true);
+        assertFalse((Boolean) isJvmInternal.invoke(null, requestHandlerDaemon));
     }
 }

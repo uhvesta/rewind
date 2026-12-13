@@ -1188,3 +1188,69 @@ def test_worker_result_valid_completion_and_first_blocker_schema(tmp_path: Path)
     assert isinstance(d2["firstBlocker"], dict)
     assert d2["firstBlocker"]["phase"] == "setup"
     assert "import/setup failed" in d2["firstBlocker"]["message"]
+
+
+# ---------------------------------------------------------------------------
+# 20. _RewindDatetime / _RewindDate plain & delegating isinstance & JSON
+# ---------------------------------------------------------------------------
+
+
+def test_rewind_datetime_plain_and_delegating_isinstance_and_json_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime
+
+    # 1. Static class hierarchy & freezegun plain-metaclass compatibility
+    assert issubclass(patch._RewindDatetime, patch._RewindDate)
+    assert issubclass(patch._RewindDatetimePlain, patch._RewindDatePlain)
+    assert type(patch._RewindDatetimePlain) is type
+    assert type(patch._RewindDatePlain) is type
+
+    def _verify_datetime_contract() -> None:
+        dt_ctor = datetime.datetime(2024, 5, 1, 12, 0, tzinfo=datetime.timezone.utc)
+        dt_now = datetime.datetime.now(datetime.timezone.utc)
+        dt_today = datetime.datetime.today()
+        d_today = datetime.date.today()
+
+        assert issubclass(datetime.datetime, datetime.date) is True
+        assert isinstance(dt_ctor, datetime.date) is True
+        assert isinstance(dt_now, datetime.date) is True
+        assert isinstance(dt_today, datetime.date) is True
+        assert isinstance(d_today, datetime.date) is True
+        assert isinstance(dt_now.date(), datetime.date) is True
+
+        bound_date = datetime.date
+
+        def _apscheduler_json_default(obj: Any) -> Any:
+            if isinstance(obj, bound_date):
+                return obj.isoformat()
+            if hasattr(obj, "__getstate__"):
+                # Mirrors apscheduler._marshalling.unmarshal_object: cls.__new__(cls)
+                # which fails with TypeError("function missing required argument 'year'") if reached!
+                raise AssertionError(
+                    f"datetime/date fell through to generic __getstate__ marshalling: {type(obj)!r}"
+                )
+            raise TypeError(f"Not JSON serializable: {type(obj)!r}")
+
+        payload = {"dt_now": dt_now, "dt_ctor": dt_ctor, "d_today": d_today}
+        encoded = json.dumps(payload, default=_apscheduler_json_default)
+        decoded = json.loads(encoded)
+        assert decoded == {
+            "dt_now": dt_now.isoformat(),
+            "dt_ctor": dt_ctor.isoformat(),
+            "d_today": d_today.isoformat(),
+        }
+
+    # 2. Check under BOTH plain and delegating modes, outside and inside RewindSession
+    for mode_name, use_plain in (("plain", True), ("delegating", False)):
+        patch.uninstall_patches()
+        monkeypatch.setattr(patch, "_should_use_plain_datetime", lambda _p=use_plain: _p)
+        patch.install_patches()
+        try:
+            _verify_datetime_contract()
+            res = _session(tmp_path / f"dt_{mode_name}", seed=0).run(
+                _verify_datetime_contract
+            )
+            assert res.status == "pass"
+        finally:
+            patch.uninstall_patches()

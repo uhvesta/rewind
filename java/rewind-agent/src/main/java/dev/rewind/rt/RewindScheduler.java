@@ -835,6 +835,26 @@ public final class RewindScheduler {
         return true;
     }
 
+    private static boolean isLoggingHousekeepingThreadName(String name) {
+        if (name == null) {
+            return false;
+        }
+        if (name.startsWith("logback-")) {
+            int prefixLen = "logback-".length();
+            if (name.length() <= prefixLen) {
+                return false;
+            }
+            for (int i = prefixLen; i < name.length(); i++) {
+                char c = name.charAt(i);
+                if (c < '0' || c > '9') {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return name.startsWith("Log4j2-TF-") || name.startsWith("Log4j2-AsyncLoggerConfig-");
+    }
+
     static boolean isJvmInternalThreadObj(Thread t) {
         if (t == null) {
             return false;
@@ -843,6 +863,9 @@ public final class RewindScheduler {
             return true;
         }
         if (t.isDaemon() && !(t instanceof RewindThread)) {
+            if (isLoggingHousekeepingThreadName(t.getName())) {
+                return true;
+            }
             ThreadGroup tg = t.getThreadGroup();
             if (tg != null && "system".equals(tg.getName())) {
                 return true;
@@ -1165,6 +1188,8 @@ public final class RewindScheduler {
 
     private final IdentityHashMap<Thread, ThreadState> threadMap = new IdentityHashMap<>();
     private volatile int pendingSchedulerInterruptCount = 0;
+    private final Set<Thread> pendingSchedulerInterruptThreads =
+            Collections.newSetFromMap(new ConcurrentHashMap<Thread, Boolean>());
     private final TreeMap<Integer, ThreadState> threadsById = new TreeMap<>();
     private final TreeMap<Integer, ThreadState> liveThreadsById = new TreeMap<>();
     private final WeakIdentityMap<Object, VirtualMonitor> monitors = new WeakIdentityMap<>();
@@ -6770,6 +6795,9 @@ public final class RewindScheduler {
     private void markThreadExitedLocked(ThreadState me) {
         me.exited = true;
         setSchedulerClearedInterruptLocked(me, false);
+        if (me.javaThread != null) {
+            pendingSchedulerInterruptThreads.remove(me.javaThread);
+        }
         liveThreadsById.remove(me.id);
         me.status = ThreadStatus.EXITED;
         if (!aborted && !finished) {
@@ -7148,24 +7176,27 @@ public final class RewindScheduler {
             return;
         }
         st.schedulerClearedInterrupt = value;
+        Thread javaThread = st.javaThread;
         if (value) {
+            if (javaThread != null) {
+                pendingSchedulerInterruptThreads.add(javaThread);
+            }
             pendingSchedulerInterruptCount++;
-        } else if (pendingSchedulerInterruptCount > 0) {
-            pendingSchedulerInterruptCount--;
+        } else {
+            if (javaThread != null) {
+                pendingSchedulerInterruptThreads.remove(javaThread);
+            }
+            if (pendingSchedulerInterruptCount > 0) {
+                pendingSchedulerInterruptCount--;
+            }
         }
     }
 
     public boolean hasPendingSchedulerInterrupt(Thread target) {
-        if (target == null || pendingSchedulerInterruptCount == 0 || !isActive()) {
-            return false;
-        }
-        schedLock.lock();
-        try {
-            ThreadState st = threadMap.get(target);
-            return st != null && !st.exited && st.schedulerClearedInterrupt;
-        } finally {
-            schedLock.unlock();
-        }
+        return target != null
+                && pendingSchedulerInterruptCount > 0
+                && isActive()
+                && pendingSchedulerInterruptThreads.contains(target);
     }
 
     public boolean isThreadInterrupted(Thread target, boolean clear) {
@@ -13554,6 +13585,8 @@ public final class RewindScheduler {
                 }
             }
         } finally {
+            pendingSchedulerInterruptThreads.clear();
+            pendingSchedulerInterruptCount = 0;
             RewindAsyncBoundary.clearIdleExternalWorkers();
             RewindHooks.clearSession();
             RewindCollectionHooks.clearSession();
