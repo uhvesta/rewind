@@ -249,40 +249,54 @@ abstract class RewindCheckTask : DefaultTask() {
                 }
             }
             val proc = pb.start()
-            val stdout = proc.inputStream.bufferedReader().readText()
-            val stderr = proc.errorStream.bufferedReader().readText()
+            // Drain stderr on its own thread: reading stdout to EOF first deadlocks once the CLI
+            // fills the stderr pipe buffer before closing stdout.
+            val (stdout, stderr) = RewindTaskSupport.drainProcessOutput(proc)
             val exitCode = proc.waitFor()
 
             if (stderr.isNotBlank()) {
                 logger.warn(stderr.trim())
             }
-            val statusLabel = if (exitCode == 0) "PASS" else "FAIL (exit=$exitCode)"
-            logger.lifecycle("[rewind] check $target -> $statusLabel")
+            val result = RewindTaskSupport.TargetCheckResult(target, exitCode, stdout, stderr)
+            logger.lifecycle("[rewind] check $target -> ${RewindTaskSupport.statusLabel(result)}")
             if (stdout.isNotBlank()) {
                 logger.lifecycle(stdout)
             }
-            results.add(RewindTaskSupport.TargetCheckResult(target, exitCode, stdout, stderr))
+            results.add(result)
         }
 
         val reportFile = reportHtml.get().asFile
         RewindTaskSupport.writeCombinedHtmlReport(reportFile, store, results)
         logger.lifecycle("[rewind] HTML report: file://${reportFile.absolutePath}")
 
-        val failed = results.filter { it.exitCode != 0 }
-        val passedCount = results.size - failed.size
-        logger.lifecycle("[rewind] rewindCheck summary: passed=$passedCount/${results.size}, failed=${failed.size}/${results.size}")
+        val verdicts = results.associateWith { RewindTaskSupport.classifyCheckResult(it) }
+        val testFailures = results.filter { verdicts[it]?.kind == RewindTaskSupport.CheckKind.TEST_FAILURE }
+        val notRun = results.filter { verdicts[it]?.kind == RewindTaskSupport.CheckKind.NOT_RUN }
+        val passedCount = results.size - testFailures.size - notRun.size
+        logger.lifecycle(
+            "[rewind] rewindCheck summary: passed=$passedCount/${results.size}, " +
+                "failed=${testFailures.size}/${results.size}, errors=${notRun.size}/${results.size}"
+        )
 
-        if (failed.isNotEmpty()) {
+        if (testFailures.isNotEmpty() || notRun.isNotEmpty()) {
             if (useAutoSeed && effectiveSeed != null) {
-                for (fail in failed) {
+                for (fail in testFailures) {
                     logger.lifecycle("[rewind] Reproduce with: ./gradlew $path -Prewind.test=${fail.target} -Prewind.seed=$effectiveSeed")
                 }
             }
-            val failSummary = failed.joinToString(", ") { "${it.target} (exitCode=${it.exitCode})" }
-            throw GradleException(
-                "rewindCheck detected concurrency failures in ${failed.size}/${results.size} target(s): " +
-                    "$failSummary. Report: file://${reportFile.absolutePath}"
-            )
+            val parts = mutableListOf<String>()
+            if (testFailures.isNotEmpty()) {
+                val failSummary = testFailures.joinToString(", ") { "${it.target} (exitCode=${it.exitCode})" }
+                parts.add("rewindCheck detected concurrency failures in ${testFailures.size}/${results.size} target(s): $failSummary")
+            }
+            if (notRun.isNotEmpty()) {
+                val errSummary = notRun.joinToString("; ") { "${it.target} (${verdicts[it]?.reason})" }
+                parts.add(
+                    "rewindCheck: rewind could not run ${notRun.size}/${results.size} target(s) " +
+                        "(tool or harness error, not a test failure): $errSummary"
+                )
+            }
+            throw GradleException(parts.joinToString(". ") + ". Report: file://${reportFile.absolutePath}")
         }
     }
 
@@ -2070,6 +2084,94 @@ internal object RewindTaskSupport {
         val stderr: String
     )
 
+    internal enum class CheckKind { PASS, TEST_FAILURE, NOT_RUN }
+
+    internal data class CheckVerdict(val kind: CheckKind, val reason: String)
+
+    /**
+     * What a `rewindjvm check --json` result means. Exit 0 is a pass; a non-zero exit is a test
+     * failure only when the JSON reports failing valid runs (`outcomeBreakdown.targetFailure` /
+     * `failed`). Everything else (usage error exit 2, harness/environment errors, target not
+     * reached, crashes without JSON) means rewind could not run the target.
+     */
+    fun classifyCheckResult(res: TargetCheckResult): CheckVerdict {
+        if (res.exitCode == 0) return CheckVerdict(CheckKind.PASS, "pass")
+        val json = parseCheckJson(res.stdout)
+        val breakdown = RewindJson.asObject(json?.get("outcomeBreakdown"))
+        val failedRuns = maxOf(
+            RewindJson.asLong(breakdown["targetFailure"]),
+            RewindJson.asLong(json?.get("failed"))
+        )
+        if (failedRuns > 0) {
+            return CheckVerdict(CheckKind.TEST_FAILURE, "$failedRuns failing schedule(s)")
+        }
+        // JSON without the check counters (another tool or an older output format): no evidence
+        // either way, so keep the historical reading of a non-usage non-zero exit as a failure.
+        if (res.exitCode != 2 && json != null && !json.containsKey("outcomeBreakdown") && !json.containsKey("failed")) {
+            return CheckVerdict(CheckKind.TEST_FAILURE, "no check counters in output")
+        }
+        val details = mutableListOf<String>()
+        details.add(if (res.exitCode == 2) "usage error, exit=2" else "exit=${res.exitCode}")
+        if (json != null) {
+            for ((key, label) in listOf(
+                "harnessError" to "harness_error",
+                "environmentFailure" to "environment_failure",
+                "instrumentationAbort" to "instrumentation_abort",
+                "targetNotReached" to "target_not_reached",
+                "stepBudgetExhausted" to "step_budget_exhausted"
+            )) {
+                val n = RewindJson.asLong(breakdown[key])
+                if (n > 0) details.add("$label=$n")
+            }
+            details.add("failing valid runs=0")
+        } else {
+            details.add("no check result")
+        }
+        firstMeaningfulStderrLine(res.stderr)?.let { details.add("stderr: $it") }
+        return CheckVerdict(CheckKind.NOT_RUN, details.joinToString(", "))
+    }
+
+    fun statusLabel(res: TargetCheckResult): String {
+        val verdict = classifyCheckResult(res)
+        return when (verdict.kind) {
+            CheckKind.PASS -> "PASS"
+            CheckKind.TEST_FAILURE -> "FAIL (exit=${res.exitCode}, ${verdict.reason})"
+            CheckKind.NOT_RUN -> "ERROR (rewind could not run the target: ${verdict.reason})"
+        }
+    }
+
+    private fun parseCheckJson(stdout: String): Map<String, Any?>? {
+        val start = stdout.indexOf('{')
+        val end = stdout.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        return runCatching { RewindJson.asObject(RewindJson.parse(stdout.substring(start, end + 1))) }
+            .getOrNull()
+            ?.takeIf { it.isNotEmpty() }
+    }
+
+    /** First `error`-like stderr line, else the first non-blank one, trimmed to one readable line. */
+    fun firstMeaningfulStderrLine(stderr: String): String? {
+        val lines = stderr.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val line = lines.firstOrNull { it.lowercase().let { l -> l.startsWith("error") || l.contains("exception") } }
+            ?: lines.firstOrNull()
+            ?: return null
+        return if (line.length > 300) line.take(300) + "..." else line
+    }
+
+    /** Reads stdout on the caller's thread and stderr on a helper thread so neither pipe can fill up and block the child. */
+    fun drainProcessOutput(proc: Process): Pair<String, String> {
+        var stderrText = ""
+        val stderrThread = Thread({
+            stderrText = proc.errorStream.bufferedReader().readText()
+        }, "rewind-check-stderr").apply {
+            isDaemon = true
+            start()
+        }
+        val stdoutText = proc.inputStream.bufferedReader().readText()
+        stderrThread.join()
+        return stdoutText to stderrText
+    }
+
     /**
      * One-token `--jvm-arg=<value>`: the value of a JVM arg starts with '-', which the
      * `rewindjvm`/`rewind` parsers reject as a separate token after `--jvm-arg`.
@@ -2092,7 +2194,9 @@ internal object RewindTaskSupport {
                 .sortedBy { it.relativeTo(dir).path }
                 .forEach { clsFile ->
                     val rel = clsFile.relativeTo(dir).path.removeSuffix(".class").replace(File.separatorChar, '.')
-                    if (!isAbstractOrInterfaceClass(clsFile)) {
+                    // An exactly named class is passed through even if it cannot run, so the agent
+                    // reports why (e.g. "X is an abstract class ... target a concrete subclass").
+                    if (rel == filter || !isNonRunnableClass(clsFile)) {
                         if (filter == null || rel.contains(filter)) {
                             discovered.add(rel)
                         }
@@ -2109,7 +2213,23 @@ internal object RewindTaskSupport {
         return preferred.ifEmpty { discovered }
     }
 
-    internal fun isAbstractOrInterfaceClass(clsFile: File): Boolean {
+    /**
+     * Class files auto-discovery never offers as targets: abstract classes, interfaces, annotations,
+     * enums, synthetic classes, `module-info` and `package-info`. Read from the class file header
+     * (no class loading); unreadable or non-class files count as runnable.
+     */
+    internal fun isNonRunnableClass(clsFile: File): Boolean {
+        val name = clsFile.name.removeSuffix(".class")
+        if (name == "module-info" || name == "package-info") return true
+        return hasAnyClassAccessFlag(clsFile, NON_RUNNABLE_CLASS_FLAGS)
+    }
+
+    // ACC_INTERFACE | ACC_ABSTRACT | ACC_SYNTHETIC | ACC_ANNOTATION | ACC_ENUM | ACC_MODULE
+    private const val NON_RUNNABLE_CLASS_FLAGS = 0x0200 or 0x0400 or 0x1000 or 0x2000 or 0x4000 or 0x8000
+
+    internal fun isAbstractOrInterfaceClass(clsFile: File): Boolean = hasAnyClassAccessFlag(clsFile, 0x0600)
+
+    private fun hasAnyClassAccessFlag(clsFile: File, mask: Int): Boolean {
         return runCatching {
             java.io.DataInputStream(clsFile.inputStream().buffered()).use { dis ->
                 val magic = dis.readInt()
@@ -2135,7 +2255,7 @@ internal object RewindTaskSupport {
                     i++
                 }
                 val accessFlags = dis.readUnsignedShort()
-                (accessFlags and 0x0600) != 0
+                (accessFlags and mask) != 0
             }
         }.getOrDefault(false)
     }
@@ -2228,13 +2348,13 @@ internal object RewindTaskSupport {
 
         val targetItems = results.joinToString("\n") { res ->
             val cls = if (res.exitCode == 0) "status-pass" else "status-fail"
-            val label = if (res.exitCode == 0) "PASS" else "FAIL (exit=${res.exitCode})"
+            val label = escapeHtml(statusLabel(res))
             "<li><code>${escapeHtml(res.target)}</code> — <strong class=\"$cls\">$label</strong></li>"
         }
 
         val rawOutputs = results.joinToString("\n") { res ->
             val cls = if (res.exitCode == 0) "status-pass" else "status-fail"
-            val label = if (res.exitCode == 0) "PASS" else "FAIL (exit=${res.exitCode})"
+            val label = escapeHtml(statusLabel(res))
             "<h3><code>${escapeHtml(res.target)}</code> (<span class=\"$cls\">$label</span>)</h3>\n" +
                 "<pre>${escapeHtml(res.stdout)}</pre>"
         }
