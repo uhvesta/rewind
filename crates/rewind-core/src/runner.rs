@@ -3857,7 +3857,8 @@ exit 1
         assert!(msg3.contains("ImportError"), "unexpected msg3: {msg3}");
     }
 
-    /// Writes `.worker_result.json` with the given status, then hangs past the wall timeout.
+    /// Writes what a real worker's abort finalizer writes (the flushed `events.jsonl`, then
+    /// `.worker_result.json` with the given status), then hangs past the wall timeout.
     struct ResultThenHangAdapter {
         status: &'static str,
     }
@@ -3872,12 +3873,13 @@ exit 1
             let failure = if self.status == "pass" {
                 "null"
             } else {
-                r#"{"kind":"timeout","message":"max_steps exceeded (5000)","step":5001,"thread":"T1","location":null,"deadlock":null,"divergence":null}"#
+                r#"{"kind":"step_budget_exhausted","message":"max_steps exceeded (5000)","step":5001,"thread":"T1","location":null,"deadlock":null,"divergence":null}"#
             };
             let script = format!(
                 r#"
 cfg="$REWIND_CONFIG"
 run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+: > "$run_dir/events.jsonl"
 cat > "$run_dir/.worker_result.json" <<EOF
 {{"status":"{status}","exitCode":1,"steps":5001,"virtualTimeNs":0,"failure":{failure}}}
 EOF
@@ -3904,7 +3906,7 @@ exec sleep 30
         let rec = execute_single_run(&store, &ResultThenHangAdapter { status: "timeout" }, &req).unwrap();
         assert_eq!(rec.status, RunStatus::Timeout);
         let failure = rec.failure.as_ref().expect("failure info");
-        assert_eq!(failure.kind, "timeout", "original abort kind kept: {failure:?}");
+        assert_eq!(failure.kind, "step_budget_exhausted", "original abort kind kept: {failure:?}");
         assert_eq!(failure.message, "max_steps exceeded (5000)");
 
         // A pass followed by a hang is still a wall timeout.
