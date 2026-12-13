@@ -338,17 +338,25 @@ cli_tool!(BisectOrderParams, "rewind_bisect_order", "bisect-order",
 );
 
 cli_tool!(UnleashParams, "rewind_unleash", "unleash",
-    "Autonomous flake hunt over a repository: discovers Gradle/Maven/Bazel/Python suites, prunes pure tests, spends a deterministic Thompson-bandit probe budget, and ranks candidates through `rewind-proof/v1` quarantine gates.\nWhen to call: When there is no specific failing test and you want the likeliest flaky tests in a project. Long-running.\nReturns: ranked `rewind-proof/v1` report (admitted flakes with evidence) and `next` pointers.\nWhat to do next: Run `rewind_check` on the top-ranked targets to capture a failing `runId`.",
+    "Hunt a compiled JVM test suite for flaky tests without being told which: runs an unperturbed baseline per test class, then NonDex, method/class order, clock/time-zone/locale and schedule probes chosen by a Thompson bandit; every failure is attributed to a test method, replayed to the same eventHash and paired with a passing twin before it is admitted. Nothing is compiled for you: test classes come from `test_classes` or each Gradle/Maven module's build output. Bazel and Python suites are reported as not executed.\nWhen to call: When there is no specific failing test and you want the flaky tests in a JVM project. Long-running (bounded by `time_budget`, default 15m).\nReturns: `verdict` (flaky_tests_found = CLI exit 1, no_flakes_found = exit 0, inconclusive = exit 2 with `inconclusiveReason`, e.g. nothing compiled or every class failed its baseline), `flakes` (testId, category, failure, run ids, `repro` command, `fixHint`), `unconfirmed` leads (not admitted), baseline failures, probes per arm, the `rewind-proof/v1` report, and `next` pointers.\nWhat to do next: Run each flake's `repro` command; for concurrency flakes `rewind_where` on the fail run id, for order-dependent victims `rewind bisect-order`.",
     required []
     options {
         #[serde(alias = "dir", alias = "projectDir")] project_dir: String => "--dir", "Repository root to hunt in (default `.` = working_dir).";
-        budget: u64 => "--budget", "Max probe budget (default 32).";
+        budget: u64 => "--budget", "Max probe executions; baselines, replays and twins are not counted (default 0 = auto).";
         seed: u64 => "--seed", "Seed for bandit allocation (default 0).";
         profiles: String => "--profiles", "Path to a JSON `Vec<TestRiskProfile>` overriding static profiles.";
-        candidates: String => "--candidates", "Path to a JSON `Vec<FlakeCandidate>` to evaluate through the gates.";
-        out: String => "--out", "Path to write the ranked report JSON.";
+        candidates: String => "--candidates", "Offline mode: path to a JSON `Vec<FlakeCandidate>` gated against `store` only (no probes run).";
+        out: String => "--out", "Path to write the full report JSON.";
+        cp: String => "--cp", "JVM classpath for the tests (main + test classes + dependencies). Without it a Gradle module's classpath is resolved through Gradle.";
+        store: String => "--store", "Run store for probe and evidence runs (default `REWIND_STORE` or `.rewind-rt/runs`).";
+        #[serde(alias = "timeBudget")] time_budget: String => "--time-budget", "Wall-clock budget, e.g. `15m` (default) or `90s`.";
     }
-    switches {} repeated {}
+    switches { plan_only: "Enumerate and profile test classes and return the probe plan without running any JVM." }
+    repeated {
+        #[serde(alias = "testClasses")] test_classes => "--test-classes" : "Compiled test-class directory(ies) to hunt in.",
+        include => "--include" : "Only hunt test classes matching these globs (`*`, `?`).",
+        exclude => "--exclude" : "Skip test classes matching these globs.",
+    }
 );
 
 cli_tool!(AuditBytecodeParams, "rewind_audit_bytecode", "audit-bytecode",
@@ -4601,6 +4609,33 @@ echo '{{"ok":true}}'
                 "candidates.json",
                 "--out",
                 "unleash-out.json",
+            ]
+        );
+        let hunt: UnleashParams = parse_params(json!({
+            "projectDir": "/repo",
+            "cp": "a:b",
+            "testClasses": ["build/classes/java/test"],
+            "timeBudget": "5m",
+            "plan_only": true,
+            "include": "com.acme.*"
+        }))
+        .unwrap();
+        assert_eq!(
+            hunt.args(),
+            [
+                "unleash",
+                "--json",
+                "--dir",
+                "/repo",
+                "--cp",
+                "a:b",
+                "--time-budget",
+                "5m",
+                "--plan-only",
+                "--test-classes",
+                "build/classes/java/test",
+                "--include",
+                "com.acme.*",
             ]
         );
 
