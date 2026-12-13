@@ -196,6 +196,13 @@ public final class RewindAutoSession {
                 throw new IllegalStateException(
                         "dev.rewind.testng.RewindTestNGListener is not loadable from the TestNG class loader");
             }
+            if (holdsInstanceOf(testng, listener)) {
+                // Already added by the launcher (Gradle plugin TestNGOptions.listeners, RewindRunner). A second
+                // instance would split state: TestNG 7 keeps the first IInvokedMethodListener per class but the last
+                // IHookable, so multi-seed runs would never start a session.
+                recordIntegration("testng", "already-registered");
+                return;
+            }
             Method add = findMethod(testng.getClass(), "addListener", listenerApi);
             if (add == null) {
                 add = findMethod(testng.getClass(), "addListener", Object.class);
@@ -211,6 +218,40 @@ public final class RewindAutoSession {
             System.err.println("[rewind] WARNING: could not register the Rewind TestNG listener; TestNG tests"
                     + " will run outside Rewind sessions: " + t);
         }
+    }
+
+    /** Whether any field of {@code owner} (or a collection/map in one) holds an instance of {@code type}. */
+    private static boolean holdsInstanceOf(Object owner, Class<?> type) {
+        for (Class<?> c = owner.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) {
+                    continue;
+                }
+                Object v;
+                try {
+                    f.setAccessible(true);
+                    v = f.get(owner);
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                if (type.isInstance(v)) {
+                    return true;
+                }
+                Iterable<?> items = v instanceof Map ? ((Map<?, ?>) v).values()
+                        : v instanceof Iterable ? (Iterable<?>) v : null;
+                if (items != null) {
+                    try {
+                        for (Object item : items) {
+                            if (type.isInstance(item)) {
+                                return true;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static ClassLoader loaderOf(Object o) {

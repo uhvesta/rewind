@@ -62,6 +62,47 @@ public class RewindAutoSessionTest {
         }
     }
 
+    public static class NgMultiSeedTarget {
+        static final java.util.concurrent.atomic.AtomicInteger ACTIVE_RUNS = new java.util.concurrent.atomic.AtomicInteger();
+
+        @org.testng.annotations.Test
+        public void probe() {
+            if (RewindScheduler.isActive()) {
+                ACTIVE_RUNS.incrementAndGet();
+            }
+        }
+    }
+
+    /**
+     * Gradle's TestNGOptions.listeners (and RewindRunner) add RewindTestNGListener before TestNG.run(); the hook must not
+     * add a second instance: TestNG 7 keeps the first invoked-method listener but the last IHookable, which split the
+     * multi-seed state so -Prewind.seeds=N never started a session (RewindPluginTest useTestNG ... seeds).
+     */
+    @Test
+    void testNgRunEnterKeepsAnAlreadyRegisteredListenerSoMultiSeedStillRuns() {
+        String prevActive = System.getProperty("rewind.active");
+        String prevSeeds = System.getProperty("rewind.seeds");
+        try {
+            System.setProperty("rewind.active", "true");
+            System.setProperty("rewind.seeds", "3");
+            NgMultiSeedTarget.ACTIVE_RUNS.set(0);
+            TestNG ng = new TestNG();
+            ng.setUseDefaultListeners(false);
+            ng.setVerbose(0);
+            ng.setTestClasses(new Class<?>[]{NgMultiSeedTarget.class});
+            ng.addListener(new dev.rewind.testng.RewindTestNGListener());
+            RewindAutoSession.onTestNGRunEnter(ng);
+            ng.run();
+            assertFalse(ng.hasFailure());
+            assertTrue(RewindAutoSession.toJson().contains("\"testng\":\"already-registered\""),
+                    RewindAutoSession.toJson());
+            assertEquals(3, NgMultiSeedTarget.ACTIVE_RUNS.get(), "every seed must run inside its own session");
+        } finally {
+            restore("rewind.active", prevActive);
+            restore("rewind.seeds", prevSeeds);
+        }
+    }
+
     @Test
     void inactiveLaunchDoesNotRegisterOrFlagAnything() {
         String prev = System.getProperty("rewind.active");
