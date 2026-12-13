@@ -31,7 +31,7 @@ rewind ls                                            # List runs across .rewind-
 rewind check-build --dir . --seeds 10 -- :a:t1 :b:t2 # Level 2 Gradle task-order shuffling
 rewind install-gradle --always-on                    # Enable failure-only always-on Gradle profiling
 rewind repro --last                                  # Reproduce & localize the latest failure capsule
-rewind unleash --dir . --budget 32 --out proof-report.json  # Autonomous repo-wide flake hunting
+rewind unleash --dir . --out unleash.json  # Hunt compiled JVM tests for flakes (exit 1 = found, 2 = inconclusive)
 rewind install-skills                                # Interactive human-only plugin/skill installer
 ```
 
@@ -137,9 +137,11 @@ Run `rewind install-gradle --help`, `rewind install-maven --help`, `rewind insta
 Sweep an unfamiliar repository automatically, triage PR failures, or capture zero-pollution capsules in Bazel:
 
 ```bash
-# Autonomous 4-phase flake hunt across a repo:
-# Phase 0 discovery -> Phase 1 bipartite pure-test pruning -> Phase 2 Thompson bandit -> Phase 3 5-gate rewind-proof/v1 report
-rewind unleash --dir . --budget 32 --out proof-report.json --json
+# Hunt a compiled JVM suite for flaky tests (nothing is compiled for you):
+# baselines -> NonDex / order / clock-tz-locale / schedule probes picked by a Thompson bandit
+# -> replay + passing twin -> admitted flakes with category, repro command and fix hint.
+# Exit 0 = nothing admitted, 1 = flaky tests found, 2 = inconclusive (e.g. not compiled).
+rewind unleash --dir . --cp "$CP" --test-classes build/classes/java/test --time-budget 15m --out unleash.json
 
 # DeFlaker-style PR diff classification (separates LikelyRegression from PreExistingFlake)
 rewind classify-diff --git-range HEAD~1..HEAD --test-id com.example.MyTest#myTest
