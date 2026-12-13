@@ -7,6 +7,7 @@ import random
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,25 @@ def test_pollute():
     print("TARGET-PRINT", flush=True)
     os.write(1, b"RAW-STDOUT\\n")
     assert sys.stdin.read() == ""
+
+def _lock_steps():
+    import threading
+    lk = threading.Lock()
+    for _ in range(20):
+        with lk:
+            pass
+
+def test_locks_then_ok():
+    _lock_steps()
+
+def test_block_before_checkpoint():
+    import ctypes
+    ctypes.CDLL(None).sleep(60)
+
+def test_block_after_checkpoint():
+    import ctypes
+    _lock_steps()
+    ctypes.CDLL(None).sleep(60)
 """
 
 
@@ -196,3 +216,40 @@ def test_f02_target_cannot_touch_rpc_streams(proj):
     assert pong["type"] == "pong" and shutdown["type"] == "shutdown"
     log = (proj / "streams" / "worker.stdout.log").read_text(encoding="utf-8")
     assert "TARGET-PRINT" in log and "RAW-STDOUT" in log
+
+
+# F03: the checkpoint tree is supervised from outside and can never hold the server.
+
+
+def _assert_pids_gone(pids, timeout_s: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    for pid in pids:
+        while True:
+            try:
+                os.kill(pid, 0)
+            except (ProcessLookupError, PermissionError):
+                break
+            if time.monotonic() > deadline:
+                pytest.fail(f"pid {pid} survived the checkpoint deadline")
+            time.sleep(0.05)
+
+
+@posix_fork
+@pytest.mark.parametrize("name", ["test_block_before_checkpoint", "test_block_after_checkpoint"])
+def test_f03_native_block_returns_per_probe_errors_within_deadline(proj, monkeypatch, name):
+    monkeypatch.setenv("REWIND_WALL_TIMEOUT_MS", "3000")
+    # unmanagedBlockMs=0: no in-scheduler block detector, only the wall-clock supervision under test.
+    cfg = _cfg(proj, proj / "ckpt", name, unmanagedBlockMs=0)
+    start = time.monotonic()
+    (resp,) = _serve(proj, [{"op": "fork_at_step", "config": cfg, "checkpointStep": 3,
+                             "probes": [{"seed": 1}, {"seed": 2}]}])
+    elapsed = time.monotonic() - start
+    # base + 2 probes, each bounded by the 3 s wall timeout, plus slack; the target itself blocks 60 s.
+    assert elapsed < 30, elapsed
+    assert resp["ok"] is True
+    assert len(resp["probes"]) == 2
+    for rec in resp["probes"]:
+        assert rec["status"] == "error", rec
+        on_disk = json.loads(Path(rec["resultPath"]).read_text(encoding="utf-8"))
+        assert on_disk["status"] == "error"
+    _assert_pids_gone([rec["pid"] for rec in resp["probes"] if rec.get("pid")])

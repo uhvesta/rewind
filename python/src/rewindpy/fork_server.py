@@ -210,6 +210,50 @@ def _attempt_slot(cfg: WorkerConfig, extra_env: dict[str, str] | None = None) ->
     return (Path(raw), cfg.probe_outcome_slot) if raw is not None else None
 
 
+def _effective_wall_ms(extra_env: dict[str, str] | None = None) -> int:
+    """REWIND_WALL_TIMEOUT_MS as a forked child will see it (request env overrides the server's), default 120 s."""
+    raw = (extra_env or {}).get("REWIND_WALL_TIMEOUT_MS")
+    if raw is not None and raw.strip():
+        try:
+            return max(0, int(raw.strip()))
+        except ValueError:
+            pass
+    return resolve_wall_timeout_ms(default_ms=120_000)
+
+
+def _wall_grace_ms(wall_ms: int) -> int:
+    return 2000 if wall_ms >= 5000 else 0
+
+
+def _start_wall_watchdog(wall_ms: int) -> ProcessWatchdog:
+    """In a forked child: exit 137 on wall-clock timeout or death of the CLI / direct parent."""
+    return ProcessWatchdog(
+        parent_pids=tuple(p for p in (resolve_parent_pid(), _orig.orig_os_getppid()) if p and p > 0),
+        wall_timeout_ms=wall_ms,
+        watch_stdin=False,
+        wall_grace_ms=_wall_grace_ms(wall_ms),
+    )
+
+
+def _kill_and_reap_tree(pid: int) -> int:
+    """SIGKILL pid's process group (pid leads it) and pid itself, then reap pid; return its wait status."""
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        _orig.orig_os_kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    while True:
+        try:
+            return os.waitpid(pid, 0)[1]
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            return -1
+
+
 def _invalidate_attempt_outputs(cfg: WorkerConfig, extra_env: dict[str, str] | None = None) -> None:
     """Before launching an attempt, destroy every result a previous attempt could have left behind.
 
@@ -895,14 +939,21 @@ def _execute_checkpoint_mid_exec(
     out_stream: TextIO,
     *,
     cfg_path: Path | None = None,
-) -> tuple[bool, bool, list[dict[str, Any]]]:
-    """Fork a checkpoint-parent child that runs to checkpoint_step and forks probe children mid-execution."""
+) -> tuple[bool, bool, list[dict[str, Any]], bool]:
+    """Fork a checkpoint-parent child that runs to checkpoint_step and forks probe children mid-execution.
+
+    Returns (used_mid_exec_fork, frozen_gc, probe_records, final). The whole tree (base + probes) runs
+    in its own process group under wall-clock watchdogs, and this parent waits with a deadline of
+    (wall timeout + grace) x (probes + 1) + 5 s; on the deadline it kills the group. ``final`` means the
+    records are authoritative (deadline or abnormal base death) and must not be re-run cold.
+    """
     sys.stdout.flush()
     sys.stderr.flush()
     if out_stream is not sys.stdout:
         out_stream.flush()
     for p_cfg in probe_configs:
         _invalidate_attempt_outputs(p_cfg, extra_env)
+    wall_ms = _effective_wall_ms(extra_env)
 
     r_fd, w_fd = os.pipe()
     was_patched = is_patched()
@@ -926,7 +977,14 @@ def _execute_checkpoint_mid_exec(
         mid_exec_succeeded = False
         exit_code = 1
         eff_cfg = base_cfg
+        base_pw: ProcessWatchdog | None = None
+        probe_pw: ProcessWatchdog | None = None
+        base_t0 = _orig.orig_monotonic()
         try:
+            try:
+                os.setpgid(0, 0)  # one killpg from the server reaches the base and every probe
+            except OSError:
+                pass
             for key, val in extra_env.items():
                 os.environ[key] = val
             pythonpath = extra_env.get("PYTHONPATH")
@@ -938,6 +996,9 @@ def _execute_checkpoint_mid_exec(
             if hasattr(threading, "_active_limbo_lock"):
                 threading._active_limbo_lock = _orig.orig_RLock()  # type: ignore[attr-defined]
             set_active_process_watchdog(None)
+            # Supervises the base until the checkpoint; stopped there so the fork happens single-threaded.
+            base_pw = _start_wall_watchdog(wall_ms)
+            set_active_process_watchdog(base_pw)
             install_patches(
                 virtual_cpus=eff_cfg.virtual_cpus,
                 timezone=eff_cfg.timezone,
@@ -958,8 +1019,17 @@ def _execute_checkpoint_mid_exec(
                 run_mode = "run"
 
             def _on_checkpoint(step: int, sched: RewindScheduler) -> None:
-                nonlocal is_probe_child, active_probe_cfg, mid_exec_frozen, mid_exec_succeeded
+                nonlocal is_probe_child, active_probe_cfg, mid_exec_frozen, mid_exec_succeeded, base_pw, probe_pw
+                if base_pw is not None:
+                    base_pw.stop()
+                    set_active_process_watchdog(None)
+                    base_pw = None
                 if not sched.can_fork_mid_execution():
+                    left_ms = wall_ms
+                    if wall_ms > 0:
+                        left_ms = max(1, wall_ms - int((_orig.orig_monotonic() - base_t0) * 1000))
+                    base_pw = _start_wall_watchdog(left_ms)
+                    set_active_process_watchdog(base_pw)
                     return
                 sched.schedule_writer.flush()
                 sched.event_writer.flush()
@@ -1032,6 +1102,9 @@ def _execute_checkpoint_mid_exec(
                             sched._watchdog_done = _orig.orig_Event()
                             sched._watchdog_started = True
                             _orig.orig_start_new_thread(sched._watchdog_loop, ())
+                        # Each probe gets its own wall clock, like an ordinary forked run.
+                        probe_pw = _start_wall_watchdog(wall_ms)
+                        set_active_process_watchdog(probe_pw)
                         return
 
                     p_wait_status = -1
@@ -1164,6 +1237,13 @@ def _execute_checkpoint_mid_exec(
                 terminate_tracked_child_processes()
             except BaseException:
                 pass
+            for pw in (probe_pw, base_pw):
+                if pw is not None:
+                    try:
+                        pw.stop()
+                    except BaseException:
+                        pass
+            set_active_process_watchdog(None)
             if not is_probe_child:
                 try:
                     os.close(w_fd)
@@ -1176,46 +1256,99 @@ def _execute_checkpoint_mid_exec(
                 pass
             os._exit(exit_code)
 
+    try:
+        os.setpgid(pid, pid)  # also from the parent side, so killpg works even if the child has not run yet
+    except OSError:
+        pass
     os.close(w_fd)
     if was_patched:
         install_patches()
 
+    budget_s: float | None = None
+    deadline: float | None = None
+    if wall_ms > 0:
+        budget_s = (wall_ms + _wall_grace_ms(wall_ms)) / 1000.0 * (len(probe_configs) + 1) + 5.0
+        deadline = _orig.orig_monotonic() + budget_s
     chunks: list[bytes] = []
+    eof = False
+    wait_status: int | None = None
+    timed_out = False
     try:
         while True:
+            if deadline is not None and _orig.orig_monotonic() >= deadline:
+                timed_out = True
+                break
+            if wait_status is None:
+                try:
+                    wpid, st = os.waitpid(pid, os.WNOHANG)
+                except InterruptedError:
+                    wpid, st = 0, 0
+                except ChildProcessError:
+                    wpid, st = pid, -1
+                if wpid == pid:
+                    wait_status = st
+            if eof:
+                if wait_status is not None:
+                    break
+                _orig.orig_sleep(0.01)
+                continue
+            poll_s = 0.0 if wait_status is not None else 0.05
+            if deadline is not None:
+                poll_s = max(0.0, min(poll_s, deadline - _orig.orig_monotonic()))
             try:
-                data = _orig.orig_os_read(r_fd, 65536)
+                ready = _orig.orig_select_select([r_fd], [], [], poll_s)[0]
             except InterruptedError:
                 continue
-            if not data:
-                break
-            chunks.append(data)
+            if ready:
+                data = _orig.orig_os_read(r_fd, 65536)
+                if data:
+                    chunks.append(data)
+                else:
+                    eof = True
+            elif wait_status is not None:
+                break  # the base is gone and nothing is buffered (a grandchild may still hold the pipe)
     finally:
         try:
             os.close(r_fd)
         except OSError:
             pass
-        while True:
-            try:
-                os.waitpid(pid, 0)
-                break
-            except InterruptedError:
-                continue
-            except ChildProcessError:
-                break
+        if wait_status is None:
+            wait_status = _kill_and_reap_tree(pid)
 
-    raw_payload = b"".join(chunks)
-    if not raw_payload:
-        return False, False, []
+    parsed: dict[str, Any] | None = None
     try:
-        parsed = json.loads(raw_payload.decode("utf-8"))
-        return (
-            bool(parsed.get("usedMidExecFork", False)),
-            bool(parsed.get("frozenGc", False)),
-            list(parsed.get("probes", [])),
-        )
+        raw_payload = b"".join(chunks)
+        if raw_payload:
+            loaded = json.loads(raw_payload.decode("utf-8"))
+            parsed = loaded if isinstance(loaded, dict) else None
     except Exception:
-        return False, False, []
+        parsed = None
+    used_mid = bool(parsed.get("usedMidExecFork", False)) if parsed else False
+    frozen = bool(parsed.get("frozenGc", False)) if parsed else False
+    reported = list(parsed.get("probes", [])) if parsed else []
+
+    base_exit, how = _describe_exit(wait_status)
+    if timed_out:
+        kind = "wall_timeout"
+        why = (
+            f"checkpoint tree (base pid={pid}) exceeded its {budget_s:.1f}s wall-clock deadline "
+            f"(REWIND_WALL_TIMEOUT_MS={wall_ms} per process) before this probe reported; the tree was killed"
+        )
+    elif parsed is None and (base_exit is None or base_exit == 137):
+        kind = "exception"
+        why = f"checkpoint base pid={pid} {how} before reporting this probe"
+    elif used_mid and len(reported) < len(probe_configs):
+        kind = "exception"
+        why = f"checkpoint base pid={pid} {how} without reporting this probe"
+    else:
+        # A clean "could not fork here" answer (or an ordinary early exit): the caller runs the probes cold.
+        return used_mid, frozen, reported, False
+
+    records = reported[: len(probe_configs)]
+    for p_cfg in probe_configs[len(records):]:
+        res = _publish_attempt_error(p_cfg, _attempt_slot(p_cfg, extra_env), kind, why)
+        records.append(_build_run_response("fork", p_cfg, pid, res))
+    return used_mid, frozen, records, True
 
 
 def _execute_fork_at_step(
@@ -1289,7 +1422,7 @@ def _execute_fork_at_step(
         }
 
     if checkpoint_step > 0 and _can_fork(allow_fork=allow_fork):
-        used_mid, frozen_gc, results = _execute_checkpoint_mid_exec(
+        used_mid, frozen_gc, results, final = _execute_checkpoint_mid_exec(
             base_cfg,
             probe_configs,
             checkpoint_step,
@@ -1298,12 +1431,12 @@ def _execute_fork_at_step(
             out_stream,
             cfg_path=cfg_path,
         )
-        if used_mid:
+        if used_mid or final:
             return {
                 "ok": True,
                 "type": "fork_at_step",
                 "checkpointStep": checkpoint_step,
-                "usedMidExecFork": True,
+                "usedMidExecFork": used_mid,
                 "frozenGc": frozen_gc,
                 "probes": results,
             }
