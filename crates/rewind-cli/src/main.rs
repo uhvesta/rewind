@@ -2185,7 +2185,7 @@ mod tests {
             (&["rewind", "triage", "--log", "build.log", "--json"], |c| matches!(c, RewindCommand::Triage(_))),
             (&["rewind", "check", "--strategy", "exhaustive", "--max-preemptions", "2", "--", "t.py"], |c| matches!(c, RewindCommand::Check(_))),
             (&["rewind", "where", "abcd1234"], |c| matches!(c, RewindCommand::Where(_))),
-            (&["rewind", "why-no-repro", "abcd1234", "--capsule", "c.json", "--json"], |c| matches!(c, RewindCommand::WhyNoRepro(_))),
+            (&["rewind", "why-no-repro", "abcd1234", "--capsule", "c.json", "--json", "--all-runs"], |c| matches!(c, RewindCommand::WhyNoRepro(a) if a.all_runs)),
             (&["rewind", "events", "abcd1234"], |c| matches!(c, RewindCommand::Events(_))),
             (&["rewind", "replay", "abcd1234"], |c| matches!(c, RewindCommand::Replay(_))),
             (&["rewind", "fork", "abcd1234", "5"], |c| matches!(c, RewindCommand::Fork(_))),

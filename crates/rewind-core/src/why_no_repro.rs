@@ -272,6 +272,42 @@ pub struct WhyNoReproReport {
     pub missing_prerequisites: Vec<crate::prerequisites::MissingPrerequisite>,
     pub diagnostics: Vec<DiagnosticLine>,
     pub next_commands: Vec<String>,
+    /// Which stored runs a store-wide (`--target`) inspection considered; `None` for a single run
+    /// or an in-process `check` batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_scope: Option<RunScope>,
+}
+
+/// Window used by the `batchWindow` scoping rule: runs of the chosen target that started at most
+/// this long before the newest one belong to its batch.
+pub const WHY_NO_REPRO_BATCH_WINDOW_SECS: i64 = 600;
+
+/// How `rewind why-no-repro --target` chose the runs it reports on.
+///
+/// Default rule: the newest stored run of the target (by `startedAtUtc`) anchors the report and
+/// only runs with the same `inputsHash` are considered (`rule = "inputsHash"`); runs built from
+/// other inputs (e.g. an earlier uncompiled tree) are ignored and counted in `ignoredOlderRuns`.
+/// When that leaves fewer than 2 runs although more are stored (every run has a distinct or
+/// empty hash), runs started at most [`WHY_NO_REPRO_BATCH_WINDOW_SECS`] before the newest are
+/// used instead (`rule = "batchWindow"`). `--all-runs` considers every stored run of the target
+/// (`rule = "allRuns"`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunScope {
+    pub rule: String,
+    pub considered_runs: usize,
+    pub ignored_older_runs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_started_at_utc: Option<String>,
+    /// Distinct full targets the `--target` substring matched, when more than one did. The report
+    /// is about the target of the newest matching run (`WhyNoReproReport::target`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_targets: Vec<String>,
+    /// Command that includes the ignored older runs, when any were ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_ignored: Option<String>,
 }
 
 impl WhyNoReproReport {
@@ -374,6 +410,9 @@ impl WhyNoReproReport {
                 "why-no-repro: target={} — {}",
                 self.target, self.summary
             )),
+        }
+        if let Some(scope) = &self.run_scope {
+            lines.extend(scope.render_lines());
         }
         for (idx, diag) in self.diagnostics.iter().enumerate() {
             lines.push(format!(
@@ -1084,15 +1123,20 @@ pub fn build_why_no_repro_from_batch(
     } else {
         format!("rewind check --all-deterministic --seeds 200 -- {target}")
     };
+    // `--preempt-on` is a Python-only (rewindpy) flag; never suggest it for a JVM target.
+    let python = records
+        .iter()
+        .any(|r| r.runtime == crate::schema::RuntimeKind::Python);
+    let preempt = if python { " --preempt-on line" } else { "" };
     let line2_next = if threads.unmanaged_or_ignored > 0 {
-        format!("rewind check --fail-on-unmanaged --preempt-on line -- {target}")
+        format!("rewind check --fail-on-unmanaged{preempt} -- {target}")
     } else {
         format!("rewind audit-blindspots -- {target}")
     };
     let line3_next = if callbacks.uncontrolled > 0 {
         format!("rewind audit-blindspots -- {target}")
     } else {
-        format!("rewind check --preempt-on line --seeds 20 -- {target}")
+        format!("rewind check{preempt} --seeds 20 -- {target}")
     };
     let line4_next = if !external_boundaries.detect_external_io
         || external_boundaries.skipped_or_unobserved > 0
@@ -1437,17 +1481,137 @@ pub fn build_why_no_repro_from_batch(
         missing_prerequisites,
         diagnostics,
         next_commands,
+        run_scope: None,
     }
 }
 
+impl RunScope {
+    /// Human-readable scope lines printed under the `why-no-repro:` header.
+    pub fn render_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if !self.matched_targets.is_empty() {
+            lines.push(format!(
+                "  note: --target matched {} distinct targets ({}); reporting on the target of the newest run only, pass a full target to choose another",
+                self.matched_targets.len(),
+                self.matched_targets.join(", ")
+            ));
+        }
+        let basis = match self.rule.as_str() {
+            "inputsHash" => format!(
+                "newest run's inputsHash {}",
+                self.inputs_hash.as_deref().unwrap_or("<none>")
+            ),
+            "batchWindow" => format!(
+                "runs started within {}s before the newest run ({})",
+                WHY_NO_REPRO_BATCH_WINDOW_SECS,
+                self.newest_started_at_utc.as_deref().unwrap_or("?")
+            ),
+            _ => "all stored runs".to_string(),
+        };
+        let mut scope = format!(
+            "  scope: {} run(s) considered ({basis}); {} older run(s) ignored",
+            self.considered_runs, self.ignored_older_runs
+        );
+        if let Some(cmd) = &self.include_ignored {
+            scope.push_str(&format!("; include them: {cmd}"));
+        }
+        lines.push(scope);
+        lines
+    }
+}
+
+fn parse_started_at(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(s.trim()).ok()
+}
+
+/// Order runs newest first by `startedAtUtc` (parsed when possible), ties broken by run id.
+fn sort_newest_first(runs: &mut [RunRecord]) {
+    // Total order: parsed time (unparsable timestamps sort as oldest), then the raw string.
+    runs.sort_by(|a, b| {
+        let key = |r: &RunRecord| (parse_started_at(&r.started_at_utc), r.started_at_utc.clone());
+        key(b).cmp(&key(a)).then_with(|| a.run_id.cmp(&b.run_id))
+    });
+}
+
+/// Keep the newest coherent group of `runs` (all of one target, sorted newest first); see
+/// [`RunScope`] for the rule. Returns the kept runs and the scope description (without
+/// `matched_targets`/`include_ignored`).
+fn scope_runs(runs: Vec<RunRecord>, all_runs: bool) -> (Vec<RunRecord>, RunScope) {
+    let total = runs.len();
+    let Some(newest) = runs.first().cloned() else {
+        return (runs, RunScope { rule: "allRuns".to_string(), ..RunScope::default() });
+    };
+    let newest_started = Some(newest.started_at_utc.clone()).filter(|s| !s.is_empty());
+    if all_runs {
+        let scope = RunScope {
+            rule: "allRuns".to_string(),
+            considered_runs: total,
+            newest_started_at_utc: newest_started,
+            ..RunScope::default()
+        };
+        return (runs, scope);
+    }
+    let hash = newest.inputs_hash.trim().to_string();
+    let by_hash: Vec<RunRecord> = if hash.is_empty() {
+        vec![newest.clone()]
+    } else {
+        runs.iter().filter(|r| r.inputs_hash.trim() == hash).cloned().collect()
+    };
+    let (kept, rule, inputs_hash) = if by_hash.len() >= 2 || total < 2 {
+        (by_hash, "inputsHash", Some(hash).filter(|h| !h.is_empty()))
+    } else if let Some(anchor) = parse_started_at(&newest.started_at_utc) {
+        let floor = anchor - chrono::Duration::seconds(WHY_NO_REPRO_BATCH_WINDOW_SECS);
+        let windowed: Vec<RunRecord> = runs
+            .iter()
+            .filter(|r| parse_started_at(&r.started_at_utc).is_some_and(|t| t >= floor))
+            .cloned()
+            .collect();
+        (windowed, "batchWindow", None)
+    } else {
+        (by_hash, "inputsHash", Some(hash).filter(|h| !h.is_empty()))
+    };
+    let scope = RunScope {
+        rule: rule.to_string(),
+        considered_runs: kept.len(),
+        ignored_older_runs: total - kept.len(),
+        inputs_hash,
+        newest_started_at_utc: newest_started,
+        ..RunScope::default()
+    };
+    (kept, scope)
+}
+
 /// Inspect recorded runs in the store (by run ID/prefix or batch target filter) and produce
-/// a [`WhyNoReproReport`].
+/// a [`WhyNoReproReport`]. A store-wide inspection is scoped to the newest coherent group of runs
+/// (see [`RunScope`]); use [`inspect_why_no_repro_with`] with `all_runs = true` for every run.
 pub fn inspect_why_no_repro(
     store_override: Option<&Path>,
     working_dir: Option<&Path>,
     run_id_or_prefix: Option<&str>,
     target_filter: Option<&str>,
     capsule_path: Option<&Path>,
+) -> Result<WhyNoReproReport> {
+    inspect_why_no_repro_with(
+        store_override,
+        working_dir,
+        run_id_or_prefix,
+        target_filter,
+        capsule_path,
+        false,
+    )
+}
+
+/// [`inspect_why_no_repro`] with explicit run scoping: `all_runs = false` reports on the newest
+/// coherent group of stored runs for the target, `true` on every stored run of that target.
+/// A `target_filter` substring that matches several distinct targets reports on the target of the
+/// newest matching run (an exact match wins) and lists the others in `runScope.matchedTargets`.
+pub fn inspect_why_no_repro_with(
+    store_override: Option<&Path>,
+    working_dir: Option<&Path>,
+    run_id_or_prefix: Option<&str>,
+    target_filter: Option<&str>,
+    capsule_path: Option<&Path>,
+    all_runs: bool,
 ) -> Result<WhyNoReproReport> {
     let capsule = match capsule_path {
         Some(path) => Some(CapsuleSnapshot::read_from_file(path)?),
@@ -1469,25 +1633,39 @@ pub fn inspect_why_no_repro(
     }
 
     let store = RunStore::new(ls.primary_store_dir);
-    let target = target_filter
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| ls.runs[0].target.clone());
-    let filtered: Vec<RunRecord> = if target_filter.is_some() {
-        ls.runs
-    } else {
-        ls.runs
-            .into_iter()
-            .filter(|r| r.target == target)
-            .collect()
+    let mut runs = ls.runs;
+    sort_newest_first(&mut runs);
+    let distinct_targets: BTreeSet<String> = runs.iter().map(|r| r.target.clone()).collect();
+    // One target per report: an exact `--target` match wins, otherwise the newest run's target.
+    let exact = target_filter.filter(|f| distinct_targets.contains(*f));
+    let full_target = exact
+        .map(str::to_string)
+        .unwrap_or_else(|| runs[0].target.clone());
+    let ambiguous = target_filter.is_some() && exact.is_none() && distinct_targets.len() > 1;
+    // Keep the caller's spelling when it selected exactly one target (pointers stay as typed).
+    let target = match target_filter {
+        Some(f) if !ambiguous => f.to_string(),
+        _ => full_target.clone(),
     };
+    let target_runs: Vec<RunRecord> = runs.into_iter().filter(|r| r.target == full_target).collect();
+    let (filtered, mut scope) = scope_runs(target_runs, all_runs);
+    if ambiguous {
+        scope.matched_targets = distinct_targets.into_iter().collect();
+    }
+    if scope.ignored_older_runs > 0 {
+        scope.include_ignored = Some(format!(
+            "rewind why-no-repro --target {} --all-runs",
+            crate::why_failed::shell_quote(&full_target)
+        ));
+    }
     let breakdown = OutcomeBreakdown::from_records(&filtered);
-    Ok(build_why_no_repro_from_batch(
-        &store,
-        &filtered,
-        &breakdown,
-        &target,
-        capsule.as_ref(),
-    ))
+    let mut report =
+        build_why_no_repro_from_batch(&store, &filtered, &breakdown, &target, capsule.as_ref());
+    if let Some(cmd) = &scope.include_ignored {
+        report.next_commands.push(cmd.clone());
+    }
+    report.run_scope = Some(scope);
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -2084,5 +2262,168 @@ mod tests {
         fs::write(&junk, [0xffu8, 0x00, 0x9c, 0x10]).unwrap();
         let err = format!("{:#}", CapsuleSnapshot::read_from_file(&junk).unwrap_err());
         assert!(err.contains("accepted formats") && !err.contains("UTF-8"), "{err}");
+    }
+
+    fn cnf_record(run_id: &str, started: &str) -> RunRecord {
+        let mut rec = make_record(run_id, 0, RunStatus::Fail, 0, "");
+        rec.inputs_hash = "sha256:uncompiled".to_string();
+        rec.started_at_utc = started.to_string();
+        rec.target_reached = Some(false);
+        rec.first_blocker = Some(BlockerInfo {
+            phase: "setup".to_string(),
+            class_name: Some("com.acme.RaceTest".to_string()),
+            exception_type: Some("java.lang.ClassNotFoundException".to_string()),
+            message: "com.acme.RaceTest".to_string(),
+            stack_top: None,
+        });
+        rec
+    }
+
+    fn valid_pass_record(run_id: &str, seed: u64, started: &str, inputs: &str) -> RunRecord {
+        let mut rec = make_record(run_id, seed, RunStatus::Pass, 5, &format!("sha256:sched{seed}"));
+        rec.inputs_hash = inputs.to_string();
+        rec.started_at_utc = started.to_string();
+        rec.target_reached = Some(true);
+        rec.target_entry = Some(true);
+        rec
+    }
+
+    #[test]
+    fn why_no_repro_scopes_to_newest_inputs_hash_and_counts_ignored_older_runs() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        for rec in [
+            cnf_record("cnf_01", "2026-12-10T09:20:09.551105+00:00"),
+            cnf_record("cnf_02", "2026-12-10T09:20:10.065778+00:00"),
+            valid_pass_record("pass_01", 1, "2026-12-10T09:21:32.756517+00:00", "sha256:compiled"),
+            valid_pass_record("pass_02", 2, "2026-12-10T09:21:37.024361+00:00", "sha256:compiled"),
+        ] {
+            write_run_with_artifacts(&store, &rec, &[], None);
+        }
+
+        let report = inspect_why_no_repro(Some(store.root()), None, None, Some("testTransfer"), None)
+            .unwrap();
+        let scope = report.run_scope.clone().expect("batch inspection reports its scope");
+        assert_eq!(scope.rule, "inputsHash");
+        assert_eq!(scope.considered_runs, 2);
+        assert_eq!(scope.ignored_older_runs, 2);
+        assert_eq!(scope.inputs_hash.as_deref(), Some("sha256:compiled"));
+        assert!(scope.matched_targets.is_empty());
+        assert_eq!(report.target, "testTransfer");
+        assert_eq!(report.target_executed.status, "yes");
+        assert_eq!(report.target_executed.target_not_reached_runs, 0);
+        assert!(report.target_executed.first_blocker.is_none());
+        assert_eq!(report.schedule_diversity.valid_runs, 2);
+        assert!(!report.summary.contains("ClassNotFoundException"), "{}", report.summary);
+        let include = "rewind why-no-repro --target 'com.acme.RaceTest#testTransfer' --all-runs";
+        assert_eq!(scope.include_ignored.as_deref(), Some(include));
+        assert!(report.next_commands.iter().any(|c| c == include));
+        let human = report.render_human_lines();
+        assert!(
+            human[1].contains("scope: 2 run(s) considered") && human[1].contains("2 older run(s) ignored"),
+            "{human:?}"
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["runScope"]["ignoredOlderRuns"], 2);
+        assert_eq!(json["runScope"]["consideredRuns"], 2);
+
+        // --all-runs: every stored run of the target, as before the scoping existed.
+        let all = inspect_why_no_repro_with(
+            Some(store.root()),
+            None,
+            None,
+            Some("testTransfer"),
+            None,
+            true,
+        )
+        .unwrap();
+        let all_scope = all.run_scope.clone().unwrap();
+        assert_eq!(all_scope.rule, "allRuns");
+        assert_eq!(all_scope.considered_runs, 4);
+        assert_eq!(all_scope.ignored_older_runs, 0);
+        assert!(all_scope.include_ignored.is_none());
+        assert_eq!(all.target_executed.target_not_reached_runs, 2);
+        assert!(all.target_executed.first_blocker.is_some());
+        assert!(all.summary.contains("ClassNotFoundException"), "{}", all.summary);
+    }
+
+    #[test]
+    fn why_no_repro_falls_back_to_batch_window_when_every_run_has_a_distinct_inputs_hash() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        for rec in [
+            valid_pass_record("old_01", 1, "2026-12-09T09:00:00Z", "sha256:a"),
+            valid_pass_record("new_01", 2, "2026-12-10T09:00:00Z", "sha256:b"),
+            valid_pass_record("new_02", 3, "2026-12-10T09:09:59Z", "sha256:c"),
+        ] {
+            write_run_with_artifacts(&store, &rec, &[], None);
+        }
+        let report = inspect_why_no_repro(Some(store.root()), None, None, Some("RaceTest"), None)
+            .unwrap();
+        let scope = report.run_scope.unwrap();
+        assert_eq!(scope.rule, "batchWindow");
+        assert_eq!(scope.considered_runs, 2);
+        assert_eq!(scope.ignored_older_runs, 1);
+        assert_eq!(scope.newest_started_at_utc.as_deref(), Some("2026-12-10T09:09:59Z"));
+        assert_eq!(report.schedule_diversity.valid_runs, 2);
+    }
+
+    #[test]
+    fn why_no_repro_ambiguous_target_substring_reports_newest_target_and_lists_matches() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let mut older = valid_pass_record("a_01", 1, "2026-12-10T09:00:00Z", "sha256:x");
+        older.target = "com.acme.RaceTest#testA".to_string();
+        let mut newer = valid_pass_record("b_01", 2, "2026-12-10T10:00:00Z", "sha256:x");
+        newer.target = "com.acme.RaceTest#testAB".to_string();
+        write_run_with_artifacts(&store, &older, &[], None);
+        write_run_with_artifacts(&store, &newer, &[], None);
+
+        let report = inspect_why_no_repro(
+            Some(store.root()),
+            None,
+            None,
+            Some("com.acme.RaceTest#testA"),
+            None,
+        )
+        .unwrap();
+        // Several targets match the substring but one matches exactly: that one is reported.
+        assert_eq!(report.target, "com.acme.RaceTest#testA");
+        let scope = report.run_scope.clone().unwrap();
+        assert!(scope.matched_targets.is_empty(), "{:?}", scope.matched_targets);
+
+        let report = inspect_why_no_repro(Some(store.root()), None, None, Some("RaceTest"), None)
+            .unwrap();
+        assert_eq!(report.target, "com.acme.RaceTest#testAB");
+        let scope = report.run_scope.clone().unwrap();
+        assert_eq!(
+            scope.matched_targets,
+            vec!["com.acme.RaceTest#testA".to_string(), "com.acme.RaceTest#testAB".to_string()]
+        );
+        assert_eq!(scope.considered_runs, 1);
+        assert_eq!(scope.ignored_older_runs, 0);
+        assert!(report.render_human_lines()[1].contains("matched 2 distinct targets"));
+    }
+
+    #[test]
+    fn why_no_repro_jvm_never_suggests_python_preempt_on() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let mut rec = make_record("jvm_unmanaged", 1, RunStatus::Pass, 5, "sha256:s");
+        rec.target_reached = Some(true);
+        rec.unmanaged_threads_observed = Some(1);
+        let report = build_why_no_repro_for_run(&store, &rec, None);
+        let all_pointers: Vec<&String> = report
+            .diagnostics
+            .iter()
+            .map(|d| &d.next)
+            .chain(report.next_commands.iter())
+            .collect();
+        assert!(all_pointers.iter().any(|c| c.contains("--fail-on-unmanaged")), "{all_pointers:?}");
+        assert!(!all_pointers.iter().any(|c| c.contains("--preempt-on")), "{all_pointers:?}");
+
+        rec.runtime = crate::schema::RuntimeKind::Python;
+        let py = build_why_no_repro_for_run(&store, &rec, None);
+        assert!(py.diagnostics[1].next.contains("--fail-on-unmanaged --preempt-on line"));
     }
 }

@@ -26,7 +26,7 @@ use rewind_core::schema::{
 };
 use rewind_core::store::{list_runs_across_stores, resolve_store_dir, resolve_store_for_run, RunStore};
 use rewind_core::where_state::{reconstruct_where_from_store, WhereSnapshot};
-use rewind_core::why_no_repro::inspect_why_no_repro;
+use rewind_core::why_no_repro::inspect_why_no_repro_with;
 use rewindjvm_cli::{CliJdkVendor, JvmBackend, JvmCliExtra};
 use rewindpy_cli::{PythonBackend, PythonCliExtra};
 use serde_json::{json, Value};
@@ -139,9 +139,19 @@ pub struct WhyNoReproArgs {
     #[arg(long, value_name = "PATH")]
     pub store: Option<PathBuf>,
 
-    /// Filter recorded batch runs by target name when no `run_id` is supplied.
+    /// Filter recorded batch runs by target name (substring) when no `run_id` is supplied. One
+    /// target is reported per call: an exact match wins; if the substring matches several
+    /// targets, the target of the newest matching run is reported and the others are listed
+    /// (`runScope.matchedTargets`) so you can pass the full name instead.
     #[arg(long, value_name = "TARGET")]
     pub target: Option<String>,
+
+    /// Consider every stored run of the target. By default only the newest coherent batch is
+    /// inspected: runs sharing the newest run's inputsHash (or, if that leaves fewer than 2 runs,
+    /// runs started at most 10 minutes before the newest); older runs are counted in
+    /// `runScope.ignoredOlderRuns`.
+    #[arg(long)]
+    pub all_runs: bool,
 
     /// Emit machine-readable JSON (`WhyNoReproReport`) including `"next"` pointers.
     #[arg(long)]
@@ -1823,12 +1833,13 @@ fn write_unified_check_output_with_signature(
 
 /// Inspect recorded runs across 7 control-plane diagnostics explaining why a bug did not reproduce.
 pub fn handle_why_no_repro(args: &WhyNoReproArgs) -> Result<i32> {
-    let report = inspect_why_no_repro(
+    let report = inspect_why_no_repro_with(
         args.store.as_deref(),
         None,
         args.run_id.as_deref(),
         args.target.as_deref(),
         args.capsule.as_deref(),
+        args.all_runs,
     )?;
 
     let stdout = std::io::stdout();
