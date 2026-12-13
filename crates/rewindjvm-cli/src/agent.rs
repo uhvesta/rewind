@@ -380,6 +380,42 @@ pub(crate) fn resolve_launch(
         }
         finalize_classpath_entries(entries, agent_jar)
     };
+    // Sanitize Gradle-probed JVM args for Rewind's classpath (`-cp`) worker launch:
+    // 1. Strip foreign coverage agents (e.g. jacocoagent.jar) that break deterministic replay.
+    // 2. Rewrite `--add-opens=<mod>/<pkg>=<named>` to `ALL-UNNAMED` since Rewind runs on `-cp`.
+    let mut sanitized_jvm_args = Vec::with_capacity(meta.jvm_args.len());
+    let mut idx = 0;
+    while idx < meta.jvm_args.len() {
+        let arg = &meta.jvm_args[idx];
+        if arg.starts_with("-javaagent:") && arg.to_ascii_lowercase().contains("jacoco") {
+            idx += 1;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("--add-opens=") {
+            if let Some((lhs, target_mod)) = rest.rsplit_once('=') {
+                if target_mod != "ALL-UNNAMED" {
+                    sanitized_jvm_args.push(format!("--add-opens={lhs}=ALL-UNNAMED"));
+                    idx += 1;
+                    continue;
+                }
+            }
+        } else if arg == "--add-opens" && idx + 1 < meta.jvm_args.len() {
+            let next_val = &meta.jvm_args[idx + 1];
+            if let Some((lhs, target_mod)) = next_val.rsplit_once('=') {
+                sanitized_jvm_args.push("--add-opens".to_string());
+                if target_mod != "ALL-UNNAMED" {
+                    sanitized_jvm_args.push(format!("{lhs}=ALL-UNNAMED"));
+                } else {
+                    sanitized_jvm_args.push(next_val.clone());
+                }
+                idx += 2;
+                continue;
+            }
+        }
+        sanitized_jvm_args.push(arg.clone());
+        idx += 1;
+    }
+    meta.jvm_args = sanitized_jvm_args;
     for (k, v) in &meta.system_properties {
         let prefix = format!("-D{k}=");
         if !meta.jvm_args.iter().any(|a| a.starts_with(&prefix)) {

@@ -2451,6 +2451,13 @@ public final class RewindNetworkBoundary {
             throw new IllegalArgumentException("gRPC channel must not be null");
         }
         Object clientCall = invokeChannelNewCall(channel, methodDescriptor, callOptions);
+        if (currentBoundary == null || clientCall == null) {
+            return clientCall;
+        }
+        String chCls = channel.getClass().getName();
+        if (chCls.contains("$MockitoMock$") || chCls.contains("$ByteBuddy$")) {
+            return clientCall;
+        }
         String authority = invokeZeroArgString(channel, "authority");
         String fullMethod = invokeZeroArgString(methodDescriptor, "getFullMethodName");
         String methodPath = "";
@@ -2458,13 +2465,11 @@ public final class RewindNetworkBoundary {
             methodPath = fullMethod.startsWith("/") ? fullMethod : ("/" + fullMethod);
         }
 
-        if (clientCall != null) {
-            GRPC_CALLS_LOCK.lock();
-            try {
-                GRPC_CALLS.put(clientCall, new GrpcCallInfo(authority, methodPath));
-            } finally {
-                GRPC_CALLS_LOCK.unlock();
-            }
+        GRPC_CALLS_LOCK.lock();
+        try {
+            GRPC_CALLS.put(clientCall, new GrpcCallInfo(authority, methodPath));
+        } finally {
+            GRPC_CALLS_LOCK.unlock();
         }
         return clientCall;
     }

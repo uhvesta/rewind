@@ -1767,6 +1767,11 @@ fn build_diagnosis(
     had_task_order: bool,
 ) -> String {
     if failed == 0 && output_variants <= 1 {
+        if !had_task_order {
+            return format!(
+                "All {total_seeds} runs exited 0, but build/reports/rewind/task-order.txt was not produced (unique_task_orders=0); no task-order permutation was verified. Apply the dev.rewind.jvm Gradle plugin or run `rewind install-gradle --always-on`."
+            );
+        }
         return format!(
             "All {total_seeds} task-order seeds passed cleanly{}.",
             if output_variants == 1 {

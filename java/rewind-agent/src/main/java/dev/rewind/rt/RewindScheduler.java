@@ -599,6 +599,7 @@ public final class RewindScheduler {
         long[] hbClock = new long[8];
         long[] exitHb = null;
         long[] unparkHb = null;
+        long[] interruptHb = null;
         long lockReleaseEpoch = 0L;
         long[] joinedThreadEpochs = null;
         long lastNanoRead = 0L;
@@ -5909,6 +5910,7 @@ public final class RewindScheduler {
                         ScheduleCodec.KIND_YIELD);
                 me.hasTimeout = false;
                 if (Thread.interrupted()) {
+                    consumeInterruptHbLocked(me);
                     throw new InterruptedException();
                 }
             }
@@ -5920,17 +5922,30 @@ public final class RewindScheduler {
         }
     }
 
+    private static void consumeInterruptHbLocked(ThreadState me) {
+        if (me != null && me.interruptHb != null) {
+            me.hbClock = vcMerge(me.hbClock, me.interruptHb);
+            me.interruptHb = null;
+        }
+    }
+
     public void onThreadInterrupted(Thread target) {
         if (!active || target == null) return;
         schedLock.lock();
         try {
             if (aborted || finished) return;
             ThreadState ts = threadMap.get(target);
+            ThreadState caller = threadMap.get(Thread.currentThread());
+            if (ts != null && !ts.exited && caller != null && caller != ts) {
+                ts.interruptHb = vcMerge(ts.interruptHb, caller.hbClock);
+                caller.hbClock = vcBump(caller.hbClock, caller.id);
+            }
             if (ts != null && !ts.exited && ts.status == ThreadStatus.BLOCKED) {
                 if (ts.waitQueue != null) {
                     if (!ts.interruptibleWait || ts.notifiedFromWait) return;
                     ts.waitQueue.remove(ts);
                 }
+                consumeInterruptHbLocked(ts);
                 ts.status = ThreadStatus.RUNNABLE;
                 ts.hasTimeout = false;
                 ts.waitingForResource = null;

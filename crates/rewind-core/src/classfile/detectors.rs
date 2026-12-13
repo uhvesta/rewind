@@ -1723,6 +1723,13 @@ fn detect_non_atomic_volatile_rmw(
     if mname == "<init>" || mname == "<clinit>" || (am.method.access_flags & ACC_SYNCHRONIZED) != 0 {
         return;
     }
+    if let Some(super_cls) = am.cv.super_class.as_deref() {
+        if super_cls.starts_with("com/google/protobuf/GeneratedMessage")
+            || super_cls.starts_with("com/google/protobuf/AbstractMessage")
+        {
+            return;
+        }
+    }
     let cls = s(&am.cv.this_class).to_string();
     let mdesc = s(&am.method.descriptor).to_string();
 
@@ -1838,6 +1845,13 @@ fn detect_unsynchronized_cta(
     let mname = s(&am.method.name);
     if mname == "<init>" || mname == "<clinit>" || (am.method.access_flags & ACC_SYNCHRONIZED) != 0 {
         return;
+    }
+    if let Some(super_cls) = am.cv.super_class.as_deref() {
+        if super_cls.starts_with("com/google/protobuf/GeneratedMessage")
+            || super_cls.starts_with("com/google/protobuf/AbstractMessage")
+        {
+            return;
+        }
     }
     let cls = s(&am.cv.this_class).to_string();
     let mdesc = s(&am.method.descriptor).to_string();

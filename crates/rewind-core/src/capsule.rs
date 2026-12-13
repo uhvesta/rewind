@@ -206,7 +206,82 @@ pub struct CapsuleV1 {
 
 impl CapsuleV1 {
     /// Parse a `CapsuleV1` from raw JSON and verify `schemaVersion == "rewind-capsule/v1"`.
+    /// Also adapts `rewind-bazel-capsule/v1` capsules emitted by `rewind bazel-wrap`.
     pub fn from_json_str(raw: &str) -> Result<Self> {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+            if val.get("schemaVersion").and_then(|v| v.as_str())
+                == Some(crate::bazel_wrap::BAZEL_CAPSULE_SCHEMA_VERSION)
+            {
+                let bz: crate::bazel_wrap::BazelCapsuleV1 = serde_json::from_value(val)
+                    .context("failed to parse rewind-bazel-capsule/v1 JSON")?;
+                let target_label = bz
+                    .test_target
+                    .clone()
+                    .unwrap_or_else(|| bz.program.clone());
+                let mut failures = Vec::new();
+                if bz.exit_code != 0 {
+                    let msg = if !bz.stderr_excerpt.trim().is_empty() {
+                        bz.stderr_excerpt.clone()
+                    } else if !bz.stdout_excerpt.trim().is_empty() {
+                        bz.stdout_excerpt.clone()
+                    } else {
+                        format!("Bazel test '{}' exited with code {}", target_label, bz.exit_code)
+                    };
+                    failures.push(CapsuleFailure {
+                        kind: "bazel_test".to_string(),
+                        task_path: target_label.clone(),
+                        class_name: Some(target_label.clone()),
+                        method_name: None,
+                        fork: None,
+                        summary: Some(msg.clone()),
+                        exception_chain: vec![CapsuleExceptionEntry {
+                            r#type: Some(format!("BazelExitCode({})", bz.exit_code)),
+                            message: Some(msg),
+                        }],
+                    });
+                }
+                return Ok(Self {
+                    schema_version: CAPSULE_SCHEMA_VERSION.to_string(),
+                    created_at: bz.timestamp_utc,
+                    profile_tier: Some("bazel-wrap".to_string()),
+                    requested_tasks: vec![target_label.clone()],
+                    build_outcome: Some(if bz.exit_code == 0 {
+                        "PASSED".to_string()
+                    } else {
+                        "FAILED".to_string()
+                    }),
+                    host: CapsuleHostInfo::default(),
+                    git: None,
+                    tasks: Vec::new(),
+                    test_launches: Vec::new(),
+                    test_runs: vec![CapsuleTestRun {
+                        order: 0,
+                        task_path: target_label.clone(),
+                        class_name: Some(target_label.clone()),
+                        method_name: target_label.clone(),
+                        display_name: target_label,
+                        outcome: if bz.exit_code == 0 {
+                            "PASSED".to_string()
+                        } else {
+                            "FAILED".to_string()
+                        },
+                        start_ms: 0,
+                        duration_ms: 0,
+                        fork: None,
+                        failure_message: failures.first().and_then(|f| f.summary.clone()),
+                        failure_stack: Vec::new(),
+                        exception_chain: failures
+                            .first()
+                            .map(|f| f.exception_chain.clone())
+                            .unwrap_or_default(),
+                    }],
+                    failures,
+                    tier1_events_path: None,
+                    tier2_sketch_path: None,
+                    truncation: None,
+                });
+            }
+        }
         let capsule: Self =
             serde_json::from_str(raw).context("failed to parse rewind-capsule/v1 JSON")?;
         if capsule.schema_version != CAPSULE_SCHEMA_VERSION {

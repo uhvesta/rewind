@@ -897,11 +897,15 @@ pub fn handle_sleep_sweep(args: &SleepSweepArgs) -> Result<i32> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     write_sleep_sweep_output(&report, &setup.store_dir, &next, args.json, &mut out)?;
-    Ok(if !report.flipping_sites.is_empty() {
-        1
-    } else {
-        0
-    })
+    Ok(
+        if !report.flipping_sites.is_empty()
+            || report.baseline_status != rewind_core::schema::RunStatus::Pass
+        {
+            1
+        } else {
+            0
+        },
+    )
 }
 
 // ============================================================================

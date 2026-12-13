@@ -246,8 +246,13 @@ pub fn build_bazel_wrap_invocation(
 
     let target_kind = detect_bazel_target_kind(&cfg.test_command, cfg.runtime_override);
     let target_label = bazel_env.test_target.as_deref().unwrap_or("//...");
+    let agent_flag = cfg
+        .agent_jar
+        .as_ref()
+        .map(|p| format!(" --agent-jar {}", p.display()))
+        .unwrap_or_default();
     let reproduce_command = format!(
-        "bazel test {target_label} --run_under=\"rewind bazel-wrap --seed {} --strategy {} --\"",
+        "bazel test {target_label} --run_under=\"rewind bazel-wrap{agent_flag} --seed {} --strategy {} --\"",
         cfg.seed, cfg.strategy
     );
 
@@ -406,6 +411,9 @@ pub fn run_bazel_wrap(cfg: &BazelWrapConfig) -> Result<BazelWrapReport> {
             .envs(&invocation.env)
             .output()
             .with_context(|| format!("failed to spawn Bazel test command {}", invocation.program))?;
+
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), &output.stdout);
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), &output.stderr);
 
         Ok(BazelProcessOutput {
             exit_code: output.status.code().unwrap_or(1),

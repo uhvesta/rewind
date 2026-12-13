@@ -142,6 +142,9 @@ fn build_unleash_next(
     proof_report: &UnleashProofReport,
 ) -> Vec<String> {
     let mut next = Vec::new();
+    let has_gradle = manifest
+        .build_systems
+        .contains(&BuildSystemKind::Gradle);
     if let Some(top) = proof_report.admitted_flakes.first() {
         push_unique_next(
             &mut next,
@@ -155,28 +158,39 @@ fn build_unleash_next(
             format!("rewind triage -- {}", shell_quote_arg(&top.test_id)),
         );
     } else if let Some(first_suite) = manifest.suites.first() {
-        push_unique_next(
-            &mut next,
-            format!(
-                "rewind check --all-deterministic --seeds 50 -- {}",
-                shell_quote_arg(&first_suite.task_or_target)
-            ),
-        );
-        push_unique_next(
-            &mut next,
-            format!(
-                "rewind audit-bytecode --project-dir {} --gradle",
-                shell_quote_arg(&dir.to_string_lossy())
-            ),
-        );
+        if first_suite.runtime == "python" {
+            push_unique_next(
+                &mut next,
+                format!(
+                    "rewind check --runtime python --all-deterministic --seeds 50 -- {}",
+                    shell_quote_arg(&first_suite.task_or_target)
+                ),
+            );
+        } else {
+            push_unique_next(
+                &mut next,
+                format!("rewind scan --dir {}", shell_quote_arg(&dir.to_string_lossy())),
+            );
+        }
+        if has_gradle {
+            push_unique_next(
+                &mut next,
+                format!(
+                    "rewind audit-bytecode --project-dir {} --gradle",
+                    shell_quote_arg(&dir.to_string_lossy())
+                ),
+            );
+        }
     } else {
-        push_unique_next(
-            &mut next,
-            format!(
-                "rewind audit-bytecode --project-dir {} --gradle",
-                shell_quote_arg(&dir.to_string_lossy())
-            ),
-        );
+        if has_gradle {
+            push_unique_next(
+                &mut next,
+                format!(
+                    "rewind audit-bytecode --project-dir {} --gradle",
+                    shell_quote_arg(&dir.to_string_lossy())
+                ),
+            );
+        }
         push_unique_next(
             &mut next,
             format!("rewind scan --dir {}", shell_quote_arg(&dir.to_string_lossy())),

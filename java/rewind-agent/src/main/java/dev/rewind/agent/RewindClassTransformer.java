@@ -2447,6 +2447,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
         @Override
         public void visitInvokeDynamicInsn(String name, String descriptor, Handle bsm, Object... bsmArgs) {
+            String effectiveDesc = descriptor;
             Object[] effectiveArgs = bsmArgs;
             if (bsm != null && "java/lang/invoke/LambdaMetafactory".equals(bsm.getOwner()) && bsmArgs != null) {
                 Object[] cloned = null;
@@ -2455,6 +2456,19 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         Handle h = (Handle) bsmArgs[i];
                         Handle rewritten = rewriteLambdaHandle(h);
                         if (rewritten != h) {
+                            if ((h.getTag() == Opcodes.H_INVOKEINTERFACE || h.getTag() == Opcodes.H_INVOKEVIRTUAL)
+                                    && rewritten.getTag() == Opcodes.H_INVOKESTATIC) {
+                                Type[] invArgs = Type.getArgumentTypes(effectiveDesc);
+                                Type[] hookArgs = Type.getArgumentTypes(rewritten.getDesc());
+                                if (invArgs.length >= 1 && hookArgs.length >= 1
+                                        && invArgs[0].getSort() == Type.OBJECT
+                                        && hookArgs[0].getSort() == Type.OBJECT
+                                        && !invArgs[0].equals(hookArgs[0])) {
+                                    invArgs[0] = hookArgs[0];
+                                    effectiveDesc = Type.getMethodDescriptor(
+                                            Type.getReturnType(effectiveDesc), invArgs);
+                                }
+                            }
                             if (cloned == null) {
                                 cloned = bsmArgs.clone();
                             }
@@ -2466,7 +2480,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     effectiveArgs = cloned;
                 }
             }
-            super.visitInvokeDynamicInsn(name, descriptor, bsm, effectiveArgs);
+            super.visitInvokeDynamicInsn(name, effectiveDesc, bsm, effectiveArgs);
         }
 
         private static String javaTimeNowHook(String owner, String name, String desc) {

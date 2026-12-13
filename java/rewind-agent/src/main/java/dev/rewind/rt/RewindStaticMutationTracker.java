@@ -226,7 +226,9 @@ public final class RewindStaticMutationTracker {
 
     private static final String[] DEPENDENCY_PREFIXES = {
             "uk/org/lidalia/slf4jtest/", "com/github/valfirst/slf4jtest/", "com/google/common/",
-            "com/fasterxml/jackson/", "org/springframework/", "io/netty/", "org/mockito/",
+            "com/google/protobuf/", "com/google/truth/", "com/google/inject/", "com/google/gson/",
+            "com/fasterxml/jackson/", "org/springframework/", "io/netty/", "io/grpc/",
+            "io/opentelemetry/", "io/micrometer/", "org/mockito/",
             "net/bytebuddy/", "org/junit/", "org/assertj/", "org/hamcrest/", "org/apache/commons/",
             "kotlin/", "kotlinx/", "scala/"
     };

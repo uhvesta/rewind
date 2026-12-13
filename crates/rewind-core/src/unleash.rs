@@ -589,6 +589,9 @@ pub fn discover_project(repo_root: &Path) -> Result<DiscoveryManifest> {
                     if content.contains("[tool.pytest") || content.contains("pytest") {
                         has_pytest = true;
                     }
+                    if content.contains("[build-system]") || content.contains("[project]") {
+                        has_unittest_signal = true;
+                    }
                 }
             }
             "setup.cfg" => {
@@ -598,14 +601,25 @@ pub fn discover_project(repo_root: &Path) -> Result<DiscoveryManifest> {
                     }
                 }
             }
-            _ if is_python_test_filename(name) => {
+            _ if is_python_test_filename(name)
+                || (name.ends_with(".py")
+                    && name != "__init__.py"
+                    && rel.components().any(|c| c.as_os_str() == "tests")) =>
+            {
                 let rel_str = normalize_rel_path(rel);
                 if let Ok(content) = fs::read_to_string(path) {
-                    if content.contains("unittest.TestCase") || content.contains("unittest.main") {
+                    if content.contains("unittest.TestCase")
+                        || content.contains("IsolatedAsyncioTestCase")
+                        || content.contains("unittest.main")
+                    {
                         has_unittest_signal = true;
+                        python_test_files.insert(rel_str);
+                    } else if is_python_test_filename(name) || content.contains("def test_") {
+                        python_test_files.insert(rel_str);
                     }
+                } else if is_python_test_filename(name) {
+                    python_test_files.insert(rel_str);
                 }
-                python_test_files.insert(rel_str);
             }
             _ => {}
         }
@@ -641,7 +655,7 @@ pub fn discover_project(repo_root: &Path) -> Result<DiscoveryManifest> {
                 let gradle_path = format!(":{}", module_path.replace('/', ":"));
                 format!("{gradle_path}:{suffix}")
             };
-            let id = format!("gradle:{task}");
+            let id = format!("gradle:{}", task.trim_start_matches(':'));
             suites_map.insert(
                 (BuildSystemKind::Gradle, id.clone()),
                 DiscoveredTestSuite {

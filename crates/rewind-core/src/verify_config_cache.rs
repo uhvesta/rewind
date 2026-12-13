@@ -153,6 +153,15 @@ pub fn remediation_for_finding(
             ),
         },
         ConfigCacheFindingKind::UndeclaredFileInput => match input {
+            Some(name)
+                if name.starts_with("..")
+                    || name.starts_with('/')
+                    || name.contains(".gradle/caches/") =>
+            {
+                format!(
+                    "{loc_prefix}External cache/file `{name}` outside the project directory was read during configuration; avoid reading or mutating external cache files at configuration time (or disable/isolate the offending plugin during non-release builds)."
+                )
+            }
             Some(name) => format!(
                 "{loc_prefix}Replace raw configuration-time file reads of `{name}` with `providers.fileContents(layout.projectDirectory.file(\"{name}\")).asText` (or a `ValueSource`), and declare task files via `@InputFile` / `@InputDirectory`."
             ),

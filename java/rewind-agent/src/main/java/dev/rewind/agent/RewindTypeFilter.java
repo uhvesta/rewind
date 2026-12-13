@@ -48,6 +48,7 @@ final class RewindTypeFilter {
             "org/testng/",
             "com/beust/",
             "org/hamcrest/",
+            "org/assertj/",
             "org/opentest4j/",
             "org/mockito/",
             "net/bytebuddy/",
