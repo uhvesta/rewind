@@ -150,12 +150,16 @@ where
     F: FnMut(&[String], &mut usize) -> Result<Option<TaskOrderEval>>,
 {
     fn new(eval: F, max_runs: usize) -> Self {
+        Self::with_cache(eval, max_runs, HashMap::new())
+    }
+
+    fn with_cache(eval: F, max_runs: usize, cache: HashMap<Vec<String>, TaskOrderEval>) -> Self {
         Self {
             eval,
             max_runs,
             runs_executed: 0,
             cache_hits: 0,
-            cache: HashMap::new(),
+            cache,
         }
     }
 
@@ -1468,13 +1472,10 @@ pub(crate) fn validate_and_resolve_cow_clone_paths(
     Ok((src_canon, dst_resolved))
 }
 
-/// Validate a project-relative snapshot destination under `project_root`:
-/// rejects non-normal components (`..`, `.`, prefixes, roots, literal backslashes, non-UTF-8),
-/// rejects any symlink component (ancestor or leaf) at or below canonical `project_root`,
-/// and verifies the resolved destination stays strictly inside canonical `project_root`.
-pub(crate) fn validate_project_restore_destination(
+fn validate_project_restore_destination_impl(
     project_root: &Path,
     rel_dst: &Path,
+    enforce_gradle_ownership: bool,
 ) -> Result<PathBuf> {
     use std::path::Component;
 
@@ -1486,6 +1487,12 @@ pub(crate) fn validate_project_restore_destination(
     })?;
     if !root_canon.is_dir() {
         bail!("project root '{}' is not a directory", project_root.display());
+    }
+    if enforce_gradle_ownership && !is_real_gradle_project_dir(&root_canon) {
+        bail!(
+            "refusing snapshot restore into '{}': not a real Gradle project (expected settings.gradle[.kts] or build.gradle[.kts])",
+            project_root.display()
+        );
     }
 
     let mut clean_parts: Vec<&str> = Vec::new();
@@ -1585,7 +1592,7 @@ pub(crate) fn validate_project_restore_destination(
             root_canon.display()
         );
     }
-    if clean_parts.len() >= 2 && is_real_gradle_project_dir(&root_canon) {
+    if enforce_gradle_ownership && clean_parts.len() >= 2 {
         let owner_dir = dst_resolved.parent().ok_or_else(|| {
             anyhow::anyhow!(
                 "subproject snapshot destination '{}' has no owning directory",
@@ -1603,21 +1610,53 @@ pub(crate) fn validate_project_restore_destination(
     Ok(dst_resolved)
 }
 
-/// Canonicalize `src` and validate `rel_dst` strictly inside `project_root` without symlink ancestors
-/// or source/destination overlap.
-pub(crate) fn validate_and_resolve_cow_restore_paths(
-    src: &Path,
+/// Validate a project-relative snapshot destination under `project_root`:
+/// requires `project_root` to be a real Gradle project, rejects non-normal components,
+/// rejects any symlink component (ancestor or leaf) at or below canonical `project_root`,
+/// verifies strict containment inside canonical `project_root`, and unconditionally enforces
+/// subproject / `buildSrc` ownership on nested `*/build` destinations.
+pub(crate) fn validate_project_restore_destination(
     project_root: &Path,
     rel_dst: &Path,
+) -> Result<PathBuf> {
+    validate_project_restore_destination_impl(project_root, rel_dst, true)
+}
+
+fn validate_and_resolve_cow_paths_within(
+    src: &Path,
+    root: &Path,
+    rel_dst: &Path,
+    enforce_gradle_ownership: bool,
 ) -> Result<(PathBuf, PathBuf)> {
     let src_canon = fs::canonicalize(src)
         .with_context(|| format!("source directory '{}' does not exist", src.display()))?;
     if !src_canon.is_dir() {
         bail!("source directory '{}' does not exist", src.display());
     }
-    let dst_resolved = validate_project_restore_destination(project_root, rel_dst)?;
+    let dst_resolved =
+        validate_project_restore_destination_impl(root, rel_dst, enforce_gradle_ownership)?;
     check_cow_path_overlap(&src_canon, &dst_resolved, src, &dst_resolved)?;
     Ok((src_canon, dst_resolved))
+}
+
+/// Canonicalize `src` and validate `rel_dst` strictly inside `project_root` without symlink ancestors,
+/// source/destination overlap, or unowned subproject destinations.
+pub(crate) fn validate_and_resolve_cow_restore_paths(
+    src: &Path,
+    project_root: &Path,
+    rel_dst: &Path,
+) -> Result<(PathBuf, PathBuf)> {
+    validate_and_resolve_cow_paths_within(src, project_root, rel_dst, true)
+}
+
+/// Canonicalize `src` and validate `rel_dst` strictly inside snapshot cache `snapshot_root`
+/// (path-safety and non-overlap checks without requiring Gradle markers inside the cache slot).
+pub(crate) fn validate_and_resolve_cow_snapshot_store_paths(
+    src: &Path,
+    snapshot_root: &Path,
+    rel_dst: &Path,
+) -> Result<(PathBuf, PathBuf)> {
+    validate_and_resolve_cow_paths_within(src, snapshot_root, rel_dst, false)
 }
 
 /// Clone directory `src` to `dst` using native Copy-on-Write (`clonefile(2)` on macOS,
@@ -2146,7 +2185,7 @@ fn execute_gradle_with_task_control_roots(
         })
     };
 
-    let force_no_cc_initial = opts.configuration_cache == Some(false);
+    let force_no_cc_initial = opts.configuration_cache == Some(false) || has_no_cc_flag;
     let mut effective_no_daemon = use_no_daemon;
     let mut effective_cc_mode = use_cc_mode;
     let mut output = run_once(use_cc_mode, effective_no_daemon, force_no_cc_initial)?;
@@ -3142,38 +3181,33 @@ pub fn prefilter_candidate_pairs_for_orders(
     out
 }
 
-/// Probe inverted I/O-overlap candidate pairs directly as 2-task orders `[producer, consumer]`
-/// vs `[consumer, producer]` after validating full-order baselines, before falling back to
-/// full interpolation + `ddmin`.
-pub fn bisect_task_order_with_overlap_prefilter<F>(
+fn infer_cc_from_gradle_args(gradle_args: &[String]) -> Option<bool> {
+    if gradle_args.iter().any(|a| a == "--no-configuration-cache") {
+        Some(false)
+    } else if gradle_args.iter().any(|a| a == "--configuration-cache") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn bisect_task_order_with_overlap_prefilter_pass<F>(
     passing_order: &[String],
     failing_order: &[String],
     overlap_pairs: &[(String, String)],
     max_runs: usize,
-    mut eval: F,
-) -> Result<BisectTasksReport>
+    initial_cache: HashMap<Vec<String>, TaskOrderEval>,
+    should_abort: &dyn Fn() -> bool,
+    eval: F,
+) -> Result<(BisectTasksReport, usize, usize)>
 where
-    F: FnMut(&[String]) -> Result<TaskOrderEval>,
+    F: FnMut(&[String], &mut usize) -> Result<Option<TaskOrderEval>>,
 {
-    if passing_order.is_empty() || failing_order.is_empty() {
-        bail!("both passing_order and failing_order must be non-empty");
-    }
-    if max_runs == 0 {
-        bail!("max_runs must be >= 1");
-    }
-
-    let mut runner = CachedEvaluator::new(
-        |order: &[String], remaining: &mut usize| -> Result<Option<TaskOrderEval>> {
-            if *remaining == 0 {
-                return Ok(None);
-            }
-            *remaining -= 1;
-            eval(order).map(Some)
-        },
-        max_runs,
-    );
+    let mut runner = CachedEvaluator::with_cache(eval, max_runs, initial_cache);
     let ready = match prepare_bisection_baselines(&mut runner, passing_order, failing_order)? {
-        BaselinePreparation::EarlyReport(report) => return Ok(report),
+        BaselinePreparation::EarlyReport(report) => {
+            return Ok((report, runner.runs_executed, runner.cache_hits));
+        }
         BaselinePreparation::Ready(ready) => ready,
     };
 
@@ -3225,31 +3259,195 @@ where
                 } else {
                     Vec::new()
                 };
-                return Ok(BisectTasksReport {
-                    status: "found_critical_pair".to_string(),
-                    passing_order: ready.norm_pass,
-                    failing_order: ready.norm_fail,
-                    interpolation_steps: ready.interp.len(),
-                    transition_index: None,
-                    minimal_subset: pass_pair.clone(),
-                    critical_pass_order: pass_pair,
-                    critical_fail_order: fail_pair,
-                    critical_pair: Some(critical_pair),
-                    runs_executed: runner.runs_executed,
-                    cache_hits: runner.cache_hits,
-                    truncated_by_budget: false,
-                    failure_excerpt: non_empty_string(&f_eval.excerpt)
-                        .or_else(|| non_empty_string(&ready.end_eval.excerpt)),
-                    divergent_output_paths: report_divergent_paths,
-                    lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
-                    diagnosis,
-                    snapshot_stats: None,
-                });
+                return Ok((
+                    BisectTasksReport {
+                        status: "found_critical_pair".to_string(),
+                        passing_order: ready.norm_pass,
+                        failing_order: ready.norm_fail,
+                        interpolation_steps: ready.interp.len(),
+                        transition_index: None,
+                        minimal_subset: pass_pair.clone(),
+                        critical_pass_order: pass_pair,
+                        critical_fail_order: fail_pair,
+                        critical_pair: Some(critical_pair),
+                        runs_executed: runner.runs_executed,
+                        cache_hits: runner.cache_hits,
+                        truncated_by_budget: false,
+                        failure_excerpt: non_empty_string(&f_eval.excerpt)
+                            .or_else(|| non_empty_string(&ready.end_eval.excerpt)),
+                        divergent_output_paths: report_divergent_paths,
+                        lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+                        diagnosis,
+                        snapshot_stats: None,
+                    },
+                    runner.runs_executed,
+                    runner.cache_hits,
+                ));
             }
         }
     }
 
-    bisect_ready_baselines(&mut runner, ready, max_runs).map(|o| o.report)
+    if should_abort() {
+        return Ok((
+            BisectTasksReport {
+                status: "budget_exhausted".to_string(),
+                passing_order: ready.norm_pass,
+                failing_order: ready.norm_fail,
+                interpolation_steps: ready.interp.len(),
+                transition_index: None,
+                minimal_subset: Vec::new(),
+                critical_pass_order: Vec::new(),
+                critical_fail_order: Vec::new(),
+                critical_pair: None,
+                runs_executed: runner.runs_executed,
+                cache_hits: runner.cache_hits,
+                truncated_by_budget: true,
+                failure_excerpt: None,
+                divergent_output_paths: Vec::new(),
+                lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+                diagnosis: "Restarting bisection after Configuration Cache fallback.".to_string(),
+                snapshot_stats: None,
+            },
+            runner.runs_executed,
+            runner.cache_hits,
+        ));
+    }
+
+    let report = bisect_ready_baselines(&mut runner, ready, max_runs)?.report;
+    Ok((report, runner.runs_executed, runner.cache_hits))
+}
+
+/// Probe inverted I/O-overlap candidate pairs with Configuration Cache mode propagation:
+/// if Gradle falls back to `--no-configuration-cache` after earlier CC-enabled runs, pins CC off,
+/// discards stale CC-enabled cached results, and re-establishes baselines and witnesses under
+/// `--no-configuration-cache`.
+pub(crate) fn bisect_task_order_with_overlap_prefilter_and_cc<F>(
+    passing_order: &[String],
+    failing_order: &[String],
+    overlap_pairs: &[(String, String)],
+    max_runs: usize,
+    initial_cc: Option<bool>,
+    mut eval_with_cc: F,
+) -> Result<BisectTasksReport>
+where
+    F: FnMut(&[String], Option<bool>) -> Result<(TaskOrderEval, Option<bool>)>,
+{
+    if passing_order.is_empty() || failing_order.is_empty() {
+        bail!("both passing_order and failing_order must be non-empty");
+    }
+    if max_runs == 0 {
+        bail!("max_runs must be >= 1");
+    }
+
+    let pinned_cc = std::cell::Cell::new(initial_cc);
+    let mut total_runs_executed = 0usize;
+    let mut total_cache_hits = 0usize;
+    let mut seeded_eval: Option<(Vec<String>, TaskOrderEval)> = None;
+
+    loop {
+        let remaining_budget = max_runs.saturating_sub(total_runs_executed);
+        if remaining_budget == 0 {
+            let (norm_pass, norm_fail) = normalize_order_pair(passing_order, failing_order);
+            let interp = build_inversion_interpolation(&norm_pass, &norm_fail);
+            return Ok(BisectTasksReport {
+                status: "budget_exhausted".to_string(),
+                passing_order: norm_pass,
+                failing_order: norm_fail,
+                interpolation_steps: interp.len(),
+                transition_index: None,
+                minimal_subset: Vec::new(),
+                critical_pass_order: Vec::new(),
+                critical_fail_order: Vec::new(),
+                critical_pair: None,
+                runs_executed: total_runs_executed,
+                cache_hits: total_cache_hits,
+                truncated_by_budget: true,
+                failure_excerpt: None,
+                divergent_output_paths: Vec::new(),
+                lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
+                diagnosis: format!(
+                    "Evaluation budget ({max_runs}) exhausted while re-establishing baselines under --no-configuration-cache."
+                ),
+                snapshot_stats: None,
+            });
+        }
+
+        let mut initial_cache = HashMap::new();
+        if let Some((order, ev)) = seeded_eval.take() {
+            initial_cache.insert(order, ev);
+        }
+
+        let prior_cc_runs = std::cell::Cell::new(0usize);
+        let fallback_restart: std::cell::RefCell<Option<(Vec<String>, TaskOrderEval)>> =
+            std::cell::RefCell::new(None);
+
+        let (mut report, pass_runs, pass_hits) = bisect_task_order_with_overlap_prefilter_pass(
+            passing_order,
+            failing_order,
+            overlap_pairs,
+            remaining_budget,
+            initial_cache,
+            &|| fallback_restart.borrow().is_some(),
+            |order, remaining| {
+                if fallback_restart.borrow().is_some() || *remaining == 0 {
+                    return Ok(None);
+                }
+                *remaining -= 1;
+                let was_cc_disabled = pinned_cc.get() == Some(false);
+                let (ev, eff_cc) = eval_with_cc(order, pinned_cc.get())?;
+                if let Some(mode) = eff_cc {
+                    if !was_cc_disabled && !mode {
+                        pinned_cc.set(Some(false));
+                        if prior_cc_runs.get() > 0 {
+                            *fallback_restart.borrow_mut() = Some((order.to_vec(), ev));
+                            return Ok(None);
+                        }
+                    } else if !was_cc_disabled {
+                        pinned_cc.set(Some(mode));
+                    }
+                }
+                if pinned_cc.get() != Some(false) {
+                    prior_cc_runs.set(prior_cc_runs.get() + 1);
+                }
+                Ok(Some(ev))
+            },
+        )?;
+
+        total_runs_executed += pass_runs;
+        total_cache_hits += pass_hits;
+
+        if let Some((order, ev)) = fallback_restart.borrow_mut().take() {
+            seeded_eval = Some((order, ev));
+            continue;
+        }
+
+        report.runs_executed = total_runs_executed;
+        report.cache_hits = total_cache_hits;
+        return Ok(report);
+    }
+}
+
+/// Probe inverted I/O-overlap candidate pairs directly as 2-task orders `[producer, consumer]`
+/// vs `[consumer, producer]` after validating full-order baselines, before falling back to
+/// full interpolation + `ddmin`.
+pub fn bisect_task_order_with_overlap_prefilter<F>(
+    passing_order: &[String],
+    failing_order: &[String],
+    overlap_pairs: &[(String, String)],
+    max_runs: usize,
+    mut eval: F,
+) -> Result<BisectTasksReport>
+where
+    F: FnMut(&[String]) -> Result<TaskOrderEval>,
+{
+    bisect_task_order_with_overlap_prefilter_and_cc(
+        passing_order,
+        failing_order,
+        overlap_pairs,
+        max_runs,
+        None,
+        |order, _| eval(order).map(|ev| (ev, None)),
+    )
 }
 
 /// Discover passing & failing Gradle task orders (via `run_gradle_check_build` if omitted)
@@ -3361,12 +3559,16 @@ pub fn run_bisect_tasks(cfg: &BisectTasksConfig) -> Result<BisectTasksReport> {
 
     let mut report = if cfg.snapshot.mode == SnapshotMode::None {
         let overlap_pairs = discover_io_overlap_candidate_pairs(&project_dir);
-        bisect_task_order_with_overlap_prefilter(
+        let initial_cc = infer_cc_from_gradle_args(&cfg.gradle_args);
+        bisect_task_order_with_overlap_prefilter_and_cc(
             &passing_order,
             &failing_order,
             &overlap_pairs,
             cfg.max_runs.max(1),
-            |order| execute_gradle_task_order(&project_dir, &gradlew, cfg, order),
+            initial_cc,
+            |order, cc_mode| {
+                execute_gradle_task_order_with_cc_mode(&project_dir, &gradlew, cfg, order, cc_mode)
+            },
         )?
     } else {
         let mut cache = BuildPrefixSnapshotCache::new_temp("bisect-tasks-prefix")?;
@@ -5315,6 +5517,8 @@ with open("build/reports/rewind/task-order.txt", "w") as out:
         let outside = dir.path().join("outside");
         fs::create_dir_all(proj.join("sub")).unwrap();
         fs::create_dir_all(&outside).unwrap();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        fs::write(proj.join("sub/build.gradle.kts"), "// sub\n").unwrap();
 
         let escaped = validate_project_restore_destination(&proj, Path::new("../outside/build"));
         assert!(escaped.is_err());
@@ -5735,6 +5939,231 @@ with open("build/reports/rewind/task-order.txt", "w") as out:
         assert_eq!(
             div.discovery_outcome,
             Some(BuildDiscoveryOutcomeKind::OutputDivergence)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p_rust_03_run_bisect_tasks_pins_no_configuration_cache_after_fallback_and_reestablishes_baselines() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        fs::write(proj.join("settings.gradle.kts"), "rootProject.name = \"cc-fallback\"\n").unwrap();
+        fs::write(proj.join("build.gradle.kts"), "// root\n").unwrap();
+
+        let gradlew = proj.join("gradlew");
+        let args_log = proj.join("gradlew-args.log");
+
+        // Fake gradlew:
+        // - `:prep`/`:pkg` with `--configuration-cache`: passes when `:sub-a:gen` precedes `:sub-b:use`.
+        // - When `--configuration-cache` is passed and `:sub-b:use` precedes `:sub-a:gen` (e.g. failing_order),
+        //   it triggers a CC incompatibility error on the CC attempt.
+        // - On `--no-configuration-cache`, `:sub-b:use` before `:sub-a:gen` fails with the real task-order error,
+        //   while `:sub-a:gen` before `:sub-b:use` passes.
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> gradlew-args.log
+cc=0
+no_cc=0
+for arg in "$@"; do
+  if [ "$arg" = "--configuration-cache" ]; then cc=1; fi
+  if [ "$arg" = "--no-configuration-cache" ]; then no_cc=1; fi
+done
+
+read_active_order() {
+  python3 -c '
+import struct
+with open(".rewind/active-task-order.bin", "rb") as f:
+    data = f.read()
+count = struct.unpack_from("<I", data, 24)[0]
+pos = 28
+out = []
+for _ in range(count):
+    ln = struct.unpack_from("<I", data, pos)[0]
+    pos += 4
+    out.append(data[pos:pos+ln].decode("utf-8"))
+    pos += ln
+print(",".join(out))
+'
+}
+
+order="$(read_active_order)"
+mkdir -p build/reports/rewind
+printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
+
+if [ "$cc" -eq 1 ] && [ "$no_cc" -eq 0 ] && [[ "$order" == *":sub-b:use"*":sub-a:gen"* ]]; then
+  echo "Configuration cache problems found in this build" >&2
+  exit 1
+fi
+
+if [[ "$order" == *":sub-b:use"*":sub-a:gen"* ]]; then
+  echo "Task :sub-b:use failed because :sub-a:gen ran later" >&2
+  exit 1
+fi
+exit 0
+"#;
+        fs::write(&gradlew, script).unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let cfg = BisectTasksConfig {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: s(&[":prep", ":sub-a:gen", ":sub-b:use", ":pkg"]),
+            passing_order: Some(s(&[":prep", ":sub-a:gen", ":sub-b:use", ":pkg"])),
+            failing_order: Some(s(&[":pkg", ":sub-b:use", ":sub-a:gen", ":prep"])),
+            gradle_args: vec!["--configuration-cache".to_string()],
+            max_runs: 30,
+            ..Default::default()
+        };
+
+        let report = run_bisect_tasks(&cfg).unwrap();
+        assert_eq!(report.status, "found_critical_pair");
+        let pair = report.critical_pair.unwrap();
+        assert_eq!(pair.producer_before_in_pass, ":sub-a:gen");
+        assert_eq!(pair.consumer_after_in_pass, ":sub-b:use");
+        assert_eq!(report.critical_pass_order, s(&[":sub-a:gen", ":sub-b:use"]));
+        assert_eq!(report.critical_fail_order, s(&[":sub-b:use", ":sub-a:gen"]));
+
+        let logged = fs::read_to_string(&args_log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        // Invocation 1: passing_order with CC enabled.
+        // Invocation 2: failing_order tries CC, hits CC incompatibility -> Invocation 3 retries with --no-configuration-cache.
+        // Every invocation after #2 (including re-established passing_order baseline and all witnesses) MUST be pinned
+        // to --no-configuration-cache and must NEVER pass --configuration-cache.
+        let first_no_cc_idx = lines
+            .iter()
+            .position(|l| l.contains("--no-configuration-cache"))
+            .expect("expected CC fallback invocation with --no-configuration-cache");
+        assert!(first_no_cc_idx >= 1, "expected initial CC run(s) before fallback: {lines:?}");
+        for line in &lines[first_no_cc_idx..] {
+            assert!(
+                line.contains("--no-configuration-cache"),
+                "post-fallback invocation must pass --no-configuration-cache: {line}"
+            );
+            assert!(
+                !line.contains("--configuration-cache"),
+                "post-fallback invocation must strip --configuration-cache: {line}"
+            );
+        }
+        // Verify passing baseline was re-established after fallback with --no-configuration-cache.
+        assert!(
+            lines.len() >= first_no_cc_idx + 2,
+            "expected re-established baseline and subsequent runs after fallback: {lines:?}"
+        );
+
+        // Scenario 2: If failing_order only failed due to CC incompatibility and passes under
+        // --no-configuration-cache, standalone bisection must report `failing_order_passed`
+        // rather than bisecting a CC error against a CC-enabled passing baseline.
+        let _ = fs::remove_file(&args_log);
+        let cc_only_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> gradlew-args.log
+cc=0
+no_cc=0
+for arg in "$@"; do
+  if [ "$arg" = "--configuration-cache" ]; then cc=1; fi
+  if [ "$arg" = "--no-configuration-cache" ]; then no_cc=1; fi
+done
+order="$(python3 -c '
+import struct
+with open(".rewind/active-task-order.bin", "rb") as f:
+    data = f.read()
+count = struct.unpack_from("<I", data, 24)[0]
+pos = 28
+out = []
+for _ in range(count):
+    ln = struct.unpack_from("<I", data, pos)[0]
+    pos += 4
+    out.append(data[pos:pos+ln].decode("utf-8"))
+    pos += ln
+print(",".join(out))
+')"
+mkdir -p build/reports/rewind
+printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
+if [ "$cc" -eq 1 ] && [ "$no_cc" -eq 0 ] && [[ "$order" == *":sub-b:use"*":sub-a:gen"* ]]; then
+  echo "Configuration cache problems found in this build" >&2
+  exit 1
+fi
+exit 0
+"#;
+        fs::write(&gradlew, cc_only_script).unwrap();
+        let cc_only_cfg = BisectTasksConfig {
+            gradle_args: Vec::new(),
+            ..cfg
+        };
+        let cc_only_report = run_bisect_tasks(&cc_only_cfg).unwrap();
+        assert_eq!(cc_only_report.status, "failing_order_passed");
+    }
+
+    #[test]
+    fn p_rust_03_cc_fallback_during_prefilter_or_bisect_reestablishes_baselines_under_no_cc() {
+        let passing = s(&[":prep", ":gen", ":use", ":pkg"]);
+        let failing = s(&[":pkg", ":use", ":gen", ":prep"]);
+        let pairs = vec![(":gen".to_string(), ":use".to_string())];
+
+        let mut trace: Vec<(Vec<String>, Option<bool>)> = Vec::new();
+        let report = bisect_task_order_with_overlap_prefilter_and_cc(
+            &passing,
+            &failing,
+            &pairs,
+            20,
+            None,
+            |order, cc_mode| {
+                trace.push((order.to_vec(), cc_mode));
+                // Baselines run fine under initial CC (`None` -> `Some(true)`),
+                // but the 2-task probe `[":use", ":gen"]` triggers CC fallback -> `Some(false)`.
+                let effective_cc = if cc_mode == Some(false) || order == [":use", ":gen"] {
+                    false
+                } else {
+                    true
+                };
+                let g = order.iter().position(|t| t == ":gen");
+                let u = order.iter().position(|t| t == ":use");
+                let passed = matches!((g, u), (Some(gi), Some(ui)) if gi < ui);
+                Ok((
+                    TaskOrderEval {
+                        passed,
+                        output_hashes: BTreeMap::new(),
+                        excerpt: if passed {
+                            String::new()
+                        } else {
+                            "missing output".to_string()
+                        },
+                    },
+                    Some(effective_cc),
+                ))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.status, "found_critical_pair");
+        assert_eq!(report.critical_pass_order, s(&[":gen", ":use"]));
+        assert_eq!(report.critical_fail_order, s(&[":use", ":gen"]));
+
+        // Locate the fallback call `[":use", ":gen"]` with `cc_mode != Some(false)`:
+        let fallback_idx = trace
+            .iter()
+            .position(|(o, cc)| o == &[":use", ":gen"] && *cc != Some(false))
+            .expect("expected initial CC fallback trigger");
+        let after = &trace[fallback_idx + 1..];
+        assert!(
+            after.iter().all(|(_, cc)| *cc == Some(false)),
+            "all post-fallback evaluations must pin Some(false): {trace:?}"
+        );
+        assert!(
+            after.iter().any(|(o, _)| o == &passing),
+            "passing baseline must be re-established under Some(false): {after:?}"
+        );
+        assert!(
+            after.iter().any(|(o, _)| o == &failing),
+            "failing baseline must be re-established under Some(false): {after:?}"
+        );
+        assert!(
+            after.iter().any(|(o, _)| o == &[":gen", ":use"]),
+            "pass witness must be re-evaluated under Some(false): {after:?}"
         );
     }
 }

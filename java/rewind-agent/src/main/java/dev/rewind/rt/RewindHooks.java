@@ -631,8 +631,19 @@ public final class RewindHooks {
         RewindStaticUndoLog.onBeforeStaticSetterMethodHandle(refc, name);
     }
 
+    public static MethodHandle onLookupFindStaticSetter(
+            MethodHandle mh, Class<?> refc, String name, Class<?> type) {
+        onLookupFindSetter(refc, name);
+        return RewindStaticUndoLog.onLdcStaticSetterMethodHandle(
+                mh, refc, name, RewindVarHandles.fieldDescriptor(type));
+    }
+
     public static void onUnreflectSetter(Field field) {
         RewindStaticUndoLog.onBeforeStaticSetterMethodHandle(field);
+    }
+
+    public static MethodHandle onUnreflectSetter(MethodHandle mh, Field field) {
+        return RewindStaticUndoLog.onUnreflectStaticSetterMethodHandle(mh, field);
     }
 
     public static MethodHandle lookupFindStaticSetter(
@@ -640,16 +651,14 @@ public final class RewindHooks {
             throws NoSuchFieldException, IllegalAccessException {
         onLookupFindSetter(refc, name);
         MethodHandle mh = lookup.findStaticSetter(refc, name, type);
-        onLookupFindStaticSetter(refc, name);
-        return mh;
+        return onLookupFindStaticSetter(mh, refc, name, type);
     }
 
     public static MethodHandle lookupUnreflectSetter(MethodHandles.Lookup lookup, Field field)
             throws IllegalAccessException {
         onFieldSetAccessible(field, true);
         MethodHandle mh = lookup.unreflectSetter(field);
-        onUnreflectSetter(field);
-        return mh;
+        return onUnreflectSetter(mh, field);
     }
 
     public static MethodHandle lookupFindVirtual(

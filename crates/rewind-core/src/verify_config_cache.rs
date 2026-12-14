@@ -558,7 +558,12 @@ fn clear_configuration_cache_dir(project_dir: &Path) -> Result<()> {
     if dot_gradle_meta.file_type().is_symlink() {
         let resolved = fs::canonicalize(&dot_gradle).ok();
         match resolved {
-            Some(ref target) if target.starts_with(&canon_root) && target != &canon_root => {}
+            Some(ref target) if target.starts_with(&canon_root) && target != &canon_root => bail!(
+                "refusing to clear configuration cache: '{}' is a symlink targeting '{}' inside project_dir '{}'",
+                dot_gradle.display(),
+                target.display(),
+                project_dir.display()
+            ),
             _ => bail!(
                 "refusing to clear configuration cache: '{}' is a symlink resolving outside project_dir '{}'",
                 dot_gradle.display(),
@@ -3220,6 +3225,55 @@ mod tests {
         assert!(
             internal_file.is_file(),
             "internal symlink target contents must not be deleted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p_stat_01_rejects_internal_symlinked_dot_gradle_directory() {
+        use std::os::unix::fs::symlink;
+
+        // Relative `.gradle -> src/main/resources` pointing inside project_dir must be rejected
+        // and must never delete `src/main/resources/configuration-cache/`.
+        let project = make_project_dir();
+        let target_cc = project.path().join("src/main/resources/configuration-cache");
+        fs::create_dir_all(&target_cc).expect("create target configuration-cache dir");
+        let keep_file = target_cc.join("keep.txt");
+        fs::write(&keep_file, b"precious").expect("write keep file");
+
+        symlink(Path::new("src/main/resources"), project.path().join(".gradle"))
+            .expect("create internal .gradle symlink");
+
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: project.path().to_path_buf(),
+            clear_cache_before_cold_run: true,
+            ..Default::default()
+        };
+        let err = verify_config_cache_with(&cfg, |_| {
+            panic!("runner must not execute when .gradle is an internal symlink");
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("is a symlink"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            target_cc.is_dir(),
+            "src/main/resources/configuration-cache directory must remain untouched"
+        );
+        assert!(
+            keep_file.is_file(),
+            "src/main/resources/configuration-cache contents must remain untouched"
+        );
+
+        let direct_err = clear_configuration_cache_dir(project.path()).unwrap_err();
+        assert!(
+            direct_err.to_string().contains("is a symlink"),
+            "unexpected direct error: {direct_err}"
+        );
+        assert!(
+            keep_file.is_file(),
+            "direct clear_configuration_cache_dir call must not delete target contents"
         );
     }
 

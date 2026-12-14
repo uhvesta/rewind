@@ -16,6 +16,9 @@ import shlex
 import sys
 import traceback
 import unittest
+import unittest.case
+import unittest.suite
+import unittest.util
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
@@ -341,6 +344,12 @@ _STDLIB_ISOLATED_CALL_SETUP = unittest.IsolatedAsyncioTestCase._callSetUp
 _STDLIB_ISOLATED_CALL_METHOD = unittest.IsolatedAsyncioTestCase._callTestMethod
 _STDLIB_ISOLATED_CALL_TEARDOWN = unittest.IsolatedAsyncioTestCase._callTearDown
 _STDLIB_ISOLATED_CALL_CLEANUP = unittest.IsolatedAsyncioTestCase._callCleanup
+_STDLIB_TESTSUITE_HANDLE_CLASS_SETUP = unittest.suite.TestSuite._handleClassSetUp
+_STDLIB_TESTSUITE_TEARDOWN_PREVIOUS_CLASS = unittest.suite.TestSuite._tearDownPreviousClass
+_STDLIB_TESTSUITE_HANDLE_MODULE_FIXTURE = unittest.suite.TestSuite._handleModuleFixture
+_STDLIB_TESTSUITE_HANDLE_MODULE_TEARDOWN = unittest.suite.TestSuite._handleModuleTearDown
+_STDLIB_TESTCASE_DO_CLASS_CLEANUPS = unittest.TestCase.__dict__.get("doClassCleanups")
+_STDLIB_CASE_DO_MODULE_CLEANUPS = getattr(unittest.case, "doModuleCleanups", None)
 _UNITTEST_GUARD_LOCK = _orig.orig_Lock()
 _UNITTEST_GUARD_DEPTH = 0
 _ORIG_TESTCASE_CALL_SETUP: Any = None
@@ -351,6 +360,13 @@ _ORIG_ISOLATED_CALL_SETUP: Any = None
 _ORIG_ISOLATED_CALL_METHOD: Any = None
 _ORIG_ISOLATED_CALL_TEARDOWN: Any = None
 _ORIG_ISOLATED_CALL_CLEANUP: Any = None
+_ORIG_TESTSUITE_HANDLE_CLASS_SETUP: Any = None
+_ORIG_TESTSUITE_TEARDOWN_PREVIOUS_CLASS: Any = None
+_ORIG_TESTSUITE_HANDLE_MODULE_FIXTURE: Any = None
+_ORIG_TESTSUITE_HANDLE_MODULE_TEARDOWN: Any = None
+_ORIG_TESTCASE_DO_CLASS_CLEANUPS: Any = None
+_ORIG_CASE_DO_MODULE_CLEANUPS: Any = None
+_ORIG_UNITTEST_DO_MODULE_CLEANUPS: Any = None
 _UNITTEST_GUARD_SINK: contextvars.ContextVar[list[tuple[str, str]] | None] = (
     contextvars.ContextVar("_UNITTEST_GUARD_SINK", default=None)
 )
@@ -570,6 +586,35 @@ def _call_validated_sync_lifecycle(
         _record_guarded_unittest_harness(test_id, msg)
         if tracker is not None:
             tracker.record_exception_phase(err, phase)
+        raise err
+    return res
+
+
+def _call_validated_suite_lifecycle(
+    owner_label: str,
+    fn: Any,
+    invoke_fn: Callable[[], Any],
+    *,
+    method_label: str,
+) -> Any:
+    callable_kind = _is_unsupported_sync_unittest_callable(fn)
+    if callable_kind is not None:
+        msg = (
+            f"{_UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX} {owner_label}.{method_label} is a "
+            f"{callable_kind} and cannot be driven synchronously by unittest"
+        )
+        err = _UnsupportedUnittestLifecycleError(msg)
+        _record_guarded_unittest_harness(owner_label, msg)
+        raise err
+    res = invoke_fn()
+    ret_kind = _is_unsupported_sync_unittest_return(res)
+    if ret_kind is not None:
+        msg = (
+            f"{_UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX} {owner_label}.{method_label} returned an "
+            f"unconsumed {ret_kind} that unittest discards"
+        )
+        err = _UnsupportedUnittestLifecycleError(msg)
+        _record_guarded_unittest_harness(owner_label, msg)
         raise err
     return res
 
@@ -887,6 +932,259 @@ def _guarded_isolated_call_cleanup(
         raise
 
 
+def _guarded_handle_class_setup(
+    suite_self: unittest.suite.TestSuite, test: Any, result: Any
+) -> Any:
+    orig_fn = _ORIG_TESTSUITE_HANDLE_CLASS_SETUP
+    if orig_fn is not None and orig_fn is not _STDLIB_TESTSUITE_HANDLE_CLASS_SETUP:
+        return orig_fn(suite_self, test, result)
+    previous_class = getattr(result, "_previousTestClass", None)
+    current_class = test.__class__
+    if current_class == previous_class:
+        return None
+    if getattr(result, "_moduleSetUpFailed", False):
+        return None
+    if getattr(current_class, "__unittest_skip__", False):
+        return None
+
+    failed = False
+    try:
+        current_class._classSetupFailed = False
+    except TypeError:
+        pass
+
+    set_up_class = getattr(current_class, "setUpClass", None)
+    do_class_cleanups = getattr(current_class, "doClassCleanups", None)
+    if set_up_class is not None:
+        class_name = unittest.util.strclass(current_class)
+        unittest.suite._call_if_exists(result, "_setupStdout")
+        try:
+            try:
+                _call_validated_suite_lifecycle(
+                    class_name,
+                    set_up_class,
+                    set_up_class,
+                    method_label="setUpClass",
+                )
+            except Exception as e:
+                if isinstance(result, unittest.suite._DebugResult):
+                    raise
+                failed = True
+                try:
+                    current_class._classSetupFailed = True
+                except TypeError:
+                    pass
+                suite_self._createClassOrModuleLevelException(
+                    result, e, "setUpClass", class_name
+                )
+            if failed and do_class_cleanups is not None:
+                do_class_cleanups()
+                for exc_info in getattr(current_class, "tearDown_exceptions", ()):
+                    suite_self._createClassOrModuleLevelException(
+                        result, exc_info[1], "setUpClass", class_name, info=exc_info
+                    )
+        finally:
+            unittest.suite._call_if_exists(result, "_restoreStdout")
+    return None
+
+
+def _guarded_teardown_previous_class(
+    suite_self: unittest.suite.TestSuite, test: Any, result: Any
+) -> Any:
+    orig_fn = _ORIG_TESTSUITE_TEARDOWN_PREVIOUS_CLASS
+    if orig_fn is not None and orig_fn is not _STDLIB_TESTSUITE_TEARDOWN_PREVIOUS_CLASS:
+        return orig_fn(suite_self, test, result)
+    previous_class = getattr(result, "_previousTestClass", None)
+    current_class = test.__class__
+    if current_class == previous_class or previous_class is None:
+        return None
+    if getattr(previous_class, "_classSetupFailed", False):
+        return None
+    if getattr(result, "_moduleSetUpFailed", False):
+        return None
+    if getattr(previous_class, "__unittest_skip__", False):
+        return None
+
+    tear_down_class = getattr(previous_class, "tearDownClass", None)
+    do_class_cleanups = getattr(previous_class, "doClassCleanups", None)
+    if tear_down_class is None and do_class_cleanups is None:
+        return None
+
+    class_name = unittest.util.strclass(previous_class)
+    unittest.suite._call_if_exists(result, "_setupStdout")
+    try:
+        if tear_down_class is not None:
+            try:
+                _call_validated_suite_lifecycle(
+                    class_name,
+                    tear_down_class,
+                    tear_down_class,
+                    method_label="tearDownClass",
+                )
+            except Exception as e:
+                if isinstance(result, unittest.suite._DebugResult):
+                    raise
+                suite_self._createClassOrModuleLevelException(
+                    result, e, "tearDownClass", class_name
+                )
+        if do_class_cleanups is not None:
+            do_class_cleanups()
+            for exc_info in getattr(previous_class, "tearDown_exceptions", ()):
+                if isinstance(result, unittest.suite._DebugResult):
+                    raise exc_info[1]
+                suite_self._createClassOrModuleLevelException(
+                    result, exc_info[1], "tearDownClass", class_name, info=exc_info
+                )
+    finally:
+        unittest.suite._call_if_exists(result, "_restoreStdout")
+    return None
+
+
+def _guarded_handle_module_fixture(
+    suite_self: unittest.suite.TestSuite, test: Any, result: Any
+) -> Any:
+    orig_fn = _ORIG_TESTSUITE_HANDLE_MODULE_FIXTURE
+    if orig_fn is not None and orig_fn is not _STDLIB_TESTSUITE_HANDLE_MODULE_FIXTURE:
+        return orig_fn(suite_self, test, result)
+    previous_module = suite_self._get_previous_module(result)
+    current_module = test.__class__.__module__
+    if current_module == previous_module:
+        return None
+
+    suite_self._handleModuleTearDown(result)
+
+    result._moduleSetUpFailed = False
+    try:
+        module = sys.modules[current_module]
+    except KeyError:
+        return None
+    set_up_module = getattr(module, "setUpModule", None)
+    if set_up_module is not None:
+        unittest.suite._call_if_exists(result, "_setupStdout")
+        try:
+            try:
+                _call_validated_suite_lifecycle(
+                    current_module,
+                    set_up_module,
+                    set_up_module,
+                    method_label="setUpModule",
+                )
+            except Exception as e:
+                if isinstance(result, unittest.suite._DebugResult):
+                    raise
+                result._moduleSetUpFailed = True
+                suite_self._createClassOrModuleLevelException(
+                    result, e, "setUpModule", current_module
+                )
+            if result._moduleSetUpFailed:
+                try:
+                    unittest.case.doModuleCleanups()
+                except Exception as e:
+                    suite_self._createClassOrModuleLevelException(
+                        result, e, "setUpModule", current_module
+                    )
+        finally:
+            unittest.suite._call_if_exists(result, "_restoreStdout")
+    return None
+
+
+def _guarded_handle_module_teardown(
+    suite_self: unittest.suite.TestSuite, result: Any
+) -> Any:
+    orig_fn = _ORIG_TESTSUITE_HANDLE_MODULE_TEARDOWN
+    if orig_fn is not None and orig_fn is not _STDLIB_TESTSUITE_HANDLE_MODULE_TEARDOWN:
+        return orig_fn(suite_self, result)
+    previous_module = suite_self._get_previous_module(result)
+    if previous_module is None:
+        return None
+    if getattr(result, "_moduleSetUpFailed", False):
+        return None
+
+    try:
+        module = sys.modules[previous_module]
+    except KeyError:
+        return None
+
+    unittest.suite._call_if_exists(result, "_setupStdout")
+    try:
+        tear_down_module = getattr(module, "tearDownModule", None)
+        if tear_down_module is not None:
+            try:
+                _call_validated_suite_lifecycle(
+                    previous_module,
+                    tear_down_module,
+                    tear_down_module,
+                    method_label="tearDownModule",
+                )
+            except Exception as e:
+                if isinstance(result, unittest.suite._DebugResult):
+                    raise
+                suite_self._createClassOrModuleLevelException(
+                    result, e, "tearDownModule", previous_module
+                )
+        try:
+            unittest.case.doModuleCleanups()
+        except Exception as e:
+            if isinstance(result, unittest.suite._DebugResult):
+                raise
+            suite_self._createClassOrModuleLevelException(
+                result, e, "tearDownModule", previous_module
+            )
+    finally:
+        unittest.suite._call_if_exists(result, "_restoreStdout")
+    return None
+
+
+def _guarded_do_class_cleanups(cls: type) -> Any:
+    orig_fn = _ORIG_TESTCASE_DO_CLASS_CLEANUPS
+    if orig_fn is not None and orig_fn is not _STDLIB_TESTCASE_DO_CLASS_CLEANUPS:
+        bound = orig_fn.__get__(None, cls) if hasattr(orig_fn, "__get__") else orig_fn
+        return bound()
+    cls.tearDown_exceptions = []
+    class_name = unittest.util.strclass(cls)
+    cleanups = getattr(cls, "_class_cleanups", None)
+    while cleanups:
+        function, args, kwargs = cleanups.pop()
+        fn_name = getattr(function, "__name__", None) or repr(function)
+        try:
+            _call_validated_suite_lifecycle(
+                class_name,
+                function,
+                lambda f=function, a=args, kw=kwargs: f(*a, **kw),
+                method_label=f"addClassCleanup({fn_name})",
+            )
+        except Exception:
+            cls.tearDown_exceptions.append(sys.exc_info())
+    return None
+
+
+def _guarded_do_module_cleanups() -> Any:
+    orig_fn = _ORIG_CASE_DO_MODULE_CLEANUPS
+    if orig_fn is not None and orig_fn is not _STDLIB_CASE_DO_MODULE_CLEANUPS:
+        return orig_fn()
+    exceptions: list[Exception] = []
+    cleanups = getattr(unittest.case, "_module_cleanups", None)
+    while cleanups:
+        function, args, kwargs = cleanups.pop()
+        fn_name = getattr(function, "__name__", None) or repr(function)
+        owner_label = getattr(function, "__module__", None) or "module"
+        try:
+            _call_validated_suite_lifecycle(
+                owner_label,
+                function,
+                lambda f=function, a=args, kw=kwargs: f(*a, **kw),
+                method_label=f"addModuleCleanup({fn_name})",
+            )
+        except Exception as exc:
+            exceptions.append(exc)
+    if exceptions:
+        for exc in exceptions:
+            if isinstance(exc, _UnsupportedUnittestLifecycleError):
+                raise exc
+        raise exceptions[0]
+    return None
+
+
 @contextlib.contextmanager
 def _guard_sync_unittest_methods(
     sink: list[tuple[str, str]] | None = None,
@@ -899,6 +1197,10 @@ def _guard_sync_unittest_methods(
     global _ORIG_TESTCASE_CALL_TEARDOWN, _ORIG_TESTCASE_CALL_CLEANUP
     global _ORIG_ISOLATED_CALL_SETUP, _ORIG_ISOLATED_CALL_METHOD
     global _ORIG_ISOLATED_CALL_TEARDOWN, _ORIG_ISOLATED_CALL_CLEANUP
+    global _ORIG_TESTSUITE_HANDLE_CLASS_SETUP, _ORIG_TESTSUITE_TEARDOWN_PREVIOUS_CLASS
+    global _ORIG_TESTSUITE_HANDLE_MODULE_FIXTURE, _ORIG_TESTSUITE_HANDLE_MODULE_TEARDOWN
+    global _ORIG_TESTCASE_DO_CLASS_CLEANUPS, _ORIG_CASE_DO_MODULE_CLEANUPS
+    global _ORIG_UNITTEST_DO_MODULE_CLEANUPS
     eff_tracker = tracker if tracker is not None else _UnittestExecutionTracker()
     sink_token = _UNITTEST_GUARD_SINK.set(sink) if sink is not None else None
     harness_token = _UNITTEST_HARNESS_SINK.set(harness_sink) if harness_sink is not None else None
@@ -913,6 +1215,17 @@ def _guard_sync_unittest_methods(
             _ORIG_ISOLATED_CALL_METHOD = unittest.IsolatedAsyncioTestCase._callTestMethod
             _ORIG_ISOLATED_CALL_TEARDOWN = unittest.IsolatedAsyncioTestCase._callTearDown
             _ORIG_ISOLATED_CALL_CLEANUP = unittest.IsolatedAsyncioTestCase._callCleanup
+            _ORIG_TESTSUITE_HANDLE_CLASS_SETUP = unittest.suite.TestSuite._handleClassSetUp
+            _ORIG_TESTSUITE_TEARDOWN_PREVIOUS_CLASS = (
+                unittest.suite.TestSuite._tearDownPreviousClass
+            )
+            _ORIG_TESTSUITE_HANDLE_MODULE_FIXTURE = unittest.suite.TestSuite._handleModuleFixture
+            _ORIG_TESTSUITE_HANDLE_MODULE_TEARDOWN = (
+                unittest.suite.TestSuite._handleModuleTearDown
+            )
+            _ORIG_TESTCASE_DO_CLASS_CLEANUPS = unittest.TestCase.__dict__.get("doClassCleanups")
+            _ORIG_CASE_DO_MODULE_CLEANUPS = getattr(unittest.case, "doModuleCleanups", None)
+            _ORIG_UNITTEST_DO_MODULE_CLEANUPS = getattr(unittest, "doModuleCleanups", None)
             unittest.TestCase._callSetUp = _guarded_call_setup  # type: ignore[method-assign]
             unittest.TestCase._callTestMethod = _guarded_call_test_method  # type: ignore[method-assign]
             unittest.TestCase._callTearDown = _guarded_call_teardown  # type: ignore[method-assign]
@@ -921,6 +1234,16 @@ def _guard_sync_unittest_methods(
             unittest.IsolatedAsyncioTestCase._callTestMethod = _guarded_isolated_call_test_method  # type: ignore[method-assign]
             unittest.IsolatedAsyncioTestCase._callTearDown = _guarded_isolated_call_teardown  # type: ignore[method-assign]
             unittest.IsolatedAsyncioTestCase._callCleanup = _guarded_isolated_call_cleanup  # type: ignore[method-assign]
+            unittest.suite.TestSuite._handleClassSetUp = _guarded_handle_class_setup  # type: ignore[method-assign]
+            unittest.suite.TestSuite._tearDownPreviousClass = _guarded_teardown_previous_class  # type: ignore[method-assign]
+            unittest.suite.TestSuite._handleModuleFixture = _guarded_handle_module_fixture  # type: ignore[method-assign]
+            unittest.suite.TestSuite._handleModuleTearDown = _guarded_handle_module_teardown  # type: ignore[method-assign]
+            if _ORIG_TESTCASE_DO_CLASS_CLEANUPS is not None:
+                unittest.TestCase.doClassCleanups = classmethod(_guarded_do_class_cleanups)  # type: ignore[method-assign, assignment]
+            if _ORIG_CASE_DO_MODULE_CLEANUPS is not None:
+                unittest.case.doModuleCleanups = _guarded_do_module_cleanups
+                if _ORIG_UNITTEST_DO_MODULE_CLEANUPS is not None:
+                    unittest.doModuleCleanups = _guarded_do_module_cleanups  # type: ignore[attr-defined]
         _UNITTEST_GUARD_DEPTH += 1
     try:
         yield eff_tracker
@@ -937,6 +1260,16 @@ def _guard_sync_unittest_methods(
                     unittest.IsolatedAsyncioTestCase._callTestMethod = _ORIG_ISOLATED_CALL_METHOD  # type: ignore[method-assign]
                     unittest.IsolatedAsyncioTestCase._callTearDown = _ORIG_ISOLATED_CALL_TEARDOWN  # type: ignore[method-assign]
                     unittest.IsolatedAsyncioTestCase._callCleanup = _ORIG_ISOLATED_CALL_CLEANUP  # type: ignore[method-assign]
+                    unittest.suite.TestSuite._handleClassSetUp = _ORIG_TESTSUITE_HANDLE_CLASS_SETUP  # type: ignore[method-assign]
+                    unittest.suite.TestSuite._tearDownPreviousClass = _ORIG_TESTSUITE_TEARDOWN_PREVIOUS_CLASS  # type: ignore[method-assign]
+                    unittest.suite.TestSuite._handleModuleFixture = _ORIG_TESTSUITE_HANDLE_MODULE_FIXTURE  # type: ignore[method-assign]
+                    unittest.suite.TestSuite._handleModuleTearDown = _ORIG_TESTSUITE_HANDLE_MODULE_TEARDOWN  # type: ignore[method-assign]
+                    if _ORIG_TESTCASE_DO_CLASS_CLEANUPS is not None:
+                        unittest.TestCase.doClassCleanups = _ORIG_TESTCASE_DO_CLASS_CLEANUPS  # type: ignore[method-assign]
+                    if _ORIG_CASE_DO_MODULE_CLEANUPS is not None:
+                        unittest.case.doModuleCleanups = _ORIG_CASE_DO_MODULE_CLEANUPS
+                        if _ORIG_UNITTEST_DO_MODULE_CLEANUPS is not None:
+                            unittest.doModuleCleanups = _ORIG_UNITTEST_DO_MODULE_CLEANUPS  # type: ignore[attr-defined]
                     _ORIG_TESTCASE_CALL_SETUP = None
                     _ORIG_TESTCASE_CALL_METHOD = None
                     _ORIG_TESTCASE_CALL_TEARDOWN = None
@@ -945,6 +1278,13 @@ def _guard_sync_unittest_methods(
                     _ORIG_ISOLATED_CALL_METHOD = None
                     _ORIG_ISOLATED_CALL_TEARDOWN = None
                     _ORIG_ISOLATED_CALL_CLEANUP = None
+                    _ORIG_TESTSUITE_HANDLE_CLASS_SETUP = None
+                    _ORIG_TESTSUITE_TEARDOWN_PREVIOUS_CLASS = None
+                    _ORIG_TESTSUITE_HANDLE_MODULE_FIXTURE = None
+                    _ORIG_TESTSUITE_HANDLE_MODULE_TEARDOWN = None
+                    _ORIG_TESTCASE_DO_CLASS_CLEANUPS = None
+                    _ORIG_CASE_DO_MODULE_CLEANUPS = None
+                    _ORIG_UNITTEST_DO_MODULE_CLEANUPS = None
         finally:
             try:
                 _UNITTEST_GUARD_TRACKER.reset(tracker_token)
@@ -1253,7 +1593,7 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             longrepr_msg = str(
                 getattr(report, "longreprtext", "") or getattr(report, "longrepr", "") or ""
             )
-            if report.when == "call" and (
+            if report.when in ("setup", "call", "teardown") and (
                 _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX in wasxfail_msg
                 or _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX in longrepr_msg
             ):
@@ -1314,6 +1654,135 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
         def pytest_sessionfinish(self, session: Any) -> None:
             self._stop_after_abort(session)
 
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_fixture_setup(self, fixturedef: Any, request: Any) -> None:
+            argname = getattr(fixturedef, "argname", "")
+            orig_func = getattr(fixturedef, "func", None)
+            if orig_func is None or getattr(orig_func, "_rewind_guarded_suite_fixture", False):
+                return
+            if argname.startswith("_unittest_setUpClass_fixture_"):
+                cls = getattr(request, "cls", None)
+                if cls is not None and isinstance(cls, type) and issubclass(cls, unittest.TestCase):
+                    def _guarded_class_fixture(request: Any) -> Any:
+                        eff_cls = request.cls
+                        if getattr(eff_cls, "__unittest_skip__", False):
+                            reason = getattr(eff_cls, "__unittest_skip_why__", "")
+                            raise pytest.skip.Exception(reason, _use_item_location=True)
+                        setup = getattr(eff_cls, "setUpClass", None)
+                        teardown = getattr(eff_cls, "tearDownClass", None)
+                        cleanup = getattr(eff_cls, "doClassCleanups", lambda: None)
+                        owner_label = unittest.util.strclass(eff_cls)
+
+                        def _process_td_excs() -> None:
+                            exc_infos = getattr(eff_cls, "tearDown_exceptions", None)
+                            if not exc_infos:
+                                return
+                            exceptions = [exc for (_, exc, _) in exc_infos]
+                            if len(exceptions) == 1:
+                                raise exceptions[0]
+                            exc_group_cls = getattr(__builtins__, "ExceptionGroup", None) if isinstance(__builtins__, dict) else getattr(__builtins__, "ExceptionGroup", None)
+                            if exc_group_cls is None:
+                                try:
+                                    from exceptiongroup import ExceptionGroup as exc_group_cls  # type: ignore[no-redef]
+                                except ImportError:
+                                    raise exceptions[0]
+                            raise exc_group_cls("Unittest class cleanup errors", exceptions)
+
+                        if setup is not None:
+                            try:
+                                _call_validated_suite_lifecycle(
+                                    owner_label,
+                                    setup,
+                                    setup,
+                                    method_label="setUpClass",
+                                )
+                            except Exception:
+                                cleanup()
+                                _process_td_excs()
+                                raise
+                        yield
+                        try:
+                            if teardown is not None:
+                                _call_validated_suite_lifecycle(
+                                    owner_label,
+                                    teardown,
+                                    teardown,
+                                    method_label="tearDownClass",
+                                )
+                        finally:
+                            cleanup()
+                            _process_td_excs()
+
+                    setattr(_guarded_class_fixture, "_rewind_guarded_suite_fixture", True)
+                    fixturedef.func = _guarded_class_fixture
+            elif argname.startswith("_xunit_setup_module_fixture_"):
+                mod = getattr(request, "module", None)
+                if mod is None:
+                    return
+                from _pytest import fixtures as _pytest_fixtures
+                from _pytest import python as _pytest_python
+
+                def _first_non_fixture(name: str) -> Any:
+                    meth = getattr(mod, name, None)
+                    if meth is not None and _pytest_fixtures.getfixturemarker(meth) is None:
+                        return meth
+                    return None
+
+                ut_setup = _first_non_fixture("setUpModule")
+                ut_teardown = _first_non_fixture("tearDownModule")
+                if ut_setup is None and ut_teardown is None:
+                    return
+                pt_setup = None if ut_setup is not None else _first_non_fixture("setup_module")
+                pt_teardown = None if ut_teardown is not None else _first_non_fixture("teardown_module")
+
+                def _call_mod_hook_raw(hook: Any, module_obj: Any) -> Any:
+                    code = getattr(hook, "__code__", None)
+                    if code is not None:
+                        arg_count = code.co_argcount
+                        if inspect.ismethod(hook):
+                            arg_count -= 1
+                        return hook(module_obj) if arg_count else hook()
+                    try:
+                        params = inspect.signature(hook).parameters.values()
+                        accepts_pos = any(
+                            p.kind
+                            in (
+                                inspect.Parameter.POSITIONAL_ONLY,
+                                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                inspect.Parameter.VAR_POSITIONAL,
+                            )
+                            for p in params
+                        )
+                    except (TypeError, ValueError):
+                        accepts_pos = False
+                    return hook(module_obj) if accepts_pos else hook()
+
+                def _guarded_module_fixture(request: Any) -> Any:
+                    module_obj = request.module
+                    mod_label = getattr(module_obj, "__name__", None) or str(module_obj)
+                    if ut_setup is not None:
+                        _call_validated_suite_lifecycle(
+                            mod_label,
+                            ut_setup,
+                            lambda: _call_mod_hook_raw(ut_setup, module_obj),
+                            method_label="setUpModule",
+                        )
+                    elif pt_setup is not None:
+                        _pytest_python._call_with_optional_argument(pt_setup, module_obj)
+                    yield
+                    if ut_teardown is not None:
+                        _call_validated_suite_lifecycle(
+                            mod_label,
+                            ut_teardown,
+                            lambda: _call_mod_hook_raw(ut_teardown, module_obj),
+                            method_label="tearDownModule",
+                        )
+                    elif pt_teardown is not None:
+                        _pytest_python._call_with_optional_argument(pt_teardown, module_obj)
+
+                setattr(_guarded_module_fixture, "_rewind_guarded_suite_fixture", True)
+                fixturedef.func = _guarded_module_fixture
+
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_makereport(self, item: Any, call: Any) -> Any:
             outcome = yield
@@ -1356,7 +1825,7 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                     detail = wasxfail_msg or longrepr_msg.strip().splitlines()[-1]
                 self.unconsumed_return_errors.append(f"{nodeid}: {detail}")
                 return
-            if getattr(rep, "when", None) == "call" and (
+            if getattr(rep, "when", None) in ("setup", "call", "teardown") and (
                 len(self._harness_rejected) > self._seen_harness_rejected
                 or isinstance(exc_val, _UnsupportedUnittestLifecycleError)
                 or _UNSUPPORTED_UNITTEST_LIFECYCLE_PREFIX in wasxfail_msg
@@ -1374,7 +1843,7 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                         else (wasxfail_msg or longrepr_msg.strip().splitlines()[-1])
                     )
                 testcase = getattr(item, "instance", None)
-                body_ran = (
+                body_ran = nodeid in self._executed_nodeids or (
                     isinstance(testcase, unittest.TestCase)
                     and self._tracker.has_body_executed(testcase)
                 )

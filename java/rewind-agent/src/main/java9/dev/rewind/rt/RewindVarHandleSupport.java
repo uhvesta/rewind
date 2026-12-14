@@ -6,6 +6,7 @@ import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -28,6 +29,12 @@ final class RewindVarHandleSupport {
     private static final MethodHandle FILTER_ARRAY_ELEMENT_VH = resolveSelfStatic(
             "filterArrayElementVarHandle",
             MethodType.methodType(VarHandle.class, VarHandle.class));
+    private static final MethodHandle FOLD_BYTE_ARRAY_VIEW_VH = resolveSelfStatic(
+            "foldByteArrayViewVarHandle",
+            MethodType.methodType(VarHandle.class, VarHandle.class, Class.class, ByteOrder.class));
+    private static final MethodHandle FOLD_BYTE_BUFFER_VIEW_VH = resolveSelfStatic(
+            "foldByteBufferViewVarHandle",
+            MethodType.methodType(VarHandle.class, VarHandle.class, Class.class, ByteOrder.class));
     private static final MethodHandle FOLD_FIND_FIELD_VH = resolveSelfStatic(
             "foldFindFieldVarHandle",
             MethodType.methodType(VarHandle.class, VarHandle.class, MethodHandles.Lookup.class,
@@ -82,6 +89,20 @@ final class RewindVarHandleSupport {
     @SuppressWarnings("unused")
     private static VarHandle filterArrayElementVarHandle(VarHandle vh) {
         RewindVarHandles.registerArrayElementHandle(vh);
+        return vh;
+    }
+
+    @SuppressWarnings("unused")
+    private static VarHandle foldByteArrayViewVarHandle(
+            VarHandle vh, Class<?> viewArrayClass, ByteOrder ignoredOrder) {
+        RewindVarHandles.registerByteArrayViewHandle(vh, viewArrayClass);
+        return vh;
+    }
+
+    @SuppressWarnings("unused")
+    private static VarHandle foldByteBufferViewVarHandle(
+            VarHandle vh, Class<?> viewArrayClass, ByteOrder ignoredOrder) {
+        RewindVarHandles.registerByteBufferViewHandle(vh, viewArrayClass);
         return vh;
     }
 
@@ -145,6 +166,31 @@ final class RewindVarHandleSupport {
             return ((VarHandle) vh).coordinateTypes().size();
         } catch (Throwable t) {
             return -1;
+        }
+    }
+
+    /** Variable type of the VarHandle, or null if unknown / unavailable. */
+    static Class<?> varType(Object vh) {
+        if (!(vh instanceof VarHandle)) {
+            return null;
+        }
+        try {
+            return ((VarHandle) vh).varType();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** Whether coordinate 0 of the VarHandle is a primitive type. */
+    static boolean isFirstCoordinatePrimitive(Object vh) {
+        if (!(vh instanceof VarHandle)) {
+            return false;
+        }
+        try {
+            List<Class<?>> coords = ((VarHandle) vh).coordinateTypes();
+            return !coords.isEmpty() && coords.get(0).isPrimitive();
+        } catch (Throwable t) {
+            return false;
         }
     }
 
@@ -362,6 +408,14 @@ final class RewindVarHandleSupport {
         }
         if ("arrayElementVarHandle".equals(name) && FILTER_ARRAY_ELEMENT_VH != null) {
             return MethodHandles.filterReturnValue(mh, FILTER_ARRAY_ELEMENT_VH);
+        }
+        if ("byteArrayViewVarHandle".equals(name)
+                && FOLD_BYTE_ARRAY_VIEW_VH != null && mh.type().parameterCount() == 2) {
+            return MethodHandles.foldArguments(FOLD_BYTE_ARRAY_VIEW_VH, mh);
+        }
+        if ("byteBufferViewVarHandle".equals(name)
+                && FOLD_BYTE_BUFFER_VIEW_VH != null && mh.type().parameterCount() == 2) {
+            return MethodHandles.foldArguments(FOLD_BYTE_BUFFER_VIEW_VH, mh);
         }
         return mh;
     }

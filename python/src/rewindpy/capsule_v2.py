@@ -9,6 +9,7 @@ import collections
 from dataclasses import dataclass, field
 from enum import IntEnum
 import hashlib
+import itertools
 import json
 import locale as _locale
 import os
@@ -47,6 +48,7 @@ _SYNC_ENTRY_STRUCT = struct.Struct("<QQBQI")
 _CLOCK_RNG_ENTRY_STRUCT = struct.Struct("<QQBIQq")
 _WIRE_FRAME_HDR_STRUCT = struct.Struct("<QBBQ")
 _WIRE_META_STRUCT = struct.Struct("<BQ")
+_TMP_FILE_COUNTER = itertools.count()
 
 
 class SyncOpKind(IntEnum):
@@ -839,12 +841,12 @@ class CapsuleV2:
             wire_frames_dropped=wire_frames_dropped,
         )
 
-    def write_binary_file(self, path: str | Path) -> Path:
-        dest = Path(path)
+    def _stage_binary_temp_file(self, dest: Path) -> Path:
         parent = dest.parent
         encoded = self.encode_binary()
+        seq = next(_TMP_FILE_COUNTER)
         tmp = dest.with_name(
-            f".{dest.name}.tmp.{os.getpid()}.{_orig.orig_get_ident()}"
+            f".{dest.name}.tmp.{os.getpid()}.{_orig.orig_get_ident()}.{seq}"
         )
         with _orig.suspend_blockbuster():
             if str(parent) not in ("", "."):
@@ -854,6 +856,19 @@ class CapsuleV2:
                     fh.write(encoded)
                     fh.flush()
                     os.fsync(fh.fileno())
+            except BaseException:
+                try:
+                    _orig.orig_os_unlink(str(tmp))
+                except OSError:
+                    pass
+                raise
+        return tmp
+
+    def write_binary_file(self, path: str | Path) -> Path:
+        dest = Path(path)
+        tmp = self._stage_binary_temp_file(dest)
+        with _orig.suspend_blockbuster():
+            try:
                 _orig.orig_os_replace(str(tmp), str(dest))
             except BaseException:
                 try:
@@ -1350,6 +1365,11 @@ class CapsuleV2Recorder:
             raise ValueError("ring capacities must be non-negative")
         self._lock = _orig.orig_Lock()
         self._freeze_cond = _orig.RawCondition(self._lock)
+        self._publish_lock = (
+            _orig.orig_raw_RLock()
+            if _orig.orig_raw_RLock is not None
+            else _orig.orig_RLock()
+        )
         self._output_path: Path | None = Path(output_path) if output_path is not None else None
         self._master_entropy_seed: int = int(master_entropy_seed) & _MASK64
         self._sync_ring: collections.deque[SyncRingEntry] = collections.deque(
@@ -1440,42 +1460,49 @@ class CapsuleV2Recorder:
             if sched_epoch_ns is not None
             else int(_orig.orig_time_ns())
         )
-        with self._lock:
-            if output_path is not None:
-                self._output_path = Path(output_path)
-            self._clear_per_test_locked()
-            self._current_target_id = str(target_id)
-            self._rootpath = (
-                _orig.safe_realpath(rootpath) if rootpath is not None else None
-            )
-            tz = _orig.orig_os_getenv("TZ") or "UTC"
-            self._entropy_header = EntropyHeader(
-                master_entropy_seed=self._master_entropy_seed,
-                salt32l=None,
-                python_hash_seed=_capture_python_hash_seed(),
-                virtual_clock_epoch_ns=epoch_ns,
-                timezone=tz,
-                locale=_capture_default_locale(),
-            )
-            self._sys_props["python.version"] = (
-                f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-            )
-            self._sys_props["sys.platform"] = sys.platform
-            self._sys_props["python.executable"] = sys.executable
-            self._sys_props["python.prefix"] = sys.prefix
-            with _orig.suspend_blockbuster():
-                try:
-                    self._sys_props["cwd"] = _orig.orig_os_getcwd()
-                except OSError:
-                    pass
-            if self._rootpath:
-                self._sys_props["project.rootpath"] = self._rootpath
-            sha = _read_git_head_sha(self._rootpath)
-            if sha:
-                self._sys_props["git.sha"] = sha
-            xdist = _orig.orig_os_getenv("PYTEST_XDIST_WORKER")
-            if xdist:
-                self._sys_props["pytest.xdist_worker"] = xdist
+        parsed_output_path = Path(output_path) if output_path is not None else None
+        resolved_rootpath = (
+            _orig.safe_realpath(rootpath) if rootpath is not None else None
+        )
+        tz = _orig.orig_os_getenv("TZ") or "UTC"
+        py_hash_seed = _capture_python_hash_seed()
+        default_locale = _capture_default_locale()
+        with _orig.suspend_blockbuster():
+            try:
+                cwd: str | None = _orig.orig_os_getcwd()
+            except OSError:
+                cwd = None
+        git_sha = _read_git_head_sha(resolved_rootpath)
+        xdist = _orig.orig_os_getenv("PYTEST_XDIST_WORKER")
+        with self._publish_lock:
+            with self._lock:
+                if parsed_output_path is not None:
+                    self._output_path = parsed_output_path
+                self._clear_per_test_locked()
+                self._current_target_id = str(target_id)
+                self._rootpath = resolved_rootpath
+                self._entropy_header = EntropyHeader(
+                    master_entropy_seed=self._master_entropy_seed,
+                    salt32l=None,
+                    python_hash_seed=py_hash_seed,
+                    virtual_clock_epoch_ns=epoch_ns,
+                    timezone=tz,
+                    locale=default_locale,
+                )
+                self._sys_props["python.version"] = (
+                    f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+                )
+                self._sys_props["sys.platform"] = sys.platform
+                self._sys_props["python.executable"] = sys.executable
+                self._sys_props["python.prefix"] = sys.prefix
+                if cwd is not None:
+                    self._sys_props["cwd"] = cwd
+                if self._rootpath:
+                    self._sys_props["project.rootpath"] = self._rootpath
+                if git_sha:
+                    self._sys_props["git.sha"] = git_sha
+                if xdist:
+                    self._sys_props["pytest.xdist_worker"] = xdist
 
     def record_sync(
         self,
@@ -1787,19 +1814,43 @@ class CapsuleV2Recorder:
             capsule = self._frozen_capsule
             freeze_epoch = self._freeze_epoch
 
-        # Perform serialization and disk I/O outside self._lock so audit/file/time
-        # hooks triggered during open() cannot deadlock re-entering this recorder.
-        written = capsule.write_binary_file(dest)
+        # Stage serialization and temp-file write outside both locks so audit/file/time
+        # hooks triggered during open() cannot deadlock or race with newer publications.
+        tmp = capsule._stage_binary_temp_file(dest)
 
-        with self._lock:
-            if self._freeze_epoch == freeze_epoch and self._frozen:
-                self._session_failed_paths.add(str(written))
-                return written
-            if not self._frozen and str(written) not in self._session_failed_paths:
+        with self._publish_lock:
+            with self._lock:
+                still_valid = self._freeze_epoch == freeze_epoch and self._frozen
+            if not still_valid:
+                with _orig.suspend_blockbuster():
+                    try:
+                        _orig.orig_os_unlink(str(tmp))
+                    except OSError:
+                        pass
+                return None
+            with _orig.suspend_blockbuster():
                 try:
-                    _orig.orig_os_unlink(str(written))
-                except OSError:
-                    pass
+                    _orig.orig_os_replace(str(tmp), str(dest))
+                except BaseException:
+                    try:
+                        _orig.orig_os_unlink(str(tmp))
+                    except OSError:
+                        pass
+                    raise
+            should_cleanup_dest = False
+            with self._lock:
+                if self._freeze_epoch == freeze_epoch and self._frozen:
+                    self._session_failed_paths.add(str(dest))
+                    return dest
+                should_cleanup_dest = (
+                    not self._frozen and str(dest) not in self._session_failed_paths
+                )
+            if should_cleanup_dest:
+                with _orig.suspend_blockbuster():
+                    try:
+                        _orig.orig_os_unlink(str(dest))
+                    except OSError:
+                        pass
             return None
 
     def reset_on_pass(
@@ -1808,26 +1859,38 @@ class CapsuleV2Recorder:
         target_id: str | None = None,
         stale_capsule_path: str | Path | None = None,
     ) -> bool:
-        with self._lock:
-            self._clear_per_test_locked()
-            self._current_target_id = ""
-            if target_id is not None:
-                self._worker_prefix_tests.append(str(target_id))
+        explicit_stale = (
+            Path(stale_capsule_path) if stale_capsule_path is not None else None
+        )
+        with self._publish_lock:
+            with self._lock:
+                self._clear_per_test_locked()
+                self._current_target_id = ""
+                if target_id is not None:
+                    self._worker_prefix_tests.append(str(target_id))
 
-            stale_path = (
-                Path(stale_capsule_path)
-                if stale_capsule_path is not None
-                else self._output_path
-            )
-            if stale_path is None:
-                return False
-            if str(stale_path) in self._session_failed_paths:
-                return False
-            try:
-                _orig.orig_os_unlink(str(stale_path))
-                return True
-            except FileNotFoundError:
-                return False
+                stale_path = (
+                    explicit_stale if explicit_stale is not None else self._output_path
+                )
+                if stale_path is None:
+                    return False
+                stale_str = str(stale_path)
+                if stale_str in self._session_failed_paths:
+                    return False
+                reset_epoch = self._freeze_epoch
+            with self._lock:
+                if (
+                    self._freeze_epoch != reset_epoch
+                    or self._frozen
+                    or stale_str in self._session_failed_paths
+                ):
+                    return False
+            with _orig.suspend_blockbuster():
+                try:
+                    _orig.orig_os_unlink(stale_str)
+                    return True
+                except FileNotFoundError:
+                    return False
 
 
 _ACTIVE_RECORDER_LOCK = _orig.orig_Lock()

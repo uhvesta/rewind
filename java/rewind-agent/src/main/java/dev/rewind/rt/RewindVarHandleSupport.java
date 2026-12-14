@@ -24,6 +24,16 @@ final class RewindVarHandleSupport {
         return -1;
     }
 
+    /** Variable type of the VarHandle, or null if unknown / unavailable. */
+    static Class<?> varType(Object vh) {
+        return null;
+    }
+
+    /** Whether coordinate 0 of the VarHandle is a primitive type. */
+    static boolean isFirstCoordinatePrimitive(Object vh) {
+        return false;
+    }
+
     /** Whether the weak CAS {@code name} with {@code args} would complete without throwing. */
     static boolean weakCasLegal(Object vh, Object[] args, String name, String descriptor) {
         return false;

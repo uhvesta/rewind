@@ -5573,10 +5573,16 @@ public final class RewindScheduler {
             if (establishHb) {
                 expungeStaleVolatileHbLocked();
                 String safeMethod = methodName != null ? methodName : "";
+                if (isPureStoreMethodName(safeMethod)) {
+                    return actualVal;
+                }
                 boolean readIsVolatile = !safeMethod.endsWith("Acquire");
                 applyHbOperationLocked(
                         me, volatileHb, volatileHbQueue, lookup, target, safeFieldId, safeDesc,
                         true, readIsVolatile, false, false, false);
+                return actualVal;
+            }
+            if (isPureStoreMethodName(methodName)) {
                 return actualVal;
             }
             if (recordRace && !isInTurboPrefixLocked() && config.detectRaces && nextThreadId > 1) {
@@ -5625,6 +5631,15 @@ public final class RewindScheduler {
         } finally {
             schedLock.unlock();
         }
+    }
+
+    private static boolean isPureStoreMethodName(String methodName) {
+        return "set".equals(methodName)
+                || "setOpaque".equals(methodName)
+                || "setPlain".equals(methodName)
+                || "setRelease".equals(methodName)
+                || "setVolatile".equals(methodName)
+                || "lazySet".equals(methodName);
     }
 
     private static boolean staleValuesEqual(Object a, Object b) {

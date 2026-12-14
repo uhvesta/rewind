@@ -1214,7 +1214,7 @@ EOF
 if [ "$target" = "test_b" ] || [ "$target" = "test_e" ]; then
   if mkdir "$lock_dir" 2>/dev/null; then
     trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
-    sleep 0.25
+    sleep 0.6
     cat > "$run_dir/.worker_result.json" <<EOF
 {{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}
 EOF

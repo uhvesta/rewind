@@ -3712,3 +3712,13 @@ for repo in \
   gh repo delete "$repo" --yes
 done
 ```
+
+
+## Additional Fork PRs (December 14, 2026)
+
+1. **`encode/httpcore` (`uhvesta/httpcore#2`)** — `fix/http2-max-streams-deadlock-and-init-race` -> `master` (`https://github.com/uhvesta/httpcore/pull/2`)
+   - Fixed HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` shrink deadlock (blocking on `_max_streams_semaphore.acquire()` while holding `_read_lock`), concurrent `_init_lock` failure/cancellation race raising raw `h2.exceptions.ProtocolError` instead of `ConnectionNotAvailable`, and pre-stream cleanup/state locking. Verified `200/200` Rewind seeds + 223 pytest (100% coverage) + mypy/ruff.
+2. **`celery/kombu` (`uhvesta/kombu#2`)** — `fix/transport-bind-races-memoize-and-test-isolation` -> `main` (`https://github.com/uhvesta/kombu/pull/2`)
+   - Fixed filesystem exchange bind TOCTOU/`"wb"` truncation race, in-memory transport `self.queues` check-then-act race, `memoize` hit/miss stat races, and test state/FD isolation. Verified `200/200` Rewind seeds across all targets + 2,182 pytest + flake8/mypy.
+3. **`prometheus/client_python` (`uhvesta/client_python#4`)** — `fix/resource-leaks-mmap-wsgi-and-tests` -> `master` (`https://github.com/uhvesta/client_python/pull/4`)
+   - Fixed `MmapedDict` mmap/FD leaks on capacity growth and init failure, WSGI server socket & HTTP response leaks, `GraphiteBridge.push` socket leak, and 46 leaked sockets / IPv4-IPv6 `localhost` collision in `TestPushGateway`/`TestWsgiTLS`. Verified `200/200` Rewind seeds + 502 pytest + flake8/mypy.

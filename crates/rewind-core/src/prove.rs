@@ -10956,6 +10956,7 @@ exit 0
         // 3. `prove_build_causation_with_eval_and_snapshots` hits CoW prefix cache while proving swap.
         let dir = tempdir().unwrap();
         let proj = dir.path();
+        std::fs::write(proj.join("settings.gradle"), "rootProject.name = 'demo'\n").unwrap();
         let cfg = ProveBuildConfig {
             project_dir: proj.to_string_lossy().into_owned(),
             tasks: vec![":p1".into(), ":p2".into(), ":gen".into(), ":use".into(), ":post".into()],

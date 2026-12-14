@@ -6,6 +6,7 @@ import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 import java.lang.ref.Cleaner;
 import java.lang.reflect.Field;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
@@ -109,10 +110,10 @@ public final class RewindJava9Hooks {
         boolean update = methodName.startsWith("getAnd");
         boolean write = methodName.startsWith("set");
         boolean read = !write && !cas && !exchange && !update;
-        boolean acquireHb = !methodName.endsWith("Opaque") && !methodName.endsWith("Plain")
-                && !methodName.endsWith("Release") && !"get".equals(methodName) && !"set".equals(methodName);
-        boolean releaseHb = !methodName.endsWith("Opaque") && !methodName.endsWith("Plain")
-                && !methodName.endsWith("Acquire") && !"get".equals(methodName) && !"set".equals(methodName);
+        boolean acquireHb = !write && !methodName.endsWith("Opaque") && !methodName.endsWith("Plain")
+                && !methodName.endsWith("Release") && !"get".equals(methodName);
+        boolean releaseHb = !read && !methodName.endsWith("Opaque") && !methodName.endsWith("Plain")
+                && !methodName.endsWith("Acquire") && !"set".equals(methodName);
 
         int trailing = read ? 0 : (cas || exchange) ? 2 : 1;
         List<Class<?>> coordTypes = vh.coordinateTypes();
@@ -127,8 +128,10 @@ public final class RewindJava9Hooks {
             return mhBoxed.invokeExact(safeArgs);
         }
 
-        Object c0 = (coordCount > 0 && !coordTypes.get(0).isPrimitive()) ? safeArgs[coordStart] : null;
-        Object c1 = coordCount > 1 ? safeArgs[coordStart + 1] : null;
+        Object c0 = (coordCount == 1 || coordCount == 2) && !coordTypes.get(0).isPrimitive()
+                ? safeArgs[coordStart] : null;
+        Object c1 = coordCount == 2 ? safeArgs[coordStart + 1]
+                : (coordCount == 1 && coordTypes.get(0).isPrimitive() ? safeArgs[coordStart] : null);
         MethodType vhCallType = boundVh != null ? origType : origType.dropParameterTypes(0, 1);
         boolean modeSupported = vh.isAccessModeSupported(mode);
         boolean typeCompatible = modeSupported
@@ -165,7 +168,7 @@ public final class RewindJava9Hooks {
         Object result = mhBoxed.invokeExact(safeArgs);
 
         boolean voidReturn = origType.returnType() == void.class;
-        if (read || acquireHb) {
+        if (!write && (read || acquireHb)) {
             Object actualForRead = voidReturn
                     ? (read ? RewindScheduler.UNKNOWN_OLD_VALUE : oldVal)
                     : result;
@@ -327,6 +330,18 @@ public final class RewindJava9Hooks {
     public static VarHandle arrayElementVarHandle(Class<?> arrayClass) {
         VarHandle vh = MethodHandles.arrayElementVarHandle(arrayClass);
         RewindVarHandles.registerArrayElementHandle(vh);
+        return vh;
+    }
+
+    public static VarHandle byteArrayViewVarHandle(Class<?> viewArrayClass, ByteOrder byteOrder) {
+        VarHandle vh = MethodHandles.byteArrayViewVarHandle(viewArrayClass, byteOrder);
+        RewindVarHandles.registerByteArrayViewHandle(vh, viewArrayClass);
+        return vh;
+    }
+
+    public static VarHandle byteBufferViewVarHandle(Class<?> viewArrayClass, ByteOrder byteOrder) {
+        VarHandle vh = MethodHandles.byteBufferViewVarHandle(viewArrayClass, byteOrder);
+        RewindVarHandles.registerByteBufferViewHandle(vh, viewArrayClass);
         return vh;
     }
 

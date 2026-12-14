@@ -142,8 +142,11 @@ fn clone_dir_cow_within_root(
     project_root: &Path,
     rel_dst: &Path,
 ) -> Result<CowCloneOutcome> {
-    let (src_clean, dst_clean) =
-        crate::bisect_tasks::validate_and_resolve_cow_restore_paths(src, project_root, rel_dst)?;
+    let (src_clean, dst_clean) = crate::bisect_tasks::validate_and_resolve_cow_snapshot_store_paths(
+        src,
+        project_root,
+        rel_dst,
+    )?;
     clone_dir_cow_resolved(&src_clean, &dst_clean)
 }
 
@@ -306,7 +309,6 @@ fn validate_snapshot_rel_key(key: &str) -> Result<PathBuf> {
 fn collect_subproject_build_dirs(
     root: &Path,
     dir: &Path,
-    require_gradle_marker: bool,
     seen: &mut BTreeSet<String>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<()> {
@@ -316,8 +318,7 @@ fn collect_subproject_build_dirs(
             dir.display()
         )
     })?;
-    let can_clean_build_here = !require_gradle_marker
-        || crate::bisect_tasks::can_clean_gradle_build_dir(dir, dir == root);
+    let can_clean_build_here = crate::bisect_tasks::can_clean_gradle_build_dir(dir, dir == root);
     for entry_res in entries {
         let entry = entry_res.with_context(|| {
             format!("failed to read directory entry in '{}'", dir.display())
@@ -339,7 +340,7 @@ fn collect_subproject_build_dirs(
         if name == std::ffi::OsStr::new("build") {
             if dir == root {
                 if crate::bisect_tasks::try_is_protected_build_dir(&path)? {
-                    collect_subproject_build_dirs(root, &path, require_gradle_marker, seen, out)?;
+                    collect_subproject_build_dirs(root, &path, seen, out)?;
                 }
                 continue;
             }
@@ -358,10 +359,10 @@ fn collect_subproject_build_dirs(
                 out.push((rel_unix, path));
                 continue;
             }
-            collect_subproject_build_dirs(root, &path, require_gradle_marker, seen, out)?;
+            collect_subproject_build_dirs(root, &path, seen, out)?;
             continue;
         }
-        collect_subproject_build_dirs(root, &path, require_gradle_marker, seen, out)?;
+        collect_subproject_build_dirs(root, &path, seen, out)?;
     }
     Ok(())
 }
@@ -369,14 +370,7 @@ fn collect_subproject_build_dirs(
 fn discover_subproject_build_dirs(project_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    let require_gradle_marker = crate::bisect_tasks::is_real_gradle_project_dir(project_dir);
-    collect_subproject_build_dirs(
-        project_dir,
-        project_dir,
-        require_gradle_marker,
-        &mut seen,
-        &mut out,
-    )?;
+    collect_subproject_build_dirs(project_dir, project_dir, &mut seen, &mut out)?;
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
@@ -614,6 +608,12 @@ impl BuildPrefixSnapshotCache {
         if !project_root_canon.is_dir() {
             bail!(
                 "target project directory '{}' is not a directory",
+                target_project_dir.display()
+            );
+        }
+        if !crate::bisect_tasks::is_real_gradle_project_dir(&project_root_canon) {
+            bail!(
+                "refusing to restore snapshot into '{}': target project directory is not a real Gradle project (expected settings.gradle[.kts] or build.gradle[.kts])",
                 target_project_dir.display()
             );
         }
@@ -2664,6 +2664,7 @@ mod tests {
 
         // Test BuildPrefixSnapshotCache + evaluate_task_order_with_snapshot_cache.
         let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
         let cache_dir = tempdir().unwrap();
         let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
         let mut stats = BuildSnapshotStats::default();
@@ -2880,6 +2881,7 @@ mod tests {
     #[test]
     fn full_order_snapshot_without_recorded_eval_runs_the_order_cold() {
         let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
         let cache_dir = tempdir().unwrap();
         let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
         let mut stats = BuildSnapshotStats::default();
@@ -2927,6 +2929,7 @@ mod tests {
     #[test]
     fn evaluate_task_order_with_snapshot_cache_skips_uncached_short_prefixes() {
         let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
         let cache_dir = tempdir().unwrap();
         let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
         let mut stats = BuildSnapshotStats::default();
@@ -3388,14 +3391,17 @@ mod tests {
         let cache_dir = tempdir().unwrap();
         let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
 
-        // Populate root build/, sub-a/build/, nested/sub-c/build/, and buildSrc/build/.
+        // Populate root Gradle marker, root build/, sub-a/build/, nested/sub-c/build/, and buildSrc/build/.
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"multi\"\n").unwrap();
         fs::create_dir_all(proj.path().join("build")).unwrap();
         fs::write(proj.path().join("build/root.marker"), "root-v1").unwrap();
 
         fs::create_dir_all(proj.path().join("sub-a/build/libs")).unwrap();
+        fs::write(proj.path().join("sub-a/build.gradle.kts"), "// sub-a\n").unwrap();
         fs::write(proj.path().join("sub-a/build/libs/a.jar"), "a-jar-v1").unwrap();
 
         fs::create_dir_all(proj.path().join("nested/sub-c/build")).unwrap();
+        fs::write(proj.path().join("nested/sub-c/build.gradle.kts"), "// sub-c\n").unwrap();
         fs::write(proj.path().join("nested/sub-c/build/c.out"), "c-v1").unwrap();
 
         fs::create_dir_all(proj.path().join("buildSrc/build")).unwrap();
@@ -3426,6 +3432,7 @@ mod tests {
         fs::write(proj.path().join("sub-a/build/extra-dirty.txt"), "dirty").unwrap();
         fs::remove_dir_all(proj.path().join("buildSrc/build")).unwrap();
         fs::create_dir_all(proj.path().join("sub-b/build")).unwrap();
+        fs::write(proj.path().join("sub-b/build.gradle.kts"), "// sub-b\n").unwrap();
         fs::write(proj.path().join("sub-b/build/stale.txt"), "stale").unwrap();
 
         cache.restore_prefix_snapshot(&snap, proj.path()).unwrap();
@@ -3827,5 +3834,91 @@ mod tests {
             .restore_prefix_snapshot(&deep_snap, deep_proj.path())
             .unwrap();
         assert!(deep_proj.path().join("build/tools/sub/settings.gradle").is_file());
+    }
+
+    #[test]
+    fn p_rust_02_restore_prefix_snapshot_requires_gradle_project_and_preserves_unrelated_build_dirs() {
+        let src_proj = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+
+        fs::write(src_proj.path().join("settings.gradle.kts"), "rootProject.name = \"src\"\n").unwrap();
+        fs::create_dir_all(src_proj.path().join("build")).unwrap();
+        fs::write(src_proj.path().join("build/out.txt"), "snap-out").unwrap();
+        fs::create_dir_all(src_proj.path().join(".gradle")).unwrap();
+        fs::write(src_proj.path().join(".gradle/cache.bin"), "snap-gradle").unwrap();
+        // Unrelated `tools/build` without Gradle marker must never be captured.
+        fs::create_dir_all(src_proj.path().join("tools/build")).unwrap();
+        fs::write(src_proj.path().join("tools/build/tool.bin"), "keep-tool").unwrap();
+
+        let snap = cache
+            .capture_prefix_snapshot(
+                &[":a".to_string()],
+                &src_proj.path().join("build"),
+                Some(&src_proj.path().join(".gradle")),
+            )
+            .unwrap();
+        assert!(snap.subproject_build_snapshots.is_empty());
+
+        // 1. Restoring into a non-Gradle directory must fail before modifying `build/`,
+        //    `.gradle/`, or `tools/build/`.
+        let non_gradle = tempdir().unwrap();
+        fs::create_dir_all(non_gradle.path().join("build")).unwrap();
+        fs::write(non_gradle.path().join("build/keep.txt"), "keep-root-build").unwrap();
+        fs::create_dir_all(non_gradle.path().join(".gradle")).unwrap();
+        fs::write(non_gradle.path().join(".gradle/keep.bin"), "keep-dot-gradle").unwrap();
+        fs::create_dir_all(non_gradle.path().join("tools/build")).unwrap();
+        fs::write(non_gradle.path().join("tools/build/keep.bin"), "keep-tools-build").unwrap();
+
+        let err = cache
+            .restore_prefix_snapshot(&snap, non_gradle.path())
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("not a real Gradle project"), "{msg}");
+        assert_eq!(
+            fs::read_to_string(non_gradle.path().join("build/keep.txt")).unwrap(),
+            "keep-root-build"
+        );
+        assert_eq!(
+            fs::read_to_string(non_gradle.path().join(".gradle/keep.bin")).unwrap(),
+            "keep-dot-gradle"
+        );
+        assert_eq!(
+            fs::read_to_string(non_gradle.path().join("tools/build/keep.bin")).unwrap(),
+            "keep-tools-build"
+        );
+
+        // 2. Restoring into a real Gradle project also preserves unrelated `tools/build/`
+        //    and rejects crafted snapshots targeting `tools/build`.
+        let real_gradle = tempdir().unwrap();
+        fs::write(real_gradle.path().join("settings.gradle.kts"), "rootProject.name = \"dst\"\n").unwrap();
+        fs::create_dir_all(real_gradle.path().join("build")).unwrap();
+        fs::write(real_gradle.path().join("build/old.txt"), "stale").unwrap();
+        fs::create_dir_all(real_gradle.path().join("tools/build")).unwrap();
+        fs::write(real_gradle.path().join("tools/build/keep.bin"), "keep-tools-build").unwrap();
+
+        cache.restore_prefix_snapshot(&snap, real_gradle.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(real_gradle.path().join("build/out.txt")).unwrap(),
+            "snap-out"
+        );
+        assert_eq!(
+            fs::read_to_string(real_gradle.path().join("tools/build/keep.bin")).unwrap(),
+            "keep-tools-build"
+        );
+
+        let fake_tools_snap = cache_dir.path().join("fake-tools-build");
+        fs::create_dir_all(&fake_tools_snap).unwrap();
+        let mut crafted = snap.clone();
+        crafted
+            .subproject_build_snapshots
+            .insert("tools/build".to_string(), fake_tools_snap);
+        let err_sub = cache
+            .restore_prefix_snapshot(&crafted, real_gradle.path())
+            .unwrap_err();
+        assert!(
+            format!("{err_sub:#}").contains("not a Gradle subproject or buildSrc"),
+            "{err_sub:#}"
+        );
     }
 }

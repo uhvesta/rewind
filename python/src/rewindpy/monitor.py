@@ -384,12 +384,17 @@ def _is_pure_property_getter(fget: Any) -> bool:
     return pure
 
 
+_TYPE_DICT_DESCRIPTOR = type.__dict__["__dict__"]
+_TYPE_MRO_DESCRIPTOR = type.__dict__["__mro__"]
+_SIMPLENAMESPACE_DICT_DESCRIPTOR = types.SimpleNamespace.__dict__["__dict__"]
+
+
 def _static_class_attr(cls: type, attr_name: str, default: Any = _MISSING) -> Any:
     """Look up attr_name on cls.__mro__ without invoking __getattribute__ or descriptors."""
     try:
-        mro = type.__getattribute__(cls, "__mro__")
+        mro = _TYPE_MRO_DESCRIPTOR.__get__(cls, type)
         for base in mro:
-            ns = type.__getattribute__(base, "__dict__")
+            ns = _TYPE_DICT_DESCRIPTOR.__get__(base, type)
             if attr_name in ns:
                 return ns[attr_name]
     except Exception:
@@ -407,6 +412,34 @@ def _static_lookup_type_attr(obj: Any, attr_name: str, default: Any = _MISSING) 
     return _static_class_attr(obj_type, attr_name, default)
 
 
+def _is_standard_instance_dict_descriptor(desc: Any, obj_type: type) -> bool:
+    """Return True iff desc is CPython's built-in instance __dict__ descriptor for obj_type."""
+    if desc is _SIMPLENAMESPACE_DICT_DESCRIPTOR:
+        return issubclass(obj_type, types.SimpleNamespace)
+    if (
+        type(desc) is types.GetSetDescriptorType
+        and type(desc).__name__ == "getset_descriptor"
+        and getattr(desc, "__name__", None) == "__dict__"
+    ):
+        objclass = getattr(desc, "__objclass__", None)
+        return isinstance(objclass, type) and issubclass(obj_type, objclass)
+    return False
+
+
+def _get_passive_instance_dict(obj: Any) -> Any:
+    """Return obj's instance __dict__ passively, None if absent, or _MISSING if custom."""
+    obj_type = type(obj)
+    dict_desc = _static_class_attr(obj_type, "__dict__", _MISSING)
+    if dict_desc is _MISSING:
+        return None
+    if not _is_standard_instance_dict_descriptor(dict_desc, obj_type):
+        return _MISSING
+    try:
+        return dict_desc.__get__(obj, obj_type)
+    except Exception:
+        return None
+
+
 def _eval_passive_attr(base_val: Any, attr_name: str) -> Any:
     """Resolve an attribute on base_val passively without running descriptors or __getattribute__."""
     static_val = _static_lookup_type_attr(base_val, attr_name, _MISSING)
@@ -420,16 +453,15 @@ def _eval_passive_attr(base_val: Any, attr_name: str) -> Any:
         and _static_class_attr(type(static_val), "__get__", _MISSING) is not _MISSING
     ):
         return _MISSING
-    try:
-        inst_dict = object.__getattribute__(base_val, "__dict__")
-        if (
-            type(inst_dict) is dict
-            and is_safe_dict_for_lookup(inst_dict)
-            and attr_name in inst_dict
-        ):
-            return dict.__getitem__(inst_dict, attr_name)
-    except Exception:
-        pass
+    inst_dict = _get_passive_instance_dict(base_val)
+    if inst_dict is _MISSING:
+        return _MISSING
+    if (
+        type(inst_dict) is dict
+        and is_safe_dict_for_lookup(inst_dict)
+        and attr_name in inst_dict
+    ):
+        return dict.__getitem__(inst_dict, attr_name)
     return static_val
 
 
@@ -679,16 +711,26 @@ def _eval_mem_expr(expr: Any, frame: Any) -> Any:
         attr_name = expr[2]
         base_val_type = type(base_val)
         if issubclass(base_val_type, _orig.orig_local):
-            try:
-                tl_dict = base_val.__dict__
-                if (
-                    type(tl_dict) is dict
-                    and is_safe_dict_for_lookup(tl_dict)
-                    and attr_name in tl_dict
-                ):
-                    return dict.__getitem__(tl_dict, attr_name)
-            except Exception:
-                pass
+            tl_dict_desc = _static_class_attr(base_val_type, "__dict__", _MISSING)
+            if (
+                tl_dict_desc is not _MISSING
+                and not _is_standard_instance_dict_descriptor(tl_dict_desc, base_val_type)
+            ):
+                return _MISSING
+            if (
+                _static_class_attr(base_val_type, "__getattribute__", None)
+                is _orig.orig_local.__getattribute__
+            ):
+                try:
+                    tl_dict = base_val.__dict__
+                    if (
+                        type(tl_dict) is dict
+                        and is_safe_dict_for_lookup(tl_dict)
+                        and attr_name in tl_dict
+                    ):
+                        return dict.__getitem__(tl_dict, attr_name)
+                except Exception:
+                    pass
         static_val = _static_lookup_type_attr(base_val, attr_name, _MISSING)
         static_val_type = type(static_val)
         if static_val_type is types.MemberDescriptorType:
@@ -704,16 +746,15 @@ def _eval_mem_expr(expr: Any, frame: Any) -> Any:
                 or _static_class_attr(static_val_type, "__delete__", _MISSING) is not _MISSING
             ):
                 return _MISSING
-        try:
-            inst_dict = object.__getattribute__(base_val, "__dict__")
-            if (
-                type(inst_dict) is dict
-                and is_safe_dict_for_lookup(inst_dict)
-                and attr_name in inst_dict
-            ):
-                return dict.__getitem__(inst_dict, attr_name)
-        except Exception:
-            pass
+        inst_dict = _get_passive_instance_dict(base_val)
+        if inst_dict is _MISSING:
+            return _MISSING
+        if (
+            type(inst_dict) is dict
+            and is_safe_dict_for_lookup(inst_dict)
+            and attr_name in inst_dict
+        ):
+            return dict.__getitem__(inst_dict, attr_name)
         if static_val is _MISSING:
             return _MISSING
         if _static_class_attr(static_val_type, "__get__", _MISSING) is not _MISSING:
@@ -1807,12 +1848,13 @@ class RewindMonitor:
                     return True
                 static_val = _static_lookup_type_attr(base_obj, attr_name, None)
                 if static_val is None:
-                    try:
-                        inst_dict = object.__getattribute__(base_obj, "__dict__")
-                        if type(inst_dict) is dict and attr_name in inst_dict:
-                            static_val = dict.__getitem__(inst_dict, attr_name)
-                    except Exception:
-                        pass
+                    inst_dict = _get_passive_instance_dict(base_obj)
+                    if (
+                        type(inst_dict) is dict
+                        and is_safe_dict_for_lookup(inst_dict)
+                        and attr_name in inst_dict
+                    ):
+                        static_val = dict.__getitem__(inst_dict, attr_name)
                 if issubclass(type(static_val), _ATTR_SKIP_STATIC_TYPES):
                     return True
             loc = self._format_offset_loc(code, offset)

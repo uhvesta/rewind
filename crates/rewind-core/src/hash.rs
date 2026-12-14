@@ -611,7 +611,7 @@ pub fn hash_python_inputs_with_config(
     )
 }
 
-fn split_nodeid_file_part(target: &str) -> &str {
+fn split_nodeid_parts(target: &str) -> (&str, Option<&str>) {
     let mut depth = 0usize;
     let bytes = target.as_bytes();
     let mut i = 0usize;
@@ -626,14 +626,31 @@ fn split_nodeid_file_part(target: &str) -> &str {
                 i += 1;
             }
             b':' if depth == 0 && bytes.get(i + 1) == Some(&b':') => {
-                return &target[..i];
+                return (&target[..i], Some(&target[i + 2..]));
             }
             _ => {
                 i += 1;
             }
         }
     }
-    target
+    (target, None)
+}
+
+fn split_nodeid_file_part(target: &str) -> &str {
+    split_nodeid_parts(target).0
+}
+
+fn has_unbracketed_whitespace(s: &str) -> bool {
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && ch.is_whitespace() => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn split_cli_tokens_for_hash(input: &str) -> Vec<String> {
@@ -751,15 +768,19 @@ fn extract_python_target_paths(project_root: &Path, target: &str) -> Vec<PathBuf
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let direct_fp = split_nodeid_file_part(trimmed);
-    if !direct_fp.is_empty() {
+    let tokens = split_cli_tokens_for_hash(trimmed);
+    // Only take the whole-string shortcut when `trimmed` is a single token or an unquoted
+    // single file path / pytest nodeid containing spaces (never when extra args follow `::`).
+    let (direct_fp, direct_rest) = split_nodeid_parts(trimmed);
+    let allow_single_target_shortcut = tokens.len() <= 1
+        || direct_rest.is_none_or(|rest| !has_unbracketed_whitespace(rest));
+    if allow_single_target_shortcut && !direct_fp.is_empty() {
         let direct_cand = resolve_target_path(project_root, direct_fp);
         if fs::symlink_metadata(&direct_cand).is_ok() {
             return vec![direct_cand];
         }
     }
 
-    let tokens = split_cli_tokens_for_hash(trimmed);
     let slice: &[String] = if tokens.len() >= 2 && is_python_launcher_token(&tokens[0]) {
         &tokens[1..]
     } else {
@@ -2565,5 +2586,93 @@ mod tests {
         fs::write(proj.join("tests/pytest.ini"), "[pytest]\nmarkers = slow\n").unwrap();
         let nested_ini = hash_ws();
         assert_ne!(edited_tox, nested_ini);
+    }
+
+    #[test]
+    fn p_rust_01_hash_python_inputs_tracks_secondary_targets_and_trailing_c_after_nodeid() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::create_dir_all(proj.join("dir with spaces")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(proj.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        fs::write(
+            proj.join("tests/test_a.py"),
+            "def test_one(): assert True\n",
+        )
+        .unwrap();
+        let spaced_test = proj.join("dir with spaces/test_space.py");
+        fs::write(&spaced_test, "def test_s(): assert True\n").unwrap();
+
+        let ext_test_b = outside.join("test_b.py");
+        fs::write(&ext_test_b, "def test_two(): assert 1 == 1\n").unwrap();
+        let ext_cfg = outside.join("custom_pytest.ini");
+        fs::write(&ext_cfg, "[pytest]\naddopts = -q\n").unwrap();
+
+        let cfg = PerturbationConfig::default();
+        let hash_of = |target: &str| {
+            hash_python_inputs_with_workspace(
+                &proj,
+                &[],
+                "3.12.0",
+                target,
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &cfg,
+            )
+            .unwrap()
+        };
+
+        // 1. Node ID followed by second external target must hash the second target.
+        let multi_target = format!("tests/test_a.py::test_one {}", ext_test_b.display());
+        let h_multi_1 = hash_of(&multi_target);
+        fs::write(&ext_test_b, "def test_two(): assert 1 == 2\n").unwrap();
+        let h_multi_2 = hash_of(&multi_target);
+        assert_ne!(
+            h_multi_1, h_multi_2,
+            "mutating second external target after existing nodeid must invalidate inputsHash"
+        );
+
+        // 2. Node ID (including bracketed params) followed by `-c <external_ini>` and `-c=<external_ini>`.
+        let trailing_c = format!(
+            "tests/test_a.py::test_one[a::b] -c {}",
+            ext_cfg.display()
+        );
+        let h_cfg_1 = hash_of(&trailing_c);
+        fs::write(&ext_cfg, "[pytest]\naddopts = -v\n").unwrap();
+        let h_cfg_2 = hash_of(&trailing_c);
+        assert_ne!(
+            h_cfg_1, h_cfg_2,
+            "mutating trailing -c config after existing nodeid must invalidate inputsHash"
+        );
+
+        let trailing_c_eq = format!("tests/test_a.py::test_one -c={}", ext_cfg.display());
+        let h_cfg_eq_1 = hash_of(&trailing_c_eq);
+        fs::write(&ext_cfg, "[pytest]\naddopts = -x\n").unwrap();
+        let h_cfg_eq_2 = hash_of(&trailing_c_eq);
+        assert_ne!(h_cfg_eq_1, h_cfg_eq_2);
+
+        // 3. Single unquoted nodeid with spaces in path and inside `[...]` still resolves via shortcut.
+        let extracted_spaced =
+            extract_python_target_paths(&proj, "dir with spaces/test_space.py::test_s[a b]");
+        assert_eq!(extracted_spaced, vec![spaced_test]);
+
+        // 4. Quoted nodeid with spaces followed by external target resolves both targets.
+        let extracted_both = extract_python_target_paths(
+            &proj,
+            &format!(
+                "'dir with spaces/test_space.py::test_s' {}",
+                ext_test_b.display()
+            ),
+        );
+        assert_eq!(
+            extracted_both,
+            vec![proj.join("dir with spaces/test_space.py"), ext_test_b]
+        );
     }
 }

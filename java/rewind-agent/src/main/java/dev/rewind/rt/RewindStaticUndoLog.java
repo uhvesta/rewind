@@ -488,6 +488,9 @@ public final class RewindStaticUndoLog {
     private static final MethodHandle STATIC_SETTER_NAME_WRAP_HOOK = resolveStaticSetterWrapHook(
             "onBeforeStaticSetterMethodHandleName",
             MethodType.methodType(void.class, String.class, String.class, String.class));
+    private static final MethodHandle STATIC_SETTER_FIELD_WRAP_HOOK = resolveStaticSetterWrapHook(
+            "onBeforeStaticSetterMethodHandle",
+            MethodType.methodType(void.class, Field.class));
 
     private static MethodHandle resolveStaticSetterWrapHook(String name, MethodType type) {
         try {
@@ -585,7 +588,30 @@ public final class RewindStaticUndoLog {
         if (RewindVarHandles.isStaticUndoSkippedOwner(ownerInternal)) {
             return;
         }
+        RewindHooks.onLookupFindSetter(declaring, field.getName());
         requireRetire("methodhandle_unreflect_static_setter:" + ownerInternal + "." + field.getName());
+    }
+
+    public static MethodHandle onUnreflectStaticSetterMethodHandle(MethodHandle mh, Field field) {
+        onBeforeStaticSetterMethodHandle(field);
+        if (mh == null || field == null || !Modifier.isStatic(field.getModifiers())
+                || STATIC_SETTER_FIELD_WRAP_HOOK == null) {
+            return mh;
+        }
+        Class<?> declaring = field.getDeclaringClass();
+        if (declaring == null) {
+            return mh;
+        }
+        String ownerInternal = declaring.getName().replace('.', '/');
+        if (RewindVarHandles.isStaticUndoSkippedOwner(ownerInternal)) {
+            return mh;
+        }
+        try {
+            MethodHandle pre = MethodHandles.insertArguments(STATIC_SETTER_FIELD_WRAP_HOOK, 0, field);
+            return MethodHandles.foldArguments(mh, pre);
+        } catch (Throwable ignored) {
+            return mh;
+        }
     }
 
     public static void onBeforeReflectivePutStatic(Field field) {

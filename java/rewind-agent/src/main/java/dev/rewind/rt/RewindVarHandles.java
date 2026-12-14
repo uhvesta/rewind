@@ -4,6 +4,7 @@ import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicIntegerArray;
@@ -41,6 +42,8 @@ public final class RewindVarHandles {
     static final int KIND_INSTANCE_FIELD = 1;
     static final int KIND_STATIC_FIELD = 2;
     static final int KIND_ARRAY_ELEMENT = 3;
+    static final int KIND_BYTE_ARRAY_VIEW = 4;
+    static final int KIND_BYTE_BUFFER_VIEW = 5;
 
     /** Canonical location family of one registered VarHandle. */
     static final class Location {
@@ -217,6 +220,43 @@ public final class RewindVarHandles {
         put(vh, new Location(KIND_ARRAY_ELEMENT, null, null));
     }
 
+    /** After {@code MethodHandles.byteArrayViewVarHandle}. */
+    public static void registerByteArrayViewHandle(Object vh) {
+        registerByteArrayViewHandle(vh, null);
+    }
+
+    /** After {@code MethodHandles.byteArrayViewVarHandle}. */
+    public static void registerByteArrayViewHandle(Object vh, Class<?> viewArrayClass) {
+        if (vh == null) {
+            return;
+        }
+        put(vh, new Location(KIND_BYTE_ARRAY_VIEW, null, null, viewElementDescriptor(vh, viewArrayClass)));
+    }
+
+    /** After {@code MethodHandles.byteBufferViewVarHandle}. */
+    public static void registerByteBufferViewHandle(Object vh) {
+        registerByteBufferViewHandle(vh, null);
+    }
+
+    /** After {@code MethodHandles.byteBufferViewVarHandle}. */
+    public static void registerByteBufferViewHandle(Object vh, Class<?> viewArrayClass) {
+        if (vh == null) {
+            return;
+        }
+        put(vh, new Location(KIND_BYTE_BUFFER_VIEW, null, null, viewElementDescriptor(vh, viewArrayClass)));
+    }
+
+    private static String viewElementDescriptor(Object vh, Class<?> viewArrayClass) {
+        if (viewArrayClass != null && viewArrayClass.isArray()) {
+            Class<?> comp = viewArrayClass.getComponentType();
+            if (comp != null) {
+                return fieldDescriptor(comp);
+            }
+        }
+        Class<?> varType = RewindVarHandleSupport.varType(vh);
+        return varType != null ? fieldDescriptor(varType) : "";
+    }
+
     /** After {@code VarHandle.withInvokeExactBehavior()} / {@code withInvokeBehavior()}: same location. */
     public static void registerDerivedHandle(Object source, Object derived) {
         if (source == null || derived == null || source == derived) {
@@ -285,30 +325,104 @@ public final class RewindVarHandles {
      */
     static Resolved resolve(Object vh, Object c0, Object c1, String sourceFile, int line) {
         Location loc = lookup(vh);
+        int coordCount = RewindVarHandleSupport.coordinateCount(vh);
         if (loc != null) {
             switch (loc.kind) {
                 case KIND_STATIC_FIELD: {
+                    if ((coordCount >= 0 && coordCount != 0) || c0 != null || c1 != null) {
+                        reportDegraded(vh, "unsupported_coordinates", sourceFile, line);
+                        return new Resolved(null, null, "", false);
+                    }
                     Class<?> declaring = loc.declaringClassRef != null ? loc.declaringClassRef.get() : null;
                     Object target = declaring != null ? declaring : loc.staticTarget;
                     return new Resolved(target, loc.fieldId, loc.descriptor, loc.staleEligible());
                 }
-                case KIND_INSTANCE_FIELD:
+                case KIND_INSTANCE_FIELD: {
+                    if ((coordCount >= 0 && coordCount != 1) || c0 == null || c1 != null) {
+                        if (c0 == null && coordCount == 1 && c1 == null) {
+                            return new Resolved(null, null, "", false);
+                        }
+                        reportDegraded(vh, "unsupported_coordinates", sourceFile, line);
+                        return new Resolved(null, null, "", false);
+                    }
                     return new Resolved(c0, loc.fieldId, loc.descriptor, loc.staleEligible());
+                }
                 case KIND_ARRAY_ELEMENT: {
                     Integer index = arrayIndex(c1);
-                    if (c0 != null && index != null) {
-                        return new Resolved(c0, "[" + index + "]", "", true);
+                    if (c0 == null && (coordCount < 0 || coordCount == 2) && index != null) {
+                        return new Resolved(null, null, "", false);
                     }
-                    break;
+                    if ((coordCount >= 0 && coordCount != 2)
+                            || c0 == null || !c0.getClass().isArray() || index == null) {
+                        reportDegraded(vh, "unsupported_coordinates", sourceFile, line);
+                        return new Resolved(null, null, "", false);
+                    }
+                    return new Resolved(c0, "[" + index + "]", "", true);
+                }
+                case KIND_BYTE_ARRAY_VIEW: {
+                    Integer offset = arrayIndex(c1);
+                    if (c0 == null && (coordCount < 0 || coordCount == 2) && offset != null) {
+                        return new Resolved(null, null, "", false);
+                    }
+                    if ((coordCount >= 0 && coordCount != 2)
+                            || !(c0 instanceof byte[]) || offset == null || offset.intValue() < 0) {
+                        reportDegraded(vh, "unsupported_coordinates", sourceFile, line);
+                        return new Resolved(null, null, "", false);
+                    }
+                    return new Resolved(c0, "view#" + offset.intValue(), loc.descriptor, loc.staleEligible());
+                }
+                case KIND_BYTE_BUFFER_VIEW: {
+                    Integer offset = arrayIndex(c1);
+                    if (c0 == null && (coordCount < 0 || coordCount == 2) && offset != null) {
+                        return new Resolved(null, null, "", false);
+                    }
+                    if ((coordCount >= 0 && coordCount != 2)
+                            || !(c0 instanceof ByteBuffer) || offset == null || offset.intValue() < 0) {
+                        reportDegraded(vh, "unsupported_coordinates", sourceFile, line);
+                        return new Resolved(null, null, "", false);
+                    }
+                    return resolveByteBufferView((ByteBuffer) c0, offset.intValue(), loc);
                 }
                 default:
                     break;
             }
         }
+        // Unknown handle: only 0-coordinate handles or single-reference-coordinate handles can safely key HB
+        // edges without aliasing distinct offsets/indices; 2+ coordinates or primitive/null coordinate 0 must
+        // not manufacture cross-location HB edges.
+        if (coordCount == 0 && c0 == null && c1 == null) {
+            reportUnknown(vh, sourceFile, line);
+            return new Resolved(vh, "vh#" + RewindHooks.identityHashCode(vh), "", false);
+        }
+        if (coordCount == 1 && c0 != null && c1 == null
+                && !RewindVarHandleSupport.isFirstCoordinatePrimitive(vh)) {
+            reportUnknown(vh, sourceFile, line);
+            return new Resolved(c0, "vh#" + RewindHooks.identityHashCode(vh), "", false);
+        }
+        if (coordCount < 0 && c1 == null) {
+            reportUnknown(vh, sourceFile, line);
+            Object target = c0 != null ? c0 : vh;
+            return new Resolved(target, "vh#" + RewindHooks.identityHashCode(vh), "", false);
+        }
         reportUnknown(vh, sourceFile, line);
-        // Unknown location: happens-before edges keyed by handle identity (as before), no stale substitution.
-        Object target = c0 != null ? c0 : vh;
-        return new Resolved(target, "vh#" + RewindHooks.identityHashCode(vh), "", false);
+        return new Resolved(null, null, "", false);
+    }
+
+    private static Resolved resolveByteBufferView(ByteBuffer bb, int offset, Location loc) {
+        if (bb.hasArray()) {
+            try {
+                byte[] backing = bb.array();
+                if (backing != null) {
+                    long effectiveOffset = ((long) bb.arrayOffset()) + ((long) offset);
+                    if (effectiveOffset < 0L) {
+                        return new Resolved(null, null, "", false);
+                    }
+                    return new Resolved(backing, "view#" + effectiveOffset, loc.descriptor, loc.staleEligible());
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return new Resolved(bb, "view#" + offset, loc.descriptor, loc.staleEligible());
     }
 
     /** An int index coordinate as the access converts it ({@code asType} widening of byte/short/char). */
@@ -326,7 +440,23 @@ public final class RewindVarHandles {
     }
 
     private static void reportUnknown(Object vh, String sourceFile, int line) {
-        if (vh == null || !RewindHooks.STALE_READS_ACTIVE) {
+        recordCoverageGapOnce(vh, sourceFile,
+                "varhandle_unknown_location: handle not created by instrumented findVarHandle/"
+                        + "findStaticVarHandle/unreflectVarHandle/arrayElementVarHandle/"
+                        + "byteArrayViewVarHandle/byteBufferViewVarHandle (" + describe(vh)
+                        + ") at " + RewindHooks.fileLoc(sourceFile, line)
+                        + "; no stale-read substitution or cross-coordinate HB for it");
+    }
+
+    private static void reportDegraded(Object vh, String tag, String sourceFile, int line) {
+        recordCoverageGapOnce(vh, sourceFile,
+                "varhandle_" + tag + ": unsupported coordinates for handle (" + describe(vh)
+                        + ") at " + RewindHooks.fileLoc(sourceFile, line)
+                        + "; no stale-read substitution or cross-coordinate HB for it");
+    }
+
+    private static void recordCoverageGapOnce(Object vh, String sourceFile, String reason) {
+        if (vh == null || !tracking()) {
             return;
         }
         synchronized (LOCK) {
@@ -336,11 +466,7 @@ public final class RewindVarHandles {
             }
         }
         String where = sourceFile != null ? sourceFile : "unknown";
-        RewindInstrumentationCoverage.record(where, RewindInstrumentationCoverage.KIND_DEGRADED,
-                "varhandle_unknown_location: handle not created by instrumented findVarHandle/"
-                        + "findStaticVarHandle/unreflectVarHandle/arrayElementVarHandle (" + describe(vh)
-                        + ") at " + RewindHooks.fileLoc(sourceFile, line)
-                        + "; no stale-read substitution for it", null);
+        RewindInstrumentationCoverage.record(where, RewindInstrumentationCoverage.KIND_DEGRADED, reason, null);
     }
 
     private static String describe(Object vh) {
@@ -554,6 +680,14 @@ public final class RewindVarHandles {
                     return RewindScheduler.UNKNOWN_OLD_VALUE;
                 }
             }
+            case KIND_BYTE_ARRAY_VIEW:
+            case KIND_BYTE_BUFFER_VIEW: {
+                Integer offset = arrayIndex(c1);
+                if (c0 == null || offset == null || offset.intValue() < 0) {
+                    return RewindScheduler.UNKNOWN_OLD_VALUE;
+                }
+                return RewindVarHandleSupport.readPlain(vh, new Object[] {c0, offset});
+            }
             case KIND_INSTANCE_FIELD:
                 if (c0 == null) {
                     return RewindScheduler.UNKNOWN_OLD_VALUE;
@@ -764,7 +898,11 @@ public final class RewindVarHandles {
             if (VARHANDLE_OWNER.equals(owner)) {
                 // Only field / array-element handles: their failure modes are fully checked below. View and
                 // memory-segment handles add others (alignment, bounds of the backing buffer, liveness).
-                return lookup(receiver) != null
+                Location loc = lookup(receiver);
+                return loc != null
+                        && (loc.kind == KIND_INSTANCE_FIELD
+                                || loc.kind == KIND_STATIC_FIELD
+                                || loc.kind == KIND_ARRAY_ELEMENT)
                         && RewindVarHandleSupport.weakCasLegal(receiver, args, name, descriptor);
             }
             return atomicWeakCasLegal(receiver, args);
