@@ -663,6 +663,8 @@ struct RawCodeAttr {
     code: Vec<u8>,
     exception_table: Vec<RawExceptionHandler>,
     stack_map_table: Option<Vec<u8>>,
+    visible_type_annotations: Option<Vec<u8>>,
+    invisible_type_annotations: Option<Vec<u8>>,
 }
 
 struct RawExceptionHandler {
@@ -688,6 +690,7 @@ struct RawMethod {
     signature: Option<String>,
     hash_signature: Option<String>,
     exceptions: Vec<String>,
+    hash_exceptions: Vec<String>,
     raw_code: Option<RawCodeAttr>,
     parameters: Vec<CanonicalMethodParameter>,
     parameter_hash_names: Vec<Option<String>>,
@@ -880,6 +883,15 @@ fn parse_type_annotations_attr(
     cp: &ConstantPool,
     out: &mut Vec<String>,
 ) -> Result<()> {
+    parse_type_annotations_attr_with_bci(payload, cp, None, out)
+}
+
+fn parse_type_annotations_attr_with_bci(
+    payload: &[u8],
+    cp: &ConstantPool,
+    bci_to_idx: Option<&[Option<usize>]>,
+    out: &mut Vec<String>,
+) -> Result<()> {
     let mut cursor = ClassCursor::new(payload);
     let num_annotations = cursor.read_u16()? as usize;
     for _ in 0..num_annotations {
@@ -895,18 +907,43 @@ fn parse_type_annotations_attr(
                 let table_len = cursor.read_u16()? as usize;
                 let mut entries = Vec::with_capacity(table_len);
                 for _ in 0..table_len {
-                    entries.push(format!(
-                        "{}:{}:{}",
-                        cursor.read_u16()?,
-                        cursor.read_u16()?,
-                        cursor.read_u16()?
-                    ));
+                    let start_pc = cursor.read_u16()?;
+                    let length = cursor.read_u16()?;
+                    let index = cursor.read_u16()?;
+                    match bci_to_idx {
+                        Some(map) => {
+                            let start_tok = canonical_bci_token(map, start_pc as isize, false);
+                            let end_tok = canonical_bci_token(
+                                map,
+                                start_pc as isize + length as isize,
+                                true,
+                            );
+                            entries.push(format!("{start_tok}..{end_tok}:{index}"));
+                        }
+                        None => entries.push(format!("{start_pc}:{length}:{index}")),
+                    }
                 }
                 format!("localvar([{}])", entries.join(","))
             }
             0x42 => format!("catch({})", cursor.read_u16()?),
-            0x43..=0x46 => format!("offset({})", cursor.read_u16()?),
-            0x47..=0x4b => format!("typearg({},{})", cursor.read_u16()?, cursor.read_u8()?),
+            0x43..=0x46 => {
+                let offset = cursor.read_u16()?;
+                match bci_to_idx {
+                    Some(map) => format!("offset({})", canonical_bci_token(map, offset as isize, false)),
+                    None => format!("offset({offset})"),
+                }
+            }
+            0x47..=0x4b => {
+                let offset = cursor.read_u16()?;
+                let type_arg = cursor.read_u8()?;
+                match bci_to_idx {
+                    Some(map) => format!(
+                        "typearg({},{type_arg})",
+                        canonical_bci_token(map, offset as isize, false)
+                    ),
+                    None => format!("typearg({offset},{type_arg})"),
+                }
+            }
             other => bail!("invalid JVMS type_annotation target_type 0x{other:02x}"),
         };
         let path_length = cursor.read_u8()? as usize;
@@ -920,6 +957,12 @@ fn parse_type_annotations_attr(
             "0x{target_type:02x}:{target_info}:[{}]:{ann}",
             path_parts.join(",")
         ));
+    }
+    if cursor.remaining() != 0 {
+        bail!(
+            "trailing {} byte(s) in TypeAnnotations attribute",
+            cursor.remaining()
+        );
     }
     Ok(())
 }
@@ -1030,18 +1073,36 @@ fn parse_raw_code_attr(payload: &[u8], cp: &ConstantPool) -> Result<RawCodeAttr>
         });
     }
     // Debug/line sub-attributes (LineNumberTable, LocalVariableTable, LocalVariableTypeTable)
-    // remain ignored, while StackMapTable is captured and symbolically canonicalized.
+    // remain ignored, while StackMapTable and code-level type annotations are captured and
+    // symbolically canonicalized.
     let attr_count = cursor.read_u16()? as usize;
     let mut stack_map_table: Option<Vec<u8>> = None;
+    let mut visible_type_annotations: Option<Vec<u8>> = None;
+    let mut invisible_type_annotations: Option<Vec<u8>> = None;
     for _ in 0..attr_count {
         let name_idx = cursor.read_u16()?;
         let len = cursor.read_u32()? as usize;
         let sub_payload = cursor.read_bytes(len)?;
-        if cp.resolve_utf8(name_idx)? == "StackMapTable" {
-            if stack_map_table.is_some() {
-                bail!("duplicate StackMapTable sub-attribute in Code attribute");
+        match cp.resolve_utf8(name_idx)? {
+            "StackMapTable" => {
+                if stack_map_table.is_some() {
+                    bail!("duplicate StackMapTable sub-attribute in Code attribute");
+                }
+                stack_map_table = Some(sub_payload.to_vec());
             }
-            stack_map_table = Some(sub_payload.to_vec());
+            "RuntimeVisibleTypeAnnotations" => {
+                if visible_type_annotations.is_some() {
+                    bail!("duplicate RuntimeVisibleTypeAnnotations sub-attribute in Code attribute");
+                }
+                visible_type_annotations = Some(sub_payload.to_vec());
+            }
+            "RuntimeInvisibleTypeAnnotations" => {
+                if invisible_type_annotations.is_some() {
+                    bail!("duplicate RuntimeInvisibleTypeAnnotations sub-attribute in Code attribute");
+                }
+                invisible_type_annotations = Some(sub_payload.to_vec());
+            }
+            _ => {}
         }
     }
     Ok(RawCodeAttr {
@@ -1050,7 +1111,41 @@ fn parse_raw_code_attr(payload: &[u8], cp: &ConstantPool) -> Result<RawCodeAttr>
         code,
         exception_table,
         stack_map_table,
+        visible_type_annotations,
+        invisible_type_annotations,
     })
+}
+
+fn canonical_bci_index(
+    bci_to_idx: &[Option<usize>],
+    bci: isize,
+    allow_end: bool,
+) -> Option<usize> {
+    if bci < 0 {
+        return None;
+    }
+    let u = bci as usize;
+    let limit = if allow_end {
+        bci_to_idx.len()
+    } else {
+        bci_to_idx.len().saturating_sub(1)
+    };
+    if u < limit {
+        bci_to_idx[u]
+    } else {
+        None
+    }
+}
+
+fn canonical_bci_token(
+    bci_to_idx: &[Option<usize>],
+    bci: isize,
+    allow_end: bool,
+) -> String {
+    match canonical_bci_index(bci_to_idx, bci, allow_end) {
+        Some(insn_idx) => format!("insn:{insn_idx}"),
+        None => format!("bci:{bci}"),
+    }
 }
 
 fn feed_canonical_bci(
@@ -1059,22 +1154,7 @@ fn feed_canonical_bci(
     bci: isize,
     allow_end: bool,
 ) {
-    let valid_insn = if bci >= 0 {
-        let u = bci as usize;
-        let limit = if allow_end {
-            bci_to_idx.len()
-        } else {
-            bci_to_idx.len().saturating_sub(1)
-        };
-        if u < limit {
-            bci_to_idx[u]
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    match valid_insn {
+    match canonical_bci_index(bci_to_idx, bci, allow_end) {
         Some(insn_idx) => {
             hasher.update([1u8]);
             hasher.update((insn_idx as u32).to_be_bytes());
@@ -1552,6 +1632,20 @@ fn canonicalize_code(
             feed_canonical_stack_map_table(&mut hasher, smt_bytes, cp, &bci_to_idx)?;
         }
     }
+
+    let mut code_rvta = Vec::new();
+    if let Some(payload) = &raw.visible_type_annotations {
+        parse_type_annotations_attr_with_bci(payload, cp, Some(&bci_to_idx), &mut code_rvta)?;
+        code_rvta.sort();
+    }
+    feed_str_slice(&mut hasher, &code_rvta);
+
+    let mut code_rita = Vec::new();
+    if let Some(payload) = &raw.invisible_type_annotations {
+        parse_type_annotations_attr_with_bci(payload, cp, Some(&bci_to_idx), &mut code_rita)?;
+        code_rita.sort();
+    }
+    feed_str_slice(&mut hasher, &code_rita);
 
     Ok(format_sha256(hasher))
 }
@@ -2082,6 +2176,7 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
         let mut signature: Option<String> = None;
         let mut hash_signature: Option<String> = None;
         let mut exceptions = Vec::new();
+        let mut hash_exceptions = Vec::new();
         let mut raw_code: Option<RawCodeAttr> = None;
         let mut parameters: Option<(Vec<CanonicalMethodParameter>, Vec<Option<String>>)> = None;
         let mut visible_annotations = Vec::new();
@@ -2110,8 +2205,10 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
                     for _ in 0..n {
                         let ex_idx = ac.read_u16()?;
                         exceptions.push(cp.resolve_class_name(ex_idx)?);
+                        hash_exceptions.push(cp.resolve_class_hash_token(ex_idx)?);
                     }
-                    exceptions.sort();
+                    // Preserve declaration order: Exceptions order is reflection-observable and
+                    // bound by type_annotation throws_target (0x17) indices.
                 }
                 "Code" => {
                     raw_code = Some(parse_raw_code_attr(payload, &cp)?);
@@ -2162,6 +2259,7 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
             signature,
             hash_signature,
             exceptions,
+            hash_exceptions,
             raw_code,
             parameters,
             parameter_hash_names,
@@ -2312,7 +2410,7 @@ pub fn fingerprint_class_bytes(bytes: &[u8]) -> Result<ClassAbiFingerprint> {
         feed_str(&mut abi_hasher, &m.hash_descriptor);
         abi_hasher.update(m.access_flags.to_be_bytes());
         feed_opt_str(&mut abi_hasher, m.hash_signature.as_deref());
-        feed_str_slice(&mut abi_hasher, &m.exceptions);
+        feed_str_slice(&mut abi_hasher, &m.hash_exceptions);
         abi_hasher.update((m.parameters.len() as u32).to_be_bytes());
         for (param, hash_name) in m.parameters.iter().zip(&m.parameter_hash_names) {
             feed_opt_str(&mut abi_hasher, hash_name.as_deref());
@@ -5997,5 +6095,373 @@ mod tests {
         let diff = compare_class_fingerprints("module-info.class", "java", &swapped_with, &base)
             .expect("expected AbiMismatch when provides with_classes order differs");
         assert_eq!(diff.kind, IcDiscrepancyKind::AbiMismatch);
+    }
+
+    #[test]
+    fn k_stat_04_exceptions_preserve_declaration_order_and_throws_target_binding() {
+        let build_throws_class =
+            |reorder_cp: bool, exceptions: &[&str], throws_idx: u16, invisible: bool| -> Vec<u8> {
+                let mut b = TestClassBuilder::new();
+                if reorder_cp {
+                    let _ = b.add_utf8("com/acme/ThrowsPadding");
+                }
+                let u_this = b.add_utf8("com/acme/Thrower");
+                let u_sup = b.add_utf8("java/lang/Object");
+                let u_ex_attr = b.add_utf8("Exceptions");
+                let u_tann_attr = b.add_utf8(if invisible {
+                    "RuntimeInvisibleTypeAnnotations"
+                } else {
+                    "RuntimeVisibleTypeAnnotations"
+                });
+                let u_mn = b.add_utf8("check");
+                let u_md = b.add_utf8("()V");
+                let u_ann = b.add_utf8("Lcom/acme/Checked;");
+                b.this_class_idx = b.add_class(u_this);
+                b.super_class_idx = b.add_class(u_sup);
+
+                let mut ex_payload = Vec::new();
+                ex_payload.extend_from_slice(&(exceptions.len() as u16).to_be_bytes());
+                for ex in exceptions {
+                    let u_ex = b.add_utf8(ex);
+                    let c_ex = b.add_class(u_ex);
+                    ex_payload.extend_from_slice(&c_ex.to_be_bytes());
+                }
+
+                let mut ta_payload = Vec::new();
+                ta_payload.extend_from_slice(&1u16.to_be_bytes()); // num_annotations = 1
+                ta_payload.push(0x17); // target_type = throws_target
+                ta_payload.extend_from_slice(&throws_idx.to_be_bytes());
+                ta_payload.push(0); // type_path.path_length = 0
+                ta_payload.extend_from_slice(&u_ann.to_be_bytes());
+                ta_payload.extend_from_slice(&0u16.to_be_bytes()); // 0 element_value_pairs
+
+                b.methods.push(TestMethod {
+                    access_flags: 0x0001,
+                    name_idx: u_mn,
+                    desc_idx: u_md,
+                    attrs: vec![(u_ex_attr, ex_payload), (u_tann_attr, ta_payload)],
+                });
+                b.build()
+            };
+
+        let base = fingerprint_class_bytes(&build_throws_class(
+            false,
+            &["java/io/IOException", "java/sql/SQLException"],
+            0,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(
+            base.methods[0].exceptions,
+            vec![
+                "java/io/IOException".to_string(),
+                "java/sql/SQLException".to_string(),
+            ]
+        );
+
+        let reordered_cp = fingerprint_class_bytes(&build_throws_class(
+            true,
+            &["java/io/IOException", "java/sql/SQLException"],
+            0,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(base.abi_sha256, reordered_cp.abi_sha256);
+        assert!(compare_class_fingerprints("Thrower.class", "java", &reordered_cp, &base).is_none());
+
+        // `throws @Checked IOException, SQLException` vs `throws @Checked SQLException, IOException`
+        let swapped = fingerprint_class_bytes(&build_throws_class(
+            false,
+            &["java/sql/SQLException", "java/io/IOException"],
+            0,
+            false,
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, swapped.abi_sha256);
+        let diff_swapped =
+            compare_class_fingerprints("Thrower.class", "java", &swapped, &base).unwrap();
+        assert_eq!(diff_swapped.kind, IcDiscrepancyKind::AbiMismatch);
+
+        // `throws @Checked SQLException, IOException` vs `throws SQLException, @Checked IOException`
+        let shifted_idx = fingerprint_class_bytes(&build_throws_class(
+            false,
+            &["java/sql/SQLException", "java/io/IOException"],
+            1,
+            false,
+        ))
+        .unwrap();
+        assert_ne!(swapped.abi_sha256, shifted_idx.abi_sha256);
+        let diff_shifted =
+            compare_class_fingerprints("Thrower.class", "java", &shifted_idx, &swapped).unwrap();
+        assert_eq!(diff_shifted.kind, IcDiscrepancyKind::AbiMismatch);
+
+        // Visible vs invisible throws type annotation also diverges.
+        let invisible = fingerprint_class_bytes(&build_throws_class(
+            false,
+            &["java/io/IOException", "java/sql/SQLException"],
+            0,
+            true,
+        ))
+        .unwrap();
+        assert_ne!(base.abi_sha256, invisible.abi_sha256);
+    }
+
+    #[test]
+    fn k_stat_05_code_type_annotations_canonicalize_cp_and_bci_offsets() {
+        #[derive(Clone, Copy)]
+        enum CodeTannMut {
+            None,
+            ChangeRvtaValue,
+            ChangeRitaValue,
+            MoveVisibleToInvisible,
+            ShiftLocalVarLength,
+            ShiftLocalVarSlot,
+            ShiftOffsetTarget,
+            ShiftTypeArgIndex,
+            DropCodeTypeAnns,
+        }
+
+        let build_code_tann_class =
+            |pad_over_255: bool, reverse_rvta_order: bool, mut_kind: CodeTannMut| -> Vec<u8> {
+                let mut b = TestClassBuilder::new();
+                let u_this = b.add_utf8("com/acme/CodeTann");
+                let u_sup = b.add_utf8("java/lang/Object");
+                let u_code = b.add_utf8("Code");
+                let u_rvta = b.add_utf8("RuntimeVisibleTypeAnnotations");
+                let u_rita = b.add_utf8("RuntimeInvisibleTypeAnnotations");
+                let u_mn = b.add_utf8("run");
+                let u_md = b.add_utf8("()V");
+
+                let u_box = b.add_utf8("com/acme/Box");
+                let cls_box = b.add_class(u_box);
+                let u_ex = b.add_utf8("java/lang/RuntimeException");
+                let cls_ex = b.add_class(u_ex);
+
+                let u_nn = b.add_utf8("Lcom/acme/NonNull;");
+                let u_tag = b.add_utf8("Lcom/acme/TypeTag;");
+                let u_cls_only = b.add_utf8("Lcom/acme/ClassOnly;");
+                let u_key = b.add_utf8("value");
+
+                if pad_over_255 {
+                    for i in 0..270 {
+                        let _ = b.add_utf8(&format!("com/acme/CodeTannPad{i}"));
+                    }
+                }
+
+                let u_lit = b.add_utf8("hello-tann");
+                let s_lit = b.add_string(u_lit);
+
+                let rvta_val = match mut_kind {
+                    CodeTannMut::ChangeRvtaValue => "lv2",
+                    _ => "lv",
+                };
+                let rita_val = match mut_kind {
+                    CodeTannMut::ChangeRitaValue => "inv2",
+                    _ => "inv",
+                };
+                let u_lv = b.add_utf8(rvta_val);
+                let u_new = b.add_utf8("new");
+                let u_cast = b.add_utf8("cast");
+                let u_inv = b.add_utf8(rita_val);
+
+                b.this_class_idx = b.add_class(u_this);
+                b.super_class_idx = b.add_class(u_sup);
+
+                let mut code = Vec::new();
+                // Early ldc / ldc_w shifts all subsequent BCIs by +1 byte!
+                if s_lit <= 255 {
+                    code.push(0x12);
+                    code.push(s_lit as u8);
+                } else {
+                    code.push(0x13);
+                    code.extend_from_slice(&s_lit.to_be_bytes());
+                }
+                code.push(0x57); // pop
+
+                let pc_new = code.len();
+                code.push(0xbb); // new com/acme/Box
+                code.extend_from_slice(&cls_box.to_be_bytes());
+                code.push(0x4c); // astore_1
+
+                let pc_scope_start = code.len();
+                code.push(0x2b); // aload_1
+                // Another ldc / ldc_w INSIDE the localvar scope changes `length` too!
+                if s_lit <= 255 {
+                    code.push(0x12);
+                    code.push(s_lit as u8);
+                } else {
+                    code.push(0x13);
+                    code.extend_from_slice(&s_lit.to_be_bytes());
+                }
+                code.push(0x57); // pop
+                let pc_checkcast = code.len();
+                code.push(0xc0); // checkcast com/acme/Box
+                code.extend_from_slice(&cls_box.to_be_bytes());
+                code.push(0x57); // pop
+                let pc_scope_end = code.len();
+                code.push(0xb1); // return
+
+                let pc_handler = code.len();
+                code.push(0x57); // pop
+                code.push(0xb1); // return
+
+                let push_str_ann = |buf: &mut Vec<u8>, ann_idx: u16, val_idx: u16| {
+                    buf.extend_from_slice(&ann_idx.to_be_bytes());
+                    buf.extend_from_slice(&1u16.to_be_bytes());
+                    buf.extend_from_slice(&u_key.to_be_bytes());
+                    buf.push(b's');
+                    buf.extend_from_slice(&val_idx.to_be_bytes());
+                };
+
+                let scope_len = match mut_kind {
+                    CodeTannMut::ShiftLocalVarLength => (pc_scope_end - pc_scope_start - 1) as u16,
+                    _ => (pc_scope_end - pc_scope_start) as u16,
+                };
+                let lv_slot: u16 = match mut_kind {
+                    CodeTannMut::ShiftLocalVarSlot => 2,
+                    _ => 1,
+                };
+                let new_off = match mut_kind {
+                    CodeTannMut::ShiftOffsetTarget => pc_scope_start as u16,
+                    _ => pc_new as u16,
+                };
+                let cast_type_arg: u8 = match mut_kind {
+                    CodeTannMut::ShiftTypeArgIndex => 1,
+                    _ => 0,
+                };
+
+                let mut entry_lv = Vec::new();
+                entry_lv.push(0x40); // localvar_target
+                entry_lv.extend_from_slice(&1u16.to_be_bytes());
+                entry_lv.extend_from_slice(&(pc_scope_start as u16).to_be_bytes());
+                entry_lv.extend_from_slice(&scope_len.to_be_bytes());
+                entry_lv.extend_from_slice(&lv_slot.to_be_bytes());
+                entry_lv.push(0); // path_length = 0
+                push_str_ann(&mut entry_lv, u_nn, u_lv);
+
+                let mut entry_new = Vec::new();
+                entry_new.push(0x44); // offset_target (new)
+                entry_new.extend_from_slice(&new_off.to_be_bytes());
+                entry_new.push(0); // path_length = 0
+                push_str_ann(&mut entry_new, u_tag, u_new);
+
+                let mut entry_cast = Vec::new();
+                entry_cast.push(0x47); // type_argument_target (cast)
+                entry_cast.extend_from_slice(&(pc_checkcast as u16).to_be_bytes());
+                entry_cast.push(cast_type_arg);
+                entry_cast.push(1); // path_length = 1
+                entry_cast.push(3); // TYPE_ARGUMENT
+                entry_cast.push(0);
+                push_str_ann(&mut entry_cast, u_tag, u_cast);
+
+                let mut rvta_payload = Vec::new();
+                let rvta_entries = if reverse_rvta_order {
+                    vec![&entry_cast, &entry_new, &entry_lv]
+                } else {
+                    vec![&entry_lv, &entry_new, &entry_cast]
+                };
+
+                let mut entry_catch = Vec::new();
+                entry_catch.push(0x42); // catch_target
+                entry_catch.extend_from_slice(&0u16.to_be_bytes());
+                entry_catch.push(0);
+                push_str_ann(&mut entry_catch, u_cls_only, u_inv);
+
+                let mut rita_payload = Vec::new();
+                match mut_kind {
+                    CodeTannMut::MoveVisibleToInvisible => {
+                        rvta_payload.extend_from_slice(&2u16.to_be_bytes());
+                        rvta_payload.extend_from_slice(&entry_new);
+                        rvta_payload.extend_from_slice(&entry_cast);
+                        rita_payload.extend_from_slice(&2u16.to_be_bytes());
+                        rita_payload.extend_from_slice(&entry_catch);
+                        rita_payload.extend_from_slice(&entry_lv);
+                    }
+                    _ => {
+                        rvta_payload.extend_from_slice(&(rvta_entries.len() as u16).to_be_bytes());
+                        for e in rvta_entries {
+                            rvta_payload.extend_from_slice(e);
+                        }
+                        rita_payload.extend_from_slice(&1u16.to_be_bytes());
+                        rita_payload.extend_from_slice(&entry_catch);
+                    }
+                }
+
+                let mut code_payload = Vec::new();
+                code_payload.extend_from_slice(&3u16.to_be_bytes());
+                code_payload.extend_from_slice(&3u16.to_be_bytes());
+                code_payload.extend_from_slice(&(code.len() as u32).to_be_bytes());
+                code_payload.extend_from_slice(&code);
+                code_payload.extend_from_slice(&1u16.to_be_bytes()); // 1 exception handler
+                code_payload.extend_from_slice(&(pc_scope_start as u16).to_be_bytes());
+                code_payload.extend_from_slice(&(pc_scope_end as u16).to_be_bytes());
+                code_payload.extend_from_slice(&(pc_handler as u16).to_be_bytes());
+                code_payload.extend_from_slice(&cls_ex.to_be_bytes());
+
+                if matches!(mut_kind, CodeTannMut::DropCodeTypeAnns) {
+                    code_payload.extend_from_slice(&0u16.to_be_bytes());
+                } else {
+                    code_payload.extend_from_slice(&2u16.to_be_bytes());
+                    code_payload.extend_from_slice(&u_rvta.to_be_bytes());
+                    code_payload.extend_from_slice(&(rvta_payload.len() as u32).to_be_bytes());
+                    code_payload.extend_from_slice(&rvta_payload);
+                    code_payload.extend_from_slice(&u_rita.to_be_bytes());
+                    code_payload.extend_from_slice(&(rita_payload.len() as u32).to_be_bytes());
+                    code_payload.extend_from_slice(&rita_payload);
+                }
+
+                b.methods.push(TestMethod {
+                    access_flags: 0x0009,
+                    name_idx: u_mn,
+                    desc_idx: u_md,
+                    attrs: vec![(u_code, code_payload)],
+                });
+                b.build()
+            };
+
+        let base = fingerprint_class_bytes(&build_code_tann_class(
+            false,
+            false,
+            CodeTannMut::None,
+        ))
+        .unwrap();
+        let widened_reordered = fingerprint_class_bytes(&build_code_tann_class(
+            true,
+            true,
+            CodeTannMut::None,
+        ))
+        .unwrap();
+        assert_ne!(base.raw_sha256, widened_reordered.raw_sha256);
+        assert_eq!(base.abi_sha256, widened_reordered.abi_sha256);
+        assert_eq!(base.bytecode_sha256, widened_reordered.bytecode_sha256);
+        assert_eq!(
+            base.methods[0].canonical_code_sha256,
+            widened_reordered.methods[0].canonical_code_sha256
+        );
+        assert!(
+            compare_class_fingerprints("CodeTann.class", "java", &widened_reordered, &base)
+                .is_none()
+        );
+
+        for (label, mut_kind) in [
+            ("change RVTA value", CodeTannMut::ChangeRvtaValue),
+            ("change RITA value", CodeTannMut::ChangeRitaValue),
+            ("move visible to invisible", CodeTannMut::MoveVisibleToInvisible),
+            ("shift localvar length", CodeTannMut::ShiftLocalVarLength),
+            ("shift localvar slot", CodeTannMut::ShiftLocalVarSlot),
+            ("shift offset target", CodeTannMut::ShiftOffsetTarget),
+            ("shift type_arg index", CodeTannMut::ShiftTypeArgIndex),
+            ("drop code type annotations", CodeTannMut::DropCodeTypeAnns),
+        ] {
+            let mutated =
+                fingerprint_class_bytes(&build_code_tann_class(false, false, mut_kind)).unwrap();
+            assert_ne!(
+                base.bytecode_sha256, mutated.bytecode_sha256,
+                "expected bytecode_sha256 change for {label}"
+            );
+            let diff = compare_class_fingerprints("CodeTann.class", "java", &mutated, &base)
+                .unwrap_or_else(|| panic!("expected InlineOrBytecodeDrift for {label}"));
+            assert_eq!(diff.kind, IcDiscrepancyKind::InlineOrBytecodeDrift);
+        }
     }
 }

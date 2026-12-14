@@ -420,7 +420,18 @@ pub fn infer_check_runtime(
 }
 
 pub fn handle_check_unified(args: &UnifiedCheckArgs) -> Result<i32> {
+    let expected_sig =
+        load_expected_signature(&args.expected_signature, args.signature_file.as_deref())?;
+    let has_signature_filter = expected_sig.is_some()
+        || !args.expected_signature.is_empty()
+        || args.signature_file.is_some();
+
     if let Some(ref run_id) = args.confirm {
+        if has_signature_filter {
+            bail!(
+                "--expected-signature / --signature-file is not supported with --confirm; use `rewind check` or `rewind check --sleep-sweep` instead"
+            );
+        }
         return crate::search_cmds::handle_confirm(&crate::search_cmds::ConfirmParams {
             run_id,
             attempts: args.attempts.unwrap_or(12),
@@ -447,6 +458,11 @@ pub fn handle_check_unified(args: &UnifiedCheckArgs) -> Result<i32> {
         });
     }
     if args.sweep_queue_delay {
+        if has_signature_filter {
+            bail!(
+                "--expected-signature / --signature-file is not supported with --sweep-queue-delay; use `rewind check` or `rewind check --sleep-sweep` instead"
+            );
+        }
         return crate::search_cmds::handle_queue_delay_sweep(
             &crate::search_cmds::QueueDelaySweepParams {
                 queue_delay_min_ms: args.queue_delay_min_ms.unwrap_or(0),
@@ -460,6 +476,11 @@ pub fn handle_check_unified(args: &UnifiedCheckArgs) -> Result<i32> {
         );
     }
     if args.sweep_env {
+        if has_signature_filter {
+            bail!(
+                "--expected-signature / --signature-file is not supported with --sweep-env; use `rewind check` or `rewind check --sleep-sweep` instead"
+            );
+        }
         return crate::search_cmds::handle_sweep_env(&crate::search_cmds::SweepEnvParams {
             manifest: args.manifest.as_deref(),
             all_factors: args.all_factors,
@@ -470,8 +491,6 @@ pub fn handle_check_unified(args: &UnifiedCheckArgs) -> Result<i32> {
         });
     }
 
-    let expected_sig =
-        load_expected_signature(&args.expected_signature, args.signature_file.as_deref())?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let runtime = infer_check_runtime(
         args.runtime,
@@ -5355,5 +5374,104 @@ mod tests {
             finish_fork(&make_outcome(RunStatus::Fail, Some(true)), None, true).unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn unified_check_validates_signature_args_before_mode_dispatch() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: UnifiedCheckArgs,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sig_file = dir.path().join("sig.txt");
+        std::fs::write(&sig_file, "TimeoutException\n").unwrap();
+        let missing_sig = dir.path().join("does_not_exist.txt");
+
+        // Reject unsupported combinations (`--confirm`, `--sweep-queue-delay`, `--sweep-env`)
+        // with `--expected-signature` / `--signature-file`.
+        for argv in [
+            vec![
+                "check",
+                "--confirm",
+                "run1234",
+                "--expected-signature",
+                "TimeoutException",
+            ],
+            vec![
+                "check",
+                "--confirm",
+                "run1234",
+                "--signature-file",
+                sig_file.to_str().unwrap(),
+            ],
+            vec![
+                "check",
+                "--sweep-queue-delay",
+                "--expected-signature",
+                "TimeoutException",
+                "--",
+                "com.example.AppTest#race",
+            ],
+            vec![
+                "check",
+                "--sweep-env",
+                "--signature-file",
+                sig_file.to_str().unwrap(),
+                "--",
+                "tests/test_app.py::test_fn",
+            ],
+        ] {
+            let parsed = TestCli::try_parse_from(&argv).unwrap();
+            let err = handle_check_unified(&parsed.args).unwrap_err().to_string();
+            assert!(
+                err.contains("--expected-signature") && err.contains("--signature-file"),
+                "expected explicit signature rejection for {argv:?}: {err}"
+            );
+        }
+
+        // Validate missing `--signature-file` before dispatching confirm / sleep-sweep / sweeps.
+        for argv in [
+            vec![
+                "check",
+                "--confirm",
+                "run1234",
+                "--signature-file",
+                missing_sig.to_str().unwrap(),
+            ],
+            vec![
+                "check",
+                "--sleep-sweep",
+                "--signature-file",
+                missing_sig.to_str().unwrap(),
+                "--",
+                "tests/test_app.py::test_fn",
+            ],
+            vec![
+                "check",
+                "--sweep-queue-delay",
+                "--signature-file",
+                missing_sig.to_str().unwrap(),
+                "--",
+                "com.example.AppTest#race",
+            ],
+            vec![
+                "check",
+                "--sweep-env",
+                "--signature-file",
+                missing_sig.to_str().unwrap(),
+                "--",
+                "tests/test_app.py::test_fn",
+            ],
+        ] {
+            let parsed = TestCli::try_parse_from(&argv).unwrap();
+            assert!(
+                handle_check_unified(&parsed.args).is_err(),
+                "expected missing signature file error for {argv:?}"
+            );
+        }
     }
 }

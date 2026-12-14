@@ -4,15 +4,15 @@ set -euo pipefail
 abs_path() {
   local p="$1"
   if [[ -d "$p" ]]; then
-    (cd "$p" && pwd -P)
+    (cd -- "$p" && pwd -P)
   else
     local d b
-    d="$(dirname "$p")"
-    b="$(basename "$p")"
+    d="$(dirname -- "$p")"
+    b="$(basename -- "$p")"
     if [[ "$b" == "." || "$b" == "/" ]]; then
-      (cd "$p" && pwd -P)
+      (cd -- "$p" && pwd -P)
     else
-      printf '%s/%s\n' "$(cd "$d" && pwd -P)" "$b"
+      printf '%s/%s\n' "$(cd -- "$d" && pwd -P)" "$b"
     fi
   fi
 }
@@ -200,7 +200,9 @@ unescape_manifest_field() {
 materialize_manifest_runfiles() {
   local manifest="$1"
   local py_helper="${2:-}"
-  MANIFEST_RUNFILES_ROOT="$(mktemp -d "${TEST_TMPDIR:-${TMPDIR:-/tmp}}/rewind-runfiles.XXXXXX")"
+  local raw_runfiles_root
+  raw_runfiles_root="$(mktemp -d "${TEST_TMPDIR:-${TMPDIR:-/tmp}}/rewind-runfiles.XXXXXX")"
+  MANIFEST_RUNFILES_ROOT="$(abs_path "$raw_runfiles_root")"
 
   if [[ -n "$py_helper" ]]; then
     local py_ok
@@ -404,16 +406,35 @@ fi
 
 target=%%TARGET%%
 pkg_prefix=%%PACKAGE_NAME%%
+target_workspace_qualified=%%TARGET_WORKSPACE_QUALIFIED%%
+target_pre_resolved=%%TARGET_PRE_RESOLVED%%
 test_filter="${TESTBRIDGE_TEST_ONLY:-${TEST_BRIDGE_TEST_ONLY:-}}"
 if [[ -n "$test_filter" && "$test_filter" == *"::"* ]]; then
   target="$test_filter"
+  target_workspace_qualified="false"
+  target_pre_resolved="false"
+fi
+if [[ "$target" == //* ]]; then
+  target="${target#//}"
+  target="${target#:}"
+  target_workspace_qualified="true"
+elif [[ "$target" == /* ]]; then
+  target_workspace_qualified="true"
 fi
 target_file="${target%%::*}"
-if [[ -n "$pkg_prefix" && ! -e "$target_file" && -e "$pkg_prefix/$target_file" ]]; then
-  if [[ "$target" == *"::"* ]]; then
-    target="$pkg_prefix/${target}"
+if [[ "$target" == *"::"* ]]; then
+  target_suffix="::${target#*::}"
+else
+  target_suffix=""
+fi
+if [[ "$target_workspace_qualified" != "true" ]]; then
+  while [[ "$target_file" == ./* ]]; do
+    target_file="${target_file#./}"
+  done
+  if [[ "$target_pre_resolved" != "true" && -n "$pkg_prefix" && -e "$pkg_prefix/$target_file" ]]; then
+    target="$pkg_prefix/$target_file$target_suffix"
   else
-    target="$pkg_prefix/$target_file"
+    target="$target_file$target_suffix"
   fi
 fi
 

@@ -14,7 +14,7 @@ use super::zip_scan::{scan_classpath, ClasspathScanResult};
 /// Magic header for `.rewind/class-summary-v1.bin`.
 pub const SUMMARY_MAGIC: &[u8; 8] = b"RWCSUM01";
 /// Binary format version for `.rewind/class-summary-v1.bin`.
-pub const SUMMARY_VERSION: u32 = 3;
+pub const SUMMARY_VERSION: u32 = 4;
 
 pub const FLAG_READS_SHARED: u16 = 0x0001;
 pub const FLAG_WRITES_SHARED: u16 = 0x0002;
@@ -1484,7 +1484,7 @@ struct ExternalCallClassification {
     must_sync: bool,
 }
 
-fn atomic_sync_class(name: &str) -> (bool, bool) {
+fn atomic_sync_class(name: &str, _desc: &str) -> (bool, bool) {
     // Plain access modes and Object/init utilities provide NO cross-thread synchronization.
     if matches!(
         name,
@@ -1512,9 +1512,6 @@ fn atomic_sync_class(name: &str) -> (bool, bool) {
             | "compareAndExchange"
             | "compareAndExchangeAcquire"
             | "compareAndExchangeRelease"
-            | "weakCompareAndSetAcquire"
-            | "weakCompareAndSetRelease"
-            | "weakCompareAndSetVolatile"
             | "getAndSet"
             | "getAndIncrement"
             | "incrementAndGet"
@@ -1555,12 +1552,12 @@ fn atomic_sync_class(name: &str) -> (bool, bool) {
     ) {
         return (true, true);
     }
-    // Weak/opaque accesses (`getOpaque`, `setOpaque`, `lazySet`, `weakCompareAndSet`, unknown):
+    // Weak/opaque accesses (`getOpaque`, `setOpaque`, `lazySet`, `weakCompareAndSet*`, unknown):
     // record possible sync (`FLAG_HAS_SYNC`) without establishing mandatory sync (`must_sync = false`).
     (true, false)
 }
 
-fn varhandle_sync_class(name: &str) -> (bool, bool) {
+fn varhandle_sync_class(name: &str, _desc: &str) -> (bool, bool) {
     if matches!(
         name,
         "get"
@@ -1579,25 +1576,358 @@ fn varhandle_sync_class(name: &str) -> (bool, bool) {
     ) {
         return (false, false);
     }
-    if matches!(name, "getOpaque" | "setOpaque") {
+    if matches!(
+        name,
+        "getOpaque"
+            | "setOpaque"
+            | "weakCompareAndSet"
+            | "weakCompareAndSetAcquire"
+            | "weakCompareAndSetRelease"
+            | "weakCompareAndSetVolatile"
+    ) {
         return (true, false);
     }
     if name.starts_with("set")
         || name.starts_with("compareAnd")
-        || matches!(
-            name,
-            "weakCompareAndSet"
-                | "weakCompareAndSetAcquire"
-                | "weakCompareAndSetRelease"
-                | "weakCompareAndSetVolatile"
-                | "getVolatile"
-                | "getAcquire"
-        )
+        || matches!(name, "getVolatile" | "getAcquire")
         || name.starts_with("getAnd")
         || name.ends_with("Fence")
     {
         return (true, true);
     }
+    (false, false)
+}
+
+fn is_object_util_method(name: &str, desc: &str) -> bool {
+    matches!(
+        (name, desc),
+        ("<init>", _)
+            | ("toString", "()Ljava/lang/String;")
+            | ("hashCode", "()I")
+            | ("equals", "(Ljava/lang/Object;)Z")
+            | ("getClass", "()Ljava/lang/Class;")
+    )
+}
+
+fn is_rw_lock_owner(hierarchy: &ClassHierarchy, owner: &str) -> bool {
+    matches!(
+        owner,
+        "java/util/concurrent/locks/ReadWriteLock"
+            | "java/util/concurrent/locks/ReentrantReadWriteLock"
+    ) || hierarchy.is_subclass_of(owner, "java/util/concurrent/locks/ReadWriteLock")
+        || hierarchy.is_subclass_of(owner, "java/util/concurrent/locks/ReentrantReadWriteLock")
+}
+
+fn is_lock_interface_owner(hierarchy: &ClassHierarchy, owner: &str) -> bool {
+    matches!(
+        owner,
+        "java/util/concurrent/locks/Lock"
+            | "java/util/concurrent/locks/ReentrantLock"
+            | "java/util/concurrent/locks/ReentrantReadWriteLock$ReadLock"
+            | "java/util/concurrent/locks/ReentrantReadWriteLock$WriteLock"
+    ) || hierarchy.is_subclass_of(owner, "java/util/concurrent/locks/Lock")
+        || hierarchy.is_subclass_of(owner, "java/util/concurrent/locks/ReentrantLock")
+}
+
+fn is_stamped_lock_owner(hierarchy: &ClassHierarchy, owner: &str) -> bool {
+    owner == "java/util/concurrent/locks/StampedLock"
+        || hierarchy.is_subclass_of(owner, "java/util/concurrent/locks/StampedLock")
+}
+
+fn is_condition_owner(hierarchy: &ClassHierarchy, owner: &str) -> bool {
+    owner == "java/util/concurrent/locks/Condition"
+        || owner == "java/util/concurrent/locks/AbstractQueuedSynchronizer$ConditionObject"
+        || owner == "java/util/concurrent/locks/AbstractQueuedLongSynchronizer$ConditionObject"
+        || hierarchy.is_subclass_of(owner, "java/util/concurrent/locks/Condition")
+}
+
+/// Classifies synchronization semantics `(has_sync, must_sync)` for an external call by
+/// `(owner, name, desc)`, reserving `must_sync` strictly for operations that guarantee
+/// inter-thread synchronization along every normal return path.
+fn classify_external_sync(
+    hierarchy: &ClassHierarchy,
+    owner: &str,
+    name: &str,
+    desc: &str,
+) -> (bool, bool) {
+    if (matches!(name, "wait" | "notify" | "notifyAll")
+        && matches!(desc, "()V" | "(J)V" | "(JI)V"))
+        && (name != "wait" || desc == "()V" || desc == "(J)V" || desc == "(JI)V")
+    {
+        if name == "wait" || (name == "notify" || name == "notifyAll") && desc == "()V" {
+            return (true, true);
+        }
+    }
+
+    if owner.starts_with("java/util/concurrent/atomic/") {
+        return atomic_sync_class(name, desc);
+    }
+    if owner == "java/lang/invoke/VarHandle"
+        || hierarchy.is_subclass_of(owner, "java/lang/invoke/VarHandle")
+    {
+        return varhandle_sync_class(name, desc);
+    }
+
+    // StampedLock before Lock/ReadWriteLock so StampedLock.readLock()J / writeLock()J
+    // are not confused with ReadWriteLock.readLock()L.../Lock; accessors.
+    if is_stamped_lock_owner(hierarchy, owner) {
+        if is_object_util_method(name, desc)
+            || matches!(
+                (name, desc),
+                (
+                    "asReadLock",
+                    "()Ljava/util/concurrent/locks/Lock;"
+                ) | (
+                    "asWriteLock",
+                    "()Ljava/util/concurrent/locks/Lock;"
+                ) | (
+                    "asReadWriteLock",
+                    "()Ljava/util/concurrent/locks/ReadWriteLock;"
+                ) | (
+                    "isLockStamp" | "isOptimisticReadStamp" | "isWriteLockStamp" | "isReadLockStamp",
+                    "(J)Z"
+                )
+            )
+        {
+            return (false, false);
+        }
+        return match (name, desc) {
+            (
+                "readLock" | "writeLock" | "readLockInterruptibly" | "writeLockInterruptibly",
+                "()J",
+            )
+            | ("unlock" | "unlockRead" | "unlockWrite", "(J)V") => (true, true),
+            _ => (true, false),
+        };
+    }
+
+    if is_rw_lock_owner(hierarchy, owner) {
+        if is_object_util_method(name, desc)
+            || matches!(name, "isFair" | "getOwner")
+            || (matches!(name, "readLock" | "writeLock") && desc.starts_with("()L"))
+        {
+            return (false, false);
+        }
+        return (true, false);
+    }
+
+    if is_lock_interface_owner(hierarchy, owner) {
+        if is_object_util_method(name, desc)
+            || matches!(name, "newCondition" | "isFair" | "getOwner")
+        {
+            return (false, false);
+        }
+        return match (name, desc) {
+            ("lock" | "lockInterruptibly" | "unlock", "()V") => (true, true),
+            ("tryLock", "()Z" | "(JLjava/util/concurrent/TimeUnit;)Z") => (true, false),
+            _ => (true, false),
+        };
+    }
+
+    if is_condition_owner(hierarchy, owner) {
+        if is_object_util_method(name, desc) {
+            return (false, false);
+        }
+        return match (name, desc) {
+            ("await" | "awaitUninterruptibly" | "signal" | "signalAll", "()V")
+            | ("awaitNanos", "(J)J")
+            | ("await", "(JLjava/util/concurrent/TimeUnit;)Z")
+            | ("awaitUntil", "(Ljava/util/Date;)Z") => (true, true),
+            _ => (true, false),
+        };
+    }
+
+    if owner == "java/util/concurrent/locks/LockSupport" {
+        return match (name, desc) {
+            (
+                "park",
+                "()V" | "(Ljava/lang/Object;)V",
+            )
+            | (
+                "parkNanos" | "parkUntil",
+                "(J)V" | "(Ljava/lang/Object;J)V",
+            )
+            | ("unpark", "(Ljava/lang/Thread;)V") => (true, true),
+            ("getBlocker", "(Ljava/lang/Thread;)Ljava/lang/Object;")
+            | ("setCurrentBlocker", "(Ljava/lang/Object;)V") => (true, false),
+            _ => (false, false),
+        };
+    }
+
+    if owner.starts_with("java/util/concurrent/locks/") {
+        if is_object_util_method(name, desc)
+            || matches!(name, "getExclusiveOwnerThread" | "setExclusiveOwnerThread")
+        {
+            return (false, false);
+        }
+        return match name {
+            "acquire"
+            | "acquireInterruptibly"
+            | "acquireShared"
+            | "acquireSharedInterruptibly"
+            | "release"
+            | "releaseShared"
+            | "compareAndSetState"
+            | "setState" => (true, true),
+            _ => (true, false),
+        };
+    }
+
+    let is_blocking_queue_owner = matches!(
+        owner,
+        "java/util/concurrent/BlockingQueue"
+            | "java/util/concurrent/BlockingDeque"
+            | "java/util/concurrent/TransferQueue"
+            | "java/util/concurrent/ArrayBlockingQueue"
+            | "java/util/concurrent/LinkedBlockingQueue"
+            | "java/util/concurrent/LinkedBlockingDeque"
+            | "java/util/concurrent/PriorityBlockingQueue"
+            | "java/util/concurrent/SynchronousQueue"
+            | "java/util/concurrent/DelayQueue"
+            | "java/util/concurrent/LinkedTransferQueue"
+    ) || hierarchy.is_subclass_of(owner, "java/util/concurrent/BlockingQueue");
+    if is_blocking_queue_owner {
+        if is_object_util_method(name, desc) {
+            return (false, false);
+        }
+        return match name {
+            "put" | "putFirst" | "putLast" | "take" | "takeFirst" | "takeLast" | "transfer" => {
+                (true, true)
+            }
+            _ => (true, false),
+        };
+    }
+
+    let is_executor_owner = matches!(
+        owner,
+        "java/util/concurrent/Executor"
+            | "java/util/concurrent/ExecutorService"
+            | "java/util/concurrent/ScheduledExecutorService"
+            | "java/util/concurrent/ForkJoinPool"
+            | "java/util/concurrent/ThreadPoolExecutor"
+            | "java/util/concurrent/ScheduledThreadPoolExecutor"
+    ) || hierarchy.is_subclass_of(owner, "java/util/concurrent/Executor")
+        || hierarchy.is_subclass_of(owner, "java/util/concurrent/ExecutorService")
+        || hierarchy.is_subclass_of(owner, "java/util/concurrent/ForkJoinPool");
+    if is_executor_owner {
+        if is_object_util_method(name, desc) {
+            return (false, false);
+        }
+        return match name {
+            "execute" | "submit" | "invokeAll" | "invokeAny" | "invoke" | "shutdown"
+            | "shutdownNow" | "close" => (true, true),
+            _ => (true, false),
+        };
+    }
+
+    let is_structured_task_scope = owner.starts_with("java/util/concurrent/StructuredTaskScope")
+        || hierarchy.is_subclass_of(owner, "java/util/concurrent/StructuredTaskScope");
+    if is_structured_task_scope {
+        if is_object_util_method(name, desc) {
+            return (false, false);
+        }
+        return match name {
+            "fork" | "join" | "shutdown" | "close" | "ensureOwnerAndJoined" => (true, true),
+            _ => (true, false),
+        };
+    }
+
+    if owner == "java/util/concurrent/CountDownLatch" {
+        if is_object_util_method(name, desc) {
+            return (false, false);
+        }
+        return match (name, desc) {
+            ("await" | "countDown", "()V") => (true, true),
+            _ => (true, false),
+        };
+    }
+
+    if owner == "java/util/concurrent/Semaphore" {
+        if is_object_util_method(name, desc) || name == "isFair" {
+            return (false, false);
+        }
+        return match name {
+            "acquire" | "acquireUninterruptibly" | "release" => (true, true),
+            _ => (true, false),
+        };
+    }
+
+    if owner == "java/util/concurrent/CyclicBarrier" {
+        if is_object_util_method(name, desc) || name == "getParties" {
+            return (false, false);
+        }
+        return match name {
+            "await" | "reset" => (true, true),
+            _ => (true, false),
+        };
+    }
+
+    if owner == "java/util/concurrent/Phaser" {
+        if is_object_util_method(name, desc) {
+            return (false, false);
+        }
+        return match name {
+            "arrive"
+            | "arriveAndDeregister"
+            | "arriveAndAwaitAdvance"
+            | "awaitAdvance"
+            | "awaitAdvanceInterruptibly"
+            | "register"
+            | "bulkRegister"
+            | "forceTermination" => (true, true),
+            _ => (true, false),
+        };
+    }
+
+    if owner == "java/util/concurrent/CompletableFuture" {
+        if is_object_util_method(name, desc) {
+            return (false, false);
+        }
+        if matches!(
+            name,
+            "get" | "join" | "complete" | "completeExceptionally" | "obtrudeValue" | "obtrudeException"
+        ) || name.ends_with("Async")
+        {
+            return (true, true);
+        }
+        return (true, false);
+    }
+
+    if owner == "sun/misc/Unsafe" || owner == "jdk/internal/misc/Unsafe" {
+        if name.ends_with("Volatile")
+            || name.ends_with("Release")
+            || name.ends_with("Acquire")
+            || name.starts_with("compareAnd")
+            || name.starts_with("getAnd")
+            || name.ends_with("Fence")
+            || matches!(name, "park" | "unpark" | "monitorEnter" | "monitorExit")
+        {
+            return (true, true);
+        }
+        if name.starts_with("putOrdered") || name.ends_with("Opaque") {
+            return (true, false);
+        }
+        return (false, false);
+    }
+
+    if hierarchy.is_subclass_of(owner, "java/lang/Thread") {
+        return match (name, desc) {
+            ("start", "()V")
+            | ("join", "()V" | "(J)V" | "(JI)V")
+            | ("sleep", "(J)V" | "(JI)V" | "(Ljava/time/Duration;)V")
+            | ("startVirtualThread", "(Ljava/lang/Runnable;)Ljava/lang/Thread;") => (true, true),
+            ("join", "(Ljava/time/Duration;)Z") => (true, false),
+            _ => (false, false),
+        };
+    }
+
+    if owner.starts_with("java/lang/Thread$Builder") {
+        return match name {
+            "start" => (true, true),
+            _ => (false, false),
+        };
+    }
+
     (false, false)
 }
 
@@ -1608,17 +1938,10 @@ fn classify_external_call(
     desc: &str,
 ) -> ExternalCallClassification {
     let mut flags = 0u16;
-    let mut must_sync = false;
 
     let is_varhandle_owner =
         owner == "java/lang/invoke/VarHandle" || hierarchy.is_subclass_of(owner, "java/lang/invoke/VarHandle");
     let is_unsafe_owner = owner == "sun/misc/Unsafe" || owner == "jdk/internal/misc/Unsafe";
-    let is_lock_owner = owner.starts_with("java/util/concurrent/locks/")
-        || hierarchy.is_subclass_of(owner, "java/util/concurrent/locks/Lock")
-        || hierarchy.is_subclass_of(owner, "java/util/concurrent/locks/ReadWriteLock")
-        || hierarchy.is_subclass_of(owner, "java/util/concurrent/locks/StampedLock");
-    let is_blocking_queue_owner = owner == "java/util/concurrent/BlockingQueue"
-        || hierarchy.is_subclass_of(owner, "java/util/concurrent/BlockingQueue");
     let is_executor_owner = matches!(
         owner,
         "java/util/concurrent/Executor"
@@ -1632,45 +1955,9 @@ fn classify_external_call(
             || hierarchy.is_subclass_of(owner, "java/util/concurrent/StructuredTaskScope");
 
     // HAS_SYNC vs MUST_SYNC
-    if owner.starts_with("java/util/concurrent/atomic/") {
-        let (has_sync, mandatory) = atomic_sync_class(name);
-        if has_sync {
-            flags |= FLAG_HAS_SYNC;
-        }
-        must_sync = mandatory;
-    } else if is_varhandle_owner {
-        let (has_sync, mandatory) = varhandle_sync_class(name);
-        if has_sync {
-            flags |= FLAG_HAS_SYNC;
-        }
-        must_sync = mandatory;
-    } else if is_lock_owner
-        || is_blocking_queue_owner
-        || is_executor_owner
-        || is_structured_task_scope
-        || matches!(
-            owner,
-            "java/util/concurrent/CountDownLatch"
-                | "java/util/concurrent/Semaphore"
-                | "java/util/concurrent/CyclicBarrier"
-                | "java/util/concurrent/Phaser"
-                | "java/util/concurrent/CompletableFuture"
-        )
-        || (is_unsafe_owner
-            && (name.starts_with("put")
-                || name.starts_with("compareAnd")
-                || name.starts_with("getAnd")
-                || name.ends_with("Fence")
-                || matches!(name, "park" | "unpark" | "monitorEnter" | "monitorExit")))
-        || (matches!(name, "wait" | "notify" | "notifyAll")
-            && matches!(desc, "()V" | "(J)V" | "(JI)V"))
-        || (hierarchy.is_subclass_of(owner, "java/lang/Thread")
-            && matches!(name, "start" | "join" | "sleep" | "startVirtualThread" | "ofVirtual"))
-        || (owner.starts_with("java/lang/Thread$Builder")
-            && matches!(name, "start" | "unstarted"))
-    {
+    let (has_sync, must_sync) = classify_external_sync(hierarchy, owner, name, desc);
+    if has_sync {
         flags |= FLAG_HAS_SYNC;
-        must_sync = true;
     }
 
     // HAS_ENV_OR_CLOCK
@@ -2104,7 +2391,6 @@ fn is_strict_pure_jdk_method(owner: &str, name: &str, desc: &str) -> bool {
                 "<init>",
                 "()V"
                     | "(Ljava/lang/String;)V"
-                    | "(Ljava/lang/Throwable;)V"
                     | "(Ljava/lang/String;Ljava/lang/Throwable;)V"
             )
         ),
@@ -2681,6 +2967,7 @@ fn simulate_method_body(
     let mut return_call_sites = BTreeSet::new();
     let mut call_sites_by_instr: BTreeMap<usize, usize> = BTreeMap::new();
     let mut builder_cb_sites: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut cause_to_string_cb_sites: BTreeMap<usize, usize> = BTreeMap::new();
     let mut call_site_instr_idx: Vec<usize> = Vec::new();
     let mut indy_kinds: BTreeMap<usize, IndyKind> = BTreeMap::new();
     let mut call_sites: Vec<CallArgFlow> = Vec::new();
@@ -3085,10 +3372,26 @@ fn simulate_method_body(
                         builder_kind,
                         is_string_buffer_site,
                     });
-                    if builder_kind.and_then(|k| k.obj_arg_pos()).is_some() {
+                    if builder_kind.and_then(|k| k.obj_arg_pos()).is_some()
+                        || (instr.opcode == OP_INVOKESPECIAL
+                            && name == "<init>"
+                            && desc == "(Ljava/lang/Throwable;)V"
+                            && call_sites[site_idx].targets.is_empty()
+                            && matches!(
+                                owner,
+                                "java/lang/Throwable"
+                                    | "java/lang/Exception"
+                                    | "java/lang/RuntimeException"
+                                    | "java/lang/Error"
+                            ))
+                    {
                         let cb_site_idx = call_sites.len();
                         call_site_instr_idx.push(idx);
-                        builder_cb_sites.insert(idx, cb_site_idx);
+                        if builder_kind.is_some() {
+                            builder_cb_sites.insert(idx, cb_site_idx);
+                        } else {
+                            cause_to_string_cb_sites.insert(idx, cb_site_idx);
+                        }
                         call_sites.push(CallArgFlow {
                             site_idx: cb_site_idx,
                             owner: owner.to_owned(),
@@ -4359,6 +4662,28 @@ fn simulate_method_body(
                                                 &mut local_escaped_alloc_ids,
                                                 &mut local_escaped_call_sites,
                                             );
+                                        }
+                                    }
+                                }
+                                if let Some(&cb_site_idx) = cause_to_string_cb_sites.get(&idx) {
+                                    call_site_visited[cb_site_idx] = true;
+                                    if let Some(arg0) = popped_args.first() {
+                                        observed_obj_arg0_ty
+                                            .entry(cb_site_idx)
+                                            .or_default()
+                                            .join(&arg0.ty);
+                                        let cb_site = &mut call_sites[cb_site_idx];
+                                        cb_site.receiver_param_bits |= arg0.param_bits;
+                                        cb_site.receiver_has_this |= arg0.is_this;
+                                        cb_site.receiver_alloc_ids |= arg0.alloc_ids;
+                                        for &cs in &arg0.return_call_sites {
+                                            if !site_has_alloc_bit
+                                                .get(cs)
+                                                .copied()
+                                                .unwrap_or(false)
+                                            {
+                                                cb_site.receiver_call_sites.insert(cs);
+                                            }
                                         }
                                     }
                                 }
@@ -10796,6 +11121,369 @@ mod tests {
             self_mid.flags & FLAG_HAS_SYNC,
             0,
             "BaseImpl did NOT initialize MidAbstractIface, so direct static call must record its <clinit>"
+        );
+    }
+
+    #[test]
+    fn k_stat_02_external_sync_by_owner_name_desc_and_version_4() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        assert!(
+            SUMMARY_VERSION >= 4,
+            "SUMMARY_VERSION must be bumped to >= 4 to invalidate v3 summaries"
+        );
+
+        let mut cls = ClassBuilder::new("pkg/LockSyncPrecisionCases");
+        cls.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let m_rwl_read_lock = cls.add_methodref(
+            "java/util/concurrent/locks/ReentrantReadWriteLock",
+            "readLock",
+            "()Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;",
+        );
+        let m_rwl_write_lock = cls.add_methodref(
+            "java/util/concurrent/locks/ReentrantReadWriteLock",
+            "writeLock",
+            "()Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;",
+        );
+        let m_rwl_iface_read = cls.add_interface_methodref(
+            "java/util/concurrent/locks/ReadWriteLock",
+            "readLock",
+            "()Ljava/util/concurrent/locks/Lock;",
+        );
+        let m_lock_trylock = cls.add_interface_methodref(
+            "java/util/concurrent/locks/Lock",
+            "tryLock",
+            "()Z",
+        );
+        let m_lock_lock = cls.add_interface_methodref(
+            "java/util/concurrent/locks/Lock",
+            "lock",
+            "()V",
+        );
+        let m_stamped_read_lock = cls.add_methodref(
+            "java/util/concurrent/locks/StampedLock",
+            "readLock",
+            "()J",
+        );
+        let m_latch_timed_await = cls.add_methodref(
+            "java/util/concurrent/CountDownLatch",
+            "await",
+            "(JLjava/util/concurrent/TimeUnit;)Z",
+        );
+        let m_thread_of_virtual = cls.add_methodref(
+            "java/lang/Thread",
+            "ofVirtual",
+            "()Ljava/lang/Thread$Builder$OfVirtual;",
+        );
+
+        // loopReadingAccessor(ReentrantReadWriteLock rwl):
+        //   while (rwl.readLock() == null) {}  // returns non-null Lock view; NO synchronization!
+        let mut lra = vec![OP_ALOAD_0];
+        emit_u16_op(&mut lra, OP_INVOKEVIRTUAL, m_rwl_read_lock);
+        emit_branch_i16(&mut lra, OP_IFNULL, -4);
+        lra.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopReadingAccessor",
+            "(Ljava/util/concurrent/locks/ReentrantReadWriteLock;)V",
+            Some(lra),
+        );
+
+        // writeLockAccessor(ReentrantReadWriteLock rwl): rwl.writeLock(); return;
+        let mut wla = vec![OP_ALOAD_0];
+        emit_u16_op(&mut wla, OP_INVOKEVIRTUAL, m_rwl_write_lock);
+        wla.push(OP_POP);
+        wla.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "writeLockAccessor",
+            "(Ljava/util/concurrent/locks/ReentrantReadWriteLock;)V",
+            Some(wla),
+        );
+
+        // ifaceReadLockAccessor(ReadWriteLock rwl): rwl.readLock(); return;
+        let mut irla = vec![OP_ALOAD_0];
+        emit_u16_op(&mut irla, OP_INVOKEINTERFACE, m_rwl_iface_read);
+        irla.push(1);
+        irla.push(0);
+        irla.push(OP_POP);
+        irla.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "ifaceReadLockAccessor",
+            "(Ljava/util/concurrent/locks/ReadWriteLock;)V",
+            Some(irla),
+        );
+
+        // loopTryLock(Lock l): while (!l.tryLock()) {} -> HAS_SYNC != 0, still HAS_YIELD_FREE_LOOP!
+        let mut ltl = vec![OP_ALOAD_0];
+        emit_u16_op(&mut ltl, OP_INVOKEINTERFACE, m_lock_trylock);
+        ltl.push(1);
+        ltl.push(0);
+        emit_branch_i16(&mut ltl, OP_IFEQ, -6);
+        ltl.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopTryLock",
+            "(Ljava/util/concurrent/locks/Lock;)V",
+            Some(ltl),
+        );
+
+        // loopLockMustSync(Lock l): while (true) { l.lock(); }
+        let mut llms = vec![OP_ALOAD_0];
+        emit_u16_op(&mut llms, OP_INVOKEINTERFACE, m_lock_lock);
+        llms.push(1);
+        llms.push(0);
+        llms.push(OP_ICONST_0);
+        emit_branch_i16(&mut llms, OP_IFEQ, -7);
+        llms.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopLockMustSync",
+            "(Ljava/util/concurrent/locks/Lock;)V",
+            Some(llms),
+        );
+
+        // loopStampedReadLock(StampedLock sl): while (sl.readLock() == 0L) {} -> must_sync steals loop flag!
+        let mut lsrl = vec![OP_ALOAD_0];
+        emit_u16_op(&mut lsrl, OP_INVOKEVIRTUAL, m_stamped_read_lock);
+        lsrl.push(OP_LCONST_0);
+        lsrl.push(OP_LCMP);
+        emit_branch_i16(&mut lsrl, OP_IFEQ, -6);
+        lsrl.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopStampedReadLock",
+            "(Ljava/util/concurrent/locks/StampedLock;)V",
+            Some(lsrl),
+        );
+
+        // loopTimedLatchAwait(CountDownLatch latch): while (!latch.await(1L, null)) {} -> NOT must_sync!
+        let mut lta = vec![OP_ALOAD_0, OP_LCONST_1, OP_ACONST_NULL];
+        emit_u16_op(&mut lta, OP_INVOKEVIRTUAL, m_latch_timed_await);
+        emit_branch_i16(&mut lta, OP_IFEQ, -6);
+        lta.push(OP_RETURN);
+        cls.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "loopTimedLatchAwait",
+            "(Ljava/util/concurrent/CountDownLatch;)V",
+            Some(lta),
+        );
+
+        // makeVirtualBuilder(): Thread.ofVirtual() -> NO sync!
+        let mut mvb = Vec::new();
+        emit_u16_op(&mut mvb, OP_INVOKESTATIC, m_thread_of_virtual);
+        mvb.push(OP_POP);
+        mvb.push(OP_RETURN);
+        cls.add_method(ACC_PUBLIC | ACC_STATIC, "makeVirtualBuilder", "()V", Some(mvb));
+
+        let bytes = cls.build();
+        let views = vec![parse_class(&bytes).unwrap()];
+        let summary = compute_classpath_summary(&views, [77u8; 32]).unwrap();
+
+        let lra_m = find_method(&summary, "pkg/LockSyncPrecisionCases", "loopReadingAccessor");
+        assert_eq!(
+            lra_m.flags & FLAG_HAS_SYNC,
+            0,
+            "ReentrantReadWriteLock.readLock() accessor must NOT set FLAG_HAS_SYNC"
+        );
+        assert_ne!(
+            lra_m.flags & FLAG_HAS_YIELD_FREE_LOOP,
+            0,
+            "loop calling only ReentrantReadWriteLock.readLock() must keep FLAG_HAS_YIELD_FREE_LOOP"
+        );
+
+        let wla_m = find_method(&summary, "pkg/LockSyncPrecisionCases", "writeLockAccessor");
+        assert_eq!(wla_m.flags & FLAG_HAS_SYNC, 0);
+
+        let irla_m = find_method(&summary, "pkg/LockSyncPrecisionCases", "ifaceReadLockAccessor");
+        assert_eq!(irla_m.flags & FLAG_HAS_SYNC, 0);
+
+        let ltl_m = find_method(&summary, "pkg/LockSyncPrecisionCases", "loopTryLock");
+        assert_ne!(ltl_m.flags & FLAG_HAS_SYNC, 0);
+        assert_ne!(
+            ltl_m.flags & FLAG_HAS_YIELD_FREE_LOOP,
+            0,
+            "Lock.tryLock() is conditional and must NOT seal yield-free loop"
+        );
+
+        let llms_m = find_method(&summary, "pkg/LockSyncPrecisionCases", "loopLockMustSync");
+        assert_ne!(llms_m.flags & FLAG_HAS_SYNC, 0);
+        assert_eq!(
+            llms_m.flags & FLAG_HAS_YIELD_FREE_LOOP,
+            0,
+            "Lock.lock() guarantees sync on normal return and seals loop"
+        );
+
+        let lsrl_m = find_method(&summary, "pkg/LockSyncPrecisionCases", "loopStampedReadLock");
+        assert_ne!(lsrl_m.flags & FLAG_HAS_SYNC, 0);
+        assert_eq!(
+            lsrl_m.flags & FLAG_HAS_YIELD_FREE_LOOP,
+            0,
+            "StampedLock.readLock()J acquires the lock and must seal loop"
+        );
+
+        let lta_m = find_method(&summary, "pkg/LockSyncPrecisionCases", "loopTimedLatchAwait");
+        assert_ne!(lta_m.flags & FLAG_HAS_SYNC, 0);
+        assert_ne!(
+            lta_m.flags & FLAG_HAS_YIELD_FREE_LOOP,
+            0,
+            "timed CountDownLatch.await may return false without syncing"
+        );
+
+        let mvb_m = find_method(&summary, "pkg/LockSyncPrecisionCases", "makeVirtualBuilder");
+        assert_eq!(mvb_m.flags & FLAG_HAS_SYNC, 0);
+    }
+
+    #[test]
+    fn k_stat_03_throwable_cause_ctor_is_not_pure_and_tracks_tostring_callback() {
+        use crate::classfile::parser::test_builder::ClassBuilder;
+
+        let mut bad_cause = ClassBuilder::new("pkg/BadCauseThrowable");
+        bad_cause.super_class(Some("java/lang/RuntimeException"));
+        bad_cause.access_flags(ACC_PUBLIC | ACC_FINAL);
+        bad_cause.add_field(ACC_PUBLIC | ACC_STATIC, "leaked", "Ljava/lang/Object;");
+        let f_leaked = bad_cause.add_fieldref("pkg/BadCauseThrowable", "leaked", "Ljava/lang/Object;");
+        let m_nano = bad_cause.add_methodref("java/lang/System", "nanoTime", "()J");
+        let mut bc_ts = Vec::new();
+        emit_u16_op(&mut bc_ts, OP_INVOKESTATIC, m_nano);
+        bc_ts.push(OP_POP2);
+        bc_ts.push(OP_ALOAD_0);
+        emit_u16_op(&mut bc_ts, OP_PUTSTATIC, f_leaked);
+        bc_ts.push(OP_LDC);
+        let c_str = bad_cause.add_string("bad");
+        bc_ts.push(c_str as u8);
+        bc_ts.push(OP_ARETURN);
+        bad_cause.add_method(
+            ACC_PUBLIC,
+            "toString",
+            "()Ljava/lang/String;",
+            Some(bc_ts),
+        );
+        let bad_cause_bytes = bad_cause.build();
+
+        let mut pure_cause = ClassBuilder::new("pkg/PureCauseThrowable");
+        pure_cause.super_class(Some("java/lang/RuntimeException"));
+        pure_cause.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let c_pure = pure_cause.add_string("pure");
+        pure_cause.add_method(
+            ACC_PUBLIC,
+            "toString",
+            "()Ljava/lang/String;",
+            Some(vec![OP_LDC, c_pure as u8, OP_ARETURN]),
+        );
+        let pure_cause_bytes = pure_cause.build();
+
+        let mut caller = ClassBuilder::new("pkg/ThrowableCauseCases");
+        caller.access_flags(ACC_PUBLIC | ACC_FINAL);
+        let c_thr = caller.add_class("java/lang/Throwable");
+        let m_thr_cause = caller.add_methodref(
+            "java/lang/Throwable",
+            "<init>",
+            "(Ljava/lang/Throwable;)V",
+        );
+        let m_thr_msg_cause = caller.add_methodref(
+            "java/lang/Throwable",
+            "<init>",
+            "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+        );
+        let c_msg = caller.add_string("msg");
+
+        // wrapCause(Throwable c): return new Throwable(c);
+        let mut wc = Vec::new();
+        emit_u16_op(&mut wc, OP_NEW, c_thr);
+        wc.push(OP_DUP);
+        wc.push(OP_ALOAD_0);
+        emit_u16_op(&mut wc, OP_INVOKESPECIAL, m_thr_cause);
+        wc.push(OP_ARETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "wrapCause",
+            "(Ljava/lang/Throwable;)Ljava/lang/Throwable;",
+            Some(wc),
+        );
+
+        // wrapPureConcrete(PureCauseThrowable c): return new Throwable(c); -> STILL NOT pure!
+        let mut wpc = Vec::new();
+        emit_u16_op(&mut wpc, OP_NEW, c_thr);
+        wpc.push(OP_DUP);
+        wpc.push(OP_ALOAD_0);
+        emit_u16_op(&mut wpc, OP_INVOKESPECIAL, m_thr_cause);
+        wpc.push(OP_ARETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "wrapPureConcrete",
+            "(Lpkg/PureCauseThrowable;)Ljava/lang/Throwable;",
+            Some(wpc),
+        );
+
+        // wrapBadConcrete(BadCauseThrowable c): return new Throwable(c); -> inherits toString() clock + write!
+        let mut wbc = Vec::new();
+        emit_u16_op(&mut wbc, OP_NEW, c_thr);
+        wbc.push(OP_DUP);
+        wbc.push(OP_ALOAD_0);
+        emit_u16_op(&mut wbc, OP_INVOKESPECIAL, m_thr_cause);
+        wbc.push(OP_ARETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "wrapBadConcrete",
+            "(Lpkg/BadCauseThrowable;)Ljava/lang/Throwable;",
+            Some(wbc),
+        );
+
+        // wrapMsgAndCause(Throwable c): return new Throwable("msg", c); -> remains pure!
+        let mut wmc = Vec::new();
+        emit_u16_op(&mut wmc, OP_NEW, c_thr);
+        wmc.push(OP_DUP);
+        wmc.push(OP_LDC);
+        wmc.push(c_msg as u8);
+        wmc.push(OP_ALOAD_0);
+        emit_u16_op(&mut wmc, OP_INVOKESPECIAL, m_thr_msg_cause);
+        wmc.push(OP_ARETURN);
+        caller.add_method(
+            ACC_PUBLIC | ACC_STATIC,
+            "wrapMsgAndCause",
+            "(Ljava/lang/Throwable;)Ljava/lang/Throwable;",
+            Some(wmc),
+        );
+
+        let caller_bytes = caller.build();
+        let views = vec![
+            parse_class(&bad_cause_bytes).unwrap(),
+            parse_class(&pure_cause_bytes).unwrap(),
+            parse_class(&caller_bytes).unwrap(),
+        ];
+        let summary = compute_classpath_summary(&views, [88u8; 32]).unwrap();
+
+        let wc_m = find_method(&summary, "pkg/ThrowableCauseCases", "wrapCause");
+        assert!(
+            !is_pure_method_flags(wc_m.flags),
+            "Throwable(Throwable) must NOT be treated as pure"
+        );
+        assert_ne!(wc_m.flags & FLAG_WRITES_SHARED, 0);
+
+        let wpc_m = find_method(&summary, "pkg/ThrowableCauseCases", "wrapPureConcrete");
+        assert!(
+            !is_pure_method_flags(wpc_m.flags),
+            "Throwable(Throwable) must stay effectful even on concrete cause"
+        );
+
+        let wbc_m = find_method(&summary, "pkg/ThrowableCauseCases", "wrapBadConcrete");
+        assert_ne!(
+            wbc_m.flags & FLAG_HAS_ENV_OR_CLOCK,
+            0,
+            "Throwable(Throwable) must propagate cause.toString() env/clock flags"
+        );
+        assert_ne!(
+            wbc_m.flags & FLAG_WRITES_SHARED,
+            0,
+            "Throwable(Throwable) must propagate cause.toString() heap writes"
+        );
+
+        let wmc_m = find_method(&summary, "pkg/ThrowableCauseCases", "wrapMsgAndCause");
+        assert!(
+            is_pure_method_flags(wmc_m.flags),
+            "Throwable(String, Throwable) does not invoke cause.toString() and remains pure"
         );
     }
 }

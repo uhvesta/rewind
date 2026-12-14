@@ -222,10 +222,19 @@ def mark_active_target_not_reached(reason: str) -> None:
         session.mark_target_not_reached(reason)
 
 
-def classify_unconsumed_target_return(value: Any) -> str | None:
+@dataclass(slots=True)
+class _UnconsumedTargetReturn:
+    """Marker returned when a target wrapper already drove one outer coroutine and rejected the inner return."""
+
+    kind: str
+
+
+def classify_unconsumed_target_return(value: Any, *, allow_coroutine: bool = False) -> str | None:
     """Return the type name if value is an unsupported awaitable, generator, or async generator."""
+    if isinstance(value, _UnconsumedTargetReturn):
+        return value.kind
     if inspect.iscoroutine(value):
-        return None
+        return None if allow_coroutine else "coroutine"
     if inspect.isawaitable(value) or inspect.isgenerator(value) or inspect.isasyncgen(value):
         return type(value).__name__
     return None
@@ -907,9 +916,8 @@ class RewindSession:
     def mark_target_not_reached(self, reason: str) -> None:
         """Record that no target body ran (overrides earlier optimistic marks); reason names why."""
         with _ACTIVE_SESSION_LOCK:
-            if self.target_reached is not None:
-                self.target_reached = False
-                self.target_name = reason
+            self.target_reached = False
+            self.target_name = reason
 
     def _apply_completion_metadata(
         self,
@@ -1172,14 +1180,20 @@ class RewindSession:
         with self:
             self._record_target_module(fn)
             ret = fn()
-            if inspect.iscoroutine(ret):
-                # An async target must really run under the scheduler, not be dropped un-awaited.
-                import asyncio
+            if isinstance(ret, _UnconsumedTargetReturn):
+                unconsumed = ret.kind
+            else:
+                if inspect.iscoroutine(ret):
+                    # An async target must really run under the scheduler, not be dropped un-awaited.
+                    import asyncio
 
-                ret = asyncio.run(ret)
-            unconsumed = classify_unconsumed_target_return(ret)
-            if unconsumed is not None and inspect.isgenerator(ret):
-                ret.close()
+                    ret = asyncio.run(ret)
+                unconsumed = classify_unconsumed_target_return(ret, allow_coroutine=False)
+                if unconsumed is not None and (inspect.iscoroutine(ret) or inspect.isgenerator(ret)):
+                    try:
+                        ret.close()
+                    except Exception:
+                        pass
         assert self.result is not None
         if unconsumed is not None:
             if self.result.status == "pass":
@@ -1191,8 +1205,7 @@ class RewindSession:
                     message=f"target {self._fn_name or fn!r} returned an un-consumed {unconsumed}; "
                     "RewindSession.run only drives coroutines (async def) to completion",
                 )
-            if self.result.target_reached:
-                self.result.target_reached = False
+            self.result.target_reached = False
             self._apply_completion_metadata(self.result)
         if write_result:
             write_worker_result(self.run_dir / ".worker_result.json", self.result)

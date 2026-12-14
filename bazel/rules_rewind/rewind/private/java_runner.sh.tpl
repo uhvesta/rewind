@@ -145,11 +145,25 @@ REWINDJVM_BIN="$(resolve_runfile %%REWINDJVM_RLOCATION%%)"
 AGENT_JAR="$(resolve_runfile %%AGENT_JAR_RLOCATION%%)"
 
 JAVA_BIN_RLOC=%%JAVA_BIN_RLOCATION%%
+JAVA_BIN_ABS=%%JAVA_BIN_ABS%%
 if [[ -n "$JAVA_BIN_RLOC" ]]; then
   JAVA_BIN="$(resolve_runfile "$JAVA_BIN_RLOC")"
-  export JAVA_HOME="$(cd "$(dirname "$JAVA_BIN")/.." && pwd -P)"
-  export PATH="$(dirname "$JAVA_BIN"):$PATH"
+elif [[ -n "$JAVA_BIN_ABS" ]]; then
+  if [[ ! -e "$JAVA_BIN_ABS" ]]; then
+    echo "rewind: configured Java runtime executable does not exist: $JAVA_BIN_ABS" >&2
+    exit 1
+  fi
+  JAVA_BIN="$(abs_path "$JAVA_BIN_ABS")"
+else
+  echo "rewind: no Java runtime configured by Bazel toolchain" >&2
+  exit 1
 fi
+if [[ ! -x "$JAVA_BIN" || -d "$JAVA_BIN" ]]; then
+  echo "rewind: resolved Java runtime executable is not executable: $JAVA_BIN" >&2
+  exit 1
+fi
+export JAVA_HOME="$(cd "$(dirname "$JAVA_BIN")/.." && pwd -P)"
+export PATH="$(dirname "$JAVA_BIN"):$PATH"
 
 CLASSPATH=""
 classpath_rlocs=(%%CLASSPATH_RLOCATIONS%%)

@@ -16,7 +16,8 @@ use crate::events::{format_event_summary, read_and_validate_events, serialize_ev
 use crate::gradle::{run_gradle_check_build, GradleCheckBuildParams};
 use crate::runner::{
     create_warm_pool_with_options, execute_run_with_optional_warm_pool, execute_single_run,
-    keep_probes_enabled, RunMode, RunRequest, WarmWorkerPool, WorkerAdapter,
+    keep_probes_enabled, load_recorded_launch_policy, LaunchPolicyRefAdapter, RecordedLaunchPolicy,
+    RunMode, RunRequest, WarmWorkerPool, WorkerAdapter,
 };
 use crate::schedule::{DecisionKind, Schedule};
 use crate::schema::{
@@ -602,6 +603,10 @@ pub struct BuildCausalEvidence {
     pub failure_excerpt: Option<String>,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Self-contained replay configuration embedded into `rewind-proof/v1` so
 /// `verify_proof` and `rewind prove --verify` succeed even after run directories are pruned.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -662,6 +667,10 @@ pub struct ProofReplayConfig {
     pub unmanaged_block_ms: Option<u64>,
     #[serde(default)]
     pub no_warm_pool: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub empty_home: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub empty_path: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sufficiency_pass_twin: Option<TwinRunSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -693,8 +702,21 @@ fn infer_target_kind(runtime: RuntimeKind, target: &str, command: &[String]) -> 
 impl ProofReplayConfig {
     /// Capture the full replay configuration from a [`RunRequest`] and optional [`RunRecord`].
     pub fn from_request_and_record(req: &RunRequest, rec: Option<&RunRecord>) -> Self {
+        Self::from_request_and_policy(req, rec, None)
+    }
+
+    /// Capture the full replay configuration from a [`RunRequest`], optional [`RunRecord`], and
+    /// optional [`RecordedLaunchPolicy`].
+    pub fn from_request_and_policy(
+        req: &RunRequest,
+        rec: Option<&RunRecord>,
+        policy: Option<&RecordedLaunchPolicy>,
+    ) -> Self {
         let netns = req.netns
+            || policy.is_some_and(|p| p.netns)
             || rec.is_some_and(|r| crate::runner::strip_netns_command_wrapper(&r.command).1);
+        let empty_home = policy.is_some_and(|p| p.empty_home);
+        let empty_path = policy.is_some_and(|p| p.empty_path);
         let perturbations = req.perturbations.clone();
         let target_kind = (!req.target_kind.trim().is_empty())
             .then(|| req.target_kind.clone())
@@ -752,9 +774,32 @@ impl ProofReplayConfig {
             netns,
             wall_timeout_ms: (req.wall_timeout_ms > 0).then_some(req.wall_timeout_ms),
             unmanaged_block_ms: (req.unmanaged_block_ms > 0).then_some(req.unmanaged_block_ms),
-            no_warm_pool: req.no_warm_pool || netns,
+            no_warm_pool: req.no_warm_pool || netns || empty_home || empty_path,
+            empty_home,
+            empty_path,
             sufficiency_pass_twin: None,
             sufficiency_fail_twin: None,
+        }
+    }
+
+    /// Launch policy implied by this replay configuration (`empty_home`, `empty_path`, `no_warm_pool`).
+    pub fn launch_policy(&self) -> RecordedLaunchPolicy {
+        RecordedLaunchPolicy {
+            empty_home: self.empty_home,
+            empty_path: self.empty_path,
+            no_warm_pool: self.no_warm_pool || self.netns || self.empty_home || self.empty_path,
+            netns: self.netns,
+            port_isolation: self.port_isolation,
+            port_range_base: self.port_range_base,
+            port_range_size: self.port_range_size,
+            target_kind: (!self.target_kind.trim().is_empty()).then(|| self.target_kind.clone()),
+            preempt_on: (!self.preempt_on.trim().is_empty()).then(|| self.preempt_on.clone()),
+            unmanaged_block_ms: self.unmanaged_block_ms,
+            conflict_sites: self.conflict_sites.clone(),
+            pct_horizon: self.pct_horizon,
+            first_concurrent_step: self.first_concurrent_step,
+            last_concurrent_step: self.last_concurrent_step,
+            clock_epoch_ms: self.perturbations.clock_epoch_ms,
         }
     }
 
@@ -840,7 +885,7 @@ impl ProofReplayConfig {
             port_range_size: self.port_range_size,
             netns,
             snapshot: crate::snapshot::SnapshotRunConfig::default(),
-            no_warm_pool: self.no_warm_pool || netns,
+            no_warm_pool: self.no_warm_pool || netns || self.empty_home || self.empty_path,
         }
     }
 }
@@ -1035,9 +1080,18 @@ impl CausalProof {
         })
     }
 
-    fn with_replay_metadata(mut self, req: &RunRequest, rec: Option<&RunRecord>) -> Self {
+    fn with_replay_metadata(self, req: &RunRequest, rec: Option<&RunRecord>) -> Self {
+        self.with_replay_metadata_and_policy(req, rec, None)
+    }
+
+    fn with_replay_metadata_and_policy(
+        mut self,
+        req: &RunRequest,
+        rec: Option<&RunRecord>,
+        policy: Option<&RecordedLaunchPolicy>,
+    ) -> Self {
         self.replay_target = Some(req.target.clone());
-        self.replay_config = Some(ProofReplayConfig::from_request_and_record(req, rec));
+        self.replay_config = Some(ProofReplayConfig::from_request_and_policy(req, rec, policy));
         self
     }
 
@@ -1053,67 +1107,99 @@ impl CausalProof {
     }
 }
 
-fn apply_replay_policy_to_request(
+fn apply_replay_policy_to_request_inner(
     req: &mut RunRequest,
     rec: Option<&RunRecord>,
     rc: Option<&ProofReplayConfig>,
     tmpl: Option<&RunRequest>,
+    authoritative_seed_and_depth: bool,
 ) {
     if let Some(rc) = rc {
-        if req.pct_horizon.is_none() {
-            req.pct_horizon = rc
-                .pct_horizon
-                .or(rc.perturbations.calibration.pct_horizon);
+        // Embedded replayConfig is authoritative over any colliding/stale store record or template.
+        req.runtime = rc.runtime;
+        if !rc.target.trim().is_empty() {
+            req.target = rc.target.clone();
         }
-        if req.conflict_sites.is_empty() && !rc.conflict_sites.is_empty() {
+        req.strategy = rc.strategy;
+        if authoritative_seed_and_depth {
+            req.seed = rc.seed;
+            req.depth = rc.depth;
+        }
+        if rc.max_steps > 0 {
+            req.max_steps = rc.max_steps;
+        }
+        if rc.timeout_virtual_ns > 0 {
+            req.timeout_virtual_ns = rc.timeout_virtual_ns;
+        }
+        if !rc.granularity.trim().is_empty() {
+            req.granularity = rc.granularity.clone();
+        }
+        if rc.virtual_cpus > 0 {
+            req.virtual_cpus = rc.virtual_cpus;
+        }
+        if !rc.timezone.trim().is_empty() {
+            req.timezone = rc.timezone.clone();
+        }
+        if !rc.locale.trim().is_empty() {
+            req.locale = rc.locale.clone();
+        }
+        req.detect_external_io = rc.detect_external_io;
+        req.fail_on_external_io = rc.fail_on_external_io;
+        req.fault_inject = rc.fault_inject.clone();
+        req.perturbations = rc.perturbations.clone();
+        if let Some(h) = rc
+            .pct_horizon
+            .or(rc.perturbations.calibration.pct_horizon)
+        {
+            req.pct_horizon = Some(h);
+        }
+        if !rc.conflict_sites.is_empty() {
             req.conflict_sites = rc.conflict_sites.clone();
         }
-        if req.first_concurrent_step.is_none() {
-            req.first_concurrent_step = rc
-                .first_concurrent_step
-                .or(rc.perturbations.calibration.first_concurrent_step);
+        if let Some(s) = rc
+            .first_concurrent_step
+            .or(rc.perturbations.calibration.first_concurrent_step)
+        {
+            req.first_concurrent_step = Some(s);
         }
-        if req.last_concurrent_step.is_none() {
-            req.last_concurrent_step = rc
-                .last_concurrent_step
-                .or(rc.perturbations.calibration.last_concurrent_step);
+        if let Some(s) = rc
+            .last_concurrent_step
+            .or(rc.perturbations.calibration.last_concurrent_step)
+        {
+            req.last_concurrent_step = Some(s);
         }
-        if req.target_kind.trim().is_empty() {
-            let kind = (!rc.target_kind.trim().is_empty())
-                .then(|| rc.target_kind.clone())
-                .or_else(|| {
-                    rc.perturbations
-                        .target_kind
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| infer_target_kind(req.runtime, &req.target, &rc.command));
-            if !kind.is_empty() {
-                req.target_kind = kind;
-            }
+        let kind = (!rc.target_kind.trim().is_empty())
+            .then(|| rc.target_kind.clone())
+            .or_else(|| {
+                rc.perturbations
+                    .target_kind
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| infer_target_kind(req.runtime, &req.target, &rc.command));
+        if !kind.is_empty() {
+            req.target_kind = kind;
         }
-        if req.preempt_on.trim().is_empty() {
-            if let Some(po) = (!rc.preempt_on.trim().is_empty())
-                .then(|| rc.preempt_on.clone())
-                .or_else(|| {
-                    rc.perturbations
-                        .preempt_on
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_string)
-                })
-            {
-                req.preempt_on = po;
-            }
+        if let Some(po) = (!rc.preempt_on.trim().is_empty())
+            .then(|| rc.preempt_on.clone())
+            .or_else(|| {
+                rc.perturbations
+                    .preempt_on
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            })
+        {
+            req.preempt_on = po;
         }
         if rc.port_isolation {
             req.port_isolation = true;
         }
-        if req.port_range_base.is_none() {
+        if rc.port_range_base.is_some() {
             req.port_range_base = rc.port_range_base;
         }
-        if req.port_range_size.is_none() {
+        if rc.port_range_size.is_some() {
             req.port_range_size = rc.port_range_size;
         }
         if rc.netns || crate::runner::strip_netns_command_wrapper(&rc.command).1 {
@@ -1121,17 +1207,19 @@ fn apply_replay_policy_to_request(
             req.no_warm_pool = true;
         }
         if let Some(wt) = rc.wall_timeout_ms {
-            if req.wall_timeout_ms == DEFAULT_WALL_TIMEOUT_MS || req.wall_timeout_ms == 0 {
-                req.wall_timeout_ms = wt;
-            }
+            req.wall_timeout_ms = wt;
         }
         if let Some(ub) = rc.unmanaged_block_ms {
-            if req.unmanaged_block_ms == 2000 || req.unmanaged_block_ms == 0 {
-                req.unmanaged_block_ms = ub;
-            }
+            req.unmanaged_block_ms = ub;
         }
-        if rc.no_warm_pool {
+        if rc.no_warm_pool || rc.empty_home || rc.empty_path {
             req.no_warm_pool = true;
+        }
+        if req.inputs_hash.trim().is_empty() && !rc.inputs_hash.trim().is_empty() {
+            req.inputs_hash = rc.inputs_hash.clone();
+        }
+        if req.runtime_version.trim().is_empty() && !rc.runtime_version.trim().is_empty() {
+            req.runtime_version = rc.runtime_version.clone();
         }
     }
     if let Some(rec) = rec {
@@ -1195,11 +1283,41 @@ fn apply_replay_policy_to_request(
         if req.last_concurrent_step.is_none() {
             req.last_concurrent_step = t.last_concurrent_step;
         }
+        if !t.inputs_hash.trim().is_empty() && t.inputs_hash != req.inputs_hash {
+            req.inputs_hash = t.inputs_hash.clone();
+        }
+        if !t.runtime_version.trim().is_empty() && t.runtime_version != req.runtime_version {
+            req.runtime_version = t.runtime_version.clone();
+        }
+        if t.debug {
+            req.debug = true;
+        }
+        if t.snapshot != crate::snapshot::SnapshotRunConfig::default() {
+            req.snapshot = t.snapshot.clone();
+        }
     }
     if req.target_kind.trim().is_empty() {
         let cmd = rc.map(|c| c.command.as_slice()).unwrap_or(&[]);
         req.target_kind = infer_target_kind(req.runtime, &req.target, cmd);
     }
+}
+
+fn apply_replay_policy_to_request(
+    req: &mut RunRequest,
+    rec: Option<&RunRecord>,
+    rc: Option<&ProofReplayConfig>,
+    tmpl: Option<&RunRequest>,
+) {
+    apply_replay_policy_to_request_inner(req, rec, rc, tmpl, true);
+}
+
+fn apply_replay_policy_to_twin_request(
+    req: &mut RunRequest,
+    rec: Option<&RunRecord>,
+    rc: Option<&ProofReplayConfig>,
+    tmpl: Option<&RunRequest>,
+) {
+    apply_replay_policy_to_request_inner(req, rec, rc, tmpl, false);
 }
 
 /// Evaluate whether `rec` matches `expected_signature` when a non-empty signature is configured.
@@ -2489,6 +2607,28 @@ pub fn prove_schedule_causation(
         return Ok(proof);
     }
 
+    let merged_launch_policy = {
+        let mut p = load_recorded_launch_policy(&fail_rec, Some(&fail_dir));
+        let ap = adapter.launch_policy_override();
+        if ap.empty_home {
+            p.empty_home = true;
+            p.no_warm_pool = true;
+        }
+        if ap.empty_path {
+            p.empty_path = true;
+            p.no_warm_pool = true;
+        }
+        p
+    };
+    let wrapped_adapter;
+    let adapter: &dyn WorkerAdapter =
+        if merged_launch_policy.empty_home || merged_launch_policy.empty_path {
+            wrapped_adapter = LaunchPolicyRefAdapter::new(adapter, merged_launch_policy.clone());
+            &wrapped_adapter
+        } else {
+            adapter
+        };
+
     let guard = ProveProbeGuard::new(store, config, &[&fail_rec.run_id]);
     let mut outcome_breakdown = OutcomeBreakdown::default();
     outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
@@ -2499,7 +2639,7 @@ pub fn prove_schedule_causation(
         &base_req,
         config.max_probes.max(2),
         config.jobs,
-        config.no_warm_pool,
+        config.no_warm_pool || merged_launch_policy.no_warm_pool,
         false,
     )?;
     let mut probes_executed = 0usize;
@@ -2550,7 +2690,7 @@ pub fn prove_schedule_causation(
                 Some(fail_rec.seed),
                 probes_executed,
             )
-            .with_replay_metadata(&base_req, Some(&fail_rec))
+            .with_replay_metadata_and_policy(&base_req, Some(&fail_rec), Some(&merged_launch_policy))
             .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
             proof.outcome_breakdown = outcome_breakdown;
             proof.write_proof_file(&proof_path)?;
@@ -2838,7 +2978,7 @@ pub fn prove_schedule_causation(
             replay_config: None,
             signature_matched: None,
         }
-        .with_replay_metadata(&base_req, Some(&fail_rec))
+        .with_replay_metadata_and_policy(&base_req, Some(&fail_rec), Some(&merged_launch_policy))
         .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
@@ -2930,7 +3070,11 @@ pub fn prove_schedule_causation(
                     replay_config: None,
                     signature_matched: None,
                 }
-                .with_replay_metadata(&base_req, Some(&fail_rec))
+                .with_replay_metadata_and_policy(
+                    &base_req,
+                    Some(&fail_rec),
+                    Some(&merged_launch_policy),
+                )
                 .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
                 proof.write_proof_file(&proof_path)?;
                 return Ok(proof);
@@ -2961,7 +3105,7 @@ pub fn prove_schedule_causation(
                 Some(fail_rec.seed),
                 probes_executed,
             )
-            .with_replay_metadata(&base_req, Some(&fail_rec))
+            .with_replay_metadata_and_policy(&base_req, Some(&fail_rec), Some(&merged_launch_policy))
             .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
             proof.fail_twin = Some(TwinRunSummary::from_record(&det_rec));
             proof.verification.fail_replayed_identical = true;
@@ -3042,7 +3186,7 @@ pub fn prove_schedule_causation(
         Some(fail_rec.seed),
         probes_executed,
     )
-    .with_replay_metadata(&base_req, Some(&fail_rec))
+    .with_replay_metadata_and_policy(&base_req, Some(&fail_rec), Some(&merged_launch_policy))
     .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
     proof.outcome_breakdown = outcome_breakdown;
     proof.write_proof_file(&proof_path)?;
@@ -4006,9 +4150,33 @@ fn search_single_factor_witness(
     })
 }
 
-/// Overlay variables for the env dimensions `dims` at the values `req` carries, so every run of an
-/// env contrast is launched with the overlay its own request implies.
-fn env_dims_overlay(req: &RunRequest, dims: &[EnvDimension]) -> Vec<(String, String)> {
+fn merged_launch_policy_for_record(
+    rec: &RunRecord,
+    run_dir: Option<&Path>,
+    adapter: &dyn WorkerAdapter,
+) -> RecordedLaunchPolicy {
+    let mut p = load_recorded_launch_policy(rec, run_dir);
+    let ap = adapter.launch_policy_override();
+    if ap.empty_home {
+        p.empty_home = true;
+        p.no_warm_pool = true;
+    }
+    if ap.empty_path {
+        p.empty_path = true;
+        p.no_warm_pool = true;
+    }
+    p
+}
+
+/// Overlay variables for the env dimensions `dims` at the values `req` carries, plus active
+/// `empty_home` / `empty_path` launch-policy overrides, so every run of an env contrast is
+/// launched with the overlay its own configuration implies.
+fn env_dims_overlay_with_policy(
+    req: &RunRequest,
+    dims: &[EnvDimension],
+    empty_home: bool,
+    empty_path: bool,
+) -> Vec<(String, String)> {
     let mut vars = Vec::new();
     for dim in dims {
         let current = match dim {
@@ -4032,8 +4200,22 @@ fn env_dims_overlay(req: &RunRequest, dims: &[EnvDimension]) -> Vec<(String, Str
                 scrub_env: Some(req.perturbations.scrub_env),
                 ..Default::default()
             },
+            EnvDimension::EmptyHome => EnvFactorOverride {
+                empty_home: Some(empty_home),
+                ..Default::default()
+            },
+            EnvDimension::EmptyPath => EnvFactorOverride {
+                empty_path: Some(empty_path),
+                ..Default::default()
+            },
         };
         vars.extend(current.effective_env_vars());
+    }
+    if empty_home && !vars.iter().any(|(k, _)| k == "HOME") {
+        vars.push(("HOME".to_string(), String::new()));
+    }
+    if empty_path && !vars.iter().any(|(k, _)| k == "PATH") {
+        vars.push(("PATH".to_string(), String::new()));
     }
     vars
 }
@@ -4068,6 +4250,16 @@ pub fn prove_perturbation_causation(
         return Ok(proof);
     }
 
+    let merged_launch_policy = merged_launch_policy_for_record(&fail_rec, Some(&fail_dir), adapter);
+    let wrapped_adapter;
+    let adapter: &dyn WorkerAdapter =
+        if merged_launch_policy.empty_home || merged_launch_policy.empty_path {
+            wrapped_adapter = LaunchPolicyRefAdapter::new(adapter, merged_launch_policy.clone());
+            &wrapped_adapter
+        } else {
+            adapter
+        };
+
     let guard = ProveProbeGuard::new(store, config, &[&fail_rec.run_id]);
     let mut outcome_breakdown = OutcomeBreakdown::default();
     outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
@@ -4089,7 +4281,7 @@ pub fn prove_perturbation_causation(
             Some(fail_rec.seed),
             0,
         )
-        .with_replay_metadata(&full_req, Some(&fail_rec))
+        .with_replay_metadata_and_policy(&full_req, Some(&fail_rec), Some(&merged_launch_policy))
         .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
         proof.outcome_breakdown = outcome_breakdown;
         proof.write_proof_file(&proof_path)?;
@@ -4137,7 +4329,7 @@ pub fn prove_perturbation_causation(
         &full_req,
         config.max_probes.max(2),
         config.jobs,
-        config.no_warm_pool,
+        config.no_warm_pool || merged_launch_policy.no_warm_pool,
         false,
     )?;
     let mut warm_run_idx = 0usize;
@@ -4182,7 +4374,7 @@ pub fn prove_perturbation_causation(
                 Some(fail_rec.seed),
                 probes_executed,
             )
-            .with_replay_metadata(&full_req, Some(&fail_rec))
+            .with_replay_metadata_and_policy(&full_req, Some(&fail_rec), Some(&merged_launch_policy))
             .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
             proof.outcome_breakdown = outcome_breakdown;
             proof.write_proof_file(&proof_path)?;
@@ -4250,7 +4442,7 @@ pub fn prove_perturbation_causation(
         replay_config: None,
         signature_matched: None,
     }
-    .with_replay_metadata(&full_req, Some(&fail_rec))
+    .with_replay_metadata_and_policy(&full_req, Some(&fail_rec), Some(&merged_launch_policy))
     .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
     if !w.single_active {
         if let Some(ref mut rc) = proof.replay_config {
@@ -4272,6 +4464,8 @@ pub struct EnvFactorOverride {
     pub virtual_cpus: Option<u32>,
     pub listdir_shuffle: Option<bool>,
     pub scrub_env: Option<bool>,
+    pub empty_home: Option<bool>,
+    pub empty_path: Option<bool>,
 }
 
 impl EnvFactorOverride {
@@ -4321,6 +4515,12 @@ impl EnvFactorOverride {
                     if ls { "true" } else { "false" }.to_string(),
                 ));
             }
+        }
+        if self.empty_home == Some(true) && !has_key(&vars, "HOME") {
+            vars.push(("HOME".to_string(), String::new()));
+        }
+        if self.empty_path == Some(true) && !has_key(&vars, "PATH") {
+            vars.push(("PATH".to_string(), String::new()));
         }
         vars
     }
@@ -4549,6 +4749,8 @@ enum EnvDimension {
     VirtualCpus(u32),
     ListdirShuffle,
     ScrubEnv,
+    EmptyHome,
+    EmptyPath,
 }
 
 impl EnvDimension {
@@ -4559,6 +4761,16 @@ impl EnvDimension {
             EnvDimension::VirtualCpus(_) => "virtualCpus",
             EnvDimension::ListdirShuffle => "listdirShuffle",
             EnvDimension::ScrubEnv => "scrubEnv",
+            EnvDimension::EmptyHome => "empty_home",
+            EnvDimension::EmptyPath => "empty_path",
+        }
+    }
+
+    fn contrast_field(&self) -> &'static str {
+        match self {
+            EnvDimension::EmptyHome => "env:HOME",
+            EnvDimension::EmptyPath => "env:PATH",
+            _ => self.name(),
         }
     }
 
@@ -4624,11 +4836,40 @@ impl EnvDimension {
                     ..Default::default()
                 },
             ),
+            EnvDimension::EmptyHome => (
+                EnvFactorOverride {
+                    value_label: "default".to_string(),
+                    empty_home: Some(false),
+                    ..Default::default()
+                },
+                EnvFactorOverride {
+                    value_label: "<empty>".to_string(),
+                    env_vars: vec![("HOME".to_string(), String::new())],
+                    empty_home: Some(true),
+                    ..Default::default()
+                },
+            ),
+            EnvDimension::EmptyPath => (
+                EnvFactorOverride {
+                    value_label: "default".to_string(),
+                    empty_path: Some(false),
+                    ..Default::default()
+                },
+                EnvFactorOverride {
+                    value_label: "<empty>".to_string(),
+                    env_vars: vec![("PATH".to_string(), String::new())],
+                    empty_path: Some(true),
+                    ..Default::default()
+                },
+            ),
         }
     }
 }
 
-fn non_default_env_dimensions(rec: &RunRecord) -> Vec<EnvDimension> {
+fn non_default_env_dimensions_with_policy(
+    rec: &RunRecord,
+    policy: &RecordedLaunchPolicy,
+) -> Vec<EnvDimension> {
     let mut dims = Vec::new();
     if !rec.timezone.is_empty() && rec.timezone != DEFAULT_TIMEZONE {
         dims.push(EnvDimension::Timezone(rec.timezone.clone()));
@@ -4644,6 +4885,12 @@ fn non_default_env_dimensions(rec: &RunRecord) -> Vec<EnvDimension> {
     }
     if rec.perturbations.scrub_env {
         dims.push(EnvDimension::ScrubEnv);
+    }
+    if policy.empty_home {
+        dims.push(EnvDimension::EmptyHome);
+    }
+    if policy.empty_path {
+        dims.push(EnvDimension::EmptyPath);
     }
     dims
 }
@@ -4724,38 +4971,43 @@ pub fn prove_env_causation(
     let mut outcome_breakdown = OutcomeBreakdown::default();
     outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
 
+    let fail_policy = merged_launch_policy_for_record(&fail_rec, Some(&fail_dir), adapter);
     let full_req = build_request_from_record_with_dir(&fail_rec, config, Some(&fail_dir));
     let clean_req = clean_env_request(&full_req);
-    let dims = non_default_env_dimensions(&fail_rec);
+    let dims = non_default_env_dimensions_with_policy(&fail_rec, &fail_policy);
     let mut probes_executed = 0usize;
 
     if !dims.is_empty() {
         // Every run carries the overlay its own request implies, so FULL/CLEAN and their one-factor
         // variants differ in the factor's field and that factor's overlay variables only.
-        let spec_for = |req: RunRequest| ContrastSpec {
-            env: env_dims_overlay(&req, &dims),
+        let spec_for = |req: RunRequest, empty_home: bool, empty_path: bool| ContrastSpec {
+            env: env_dims_overlay_with_policy(&req, &dims, empty_home, empty_path),
             req,
         };
-        let full = spec_for(full_req.clone());
-        let clean = spec_for(clean_req.clone());
+        let full = spec_for(full_req.clone(), fail_policy.empty_home, fail_policy.empty_path);
+        let clean = spec_for(clean_req.clone(), false, false);
         let candidates: Vec<FactorCandidate> = dims
             .iter()
             .map(|dim| {
                 let (pass_ov, fail_ov) = dim.overrides();
                 let mut minus = full_req.clone();
                 pass_ov.apply_to_request(&mut minus);
+                let minus_eh = !matches!(dim, EnvDimension::EmptyHome) && fail_policy.empty_home;
+                let minus_ep = !matches!(dim, EnvDimension::EmptyPath) && fail_policy.empty_path;
                 let mut plus = clean_req.clone();
                 fail_ov.apply_to_request(&mut plus);
+                let plus_eh = matches!(dim, EnvDimension::EmptyHome);
+                let plus_ep = matches!(dim, EnvDimension::EmptyPath);
                 FactorCandidate {
-                    field: dim.name().to_string(),
+                    field: dim.contrast_field().to_string(),
                     env_keys: pass_ov
                         .effective_env_vars()
                         .into_iter()
                         .chain(fail_ov.effective_env_vars())
                         .map(|(k, _)| k)
                         .collect(),
-                    full_minus: spec_for(minus),
-                    clean_plus: spec_for(plus),
+                    full_minus: spec_for(minus, minus_eh, minus_ep),
+                    clean_plus: spec_for(plus, plus_eh, plus_ep),
                 }
             })
             .collect();
@@ -4789,7 +5041,7 @@ pub fn prove_env_causation(
                     Some(fail_rec.seed),
                     probes_executed,
                 )
-                .with_replay_metadata(&full_req, Some(&fail_rec))
+                .with_replay_metadata_and_policy(&full_req, Some(&fail_rec), Some(&fail_policy))
                 .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
                 proof.outcome_breakdown = outcome_breakdown;
                 proof.write_proof_file(&proof_path)?;
@@ -4855,7 +5107,7 @@ pub fn prove_env_causation(
             replay_config: None,
             signature_matched: None,
         }
-        .with_replay_metadata(&full_req, Some(&fail_rec))
+        .with_replay_metadata_and_policy(&full_req, Some(&fail_rec), Some(&fail_policy))
         .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
         if !w.single_active {
             if let Some(ref mut rc) = proof.replay_config {
@@ -4887,22 +5139,26 @@ pub fn prove_env_causation(
                     EnvFactorKind::EmptyHome => (
                         EnvFactorOverride {
                             value_label: "default".to_string(),
+                            empty_home: Some(false),
                             ..Default::default()
                         },
                         EnvFactorOverride {
                             value_label: "<empty>".to_string(),
                             env_vars: vec![("HOME".to_string(), String::new())],
+                            empty_home: Some(true),
                             ..Default::default()
                         },
                     ),
                     EnvFactorKind::EmptyPath => (
                         EnvFactorOverride {
                             value_label: "default".to_string(),
+                            empty_path: Some(false),
                             ..Default::default()
                         },
                         EnvFactorOverride {
                             value_label: "<empty>".to_string(),
                             env_vars: vec![("PATH".to_string(), String::new())],
+                            empty_path: Some(true),
                             ..Default::default()
                         },
                     ),
@@ -4945,7 +5201,7 @@ pub fn prove_env_causation(
                     proof.original_run_id = Some(fail_rec.run_id.clone());
                     proof.outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
                     let proof = proof
-                        .with_replay_metadata(&full_req, Some(&fail_rec))
+                        .with_replay_metadata_and_policy(&full_req, Some(&fail_rec), Some(&fail_policy))
                         .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
                     proof.write_proof_file(&proof_path)?;
                     return Ok(proof);
@@ -4965,7 +5221,7 @@ pub fn prove_env_causation(
         Some(fail_rec.seed),
         probes_executed,
     )
-    .with_replay_metadata(&full_req, Some(&fail_rec))
+    .with_replay_metadata_and_policy(&full_req, Some(&fail_rec), Some(&fail_policy))
     .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
     proof.outcome_breakdown = outcome_breakdown;
     proof.write_proof_file(&proof_path)?;
@@ -5991,7 +6247,10 @@ pub fn prove_auto(
         remaining.max_probes -= proof.probes_executed;
     }
 
-    if remaining.max_probes > 0 && !non_default_env_dimensions(&fail_rec).is_empty() {
+    let fail_policy = load_recorded_launch_policy(&fail_rec, Some(&fail_dir));
+    if remaining.max_probes > 0
+        && !non_default_env_dimensions_with_policy(&fail_rec, &fail_policy).is_empty()
+    {
         let mut proof = prove_env_causation(store, adapter, fail_run_id, &remaining)?;
         if proof.verdict == ProofVerdict::ProvenInputCausal
             || proof.probes_executed >= remaining.max_probes
@@ -6086,6 +6345,347 @@ fn validate_reconstructed_policy(
     Ok(())
 }
 
+/// Role of a stored [`RunRecord`] being matched against a [`CausalProof`] before reuse.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoredRecordRole {
+    Original,
+    PassTwin,
+    FailTwin,
+    SufficiencyPassTwin,
+    SufficiencyFailTwin,
+}
+
+fn normalized_granularity(g: &str) -> &str {
+    let trimmed = g.trim();
+    if trimmed.is_empty() {
+        "full"
+    } else {
+        trimmed
+    }
+}
+
+fn normalized_vcpus(v: u32) -> u32 {
+    if v == 0 {
+        DEFAULT_VIRTUAL_CPUS
+    } else {
+        v
+    }
+}
+
+fn normalized_timezone_for_compare<'a>(
+    tz: &'a str,
+    p: &PerturbationConfig,
+    seed: u64,
+) -> &'a str {
+    let trimmed = tz.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_TIMEZONE;
+    }
+    if p.tz_chaos && trimmed == crate::prng::perturbation_caps::chaos_timezone_for_seed(seed) {
+        return DEFAULT_TIMEZONE;
+    }
+    if p.clock_epoch == Some(ClockEpoch::Dst) && trimmed == "America/Los_Angeles" {
+        return DEFAULT_TIMEZONE;
+    }
+    trimmed
+}
+
+fn normalized_locale_for_compare<'a>(
+    loc: &'a str,
+    p: &PerturbationConfig,
+    seed: u64,
+) -> &'a str {
+    let trimmed = loc.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_LOCALE;
+    }
+    if p.locale_chaos && trimmed == crate::prng::perturbation_caps::chaos_locale_for_seed(seed) {
+        return DEFAULT_LOCALE;
+    }
+    trimmed
+}
+
+fn normalized_perturbations_for_compare(p: &PerturbationConfig) -> PerturbationConfig {
+    let mut out = p.clone();
+    out.target_kind = None;
+    out.preempt_on = None;
+    out.calibration = Default::default();
+    out
+}
+
+/// Validate that a stored [`RunRecord`] matches `proof` (and its embedded `replayConfig`, when
+/// present) for `role` before trusting it in verification or adapter resolution.
+pub fn validate_stored_record_against_proof(
+    proof: &CausalProof,
+    rec: &RunRecord,
+    role: StoredRecordRole,
+) -> std::result::Result<(), String> {
+    let expected_target = proof
+        .replay_config
+        .as_ref()
+        .and_then(|rc| (!rc.target.trim().is_empty()).then_some(rc.target.as_str()))
+        .or(proof.replay_target.as_deref())
+        .or(proof.target.as_deref())
+        .filter(|s| !s.trim().is_empty());
+    if let Some(target) = expected_target {
+        if rec.target != target {
+            return Err(format!(
+                "stored run '{}' target '{}' does not match proof target '{}'",
+                rec.run_id, rec.target, target
+            ));
+        }
+    }
+
+    match role {
+        StoredRecordRole::PassTwin => {
+            if let Some(pt) = proof.pass_twin.as_ref() {
+                if rec.run_id == pt.run_id && rec.status != pt.status {
+                    return Err(format!(
+                        "stored pass twin '{}' status '{}' does not match proof status '{}'",
+                        rec.run_id, rec.status, pt.status
+                    ));
+                }
+            }
+        }
+        StoredRecordRole::FailTwin => {
+            if let Some(ft) = proof.fail_twin.as_ref() {
+                if rec.run_id == ft.run_id && rec.status != ft.status {
+                    return Err(format!(
+                        "stored fail twin '{}' status '{}' does not match proof status '{}'",
+                        rec.run_id, rec.status, ft.status
+                    ));
+                }
+            }
+        }
+        StoredRecordRole::Original
+        | StoredRecordRole::SufficiencyPassTwin
+        | StoredRecordRole::SufficiencyFailTwin => {}
+    }
+
+    let Some(rc) = proof.replay_config.as_ref() else {
+        if matches!(role, StoredRecordRole::Original) || proof.pivot.is_none() {
+            if let Some(seed) = proof.seed {
+                if rec.seed != seed {
+                    return Err(format!(
+                        "stored run '{}' seed {} does not match proof seed {}",
+                        rec.run_id, rec.seed, seed
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    };
+
+    if rec.runtime != rc.runtime {
+        return Err(format!(
+            "stored run '{}' runtime '{}' does not match replayConfig runtime '{}'",
+            rec.run_id, rec.runtime, rc.runtime
+        ));
+    }
+    if rc.max_steps > 0 && rec.max_steps != rc.max_steps {
+        return Err(format!(
+            "stored run '{}' maxSteps {} does not match replayConfig {}",
+            rec.run_id, rec.max_steps, rc.max_steps
+        ));
+    }
+    if rc.timeout_virtual_ns > 0 && rec.timeout_virtual_ns != rc.timeout_virtual_ns {
+        return Err(format!(
+            "stored run '{}' timeoutVirtualNs {} does not match replayConfig {}",
+            rec.run_id, rec.timeout_virtual_ns, rc.timeout_virtual_ns
+        ));
+    }
+    if normalized_granularity(&rec.granularity) != normalized_granularity(&rc.granularity) {
+        return Err(format!(
+            "stored run '{}' granularity '{}' does not match replayConfig '{}'",
+            rec.run_id, rec.granularity, rc.granularity
+        ));
+    }
+    if rec.detect_external_io != rc.detect_external_io
+        || rec.fail_on_external_io != rc.fail_on_external_io
+    {
+        return Err(format!(
+            "stored run '{}' external I/O flags do not match replayConfig",
+            rec.run_id
+        ));
+    }
+    if !rc.inputs_hash.trim().is_empty()
+        && !rec.inputs_hash.trim().is_empty()
+        && rec.inputs_hash != rc.inputs_hash
+    {
+        return Err(format!(
+            "stored run '{}' inputsHash '{}' does not match replayConfig '{}'",
+            rec.run_id, rec.inputs_hash, rc.inputs_hash
+        ));
+    }
+
+    let proof_kind = verification_kind(proof).ok();
+    let expected_seed = proof.seed.unwrap_or(rc.seed);
+
+    if role == StoredRecordRole::Original {
+        if rec.strategy != rc.strategy {
+            return Err(format!(
+                "stored run '{}' strategy '{}' does not match replayConfig '{}'",
+                rec.run_id, rec.strategy, rc.strategy
+            ));
+        }
+        if rec.seed != expected_seed {
+            return Err(format!(
+                "stored run '{}' seed {} does not match proof seed {}",
+                rec.run_id, rec.seed, expected_seed
+            ));
+        }
+        if rec.depth != rc.depth {
+            return Err(format!(
+                "stored run '{}' depth {} does not match replayConfig {}",
+                rec.run_id, rec.depth, rc.depth
+            ));
+        }
+        if rec.fault_inject != rc.fault_inject {
+            return Err(format!(
+                "stored run '{}' faultInject does not match replayConfig",
+                rec.run_id
+            ));
+        }
+        if normalized_perturbations_for_compare(&rec.perturbations)
+            != normalized_perturbations_for_compare(&rc.perturbations)
+        {
+            return Err(format!(
+                "stored run '{}' perturbations/clockEpochMs do not match replayConfig",
+                rec.run_id
+            ));
+        }
+        if normalized_vcpus(rec.virtual_cpus) != normalized_vcpus(rc.virtual_cpus)
+            || normalized_timezone_for_compare(&rec.timezone, &rec.perturbations, rec.seed)
+                != normalized_timezone_for_compare(&rc.timezone, &rc.perturbations, expected_seed)
+            || normalized_locale_for_compare(&rec.locale, &rec.perturbations, rec.seed)
+                != normalized_locale_for_compare(&rc.locale, &rc.perturbations, expected_seed)
+        {
+            return Err(format!(
+                "stored run '{}' virtual environment does not match replayConfig",
+                rec.run_id
+            ));
+        }
+        return Ok(());
+    }
+
+    if proof_kind == Some(VerifyKind::Factor) {
+        let factor = proof
+            .factor
+            .as_ref()
+            .ok_or_else(|| "factor proof missing factor".to_string())?;
+        if rec.strategy != rc.strategy || rec.seed != expected_seed || rec.depth != rc.depth {
+            return Err(format!(
+                "stored factor twin '{}' strategy/seed/depth does not match replayConfig",
+                rec.run_id
+            ));
+        }
+        let mut exp = rc.to_run_request(rec.target.clone(), expected_seed);
+        if matches!(
+            role,
+            StoredRecordRole::SufficiencyPassTwin | StoredRecordRole::SufficiencyFailTwin
+        ) {
+            if factor.kind == "perturbation" {
+                normalize_perturbation_chaos_zone_locale(&mut exp);
+                for p in enumerate_active_perturbations_for_request(&exp) {
+                    p.set_enabled(&mut exp, false);
+                }
+                normalize_perturbation_chaos_zone_locale(&mut exp);
+            } else if factor.kind == "env" {
+                exp = clean_env_request(&exp);
+            }
+        } else if factor.kind == "perturbation" {
+            normalize_perturbation_chaos_zone_locale(&mut exp);
+        }
+        let is_fail = matches!(
+            role,
+            StoredRecordRole::FailTwin | StoredRecordRole::SufficiencyFailTwin
+        );
+        let _ = apply_factor_value(&mut exp, factor, is_fail);
+        if factor.kind == "perturbation" {
+            normalize_perturbation_chaos_zone_locale(&mut exp);
+        }
+        if rec.fault_inject != exp.fault_inject
+            || normalized_perturbations_for_compare(&rec.perturbations)
+                != normalized_perturbations_for_compare(&exp.perturbations)
+            || normalized_vcpus(rec.virtual_cpus) != normalized_vcpus(exp.virtual_cpus)
+            || normalized_timezone_for_compare(&rec.timezone, &rec.perturbations, rec.seed)
+                != normalized_timezone_for_compare(&exp.timezone, &exp.perturbations, expected_seed)
+            || normalized_locale_for_compare(&rec.locale, &rec.perturbations, rec.seed)
+                != normalized_locale_for_compare(&exp.locale, &exp.perturbations, expected_seed)
+        {
+            return Err(format!(
+                "stored factor twin '{}' config/perturbations do not match proof factor",
+                rec.run_id
+            ));
+        }
+        return Ok(());
+    }
+
+    if proof_kind == Some(VerifyKind::Deterministic)
+        || (proof.pivot.is_none() && proof.factor.is_none())
+    {
+        let valid_det_sched = (rec.strategy == StrategyKind::Pct && rec.depth == 1)
+            || (rec.strategy == rc.strategy && rec.depth == rc.depth);
+        if !valid_det_sched || rec.seed != expected_seed {
+            return Err(format!(
+                "stored deterministic twin '{}' schedule/seed does not match replayConfig",
+                rec.run_id
+            ));
+        }
+    } else {
+        // Schedule twin: fork searches `[base_req.depth, 0]` with `derive_seed` continuations.
+        if rec.strategy != rc.strategy || (rec.depth != rc.depth && rec.depth != 0) {
+            return Err(format!(
+                "stored schedule twin '{}' strategy/depth does not match replayConfig",
+                rec.run_id
+            ));
+        }
+    }
+
+    if rec.fault_inject != rc.fault_inject
+        || normalized_perturbations_for_compare(&rec.perturbations)
+            != normalized_perturbations_for_compare(&rc.perturbations)
+        || normalized_vcpus(rec.virtual_cpus) != normalized_vcpus(rc.virtual_cpus)
+        || normalized_timezone_for_compare(&rec.timezone, &rec.perturbations, rec.seed)
+            != normalized_timezone_for_compare(&rc.timezone, &rc.perturbations, expected_seed)
+        || normalized_locale_for_compare(&rec.locale, &rec.perturbations, rec.seed)
+            != normalized_locale_for_compare(&rc.locale, &rc.perturbations, expected_seed)
+    {
+        return Err(format!(
+            "stored twin '{}' perturbations/clockEpochMs/env do not match replayConfig",
+            rec.run_id
+        ));
+    }
+    Ok(())
+}
+
+fn find_validated_store_record(
+    store: &RunStore,
+    proof: &CausalProof,
+) -> Option<(RunRecord, PathBuf)> {
+    for (candidate_opt, role) in [
+        (proof.original_run_id.as_deref(), StoredRecordRole::Original),
+        (
+            proof.fail_twin.as_ref().map(|t| t.run_id.as_str()),
+            StoredRecordRole::FailTwin,
+        ),
+        (
+            proof.pass_twin.as_ref().map(|t| t.run_id.as_str()),
+            StoredRecordRole::PassTwin,
+        ),
+    ] {
+        let Some(candidate_id) = candidate_opt else {
+            continue;
+        };
+        if let Ok((rec, run_dir)) = store.read_run_record(candidate_id) {
+            if validate_stored_record_against_proof(proof, &rec, role).is_ok() {
+                return Some((rec, run_dir));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 fn fallback_request_for_proof(
     store: Option<&RunStore>,
@@ -6099,39 +6699,7 @@ fn fallback_request_for_proof_with_template(
     proof: &CausalProof,
     template_req: Option<&RunRequest>,
 ) -> std::result::Result<RunRequest, UnreconstructiblePolicyError> {
-    if let Some(store) = store {
-        for candidate_id in [
-            proof.original_run_id.as_deref(),
-            proof.fail_twin.as_ref().map(|t| t.run_id.as_str()),
-            proof.pass_twin.as_ref().map(|t| t.run_id.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Ok((rec, run_dir)) = store.read_run_record(candidate_id) {
-                let mut prove_cfg = ProveConfig::default();
-                prove_cfg.template_req = template_req.cloned();
-                let mut req =
-                    build_request_from_record_with_dir(&rec, &prove_cfg, Some(&run_dir));
-                apply_replay_policy_to_request(
-                    &mut req,
-                    Some(&rec),
-                    proof.replay_config.as_ref(),
-                    template_req,
-                );
-                if let Some(seed) = proof.seed {
-                    req.seed = seed;
-                }
-                validate_reconstructed_policy(
-                    &req,
-                    true,
-                    proof.replay_config.as_ref(),
-                    template_req,
-                )?;
-                return Ok(req);
-            }
-        }
-    }
+    let valid_store_rec = store.and_then(|s| find_validated_store_record(s, proof));
 
     if let Some(rc) = &proof.replay_config {
         let target = proof
@@ -6144,9 +6712,50 @@ fn fallback_request_for_proof_with_template(
                     "proof replayConfig has no target for verification",
                 )
             })?;
+        // Authoritatively reconstruct from embedded replayConfig first.
         let mut req = rc.to_run_request(target, proof.seed.unwrap_or(rc.seed));
-        apply_replay_policy_to_request(&mut req, None, Some(rc), template_req);
-        validate_reconstructed_policy(&req, false, Some(rc), template_req)?;
+        let valid_rec_ref = valid_store_rec.as_ref().map(|(r, _)| r);
+        apply_replay_policy_to_request(&mut req, valid_rec_ref, Some(rc), template_req);
+        if let Some((rec, run_dir)) = valid_store_rec.as_ref() {
+            let policy = load_recorded_launch_policy(rec, Some(run_dir));
+            if req.unmanaged_block_ms == 2000 && policy.unmanaged_block_ms.is_some() {
+                req.unmanaged_block_ms = policy.unmanaged_block_ms.unwrap_or(2000);
+            }
+            if policy.port_isolation && !req.port_isolation {
+                req.port_isolation = true;
+            }
+            if req.port_range_base.is_none() {
+                req.port_range_base = policy.port_range_base;
+            }
+            if req.port_range_size.is_none() {
+                req.port_range_size = policy.port_range_size;
+            }
+            if policy.netns {
+                req.netns = true;
+                req.no_warm_pool = true;
+            }
+            if policy.no_warm_pool {
+                req.no_warm_pool = true;
+            }
+        }
+        validate_reconstructed_policy(
+            &req,
+            valid_store_rec.is_some(),
+            Some(rc),
+            template_req,
+        )?;
+        return Ok(req);
+    }
+
+    if let Some((rec, run_dir)) = valid_store_rec {
+        let mut prove_cfg = ProveConfig::default();
+        prove_cfg.template_req = template_req.cloned();
+        let mut req = build_request_from_record_with_dir(&rec, &prove_cfg, Some(&run_dir));
+        apply_replay_policy_to_request(&mut req, Some(&rec), None, template_req);
+        if let Some(seed) = proof.seed {
+            req.seed = seed;
+        }
+        validate_reconstructed_policy(&req, true, None, template_req)?;
         return Ok(req);
     }
 
@@ -6165,7 +6774,7 @@ fn fallback_request_for_proof_with_template(
     }
 
     Err(UnreconstructiblePolicyError::new(
-        "proof has neither store records nor embedded replayConfig; original execution policy cannot be reconstructed",
+        "proof has neither valid stored runs nor embedded replayConfig; original execution policy cannot be reconstructed",
     ))
 }
 
@@ -7131,8 +7740,46 @@ fn verify_schedule_proof(
         .context("schedule proof missing pivot")?;
     let mut probes = 0usize;
 
+    let proof_launch_policy = {
+        let mut p = proof
+            .replay_config
+            .as_ref()
+            .map(ProofReplayConfig::launch_policy)
+            .unwrap_or_default();
+        if let Some((rec, dir)) = find_validated_store_record(store, proof) {
+            let dp = load_recorded_launch_policy(&rec, Some(&dir));
+            if dp.empty_home {
+                p.empty_home = true;
+                p.no_warm_pool = true;
+            }
+            if dp.empty_path {
+                p.empty_path = true;
+                p.no_warm_pool = true;
+            }
+        }
+        let ap = adapter.launch_policy_override();
+        if ap.empty_home {
+            p.empty_home = true;
+            p.no_warm_pool = true;
+        }
+        if ap.empty_path {
+            p.empty_path = true;
+            p.no_warm_pool = true;
+        }
+        p
+    };
+    let wrapped_adapter;
+    let adapter: &dyn WorkerAdapter =
+        if proof_launch_policy.empty_home || proof_launch_policy.empty_path {
+            wrapped_adapter = LaunchPolicyRefAdapter::new(adapter, proof_launch_policy.clone());
+            &wrapped_adapter
+        } else {
+            adapter
+        };
+
     // A. Exact path: the stored twins are the proof's twins (eligible, matching status, non-empty
-    // event hash, and failure fingerprint) and both still replay identically under reconstructed policy.
+    // event hash, failure fingerprint, AND matching replayConfig metadata) and both still replay
+    // identically under reconstructed policy.
     if let (Some(pt), Some(ft)) = (&proof.pass_twin, &proof.fail_twin) {
         if let (Ok((p_rec, p_dir)), Ok((f_rec, f_dir))) = (
             store.read_run_record(&pt.run_id),
@@ -7140,6 +7787,10 @@ fn verify_schedule_proof(
         ) {
             if twin_summary_matches(pt, &p_rec, EvidenceRole::PassingTwin)
                 && twin_summary_matches(ft, &f_rec, EvidenceRole::FailingTwin)
+                && validate_stored_record_against_proof(proof, &p_rec, StoredRecordRole::PassTwin)
+                    .is_ok()
+                && validate_stored_record_against_proof(proof, &f_rec, StoredRecordRole::FailTwin)
+                    .is_ok()
                 && p_dir.join("schedule.bin").is_file()
                 && f_dir.join("schedule.bin").is_file()
             {
@@ -7149,13 +7800,13 @@ fn verify_schedule_proof(
                     build_request_from_record_with_dir(&p_rec, &prove_cfg, Some(&p_dir));
                 let mut f_req =
                     build_request_from_record_with_dir(&f_rec, &prove_cfg, Some(&f_dir));
-                apply_replay_policy_to_request(
+                apply_replay_policy_to_twin_request(
                     &mut p_req,
                     Some(&p_rec),
                     proof.replay_config.as_ref(),
                     template_req,
                 );
-                apply_replay_policy_to_request(
+                apply_replay_policy_to_twin_request(
                     &mut f_req,
                     Some(&f_rec),
                     proof.replay_config.as_ref(),
@@ -7490,6 +8141,42 @@ fn verify_deterministic_proof(
     proof: &CausalProof,
     template_req: Option<&RunRequest>,
 ) -> Result<CausalProof> {
+    let proof_launch_policy = {
+        let mut p = proof
+            .replay_config
+            .as_ref()
+            .map(ProofReplayConfig::launch_policy)
+            .unwrap_or_default();
+        if let Some((rec, dir)) = find_validated_store_record(store, proof) {
+            let dp = load_recorded_launch_policy(&rec, Some(&dir));
+            if dp.empty_home {
+                p.empty_home = true;
+                p.no_warm_pool = true;
+            }
+            if dp.empty_path {
+                p.empty_path = true;
+                p.no_warm_pool = true;
+            }
+        }
+        let ap = adapter.launch_policy_override();
+        if ap.empty_home {
+            p.empty_home = true;
+            p.no_warm_pool = true;
+        }
+        if ap.empty_path {
+            p.empty_path = true;
+            p.no_warm_pool = true;
+        }
+        p
+    };
+    let wrapped_adapter;
+    let adapter: &dyn WorkerAdapter =
+        if proof_launch_policy.empty_home || proof_launch_policy.empty_path {
+            wrapped_adapter = LaunchPolicyRefAdapter::new(adapter, proof_launch_policy);
+            &wrapped_adapter
+        } else {
+            adapter
+        };
     let reference = proof_failure_fingerprint(proof);
     let reference_text = describe_reference_fingerprint(reference.as_ref());
     let mut req = match fallback_request_for_proof_with_template(Some(store), proof, template_req)
@@ -7729,30 +8416,44 @@ fn reconstruct_sufficiency_contrast(
     let rc_opt = proof.replay_config.as_ref();
     let stored_suff_pass = rc_opt
         .and_then(|rc| rc.sufficiency_pass_twin.as_ref())
-        .and_then(|t| store.read_run_record(&t.run_id).ok());
+        .and_then(|t| store.read_run_record(&t.run_id).ok())
+        .filter(|(rec, _)| {
+            validate_stored_record_against_proof(
+                proof,
+                rec,
+                StoredRecordRole::SufficiencyPassTwin,
+            )
+            .is_ok()
+        });
     let has_stored_context = stored_suff_pass.is_some()
-        || proof
-            .original_run_id
-            .as_deref()
-            .is_some_and(|id| store.read_run_record(id).is_ok())
-        || proof
-            .fail_twin
-            .as_ref()
-            .is_some_and(|t| store.read_run_record(&t.run_id).is_ok())
-        || proof
-            .pass_twin
-            .as_ref()
-            .is_some_and(|t| store.read_run_record(&t.run_id).is_ok());
+        || proof.original_run_id.as_deref().is_some_and(|id| {
+            store.read_run_record(id).ok().is_some_and(|(rec, _)| {
+                validate_stored_record_against_proof(proof, &rec, StoredRecordRole::Original)
+                    .is_ok()
+            })
+        })
+        || proof.fail_twin.as_ref().is_some_and(|t| {
+            store.read_run_record(&t.run_id).ok().is_some_and(|(rec, _)| {
+                validate_stored_record_against_proof(proof, &rec, StoredRecordRole::FailTwin)
+                    .is_ok()
+            })
+        })
+        || proof.pass_twin.as_ref().is_some_and(|t| {
+            store.read_run_record(&t.run_id).ok().is_some_and(|(rec, _)| {
+                validate_stored_record_against_proof(proof, &rec, StoredRecordRole::PassTwin)
+                    .is_ok()
+            })
+        });
     if rc_opt.is_none() && !has_stored_context {
         return Err(
-            "replayConfig and stored runs are missing, so the clean baseline cannot be reconstructed"
+            "replayConfig and valid stored runs are missing, so the clean baseline cannot be reconstructed"
                 .to_string(),
         );
     }
 
     let mut clean_req = if let Some((rec, dir)) = stored_suff_pass.as_ref() {
         let mut req = build_request_from_record_with_dir(rec, &ProveConfig::default(), Some(dir));
-        apply_replay_policy_to_request(&mut req, Some(rec), rc_opt, None);
+        apply_replay_policy_to_twin_request(&mut req, Some(rec), rc_opt, None);
         req
     } else {
         match factor.kind.as_str() {
@@ -7794,18 +8495,29 @@ fn reconstruct_sufficiency_contrast(
 
     let mut clean_plus_req = if let Some(t) = rc_opt.and_then(|rc| rc.sufficiency_fail_twin.as_ref()) {
         if let Ok((rec, dir)) = store.read_run_record(&t.run_id) {
-            let mut r = build_request_from_record_with_dir(&rec, &ProveConfig::default(), Some(&dir));
-            apply_replay_policy_to_request(&mut r, Some(&rec), rc_opt, None);
-            if factor.kind == "perturbation" {
-                normalize_perturbation_chaos_zone_locale(&mut r);
-                for p in enumerate_active_perturbations_for_request(&r) {
-                    p.set_enabled(&mut r, false);
+            if validate_stored_record_against_proof(
+                proof,
+                &rec,
+                StoredRecordRole::SufficiencyFailTwin,
+            )
+            .is_ok()
+            {
+                let mut r =
+                    build_request_from_record_with_dir(&rec, &ProveConfig::default(), Some(&dir));
+                apply_replay_policy_to_twin_request(&mut r, Some(&rec), rc_opt, None);
+                if factor.kind == "perturbation" {
+                    normalize_perturbation_chaos_zone_locale(&mut r);
+                    for p in enumerate_active_perturbations_for_request(&r) {
+                        p.set_enabled(&mut r, false);
+                    }
+                    normalize_perturbation_chaos_zone_locale(&mut r);
+                } else if factor.kind == "env" {
+                    r = clean_env_request(&r);
                 }
-                normalize_perturbation_chaos_zone_locale(&mut r);
-            } else if factor.kind == "env" {
-                r = clean_env_request(&r);
+                r
+            } else {
+                clean_req.clone()
             }
-            r
         } else {
             clean_req.clone()
         }
@@ -7830,12 +8542,18 @@ fn reconstruct_sufficiency_contrast(
         Vec::new()
     };
     let clean_env = if factor.kind == "env" {
-        merge_env_overrides(env_dims_overlay(&clean_req, &env_dims), clean_factor_env)
+        merge_env_overrides(
+            env_dims_overlay_with_policy(&clean_req, &env_dims, false, false),
+            clean_factor_env,
+        )
     } else {
         clean_factor_env
     };
     let clean_plus_env = if factor.kind == "env" {
-        merge_env_overrides(env_dims_overlay(&clean_plus_req, &env_dims), clean_plus_factor_env)
+        merge_env_overrides(
+            env_dims_overlay_with_policy(&clean_plus_req, &env_dims, false, false),
+            clean_plus_factor_env,
+        )
     } else {
         clean_plus_factor_env
     };
@@ -7911,21 +8629,22 @@ fn verify_factor_proof(
             ));
         }
     };
-    let mut pass_req = if let Some(pt) = &proof.pass_twin {
-        if let Ok((rec, dir)) = store.read_run_record(&pt.run_id) {
-            let mut prove_cfg = ProveConfig::default();
-            prove_cfg.template_req = template_req.cloned();
-            let mut req = build_request_from_record_with_dir(&rec, &prove_cfg, Some(&dir));
-            apply_replay_policy_to_request(
-                &mut req,
-                Some(&rec),
-                proof.replay_config.as_ref(),
-                template_req,
-            );
-            req
-        } else {
-            base_req.clone()
-        }
+    let validated_pass_twin = proof.pass_twin.as_ref().and_then(|pt| {
+        store.read_run_record(&pt.run_id).ok().filter(|(rec, _)| {
+            validate_stored_record_against_proof(proof, rec, StoredRecordRole::PassTwin).is_ok()
+        })
+    });
+    let mut pass_req = if let Some((rec, dir)) = &validated_pass_twin {
+        let mut prove_cfg = ProveConfig::default();
+        prove_cfg.template_req = template_req.cloned();
+        let mut req = build_request_from_record_with_dir(rec, &prove_cfg, Some(dir));
+        apply_replay_policy_to_twin_request(
+            &mut req,
+            Some(rec),
+            proof.replay_config.as_ref(),
+            template_req,
+        );
+        req
     } else {
         base_req.clone()
     };
@@ -7933,27 +8652,44 @@ fn verify_factor_proof(
         normalize_perturbation_chaos_zone_locale(&mut pass_req);
     }
 
-    let mut fail_req = if let Some(ft) = &proof.fail_twin {
-        if let Ok((rec, dir)) = store.read_run_record(&ft.run_id) {
-            let mut prove_cfg = ProveConfig::default();
-            prove_cfg.template_req = template_req.cloned();
-            let mut req = build_request_from_record_with_dir(&rec, &prove_cfg, Some(&dir));
-            apply_replay_policy_to_request(
-                &mut req,
-                Some(&rec),
-                proof.replay_config.as_ref(),
-                template_req,
-            );
-            req
-        } else {
-            base_req.clone()
-        }
+    let validated_fail_twin = proof.fail_twin.as_ref().and_then(|ft| {
+        store.read_run_record(&ft.run_id).ok().filter(|(rec, _)| {
+            validate_stored_record_against_proof(proof, rec, StoredRecordRole::FailTwin).is_ok()
+        })
+    });
+    let mut fail_req = if let Some((rec, dir)) = &validated_fail_twin {
+        let mut prove_cfg = ProveConfig::default();
+        prove_cfg.template_req = template_req.cloned();
+        let mut req = build_request_from_record_with_dir(rec, &prove_cfg, Some(dir));
+        apply_replay_policy_to_twin_request(
+            &mut req,
+            Some(rec),
+            proof.replay_config.as_ref(),
+            template_req,
+        );
+        req
     } else {
         base_req.clone()
     };
     if factor.kind == "perturbation" {
         normalize_perturbation_chaos_zone_locale(&mut fail_req);
     }
+
+    let rc_empty_home = proof.replay_config.as_ref().is_some_and(|rc| rc.empty_home);
+    let rc_empty_path = proof.replay_config.as_ref().is_some_and(|rc| rc.empty_path);
+    let fail_twin_policy = validated_fail_twin
+        .as_ref()
+        .map(|(rec, dir)| load_recorded_launch_policy(rec, Some(dir)))
+        .or_else(|| {
+            find_validated_store_record(store, proof)
+                .map(|(rec, dir)| load_recorded_launch_policy(&rec, Some(&dir)))
+        });
+    let base_empty_home =
+        (rc_empty_home || fail_twin_policy.as_ref().is_some_and(|p| p.empty_home))
+            && factor.name != "empty_home";
+    let base_empty_path =
+        (rc_empty_path || fail_twin_policy.as_ref().is_some_and(|p| p.empty_path))
+            && factor.name != "empty_path";
 
     let all_env_dims = if factor.kind == "env" {
         collect_env_dims_for_factor_verify(&[&base_req, &pass_req, &fail_req], &factor.name)
@@ -8000,12 +8736,28 @@ fn verify_factor_proof(
     }
 
     let pass_env = if factor.kind == "env" {
-        merge_env_overrides(env_dims_overlay(&pass_req, &all_env_dims), pass_factor_env)
+        merge_env_overrides(
+            env_dims_overlay_with_policy(&pass_req, &all_env_dims, base_empty_home, base_empty_path),
+            pass_factor_env,
+        )
+    } else if base_empty_home || base_empty_path {
+        merge_env_overrides(
+            env_dims_overlay_with_policy(&pass_req, &[], base_empty_home, base_empty_path),
+            pass_factor_env,
+        )
     } else {
         pass_factor_env
     };
     let fail_env = if factor.kind == "env" {
-        merge_env_overrides(env_dims_overlay(&fail_req, &all_env_dims), fail_factor_env)
+        merge_env_overrides(
+            env_dims_overlay_with_policy(&fail_req, &all_env_dims, base_empty_home, base_empty_path),
+            fail_factor_env,
+        )
+    } else if base_empty_home || base_empty_path {
+        merge_env_overrides(
+            env_dims_overlay_with_policy(&fail_req, &[], base_empty_home, base_empty_path),
+            fail_factor_env,
+        )
     } else {
         fail_factor_env
     };
@@ -8055,7 +8807,9 @@ fn verify_factor_proof(
 
     let has_remaining_other_factors = match factor.kind.as_str() {
         "perturbation" => !enumerate_active_perturbations_for_request(&pass_req).is_empty(),
-        "env" => !env_dimensions_of_request(&pass_req).is_empty(),
+        "env" => {
+            !env_dimensions_of_request(&pass_req).is_empty() || base_empty_home || base_empty_path
+        }
         _ => false,
     };
     let is_multi_factor =
@@ -9271,7 +10025,13 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         let proof = prove_schedule_causation(&store, &adapter, "fail0001", &ProveConfig::default()).unwrap();
 
         assert_eq!(proof.schema_version, PROOF_SCHEMA_VERSION);
-        assert_eq!(proof.verdict, ProofVerdict::ProvenCausal);
+        assert_eq!(
+            proof.verdict,
+            ProofVerdict::ProvenCausal,
+            "{}: {}",
+            proof.cause_kind,
+            proof.explanation
+        );
         assert_eq!(proof.cause_kind, "single_schedule_switch");
         assert_eq!(proof.minimal_diff_size, 1);
         assert_eq!(proof.common_prefix_steps, 3);
@@ -9957,7 +10717,13 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
             &ProveConfig::default(),
         )
         .unwrap();
-        assert_eq!(proof.verdict, ProofVerdict::ProvenCausal);
+        assert_eq!(
+            proof.verdict,
+            ProofVerdict::ProvenCausal,
+            "{}: {}",
+            proof.cause_kind,
+            proof.explanation
+        );
         assert_eq!(proof.pivot.as_ref().unwrap().step, 7);
         assert_eq!(proof.common_prefix_steps, 7);
     }
@@ -11036,7 +11802,13 @@ for line in sys.stdin:
             },
         )
         .unwrap();
-        assert_eq!(proof.verdict, ProofVerdict::ProvenCausal);
+        assert_eq!(
+            proof.verdict,
+            ProofVerdict::ProvenCausal,
+            "{}: {}",
+            proof.cause_kind,
+            proof.explanation
+        );
         assert_eq!(proof.pivot.as_ref().unwrap().step, 3);
 
         // Single warm worker PID reused across all candidate probes (step 4 cand_pass, step 3 cand_pass, step 3 cand_fail).
@@ -11308,7 +12080,13 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
             },
         )
         .unwrap();
-        assert_eq!(proof.verdict, ProofVerdict::ProvenCausal);
+        assert_eq!(
+            proof.verdict,
+            ProofVerdict::ProvenCausal,
+            "{}: {}",
+            proof.cause_kind,
+            proof.explanation
+        );
 
         // Verify replayTarget and replayConfig are persisted in proof.json.
         let proof_val: serde_json::Value =
@@ -14856,5 +15634,366 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
                 );
             }
         }
+    }
+
+    #[test]
+    fn k_rust_01_verify_rejects_colliding_store_records_and_honors_authoritative_replay_config() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(1, "T0", EventKind::ThreadCreate, "thread.start", "race.py:5", "T1"),
+            make_event(2, "T0", EventKind::Step, "prep", "race.py:8", ""),
+            make_event(3, "T0", EventKind::MemRead, "read", "race.py:12", "shared_x"),
+            make_event(4, "T1", EventKind::MemWrite, "write", "race.py:21", "shared_x"),
+        ];
+        let sched = Schedule::new(
+            7,
+            vec![
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 1, kind: DecisionKind::Run, clock_advance_ns: None },
+            ],
+        );
+        let fail_dir =
+            write_mock_run(&store, "k01_orig", RunStatus::Fail, 4, &events, Some(&sched), Some(true));
+        let (mut orig_rec, _) = store.read_run_record("k01_orig").unwrap();
+        orig_rec.perturbations.clock_epoch_ms = Some(1_750_000_000_000);
+        store.write_run_record(&fail_dir, &orig_rec).unwrap();
+        let bp_file = BranchPointsFile {
+            total_branch_points: Some(1),
+            truncated: Some(false),
+            schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
+            points: vec![BranchPoint {
+                step: 3,
+                chosen_tid: 0,
+                alternatives: vec![1],
+                loc: "race.py:12".into(),
+                op: "read".into(),
+            }],
+        };
+        fs::write(
+            fail_dir.join("branch_points.json"),
+            serde_json::to_string_pretty(&bp_file).unwrap(),
+        )
+        .unwrap();
+
+        // Adapter ONLY exhibits the race when target == "tests/test_race.py::test_counter" and
+        // clockEpochMs == 1_750_000_000_000; any colliding wrong-target / wrong-epoch request passes.
+        struct EpochAndTargetAwareRaceAdapter;
+        impl WorkerAdapter for EpochAndTargetAwareRaceAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let wrong_target = req.target != "tests/test_race.py::test_counter";
+                let wrong_epoch = req.perturbations.clock_epoch_ms != Some(1_750_000_000_000);
+                let always_pass = if wrong_target || wrong_epoch { "1" } else { "0" };
+                let script = format!(
+                    r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+mode = cfg["mode"]
+forced_step = cfg.get("forcedStep")
+forced_tid = cfg.get("forcedTid")
+always_pass = {always_pass} == 1
+def write_bp(chosen, alt):
+    with open(os.path.join(run_dir, "branch_points.json"), "w") as out:
+        json.dump({{"schemaVersion":"rewind-branch-points/v1","totalBranchPoints":1,"truncated":False,"branchPoints":[{{"step":3,"chosenTid":chosen,"alternatives":[alt],"loc":"race.py:12","op":"read"}}]}}, out)
+if mode == "replay" and cfg.get("parentEventsPath") and os.path.isfile(cfg["parentEventsPath"]):
+    with open(cfg["parentEventsPath"]) as pf:
+        ev = [json.loads(line) for line in pf if line.strip()]
+    if cfg.get("parentSchedulePath") and os.path.isfile(cfg["parentSchedulePath"]):
+        with open(cfg["parentSchedulePath"], "rb") as sf:
+            sched = sf.read()
+    else:
+        sched = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little") + bytes([0,0,0,0,0,0,1,0])
+    replayed_pass = always_pass or any(e.get("tid") == "T1" and e.get("step") == 3 for e in ev)
+    if replayed_pass:
+        write_bp(1, 0)
+        res = {{"status":"pass","exitCode":0,"steps":len(ev)-1,"virtualTimeNs":4000}}
+    else:
+        write_bp(0, 1)
+        res = {{"status":"fail","exitCode":1,"steps":len(ev)-1,"virtualTimeNs":4000,"failure":{{"kind":"assertion","message":"counter mismatch","step":4,"thread":"T0"}}}}
+elif always_pass or (forced_step == 3 and forced_tid == 1):
+    ev = [
+        {{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}},
+        {{"step":1,"t":1000,"tid":"T0","kind":"THREAD_CREATE","op":"thread.start","loc":"race.py:5","res":"T1","detail":""}},
+        {{"step":2,"t":2000,"tid":"T0","kind":"STEP","op":"prep","loc":"race.py:8","res":"","detail":""}},
+        {{"step":3,"t":3000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:21","res":"shared_x","detail":""}},
+        {{"step":4,"t":4000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:12","res":"shared_x","detail":""}},
+    ]
+    sched = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little") + bytes([0,0,0,0,1,0,0,0])
+    write_bp(1, 0)
+    res = {{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":4000}}
+else:
+    ev = [
+        {{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}},
+        {{"step":1,"t":1000,"tid":"T0","kind":"THREAD_CREATE","op":"thread.start","loc":"race.py:5","res":"T1","detail":""}},
+        {{"step":2,"t":2000,"tid":"T0","kind":"STEP","op":"prep","loc":"race.py:8","res":"","detail":""}},
+        {{"step":3,"t":3000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:12","res":"shared_x","detail":""}},
+        {{"step":4,"t":4000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:21","res":"shared_x","detail":""}},
+    ]
+    sched = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little") + bytes([0,0,0,0,0,0,1,0])
+    write_bp(0, 1)
+    res = {{"status":"fail","exitCode":1,"steps":4,"virtualTimeNs":4000,"failure":{{"kind":"assertion","message":"counter mismatch","step":4,"thread":"T0"}}}}
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for e in ev:
+        out.write(json.dumps(e, separators=(",", ":")) + "\n")
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(sched)
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+"#
+                );
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script,
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        let proof = prove_schedule_causation(
+            &store,
+            &EpochAndTargetAwareRaceAdapter,
+            "k01_orig",
+            &ProveConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            proof.verdict,
+            ProofVerdict::ProvenCausal,
+            "{}: {}",
+            proof.cause_kind,
+            proof.explanation
+        );
+        assert_eq!(
+            proof.replay_config.as_ref().unwrap().perturbations.clock_epoch_ms,
+            Some(1_750_000_000_000)
+        );
+
+        // Plant colliding PASSING records under the proof's embedded IDs in a separate store
+        // with mismatched target and missing clockEpochMs.
+        let poison_dir = tempdir().unwrap();
+        let poison_store = RunStore::new(poison_dir.path().join("poison"));
+        for id in [
+            Some("k01_orig"),
+            proof.pass_twin.as_ref().map(|t| t.run_id.as_str()),
+            proof.fail_twin.as_ref().map(|t| t.run_id.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let p_dir =
+                write_mock_run(&poison_store, id, RunStatus::Pass, 1, &events[..1], Some(&sched), Some(true));
+            let (mut r, _) = poison_store.read_run_record(id).unwrap();
+            r.target = "tests/other.py::test_always_pass".to_string();
+            r.seed = 999;
+            r.perturbations.clock_epoch_ms = None;
+            poison_store.write_run_record(&p_dir, &r).unwrap();
+        }
+
+        // Verification MUST reject the colliding poisoned store records, honor replayConfig,
+        // reproduce the failure on unchanged code, and never certify FIXED.
+        let verified = verify_proof(
+            Some(&poison_store),
+            Some(&EpochAndTargetAwareRaceAdapter),
+            &proof,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            verified.verdict,
+            ProofVerdict::ProvenCausal,
+            "colliding store records must never allow false FIXED: {verified:?}"
+        );
+    }
+
+    #[test]
+    fn k_rust_05_prove_env_and_verify_persist_and_enforce_empty_home_and_empty_path() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        struct EmptyHomePathAdapter;
+        impl WorkerAdapter for EmptyHomePathAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+run_dir="$1"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+printf 'RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' > "$run_dir/schedule.bin"
+if [ "${HOME-unset}" = "" ]; then
+  echo '{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{"kind":"assertion","message":"empty HOME broke config lookup","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}' > "$run_dir/.worker_result.json"
+  exit 1
+fi
+echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"failure":null}' > "$run_dir/.worker_result.json"
+exit 0
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        "sh".to_string(),
+                        run_dir.display().to_string(),
+                    ],
+                    env: vec![
+                        ("HOME".to_string(), "/tmp/default_home".to_string()),
+                        ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                    ],
+                    cwd: None,
+                })
+            }
+        }
+
+        let fail_req = RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: "com.example.HomeTest#testHome".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 2,
+            depth: 2,
+            max_steps: 500,
+            timeout_virtual_ns: 10_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:home".to_string(),
+            runtime_version: "21".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "junit".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: true,
+        };
+        let policy_adapter = LaunchPolicyRefAdapter::new(
+            &EmptyHomePathAdapter,
+            RecordedLaunchPolicy {
+                empty_home: true,
+                empty_path: false,
+                no_warm_pool: true,
+                ..RecordedLaunchPolicy::default()
+            },
+        );
+        let fail_rec = execute_single_run(&store, &policy_adapter, &fail_req).unwrap();
+        assert_eq!(fail_rec.status, RunStatus::Fail);
+        let fail_dir = store.root().join(&fail_rec.run_id);
+        let _ = fs::remove_file(fail_dir.join(".worker_config.json"));
+
+        let proof = prove_env_causation(
+            &store,
+            &EmptyHomePathAdapter,
+            &fail_rec.run_id,
+            &ProveConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::ProvenInputCausal, "{}", proof.explanation);
+        assert_eq!(proof.factor.as_ref().unwrap().name, "empty_home");
+        assert!(proof.replay_config.as_ref().unwrap().empty_home);
+        assert!(!proof.replay_config.as_ref().unwrap().empty_path);
+
+        // Delete store completely and verify purely from self-contained proof.
+        fs::remove_dir_all(store.root()).unwrap();
+        fs::create_dir_all(store.root()).unwrap();
+
+        let verified = verify_proof(Some(&store), Some(&EmptyHomePathAdapter), &proof, None).unwrap();
+        assert_eq!(
+            verified.verdict,
+            ProofVerdict::ProvenInputCausal,
+            "{}",
+            verified.explanation
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn k_rust_03_verify_build_proof_preserves_included_build_inside_build_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        fs::write(
+            proj.join("settings.gradle.kts"),
+            "rootProject.name = \"inc\"\nincludeBuild(\"build\")\n",
+        )
+        .unwrap();
+        fs::create_dir_all(proj.join("build/src/main/kotlin")).unwrap();
+        fs::write(proj.join("build/settings.gradle.kts"), "rootProject.name = \"inc_sub\"").unwrap();
+        fs::write(proj.join("build/build.gradle.kts"), "// included build").unwrap();
+        fs::write(proj.join("build/src/main/kotlin/Keep.kt"), "object Keep {}").unwrap();
+        fs::create_dir_all(proj.join("build/build")).unwrap();
+        fs::write(proj.join("build/build/stale.txt"), "stale").unwrap();
+        fs::create_dir_all(proj.join("out")).unwrap();
+        fs::write(proj.join("out/result.txt"), "ok").unwrap();
+
+        let gradlew = proj.join("gradlew");
+        fs::write(
+            &gradlew,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+order=$(python3 -c '
+import struct
+with open(".rewind/active-task-order.bin", "rb") as f:
+    d = f.read()
+n = struct.unpack("<I", d[24:28])[0]
+p = 28
+out = []
+for _ in range(n):
+    l = struct.unpack("<I", d[p:p+4])[0]; p += 4
+    out.append(d[p:p+l].decode()); p += l
+print("\n".join(out))
+')
+mkdir -p out build/reports/rewind
+printf '# rewind\n%s\n' "$order" > build/reports/rewind/task-order.txt
+printf 'ok\n' > out/result.txt
+exit 0
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let proof = make_build_causal_proof_with_outputs(&proj.to_string_lossy(), "out/result.txt");
+        let verified = verify_proof(None, None, &proof, None).unwrap();
+        assert_eq!(verified.verdict, ProofVerdict::Fixed, "{}", verified.explanation);
+        assert!(proj.join("build/build.gradle.kts").is_file());
+        assert!(proj.join("build/settings.gradle.kts").is_file());
+        assert!(proj.join("build/src/main/kotlin/Keep.kt").is_file());
     }
 }

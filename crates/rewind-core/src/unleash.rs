@@ -882,6 +882,9 @@ pub struct TestRiskProfile {
     pub static_read_keys: BTreeSet<String>,
     pub file_written_paths: BTreeSet<String>,
     pub file_read_paths: BTreeSet<String>,
+    /// `true` when static analysis encountered uncertain shared-state mutations or unanalyzed code.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub risk_unknown: bool,
 }
 
 /// Directed `(Writer -> Reader)` order-pollution dependency edge over a shared key or file.
@@ -1013,11 +1016,13 @@ pub fn prune_pure_tests_excluding_unknown(
     let mut retained_pollution = BTreeSet::new();
 
     for p in profiles {
-        let is_unknown = unknown_test_ids.contains(&p.test_id);
+        let is_unknown = unknown_test_ids.contains(&p.test_id) || p.risk_unknown;
         let has_conc = p.risk.has_concurrency_or_nondeterminism();
-        let in_pollution = pollution_participants.contains(p.test_id.as_str())
-            || p.risk.static_writes > 0
-            || p.risk.file_writes > 0;
+        let has_writes = p.risk.static_writes > 0
+            || p.risk.file_writes > 0
+            || !p.static_written_keys.is_empty()
+            || !p.file_written_paths.is_empty();
+        let in_pollution = pollution_participants.contains(p.test_id.as_str()) || has_writes;
 
         if has_conc {
             retained_conc.insert(p.test_id.clone());
@@ -1027,7 +1032,7 @@ pub fn prune_pure_tests_excluding_unknown(
         }
         if !is_unknown
             && p.risk.is_intrinsically_pure()
-            && !pollution_participants.contains(p.test_id.as_str())
+            && !in_pollution
         {
             pruned_pure.insert(p.test_id.clone());
         }
@@ -1280,6 +1285,7 @@ impl ThompsonBanditAllocator {
         let has_nondex = r.rng_hash > 0;
         let has_time_margin = r.timers_clocks > 0 || r.async_tasks > 0 || r.io_net_db > 0;
         let has_order_surface = in_pollution_graph
+            || profile.risk_unknown
             || r.static_writes > 0
             || r.static_reads > 0
             || r.file_writes > 0
@@ -1376,6 +1382,8 @@ pub struct RunEvidence {
     pub inputs_hash: Option<String>,
     /// Test methods explicitly recorded as passing (`ASSERTION_ENTRY` with empty detail) in this run.
     pub passed_tests: BTreeSet<String>,
+    /// Test methods explicitly recorded as failing (`ASSERTION_ENTRY` with non-empty detail) in this run.
+    pub failed_tests: BTreeSet<String>,
 }
 
 /// Source of [`RunEvidence`] (normally the run store).
@@ -1413,8 +1421,8 @@ impl RunEvidenceSource for RunStore {
                 }
             }
         }
-        for failed in failed_tests {
-            passed_tests.remove(&failed);
+        for failed in &failed_tests {
+            passed_tests.remove(failed);
         }
         Some(RunEvidence {
             outcome: classify_outcome(&record),
@@ -1423,6 +1431,7 @@ impl RunEvidenceSource for RunStore {
             module: None,
             inputs_hash: (!record.inputs_hash.trim().is_empty()).then(|| record.inputs_hash.clone()),
             passed_tests,
+            failed_tests,
         })
     }
 }
@@ -1442,6 +1451,12 @@ fn target_covers_test(target: &str, test_id: &str) -> bool {
             part == class || part.split('#').next() == Some(class)
         }
     })
+}
+
+/// Returns `true` when every whitespace-separated target token in `target` equals `test_id`.
+fn target_exclusively_method(target: &str, test_id: &str) -> bool {
+    let mut parts = target.split_whitespace().peekable();
+    parts.peek().is_some() && parts.all(|part| part == test_id)
 }
 
 /// Checks every run id a candidate cites against `evidence`. Returns `Err(detail)` when any
@@ -1498,12 +1513,41 @@ fn verify_run_evidence(
         }
         Ok(ev)
     };
+    let verify_failure_method =
+        |role: &str, id: &str, ev: &RunEvidence| -> std::result::Result<(), String> {
+            if !candidate.test_id.contains('#') {
+                return Ok(());
+            }
+            if ev.passed_tests.contains(&candidate.test_id) {
+                return Err(format!(
+                    "no_run_evidence: {role} run {id} recorded {} as passing",
+                    candidate.test_id
+                ));
+            }
+            let explicit_method_target = target_exclusively_method(&ev.target, &candidate.test_id);
+            if !explicit_method_target && !ev.failed_tests.contains(&candidate.test_id) {
+                return Err(format!(
+                    "no_run_evidence: {role} run {id} target '{}' is class-level and lacks failing execution evidence for {}",
+                    ev.target, candidate.test_id
+                ));
+            }
+            if !ev.failed_tests.is_empty() && !ev.failed_tests.contains(&candidate.test_id) {
+                return Err(format!(
+                    "no_run_evidence: {role} run {id} did not record failing execution of {}",
+                    candidate.test_id
+                ));
+            }
+            Ok(())
+        };
+
     let fail_ev = check(
         fail_id,
         "fail twin",
         OutcomeClass::TargetFailure,
         non_empty_trimmed(&candidate.fail_twin_hash),
     )?;
+    verify_failure_method("fail twin", fail_id, &fail_ev)?;
+
     let pass_ev = check(
         pass_id,
         "pass twin",
@@ -1511,10 +1555,13 @@ fn verify_run_evidence(
         non_empty_trimmed(&candidate.pass_twin_hash),
     )?;
     if candidate.test_id.contains('#') {
-        let explicit_method_target = pass_ev
-            .target
-            .split_whitespace()
-            .any(|part| part == candidate.test_id);
+        if pass_ev.failed_tests.contains(&candidate.test_id) {
+            return Err(format!(
+                "no_run_evidence: pass twin run {pass_id} recorded {} as failing",
+                candidate.test_id
+            ));
+        }
+        let explicit_method_target = target_exclusively_method(&pass_ev.target, &candidate.test_id);
         if !explicit_method_target && !pass_ev.passed_tests.contains(&candidate.test_id) {
             return Err(format!(
                 "no_run_evidence: pass twin run {pass_id} target '{}' is class-level and lacks passing execution evidence for {}",
@@ -1534,6 +1581,7 @@ fn verify_run_evidence(
         OutcomeClass::TargetFailure,
         non_empty_trimmed(&candidate.reproducible_event_hash),
     )?;
+    verify_failure_method("replay", replay_id, &replay_ev)?;
     let mods: BTreeSet<&str> = [&fail_ev, &pass_ev, &replay_ev]
         .into_iter()
         .filter_map(|e| non_empty_trimmed(&e.module))
@@ -1838,6 +1886,7 @@ mod tests {
                         module: c.module.clone(),
                         inputs_hash: None,
                         passed_tests: BTreeSet::new(),
+                        failed_tests: BTreeSet::new(),
                     },
                 );
             }
@@ -1851,6 +1900,7 @@ mod tests {
                         module: c.module.clone(),
                         inputs_hash: None,
                         passed_tests: BTreeSet::new(),
+                        failed_tests: BTreeSet::new(),
                     },
                 );
             }
@@ -1864,6 +1914,7 @@ mod tests {
                         module: c.module.clone(),
                         inputs_hash: None,
                         passed_tests: BTreeSet::new(),
+                        failed_tests: BTreeSet::new(),
                     },
                 );
             }
@@ -2609,6 +2660,198 @@ py_test(
         );
         let d_store_ok = evaluate_quarantine_gate(&store_cand, &store);
         assert!(d_store_ok.admitted, "{:?}", d_store_ok.gates);
+    }
+
+    #[test]
+    fn k_stat_06_quarantine_gate_requires_per_method_fail_evidence_and_rejects_contradictions() {
+        let cand = make_passing_candidate("com.acme.Suite#healthy", 8.5);
+
+        // 1. Class-level fail twin where sibling `Suite#broken` failed and `Suite#healthy` passed
+        //    must NEVER quarantine `Suite#healthy`.
+        let mut ev_sibling_fail = evidence_for(&[&cand]);
+        {
+            let fail_ev = ev_sibling_fail
+                .get_mut("com.acme.Suite#healthy-fail")
+                .unwrap();
+            fail_ev.target = "com.acme.Suite".to_string();
+            fail_ev.failed_tests.insert("com.acme.Suite#broken".to_string());
+            fail_ev.passed_tests.insert("com.acme.Suite#healthy".to_string());
+        }
+        let d_sibling_fail = evaluate_quarantine_gate(&cand, &ev_sibling_fail);
+        assert!(!d_sibling_fail.admitted);
+        assert_eq!(failed_gates(&d_sibling_fail), vec!["run_evidence"]);
+        assert_eq!(d_sibling_fail.reject_reason.as_deref(), Some("no_run_evidence"));
+
+        // 2. Class-level fail twin without any failed_tests entry for `Suite#healthy` must reject.
+        let mut ev_empty_fail = evidence_for(&[&cand]);
+        ev_empty_fail
+            .get_mut("com.acme.Suite#healthy-fail")
+            .unwrap()
+            .target = "com.acme.Suite".to_string();
+        let d_empty_fail = evaluate_quarantine_gate(&cand, &ev_empty_fail);
+        assert!(!d_empty_fail.admitted);
+        assert_eq!(failed_gates(&d_empty_fail), vec!["run_evidence"]);
+
+        // 3. Class-level replay where only sibling failed (or lacking per-method failure) must reject.
+        let mut ev_sibling_replay = evidence_for(&[&cand]);
+        {
+            let replay_ev = ev_sibling_replay
+                .get_mut("com.acme.Suite#healthy-replay")
+                .unwrap();
+            replay_ev.target = "com.acme.Suite".to_string();
+            replay_ev.failed_tests.insert("com.acme.Suite#broken".to_string());
+        }
+        let d_sibling_replay = evaluate_quarantine_gate(&cand, &ev_sibling_replay);
+        assert!(!d_sibling_replay.admitted);
+        assert_eq!(failed_gates(&d_sibling_replay), vec!["run_evidence"]);
+
+        // 4. Contradictory pass twin recording candidate in failed_tests must reject.
+        let mut ev_pass_failed = evidence_for(&[&cand]);
+        ev_pass_failed
+            .get_mut("com.acme.Suite#healthy-pass")
+            .unwrap()
+            .failed_tests
+            .insert("com.acme.Suite#healthy".to_string());
+        let d_pass_failed = evaluate_quarantine_gate(&cand, &ev_pass_failed);
+        assert!(!d_pass_failed.admitted);
+        assert_eq!(failed_gates(&d_pass_failed), vec!["run_evidence"]);
+
+        // 5. Real RunStore: class-level fail/replay runs with broken ASSERTION_ENTRY + healthy passing
+        //    must reject `Suite#healthy` and only admit `Suite#broken`.
+        use crate::schema::{
+            CanonicalEvent, EventKind, PerturbationConfig, RunRecord, RunStatus, RuntimeKind,
+            StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+        };
+        let store_dir = tempdir().unwrap();
+        let store = RunStore::new(store_dir.path().to_path_buf());
+        let assertion_line = |step: u64, res: &str, detail: &str| -> String {
+            let ev = CanonicalEvent {
+                step,
+                t: step,
+                tid: "T0".to_string(),
+                kind: EventKind::Step,
+                op: "ASSERTION_ENTRY".to_string(),
+                loc: String::new(),
+                res: res.to_string(),
+                detail: detail.to_string(),
+            };
+            format!("{}\n", serde_json::to_string(&ev).unwrap())
+        };
+        let write_run = |run_id: &str, target: &str, status: RunStatus, hash: &str, events_jsonl: &str| {
+            let dir = store.root().join(run_id);
+            fs::create_dir_all(&dir).unwrap();
+            let rec = RunRecord {
+                format_version: 1,
+                run_id: run_id.to_string(),
+                runtime: RuntimeKind::Jvm,
+                runtime_version: "21".to_string(),
+                target: target.to_string(),
+                command: vec!["java".to_string()],
+                inputs_hash: String::new(),
+                strategy: StrategyKind::Pct,
+                seed: 7,
+                depth: 3,
+                max_steps: 1000,
+                timeout_virtual_ns: 30_000_000_000,
+                parent_run_id: None,
+                fork_from_step: None,
+                status,
+                exit_code: 0,
+                steps: 10,
+                virtual_time_ns: 0,
+                event_count: 1,
+                event_hash: hash.to_string(),
+                failure: None,
+                started_at_utc: "2026-01-01T00:00:00Z".to_string(),
+                duration_ms: 5,
+                detect_external_io: false,
+                fail_on_external_io: false,
+                fault_inject: Vec::new(),
+                granularity: "full".to_string(),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                replayable: Some(true),
+                unmanaged_threads_observed: None,
+                unmanaged_thread_names: None,
+                target_reached: None,
+                target_name: None,
+                target_entry: None,
+                assertion_entry: None,
+                causal_boundary_reached: None,
+                valid_completion: None,
+                first_blocker: None,
+                fault_telemetry: None,
+                perturbation_induced: None,
+                perturbation_kind: None,
+                signature_matched: None,
+                matched_signature: None,
+                perturbations: PerturbationConfig::default(),
+            };
+            store.write_run_record(&dir, &rec).unwrap();
+            fs::write(dir.join("events.jsonl"), events_jsonl).unwrap();
+        };
+
+        let mut fail_events = assertion_line(0, "com.acme.Suite#healthy", "");
+        fail_events.push_str(&assertion_line(1, "com.acme.Suite#broken", "AssertionError"));
+        let mut pass_events = assertion_line(0, "com.acme.Suite#healthy", "");
+        pass_events.push_str(&assertion_line(1, "com.acme.Suite#broken", ""));
+        write_run("runfail_cls", "com.acme.Suite", RunStatus::Fail, "hash-fail-bbb", &fail_events);
+        write_run("runrepl_cls", "com.acme.Suite", RunStatus::Fail, "hash-fail-bbb", &fail_events);
+        write_run("runpass_cls", "com.acme.Suite", RunStatus::Pass, "hash-pass-aaa", &pass_events);
+
+        let mut healthy_cand = make_passing_candidate("com.acme.Suite#healthy", 8.5);
+        healthy_cand.fail_twin_run_id = Some("runfail_cls".to_string());
+        healthy_cand.replay_run_id = Some("runrepl_cls".to_string());
+        healthy_cand.pass_twin_run_id = Some("runpass_cls".to_string());
+        let d_healthy = evaluate_quarantine_gate(&healthy_cand, &store);
+        assert!(!d_healthy.admitted);
+        assert_eq!(failed_gates(&d_healthy), vec!["run_evidence"]);
+
+        let mut broken_cand = make_passing_candidate("com.acme.Suite#broken", 8.5);
+        broken_cand.fail_twin_run_id = Some("runfail_cls".to_string());
+        broken_cand.replay_run_id = Some("runrepl_cls".to_string());
+        broken_cand.pass_twin_run_id = Some("runpass_cls".to_string());
+        let d_broken = evaluate_quarantine_gate(&broken_cand, &store);
+        assert!(d_broken.admitted, "{:?}", d_broken.gates);
+    }
+
+    #[test]
+    fn k_stat_10_prune_pure_tests_never_prunes_profile_with_risk_unknown_or_written_keys() {
+        let unknown_profile = TestRiskProfile {
+            test_id: "com.acme.UncertainArrayTest".to_string(),
+            risk_unknown: true,
+            ..Default::default()
+        };
+        let key_only_writer = TestRiskProfile {
+            test_id: "com.acme.StaticArrayKeyWriter".to_string(),
+            static_written_keys: BTreeSet::from(["com.acme.State.values".to_string()]),
+            ..Default::default()
+        };
+        let pure_profile = TestRiskProfile {
+            test_id: "com.acme.TrulyPureTest".to_string(),
+            ..Default::default()
+        };
+
+        let report = prune_pure_tests(&[
+            unknown_profile.clone(),
+            key_only_writer,
+            pure_profile,
+        ]);
+        assert_eq!(
+            report.pruned_pure_tests,
+            vec!["com.acme.TrulyPureTest".to_string()]
+        );
+        assert!(report
+            .retained_for_order_pollution
+            .contains(&"com.acme.StaticArrayKeyWriter".to_string()));
+        assert!(!report
+            .pruned_pure_tests
+            .contains(&"com.acme.UncertainArrayTest".to_string()));
+        assert!(
+            ThompsonBanditAllocator::eligible_arms_for_profile(&unknown_profile, false)
+                .contains(&ProbeArm::TuscanOrder)
+        );
     }
 
     #[test]

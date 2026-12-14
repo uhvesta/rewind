@@ -88,24 +88,33 @@ struct CdCandidate {
 }
 
 fn read_u16_le(data: &[u8], offset: usize) -> Result<u16> {
+    let end = offset
+        .checked_add(2)
+        .ok_or_else(|| anyhow!("ZIP u16 offset overflow at {offset}"))?;
     let bytes: [u8; 2] = data
-        .get(offset..offset + 2)
+        .get(offset..end)
         .ok_or_else(|| anyhow!("truncated ZIP u16 at offset {offset}"))?
         .try_into()?;
     Ok(u16::from_le_bytes(bytes))
 }
 
 fn read_u32_le(data: &[u8], offset: usize) -> Result<u32> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| anyhow!("ZIP u32 offset overflow at {offset}"))?;
     let bytes: [u8; 4] = data
-        .get(offset..offset + 4)
+        .get(offset..end)
         .ok_or_else(|| anyhow!("truncated ZIP u32 at offset {offset}"))?
         .try_into()?;
     Ok(u32::from_le_bytes(bytes))
 }
 
 fn read_u64_le(data: &[u8], offset: usize) -> Result<u64> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| anyhow!("ZIP u64 offset overflow at {offset}"))?;
     let bytes: [u8; 8] = data
-        .get(offset..offset + 8)
+        .get(offset..end)
         .ok_or_else(|| anyhow!("truncated ZIP u64 at offset {offset}"))?
         .try_into()?;
     Ok(u64::from_le_bytes(bytes))
@@ -218,7 +227,9 @@ fn extract_zip_payload(jar_bytes: &[u8], cand: &CdCandidate) -> Result<Vec<u8>> 
 
     let lfh_off = usize::try_from(cand.local_header_offset)
         .map_err(|_| anyhow!("local header offset overflow for '{}'", cand.raw_name))?;
-    if lfh_off + 30 > jar_bytes.len() || read_u32_le(jar_bytes, lfh_off)? != LFH_SIG {
+    if lfh_off.checked_add(30).is_none_or(|end| end > jar_bytes.len())
+        || read_u32_le(jar_bytes, lfh_off)? != LFH_SIG
+    {
         bail!(
             "invalid ZIP local file header for '{}' at {lfh_off}",
             cand.raw_name
@@ -367,6 +378,98 @@ fn manifest_declares_multi_release(bytes: &[u8]) -> bool {
     false
 }
 
+struct Zip64EocdFields {
+    total_entries: u64,
+    cd_size: u64,
+    cd_offset: u64,
+}
+
+/// Validates and reads a ZIP64 End of Central Directory record referenced by a locator
+/// immediately preceding `eocd_off`. Returns `None` if no EOCD sentinel is present or
+/// if the locator / target record is incomplete or inconsistent (so coincidental
+/// `PK\x06\x07` bytes inside an ordinary ZIP entry comment are safely ignored).
+fn try_read_zip64_eocd(
+    jar_bytes: &[u8],
+    eocd_off: usize,
+    eocd_total_entries: u16,
+    eocd_cd_size: u32,
+    eocd_cd_offset: u32,
+) -> Option<Zip64EocdFields> {
+    let eocd_disk = read_u16_le(jar_bytes, eocd_off + 4).ok()?;
+    let eocd_cd_disk = read_u16_le(jar_bytes, eocd_off + 6).ok()?;
+    let eocd_disk_entries = read_u16_le(jar_bytes, eocd_off + 8).ok()?;
+    let has_sentinel = eocd_disk == u16::MAX
+        || eocd_cd_disk == u16::MAX
+        || eocd_disk_entries == u16::MAX
+        || eocd_total_entries == u16::MAX
+        || eocd_cd_size == u32::MAX
+        || eocd_cd_offset == u32::MAX;
+    if !has_sentinel || eocd_off < 20 {
+        return None;
+    }
+
+    let loc_off = eocd_off - 20;
+    if read_u32_le(jar_bytes, loc_off).ok()? != ZIP64_EOCD_LOCATOR_SIG {
+        return None;
+    }
+    let loc_disk = read_u32_le(jar_bytes, loc_off + 4).ok()?;
+    let z64_off = usize::try_from(read_u64_le(jar_bytes, loc_off + 8).ok()?).ok()?;
+    let total_disks = read_u32_le(jar_bytes, loc_off + 16).ok()?;
+
+    // Complete 56-byte ZIP64 EOCD fixed header must fit before the locator without overflow.
+    let z64_min_end = z64_off.checked_add(56)?;
+    if z64_min_end > loc_off || read_u32_le(jar_bytes, z64_off).ok()? != ZIP64_EOCD_SIG {
+        return None;
+    }
+
+    // Remaining record size (starting at offset +12) must be >= 44 and fit before the locator.
+    let body_size_u64 = read_u64_le(jar_bytes, z64_off + 4).ok()?;
+    if body_size_u64 < 44 {
+        return None;
+    }
+    let body_size = usize::try_from(body_size_u64).ok()?;
+    let z64_end = z64_off.checked_add(12)?.checked_add(body_size)?;
+    if z64_end > loc_off {
+        return None;
+    }
+
+    let z64_disk = read_u32_le(jar_bytes, z64_off + 16).ok()?;
+    let z64_cd_disk = read_u32_le(jar_bytes, z64_off + 20).ok()?;
+    let z64_disk_entries = read_u64_le(jar_bytes, z64_off + 24).ok()?;
+    let z64_total_entries = read_u64_le(jar_bytes, z64_off + 32).ok()?;
+    let z64_cd_size = read_u64_le(jar_bytes, z64_off + 40).ok()?;
+    let z64_cd_offset = read_u64_le(jar_bytes, z64_off + 48).ok()?;
+
+    if z64_disk != 0 || z64_cd_disk != 0 || loc_disk != 0 || total_disks > 1 {
+        return None;
+    }
+    if eocd_disk_entries != u16::MAX && z64_disk_entries != u64::from(eocd_disk_entries) {
+        return None;
+    }
+    if eocd_total_entries != u16::MAX && z64_total_entries != u64::from(eocd_total_entries) {
+        return None;
+    }
+    if eocd_cd_size != u32::MAX && z64_cd_size != u64::from(eocd_cd_size) {
+        return None;
+    }
+    if eocd_cd_offset != u32::MAX && z64_cd_offset != u64::from(eocd_cd_offset) {
+        return None;
+    }
+
+    let cd_start = usize::try_from(z64_cd_offset).ok()?;
+    let cd_len = usize::try_from(z64_cd_size).ok()?;
+    let cd_end = cd_start.checked_add(cd_len)?;
+    if cd_end > z64_off {
+        return None;
+    }
+
+    Some(Zip64EocdFields {
+        total_entries: z64_total_entries,
+        cd_size: z64_cd_size,
+        cd_offset: z64_cd_offset,
+    })
+}
+
 pub fn scan_jar_class_entries(
     jar_bytes: &[u8],
     source_label: &str,
@@ -375,23 +478,29 @@ pub fn scan_jar_class_entries(
     let target_release = target_java_release.unwrap_or(DEFAULT_TARGET_JAVA_RELEASE);
     let eocd_off = find_eocd_offset(jar_bytes)?;
 
-    let mut total_entries = u64::from(read_u16_le(jar_bytes, eocd_off + 10)?);
-    let mut cd_size = u64::from(read_u32_le(jar_bytes, eocd_off + 12)?);
-    let mut cd_offset = u64::from(read_u32_le(jar_bytes, eocd_off + 16)?);
+    let eocd_total_entries = read_u16_le(jar_bytes, eocd_off + 10)?;
+    let eocd_cd_size = read_u32_le(jar_bytes, eocd_off + 12)?;
+    let eocd_cd_offset = read_u32_le(jar_bytes, eocd_off + 16)?;
 
-    if eocd_off >= 20 && read_u32_le(jar_bytes, eocd_off - 20)? == ZIP64_EOCD_LOCATOR_SIG {
-        let z64_off = usize::try_from(read_u64_le(jar_bytes, eocd_off - 12)?)
-            .map_err(|_| anyhow!("ZIP64 EOCD offset overflow"))?;
-        if z64_off + 56 <= jar_bytes.len() && read_u32_le(jar_bytes, z64_off)? == ZIP64_EOCD_SIG {
-            if total_entries == u64::from(u16::MAX) {
-                total_entries = read_u64_le(jar_bytes, z64_off + 32)?;
-            }
-            if cd_size == u64::from(u32::MAX) {
-                cd_size = read_u64_le(jar_bytes, z64_off + 40)?;
-            }
-            if cd_offset == u64::from(u32::MAX) {
-                cd_offset = read_u64_le(jar_bytes, z64_off + 48)?;
-            }
+    let mut total_entries = u64::from(eocd_total_entries);
+    let mut cd_size = u64::from(eocd_cd_size);
+    let mut cd_offset = u64::from(eocd_cd_offset);
+
+    if let Some(z64) = try_read_zip64_eocd(
+        jar_bytes,
+        eocd_off,
+        eocd_total_entries,
+        eocd_cd_size,
+        eocd_cd_offset,
+    ) {
+        if eocd_total_entries == u16::MAX {
+            total_entries = z64.total_entries;
+        }
+        if eocd_cd_size == u32::MAX {
+            cd_size = z64.cd_size;
+        }
+        if eocd_cd_offset == u32::MAX {
+            cd_offset = z64.cd_offset;
         }
     }
 
@@ -1599,5 +1708,106 @@ mod tests {
         let (mr8_classes, _) = scan_jar_class_entries(&mr_jar, "mr.jar", Some(8)).unwrap();
         assert_eq!(mr8_classes.len(), 1);
         assert_eq!(mr8_classes[0].bytes, base_bar);
+    }
+
+    #[test]
+    fn ignores_coincidental_zip64_locator_signature_with_u64_max_in_entry_comment() {
+        let foo = make_class_bytes("com/example/Foo", 65);
+        let crc = crc32_ieee(&foo);
+        let name = b"com/example/Foo.class";
+        let mut comment = b"comment-with-fake-locator-".to_vec();
+        // Exact 20-byte ZIP64 EOCD locator pattern ending at eocd_off with z64_off = u64::MAX.
+        comment.extend_from_slice(&ZIP64_EOCD_LOCATOR_SIG.to_le_bytes());
+        comment.extend_from_slice(&0u32.to_le_bytes());
+        comment.extend_from_slice(&u64::MAX.to_le_bytes());
+        comment.extend_from_slice(&1u32.to_le_bytes());
+
+        let mut jar = Vec::new();
+        jar.extend_from_slice(&LFH_SIG.to_le_bytes());
+        jar.extend_from_slice(&20u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&crc.to_le_bytes());
+        jar.extend_from_slice(&(foo.len() as u32).to_le_bytes());
+        jar.extend_from_slice(&(foo.len() as u32).to_le_bytes());
+        jar.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(name);
+        jar.extend_from_slice(&foo);
+
+        let cd_offset = jar.len() as u32;
+        jar.extend_from_slice(&CD_SIG.to_le_bytes());
+        jar.extend_from_slice(&20u16.to_le_bytes());
+        jar.extend_from_slice(&20u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&crc.to_le_bytes());
+        jar.extend_from_slice(&(foo.len() as u32).to_le_bytes());
+        jar.extend_from_slice(&(foo.len() as u32).to_le_bytes());
+        jar.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u32.to_le_bytes());
+        jar.extend_from_slice(&0u32.to_le_bytes());
+        jar.extend_from_slice(name);
+        jar.extend_from_slice(&comment);
+
+        let cd_size = (jar.len() as u32) - cd_offset;
+        jar.extend_from_slice(&EOCD_SIG.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&1u16.to_le_bytes());
+        jar.extend_from_slice(&1u16.to_le_bytes());
+        jar.extend_from_slice(&cd_size.to_le_bytes());
+        jar.extend_from_slice(&cd_offset.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+
+        let (classes, skipped) = scan_jar_class_entries(&jar, "comment.jar", None)
+            .expect("coincidental locator bytes inside valid ordinary ZIP comment must not panic or fail");
+        assert_eq!(skipped, 0);
+        assert_eq!(classes.len(), 1);
+        assert_eq!(classes[0].internal_name, "com/example/Foo");
+        assert_eq!(classes[0].bytes, foo);
+
+        // Even if standard EOCD also had a non-layout sentinel (e.g. total_entries = u16::MAX)
+        // with coincidental locator bytes pointing to u64::MAX, it must not panic.
+        let mut sentinel_jar = jar.clone();
+        let eocd_pos = sentinel_jar.len() - 22;
+        sentinel_jar[eocd_pos + 10..eocd_pos + 12].copy_from_slice(&u16::MAX.to_le_bytes());
+        let (sentinel_classes, _) = scan_jar_class_entries(&sentinel_jar, "sentinel.jar", None)
+            .expect("invalid coincidental ZIP64 locator must be ignored without panicking");
+        assert_eq!(sentinel_classes.len(), 1);
+        assert_eq!(sentinel_classes[0].bytes, foo);
+    }
+
+    #[test]
+    fn corrupt_zip64_with_overflow_offset_and_cd_sentinel_errors_without_panicking() {
+        let mut jar = Vec::new();
+        // ZIP64 locator with u64::MAX offset right before EOCD that has u32::MAX cd_offset sentinel.
+        jar.extend_from_slice(&ZIP64_EOCD_LOCATOR_SIG.to_le_bytes());
+        jar.extend_from_slice(&0u32.to_le_bytes());
+        jar.extend_from_slice(&u64::MAX.to_le_bytes());
+        jar.extend_from_slice(&1u32.to_le_bytes());
+
+        jar.extend_from_slice(&EOCD_SIG.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&u16::MAX.to_le_bytes());
+        jar.extend_from_slice(&u16::MAX.to_le_bytes());
+        jar.extend_from_slice(&u32::MAX.to_le_bytes());
+        jar.extend_from_slice(&u32::MAX.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+
+        let err = scan_jar_class_entries(&jar, "corrupt-z64.jar", None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("central directory"),
+            "unexpected error: {err:#}"
+        );
     }
 }

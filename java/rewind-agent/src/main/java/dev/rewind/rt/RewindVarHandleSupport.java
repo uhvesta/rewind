@@ -14,6 +14,11 @@ final class RewindVarHandleSupport {
         return RewindScheduler.UNKNOWN_OLD_VALUE;
     }
 
+    /** Number of coordinates of the VarHandle, or -1 if unknown / unavailable. */
+    static int coordinateCount(Object vh) {
+        return -1;
+    }
+
     /** Whether the weak CAS {@code name} with {@code args} would complete without throwing. */
     static boolean weakCasLegal(Object vh, Object[] args, String name, String descriptor) {
         return false;

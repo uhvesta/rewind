@@ -43,7 +43,12 @@ from .native_bridge import (
     stable_key_hash,
 )
 from .protocol import normalize_loc, normalize_preempt_on
-from .scheduler import _INTERNAL_OS_IDENTS, RewindAbortError, RewindScheduler
+from .scheduler import (
+    _INTERNAL_OS_IDENTS,
+    RewindAbortError,
+    RewindScheduler,
+    normalize_subscript_key,
+)
 
 _MONITORING_DISABLE = getattr(getattr(sys, "monitoring", None), "DISABLE", None)
 _orig_get_ident = _orig.orig_get_ident
@@ -607,6 +612,15 @@ def _eval_mem_expr(expr: Any, frame: Any) -> Any:
                 return list.__getitem__(base_val, key_val)
             except IndexError:
                 return _MISSING
+        if (
+            isinstance(base_val, collections.deque)
+            and isinstance(key_val, int)
+            and not isinstance(key_val, bool)
+        ):
+            try:
+                return collections.deque.__getitem__(base_val, key_val)
+            except IndexError:
+                return _MISSING
         if isinstance(base_val, tuple) and isinstance(key_val, int) and not isinstance(key_val, bool):
             try:
                 return tuple.__getitem__(base_val, key_val)
@@ -662,6 +676,7 @@ class RewindMonitor:
             self._yield_supports_rmw_commit = False
         self._instr_line_cache: _IdentityWeakCache[types.CodeType, list[tuple[int, int, int]]] = _IdentityWeakCache()
         self._code_mem_ops: _IdentityWeakCache[types.CodeType, dict[int, tuple[str, Any, Any]]] = _IdentityWeakCache()
+        self._code_contains_ops: _IdentityWeakCache[types.CodeType, frozenset[int]] = _IdentityWeakCache()
         self._code_pure_local: _IdentityWeakCache[types.CodeType, tuple[frozenset[int], frozenset[int]]] = _IdentityWeakCache()
         self._code_shared_ops: _IdentityWeakCache[types.CodeType, frozenset[int]] = _IdentityWeakCache()
         self._in_callback: set[int] = set()
@@ -1512,9 +1527,23 @@ class RewindMonitor:
             self._code_mem_ops[code] = cached
         return cached
 
-    def _normalize_race_sub_key(self, raw_key: Any) -> Any:
+    def _code_contains_ops_for(self, code: Any) -> frozenset[int]:
+        cached = self._code_contains_ops.get(code)
+        if cached is None:
+            try:
+                cached = frozenset(
+                    ins.offset for ins in dis.get_instructions(code) if ins.opname == "CONTAINS_OP"
+                )
+            except Exception:
+                cached = frozenset()
+            self._code_contains_ops[code] = cached
+        return cached
+
+    def _normalize_race_sub_key(self, raw_key: Any, base_obj: Any = _MISSING) -> Any:
         if raw_key is _MISSING:
             return "*"
+        if base_obj is not _MISSING:
+            raw_key = normalize_subscript_key(base_obj, raw_key)
         if _is_race_key_primitive(raw_key):
             return raw_key
         if isinstance(raw_key, (slice, list, dict, set)):
@@ -1671,8 +1700,16 @@ class RewindMonitor:
             cid = self.scheduler.alloc_race_obj_id(base_obj, type(base_obj).__name__)
             if op_kind in ("container_read", "container_write"):
                 k: Any = "*"
+            elif (
+                not isinstance(base_obj, dict)
+                and offset in self._code_contains_ops_for(code)
+            ):
+                k = "*"
             else:
-                k = self._normalize_race_sub_key(_eval_mem_expr(attr_or_key_expr, frame))
+                k = self._normalize_race_sub_key(
+                    _eval_mem_expr(attr_or_key_expr, frame),
+                    base_obj=base_obj,
+                )
             obj_key = ("subscr", cid, k)
             obj_label = f"{cid}[*]" if k == "*" else f"{cid}[{k!r}]"
             is_write = op_kind in ("subscr_write", "container_write")

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
 from . import _orig
+from .capsule_v2 import _SURROGATE_RE, escape_surrogate_str, unescape_surrogate_str
 
 STARTUP_PYTHONHASHSEED: str | None = os.environ.get("PYTHONHASHSEED")
 
@@ -37,9 +38,11 @@ DECISION_THREAD_EXIT = 3
 
 
 def encode_uleb128(value: int) -> bytes:
-    """Encode a non-negative integer as unsigned LEB128."""
+    """Encode a non-negative 64-bit unsigned integer as unsigned LEB128."""
     if value < 0:
         raise ValueError(f"ULEB128 requires non-negative integer, got {value}")
+    if value > 0xFFFFFFFFFFFFFFFF:
+        raise ValueError(f"ULEB128 overflow (>64 bits): {value}")
     out = bytearray()
     while True:
         byte = value & 0x7F
@@ -258,6 +261,31 @@ def _validate_parent_event_int(raw_val: Any, field_name: str) -> int:
     return raw_val
 
 
+def _canonical_event_json(
+    step: int,
+    t: int,
+    tid: str,
+    kind: str,
+    op: str = "",
+    loc: str = "",
+    res: str = "",
+    detail: str = "",
+) -> str:
+    """Serialize one event in strict field order, escaping lone surrogates for valid UTF-8."""
+    # Strict field order matching crates/rewind-core/src/events.rs
+    record = {
+        "step": step,
+        "t": t,
+        "tid": escape_surrogate_str(tid),
+        "kind": escape_surrogate_str(kind),
+        "op": escape_surrogate_str(op),
+        "loc": escape_surrogate_str(loc),
+        "res": escape_surrogate_str(res),
+        "detail": escape_surrogate_str(detail),
+    }
+    return json.dumps(record, separators=(",", ":"), ensure_ascii=False)
+
+
 def parse_reseed_event(ev_step: int, res: str, detail: str) -> tuple[int, int] | None:
     """Extract (after_step, seed) from a canonical replay.reseed event record."""
     after_step: int | None = ev_step if ev_step >= 0 else None
@@ -357,12 +385,12 @@ def load_parent_events(
                         ev_tuple = (
                             step_val,
                             t_val,
-                            str(rec.get("tid", "")),
-                            str(rec.get("kind", "")),
-                            str(rec.get("op", "")),
-                            str(rec.get("loc", "")),
-                            str(rec.get("res", "")),
-                            str(rec.get("detail", "")),
+                            unescape_surrogate_str(str(rec.get("tid", ""))),
+                            unescape_surrogate_str(str(rec.get("kind", ""))),
+                            unescape_surrogate_str(str(rec.get("op", ""))),
+                            unescape_surrogate_str(str(rec.get("loc", ""))),
+                            unescape_surrogate_str(str(rec.get("res", ""))),
+                            unescape_surrogate_str(str(rec.get("detail", ""))),
                         )
                     except Exception as exc:
                         preview = line if len(line) <= 120 else line[:117] + "..."
@@ -373,30 +401,16 @@ def load_parent_events(
                     if collect_turbo_raw:
                         raw_b: bytes | None = None
                         if ev_tuple[0] <= turbo_until and not ev_tuple[4].startswith("fs."):
+                            canonical_line = _canonical_event_json(*ev_tuple)
                             if canonical_jsonl is None:
-                                canonical_jsonl = (
-                                    line
-                                    == json.dumps(
-                                        {
-                                            "step": ev_tuple[0],
-                                            "t": ev_tuple[1],
-                                            "tid": ev_tuple[2],
-                                            "kind": ev_tuple[3],
-                                            "op": ev_tuple[4],
-                                            "loc": ev_tuple[5],
-                                            "res": ev_tuple[6],
-                                            "detail": ev_tuple[7],
-                                        },
-                                        separators=(",", ":"),
-                                        ensure_ascii=False,
-                                    )
-                                )
+                                canonical_jsonl = line == canonical_line
                             if (
                                 canonical_jsonl
+                                and _SURROGATE_RE.search(line) is None
                                 and line.startswith('{"step":')
                                 and '": "' not in line
                                 and '", "' not in line
-                                and "\\u" not in line
+                                and ("\\u" not in line or line == canonical_line)
                                 and ',"detail":' in line
                             ):
                                 raw_b = (line + "\n").encode("utf-8")
@@ -544,18 +558,7 @@ class EventWriter:
                 res = normalize_fs_path(res)
             if detail:
                 detail = normalize_fs_path(detail)
-        # Strict field order matching crates/rewind-core/src/events.rs
-        record = {
-            "step": step,
-            "t": t,
-            "tid": tid,
-            "kind": kind,
-            "op": op,
-            "loc": loc,
-            "res": res,
-            "detail": detail,
-        }
-        line = json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n"
+        line = _canonical_event_json(step, t, tid, kind, op, loc, res, detail) + "\n"
         self._write_line_bytes(line.encode("utf-8"))
 
     def materialize(self) -> None:

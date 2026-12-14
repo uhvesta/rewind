@@ -16,6 +16,17 @@ use rewind_core::schema::{
 use std::path::{Path, PathBuf};
 use worker::PythonWorker;
 
+fn fold_clock_epoch_ms_into_inputs_hash(inputs_hash: String, clock_epoch_ms: Option<i64>) -> String {
+    let Some(epoch_ms) = clock_epoch_ms else {
+        return inputs_hash;
+    };
+    let mut material = Vec::with_capacity(inputs_hash.len() + 24);
+    material.extend_from_slice(inputs_hash.as_bytes());
+    material.extend_from_slice(b"\0clock_epoch_ms:");
+    material.extend_from_slice(&epoch_ms.to_le_bytes());
+    format!("sha256:{}", rewind_core::hash::sha256_hex(&material))
+}
+
 #[derive(Clone, Debug, Args)]
 pub struct PythonCliExtra {
     /// Explicit path to a Python interpreter executable.
@@ -211,18 +222,21 @@ impl CliBackend for PythonBackend {
             RuntimeKind::Python,
             args.all_deterministic,
         )?;
-        let inputs_hash = hash_python_inputs_with_config(
-            &proj.project_root,
-            &proj.python_version,
-            &target,
-            args.max_steps,
-            timeout_virtual_ns,
-            &[target_kind.clone(), preempt_on.clone()],
-            DEFAULT_VIRTUAL_CPUS,
-            DEFAULT_TIMEZONE,
-            DEFAULT_LOCALE,
-            &perturbations,
-        )?;
+        let inputs_hash = fold_clock_epoch_ms_into_inputs_hash(
+            hash_python_inputs_with_config(
+                &proj.project_root,
+                &proj.python_version,
+                &target,
+                args.max_steps,
+                timeout_virtual_ns,
+                &[target_kind.clone(), preempt_on.clone()],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &perturbations,
+            )?,
+            perturbations.clock_epoch_ms,
+        );
 
         let runtime_opts = PythonRuntimeOptions::for_check_args(args);
         let adapter = PythonWorker {

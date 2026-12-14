@@ -1011,6 +1011,11 @@ fn write_bisect_time_output(
             if !keep {
                 break;
             }
+            let run_disp = if preset.pruned || preset.run_id.is_empty() {
+                "<pruned>"
+            } else {
+                preset.run_id.as_str()
+            };
             keep = write_line_ignoring_broken_pipe(
                 out,
                 format_args!(
@@ -1019,7 +1024,7 @@ fn write_bisect_time_output(
                     preset.epoch_utc,
                     preset.epoch_ms,
                     preset.status,
-                    preset.run_id
+                    run_disp
                 ),
             )?;
         }
@@ -1157,6 +1162,12 @@ pub(crate) fn handle_queue_delay_sweep(args: &QueueDelaySweepParams<'_>) -> Resu
         args.jvm,
         args.python,
     )?;
+    if setup.req.runtime != RuntimeKind::Jvm {
+        bail!(
+            "queue-delay bisection (--queue-delay / --sweep-queue-delay) is only supported for the JVM runtime (got {}); Python queue-delay injection is not supported",
+            setup.req.runtime
+        );
+    }
 
     let cfg = QueueDelayBisectConfig {
         min_delay_ms: args.queue_delay_min_ms,
@@ -1308,13 +1319,18 @@ fn write_sweep_env_output(
             } else {
                 &entry.value
             };
+            let run_disp = if entry.pruned || entry.run_id.is_empty() {
+                "<pruned>"
+            } else {
+                entry.run_id.as_str()
+            };
             keep = write_line_ignoring_broken_pipe(
                 out,
                 format_args!(
                     "  {}={val_disp} (manifest_observed={}): run={} status={} flipped={}",
                     entry.factor,
                     entry.observed_in_manifest,
-                    entry.run_id,
+                    run_disp,
                     entry.status,
                     entry.flipped
                 ),
@@ -2312,6 +2328,7 @@ public class TimerTest {
                 run_id: "pre1".to_string(),
                 status: RunStatus::Fail,
                 passed: false,
+                pruned: false,
             }],
             verdict: BisectVerdict::AllPassed,
             inconclusive_reason: None,
@@ -2327,6 +2344,7 @@ public class TimerTest {
                 run_id: "pre2".to_string(),
                 status: RunStatus::HarnessError,
                 passed: false,
+                pruned: false,
             }],
             ..failing_preset_report
         };
@@ -2463,6 +2481,7 @@ public class TimerTest {
             status: RunStatus::Fail,
             outcome_class: Some(OutcomeClass::TargetFailure),
             flipped: true,
+            pruned: false,
             failure_message: Some("boom".into()),
         };
         ok_report.flipping_factors.push(flip);
@@ -2683,5 +2702,130 @@ else:
         .unwrap();
         assert_eq!(proof.verdict, ProofVerdict::ProvenPerturbationCausal, "{}", proof.explanation);
         assert_eq!(proof.factor.as_ref().unwrap().name, "clockEpochMs");
+    }
+
+    #[test]
+    fn queue_delay_sweep_cli_rejects_python_target_and_pruned_outputs_omit_deleted_ids() {
+        use clap::Parser;
+        use rewind_core::bisect_time::PresetProbeResult;
+        use rewind_core::schema::ClockEpoch;
+        use rewind_core::sweep_env::{EnvFactorKind, EnvFactorResult};
+
+        let dir = tempdir().unwrap();
+        let py_script = dir.path().join("sample_target.py");
+        std::fs::write(&py_script, "print('ok')\n").unwrap();
+        let mut py = PythonCliExtra::default();
+        py.python = Some(PathBuf::from("python3"));
+        py.runner = rewindpy_cli::project::RunnerMode::Script;
+        let jvm = JvmCliExtra::default();
+
+        let check_args = build_check_args(
+            vec![py_script.to_string_lossy().into_owned()],
+            Some(dir.path().join("runs")),
+            0,
+            CliStrategy::Pct,
+            1000,
+            "10s".to_string(),
+        );
+        let sweep_err = handle_queue_delay_sweep(&QueueDelaySweepParams {
+            queue_delay_min_ms: 0,
+            queue_delay_max_ms: 50,
+            tolerance_ms: 1,
+            runtime: RuntimeChoice::Python,
+            check: &check_args,
+            jvm: &jvm,
+            python: &py,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            sweep_err.contains("JVM runtime") && sweep_err.contains("python"),
+            "unexpected error: {sweep_err}"
+        );
+
+        #[derive(Parser)]
+        struct WrapBisect {
+            #[command(flatten)]
+            args: BisectTimeArgs,
+        }
+        let bt_args = WrapBisect::try_parse_from([
+            "time",
+            "--queue-delay",
+            "--runtime",
+            "python",
+            "--python",
+            "python3",
+            "--runner",
+            "script",
+            "--",
+            py_script.to_str().unwrap(),
+        ])
+        .unwrap()
+        .args;
+        let bt_err = handle_bisect_time(&bt_args).unwrap_err().to_string();
+        assert!(
+            bt_err.contains("JVM runtime") && bt_err.contains("python"),
+            "unexpected error: {bt_err}"
+        );
+
+        // Human & JSON output render `<pruned>` and omit deleted IDs for pruned entries.
+        let bt_report = BisectTimeReport {
+            from_epoch_ms: 0,
+            to_epoch_ms: 1000,
+            from_status: RunStatus::Pass,
+            to_status: RunStatus::Pass,
+            transition_found: false,
+            last_pass_epoch_ms: Some(1000),
+            last_pass_utc: Some(format_epoch_utc(1000)),
+            first_fail_epoch_ms: None,
+            first_fail_utc: None,
+            first_fail_run_id: None,
+            probes_executed: 3,
+            preset_results: vec![PresetProbeResult {
+                preset: ClockEpoch::Midnight,
+                epoch_ms: 0,
+                epoch_utc: "2026-01-01T00:00:00Z".to_string(),
+                run_id: String::new(),
+                status: RunStatus::Pass,
+                passed: true,
+                pruned: true,
+            }],
+            verdict: BisectVerdict::AllPassed,
+            inconclusive_reason: None,
+            outcome_breakdown: Default::default(),
+        };
+        let mut bt_out = Vec::new();
+        write_bisect_time_output(&bt_report, Path::new("/tmp/store"), &[], false, &mut bt_out)
+            .unwrap();
+        let bt_txt = String::from_utf8(bt_out).unwrap();
+        assert!(bt_txt.contains("run_id=<pruned>"), "bt_txt={bt_txt}");
+
+        let env_report = SweepEnvReport {
+            baseline_run_id: "b1".into(),
+            baseline_status: RunStatus::Pass,
+            baseline_outcome: None,
+            manifest_used: false,
+            factors_tested: vec![EnvFactorResult {
+                factor: EnvFactorKind::Timezone,
+                value: "Asia/Tokyo".into(),
+                observed_in_manifest: false,
+                run_id: String::new(),
+                status: RunStatus::Pass,
+                outcome_class: None,
+                flipped: false,
+                pruned: true,
+                failure_message: None,
+            }],
+            flipping_factors: Vec::new(),
+            retained_run_ids: vec!["b1".into()],
+            inconclusive: false,
+            inconclusive_reason: None,
+            outcome_breakdown: Default::default(),
+        };
+        let mut env_out = Vec::new();
+        write_sweep_env_output(&env_report, Path::new("/tmp/store"), &[], false, &mut env_out)
+            .unwrap();
+        let env_txt = String::from_utf8(env_out).unwrap();
+        assert!(env_txt.contains("run=<pruned>"), "env_txt={env_txt}");
     }
 }

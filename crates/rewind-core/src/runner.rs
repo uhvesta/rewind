@@ -8,10 +8,11 @@ use crate::events::{
 use crate::prng::{SplitMix64, SCRUB_ENV_SALT};
 use crate::schedule::Schedule;
 use crate::schema::{
-    classify_outcome, looks_like_harness_bootstrap_failure, CanonicalEvent, DivergenceInfo,
-    EventKind, FailureInfo, OutcomeBreakdown, OutcomeClass, PerturbationConfig, RunRecord,
-    RunStatus, RuntimeKind, StrategyKind, WorkerConfig, WorkerResult, CLI_PROTOCOL_VERSION,
-    DEFAULT_LOCALE, DEFAULT_VIRTUAL_CPUS, DEFAULT_WALL_TIMEOUT_MS,
+    classify_outcome, looks_like_harness_bootstrap_failure, CanonicalEvent, ClockEpoch,
+    DivergenceInfo, EventKind, FailureInfo, OutcomeBreakdown, OutcomeClass, PerturbationConfig,
+    RunRecord, RunStatus, RuntimeKind, StrategyKind, WorkerConfig, WorkerResult,
+    CLI_PROTOCOL_VERSION, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    DEFAULT_WALL_TIMEOUT_MS,
 };
 use crate::store::RunStore;
 use anyhow::{Context, Result};
@@ -239,9 +240,124 @@ pub fn validate_netns_support() -> Result<()> {
     }
 }
 
-/// Launch and calibration policy recovered from a recorded [`RunRecord`] and optional
-/// `.worker_config.json`, shared across prove, replay, fork, confirm, and verification.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub const LAUNCH_POLICY_FILENAME: &str = "launch_policy.json";
+
+/// Ambient environment variables that alter scheduler/clock/timing behavior inside workers when
+/// inherited (i.e. when `--scrub-env` is not active).
+pub const AMBIENT_EXECUTION_OVERRIDE_KEYS: &[&str] = &[
+    "REWIND_CLOCK_CHAOS",
+    "REWIND_CLOCK_EPOCH",
+    "REWIND_CLOCK_EPOCH_MS",
+    "REWIND_CLOCK_EPOCH_NS",
+    "REWIND_CLOCK_EPOCH_PRESET",
+    "REWIND_SLEEP_JITTER_PCT",
+    "REWIND_SLEEP_SCALE",
+    "REWIND_SLEEP_SCALE_FACTOR",
+    "REWIND_SLEEP_SCALE_SITE",
+    "REWIND_SLEEP_SITE",
+    "REWIND_STEP_COST_NS",
+    "REWIND_VIRTUAL_EPOCH_MS",
+    "REWIND_QUEUE_DELAY_MAX_MS",
+    "REWIND_QUEUE_DELAY_MS",
+    "REWIND_QUEUE_DELAY_SEED",
+];
+
+fn non_empty_env_var(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn env_var_truthy(key: &str) -> bool {
+    non_empty_env_var(key).is_some_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Sorted list of active ambient execution-override `(key, value)` pairs inherited by the worker
+/// when `scrub_env` is disabled. Returns empty when `--scrub-env` clears ambient `REWIND_*` vars.
+pub fn ambient_execution_override_entries(req: &RunRequest) -> Vec<(String, String)> {
+    if req.perturbations.scrub_env {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    for &key in AMBIENT_EXECUTION_OVERRIDE_KEYS {
+        if let Some(val) = non_empty_env_var(key) {
+            entries.push((key.to_string(), val));
+        }
+    }
+    entries.sort();
+    entries
+}
+
+fn parse_ambient_epoch_ms(key: &str) -> Option<i64> {
+    non_empty_env_var(key)?.parse::<i64>().ok()
+}
+
+fn parse_ambient_epoch_ns_as_ms(key: &str) -> Option<i64> {
+    let ns = non_empty_env_var(key)?.parse::<i128>().ok()?;
+    Some(ns.div_euclid(1_000_000) as i64)
+}
+
+/// Resolve supported ambient execution overrides (clock epoch/preset/chaos, sleep scale/site,
+/// sleep jitter, step cost, queue delay) into `req.perturbations` when `scrub_env` is off and the
+/// corresponding request field is unset.
+pub fn resolve_ambient_execution_overrides(req: &RunRequest) -> RunRequest {
+    if req.perturbations.scrub_env {
+        return req.clone();
+    }
+    let mut out = req.clone();
+    if !out.perturbations.clock_chaos && env_var_truthy("REWIND_CLOCK_CHAOS") {
+        out.perturbations.clock_chaos = true;
+    }
+    if out.perturbations.clock_epoch.is_none() {
+        out.perturbations.clock_epoch = non_empty_env_var("REWIND_CLOCK_EPOCH_PRESET")
+            .or_else(|| non_empty_env_var("REWIND_CLOCK_EPOCH"))
+            .and_then(|s| ClockEpoch::from_str_name(&s));
+    }
+    if out.perturbations.clock_epoch_ms.is_none() {
+        out.perturbations.clock_epoch_ms = match out.runtime {
+            RuntimeKind::Python => parse_ambient_epoch_ns_as_ms("REWIND_CLOCK_EPOCH_NS")
+                .or_else(|| parse_ambient_epoch_ms("REWIND_CLOCK_EPOCH_MS"))
+                .or_else(|| parse_ambient_epoch_ms("REWIND_VIRTUAL_EPOCH_MS")),
+            RuntimeKind::Jvm => parse_ambient_epoch_ms("REWIND_CLOCK_EPOCH_MS")
+                .or_else(|| parse_ambient_epoch_ms("REWIND_VIRTUAL_EPOCH_MS"))
+                .or_else(|| parse_ambient_epoch_ns_as_ms("REWIND_CLOCK_EPOCH_NS")),
+        };
+    }
+    if out.perturbations.sleep_scale_factor.is_none() {
+        out.perturbations.sleep_scale_factor = non_empty_env_var("REWIND_SLEEP_SCALE_FACTOR")
+            .or_else(|| non_empty_env_var("REWIND_SLEEP_SCALE"));
+    }
+    if out.perturbations.sleep_scale_site.is_none() {
+        out.perturbations.sleep_scale_site = non_empty_env_var("REWIND_SLEEP_SCALE_SITE")
+            .or_else(|| non_empty_env_var("REWIND_SLEEP_SITE"));
+    }
+    if out.perturbations.sleep_jitter_pct.is_none() {
+        out.perturbations.sleep_jitter_pct =
+            non_empty_env_var("REWIND_SLEEP_JITTER_PCT").and_then(|v| v.parse::<u32>().ok());
+    }
+    if out.perturbations.step_cost_ns.is_none() {
+        out.perturbations.step_cost_ns =
+            non_empty_env_var("REWIND_STEP_COST_NS").and_then(|v| v.parse::<u64>().ok());
+    }
+    if out.perturbations.queue_delay_max_ms.is_none() {
+        out.perturbations.queue_delay_max_ms = non_empty_env_var("REWIND_QUEUE_DELAY_MAX_MS")
+            .or_else(|| non_empty_env_var("REWIND_QUEUE_DELAY_MS"))
+            .and_then(|v| v.parse::<u64>().ok());
+    }
+    out
+}
+
+/// Launch and calibration policy recovered from a recorded [`RunRecord`], optional
+/// `launch_policy.json`, and optional `.worker_config.json`, shared across prove, replay, fork,
+/// confirm, and verification.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct RecordedLaunchPolicy {
     pub target_kind: Option<String>,
     pub preempt_on: Option<String>,
@@ -256,6 +372,8 @@ pub struct RecordedLaunchPolicy {
     pub port_range_size: Option<u16>,
     pub netns: bool,
     pub no_warm_pool: bool,
+    pub empty_home: bool,
+    pub empty_path: bool,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -334,8 +452,25 @@ pub fn load_recorded_launch_policy(
         port_range_size: None,
         netns,
         no_warm_pool: netns,
+        empty_home: false,
+        empty_path: false,
     };
     if let Some(dir) = parent_dir {
+        if let Ok(raw_lp) = fs::read_to_string(dir.join(LAUNCH_POLICY_FILENAME)) {
+            if let Ok(lp) = serde_json::from_str::<RecordedLaunchPolicy>(&raw_lp) {
+                if lp.empty_home {
+                    policy.empty_home = true;
+                    policy.no_warm_pool = true;
+                }
+                if lp.empty_path {
+                    policy.empty_path = true;
+                    policy.no_warm_pool = true;
+                }
+                if lp.no_warm_pool {
+                    policy.no_warm_pool = true;
+                }
+            }
+        }
         if let Ok(raw) = fs::read_to_string(dir.join(".worker_config.json")) {
             if policy.clock_epoch_ms.is_none() {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -824,10 +959,25 @@ pub(crate) fn build_worker_env_map(
         env.insert("REWIND_SLEEP_SITE".to_string(), site.clone());
     }
     if let Some(epoch_ms) = req.perturbations.clock_epoch_ms {
-        let epoch_ns = i128::from(epoch_ms) * 1_000_000;
-        env.insert("REWIND_CLOCK_EPOCH_MS".to_string(), epoch_ms.to_string());
-        env.insert("REWIND_CLOCK_EPOCH_NS".to_string(), epoch_ns.to_string());
-        env.insert("REWIND_VIRTUAL_EPOCH_MS".to_string(), epoch_ms.to_string());
+        let preserve_subms_ambient_ns = !req.perturbations.scrub_env
+            && non_empty_env_var("REWIND_CLOCK_EPOCH_MS").is_none()
+            && non_empty_env_var("REWIND_VIRTUAL_EPOCH_MS").is_none()
+            && non_empty_env_var("REWIND_CLOCK_EPOCH_NS")
+                .and_then(|raw| raw.parse::<i128>().ok().map(|ns| (raw, ns)))
+                .is_some_and(|(_, ns)| {
+                    (ns.div_euclid(1_000_000) as i64) == epoch_ms
+                        && ns.rem_euclid(1_000_000) != 0
+                });
+        if preserve_subms_ambient_ns {
+            if let Some(raw_ns) = non_empty_env_var("REWIND_CLOCK_EPOCH_NS") {
+                env.insert("REWIND_CLOCK_EPOCH_NS".to_string(), raw_ns);
+            }
+        } else {
+            let epoch_ns = i128::from(epoch_ms) * 1_000_000;
+            env.insert("REWIND_CLOCK_EPOCH_MS".to_string(), epoch_ms.to_string());
+            env.insert("REWIND_CLOCK_EPOCH_NS".to_string(), epoch_ns.to_string());
+            env.insert("REWIND_VIRTUAL_EPOCH_MS".to_string(), epoch_ms.to_string());
+        }
     }
 
     env
@@ -910,6 +1060,166 @@ pub trait WorkerAdapter: Send + Sync {
     /// Must not depend on the run directory, process id, or other per-run values.
     fn launch_fingerprint(&self, _req: &RunRequest) -> String {
         String::new()
+    }
+
+    /// Optional persisted launch-policy overrides (for example `empty_home` / `empty_path`
+    /// interventions from `--sweep-env`) enforced regardless of the inner adapter's defaults.
+    fn launch_policy_override(&self) -> RecordedLaunchPolicy {
+        RecordedLaunchPolicy::default()
+    }
+}
+
+/// [`WorkerAdapter`] wrapper enforcing persisted launch-policy interventions (`empty_home`,
+/// `empty_path`, `no_warm_pool`) on top of an inner adapter across prove, replay, fork, confirm,
+/// and env-sweep probes.
+pub struct LaunchPolicyAdapter {
+    inner: Box<dyn WorkerAdapter>,
+    policy: RecordedLaunchPolicy,
+}
+
+impl LaunchPolicyAdapter {
+    pub fn new(inner: Box<dyn WorkerAdapter>, mut policy: RecordedLaunchPolicy) -> Self {
+        if policy.empty_home || policy.empty_path {
+            policy.no_warm_pool = true;
+        }
+        Self { inner, policy }
+    }
+
+    pub fn empty_home_path(
+        inner: Box<dyn WorkerAdapter>,
+        empty_home: bool,
+        empty_path: bool,
+    ) -> Self {
+        Self::new(
+            inner,
+            RecordedLaunchPolicy {
+                empty_home,
+                empty_path,
+                no_warm_pool: empty_home || empty_path,
+                ..RecordedLaunchPolicy::default()
+            },
+        )
+    }
+}
+
+fn apply_launch_policy_to_command(cmd: &mut WorkerCommand, policy: &RecordedLaunchPolicy) {
+    if policy.empty_home {
+        cmd.env.retain(|(k, _)| k != "HOME");
+        cmd.env.push(("HOME".to_string(), String::new()));
+    }
+    if policy.empty_path {
+        cmd.env.retain(|(k, _)| k != "PATH");
+        cmd.env.push(("PATH".to_string(), String::new()));
+    }
+}
+
+fn mix_launch_policy_fingerprint(inner_fp: String, policy: &RecordedLaunchPolicy) -> String {
+    if !policy.empty_home && !policy.empty_path {
+        return inner_fp;
+    }
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"rewind-launch-policy-v1\0");
+    h.update((inner_fp.len() as u64).to_le_bytes());
+    h.update(inner_fp.as_bytes());
+    h.update([u8::from(policy.empty_home), u8::from(policy.empty_path)]);
+    format!("sha256:{}", hex::encode(h.finalize()))
+}
+
+impl WorkerAdapter for LaunchPolicyAdapter {
+    fn build_command(
+        &self,
+        req: &RunRequest,
+        run_dir: &Path,
+        config_path: &Path,
+    ) -> Result<WorkerCommand> {
+        let mut cmd = self.inner.build_command(req, run_dir, config_path)?;
+        apply_launch_policy_to_command(&mut cmd, &self.policy);
+        Ok(cmd)
+    }
+
+    fn build_server_command(&self, req: &RunRequest) -> Result<Option<WorkerCommand>> {
+        if self.policy.empty_home || self.policy.empty_path || self.policy.no_warm_pool {
+            return Ok(None);
+        }
+        self.inner.build_server_command(req)
+    }
+
+    fn supports_warm_pool(&self, req: &RunRequest) -> bool {
+        if self.policy.empty_home || self.policy.empty_path || self.policy.no_warm_pool {
+            return false;
+        }
+        self.inner.supports_warm_pool(req)
+    }
+
+    fn launch_fingerprint(&self, req: &RunRequest) -> String {
+        mix_launch_policy_fingerprint(self.inner.launch_fingerprint(req), &self.policy)
+    }
+
+    fn launch_policy_override(&self) -> RecordedLaunchPolicy {
+        self.policy.clone()
+    }
+}
+
+/// Borrowed-inner [`WorkerAdapter`] wrapper enforcing persisted launch-policy interventions.
+pub struct LaunchPolicyRefAdapter<'a> {
+    inner: &'a dyn WorkerAdapter,
+    policy: RecordedLaunchPolicy,
+}
+
+impl<'a> LaunchPolicyRefAdapter<'a> {
+    pub fn new(inner: &'a dyn WorkerAdapter, mut policy: RecordedLaunchPolicy) -> Self {
+        if policy.empty_home || policy.empty_path {
+            policy.no_warm_pool = true;
+        }
+        Self { inner, policy }
+    }
+}
+
+impl WorkerAdapter for LaunchPolicyRefAdapter<'_> {
+    fn build_command(
+        &self,
+        req: &RunRequest,
+        run_dir: &Path,
+        config_path: &Path,
+    ) -> Result<WorkerCommand> {
+        let mut cmd = self.inner.build_command(req, run_dir, config_path)?;
+        apply_launch_policy_to_command(&mut cmd, &self.policy);
+        Ok(cmd)
+    }
+
+    fn build_server_command(&self, req: &RunRequest) -> Result<Option<WorkerCommand>> {
+        if self.policy.empty_home || self.policy.empty_path || self.policy.no_warm_pool {
+            return Ok(None);
+        }
+        self.inner.build_server_command(req)
+    }
+
+    fn supports_warm_pool(&self, req: &RunRequest) -> bool {
+        if self.policy.empty_home || self.policy.empty_path || self.policy.no_warm_pool {
+            return false;
+        }
+        self.inner.supports_warm_pool(req)
+    }
+
+    fn launch_fingerprint(&self, req: &RunRequest) -> String {
+        mix_launch_policy_fingerprint(self.inner.launch_fingerprint(req), &self.policy)
+    }
+
+    fn launch_policy_override(&self) -> RecordedLaunchPolicy {
+        self.policy.clone()
+    }
+}
+
+/// Wrap `inner` in [`LaunchPolicyAdapter`] when `policy` enables `empty_home` or `empty_path`.
+pub fn maybe_wrap_launch_policy_adapter(
+    inner: Box<dyn WorkerAdapter>,
+    policy: &RecordedLaunchPolicy,
+) -> Box<dyn WorkerAdapter> {
+    if policy.empty_home || policy.empty_path {
+        Box::new(LaunchPolicyAdapter::new(inner, policy.clone()))
+    } else {
+        inner
     }
 }
 
@@ -1460,7 +1770,7 @@ fn normalize_run_env_defaults(req: &RunRequest) -> (u32, String, String) {
     (virtual_cpus, timezone, locale)
 }
 
-fn base_run_id_for_req(req: &RunRequest) -> String {
+fn base_run_id_for_req_with_policy(req: &RunRequest, policy: &RecordedLaunchPolicy) -> String {
     let mut fork_tag = match &req.mode {
         RunMode::Check => String::new(),
         RunMode::Replay { parent_run_id, .. } => format!("replay:{parent_run_id}"),
@@ -1479,6 +1789,47 @@ fn base_run_id_for_req(req: &RunRequest) -> String {
     if req.record_branch_points {
         fork_tag.push_str(":bp");
     }
+
+    let (virtual_cpus, timezone, locale) = normalize_run_env_defaults(req);
+    if virtual_cpus != DEFAULT_VIRTUAL_CPUS {
+        fork_tag.push_str(&format!(":vcpus={virtual_cpus}"));
+    }
+    if timezone != DEFAULT_TIMEZONE {
+        fork_tag.push_str(&format!(":tz={timezone}"));
+    }
+    if locale != DEFAULT_LOCALE {
+        fork_tag.push_str(&format!(":loc={locale}"));
+    }
+    let mut norm_p = req.perturbations.clone();
+    norm_p.target_kind = None;
+    norm_p.preempt_on = None;
+    norm_p.calibration = Default::default();
+    if !norm_p.is_default() {
+        use sha2::{Digest, Sha256};
+        let encoded = serde_json::to_vec(&norm_p).unwrap_or_default();
+        let digest = hex::encode(&Sha256::digest(&encoded)[..8]);
+        fork_tag.push_str(&format!(":p={digest}"));
+    }
+    let ambient = ambient_execution_override_entries(req);
+    if !ambient.is_empty() {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for (k, v) in ambient {
+            h.update((k.len() as u64).to_le_bytes());
+            h.update(k.as_bytes());
+            h.update((v.len() as u64).to_le_bytes());
+            h.update(v.as_bytes());
+        }
+        let digest = hex::encode(&h.finalize()[..8]);
+        fork_tag.push_str(&format!(":amb={digest}"));
+    }
+    if policy.empty_home {
+        fork_tag.push_str(":empty_home");
+    }
+    if policy.empty_path {
+        fork_tag.push_str(":empty_path");
+    }
+
     RunStore::compute_base_run_id(
         req.runtime,
         &req.target,
@@ -1488,6 +1839,11 @@ fn base_run_id_for_req(req: &RunRequest) -> String {
         req.depth,
         &fork_tag,
     )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn base_run_id_for_req(req: &RunRequest) -> String {
+    base_run_id_for_req_with_policy(req, &RecordedLaunchPolicy::default())
 }
 
 /// F-RTSOUND-02: a non-pass verdict the worker wrote before the wall clock ran out (the agent's abort
@@ -1588,6 +1944,20 @@ pub(crate) fn check_result_cache(
     req: &RunRequest,
     launch_fingerprint: &str,
 ) -> Result<(Option<(ResultCache, String)>, Option<SingleRunOutcome>)> {
+    check_result_cache_with_policy(
+        store,
+        req,
+        launch_fingerprint,
+        &RecordedLaunchPolicy::default(),
+    )
+}
+
+pub(crate) fn check_result_cache_with_policy(
+    store: &RunStore,
+    req: &RunRequest,
+    launch_fingerprint: &str,
+    launch_policy: &RecordedLaunchPolicy,
+) -> Result<(Option<(ResultCache, String)>, Option<SingleRunOutcome>)> {
     if req.mode != RunMode::Check
         || req.debug
         || req.no_cache
@@ -1597,6 +1967,7 @@ pub(crate) fn check_result_cache(
         || req.record_branch_points
         || !req.perturbations.fault_specs.is_empty()
         || req.perturbations.clock_epoch_ms.is_some()
+        || !ambient_execution_override_entries(req).is_empty()
     {
         return Ok((None, None));
     }
@@ -1662,7 +2033,7 @@ pub(crate) fn check_result_cache(
         None => None,
     };
 
-    let base_id = base_run_id_for_req(req);
+    let base_id = base_run_id_for_req_with_policy(req, launch_policy);
     let (run_id, run_dir) = store.allocate_run_dir(&base_id)?;
     let abs_run_dir = fs::canonicalize(&run_dir).unwrap_or_else(|_| run_dir.clone());
     let materialized = fs::write(abs_run_dir.join("schedule.bin"), &schedule_bytes).and_then(|()| {
@@ -1784,6 +2155,20 @@ pub(crate) fn prepare_run_with_port_range(
     req: &RunRequest,
     allocated_range: Option<PortRange>,
 ) -> Result<PreparedRun> {
+    prepare_run_with_port_range_and_policy(
+        store,
+        req,
+        allocated_range,
+        &RecordedLaunchPolicy::default(),
+    )
+}
+
+pub(crate) fn prepare_run_with_port_range_and_policy(
+    store: &RunStore,
+    req: &RunRequest,
+    allocated_range: Option<PortRange>,
+    launch_policy: &RecordedLaunchPolicy,
+) -> Result<PreparedRun> {
     if let RunMode::Fork {
         parent_run_id,
         parent_dir,
@@ -1833,7 +2218,7 @@ pub(crate) fn prepare_run_with_port_range(
         None
     };
 
-    let base_id = base_run_id_for_req(req);
+    let base_id = base_run_id_for_req_with_policy(req, launch_policy);
     let (run_id, run_dir) = store.allocate_run_dir(&base_id)?;
     let abs_run_dir = fs::canonicalize(&run_dir).unwrap_or_else(|_| run_dir.clone());
 
@@ -2583,13 +2968,39 @@ fn execute_single_run_once(
     req: &RunRequest,
     allocated_range: Option<PortRange>,
 ) -> Result<SingleRunOutcome> {
-    let (cache_info, cached_outcome) =
-        check_result_cache(store, req, &adapter.launch_fingerprint(req))?;
+    let resolved_req = resolve_ambient_execution_overrides(req);
+    let req = &resolved_req;
+    let adapter_policy = adapter.launch_policy_override();
+    let (cache_info, cached_outcome) = check_result_cache_with_policy(
+        store,
+        req,
+        &adapter.launch_fingerprint(req),
+        &adapter_policy,
+    )?;
     if let Some(outcome) = cached_outcome {
+        if adapter_policy.empty_home || adapter_policy.empty_path {
+            let run_dir = store.root().join(&outcome.record.run_id);
+            if run_dir.is_dir() {
+                let persisted = RecordedLaunchPolicy {
+                    empty_home: adapter_policy.empty_home,
+                    empty_path: adapter_policy.empty_path,
+                    no_warm_pool: true,
+                    ..RecordedLaunchPolicy::default()
+                };
+                if let Ok(json) = serde_json::to_string_pretty(&persisted) {
+                    let _ = fs::write(run_dir.join(LAUNCH_POLICY_FILENAME), json);
+                }
+            }
+        }
         return Ok(outcome);
     }
 
-    let prepared = prepare_run_with_port_range(store, req, allocated_range)?;
+    let prepared = prepare_run_with_port_range_and_policy(
+        store,
+        req,
+        allocated_range,
+        &adapter_policy,
+    )?;
     let config_path = prepared.abs_run_dir.join(".worker_config.json");
     fs::write(
         &config_path,
@@ -2603,6 +3014,32 @@ fn execute_single_run_once(
 
     #[allow(unused_mut)]
     let mut worker_cmd = adapter.build_command(req, &prepared.abs_run_dir, &config_path)?;
+    let effective_empty_home = adapter_policy.empty_home
+        || worker_cmd
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "HOME")
+            .is_some_and(|(_, v)| v.is_empty());
+    let effective_empty_path = adapter_policy.empty_path
+        || worker_cmd
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "PATH")
+            .is_some_and(|(_, v)| v.is_empty());
+    if effective_empty_home || effective_empty_path {
+        let persisted_policy = RecordedLaunchPolicy {
+            empty_home: effective_empty_home,
+            empty_path: effective_empty_path,
+            no_warm_pool: true,
+            ..RecordedLaunchPolicy::default()
+        };
+        let policy_path = prepared.abs_run_dir.join(LAUNCH_POLICY_FILENAME);
+        let policy_json = serde_json::to_string_pretty(&persisted_policy)?;
+        fs::write(&policy_path, policy_json)
+            .with_context(|| format!("failed to write {}", policy_path.display()))?;
+    }
     if matches!(
         req.snapshot.mode,
         crate::snapshot::SnapshotMode::Criu | crate::snapshot::SnapshotMode::Vm
@@ -9319,5 +9756,190 @@ exit 0
                 "{mode} must not classify as TargetPass"
             );
         }
+    }
+
+    #[test]
+    fn ambient_execution_overrides_bypass_cache_resolve_into_record_and_respect_scrub_env() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _no_cache_guard = lock_clear_no_cache();
+
+        struct EnvRestore<'a> {
+            saved: Vec<(&'a str, Option<std::ffi::OsString>)>,
+        }
+        impl Drop for EnvRestore<'_> {
+            fn drop(&mut self) {
+                for (k, v) in self.saved.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let keys = [
+            "REWIND_CLOCK_EPOCH_NS",
+            "REWIND_CLOCK_EPOCH_MS",
+            "REWIND_VIRTUAL_EPOCH_MS",
+            "REWIND_CLOCK_EPOCH_PRESET",
+            "REWIND_SLEEP_SCALE",
+            "REWIND_QUEUE_DELAY_MS",
+        ];
+        let _restore = EnvRestore {
+            saved: keys.iter().map(|&k| (k, std::env::var_os(k))).collect(),
+        };
+        for &k in &keys {
+            std::env::remove_var(k);
+        }
+
+        struct AmbientAdapter {
+            calls: AtomicUsize,
+        }
+        impl WorkerAdapter for AmbientAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let script = r#"
+cfg="$1"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+printf '%s\n' '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}' > "$run_dir/events.jsonl"
+printf '%s\n' "NS=${REWIND_CLOCK_EPOCH_NS:-}" "MS=${REWIND_CLOCK_EPOCH_MS:-}" "PRESET=${REWIND_CLOCK_EPOCH_PRESET:-}" "SCALE=${REWIND_SLEEP_SCALE:-}" > "$run_dir/ambient.txt"
+printf '%s\n' 'RWSCHED' > "$run_dir/schedule.bin"
+printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"targetReached":true,"targetEntry":true,"validCompletion":true,"failure":null}' > "$run_dir/.worker_result.json"
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        "_".to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = AmbientAdapter {
+            calls: AtomicUsize::new(0),
+        };
+        let mut req = test_req(RunMode::Check, 11);
+        req.no_cache = false;
+
+        // Prime clean baseline pass cache.
+        let clean = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!clean.cache_hit);
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+
+        // Clean repeat hits cache.
+        let clean_hit = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(clean_hit.cache_hit);
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+
+        // Setting ambient sub-ms REWIND_CLOCK_EPOCH_NS + preset + sleep scale must bypass pass cache,
+        // execute with sub-ms precision preserved, resolve fields into RunRecord, and pick a distinct run ID.
+        std::env::set_var("REWIND_CLOCK_EPOCH_NS", "1750000000123456");
+        std::env::set_var("REWIND_CLOCK_EPOCH_PRESET", "y2038");
+        std::env::set_var("REWIND_SLEEP_SCALE", "0x");
+        assert_ne!(base_run_id_for_req(&req), clean.record.run_id);
+
+        let amb1 = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!amb1.cache_hit, "ambient override must bypass pass cache");
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
+        assert_ne!(amb1.record.run_id, clean.record.run_id);
+        assert_eq!(amb1.record.perturbations.clock_epoch_ms, Some(1_750_000_000));
+        assert_eq!(amb1.record.perturbations.clock_epoch, Some(ClockEpoch::Y2038));
+        assert_eq!(amb1.record.perturbations.sleep_scale_factor.as_deref(), Some("0x"));
+        let amb_txt = fs::read_to_string(store.root().join(&amb1.record.run_id).join("ambient.txt")).unwrap();
+        assert!(amb_txt.contains("NS=1750000000123456"), "{amb_txt}");
+        assert!(amb_txt.contains("PRESET=y2038"), "{amb_txt}");
+        assert!(amb_txt.contains("SCALE=0x"), "{amb_txt}");
+
+        // Second execution under ambient overrides must also NOT hit cache.
+        let amb2 = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!amb2.cache_hit);
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 3);
+
+        // When scrub_env is active, ambient REWIND_* vars are cleared before worker exec.
+        let mut scrub_req = req.clone();
+        scrub_req.perturbations.scrub_env = true;
+        assert!(ambient_execution_override_entries(&scrub_req).is_empty());
+        let scrub_out = execute_single_run_detailed(&store, &adapter, &scrub_req).unwrap();
+        assert!(!scrub_out.cache_hit);
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 4);
+        assert!(scrub_out.record.perturbations.clock_epoch_ms.is_none());
+        let scrub_txt =
+            fs::read_to_string(store.root().join(&scrub_out.record.run_id).join("ambient.txt")).unwrap();
+        assert!(scrub_txt.contains("NS=\n"), "{scrub_txt}");
+    }
+
+    #[test]
+    fn launch_policy_persists_empty_home_and_path_after_worker_config_deletion() {
+        let _no_cache_guard = lock_clear_no_cache();
+        struct InnerAdapter;
+        impl WorkerAdapter for InnerAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+run_dir="$1"
+printf '%s\n' '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}' > "$run_dir/events.jsonl"
+printf '%s\n' "HOME=${HOME-UNSET}|PATH=${PATH-UNSET}" > "$run_dir/env_seen.txt"
+printf '%s\n' '{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"empty home"}}' > "$run_dir/.worker_result.json"
+exit 1
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        "_".to_string(),
+                        run_dir.to_string_lossy().into_owned(),
+                    ],
+                    env: vec![("PATH".to_string(), "/usr/bin:/bin".to_string())],
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let req = test_req(RunMode::Check, 5);
+        let adapter = LaunchPolicyAdapter::empty_home_path(Box::new(InnerAdapter), true, true);
+        let rec = execute_single_run(&store, &adapter, &req).unwrap();
+        let (_, run_dir) = store.resolve_run(&rec.run_id).unwrap();
+
+        assert!(!run_dir.join(".worker_config.json").exists());
+        assert!(run_dir.join(LAUNCH_POLICY_FILENAME).is_file());
+        let seen = fs::read_to_string(run_dir.join("env_seen.txt")).unwrap();
+        assert_eq!(seen.trim(), "HOME=|PATH=");
+
+        let loaded = load_recorded_launch_policy(&rec, Some(&run_dir));
+        assert!(loaded.empty_home);
+        assert!(loaded.empty_path);
+        assert!(loaded.no_warm_pool);
+        assert_ne!(base_run_id_for_req(&req), rec.run_id);
+    }
+
+    #[test]
+    fn base_run_id_for_req_distinguishes_clock_epoch_ms() {
+        let mut r1 = test_req(RunMode::Check, 9);
+        let mut r2 = r1.clone();
+        r2.perturbations.clock_epoch_ms = Some(1_750_000_000_000);
+        let mut r3 = r1.clone();
+        r3.perturbations.clock_epoch_ms = Some(1_750_000_000_001);
+        assert_ne!(base_run_id_for_req(&r1), base_run_id_for_req(&r2));
+        assert_ne!(base_run_id_for_req(&r2), base_run_id_for_req(&r3));
+        r1.perturbations.clock_epoch_ms = Some(1_750_000_000_000);
+        assert_eq!(base_run_id_for_req(&r1), base_run_id_for_req(&r2));
     }
 }

@@ -42,6 +42,36 @@ def _resolve_effective_config(ctx):
         depth = effective_depth,
     )
 
+def _resolve_java_runtime_executable(ctx, java_runtime):
+    if java_runtime == None:
+        fail("Unable to resolve Java runtime from toolchain @bazel_tools//tools/jdk:runtime_toolchain_type on {}".format(ctx.label))
+
+    java_bin_rloc = ""
+    java_bin_abs = ""
+    for f in java_runtime.files.to_list():
+        if f.basename in ("java", "java.exe") and (f.dirname.endswith("/bin") or f.dirname == "bin"):
+            java_bin_rloc = _rlocation_path(f, ctx.workspace_name)
+            break
+
+    if not java_bin_rloc:
+        exec_path = getattr(java_runtime, "java_executable_exec_path", "") or ""
+        runfiles_path = getattr(java_runtime, "java_executable_runfiles_path", "") or ""
+        if exec_path.startswith("/"):
+            java_bin_abs = exec_path
+        elif runfiles_path.startswith("/"):
+            java_bin_abs = runfiles_path
+        elif runfiles_path.startswith("../"):
+            java_bin_rloc = runfiles_path[3:]
+        elif runfiles_path:
+            java_bin_rloc = ctx.workspace_name + "/" + runfiles_path
+        elif exec_path:
+            fail("Java runtime on {} provides exec path '{}' without runfiles or absolute path".format(ctx.label, exec_path))
+
+    if not java_bin_rloc and not java_bin_abs:
+        fail("Unable to resolve Java runtime executable from toolchain on {}".format(ctx.label))
+
+    return java_bin_rloc, java_bin_abs
+
 def _rewind_java_runner_impl(ctx):
     cfg = _resolve_effective_config(ctx)
     java_info = ctx.attr.java_target[JavaInfo]
@@ -49,11 +79,7 @@ def _rewind_java_runner_impl(ctx):
     cp_rlocations = [_rlocation_path(j, ctx.workspace_name) for j in jars]
 
     java_runtime = ctx.toolchains["@bazel_tools//tools/jdk:runtime_toolchain_type"].java_runtime
-    java_bin_rloc = ""
-    for f in java_runtime.files.to_list():
-        if f.basename == "java" and (f.dirname.endswith("/bin") or f.dirname == "bin"):
-            java_bin_rloc = _rlocation_path(f, ctx.workspace_name)
-            break
+    java_bin_rloc, java_bin_abs = _resolve_java_runtime_executable(ctx, java_runtime)
 
     out_sh = ctx.actions.declare_file(ctx.label.name + ".sh")
     ctx.actions.expand_template(
@@ -64,6 +90,7 @@ def _rewind_java_runner_impl(ctx):
             "%%REWINDJVM_RLOCATION%%": _sh_quote(_rlocation_path(ctx.file._rewindjvm, ctx.workspace_name)),
             "%%AGENT_JAR_RLOCATION%%": _sh_quote(_rlocation_path(ctx.file._agent_jar, ctx.workspace_name)),
             "%%JAVA_BIN_RLOCATION%%": _sh_quote(java_bin_rloc),
+            "%%JAVA_BIN_ABS%%": _sh_quote(java_bin_abs),
             "%%CLASSPATH_RLOCATIONS%%": " ".join([_sh_quote(p) for p in cp_rlocations]),
             "%%TARGET%%": _sh_quote(ctx.attr.target),
             "%%SEEDS%%": str(cfg.seeds),
@@ -133,6 +160,81 @@ rewind_java_runner = rule(
     toolchains = ["@bazel_tools//tools/jdk:runtime_toolchain_type"],
 )
 
+def _strip_curdir_prefix(path):
+    p = path
+    for _ in range(16):
+        if p.startswith("./"):
+            p = p[2:]
+            for _ in range(16):
+                if p.startswith("/"):
+                    p = p[1:]
+                else:
+                    break
+        else:
+            break
+    return p
+
+def _resolve_py_target(ctx, pkg_name, py_info):
+    raw_target = ctx.attr.target
+    if raw_target.startswith("//"):
+        stripped = raw_target[2:]
+        if stripped.startswith(":"):
+            stripped = stripped[1:]
+        return struct(
+            target = stripped,
+            workspace_qualified = True,
+            pre_resolved = True,
+        )
+    if raw_target.startswith("/"):
+        return struct(
+            target = raw_target,
+            workspace_qualified = True,
+            pre_resolved = True,
+        )
+
+    if "::" in raw_target:
+        idx = raw_target.find("::")
+        raw_file = raw_target[:idx]
+        suffix = raw_target[idx:]
+    else:
+        raw_file = raw_target
+        suffix = ""
+
+    target_file = _strip_curdir_prefix(raw_file)
+    if not pkg_name:
+        return struct(
+            target = target_file + suffix,
+            workspace_qualified = False,
+            pre_resolved = True,
+        )
+
+    known_paths = {}
+    for f in py_info.transitive_sources.to_list():
+        known_paths[f.short_path] = True
+    for f in ctx.attr.py_target[DefaultInfo].files.to_list():
+        known_paths[f.short_path] = True
+    for f in ctx.files.data:
+        known_paths[f.short_path] = True
+
+    pkg_candidate = pkg_name + "/" + target_file
+    if pkg_candidate in known_paths:
+        return struct(
+            target = pkg_candidate + suffix,
+            workspace_qualified = False,
+            pre_resolved = True,
+        )
+    if target_file in known_paths:
+        return struct(
+            target = target_file + suffix,
+            workspace_qualified = False,
+            pre_resolved = True,
+        )
+    return struct(
+        target = target_file + suffix,
+        workspace_qualified = False,
+        pre_resolved = False,
+    )
+
 def _rewind_py_runner_impl(ctx):
     cfg = _resolve_effective_config(ctx)
     py_info = ctx.attr.py_target[PyInfo]
@@ -165,6 +267,8 @@ def _rewind_py_runner_impl(ctx):
         init_rloc = _rlocation_path(rewindpy_srcs[0], ctx.workspace_name)
 
     imports_list = py_info.imports.to_list()
+    pkg_name = ctx.attr.pkg_name if ctx.attr.pkg_name else ctx.label.package
+    resolved_target = _resolve_py_target(ctx, pkg_name, py_info)
 
     out_sh = ctx.actions.declare_file(ctx.label.name + ".sh")
     ctx.actions.expand_template(
@@ -177,9 +281,11 @@ def _rewind_py_runner_impl(ctx):
             "%%PYTHON_BIN_RLOCATION%%": _sh_quote(py_bin_rloc),
             "%%PYTHON_BIN_ABS%%": _sh_quote(py_bin_abs),
             "%%WORKSPACE_NAME%%": _sh_quote(ctx.workspace_name),
-            "%%PACKAGE_NAME%%": _sh_quote(ctx.attr.pkg_name),
+            "%%PACKAGE_NAME%%": _sh_quote(pkg_name),
             "%%IMPORTS_PATHS%%": " ".join([_sh_quote(p) for p in imports_list]),
-            "%%TARGET%%": _sh_quote(ctx.attr.target),
+            "%%TARGET%%": _sh_quote(resolved_target.target),
+            "%%TARGET_WORKSPACE_QUALIFIED%%": "true" if resolved_target.workspace_qualified else "false",
+            "%%TARGET_PRE_RESOLVED%%": "true" if resolved_target.pre_resolved else "false",
             "%%SEEDS%%": str(cfg.seeds),
             "%%SEED%%": str(ctx.attr.seed),
             "%%STRATEGY%%": _sh_quote(cfg.strategy),

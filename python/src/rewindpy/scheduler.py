@@ -679,6 +679,32 @@ class ManagedThread:
     join_epoch: int = 0
     joined_epochs: dict[int, int] = field(default_factory=dict)
     external_wait_depth: int = 0
+    session_gen: int = 0
+
+
+_SCHEDULER_GEN_LOCK = _orig.orig_Lock()
+_SCHEDULER_GEN_COUNTER = 0
+
+
+def _alloc_scheduler_gen() -> int:
+    global _SCHEDULER_GEN_COUNTER
+    with _SCHEDULER_GEN_LOCK:
+        _SCHEDULER_GEN_COUNTER += 1
+        return _SCHEDULER_GEN_COUNTER
+
+
+def normalize_subscript_key(base_obj: Any, raw_key: Any) -> Any:
+    """Normalize valid negative integer indices against built-in list/deque length."""
+    if (
+        (type(base_obj) is list or type(base_obj) is deque)
+        and isinstance(raw_key, int)
+        and not isinstance(raw_key, bool)
+        and raw_key < 0
+    ):
+        seq_len = len(base_obj)
+        if -seq_len <= raw_key < 0:
+            return seq_len + raw_key
+    return raw_key
 
 
 class _TrackedLock:
@@ -1438,6 +1464,7 @@ class RewindScheduler:
         )
 
         self._owner_pid: int = os.getpid()
+        self._session_gen: int = _alloc_scheduler_gen()
         self._monitor: Any = None
         self._active_asyncio_tasks = 0
         self._last_concurrent_epoch = False
@@ -1720,6 +1747,7 @@ class RewindScheduler:
             state="runnable",
             started_emitted=True,
             vc=[1],
+            session_gen=self._session_gen,
         )
         self._threads[0] = t0
         self._threads_ordered = [t0]
@@ -2980,7 +3008,8 @@ class RewindScheduler:
 
     def _build_exception_failure(self, exc: BaseException, tid_name: str) -> FailureInfo:
         is_rewindpy_blocking = self._is_rewindpy_origin_blocking_error(exc)
-        if is_rewindpy_blocking:
+        explicit_kind = getattr(exc, "_rewind_failure_kind", None)
+        if explicit_kind == "harness_error" or is_rewindpy_blocking:
             kind = "harness_error"
         else:
             kind = "assertion" if isinstance(exc, AssertionError) else "exception"
@@ -3188,6 +3217,7 @@ class RewindScheduler:
                 os_done_event=done_event,
                 daemon=bool(getattr(thread_obj, "daemon", False)),
                 vc=child_vc,
+                session_gen=self._session_gen,
             )
             self._threads[tid] = mt
             if not self._threads_ordered or tid > self._threads_ordered[-1].tid:
@@ -3468,65 +3498,78 @@ class RewindScheduler:
 
     def join_thread(self, mt: ManagedThread, timeout: float | None = None, loc: str = "") -> None:
         did_yield = False
+        stale_done_event: Any = None
         with self._sched_lock:
             caller = self._require_caller_locked()
-            if mt is caller or mt.tid == caller.tid:
-                raise RuntimeError("cannot join current thread")
-            if mt.state == "finished":
-                if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
-                    self._merge_joined_thread_vc_locked(caller, mt)
-                if mt.tid != 0:
-                    self._joined_tids.add(mt.tid)
-                    self._unjoined_finished_tids.discard(mt.tid)
-                    self._has_unjoined_finished_threads = bool(self._unjoined_finished_tids)
-                caller.join_epoch += 1
-                caller.joined_epochs[mt.tid] = caller.join_epoch
-                return
-            deadline_ns = self._deadline_ns(timeout)
-            timed_out = False
-            eff_loc = self._turbo_eff_loc_locked(loc, caller.loc)
+            if mt.session_gen != self._session_gen or self._threads.get(mt.tid) is not mt:
+                if mt.state == "finished" or mt.os_done_event is None:
+                    return
+                stale_done_event = mt.os_done_event
+            else:
+                if mt is caller or mt.tid == caller.tid:
+                    raise RuntimeError("cannot join current thread")
+                if mt.state == "finished":
+                    if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
+                        self._merge_joined_thread_vc_locked(caller, mt)
+                    if mt.tid != 0:
+                        self._joined_tids.add(mt.tid)
+                        self._unjoined_finished_tids.discard(mt.tid)
+                        self._has_unjoined_finished_threads = bool(self._unjoined_finished_tids)
+                    caller.join_epoch += 1
+                    caller.joined_epochs[mt.tid] = caller.join_epoch
+                    return
+                deadline_ns = self._deadline_ns(timeout)
+                timed_out = False
+                eff_loc = self._turbo_eff_loc_locked(loc, caller.loc)
 
-            while mt.state != "finished":
-                if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
-                    timed_out = True
-                    break
-                caller.state = "blocked"
-                caller.blocked_res = f"join:{mt.name}"
-                caller.deadline_ns = deadline_ns
-                caller.timed_out = False
-                if caller.tid not in mt.join_waiters:
-                    mt.join_waiters.append(caller.tid)
-                eff_loc = self._emit_event_locked(
-                    step=self.current_step,
-                    t=self.virtual_time_ns,
-                    tid=caller.name,
-                    kind="SYNC_BLOCK",
-                    op="thread.join",
-                    loc=eff_loc,
-                    res=mt.name,
-                    detail="",
-                )
-                did_yield = True
-                self._schedule_decision_locked(
-                    caller=caller,
-                    decision_kind=DECISION_YIELD,
-                    op="thread.join",
-                    loc=eff_loc,
-                    res=mt.name,
-                )
-                if caller.timed_out:
+                while mt.state != "finished":
+                    if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
+                        timed_out = True
+                        break
+                    caller.state = "blocked"
+                    caller.blocked_res = f"join:{mt.name}"
+                    caller.deadline_ns = deadline_ns
                     caller.timed_out = False
-                    timed_out = True
-                    break
-            if not timed_out and mt.state == "finished":
-                if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
-                    self._merge_joined_thread_vc_locked(caller, mt)
-                if mt.tid != 0:
-                    self._joined_tids.add(mt.tid)
-                    self._unjoined_finished_tids.discard(mt.tid)
-                    self._has_unjoined_finished_threads = bool(self._unjoined_finished_tids)
-                caller.join_epoch += 1
-                caller.joined_epochs[mt.tid] = caller.join_epoch
+                    if caller.tid not in mt.join_waiters:
+                        mt.join_waiters.append(caller.tid)
+                    eff_loc = self._emit_event_locked(
+                        step=self.current_step,
+                        t=self.virtual_time_ns,
+                        tid=caller.name,
+                        kind="SYNC_BLOCK",
+                        op="thread.join",
+                        loc=eff_loc,
+                        res=mt.name,
+                        detail="",
+                    )
+                    did_yield = True
+                    self._schedule_decision_locked(
+                        caller=caller,
+                        decision_kind=DECISION_YIELD,
+                        op="thread.join",
+                        loc=eff_loc,
+                        res=mt.name,
+                    )
+                    if caller.timed_out:
+                        caller.timed_out = False
+                        timed_out = True
+                        break
+                if not timed_out and mt.state == "finished":
+                    if (self.detect_races or self.detect_check_then_act) and not self._in_turbo_prefix:
+                        self._merge_joined_thread_vc_locked(caller, mt)
+                    if mt.tid != 0:
+                        self._joined_tids.add(mt.tid)
+                        self._unjoined_finished_tids.discard(mt.tid)
+                        self._has_unjoined_finished_threads = bool(self._unjoined_finished_tids)
+                    caller.join_epoch += 1
+                    caller.joined_epochs[mt.tid] = caller.join_epoch
+        if stale_done_event is not None:
+            self.enter_external_wait()
+            try:
+                stale_done_event.wait(timeout=timeout)
+            finally:
+                self.exit_external_wait()
+            return
         if did_yield:
             self.maybe_run_gc_chaos(loc=loc)
 
@@ -7125,6 +7168,7 @@ class RewindScheduler:
         loc: str,
         container_id: str | None = None,
         sub_key: Any = None,
+        base_obj: Any = None,
     ) -> None:
         if (
             (not self.detect_races and not self.detect_check_then_act)
@@ -7132,6 +7176,18 @@ class RewindScheduler:
             or self._should_bypass_sync()
         ):
             return
+        if (
+            base_obj is not None
+            and isinstance(obj_key, tuple)
+            and len(obj_key) == 3
+            and obj_key[0] == "subscr"
+            and obj_key[2] != "*"
+        ):
+            norm_k = normalize_subscript_key(base_obj, obj_key[2])
+            if norm_k != obj_key[2]:
+                obj_key = ("subscr", obj_key[1], norm_k)
+                sub_key = norm_k
+                obj_label = f"{obj_key[1]}[{norm_k!r}]"
         with self._sched_lock:
             if self._abort_requested or self._finished or self._can_skip_race_check_locked():
                 return
@@ -8668,19 +8724,12 @@ class RewindScheduler:
             caller = self._require_caller_locked()
             bst = self._get_barrier_state(barrier_obj, parties, action, timeout)
             eff_timeout = bst.timeout if call_timeout is None else call_timeout
-            deadline_ns = self._deadline_ns(eff_timeout)
 
             eff_loc = self._turbo_eff_loc_locked(loc, caller.loc)
             while bst.releasing and not bst.broken:
-                if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
-                    bst.broken = True
-                    bst.count = 0
-                    bst.broken_gens.add(bst.generation)
-                    self._wake_barrier_waiters_locked(bst)
-                    raise _t.BrokenBarrierError()
                 caller.state = "blocked"
                 caller.blocked_res = bst.res_id
-                caller.deadline_ns = deadline_ns
+                caller.deadline_ns = None
                 caller.timed_out = False
                 if caller.tid not in bst.releasing_waiters:
                     bst.releasing_waiters.append(caller.tid)
@@ -8691,18 +8740,12 @@ class RewindScheduler:
                     loc=eff_loc,
                     res=bst.res_id,
                 )
-                if caller.timed_out:
-                    caller.timed_out = False
-                    if caller.tid in bst.releasing_waiters:
-                        bst.releasing_waiters.remove(caller.tid)
-                    bst.broken = True
-                    bst.count = 0
-                    bst.broken_gens.add(bst.generation)
-                    self._wake_barrier_waiters_locked(bst)
-                    raise _t.BrokenBarrierError()
+            if caller.tid in bst.releasing_waiters:
+                bst.releasing_waiters.remove(caller.tid)
 
             if bst.broken:
                 raise _t.BrokenBarrierError()
+            deadline_ns = self._deadline_ns(eff_timeout)
             gen = bst.generation
             idx = bst.count
             bst.count += 1

@@ -350,13 +350,51 @@ class MemEvent:
         }
 
 
+_GLOBAL_BITMAP_OWNER_LOCK = _orig.orig_Lock()
+_GLOBAL_BITMAP_OWNER_REF: weakref.ref[CodeActionTable] | None = None
+
+
+def _claim_global_bitmap_table(owner: CodeActionTable) -> bool:
+    """Reserve the legacy global native bitmap table for a single active owner."""
+    global _GLOBAL_BITMAP_OWNER_REF
+    with _GLOBAL_BITMAP_OWNER_LOCK:
+        cur = _GLOBAL_BITMAP_OWNER_REF() if _GLOBAL_BITMAP_OWNER_REF is not None else None
+        if cur is not None and cur is not owner:
+            return False
+
+        def _release(dead_ref: weakref.ref[CodeActionTable]) -> None:
+            global _GLOBAL_BITMAP_OWNER_REF
+            with _GLOBAL_BITMAP_OWNER_LOCK:
+                if _GLOBAL_BITMAP_OWNER_REF is dead_ref:
+                    _GLOBAL_BITMAP_OWNER_REF = None
+                    mod = _native_mod
+                    if mod is not None and hasattr(mod, "clear_all_bitmaps"):
+                        try:
+                            mod.clear_all_bitmaps()
+                        except Exception:
+                            pass
+
+        _GLOBAL_BITMAP_OWNER_REF = weakref.ref(owner, _release)
+        return True
+
+
 class CodeActionTable:
     """Per-code 2-bit action bitmap table backed by native C11 or identity weak cache."""
 
     def __init__(self, *, prefer_native: bool = True) -> None:
-        self._use_native = bool(prefer_native and HAS_NATIVE)
         self._bitmaps: _IdentityWeakCache[types.CodeType, bytes] = _IdentityWeakCache()
         self._lock = _orig.orig_Lock()
+        self._native_table: Any = None
+        self._owns_global_native = False
+        self._use_native = False
+        if prefer_native and HAS_NATIVE and _native_mod is not None:
+            table_cls = getattr(_native_mod, "RewindBitmapTable", None)
+            if table_cls is not None:
+                self._native_table = table_cls()
+                self._use_native = True
+            elif _claim_global_bitmap_table(self):
+                self._owns_global_native = True
+                self._use_native = True
 
     @property
     def is_native(self) -> bool:
@@ -380,18 +418,25 @@ class CodeActionTable:
                 f"expected CodeActionBitmap, bytes, or bytearray, got {type(bitmap).__name__}"
             )
 
-        if self._use_native and _native_mod is not None:
-            _native_mod.set_code_bitmap(code, raw)
-        else:
-            with self._lock:
-                self._bitmaps[code] = raw
+        if self._use_native:
+            if self._native_table is not None:
+                self._native_table.set_code_bitmap(code, raw)
+                return
+            if self._owns_global_native and _native_mod is not None:
+                _native_mod.set_code_bitmap(code, raw)
+                return
+        with self._lock:
+            self._bitmaps[code] = raw
 
     def lookup_action(self, code: types.CodeType, offset: int) -> int:
         """Return the 2-bit action (0..3) for ``(code, offset)``."""
         if offset < 0:
             return ACTION_DISABLE
-        if self._use_native and _native_mod is not None:
-            return int(_native_mod.lookup_action(code, offset))
+        if self._use_native:
+            if self._native_table is not None:
+                return int(self._native_table.lookup_action(code, offset))
+            if self._owns_global_native and _native_mod is not None:
+                return int(_native_mod.lookup_action(code, offset))
         with self._lock:
             raw = self._bitmaps.get(code)
         if raw is None:
@@ -406,19 +451,27 @@ class CodeActionTable:
 
     def clear_code_bitmap(self, code: types.CodeType) -> None:
         """Remove any registered bitmap for ``code``."""
-        if self._use_native and _native_mod is not None:
-            _native_mod.clear_code_bitmap(code)
-        else:
-            with self._lock:
-                self._bitmaps.pop(code, None)
+        if self._use_native:
+            if self._native_table is not None:
+                self._native_table.clear_code_bitmap(code)
+                return
+            if self._owns_global_native and _native_mod is not None:
+                _native_mod.clear_code_bitmap(code)
+                return
+        with self._lock:
+            self._bitmaps.pop(code, None)
 
     def clear_all(self) -> None:
         """Clear all registered bitmaps in this table."""
-        if self._use_native and _native_mod is not None:
-            _native_mod.clear_all_bitmaps()
-        else:
-            with self._lock:
-                self._bitmaps.clear()
+        if self._use_native:
+            if self._native_table is not None:
+                self._native_table.clear_all_bitmaps()
+                return
+            if self._owns_global_native and _native_mod is not None:
+                _native_mod.clear_all_bitmaps()
+                return
+        with self._lock:
+            self._bitmaps.clear()
 
 
 class NativeRingBuffer:

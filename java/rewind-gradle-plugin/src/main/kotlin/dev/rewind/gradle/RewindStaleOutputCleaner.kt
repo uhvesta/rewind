@@ -42,6 +42,7 @@ internal object RewindStaleOutputCleaner {
     private val cleanedCountByToken = ConcurrentHashMap<String, Int>()
     private val unperformedReasonByToken = ConcurrentHashMap<String, String>()
     private val incompleteReasonByToken = ConcurrentHashMap<String, String>()
+    private val skippedNotRerunByToken = ConcurrentHashMap<String, Boolean>()
 
     internal data class CleanTargetEntry(
         val projectPath: String,
@@ -92,22 +93,69 @@ internal object RewindStaleOutputCleaner {
     /** Non-destructive view of any recorded incomplete-cleanup reason for [token]. */
     internal fun peekIncompleteReason(token: String): String? = incompleteReasonByToken[token]
 
+    /** True if cleanup for [token] was skipped at execution time because `--rerun-tasks` was not set. */
+    internal fun takeSkippedNotRerun(token: String): Boolean = skippedNotRerunByToken.remove(token) == true
+
+    /** Non-destructive view of whether cleanup for [token] was skipped because `--rerun-tasks` was not set. */
+    internal fun peekSkippedNotRerun(token: String): Boolean = skippedNotRerunByToken[token] == true
+
     internal fun recordCleanedCount(token: String, count: Int) {
         unperformedReasonByToken.remove(token)
         incompleteReasonByToken.remove(token)
+        skippedNotRerunByToken.remove(token)
         cleanedCountByToken[token] = count
     }
 
     internal fun recordUnperformedReason(token: String, reason: String) {
         cleanedCountByToken.remove(token)
         incompleteReasonByToken.remove(token)
+        skippedNotRerunByToken.remove(token)
         unperformedReasonByToken[token] = reason
     }
 
     internal fun recordIncompleteCleanup(token: String, removedCount: Int, reason: String) {
         unperformedReasonByToken.remove(token)
+        skippedNotRerunByToken.remove(token)
         cleanedCountByToken[token] = removedCount
         incompleteReasonByToken[token] = reason
+    }
+
+    internal fun recordSkippedNotRerun(token: String) {
+        cleanedCountByToken.remove(token)
+        unperformedReasonByToken.remove(token)
+        incompleteReasonByToken.remove(token)
+        skippedNotRerunByToken[token] = true
+    }
+
+    /**
+     * Reads `StartParameter.isRerunTasks` from the live execution-time service registry of [task]
+     * so Configuration Cache reuse never relies on a stale configuration-time `isRerunTasks` value.
+     */
+    internal fun isRerunTasksAtExecutionTime(task: Task): Boolean? {
+        val fromServices = runCatching {
+            var cls: Class<*>? = task.javaClass
+            while (cls != null) {
+                val method = cls.declaredMethods.firstOrNull {
+                    it.name == "getServices" && it.parameterCount == 0
+                }
+                if (method != null) {
+                    method.isAccessible = true
+                    val services = method.invoke(task) ?: return@runCatching null
+                    val lookupMethod = services.javaClass.methods.firstOrNull {
+                        it.name == "find" && it.parameterCount == 1 && it.parameterTypes[0] == Class::class.java
+                    } ?: services.javaClass.methods.firstOrNull {
+                        it.name == "get" && it.parameterCount == 1 && it.parameterTypes[0] == Class::class.java
+                    } ?: return@runCatching null
+                    val startParam = lookupMethod.invoke(services, org.gradle.StartParameter::class.java)
+                        as? org.gradle.StartParameter
+                    return@runCatching startParam?.isRerunTasks
+                }
+                cls = cls.superclass
+            }
+            null
+        }.getOrNull()
+        if (fromServices != null) return fromServices
+        return runCatching { task.project.gradle.startParameter.isRerunTasks }.getOrNull()
     }
 
     internal fun install(
@@ -117,15 +165,7 @@ internal object RewindStaleOutputCleaner {
         externalCleanPlanRef: AtomicReference<String>? = null,
         unperformedReason: String? = null,
         strictClean: Boolean = false
-    ): Provider<RewindStaleOutputCleanerService>? {
-        val logger = rootProject.logger
-        if (!rootProject.gradle.startParameter.isRerunTasks) {
-            logger.lifecycle(
-                "[rewind] cleanStaleOutputs: skipped because --rerun-tasks is not set " +
-                    "(deleting outputs without it would silently force tasks to re-execute)"
-            )
-            return null
-        }
+    ): Provider<RewindStaleOutputCleanerService> {
         val cleanPlanRef = externalCleanPlanRef ?: AtomicReference("")
         val protectedDir = rootProject.layout.buildDirectory.dir("reports/rewind").get().asFile
         val rootProjectDir = rootProject.projectDir
@@ -134,7 +174,7 @@ internal object RewindStaleOutputCleaner {
             token = token,
             protectedDir = protectedDir,
             rootProjectDir = rootProjectDir,
-            rerunTasks = true,
+            rerunTasks = rootProject.gradle.startParameter.isRerunTasks,
             cleanPlanJson = rootProject.providers.provider { cleanPlanRef.get() },
             unperformedReason = unperformedReason,
             strictClean = strictClean
@@ -863,12 +903,19 @@ abstract class RewindStaleOutputCleanerService :
     private var completed = false
     private var strictFailureMessage: String? = null
 
-    fun cleanOnce() {
+    fun cleanOnce(executionRerunTasks: Boolean? = null) {
         val failureToThrow: String? = lock.withLock {
             if (!completed) {
                 completed = true
                 val token = parameters.token.orNull?.takeIf { it.isNotBlank() }
-                if (token != null && parameters.rerunTasks.getOrElse(false)) {
+                val effectiveRerunTasks = executionRerunTasks ?: parameters.rerunTasks.getOrElse(false)
+                if (token != null && !effectiveRerunTasks) {
+                    RewindStaleOutputCleaner.recordSkippedNotRerun(token)
+                    Logging.getLogger(RewindStaleOutputCleanerService::class.java).lifecycle(
+                        "[rewind] cleanStaleOutputs: skipped because --rerun-tasks is not set " +
+                            "(deleting outputs without it would silently force tasks to re-execute)"
+                    )
+                } else if (token != null && effectiveRerunTasks) {
                     val logger = Logging.getLogger(RewindStaleOutputCleanerService::class.java)
                     val explicitUnperformed = parameters.unperformedReason.orNull?.takeIf { it.isNotBlank() }
                     var unperformedFailure: String? = null
@@ -942,16 +989,8 @@ abstract class RewindStaleOutputCleanerService :
     }
 
     override fun close() {
-        lock.withLock {
-            if (!completed) {
-                val token = parameters.token.orNull?.takeIf { it.isNotBlank() } ?: return
-                if (parameters.rerunTasks.getOrElse(false)) {
-                    val reason = parameters.unperformedReason.orNull?.takeIf { it.isNotBlank() }
-                        ?: "no_task_actions_executed"
-                    RewindStaleOutputCleaner.recordUnperformedReason(token, reason)
-                }
-            }
-        }
+        // Execution-time skip vs cleanup tracking is recorded via cleanOnce() and evaluated
+        // against observed task outcomes in RewindIsolatedOrderGateService/RewindTaskOrderService.
     }
 }
 
@@ -963,6 +1002,6 @@ internal class RewindCleanStaleOutputsAction(
     private val serviceProvider: Provider<RewindStaleOutputCleanerService>
 ) : Action<Task> {
     override fun execute(task: Task) {
-        serviceProvider.get().cleanOnce()
+        serviceProvider.get().cleanOnce(RewindStaleOutputCleaner.isRerunTasksAtExecutionTime(task))
     }
 }

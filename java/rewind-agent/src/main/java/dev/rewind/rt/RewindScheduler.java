@@ -3503,7 +3503,18 @@ public final class RewindScheduler {
         }
     }
 
-    private static Class<?> findDeclaringFieldClass(
+    static java.lang.reflect.Field findDeclaringField(
+            Class<?> cls,
+            String fieldName,
+            String descriptor
+    ) {
+        if (cls == null || fieldName == null || fieldName.isEmpty()) {
+            return null;
+        }
+        return findDeclaringField(cls, fieldName, descriptor, new HashSet<Class<?>>());
+    }
+
+    private static java.lang.reflect.Field findDeclaringField(
             Class<?> cls,
             String fieldName,
             String descriptor,
@@ -3517,12 +3528,13 @@ public final class RewindScheduler {
                     for (java.lang.reflect.Field f : cur.getDeclaredFields()) {
                         if (fieldName.equals(f.getName())
                                 && descriptor.equals(RewindVarHandles.fieldDescriptor(f.getType()))) {
-                            return cur;
+                            return f;
                         }
                     }
                 } else {
-                    if (cur.getDeclaredField(fieldName) != null) {
-                        return cur;
+                    java.lang.reflect.Field f = cur.getDeclaredField(fieldName);
+                    if (f != null) {
+                        return f;
                     }
                 }
             } catch (NoSuchFieldException ignored) {
@@ -3534,7 +3546,7 @@ public final class RewindScheduler {
             }
             try {
                 for (Class<?> iface : cur.getInterfaces()) {
-                    Class<?> match = findDeclaringFieldClass(iface, fieldName, descriptor, visited);
+                    java.lang.reflect.Field match = findDeclaringField(iface, fieldName, descriptor, visited);
                     if (match != null) {
                         return match;
                     }
@@ -3547,6 +3559,16 @@ public final class RewindScheduler {
             }
         }
         return null;
+    }
+
+    private static Class<?> findDeclaringFieldClass(
+            Class<?> cls,
+            String fieldName,
+            String descriptor,
+            Set<Class<?>> visited
+    ) {
+        java.lang.reflect.Field f = findDeclaringField(cls, fieldName, descriptor, visited);
+        return f != null ? f.getDeclaringClass() : null;
     }
 
     private boolean hasExternalIoWaitersFast() {
@@ -9217,6 +9239,48 @@ public final class RewindScheduler {
                 if (activeTid == ts.id) {
                     ts.turnCond.signal();
                 }
+                externalIoCond.signalAll();
+            }
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public void wakeCfWaiters(List<Thread> waiters, java.util.concurrent.CompletableFuture<?> cf) {
+        if (!active || waiters == null || waiters.isEmpty()) return;
+        schedLock.lock();
+        try {
+            if (aborted || finished) return;
+            List<ThreadState> woken = null;
+            for (int i = 0; i < waiters.size(); i++) {
+                Thread waiter = waiters.get(i);
+                if (waiter == null) continue;
+                ThreadState ts = threadMap.get(waiter);
+                if (ts != null && !ts.exited && ts.status == ThreadStatus.BLOCKED
+                        && "cf.wait".equals(ts.waitingForResource)
+                        && (cf == null || ts.waitingCf == cf)) {
+                    ts.status = ThreadStatus.RUNNABLE;
+                    ts.hasTimeout = false;
+                    ts.waitingForResource = null;
+                    ts.waitingCf = null;
+                    ts.ioWaitKey = null;
+                    ts.ioReadyPredicate = null;
+                    ts.selectorWaitState = null;
+                    ts.tinyPollCount = 0;
+                    if (woken == null) {
+                        woken = new ArrayList<>(waiters.size());
+                    }
+                    woken.add(ts);
+                    if (activeTid == ts.id) {
+                        ts.turnCond.signal();
+                    }
+                }
+            }
+            if (woken != null) {
+                if (woken.size() > 1) {
+                    woken.sort((a, b) -> Integer.compare(a.id, b.id));
+                }
+                recordWakeupTargetsLocked(woken);
                 externalIoCond.signalAll();
             }
         } finally {

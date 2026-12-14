@@ -3,8 +3,8 @@
 use crate::evidence::{is_evidence_eligible, EvidenceRole};
 use crate::prng::derive_seed;
 use crate::runner::{
-    execute_single_run, load_recorded_launch_policy, RecordedLaunchPolicy, RunMode, RunRequest,
-    WorkerAdapter,
+    execute_single_run, load_recorded_launch_policy, LaunchPolicyRefAdapter, RecordedLaunchPolicy,
+    RunMode, RunRequest, WorkerAdapter,
 };
 use crate::schema::{
     classify_outcome, CanonicalEvent, EventKind, OutcomeClass, RunRecord, StrategyKind,
@@ -989,7 +989,16 @@ pub fn execute_confirm_with_policy(
     attempts_per_order: usize,
     launch_policy: Option<RecordedLaunchPolicy>,
 ) -> Result<ConfirmReport> {
-    let effective_policy = launch_policy.unwrap_or_else(|| load_recorded_launch_policy(parent, Some(parent_dir)));
+    let effective_policy =
+        launch_policy.unwrap_or_else(|| load_recorded_launch_policy(parent, Some(parent_dir)));
+    let policy_adapter;
+    let effective_adapter: &dyn WorkerAdapter =
+        if effective_policy.empty_home || effective_policy.empty_path {
+            policy_adapter = LaunchPolicyRefAdapter::new(adapter, effective_policy.clone());
+            &policy_adapter
+        } else {
+            adapter
+        };
     let (parent_events, _) = store.read_run_events(parent_dir)?;
     let candidates = extract_candidates(parent, &parent_events);
 
@@ -1066,7 +1075,7 @@ pub fn execute_confirm_with_policy(
                     &effective_policy,
                 );
 
-                let child_rec = execute_single_run(store, adapter, &req)?;
+                let child_rec = execute_single_run(store, effective_adapter, &req)?;
                 attempts += 1;
                 total_attempts += 1;
 
@@ -1089,8 +1098,34 @@ pub fn execute_confirm_with_policy(
                         if is_evidence_eligible(&child_rec, EvidenceRole::PassingTwin) =>
                     {
                         match child_ord {
-                            Some(ObservedOrder::ABeforeB) => passed_a_before_b = true,
-                            Some(ObservedOrder::BBeforeA) => passed_b_before_a = true,
+                            Some(ObservedOrder::ABeforeB) => {
+                                passed_a_before_b = true;
+                                if failed_a_before_b {
+                                    saw_inconclusive = true;
+                                    if inconclusive_kind.is_none() {
+                                        inconclusive_kind =
+                                            Some("unattributed_failure".to_string());
+                                        inconclusive_message = Some(
+                                            "target passed under an ordering that previously failed"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                            Some(ObservedOrder::BBeforeA) => {
+                                passed_b_before_a = true;
+                                if failed_b_before_a {
+                                    saw_inconclusive = true;
+                                    if inconclusive_kind.is_none() {
+                                        inconclusive_kind =
+                                            Some("unattributed_failure".to_string());
+                                        inconclusive_message = Some(
+                                            "target passed under an ordering that previously failed"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            }
                             None => {
                                 saw_inconclusive = true;
                                 if inconclusive_kind.is_none() {
@@ -1136,7 +1171,7 @@ pub fn execute_confirm_with_policy(
                                 } else {
                                     let _ = store.delete_run(&child_rec.run_id);
                                 }
-                                if passed_b_before_a && !passed_a_before_b {
+                                if passed_b_before_a {
                                     saw_inconclusive = true;
                                     if inconclusive_kind.is_none() {
                                         inconclusive_kind =
@@ -1194,10 +1229,16 @@ pub fn execute_confirm_with_policy(
                     }
                 }
 
-                let confirmed_ba_now =
-                    passed_a_before_b && !failed_a_before_b && fail_ba_run.is_some();
-                let confirmed_ab_now =
-                    passed_b_before_a && !failed_b_before_a && fail_ab_run.is_some();
+                let confirmed_ba_now = passed_a_before_b
+                    && !failed_a_before_b
+                    && failed_b_before_a
+                    && !passed_b_before_a
+                    && fail_ba_run.is_some();
+                let confirmed_ab_now = passed_b_before_a
+                    && !failed_b_before_a
+                    && failed_a_before_b
+                    && !passed_a_before_b
+                    && fail_ab_run.is_some();
                 if confirmed_ba_now || confirmed_ab_now {
                     break 'orders;
                 }
@@ -1212,13 +1253,18 @@ pub fn execute_confirm_with_policy(
             }
         }
 
-        let confirmed_run = if passed_a_before_b && !failed_a_before_b {
-            fail_ba_run.take()
-        } else if passed_b_before_a && !failed_b_before_a {
-            fail_ab_run.take()
-        } else {
-            None
-        };
+        let confirmed_run =
+            if passed_a_before_b && !failed_a_before_b && failed_b_before_a && !passed_b_before_a {
+                fail_ba_run.take()
+            } else if passed_b_before_a
+                && !failed_b_before_a
+                && failed_a_before_b
+                && !passed_a_before_b
+            {
+                fail_ab_run.take()
+            } else {
+                None
+            };
         if let Some((unused_id, _, _)) = fail_ab_run.take() {
             let _ = store.delete_run(&unused_id);
         }
@@ -2035,5 +2081,157 @@ exit 0
             make_ev(2, "T0", EventKind::SyncAcquire, "lock", "App.java:50", "L1<->L2", ""),
         ];
         assert!(observed_order(&rotated_cycle, &lock_cand).is_some());
+    }
+
+    #[test]
+    fn confirm_requires_consistent_opposing_evidence_when_ba_both_passes_and_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Scenario 1: AB passes, BA passes FIRST then BA fails (even on attempt 1 of BA or after
+        // parent passed BA) -> must NEVER return Confirmed!
+        struct MixedBaAdapter {
+            calls: AtomicUsize,
+            ba_pass_before_fail: bool,
+        }
+        impl WorkerAdapter for MixedBaAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let ev_and_res = if idx == 0 {
+                    // Attempt 0: AB passes
+                    r#"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$1/events.jsonl"
+echo '{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:1","res":"T1","detail":""}' >> "$1/events.jsonl"
+echo '{"step":2,"t":20,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:10","res":"shared","detail":""}' >> "$1/events.jsonl"
+echo '{"step":3,"t":30,"tid":"T1","kind":"MEM_READ","op":"read","loc":"App.java:20","res":"shared","detail":""}' >> "$1/events.jsonl"
+echo '{"status":"pass","exitCode":0,"steps":3,"virtualTimeNs":30,"failure":null}' > "$1/.worker_result.json"
+exit 0
+"#
+                } else if (self.ba_pass_before_fail && idx == 1) || (!self.ba_pass_before_fail && idx >= 2) {
+                    // BA passes
+                    r#"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$1/events.jsonl"
+echo '{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:1","res":"T1","detail":""}' >> "$1/events.jsonl"
+echo '{"step":2,"t":20,"tid":"T1","kind":"MEM_READ","op":"read","loc":"App.java:20","res":"shared","detail":""}' >> "$1/events.jsonl"
+echo '{"step":3,"t":30,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:10","res":"shared","detail":""}' >> "$1/events.jsonl"
+echo '{"status":"pass","exitCode":0,"steps":3,"virtualTimeNs":30,"failure":null}' > "$1/.worker_result.json"
+exit 0
+"#
+                } else {
+                    // BA fails
+                    r#"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$1/events.jsonl"
+echo '{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:1","res":"T1","detail":""}' >> "$1/events.jsonl"
+echo '{"step":2,"t":20,"tid":"T1","kind":"MEM_READ","op":"read","loc":"App.java:20","res":"shared","detail":""}' >> "$1/events.jsonl"
+echo '{"step":3,"t":30,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:10","res":"shared","detail":""}' >> "$1/events.jsonl"
+echo '{"status":"fail","exitCode":1,"steps":3,"virtualTimeNs":30,"failure":{"kind":"assertion","message":"intermittent BA failure","step":3,"thread":"T0","location":null,"deadlock":null,"divergence":null}}' > "$1/.worker_result.json"
+exit 1
+"#
+                };
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        ev_and_res.to_string(),
+                        "sh".to_string(),
+                        run_dir.display().to_string(),
+                    ],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        // Case A: parent observed AB passing; forks see AB pass, BA pass, BA fail -> Inconclusive!
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let (parent_id, parent_dir) = store.allocate_run_dir("parent_mixed").unwrap();
+        let parent_events = vec![
+            make_ev(0, "T0", EventKind::RunStart, "start", "", "", ""),
+            make_ev(1, "T0", EventKind::ThreadCreate, "spawn", "App.java:1", "T1", ""),
+            make_ev(2, "T0", EventKind::MemWrite, "write", "App.java:10", "shared", ""),
+            make_ev(3, "T1", EventKind::MemRead, "read", "App.java:20", "shared", ""),
+            make_ev(
+                4,
+                "T1",
+                EventKind::Step,
+                "diag.data_race",
+                "App.java:20",
+                "shared",
+                "T1 READ@App.java:20 vs T0 WRITE@App.java:10",
+            ),
+        ];
+        fs::write(
+            parent_dir.join("events.jsonl"),
+            serialize_events(&parent_events).unwrap(),
+        )
+        .unwrap();
+        let parent_rec = dummy_parent_record(&parent_id, RunStatus::Pass, None);
+        store.write_run_record(&parent_dir, &parent_rec).unwrap();
+
+        let report = execute_confirm(
+            &store,
+            &MixedBaAdapter {
+                calls: AtomicUsize::new(0),
+                ba_pass_before_fail: true,
+            },
+            &parent_rec,
+            &parent_dir,
+            2,
+        )
+        .unwrap();
+        assert_eq!(report.confirmed_count, 0, "{report:?}");
+        assert_eq!(report.benign_count, 0, "{report:?}");
+        assert_eq!(report.inconclusive_count, 1, "{report:?}");
+        assert_eq!(report.candidates[0].status, ConfirmStatus::Inconclusive);
+        assert!(report.failing_run_ids.is_empty());
+
+        // Case B: parent itself passed under B-before-A (`passed_b_before_a = true`), then forks
+        // see AB pass and BA fail -> BA both passed and failed, must return Inconclusive!
+        let dir2 = tempdir().unwrap();
+        let store2 = RunStore::new(dir2.path().join("runs2"));
+        let (p2_id, p2_dir) = store2.allocate_run_dir("parent_ba_pass").unwrap();
+        let p2_events = vec![
+            make_ev(0, "T0", EventKind::RunStart, "start", "", "", ""),
+            make_ev(1, "T0", EventKind::ThreadCreate, "spawn", "App.java:1", "T1", ""),
+            make_ev(2, "T1", EventKind::MemRead, "read", "App.java:20", "shared", ""),
+            make_ev(3, "T0", EventKind::MemWrite, "write", "App.java:10", "shared", ""),
+            make_ev(
+                4,
+                "T1",
+                EventKind::Step,
+                "diag.data_race",
+                "App.java:20",
+                "shared",
+                "T1 READ@App.java:20 vs T0 WRITE@App.java:10",
+            ),
+        ];
+        fs::write(
+            p2_dir.join("events.jsonl"),
+            serialize_events(&p2_events).unwrap(),
+        )
+        .unwrap();
+        let p2_rec = dummy_parent_record(&p2_id, RunStatus::Pass, None);
+        store2.write_run_record(&p2_dir, &p2_rec).unwrap();
+
+        let report2 = execute_confirm(
+            &store2,
+            &MixedBaAdapter {
+                calls: AtomicUsize::new(0),
+                ba_pass_before_fail: false,
+            },
+            &p2_rec,
+            &p2_dir,
+            2,
+        )
+        .unwrap();
+        assert_eq!(report2.confirmed_count, 0, "{report2:?}");
+        assert_eq!(report2.inconclusive_count, 1, "{report2:?}");
+        assert_eq!(report2.candidates[0].status, ConfirmStatus::Inconclusive);
+        assert!(report2.failing_run_ids.is_empty());
     }
 }

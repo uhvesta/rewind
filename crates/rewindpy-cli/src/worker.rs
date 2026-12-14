@@ -488,19 +488,23 @@ impl WorkerAdapter for PythonWorker {
     }
 
     /// Interpreter, module, env overrides (PYTHONPATH, venv, TZ/LC_ALL, stacklets, surgical),
-    /// cwd, plus a digest of the rewindpy sources the worker will import (they live outside the
-    /// project tree hashed into `inputs_hash`).
+    /// active ambient execution overrides, cwd, plus a digest of the rewindpy sources the worker
+    /// will import (they live outside the project tree hashed into `inputs_hash`).
     fn launch_fingerprint(&self, req: &RunRequest) -> String {
         let cmd = self.build_module_command(req, "rewindpy.worker");
         let rewindpy = rewindpy_sources_digest(self);
-        rewind_core::runner::worker_command_fingerprint(
-            &cmd,
-            &[
-                "python",
-                if self.has_rewindpy { "has" } else { "no" },
-                rewindpy.as_str(),
-            ],
-        )
+        let ambient: Vec<String> = rewind_core::runner::ambient_execution_override_entries(req)
+            .into_iter()
+            .map(|(k, v)| format!("ambient:{k}={v}"))
+            .collect();
+        let mut extra: Vec<&str> = Vec::with_capacity(3 + ambient.len());
+        extra.push("python");
+        extra.push(if self.has_rewindpy { "has" } else { "no" });
+        extra.push(rewindpy.as_str());
+        for entry in &ambient {
+            extra.push(entry.as_str());
+        }
+        rewind_core::runner::worker_command_fingerprint(&cmd, &extra)
     }
 }
 
@@ -1280,5 +1284,53 @@ mod tests {
         let mut scrub = req0.clone();
         scrub.perturbations.scrub_env = true;
         assert!(worker.build_server_command(&scrub).unwrap().is_none());
+    }
+
+    #[test]
+    fn python_worker_launch_fingerprint_includes_ambient_execution_overrides_unless_scrubbed() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&[
+            "REWIND_CLOCK_EPOCH_NS",
+            "REWIND_CLOCK_EPOCH_MS",
+            "REWIND_VIRTUAL_EPOCH_MS",
+            "REWIND_CLOCK_EPOCH_PRESET",
+            "REWIND_SLEEP_SCALE",
+            "REWIND_QUEUE_DELAY_MS",
+        ]);
+        for key in [
+            "REWIND_CLOCK_EPOCH_NS",
+            "REWIND_CLOCK_EPOCH_MS",
+            "REWIND_VIRTUAL_EPOCH_MS",
+            "REWIND_CLOCK_EPOCH_PRESET",
+            "REWIND_SLEEP_SCALE",
+            "REWIND_QUEUE_DELAY_MS",
+        ] {
+            env::remove_var(key);
+        }
+
+        let worker = sample_worker(vec![PathBuf::from("/tmp/proj")]);
+        let req = sample_req();
+        let base_fp = worker.launch_fingerprint(&req);
+
+        for (key, val) in [
+            ("REWIND_CLOCK_EPOCH_NS", "1750000000000000"),
+            ("REWIND_CLOCK_EPOCH_MS", "1750000000000"),
+            ("REWIND_VIRTUAL_EPOCH_MS", "1750000000001"),
+            ("REWIND_CLOCK_EPOCH_PRESET", "y2038"),
+            ("REWIND_SLEEP_SCALE", "0x"),
+            ("REWIND_QUEUE_DELAY_MS", "15"),
+        ] {
+            env::set_var(key, val);
+            let fp = worker.launch_fingerprint(&req);
+            assert_ne!(fp, base_fp, "{key}={val} must change launch_fingerprint");
+            env::remove_var(key);
+        }
+
+        env::set_var("REWIND_CLOCK_EPOCH_NS", "1750000000000000");
+        let mut scrub_req = req.clone();
+        scrub_req.perturbations.scrub_env = true;
+        let scrub_fp = worker.launch_fingerprint(&scrub_req);
+        env::remove_var("REWIND_CLOCK_EPOCH_NS");
+        assert_eq!(scrub_fp, worker.launch_fingerprint(&scrub_req));
     }
 }

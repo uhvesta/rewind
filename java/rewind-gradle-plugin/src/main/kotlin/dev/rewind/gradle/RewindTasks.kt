@@ -599,6 +599,7 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
             )
 
             val status = when {
+                !passed && !parsedOrder.orderEnforced -> "FAIL_UNENFORCED"
                 !passed -> "FAIL"
                 !parsedOrder.orderEnforced -> "UNENFORCED"
                 else -> "PASS"
@@ -608,10 +609,16 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
             )
         }
 
-        val passingRuns = runs.filter { it.passed && it.orderEnforced }
-        val unenforcedRuns = runs.filter { it.passed && !it.orderEnforced }
+        val passingRuns = runs.filter { it.passed && isEnforcedWithEvidence(it) }
+        val unenforcedRuns = runs.filter { it.passed && !isEnforcedWithEvidence(it) }
+        val enforcedFailingRuns = runs.filter { !it.passed && isEnforcedWithEvidence(it) }
+        val unenforcedFailingRuns = runs.filter { !it.passed && !isEnforcedWithEvidence(it) }
         val failingRuns = runs.filter { !it.passed }
-        val flaky = passingRuns.isNotEmpty() && failingRuns.isNotEmpty()
+        val passingTaskSet = passingRuns.flatMapTo(HashSet()) { it.taskOrder }
+        val comparableFailingRuns = enforcedFailingRuns.filter { f ->
+            f.taskOrder.any { it in passingTaskSet }
+        }
+        val flaky = passingRuns.isNotEmpty() && comparableFailingRuns.isNotEmpty()
 
         // Every seed failed with the same error: the build does not run under the harness at all, which says
         // nothing about task order (F-BUILD-22). Report harness_error instead of an order finding.
@@ -676,11 +683,11 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
         }
 
         val conflictingPairs = when {
-            failingRuns.isNotEmpty() -> computeConflictingPairs(passingRuns, failingRuns)
+            comparableFailingRuns.isNotEmpty() -> computeConflictingPairs(passingRuns, comparableFailingRuns)
             outputVariants.size > 1 -> {
                 val baselineSeeds = outputVariants.first().seeds.toSet()
-                val baseRuns = runs.filter { it.seed in baselineSeeds }
-                val diffRuns = runs.filter { it.seed !in baselineSeeds }
+                val baseRuns = runs.filter { it.seed in baselineSeeds && isEnforcedWithEvidence(it) }
+                val diffRuns = runs.filter { it.seed !in baselineSeeds && isEnforcedWithEvidence(it) }
                 computeConflictingPairs(baseRuns, diffRuns)
             }
             else -> emptyList()
@@ -718,13 +725,13 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
                     nonReproducibleArtifacts = artifactDiffs,
                     orderDependentFailures = RewindHermeticityAuditor.OrderDependentSummary(
                         passedSeeds = passingRuns.map { it.seed },
-                        failedSeeds = failingRuns.map { it.seed },
+                        failedSeeds = enforcedFailingRuns.map { it.seed },
                         flaky = flaky,
                         conflictingTaskPairs = conflictingPairs,
                         runs = runs.map {
                             RewindHermeticityAuditor.OrderRunRecord(
                                 seed = it.seed,
-                                passed = it.passed && it.orderEnforced,
+                                passed = it.passed && isEnforcedWithEvidence(it),
                                 exitCode = it.exitCode,
                                 errorSummary = it.errorSummary,
                                 orderEnforced = it.orderEnforced,
@@ -733,7 +740,7 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
                                 seedOrderNotEnforcedReason = it.seedOrderNotEnforcedReason
                             )
                         },
-                        unenforcedSeeds = unenforcedRuns.map { it.seed }
+                        unenforcedSeeds = (unenforcedRuns + unenforcedFailingRuns).map { it.seed }
                     )
                 )
             )
@@ -743,10 +750,19 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
         logger.lifecycle(
             "[rewind] rewindCheckBuild summary: passed=${passingRuns.size}/$numSeeds, " +
                 "unenforced=${unenforcedRuns.size}/$numSeeds, " +
-                "failed=${failingRuns.size}/$numSeeds, flaky=$flaky, outputVariants=${outputVariants.size}" +
+                "failed=${failingRuns.size}/$numSeeds, " +
+                "enforcedFailed=${enforcedFailingRuns.size}/$numSeeds, " +
+                "unenforcedFailed=${unenforcedFailingRuns.size}/$numSeeds, " +
+                "flaky=$flaky, outputVariants=${outputVariants.size}" +
                 if (shouldAuditOutputs) ", examinedArtifacts=$examinedArtifacts" else ""
         )
-        if (unenforcedRuns.isNotEmpty() && failingRuns.isEmpty() && outputVariants.size <= 1) {
+        if (unenforcedFailingRuns.isNotEmpty() && enforcedFailingRuns.isEmpty()) {
+            logger.warn(
+                "[rewind] rewindCheckBuild: ${unenforcedFailingRuns.size}/$numSeeds seeded run(s) failed without " +
+                    "enforced task ordering or execution evidence; reporting as inconclusive/harness failure " +
+                    "instead of a task-order flake."
+            )
+        } else if (unenforcedRuns.isNotEmpty() && failingRuns.isEmpty() && outputVariants.size <= 1) {
             logger.warn(
                 "[rewind] rewindCheckBuild: ${unenforcedRuns.size}/$numSeeds seeded run(s) had taskOrderEnforced=false; " +
                     "reporting status=inconclusive instead of counting unenforced runs as passing."
@@ -772,10 +788,15 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
         logger.lifecycle("[rewind] Build flakiness report: file://${reportFile.absolutePath}")
 
         if (failingRuns.isNotEmpty()) {
-            throw GradleException(
-                "rewindCheckBuild detected build failures (${failingRuns.size}/$numSeeds seeds failed). " +
+            val failureMessage = if (enforcedFailingRuns.isEmpty()) {
+                "rewindCheckBuild: inconclusive/harness failure (${unenforcedFailingRuns.size}/$numSeeds seed(s) " +
+                    "failed without enforced task ordering or execution evidence). Report: file://${reportFile.absolutePath}"
+            } else {
+                "rewindCheckBuild detected build failures (${failingRuns.size}/$numSeeds seeds failed; " +
+                    "enforced=${enforcedFailingRuns.size}, unenforced=${unenforcedFailingRuns.size}). " +
                     "Report: file://${reportFile.absolutePath}"
-            )
+            }
+            throw GradleException(failureMessage)
         }
         if (outputVariants.size > 1) {
             throw GradleException(
@@ -858,14 +879,20 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
         auditOutputsRequested: Boolean = false,
         examinedArtifacts: Int = 0
     ): String {
-        val passedRuns = runs.filter { it.passed && it.orderEnforced }
-        val unenforcedRuns = runs.filter { it.passed && !it.orderEnforced }
+        val passedRuns = runs.filter { it.passed && isEnforcedWithEvidence(it) }
+        val unenforcedRuns = runs.filter { it.passed && !isEnforcedWithEvidence(it) }
+        val enforcedFailingRuns = runs.filter { !it.passed && isEnforcedWithEvidence(it) }
+        val unenforcedFailingRuns = runs.filter { !it.passed && !isEnforcedWithEvidence(it) }
         val failedRuns = runs.filter { !it.passed }
+        val passingTaskSet = passedRuns.flatMapTo(HashSet()) { it.taskOrder }
+        val hasComparableEnforcedFailure = enforcedFailingRuns.any { f -> f.taskOrder.any { it in passingTaskSet } }
+        val effectiveFlaky = flaky && passedRuns.isNotEmpty() && hasComparableEnforcedFailure
         val zeroExaminedOutputs = auditOutputsRequested && examinedArtifacts <= 0
         val status = when {
             harnessError != null -> "harness_error"
-            failedRuns.isNotEmpty() -> if (flaky) "flaky" else "failed"
+            enforcedFailingRuns.isNotEmpty() -> if (effectiveFlaky) "flaky" else "failed"
             outputVariants.size > 1 -> "nondeterministic_outputs"
+            unenforcedFailingRuns.isNotEmpty() -> "inconclusive"
             unenforcedRuns.isNotEmpty() -> "inconclusive"
             zeroExaminedOutputs -> "inconclusive"
             else -> "clean"
@@ -878,8 +905,12 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
             "passed" to passedRuns.size,
             "unenforced" to unenforcedRuns.size,
             "failed" to failedRuns.size,
+            "enforced_failed" to enforcedFailingRuns.size,
+            "unenforced_failed" to unenforcedFailingRuns.size,
             "unenforced_seeds" to unenforcedRuns.map { it.seed },
-            "flaky" to flaky,
+            "enforced_failed_seeds" to enforcedFailingRuns.map { it.seed },
+            "unenforced_failed_seeds" to unenforcedFailingRuns.map { it.seed },
+            "flaky" to effectiveFlaky,
             "examined_artifacts" to examinedArtifacts,
             "conflicting_task_pairs" to conflictingPairs.map { p ->
                 linkedMapOf(
@@ -902,6 +933,10 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
         }
         if (status == "inconclusive") {
             root["inconclusive_reason"] = when {
+                unenforcedFailingRuns.isNotEmpty() && unenforcedRuns.isNotEmpty() ->
+                    "${unenforcedFailingRuns.size}/${runs.size} seeded run(s) failed without enforced task ordering or execution evidence (harness/inconclusive failure) and ${unenforcedRuns.size}/${runs.size} exited 0 without task-order enforcement."
+                unenforcedFailingRuns.isNotEmpty() ->
+                    "${unenforcedFailingRuns.size}/${runs.size} seeded run(s) failed without enforced task ordering or execution evidence (harness/inconclusive failure, not a task-order flake)."
                 unenforcedRuns.isNotEmpty() ->
                     "${unenforcedRuns.size}/${runs.size} seeded run(s) exited 0 without task-order enforcement (taskOrderEnforced=false)."
                 else ->
@@ -913,20 +948,24 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
             root["nested_command"] = nestedCommand
         }
         root["runs"] = runs.map { r ->
+            val enforcedWithEvidence = isEnforcedWithEvidence(r)
             linkedMapOf<String, Any?>(
                 "seed" to r.seed,
-                "passed" to (r.passed && r.orderEnforced),
+                "passed" to (r.passed && enforcedWithEvidence),
                 "build_passed" to r.passed,
                 "exit_code" to r.exitCode,
                 "order_enforced" to r.orderEnforced,
                 "classification" to when {
                     !r.passed -> "failed"
-                    !r.orderEnforced -> "unenforced"
+                    !enforcedWithEvidence -> "unenforced"
                     else -> "passed"
                 },
                 "task_order" to r.taskOrder,
                 "error_summary" to r.errorSummary
             ).apply {
+                if (!r.passed) {
+                    put("failure_classification", if (enforcedWithEvidence) "enforced" else "unenforced_harness")
+                }
                 if (r.seedOrderNotEnforcedReason != null) {
                     put("seed_order_not_enforced", r.seedOrderNotEnforcedReason)
                 }
@@ -1056,25 +1095,33 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
                 .orEmpty()
         }
 
+        internal fun isEnforcedWithEvidence(run: SeedRun): Boolean =
+            run.orderEnforced &&
+                run.orderViolations.isEmpty() &&
+                run.seedOrderNotEnforcedReason == null &&
+                run.taskOrder.isNotEmpty()
+
         internal fun computeConflictingPairs(
             passingRuns: List<SeedRun>,
             failingRuns: List<SeedRun>
         ): List<ConflictingTaskPair> {
-            if (passingRuns.isEmpty() || failingRuns.isEmpty()) return emptyList()
+            val validPassing = passingRuns.filter(::isEnforcedWithEvidence)
+            val validFailing = failingRuns.filter(::isEnforcedWithEvidence)
+            if (validPassing.isEmpty() || validFailing.isEmpty()) return emptyList()
 
-            val passingTasks = passingRuns.flatMap { it.taskOrder }.toSortedSet()
+            val passingTasks = validPassing.flatMap { it.taskOrder }.toSortedSet()
             val pairs = mutableListOf<ConflictingTaskPair>()
             for (a in passingTasks) {
                 for (b in passingTasks) {
                     if (a == b) continue
-                    val passAlwaysBefore = passingRuns.all { run ->
+                    val passAlwaysBefore = validPassing.all { run ->
                         val ia = run.pos[a]
                         val ib = run.pos[b]
                         ia != null && ib != null && ia < ib
                     }
                     if (!passAlwaysBefore) continue
 
-                    val failFlippedCount = failingRuns.count { run ->
+                    val failFlippedCount = validFailing.count { run ->
                         val ib = run.pos[b]
                         val ia = run.pos[a]
                         ib != null && (ia == null || ib < ia)
@@ -1084,7 +1131,7 @@ abstract class RewindCheckBuildTask : DefaultTask(), RewindNestedBuildTask {
                             ConflictingTaskPair(
                                 earlierInPass = a,
                                 laterInPass = b,
-                                passingCount = passingRuns.size,
+                                passingCount = validPassing.size,
                                 failingCount = failFlippedCount
                             )
                         )
@@ -1368,22 +1415,26 @@ abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
             emptyList()
         }
 
-        val passingRuns = runs.filter { it.passed && it.orderEnforced }
-        val unenforcedRuns = runs.filter { it.passed && !it.orderEnforced }
+        val passingRuns = runs.filter { it.passed && RewindCheckBuildTask.isEnforcedWithEvidence(it) }
+        val unenforcedRuns = runs.filter { it.passed && !RewindCheckBuildTask.isEnforcedWithEvidence(it) }
+        val enforcedFailingRuns = runs.filter { !it.passed && RewindCheckBuildTask.isEnforcedWithEvidence(it) }
+        val unenforcedFailingRuns = runs.filter { !it.passed && !RewindCheckBuildTask.isEnforcedWithEvidence(it) }
         val failingRuns = runs.filter { !it.passed }
-        val flaky = passingRuns.isNotEmpty() && failingRuns.isNotEmpty()
-        val conflictingPairs = RewindCheckBuildTask.computeConflictingPairs(passingRuns, failingRuns)
+        val passingTaskSet = passingRuns.flatMapTo(HashSet()) { it.taskOrder }
+        val comparableFailingRuns = enforcedFailingRuns.filter { f -> f.taskOrder.any { it in passingTaskSet } }
+        val flaky = passingRuns.isNotEmpty() && comparableFailingRuns.isNotEmpty()
+        val conflictingPairs = RewindCheckBuildTask.computeConflictingPairs(passingRuns, comparableFailingRuns)
         // All seeds failed identically: the build does not run under the harness (F-BUILD-22).
         val harnessError = RewindNestedBuildSupport.uniformFailure(runs)
         val orderSummary = RewindHermeticityAuditor.OrderDependentSummary(
             passedSeeds = passingRuns.map { it.seed },
-            failedSeeds = failingRuns.map { it.seed },
+            failedSeeds = enforcedFailingRuns.map { it.seed },
             flaky = flaky,
             conflictingTaskPairs = conflictingPairs,
             runs = runs.map {
                 RewindHermeticityAuditor.OrderRunRecord(
                     seed = it.seed,
-                    passed = it.passed && it.orderEnforced,
+                    passed = it.passed && RewindCheckBuildTask.isEnforcedWithEvidence(it),
                     exitCode = it.exitCode,
                     errorSummary = it.errorSummary,
                     orderEnforced = it.orderEnforced,
@@ -1392,7 +1443,7 @@ abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
                     seedOrderNotEnforcedReason = it.seedOrderNotEnforcedReason
                 )
             },
-            unenforcedSeeds = unenforcedRuns.map { it.seed }
+            unenforcedSeeds = (unenforcedRuns + unenforcedFailingRuns).map { it.seed }
         )
 
         val reportText = RewindHermeticityAuditor.buildHermeticityReportJson(
@@ -1408,7 +1459,11 @@ abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
             orderDependentFailures = orderSummary,
             configLeaks = configLeaks,
             harnessError = harnessError,
-            skippedAuditors = if (unenforcedRuns.isNotEmpty()) listOf("taskOrderEnforcement") else emptyList()
+            skippedAuditors = if (unenforcedRuns.isNotEmpty() || unenforcedFailingRuns.isNotEmpty()) {
+                listOf("taskOrderEnforcement")
+            } else {
+                emptyList()
+            }
         )
         reportFile.parentFile.mkdirs()
         reportFile.writeText(reportText)
@@ -1419,7 +1474,7 @@ abstract class RewindAuditBuildTask : DefaultTask(), RewindNestedBuildTask {
             cacheAudit.notUpToDateOnRerun.size +
             nonReproArtifacts.size +
             configLeaks.size +
-            (if (failingRuns.isNotEmpty() && harnessError == null) maxOf(1, conflictingPairs.size) else 0)
+            (if (enforcedFailingRuns.isNotEmpty() && harnessError == null) maxOf(1, conflictingPairs.size) else 0)
 
         if (harnessError != null && totalFindings == 0) {
             logger.lifecycle("[rewind] Hermeticity report: file://${reportFile.absolutePath}")

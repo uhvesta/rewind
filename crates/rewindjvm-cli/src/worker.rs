@@ -793,14 +793,23 @@ impl WorkerAdapter for JvmWorker {
         Ok(Some(cmd))
     }
 
-    /// The exact cold launch (java, agent, jvm args, classpath, env overrides, cwd) with any
-    /// per-process `@argfile` normalized back to `-cp <classpath>`. The agent-jar and classpath
-    /// contents are already covered by `inputs_hash`.
+    /// The exact cold launch (java, agent, jvm args, classpath, env overrides, ambient overrides,
+    /// cwd) with any per-process `@argfile` normalized back to `-cp <classpath>`. The agent-jar and
+    /// classpath contents are already covered by `inputs_hash`.
     fn launch_fingerprint(&self, req: &RunRequest) -> String {
         let Ok(cmd) = self.build_command_with_argfile(req, Path::new(""), false) else {
             return "jvm-launch:unbuildable".to_string();
         };
-        rewind_core::runner::worker_command_fingerprint(&cmd, &["jvm"])
+        let ambient: Vec<String> = rewind_core::runner::ambient_execution_override_entries(req)
+            .into_iter()
+            .map(|(k, v)| format!("ambient:{k}={v}"))
+            .collect();
+        let mut extra: Vec<&str> = Vec::with_capacity(1 + ambient.len());
+        extra.push("jvm");
+        for entry in &ambient {
+            extra.push(entry.as_str());
+        }
+        rewind_core::runner::worker_command_fingerprint(&cmd, &extra)
     }
 }
 
@@ -1704,5 +1713,29 @@ mod tests {
             .unwrap();
         let cp_idx = cmd.args.iter().position(|a| a == "-cp").unwrap() + 1;
         assert_eq!(cmd.args[cp_idx], shuffled_7);
+    }
+
+    #[test]
+    fn jvm_worker_launch_fingerprint_includes_ambient_execution_overrides() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&[
+            "REWIND_CLOCK_EPOCH_NS",
+            "REWIND_QUEUE_DELAY_MS",
+            "REWIND_SLEEP_SCALE",
+        ]);
+        env::remove_var("REWIND_CLOCK_EPOCH_NS");
+        env::remove_var("REWIND_QUEUE_DELAY_MS");
+        env::remove_var("REWIND_SLEEP_SCALE");
+
+        let worker = sample_worker(vec![]);
+        let req = sample_req();
+        let base_fp = worker.launch_fingerprint(&req);
+
+        env::set_var("REWIND_CLOCK_EPOCH_NS", "1750000000000000");
+        assert_ne!(worker.launch_fingerprint(&req), base_fp);
+        env::remove_var("REWIND_CLOCK_EPOCH_NS");
+
+        env::set_var("REWIND_QUEUE_DELAY_MS", "20");
+        assert_ne!(worker.launch_fingerprint(&req), base_fp);
     }
 }

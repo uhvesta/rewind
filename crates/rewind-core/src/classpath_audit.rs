@@ -1033,7 +1033,14 @@ fn strip_java_field_modifiers(mut ty: &str) -> &str {
     loop {
         let trimmed = ty.trim_start();
         let Some((first, rest)) = trimmed.split_once(char::is_whitespace) else {
-            return trimmed;
+            return if matches!(
+                trimmed,
+                "public" | "protected" | "private" | "static" | "final" | "volatile" | "transient"
+            ) {
+                ""
+            } else {
+                trimmed
+            };
         };
         if matches!(
             first,
@@ -1044,6 +1051,58 @@ fn strip_java_field_modifiers(mut ty: &str) -> &str {
             return trimmed;
         }
     }
+}
+
+fn is_valid_java_identifier_segment(seg: &str) -> bool {
+    let mut chars = seg.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+fn is_valid_java_field_type(ty: &str) -> bool {
+    let trimmed = ty.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if (trimmed.starts_with('[') || (trimmed.starts_with('L') && trimmed.ends_with(';')))
+        && is_valid_jvm_field_descriptor(trimmed)
+    {
+        return true;
+    }
+    let mut base = trimmed;
+    while let Some(stripped) = base.strip_suffix("[]") {
+        base = stripped.trim_end();
+    }
+    if base.is_empty() || base.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if matches!(
+        base,
+        "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double"
+    ) {
+        return true;
+    }
+    if matches!(
+        base,
+        "public"
+            | "protected"
+            | "private"
+            | "static"
+            | "final"
+            | "volatile"
+            | "transient"
+            | "void"
+    ) {
+        return false;
+    }
+    if base.contains('.') && base.contains('/') {
+        return false;
+    }
+    let sep = if base.contains('/') { '/' } else { '.' };
+    base.split(sep).all(is_valid_java_identifier_segment)
 }
 
 fn split_qualified_field_token(token: &str) -> Option<(String, String, Option<String>)> {
@@ -1063,6 +1122,20 @@ fn split_qualified_field_token(token: &str) -> Option<(String, String, Option<St
         return None;
     }
     Some((cls_norm, field_clean.to_string(), desc))
+}
+
+fn split_strict_qualified_field_token(token: &str) -> Option<(String, String, Option<String>)> {
+    if token.starts_with('(') {
+        return None;
+    }
+    let (cls_norm, field_clean, desc) = split_qualified_field_token(token)?;
+    if !is_valid_java_identifier_segment(&field_clean) {
+        return None;
+    }
+    if !cls_norm.split('.').all(is_valid_java_identifier_segment) {
+        return None;
+    }
+    Some((cls_norm, field_clean, desc))
 }
 
 fn java_type_to_descriptor(ty: &str) -> String {
@@ -1184,29 +1257,29 @@ fn parse_field_target(target: &str) -> Option<(String, String, Option<String>)> 
         .map(str::trim)
     {
         if let Some((ty_part, rest_token)) = unquoted.rsplit_once(char::is_whitespace) {
-            if let Some((cls, field, explicit_desc)) =
-                split_qualified_field_token(rest_token.trim())
-            {
-                let ty_clean = strip_java_field_modifiers(ty_part.trim());
-                let desc = explicit_desc.or_else(|| {
-                    (!ty_clean.is_empty()).then(|| field_type_to_descriptor(ty_clean))
-                });
-                return Some((cls, field, desc));
+            let ty_clean = strip_java_field_modifiers(ty_part.trim());
+            if ty_clean.is_empty() || is_valid_java_field_type(ty_clean) {
+                if let Some((cls, field, explicit_desc)) =
+                    split_strict_qualified_field_token(rest_token.trim())
+                {
+                    let desc = explicit_desc.or_else(|| {
+                        (!ty_clean.is_empty()).then(|| field_type_to_descriptor(ty_clean))
+                    });
+                    return Some((cls, field, desc));
+                }
             }
         }
         return split_qualified_field_token(unquoted);
     }
 
     if let Some((ty_part, rest_token)) = trimmed.rsplit_once(char::is_whitespace) {
-        let first_tok = trimmed.split_whitespace().next().unwrap_or("");
-        if !first_tok.contains('.') && !first_tok.contains('/') {
+        let rest_clean = rest_token.trim().trim_matches('\'');
+        let ty_clean = strip_java_field_modifiers(ty_part.trim());
+        if is_valid_java_field_type(ty_clean) {
             if let Some((cls, field, explicit_desc)) =
-                split_qualified_field_token(rest_token.trim().trim_matches('\''))
+                split_strict_qualified_field_token(rest_clean)
             {
-                let ty_clean = strip_java_field_modifiers(ty_part.trim());
-                let desc = explicit_desc.or_else(|| {
-                    (!ty_clean.is_empty()).then(|| field_type_to_descriptor(ty_clean))
-                });
+                let desc = explicit_desc.or_else(|| Some(field_type_to_descriptor(ty_clean)));
                 return Some((cls, field, desc));
             }
         }
@@ -3958,5 +4031,108 @@ mod tests {
         let cr_sec_rep =
             audit_classpath(&[cr_sec_jar], &["com.acme.Foo#v17Method()V".to_string()]).unwrap();
         assert_eq!(cr_sec_rep.resolutions[0].winner_has_member, Some(false));
+    }
+
+    #[test]
+    fn k_stat_11_parses_unquoted_qualified_java_field_types_and_preserves_single_token() {
+        let q_str =
+            parse_linkage_error("java.lang.NoSuchFieldError: java.lang.String p.C.name").unwrap();
+        assert_eq!(q_str.kind, LinkageErrorKind::NoSuchFieldError);
+        assert_eq!(q_str.class_name, "p.C");
+        assert_eq!(q_str.member_name.as_deref(), Some("name"));
+        assert_eq!(
+            q_str.member_descriptor.as_deref(),
+            Some("Ljava/lang/String;")
+        );
+
+        let q_arr =
+            parse_linkage_error("java.lang.NoSuchFieldError: java.lang.String[] p.C.items")
+                .unwrap();
+        assert_eq!(q_arr.class_name, "p.C");
+        assert_eq!(q_arr.member_name.as_deref(), Some("items"));
+        assert_eq!(
+            q_arr.member_descriptor.as_deref(),
+            Some("[Ljava/lang/String;")
+        );
+
+        let q_mods = parse_linkage_error(
+            "java.lang.NoSuchFieldError: public static final java.lang.String p.C.NAME",
+        )
+        .unwrap();
+        assert_eq!(q_mods.class_name, "p.C");
+        assert_eq!(q_mods.member_name.as_deref(), Some("NAME"));
+        assert_eq!(
+            q_mods.member_descriptor.as_deref(),
+            Some("Ljava/lang/String;")
+        );
+
+        let q_prim = parse_linkage_error("java.lang.NoSuchFieldError: int p.C.count").unwrap();
+        assert_eq!(q_prim.class_name, "p.C");
+        assert_eq!(q_prim.member_name.as_deref(), Some("count"));
+        assert_eq!(q_prim.member_descriptor.as_deref(), Some("I"));
+
+        let q_single = parse_linkage_error("java.lang.NoSuchFieldError: p.C.name").unwrap();
+        assert_eq!(q_single.class_name, "p.C");
+        assert_eq!(q_single.member_name.as_deref(), Some("name"));
+        assert_eq!(q_single.member_descriptor, None);
+
+        let q_trail_paren =
+            parse_linkage_error("java.lang.NoSuchFieldError: p.C.name (at Main.java:12)").unwrap();
+        assert_eq!(q_trail_paren.class_name, "p.C");
+        assert_eq!(q_trail_paren.member_name.as_deref(), Some("name"));
+        assert_eq!(q_trail_paren.member_descriptor, None);
+
+        let q_trail_prose =
+            parse_linkage_error("java.lang.NoSuchFieldError: p.C.name from com.acme.Caller")
+                .unwrap();
+        assert_eq!(q_trail_prose.class_name, "p.C");
+        assert_eq!(q_trail_prose.member_name.as_deref(), Some("name"));
+        assert_eq!(q_trail_prose.member_descriptor, None);
+
+        // End-to-end resolution distinguishes `int name` from `java.lang.String name`.
+        let dir = tempdir().unwrap();
+        let c_v1 = build_minimal_class(
+            "p/C",
+            "java/lang/Object",
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "name",
+                descriptor: "I",
+            }],
+            &[],
+            false,
+        );
+        let c_v2 = build_minimal_class(
+            "p/C",
+            "java/lang/Object",
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "name",
+                descriptor: "Ljava/lang/String;",
+            }],
+            &[],
+            false,
+        );
+        let jar_v1 = dir.path().join("c-v1.jar");
+        let jar_v2 = dir.path().join("c-v2.jar");
+        fs::write(&jar_v1, build_stored_jar(&[("p/C.class", &c_v1)])).unwrap();
+        fs::write(&jar_v2, build_stored_jar(&[("p/C.class", &c_v2)])).unwrap();
+
+        let report = audit_classpath(
+            &[jar_v1.clone(), jar_v2.clone()],
+            &["java.lang.NoSuchFieldError: java.lang.String p.C.name".to_string()],
+        )
+        .unwrap();
+        assert_eq!(report.resolutions[0].winner_has_member, Some(false));
+        assert_eq!(
+            report.resolutions[0].entries_with_member,
+            vec![jar_v2.to_string_lossy()]
+        );
+        assert_eq!(
+            report.resolutions[0].entries_without_member,
+            vec![jar_v1.to_string_lossy()]
+        );
     }
 }

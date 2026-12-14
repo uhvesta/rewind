@@ -1,7 +1,9 @@
 //! Manifest-driven single-factor environment perturbation sweep.
 
 use crate::manifest::InputManifest;
-use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
+use crate::runner::{
+    execute_single_run, LaunchPolicyRefAdapter, RunMode, RunRequest, WorkerAdapter,
+};
 use crate::schema::{classify_outcome, OutcomeBreakdown, OutcomeClass, RunStatus};
 use crate::sleep_sweep::EnvOverlayAdapter;
 use crate::store::RunStore;
@@ -41,6 +43,10 @@ impl fmt::Display for EnvFactorKind {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Result of perturbing a single environment factor.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +59,8 @@ pub struct EnvFactorResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome_class: Option<OutcomeClass>,
     pub flipped: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pruned: bool,
     pub failure_message: Option<String>,
 }
 
@@ -275,7 +283,9 @@ pub fn execute_sweep_env(
     let mut factors_tested = Vec::new();
     let mut flipping_factors = Vec::new();
     let mut retained_run_ids = retained_run_ids;
+    let mut deferred_cleanup: Vec<(usize, String)> = Vec::new();
     let mut first_invalid_reason: Option<String> = None;
+    let base_policy = adapter.launch_policy_override();
 
     for (factor, value, observed_in_manifest) in planned {
         let mut req = template_req.clone();
@@ -285,6 +295,7 @@ pub fn execute_sweep_env(
         req.no_cache = true;
 
         let mut env_overrides = Vec::new();
+        let mut launch_policy = base_policy.clone();
         match factor {
             EnvFactorKind::Timezone => {
                 req.timezone = value.clone();
@@ -300,9 +311,13 @@ pub fn execute_sweep_env(
                 env_overrides.push(("REWIND_VIRTUAL_CPUS".to_string(), value.clone()));
             }
             EnvFactorKind::EmptyHome => {
+                launch_policy.empty_home = true;
+                launch_policy.no_warm_pool = true;
                 env_overrides.push(("HOME".to_string(), String::new()));
             }
             EnvFactorKind::EmptyPath => {
+                launch_policy.empty_path = true;
+                launch_policy.no_warm_pool = true;
                 env_overrides.push(("PATH".to_string(), String::new()));
             }
             EnvFactorKind::ListdirShuffle => {
@@ -315,7 +330,8 @@ pub fn execute_sweep_env(
             inner: adapter,
             env_overrides,
         };
-        let probe_rec = execute_single_run(store, &overlay, &req)?;
+        let probe_adapter = LaunchPolicyRefAdapter::new(&overlay, launch_policy);
+        let probe_rec = execute_single_run(store, &probe_adapter, &req)?;
         let probe_class = classify_outcome(&probe_rec);
         outcome_breakdown.add_outcome(probe_class);
 
@@ -329,10 +345,11 @@ pub fn execute_sweep_env(
         }
         let failure_message = probe_rec.failure.as_ref().map(|f| f.message.clone());
 
+        let entry_idx = factors_tested.len();
         if flipped || probe_class != OutcomeClass::TargetPass {
             retained_run_ids.push(probe_rec.run_id.clone());
         } else {
-            let _ = store.delete_run(&probe_rec.run_id);
+            deferred_cleanup.push((entry_idx, probe_rec.run_id.clone()));
         }
 
         let entry = EnvFactorResult {
@@ -343,6 +360,7 @@ pub fn execute_sweep_env(
             status: probe_rec.status,
             outcome_class: Some(probe_class),
             flipped,
+            pruned: false,
             failure_message,
         };
 
@@ -350,6 +368,17 @@ pub fn execute_sweep_env(
             flipping_factors.push(entry.clone());
         }
         factors_tested.push(entry);
+    }
+
+    // Defer probe deletion until all probes in this sweep have allocated and executed
+    // so run IDs are never recycled within the sweep, and mark pruned report entries explicitly.
+    for (idx, run_id) in deferred_cleanup {
+        if store.delete_run(&run_id).is_ok() {
+            if let Some(entry) = factors_tested.get_mut(idx) {
+                entry.run_id.clear();
+                entry.pruned = true;
+            }
+        }
     }
 
     let inconclusive = outcome_breakdown.invalid_runs() > 0;
@@ -757,5 +786,131 @@ exit 1
             .iter()
             .all(|f| !f.flipped && f.outcome_class == Some(OutcomeClass::HarnessError)));
         assert_eq!(bad_probe.outcome_breakdown.harness_error, 2);
+    }
+
+    #[test]
+    fn sweep_env_persists_empty_home_and_empty_path_launch_policy_and_defers_pruning() {
+        use crate::runner::{load_recorded_launch_policy, LAUNCH_POLICY_FILENAME};
+        use std::collections::BTreeSet;
+        use std::sync::Mutex;
+
+        struct EmptyEnvFlipAndPruningAdapter {
+            store_root: std::path::PathBuf,
+            dirs_seen_per_probe: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl WorkerAdapter for EmptyEnvFlipAndPruningAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let mut current_dirs: Vec<String> = std::fs::read_dir(&self.store_root)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                current_dirs.sort();
+                self.dirs_seen_per_probe.lock().unwrap().push(current_dirs);
+
+                let script = r#"
+run_dir="$1"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+if [ "${HOME-unset}" = "" ]; then
+  echo '{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"empty HOME failed","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}' > "$run_dir/.worker_result.json"
+  exit 1
+fi
+if [ "${PATH-unset}" = "" ]; then
+  echo '{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"empty PATH failed","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}' > "$run_dir/.worker_result.json"
+  exit 1
+fi
+echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}' > "$run_dir/.worker_result.json"
+exit 0
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        "sh".to_string(),
+                        run_dir.display().to_string(),
+                    ],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let adapter = EmptyEnvFlipAndPruningAdapter {
+            store_root: dir.path().to_path_buf(),
+            dirs_seen_per_probe: Mutex::new(Vec::new()),
+        };
+
+        let report = execute_sweep_env(&store, &adapter, &base_req(), None, true).unwrap();
+        assert_eq!(report.factors_tested.len(), 9);
+        assert_eq!(report.flipping_factors.len(), 2);
+
+        // During probe execution, directories must accumulate monotonically (deferred cleanup),
+        // so passing probes are never deleted mid-sweep.
+        let snapshots = adapter.dirs_seen_per_probe.lock().unwrap().clone();
+        assert_eq!(snapshots.len(), 10); // 1 baseline + 9 factor probes
+        for pair in snapshots.windows(2) {
+            let prev: BTreeSet<&String> = pair[0].iter().collect();
+            let curr: BTreeSet<&String> = pair[1].iter().collect();
+            assert!(
+                prev.is_subset(&curr) && curr.len() == prev.len() + 1,
+                "expected monotonic allocation without mid-sweep deletion: prev={prev:?} curr={curr:?}"
+            );
+        }
+
+        // Passing entries must be pruned cleanly on disk AND flagged `pruned: true` with empty `run_id`.
+        for entry in &report.factors_tested {
+            if entry.flipped {
+                assert!(!entry.pruned);
+                assert!(!entry.run_id.is_empty());
+                assert!(store.resolve_run(&entry.run_id).is_ok());
+            } else {
+                assert!(entry.pruned, "expected passing factor {entry:?} to be pruned");
+                assert!(entry.run_id.is_empty(), "pruned entry must clear run_id: {entry:?}");
+            }
+        }
+
+        // Only baseline + EmptyHome + EmptyPath remain in the store.
+        assert_eq!(store.list_runs(None, None, 0).unwrap().len(), 3);
+
+        let empty_home_flip = report
+            .flipping_factors
+            .iter()
+            .find(|f| f.factor == EnvFactorKind::EmptyHome)
+            .unwrap();
+        let empty_path_flip = report
+            .flipping_factors
+            .iter()
+            .find(|f| f.factor == EnvFactorKind::EmptyPath)
+            .unwrap();
+        assert_ne!(empty_home_flip.run_id, empty_path_flip.run_id);
+        assert_ne!(empty_home_flip.run_id, report.baseline_run_id);
+
+        let (home_rec, home_dir) = store.read_run_record(&empty_home_flip.run_id).unwrap();
+        let (path_rec, path_dir) = store.read_run_record(&empty_path_flip.run_id).unwrap();
+        // Verify launch_policy.json persists even if .worker_config.json were absent.
+        assert!(home_dir.join(LAUNCH_POLICY_FILENAME).is_file());
+        assert!(path_dir.join(LAUNCH_POLICY_FILENAME).is_file());
+        let _ = std::fs::remove_file(home_dir.join(".worker_config.json"));
+        let _ = std::fs::remove_file(path_dir.join(".worker_config.json"));
+
+        let loaded_home = load_recorded_launch_policy(&home_rec, Some(&home_dir));
+        assert!(loaded_home.empty_home);
+        assert!(!loaded_home.empty_path);
+        assert!(loaded_home.no_warm_pool);
+
+        let loaded_path = load_recorded_launch_policy(&path_rec, Some(&path_dir));
+        assert!(!loaded_path.empty_home);
+        assert!(loaded_path.empty_path);
+        assert!(loaded_path.no_warm_pool);
     }
 }

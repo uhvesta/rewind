@@ -4,7 +4,8 @@ use anyhow::Result;
 use clap::Args;
 use rewind_cli_common::cli::SnapshotCliArgs;
 use rewind_cli_common::commands::{
-    flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe, CliBackend,
+    flush_ignoring_broken_pipe, load_recorded_launch_policy, maybe_wrap_launch_policy_adapter,
+    write_line_ignoring_broken_pipe, CliBackend,
 };
 use rewind_core::diff_runs::{diff_runs_from_store, RunDiffOutcome, RunDiffReport};
 use rewind_core::events::format_event_summary;
@@ -360,6 +361,8 @@ pub fn execute_minimize_with_backend(
     orig_dir: &Path,
 ) -> Result<MinimizeReport> {
     let (adapter, target_kind, preempt_on) = backend.resolve_for_existing(orig)?;
+    let policy = load_recorded_launch_policy(orig, Some(orig_dir));
+    let adapter = maybe_wrap_launch_policy_adapter(adapter, &policy);
     let cfg = build_minimize_config(args, target_kind, preempt_on);
     minimize_run(store, adapter.as_ref(), orig, orig_dir, &cfg)
 }

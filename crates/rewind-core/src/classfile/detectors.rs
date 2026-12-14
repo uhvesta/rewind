@@ -535,13 +535,13 @@ struct ProgramIndex<'a> {
     class_map: HashMap<String, &'a ClassView<'a>>,
     nest_host_by_class: HashMap<String, String>,
     subclasses: HashMap<String, Vec<String>>,
-    field_flags: HashMap<(String, String), (u16, String)>,
-    fields_written_outside_init: HashSet<(String, String)>,
+    field_flags: HashMap<(String, String, String), u16>,
+    fields_written_outside_init: HashSet<(String, String, String)>,
     /// Types a field is initialized with in its declaring class's `<init>`/`<clinit>`
     /// (`new T(..)` -> `T`, `factory(..)` -> the factory's declared return type).
-    field_init_types: HashMap<(String, String), Vec<String>>,
+    field_init_types: HashMap<(String, String, String), Vec<String>>,
     /// Fields annotated `@GuardedBy` (any package).
-    guarded_by_fields: HashSet<(String, String)>,
+    guarded_by_fields: HashSet<(String, String, String)>,
     /// Program classes that are `java.util.concurrent.locks.Lock`s through their superclass /
     /// interface chain (e.g. Guava `LocalCache$Segment extends ReentrantLock`).
     lock_types: HashSet<String>,
@@ -569,18 +569,17 @@ impl<'a> ProgramIndex<'a> {
                     .push(cls.clone());
             }
             for f in &cv.fields {
-                field_flags.insert(
-                    (cls.clone(), s(&f.name).to_string()),
-                    (f.access_flags, s(&f.descriptor).to_string()),
-                );
+                let fdesc = s(&f.descriptor).to_string();
+                let key = (cls.clone(), s(&f.name).to_string(), fdesc);
+                field_flags.insert(key.clone(), f.access_flags);
                 if f.annotations.iter().any(|a| a.descriptor.ends_with("GuardedBy;")) {
-                    guarded_by_fields.insert((cls.clone(), s(&f.name).to_string()));
+                    guarded_by_fields.insert(key);
                 }
             }
         }
 
         let mut fields_written_outside_init = HashSet::new();
-        let mut field_init_types: HashMap<(String, String), Vec<String>> = HashMap::new();
+        let mut field_init_types: HashMap<(String, String, String), Vec<String>> = HashMap::new();
         for cv in classes {
             let cls = s(&cv.this_class);
             for m in &cv.methods {
@@ -596,11 +595,11 @@ impl<'a> ProgramIndex<'a> {
                     if insn.opcode != OP_PUTFIELD && insn.opcode != OP_PUTSTATIC {
                         continue;
                     }
-                    let Some((owner, name, _)) = field_ref_target(cv, insn) else {
+                    let Some((owner, name, desc)) = field_ref_target(cv, insn) else {
                         continue;
                     };
                     if !is_init {
-                        fields_written_outside_init.insert((owner, name));
+                        fields_written_outside_init.insert((owner, name, desc));
                         continue;
                     }
                     if owner != cls {
@@ -608,7 +607,10 @@ impl<'a> ProgramIndex<'a> {
                     }
                     let tys = trace_init_value_types(cv, &insns, idx);
                     if !tys.is_empty() {
-                        field_init_types.entry((owner, name)).or_default().extend(tys);
+                        field_init_types
+                            .entry((owner, name, desc))
+                            .or_default()
+                            .extend(tys);
                     }
                 }
             }
@@ -649,43 +651,76 @@ impl<'a> ProgramIndex<'a> {
         is_lock_owner(owner) || self.lock_types.contains(owner)
     }
 
+    fn is_stamped_lock_type(&self, owner: &str) -> bool {
+        let mut cur = Some(owner);
+        let mut seen = HashSet::new();
+        while let Some(c) = cur {
+            if c == "java/util/concurrent/locks/StampedLock" {
+                return true;
+            }
+            if !seen.insert(c) {
+                break;
+            }
+            cur = self
+                .class_map
+                .get(c)
+                .and_then(|cv| cv.super_class.as_deref());
+        }
+        false
+    }
+
     /// `lock`/`lockInterruptibly`/`tryLock` on a `Lock` (including program subclasses that
     /// inherit them, invoked through the subclass as owner), plus `StampedLock` acquire methods.
     fn is_lock_acquire(&self, owner: &str, name: &str) -> bool {
-        if owner == "java/util/concurrent/locks/StampedLock" {
-            return matches!(name, "readLock" | "writeLock" | "tryReadLock" | "tryWriteLock");
+        if self.is_stamped_lock_type(owner) {
+            return matches!(
+                name,
+                "readLock"
+                    | "writeLock"
+                    | "readLockInterruptibly"
+                    | "writeLockInterruptibly"
+                    | "tryReadLock"
+                    | "tryWriteLock"
+                    | "tryConvertToReadLock"
+                    | "tryConvertToWriteLock"
+            );
         }
         matches!(name, "lock" | "lockInterruptibly" | "tryLock") && self.is_lock_type(owner)
     }
 
+    fn is_conditional_lock_acquire(&self, owner: &str, name: &str, desc: &str) -> bool {
+        if self.is_stamped_lock_type(owner) {
+            return matches!(
+                name,
+                "tryReadLock"
+                    | "tryWriteLock"
+                    | "tryConvertToReadLock"
+                    | "tryConvertToWriteLock"
+            );
+        }
+        name == "tryLock"
+            && matches!(desc, "()Z" | "(JLjava/util/concurrent/TimeUnit;)Z")
+            && self.is_lock_type(owner)
+    }
+
     fn is_lock_release(&self, owner: &str, name: &str) -> bool {
-        if owner == "java/util/concurrent/locks/StampedLock" {
+        if self.is_stamped_lock_type(owner) {
             return matches!(name, "unlock" | "unlockRead" | "unlockWrite");
         }
         name == "unlock" && self.is_lock_type(owner)
     }
 
-    /// Declaring class, access flags and descriptor of a field, resolved through superclasses.
-    fn resolve_field(&self, owner: &str, name: &str) -> Option<(String, u16, &str)> {
-        let (decl, flags) = self.resolve_field_flags(owner, name)?;
-        let desc = self
-            .field_flags
-            .get(&(decl.clone(), name.to_string()))
-            .map(|(_, d)| d.as_str())?;
-        Some((decl, flags, desc))
-    }
-
     /// True when the field's declared type, or a type it is initialized with in its declaring
     /// class's constructor / static initializer, is a `java.util.concurrent` collection: the
     /// author expects concurrent access, so a non-atomic compound operation on it is a bug.
-    fn is_concurrent_collection_field(&self, owner: &str, name: &str) -> bool {
-        let Some((decl, _, desc)) = self.resolve_field(owner, name) else {
+    fn is_concurrent_collection_field(&self, owner: &str, name: &str, desc: &str) -> bool {
+        let Some((decl, _)) = self.resolve_field_flags(owner, name, desc) else {
             return false;
         };
         is_concurrent_collection_type(desc.trim_start_matches('L').trim_end_matches(';'))
             || self
                 .field_init_types
-                .get(&(decl, name.to_string()))
+                .get(&(decl, name.to_string(), desc.to_string()))
                 .is_some_and(|tys| tys.iter().any(|t| is_concurrent_collection_type(t)))
     }
 
@@ -700,14 +735,39 @@ impl<'a> ProgramIndex<'a> {
             .is_some_and(|cv| cv.super_class.as_deref() == Some("java/lang/Enum"))
     }
 
-    fn resolve_field_flags(&self, owner: &str, name: &str) -> Option<(String, u16)> {
+    /// Resolves `(owner, name, descriptor)` across `owner`, its superinterfaces, and its
+    /// superclasses per JVMS §5.4.3.2, matching exact descriptor so shadowed/overloaded bytecode
+    /// fields with distinct descriptors never collide.
+    fn resolve_field_flags(&self, owner: &str, name: &str, desc: &str) -> Option<(String, u16)> {
         let mut cur = owner.to_string();
         let mut seen = HashSet::new();
         while seen.insert(cur.clone()) {
-            if let Some(&(flags, _)) = self.field_flags.get(&(cur.clone(), name.to_string())) {
+            if let Some(&flags) =
+                self.field_flags
+                    .get(&(cur.clone(), name.to_string(), desc.to_string()))
+            {
                 return Some((cur, flags));
             }
             if let Some(cv) = self.class_map.get(&cur) {
+                let mut iface_queue: VecDeque<String> =
+                    cv.interfaces.iter().map(|i| s(i).to_string()).collect();
+                let mut iface_seen = HashSet::new();
+                while let Some(iface) = iface_queue.pop_front() {
+                    if !iface_seen.insert(iface.clone()) {
+                        continue;
+                    }
+                    if let Some(&flags) =
+                        self.field_flags
+                            .get(&(iface.clone(), name.to_string(), desc.to_string()))
+                    {
+                        return Some((iface, flags));
+                    }
+                    if let Some(icv) = self.class_map.get(&iface) {
+                        for sup_iface in &icv.interfaces {
+                            iface_queue.push_back(s(sup_iface).to_string());
+                        }
+                    }
+                }
                 if let Some(sup) = cv.super_class.as_deref() {
                     cur = sup.to_string();
                     continue;
@@ -718,17 +778,20 @@ impl<'a> ProgramIndex<'a> {
         None
     }
 
-    fn is_field_written_outside_init(&self, owner: &str, name: &str) -> bool {
-        if self
-            .fields_written_outside_init
-            .contains(&(owner.to_string(), name.to_string()))
-        {
+    fn is_field_written_outside_init(&self, owner: &str, name: &str, desc: &str) -> bool {
+        if self.fields_written_outside_init.contains(&(
+            owner.to_string(),
+            name.to_string(),
+            desc.to_string(),
+        )) {
             return true;
         }
-        if let Some((decl_owner, _)) = self.resolve_field_flags(owner, name) {
-            return self
-                .fields_written_outside_init
-                .contains(&(decl_owner, name.to_string()));
+        if let Some((decl_owner, _)) = self.resolve_field_flags(owner, name, desc) {
+            return self.fields_written_outside_init.contains(&(
+                decl_owner,
+                name.to_string(),
+                desc.to_string(),
+            ));
         }
         false
     }
@@ -742,7 +805,7 @@ impl<'a> ProgramIndex<'a> {
 enum LockId {
     This(String),
     ClassLock(String),
-    Field(String, String),
+    Field(String, String, String),
     Param(String, u16),
     Opaque(u32),
 }
@@ -752,7 +815,7 @@ impl LockId {
         match self {
             LockId::This(c) => format!("this({})", c.replace('/', ".")),
             LockId::ClassLock(c) => format!("{}.class", c.replace('/', ".")),
-            LockId::Field(o, n) => format!("{}.{}", o.replace('/', "."), n),
+            LockId::Field(o, n, _) => format!("{}.{}", o.replace('/', "."), n),
             LockId::Param(ty, slot) => format!("param#{}({})", slot, ty.replace('/', ".")),
             LockId::Opaque(bci) => format!("monitor@{bci}"),
         }
@@ -763,11 +826,28 @@ impl LockId {
 enum ValOrigin {
     This(String),
     Param(String, u16),
-    Field(String, String),
+    Field(String, String, String),
     ClassObj(String),
-    CollectionCheck(String, String, String),
-    ArithOfField(String, String),
+    CollectionCheck(String, String, String, String),
+    ArithOfField(String, String, String),
     Other,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum TryLockOrigin {
+    Bool {
+        lock: LockId,
+        call_bci: u32,
+    },
+    Stamp {
+        lock: LockId,
+        call_bci: u32,
+    },
+    StampCmp {
+        lock: LockId,
+        call_bci: u32,
+        zero_on_right: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -775,6 +855,8 @@ struct AbsVal {
     producers: BTreeSet<u32>,
     origin: ValOrigin,
     is_cat2: bool,
+    const_int: Option<i64>,
+    try_lock: Option<TryLockOrigin>,
 }
 
 impl AbsVal {
@@ -785,8 +867,29 @@ impl AbsVal {
             producers,
             origin,
             is_cat2,
+            const_int: None,
+            try_lock: None,
         }
     }
+
+    fn const_int(bci: u32, value: i64, is_cat2: bool) -> Self {
+        let mut producers = BTreeSet::new();
+        producers.insert(bci);
+        Self {
+            producers,
+            origin: ValOrigin::Other,
+            is_cat2,
+            const_int: Some(value),
+            try_lock: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum BranchLockAction {
+    Acquire { lock: LockId, call_bci: u32 },
+    Fail { lock: LockId, call_bci: u32 },
+    None,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -795,6 +898,9 @@ struct BlockState {
     locals: BTreeMap<u16, AbsVal>,
     held_locks: Vec<LockId>,
     may_held_locks: Vec<LockId>,
+    /// Conditional lock acquisitions not yet resolved by a success/fail branch check:
+    /// maps `lock -> (call_bci, was_already_may_held)`.
+    speculative_try_locks: BTreeMap<LockId, (u32, bool)>,
 }
 
 const MAX_MAY_HELD_LOCKS: usize = 16;
@@ -805,11 +911,151 @@ fn push_may_lock(may_held: &mut Vec<LockId>, lock: &LockId) {
     }
 }
 
+fn eval_single_try_lock_branch(op: u8, v: &AbsVal) -> (BranchLockAction, BranchLockAction) {
+    let Some(tlo) = v.try_lock.as_ref() else {
+        return (BranchLockAction::None, BranchLockAction::None);
+    };
+    match tlo {
+        TryLockOrigin::Bool { lock, call_bci } => {
+            let acq = BranchLockAction::Acquire {
+                lock: lock.clone(),
+                call_bci: *call_bci,
+            };
+            let fail = BranchLockAction::Fail {
+                lock: lock.clone(),
+                call_bci: *call_bci,
+            };
+            match op {
+                OP_IFEQ => (fail, acq),
+                OP_IFNE => (acq, fail),
+                _ => (BranchLockAction::None, BranchLockAction::None),
+            }
+        }
+        TryLockOrigin::StampCmp {
+            lock,
+            call_bci,
+            zero_on_right,
+        } => {
+            let acq = BranchLockAction::Acquire {
+                lock: lock.clone(),
+                call_bci: *call_bci,
+            };
+            let fail = BranchLockAction::Fail {
+                lock: lock.clone(),
+                call_bci: *call_bci,
+            };
+            match op {
+                OP_IFEQ => (fail, acq),
+                OP_IFNE => (acq, fail),
+                0x9D if *zero_on_right => (acq, fail), // IFGT (stamp > 0)
+                OP_IFLE if *zero_on_right => (fail, acq), // IFLE (stamp <= 0)
+                0x9B if !*zero_on_right => (acq, fail), // IFLT (0 < stamp)
+                0x9C if !*zero_on_right => (fail, acq), // IFGE (0 >= stamp)
+                _ => (BranchLockAction::None, BranchLockAction::None),
+            }
+        }
+        TryLockOrigin::Stamp { .. } => (BranchLockAction::None, BranchLockAction::None),
+    }
+}
+
+fn eval_icmp_try_lock_branch(op: u8, v1: &AbsVal, v2: &AbsVal) -> (BranchLockAction, BranchLockAction) {
+    let pair = match (v1.try_lock.as_ref(), v2.const_int, v2.try_lock.as_ref(), v1.const_int) {
+        (Some(tlo), Some(c), _, _) => Some((tlo, c)),
+        (_, _, Some(tlo), Some(c)) => Some((tlo, c)),
+        _ => None,
+    };
+    let Some((tlo, c)) = pair else {
+        return (BranchLockAction::None, BranchLockAction::None);
+    };
+    match (tlo, c) {
+        (TryLockOrigin::Bool { lock, call_bci }, 0) => {
+            let acq = BranchLockAction::Acquire {
+                lock: lock.clone(),
+                call_bci: *call_bci,
+            };
+            let fail = BranchLockAction::Fail {
+                lock: lock.clone(),
+                call_bci: *call_bci,
+            };
+            match op {
+                OP_IF_ICMPEQ => (fail, acq),
+                0xA0 => (acq, fail), // IF_ICMPNE
+                _ => (BranchLockAction::None, BranchLockAction::None),
+            }
+        }
+        (TryLockOrigin::Bool { lock, call_bci }, 1) => {
+            let acq = BranchLockAction::Acquire {
+                lock: lock.clone(),
+                call_bci: *call_bci,
+            };
+            let fail = BranchLockAction::Fail {
+                lock: lock.clone(),
+                call_bci: *call_bci,
+            };
+            match op {
+                OP_IF_ICMPEQ => (acq, fail),
+                0xA0 => (fail, acq), // IF_ICMPNE
+                _ => (BranchLockAction::None, BranchLockAction::None),
+            }
+        }
+        (TryLockOrigin::StampCmp { lock, call_bci, .. }, 0) => {
+            let acq = BranchLockAction::Acquire {
+                lock: lock.clone(),
+                call_bci: *call_bci,
+            };
+            let fail = BranchLockAction::Fail {
+                lock: lock.clone(),
+                call_bci: *call_bci,
+            };
+            match op {
+                OP_IF_ICMPEQ => (fail, acq),
+                0xA0 => (acq, fail), // IF_ICMPNE
+                _ => (BranchLockAction::None, BranchLockAction::None),
+            }
+        }
+        _ => (BranchLockAction::None, BranchLockAction::None),
+    }
+}
+
+fn apply_branch_lock_action(st: &mut BlockState, action: &BranchLockAction) {
+    match action {
+        BranchLockAction::Acquire { lock, call_bci } => {
+            if st
+                .speculative_try_locks
+                .get(lock)
+                .is_some_and(|&(cb, _)| cb == *call_bci)
+            {
+                st.speculative_try_locks.remove(lock);
+                st.held_locks.push(lock.clone());
+                push_may_lock(&mut st.may_held_locks, lock);
+            }
+        }
+        BranchLockAction::Fail { lock, call_bci } => {
+            if st
+                .speculative_try_locks
+                .get(lock)
+                .is_some_and(|&(cb, _)| cb == *call_bci)
+            {
+                let (_, was_may_held) = st.speculative_try_locks.remove(lock).unwrap();
+                if !was_may_held {
+                    if let Some(pos) = st.may_held_locks.iter().rposition(|l| l == lock) {
+                        st.may_held_locks.remove(pos);
+                    }
+                }
+            }
+        }
+        BranchLockAction::None => {}
+    }
+}
+
 fn is_non_blocking_try_lock(owner: &str, name: &str, desc: &str) -> bool {
     (name == "tryLock" && desc == "()Z")
         || (owner == "java/util/concurrent/locks/StampedLock"
-            && matches!(name, "tryReadLock" | "tryWriteLock")
-            && desc == "()J")
+            && matches!(
+                name,
+                "tryReadLock" | "tryWriteLock" | "tryConvertToReadLock" | "tryConvertToWriteLock"
+            )
+            && matches!(desc, "()J" | "(J)J"))
 }
 
 impl BlockState {
@@ -836,6 +1082,18 @@ impl BlockState {
                 self.stack[s_idx].origin = ValOrigin::Other;
                 changed = true;
             }
+            if self.stack[s_idx].const_int != other.stack[o_idx].const_int
+                && self.stack[s_idx].const_int.is_some()
+            {
+                self.stack[s_idx].const_int = None;
+                changed = true;
+            }
+            if self.stack[s_idx].try_lock != other.stack[o_idx].try_lock
+                && self.stack[s_idx].try_lock.is_some()
+            {
+                self.stack[s_idx].try_lock = None;
+                changed = true;
+            }
         }
 
         for (&slot, oval) in &other.locals {
@@ -852,6 +1110,14 @@ impl BlockState {
                     }
                     if sval.origin != oval.origin && sval.origin != ValOrigin::Other {
                         sval.origin = ValOrigin::Other;
+                        changed = true;
+                    }
+                    if sval.const_int != oval.const_int && sval.const_int.is_some() {
+                        sval.const_int = None;
+                        changed = true;
+                    }
+                    if sval.try_lock != oval.try_lock && sval.try_lock.is_some() {
+                        sval.try_lock = None;
                         changed = true;
                     }
                 }
@@ -877,6 +1143,13 @@ impl BlockState {
                 self.may_held_locks.push(lock.clone());
                 changed = true;
             }
+        }
+
+        let before_spec = self.speculative_try_locks.len();
+        self.speculative_try_locks
+            .retain(|k, v| other.speculative_try_locks.get(k) == Some(v));
+        if self.speculative_try_locks.len() != before_spec {
+            changed = true;
         }
 
         changed
@@ -1045,7 +1318,7 @@ fn local_store_slot(insn: &Instruction) -> Option<u16> {
 fn origin_to_lock(origin: &ValOrigin, fallback_bci: u32) -> LockId {
     match origin {
         ValOrigin::This(cls) => LockId::This(cls.clone()),
-        ValOrigin::Field(o, n) => LockId::Field(o.clone(), n.clone()),
+        ValOrigin::Field(o, n, d) => LockId::Field(o.clone(), n.clone(), d.clone()),
         ValOrigin::Param(ty, slot) => LockId::Param(ty.clone(), *slot),
         ValOrigin::ClassObj(c) => LockId::ClassLock(c.clone()),
         _ => LockId::Opaque(fallback_bci),
@@ -1245,13 +1518,13 @@ fn compute_reach_bitsets(blocks: &[BasicBlock], pass: &[bool]) -> Vec<Vec<u64>> 
 fn is_instance_monitor(
     lock: &LockId,
     prog: &ProgramIndex<'_>,
-    static_field_reads: &HashSet<(String, String)>,
+    static_field_reads: &HashSet<(String, String, String)>,
 ) -> bool {
     match lock {
         LockId::This(_) => true,
-        LockId::Field(owner, name) => match prog.resolve_field_flags(owner, name) {
+        LockId::Field(owner, name, desc) => match prog.resolve_field_flags(owner, name, desc) {
             Some((_, flags)) => (flags & ACC_STATIC) == 0,
-            None => !static_field_reads.contains(&(owner.clone(), name.clone())),
+            None => !static_field_reads.contains(&(owner.clone(), name.clone(), desc.clone())),
         },
         LockId::ClassLock(_) | LockId::Param(..) | LockId::Opaque(..) => false,
     }
@@ -1437,11 +1710,11 @@ fn analyze_method_for_detectors<'a>(
         });
     }
 
-    let mut static_field_reads: HashSet<(String, String)> = HashSet::new();
+    let mut static_field_reads: HashSet<(String, String, String)> = HashSet::new();
     for insn in &insns {
         if insn.opcode == OP_GETSTATIC {
-            if let Some((owner, name, _)) = field_ref_target(cv, insn) {
-                static_field_reads.insert((owner, name));
+            if let Some((owner, name, desc)) = field_ref_target(cv, insn) {
+                static_field_reads.insert((owner, name, desc));
             }
         }
     }
@@ -1463,6 +1736,7 @@ fn analyze_method_for_detectors<'a>(
             locals: init_locals,
             held_locks: init_locks.clone(),
             may_held_locks: init_locks,
+            speculative_try_locks: BTreeMap::new(),
         });
 
         let mut visits = vec![0usize; blocks.len()];
@@ -1485,6 +1759,8 @@ fn analyze_method_for_detectors<'a>(
                 continue;
             }
             visits[b_id] += 1;
+
+            let mut branch_actions = (BranchLockAction::None, BranchLockAction::None);
 
             for idx in blk.start_idx..=blk.end_idx {
                 let insn = &insns[idx];
@@ -1524,7 +1800,19 @@ fn analyze_method_for_detectors<'a>(
                     OP_NOP => {}
                     OP_ACONST_NULL..=OP_SIPUSH => {
                         let is_cat2 = matches!(op, 0x09 | 0x0A | 0x0E | 0x0F);
-                        st.stack.push(AbsVal::new(bci, ValOrigin::Other, is_cat2));
+                        let const_val = match (op, &insn.operand) {
+                            (0x02..=0x08, _) => Some(i64::from(op) - 3),
+                            (0x09, _) => Some(0),
+                            (0x0A, _) => Some(1),
+                            (0x10, Operand::Byte(v)) => Some(i64::from(*v)),
+                            (0x11, Operand::Short(v)) => Some(i64::from(*v)),
+                            _ => None,
+                        };
+                        if let Some(c) = const_val {
+                            st.stack.push(AbsVal::const_int(bci, c, is_cat2));
+                        } else {
+                            st.stack.push(AbsVal::new(bci, ValOrigin::Other, is_cat2));
+                        }
                     }
                     OP_LDC | OP_LDC_W => {
                         let origin = match insn.operand {
@@ -1692,7 +1980,7 @@ fn analyze_method_for_detectors<'a>(
                     }
                     OP_IADD..=OP_LXOR => {
                         let pops = if (OP_INEG..=OP_DNEG).contains(&op) { 1 } else { 2 };
-                        let mut arith_field: Option<(String, String)> = None;
+                        let mut arith_field: Option<(String, String, String)> = None;
                         let mut prods = BTreeSet::new();
                         prods.insert(bci);
                         for _ in 0..pops {
@@ -1700,8 +1988,8 @@ fn analyze_method_for_detectors<'a>(
                                 consumed_producers[idx].extend(&v.producers);
                                 prods.extend(v.producers);
                                 match v.origin {
-                                    ValOrigin::Field(o, n) | ValOrigin::ArithOfField(o, n) => {
-                                        arith_field = Some((o, n));
+                                    ValOrigin::Field(o, n, d) | ValOrigin::ArithOfField(o, n, d) => {
+                                        arith_field = Some((o, n, d));
                                     }
                                     _ => {}
                                 }
@@ -1728,13 +2016,15 @@ fn analyze_method_for_detectors<'a>(
                                 | 0x83
                         );
                         let origin = match arith_field {
-                            Some((o, n)) => ValOrigin::ArithOfField(o, n),
+                            Some((o, n, d)) => ValOrigin::ArithOfField(o, n, d),
                             None => ValOrigin::Other,
                         };
                         st.stack.push(AbsVal {
                             producers: prods,
                             origin,
                             is_cat2,
+                            const_int: None,
+                            try_lock: None,
                         });
                     }
                     OP_IINC => {
@@ -1742,8 +2032,11 @@ fn analyze_method_for_detectors<'a>(
                             if let Some(val) = st.locals.get_mut(&index) {
                                 consumed_producers[idx].extend(&val.producers);
                                 val.producers.insert(bci);
-                                if let ValOrigin::Field(o, n) = &val.origin {
-                                    val.origin = ValOrigin::ArithOfField(o.clone(), n.clone());
+                                val.const_int = None;
+                                val.try_lock = None;
+                                if let ValOrigin::Field(o, n, d) = &val.origin {
+                                    val.origin =
+                                        ValOrigin::ArithOfField(o.clone(), n.clone(), d.clone());
                                 }
                             }
                         }
@@ -1752,6 +2045,8 @@ fn analyze_method_for_detectors<'a>(
                         if let Some(mut v) = st.stack.pop() {
                             consumed_producers[idx].extend(&v.producers);
                             v.producers.insert(bci);
+                            v.const_int = None;
+                            v.try_lock = None;
                             v.is_cat2 =
                                 matches!(op, OP_I2L | OP_I2D | OP_F2L | OP_F2D | OP_D2L | OP_L2D);
                             st.stack.push(v);
@@ -1760,16 +2055,40 @@ fn analyze_method_for_detectors<'a>(
                     OP_LCMP..=OP_DCMPG => {
                         let mut prods = BTreeSet::new();
                         prods.insert(bci);
-                        for _ in 0..2 {
-                            if let Some(v) = st.stack.pop() {
-                                consumed_producers[idx].extend(&v.producers);
-                                prods.extend(v.producers);
+                        let v2 = st.stack.pop();
+                        let v1 = st.stack.pop();
+                        let mut try_lock = None;
+                        if op == OP_LCMP {
+                            if let (Some(ref a), Some(ref b)) = (&v1, &v2) {
+                                try_lock = match (a.try_lock.as_ref(), b.const_int, b.try_lock.as_ref(), a.const_int) {
+                                    (Some(TryLockOrigin::Stamp { lock, call_bci }), Some(0), _, _) => {
+                                        Some(TryLockOrigin::StampCmp {
+                                            lock: lock.clone(),
+                                            call_bci: *call_bci,
+                                            zero_on_right: true,
+                                        })
+                                    }
+                                    (_, _, Some(TryLockOrigin::Stamp { lock, call_bci }), Some(0)) => {
+                                        Some(TryLockOrigin::StampCmp {
+                                            lock: lock.clone(),
+                                            call_bci: *call_bci,
+                                            zero_on_right: false,
+                                        })
+                                    }
+                                    _ => None,
+                                };
                             }
+                        }
+                        for v in [v2, v1].into_iter().flatten() {
+                            consumed_producers[idx].extend(&v.producers);
+                            prods.extend(v.producers);
                         }
                         st.stack.push(AbsVal {
                             producers: prods,
                             origin: ValOrigin::Other,
                             is_cat2: false,
+                            const_int: None,
+                            try_lock,
                         });
                     }
                     op if (OP_IFEQ..=OP_IFLE).contains(&op)
@@ -1777,16 +2096,24 @@ fn analyze_method_for_detectors<'a>(
                         || op == OP_IFNONNULL =>
                     {
                         if let Some(v) = st.stack.pop() {
+                            if idx == blk.end_idx {
+                                branch_actions = eval_single_try_lock_branch(op, &v);
+                            }
                             consumed_producers[idx].extend(v.producers);
                             operand_origins[idx].push(v.origin);
                         }
                     }
                     op if (OP_IF_ICMPEQ..=OP_IF_ACMPNE).contains(&op) => {
-                        for _ in 0..2 {
-                            if let Some(v) = st.stack.pop() {
-                                consumed_producers[idx].extend(v.producers);
-                                operand_origins[idx].push(v.origin);
+                        let v2 = st.stack.pop();
+                        let v1 = st.stack.pop();
+                        if idx == blk.end_idx {
+                            if let (Some(ref a), Some(ref b)) = (&v1, &v2) {
+                                branch_actions = eval_icmp_try_lock_branch(op, a, b);
                             }
+                        }
+                        for v in [v2, v1].into_iter().flatten() {
+                            consumed_producers[idx].extend(v.producers);
+                            operand_origins[idx].push(v.origin);
                         }
                     }
                     OP_TABLESWITCH | OP_LOOKUPSWITCH => {
@@ -1803,7 +2130,7 @@ fn analyze_method_for_detectors<'a>(
                         if let Some((owner, name, desc)) = field_ref_target(cv, insn) {
                             st.stack.push(AbsVal::new(
                                 bci,
-                                ValOrigin::Field(owner, name),
+                                ValOrigin::Field(owner, name, desc.clone()),
                                 is_cat2_desc(&desc),
                             ));
                         } else {
@@ -1828,7 +2155,7 @@ fn analyze_method_for_detectors<'a>(
                         if let Some((owner, name, desc)) = field_ref_target(cv, insn) {
                             st.stack.push(AbsVal::new(
                                 bci,
-                                ValOrigin::Field(owner, name),
+                                ValOrigin::Field(owner, name, desc.clone()),
                                 is_cat2_desc(&desc),
                             ));
                         } else {
@@ -1909,6 +2236,7 @@ fn analyze_method_for_detectors<'a>(
                             }
                         }
 
+                        let mut ret_try_lock: Option<TryLockOrigin> = None;
                         if let Some((owner, name, desc)) = &target {
                             calls.push(CallEvent {
                                 bci,
@@ -1940,16 +2268,41 @@ fn analyze_method_for_detectors<'a>(
                                         held_before: st.may_held_locks.clone(),
                                     });
                                 }
-                                st.held_locks.push(lock.clone());
-                                push_may_lock(&mut st.may_held_locks, &lock);
+                                if prog.is_conditional_lock_acquire(owner, name, desc) {
+                                    let was_may_held = st.may_held_locks.contains(&lock);
+                                    st.speculative_try_locks
+                                        .insert(lock.clone(), (bci, was_may_held));
+                                    push_may_lock(&mut st.may_held_locks, &lock);
+                                    ret_try_lock = Some(if prog.is_stamped_lock_type(owner) {
+                                        TryLockOrigin::Stamp {
+                                            lock,
+                                            call_bci: bci,
+                                        }
+                                    } else {
+                                        TryLockOrigin::Bool {
+                                            lock,
+                                            call_bci: bci,
+                                        }
+                                    });
+                                } else {
+                                    st.speculative_try_locks.remove(&lock);
+                                    st.held_locks.push(lock.clone());
+                                    push_may_lock(&mut st.may_held_locks, &lock);
+                                }
                             } else if prog.is_lock_release(owner, name) {
                                 let lock = recv_origin
                                     .as_ref()
                                     .map(|o| origin_to_lock(o, bci))
                                     .unwrap_or(LockId::Opaque(bci));
+                                st.speculative_try_locks.remove(&lock);
                                 if let Some(pos) = st.held_locks.iter().rposition(|l| l == &lock) {
                                     st.held_locks.remove(pos);
-                                } else {
+                                } else if matches!(lock, LockId::Opaque(_))
+                                    || st
+                                        .held_locks
+                                        .last()
+                                        .is_some_and(|l| matches!(l, LockId::Opaque(_)))
+                                {
                                     let _ = st.held_locks.pop();
                                 }
                                 if let Some(pos) =
@@ -1965,19 +2318,21 @@ fn analyze_method_for_detectors<'a>(
                             if ret_ty != "V" {
                                 let ret_origin = if let (
                                     Some((owner, name, _)),
-                                    Some(ValOrigin::Field(fo, fnm)),
+                                    Some(ValOrigin::Field(fo, fnm, fdesc)),
                                 ) = (&target, recv_origin)
                                 {
                                     if is_collection_cta_read(owner, name) {
-                                        ValOrigin::CollectionCheck(fo, fnm, name.clone())
+                                        ValOrigin::CollectionCheck(fo, fnm, fdesc, name.clone())
                                     } else {
                                         ValOrigin::Other
                                     }
                                 } else {
                                     ValOrigin::Other
                                 };
-                                st.stack
-                                    .push(AbsVal::new(bci, ret_origin, is_cat2_desc(ret_ty)));
+                                let mut av =
+                                    AbsVal::new(bci, ret_origin, is_cat2_desc(ret_ty));
+                                av.try_lock = ret_try_lock;
+                                st.stack.push(av);
                             }
                         }
                     }
@@ -2020,6 +2375,7 @@ fn analyze_method_for_detectors<'a>(
                                 held_before: st.may_held_locks.clone(),
                             });
                         }
+                        st.speculative_try_locks.remove(&lock);
                         st.held_locks.push(lock.clone());
                         push_may_lock(&mut st.may_held_locks, &lock);
                     }
@@ -2032,9 +2388,15 @@ fn analyze_method_for_detectors<'a>(
                                 origin_to_lock(&v.origin, bci)
                             })
                             .unwrap_or(LockId::Opaque(bci));
+                        st.speculative_try_locks.remove(&lock);
                         if let Some(pos) = st.held_locks.iter().rposition(|l| l == &lock) {
                             st.held_locks.remove(pos);
-                        } else {
+                        } else if matches!(lock, LockId::Opaque(_))
+                            || st
+                                .held_locks
+                                .last()
+                                .is_some_and(|l| matches!(l, LockId::Opaque(_)))
+                        {
                             let _ = st.held_locks.pop();
                         }
                         if let Some(pos) = st.may_held_locks.iter().rposition(|l| l == &lock) {
@@ -2057,13 +2419,38 @@ fn analyze_method_for_detectors<'a>(
                 }
             }
 
+            let last_insn = &insns[blk.end_idx];
+            let (target_blk, fallthrough_blk) = if is_cond_branch(last_insn.opcode) {
+                (
+                    branch_target_bci(last_insn)
+                        .and_then(|tbci| bci_to_idx.get(&tbci))
+                        .map(|&ti| insn_to_block[ti]),
+                    (blk.end_idx + 1 < insns.len()).then(|| insn_to_block[blk.end_idx + 1]),
+                )
+            } else {
+                (None, None)
+            };
+
             for &succ in &blk.succs {
+                let mut succ_st = st.clone();
+                if matches!(branch_actions, (BranchLockAction::None, BranchLockAction::None)) {
+                    // Nothing conditional on tryLock changed across this branch.
+                } else if Some(succ) == target_blk && Some(succ) == fallthrough_blk {
+                    let mut ft_st = st.clone();
+                    apply_branch_lock_action(&mut succ_st, &branch_actions.0);
+                    apply_branch_lock_action(&mut ft_st, &branch_actions.1);
+                    succ_st.merge_from(&ft_st);
+                } else if Some(succ) == target_blk {
+                    apply_branch_lock_action(&mut succ_st, &branch_actions.0);
+                } else if Some(succ) == fallthrough_blk {
+                    apply_branch_lock_action(&mut succ_st, &branch_actions.1);
+                }
                 let changed = match block_in[succ].as_mut() {
                     None => {
-                        block_in[succ] = Some(st.clone());
+                        block_in[succ] = Some(succ_st);
                         true
                     }
-                    Some(existing) => existing.merge_from(&st),
+                    Some(existing) => existing.merge_from(&succ_st),
                 };
                 if changed {
                     worklist.push_back(succ);
@@ -2076,6 +2463,7 @@ fn analyze_method_for_detectors<'a>(
                     locals: st.locals.clone(),
                     held_locks: st.held_locks.clone(),
                     may_held_locks: st.may_held_locks.clone(),
+                    speculative_try_locks: st.speculative_try_locks.clone(),
                 };
                 let changed = match block_in[h_blk].as_mut() {
                     None => {
@@ -2481,7 +2869,7 @@ fn detect_missing_volatile_spin_loops(
 
         // Check safety barriers and non-spin loop-progression indicators across loop range t_idx..=br_idx.
         let mut has_barrier = false;
-        let mut written_fields_in_loop: HashSet<(String, String)> = HashSet::new();
+        let mut written_fields_in_loop: HashSet<(String, String, String)> = HashSet::new();
         let mut has_loop_progression = false;
         let mut stored_locals_in_loop: HashSet<u16> = HashSet::new();
         for idx in t_idx..=br_idx {
@@ -2505,11 +2893,11 @@ fn detect_missing_volatile_spin_loops(
                 l_insn.opcode,
                 OP_GETFIELD | OP_GETSTATIC | OP_PUTFIELD | OP_PUTSTATIC
             ) {
-                if let Some((owner, name, _)) = field_ref_target(am.cv, l_insn) {
+                if let Some((owner, name, desc)) = field_ref_target(am.cv, l_insn) {
                     if matches!(l_insn.opcode, OP_PUTFIELD | OP_PUTSTATIC) {
-                        written_fields_in_loop.insert((owner.clone(), name.clone()));
+                        written_fields_in_loop.insert((owner.clone(), name.clone(), desc.clone()));
                     }
-                    if let Some((_, flags)) = prog.resolve_field_flags(&owner, &name) {
+                    if let Some((_, flags)) = prog.resolve_field_flags(&owner, &name, &desc) {
                         if (flags & ACC_VOLATILE) != 0 {
                             has_barrier = true;
                             break;
@@ -2587,10 +2975,10 @@ fn detect_missing_volatile_spin_loops(
                 let Some((owner, fname, fdesc)) = field_ref_target(am.cv, p_insn) else {
                     continue;
                 };
-                if written_fields_in_loop.contains(&(owner.clone(), fname.clone())) {
+                if written_fields_in_loop.contains(&(owner.clone(), fname.clone(), fdesc.clone())) {
                     continue;
                 }
-                let resolved = prog.resolve_field_flags(&owner, &fname);
+                let resolved = prog.resolve_field_flags(&owner, &fname, &fdesc);
                 let decl_owner = resolved
                     .as_ref()
                     .map(|(decl, _)| decl.clone())
@@ -2612,11 +3000,11 @@ fn detect_missing_volatile_spin_loops(
                     if (flags & ACC_VOLATILE) != 0 || (flags & ACC_FINAL) != 0 {
                         continue;
                     }
-                } else if !prog.is_field_written_outside_init(&owner, &fname) {
+                } else if !prog.is_field_written_outside_init(&owner, &fname, &fdesc) {
                     continue;
                 }
 
-                if reported_fields.insert((owner.clone(), fname.clone())) {
+                if reported_fields.insert((owner.clone(), fname.clone(), fdesc.clone())) {
                     let fq = format!("{}.{}:{}", owner.replace('/', "."), fname, fdesc);
                     out.push(make_finding(
                         am,
@@ -2670,7 +3058,7 @@ fn dcl_branch_arms(
 fn detect_broken_dcl(
     am: &AnalyzedMethod<'_>,
     prog: &ProgramIndex<'_>,
-    dcl_reported: &mut HashSet<(String, String, String, String, String)>,
+    dcl_reported: &mut HashSet<(String, String, String, String, String, String)>,
     out: &mut Vec<ConcurrencyFinding>,
 ) {
     if am
@@ -2699,7 +3087,7 @@ fn detect_broken_dcl(
         if !fdesc.starts_with('L') && !fdesc.starts_with('[') && !is_bool {
             continue;
         }
-        let Some((_, flags)) = prog.resolve_field_flags(&owner, &fname) else {
+        let Some((_, flags)) = prog.resolve_field_flags(&owner, &fname, &fdesc) else {
             continue;
         };
         if (flags & ACC_VOLATILE) != 0 || (flags & ACC_FINAL) != 0 {
@@ -2711,6 +3099,7 @@ fn detect_broken_dcl(
             mdesc.clone(),
             owner.clone(),
             fname.clone(),
+            fdesc.clone(),
         );
         if dcl_reported.contains(&key) {
             continue;
@@ -2747,7 +3136,7 @@ fn detect_broken_dcl(
                         continue;
                     }
                     if !field_ref_target(am.cv, r2_insn)
-                        .is_some_and(|(o, n, _)| o == owner && n == fname)
+                        .is_some_and(|(o, n, d)| o == owner && n == fname && d == fdesc)
                     {
                         continue;
                     }
@@ -2777,7 +3166,7 @@ fn detect_broken_dcl(
                                 continue;
                             }
                             if !field_ref_target(am.cv, w_insn)
-                                .is_some_and(|(o, n, _)| o == owner && n == fname)
+                                .is_some_and(|(o, n, d)| o == owner && n == fname && d == fdesc)
                             {
                                 continue;
                             }
@@ -2852,7 +3241,9 @@ fn receivers_provably_distinct(
     match (r_orig, w_orig) {
         (Some(ValOrigin::This(c1)), Some(ValOrigin::This(c2))) => c1 != c2,
         (Some(ValOrigin::Param(_, i)), Some(ValOrigin::Param(_, j))) => i != j,
-        (Some(ValOrigin::Field(o1, f1)), Some(ValOrigin::Field(o2, f2))) => (o1, f1) != (o2, f2),
+        (Some(ValOrigin::Field(o1, f1, d1)), Some(ValOrigin::Field(o2, f2, d2))) => {
+            (o1, f1, d1) != (o2, f2, d2)
+        }
         (Some(ValOrigin::ClassObj(c1)), Some(ValOrigin::ClassObj(c2))) => c1 != c2,
         (Some(ValOrigin::This(_)), Some(ValOrigin::Param(..)))
         | (Some(ValOrigin::Param(..)), Some(ValOrigin::This(_)))
@@ -2885,7 +3276,9 @@ fn same_varhandle_origin(
     w_prods: Option<&BTreeSet<u32>>,
 ) -> bool {
     match (r_orig, w_orig) {
-        (Some(ValOrigin::Field(o1, f1)), Some(ValOrigin::Field(o2, f2))) => o1 == o2 && f1 == f2,
+        (Some(ValOrigin::Field(o1, f1, d1)), Some(ValOrigin::Field(o2, f2, d2))) => {
+            o1 == o2 && f1 == f2 && d1 == d2
+        }
         (Some(ValOrigin::Param(_, i)), Some(ValOrigin::Param(_, j))) => i == j,
         (Some(ValOrigin::This(c1)), Some(ValOrigin::This(c2))) => c1 == c2,
         (Some(ValOrigin::Other), Some(ValOrigin::Other)) => match (r_prods, w_prods) {
@@ -2899,7 +3292,7 @@ fn same_varhandle_origin(
 fn detect_non_atomic_volatile_rmw(
     am: &AnalyzedMethod<'_>,
     prog: &ProgramIndex<'_>,
-    rmw_reported: &mut HashSet<(String, String, String, String, String)>,
+    rmw_reported: &mut HashSet<(String, String, String, String, String, String)>,
     out: &mut Vec<ConcurrencyFinding>,
 ) {
     let mname = s(&am.method.name);
@@ -2960,7 +3353,7 @@ fn detect_non_atomic_volatile_rmw(
         let Some((owner, fname, fdesc)) = field_ref_target(am.cv, w_insn) else {
             continue;
         };
-        let Some((_, flags)) = prog.resolve_field_flags(&owner, &fname) else {
+        let Some((_, flags)) = prog.resolve_field_flags(&owner, &fname, &fdesc) else {
             continue;
         };
         if (flags & ACC_VOLATILE) == 0 {
@@ -2970,7 +3363,9 @@ fn detect_non_atomic_volatile_rmw(
         // First operand pushed to PUTFIELD/PUTSTATIC value is operand_origins[w_idx][0].
         let is_arith_of_same_field = am.operand_origins[w_idx]
             .first()
-            .map(|orig| matches!(orig, ValOrigin::ArithOfField(o, n) if o == &owner && n == &fname))
+            .map(|orig| {
+                matches!(orig, ValOrigin::ArithOfField(o, n, d) if o == &owner && n == &fname && d == &fdesc)
+            })
             .unwrap_or(false);
 
         if !is_arith_of_same_field {
@@ -2997,7 +3392,7 @@ fn detect_non_atomic_volatile_rmw(
             let r_insn = &am.insns[p_idx];
             let same_field = (r_insn.opcode == OP_GETFIELD || r_insn.opcode == OP_GETSTATIC)
                 && field_ref_target(am.cv, r_insn)
-                    .map(|(o, n, _)| o == owner && n == fname)
+                    .map(|(o, n, d)| o == owner && n == fname && d == fdesc)
                     .unwrap_or(false);
             if !same_field {
                 return false;
@@ -3026,6 +3421,7 @@ fn detect_non_atomic_volatile_rmw(
             mdesc.clone(),
             owner.clone(),
             fname.clone(),
+            fdesc.clone(),
         );
         if rmw_reported.insert(key) {
             let fq = format!("{}.{}:{}", owner.replace('/', "."), fname, fdesc);
@@ -3131,13 +3527,17 @@ fn detect_non_atomic_volatile_rmw(
                 continue;
             }
 
-            let (vh_owner, vh_field, label) = match w_vh_orig {
-                Some(ValOrigin::Field(o, f)) => {
-                    (o.clone(), f.clone(), format!("{}.{}", o.replace('/', "."), f))
-                }
+            let (vh_owner, vh_field, vh_desc, label) = match w_vh_orig {
+                Some(ValOrigin::Field(o, f, d)) => (
+                    o.clone(),
+                    f.clone(),
+                    d.clone(),
+                    format!("{}.{}", o.replace('/', "."), f),
+                ),
                 _ => (
                     format!("VarHandle@{r_bci}"),
                     w_name.clone(),
+                    String::new(),
                     format!("VarHandle@{r_bci}:{w_name}"),
                 ),
             };
@@ -3147,6 +3547,7 @@ fn detect_non_atomic_volatile_rmw(
                 mdesc.clone(),
                 vh_owner,
                 vh_field,
+                vh_desc,
             );
             if rmw_reported.insert(key) {
                 out.push(make_finding(
@@ -3178,9 +3579,9 @@ fn detect_non_atomic_volatile_rmw(
 
 /// Program-wide facts the check-then-act detector needs as evidence of concurrent use.
 struct CtaEvidence {
-    /// `(canonical nest host, declaring class, field)` read or written somewhere in the nest
-    /// while a lock is held (outside constructors / static initializers).
-    locked_field_access: HashSet<(String, String, String)>,
+    /// `(canonical nest host, declaring class, field, descriptor)` read or written somewhere in
+    /// the nest while a lock is held (outside constructors / static initializers).
+    locked_field_access: HashSet<(String, String, String, String)>,
 }
 
 impl CtaEvidence {
@@ -3198,12 +3599,12 @@ impl CtaEvidence {
                 {
                     continue;
                 }
-                if let Some((owner, name, _)) = field_ref_target(am.cv, insn) {
+                if let Some((owner, name, desc)) = field_ref_target(am.cv, insn) {
                     let decl = prog
-                        .resolve_field_flags(&owner, &name)
+                        .resolve_field_flags(&owner, &name, &desc)
                         .map(|(d, _)| d)
                         .unwrap_or(owner);
-                    locked_field_access.insert((nest_host.to_string(), decl, name));
+                    locked_field_access.insert((nest_host.to_string(), decl, name, desc));
                 }
             }
         }
@@ -3215,8 +3616,8 @@ fn detect_unsynchronized_cta(
     am: &AnalyzedMethod<'_>,
     prog: &ProgramIndex<'_>,
     ev: &CtaEvidence,
-    dcl_reported: &HashSet<(String, String, String, String, String)>,
-    rmw_reported: &HashSet<(String, String, String, String, String)>,
+    dcl_reported: &HashSet<(String, String, String, String, String, String)>,
+    rmw_reported: &HashSet<(String, String, String, String, String, String)>,
     out: &mut Vec<ConcurrencyFinding>,
 ) {
     let mname = s(&am.method.name);
@@ -3259,8 +3660,8 @@ fn detect_unsynchronized_cta(
 
     // Index the unlocked candidate instructions once instead of rescanning the method per read.
     let mut branches: Vec<usize> = Vec::new();
-    let mut field_writes: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    let mut coll_writes: HashMap<(String, String), Vec<(usize, String)>> = HashMap::new();
+    let mut field_writes: HashMap<(String, String, String), Vec<usize>> = HashMap::new();
+    let mut coll_writes: HashMap<(String, String, String), Vec<(usize, String)>> = HashMap::new();
     for (idx, insn) in am.insns.iter().enumerate() {
         let op = insn.opcode;
         if is_cond_branch(op) {
@@ -3269,14 +3670,14 @@ fn detect_unsynchronized_cta(
             }
         } else if op == OP_PUTFIELD {
             if am.min_lock_depth[idx] == 0 {
-                if let Some((o, n, _)) = field_ref_target(am.cv, insn) {
-                    field_writes.entry((o, n)).or_default().push(idx);
+                if let Some((o, n, d)) = field_ref_target(am.cv, insn) {
+                    field_writes.entry((o, n, d)).or_default().push(idx);
                 }
             }
         } else if op == OP_PUTSTATIC {
             if am.min_static_lock_depth[idx] == 0 {
-                if let Some((o, n, _)) = field_ref_target(am.cv, insn) {
-                    field_writes.entry((o, n)).or_default().push(idx);
+                if let Some((o, n, d)) = field_ref_target(am.cv, insn) {
+                    field_writes.entry((o, n, d)).or_default().push(idx);
                 }
             }
         } else if is_invoke(op) && am.min_static_lock_depth[idx] == 0 {
@@ -3288,13 +3689,13 @@ fn detect_unsynchronized_cta(
             if !is_write {
                 continue;
             }
-            if let Some(ValOrigin::Field(fo, fnm)) = am.operand_origins[idx].first() {
+            if let Some(ValOrigin::Field(fo, fnm, fdesc)) = am.operand_origins[idx].first() {
                 let is_static_coll = prog
-                    .resolve_field_flags(fo, fnm)
+                    .resolve_field_flags(fo, fnm, fdesc)
                     .is_some_and(|(_, fl)| (fl & ACC_STATIC) != 0);
                 if is_static_coll || am.min_lock_depth[idx] == 0 {
                     coll_writes
-                        .entry((fo.clone(), fnm.clone()))
+                        .entry((fo.clone(), fnm.clone(), fdesc.clone()))
                         .or_default()
                         .push((idx, m));
                 }
@@ -3328,14 +3729,14 @@ fn detect_unsynchronized_cta(
         let Some((owner, fname, fdesc)) = field_ref_target(am.cv, r_insn) else {
             continue;
         };
-        let fkey = (owner.clone(), fname.clone());
+        let fkey = (owner.clone(), fname.clone(), fdesc.clone());
         let Some(writes) = field_writes.get(&fkey) else {
             continue;
         };
         if reported_fields.contains(&fkey) {
             continue;
         }
-        let Some((decl, flags)) = prog.resolve_field_flags(&owner, &fname) else {
+        let Some((decl, flags)) = prog.resolve_field_flags(&owner, &fname, &fdesc) else {
             continue;
         };
         if (flags & ACC_FINAL) != 0 {
@@ -3347,6 +3748,7 @@ fn detect_unsynchronized_cta(
             mdesc.clone(),
             owner.clone(),
             fname.clone(),
+            fdesc.clone(),
         );
         if dcl_reported.contains(&key) || rmw_reported.contains(&key) {
             continue;
@@ -3354,8 +3756,10 @@ fn detect_unsynchronized_cta(
         let nest_host = canonical_nest_host(am.cv).to_string();
         let lock_evidence = ev
             .locked_field_access
-            .contains(&(nest_host, decl.clone(), fname.clone()))
-            || prog.guarded_by_fields.contains(&(decl.clone(), fname.clone()));
+            .contains(&(nest_host, decl.clone(), fname.clone(), fdesc.clone()))
+            || prog
+                .guarded_by_fields
+                .contains(&(decl.clone(), fname.clone(), fdesc.clone()));
         let volatile_flag = (flags & ACC_VOLATILE) != 0 && prog.is_state_flag_type(&fdesc);
         let severity = if lock_evidence {
             "high"
@@ -3462,21 +3866,23 @@ fn detect_unsynchronized_cta(
         if !is_collection_cta_read(&c_owner, &c_method) {
             continue;
         }
-        let Some(ValOrigin::Field(f_owner, f_name)) = am.operand_origins[r_idx].first().cloned()
+        let Some(ValOrigin::Field(f_owner, f_name, f_desc)) =
+            am.operand_origins[r_idx].first().cloned()
         else {
             continue;
         };
         let is_static_coll = prog
-            .resolve_field_flags(&f_owner, &f_name)
+            .resolve_field_flags(&f_owner, &f_name, &f_desc)
             .is_some_and(|(_, fl)| (fl & ACC_STATIC) != 0);
         if !is_static_coll && am.min_lock_depth[r_idx] > 0 {
             continue;
         }
-        let fkey = (f_owner.clone(), f_name.clone());
+        let fkey = (f_owner.clone(), f_name.clone(), f_desc.clone());
         let Some(writes) = coll_writes.get(&fkey) else {
             continue;
         };
-        if reported_cols.contains(&fkey) || !prog.is_concurrent_collection_field(&f_owner, &f_name)
+        if reported_cols.contains(&fkey)
+            || !prog.is_concurrent_collection_field(&f_owner, &f_name, &f_desc)
         {
             continue;
         }
@@ -3590,7 +3996,7 @@ fn is_tiebreaker_branch(am: &AnalyzedMethod<'_>, c_idx: usize) -> bool {
         return false;
     }
     let mut hash_call_bcis: HashSet<u32> = HashSet::new();
-    let mut id_field_reads: Vec<(String, String, Option<&ValOrigin>, Option<&BTreeSet<u32>>)> =
+    let mut id_field_reads: Vec<(String, String, String, Option<&ValOrigin>, Option<&BTreeSet<u32>>)> =
         Vec::new();
     let mut int_getter_calls: Vec<(String, String, String, Option<&ValOrigin>, Option<&BTreeSet<u32>>)> =
         Vec::new();
@@ -3640,15 +4046,16 @@ fn is_tiebreaker_branch(am: &AnalyzedMethod<'_>, c_idx: usize) -> bool {
                 if desc == "I" || desc == "J" {
                     let recv_orig = am.operand_origins[p_idx].first();
                     let recv_prods = am.receiver_producers.get(&p_idx);
-                    for (o2, n2, ro2, rp2) in &id_field_reads {
+                    for (o2, n2, d2, ro2, rp2) in &id_field_reads {
                         if o2 == &owner
                             && n2 == &name
+                            && d2 == &desc
                             && receivers_provably_distinct(am, *ro2, recv_orig, *rp2, recv_prods)
                         {
                             return true;
                         }
                     }
-                    id_field_reads.push((owner, name, recv_orig, recv_prods));
+                    id_field_reads.push((owner, name, desc, recv_orig, recv_prods));
                 }
             }
         }
@@ -3769,7 +4176,9 @@ fn substitute_lock(lock: &LockId, recv: Option<&ValOrigin>, _callee_owner: &str)
             if let Some(ro) = recv {
                 match ro {
                     ValOrigin::This(c) => Some(LockId::This(c.clone())),
-                    ValOrigin::Field(o, n) => Some(LockId::Field(o.clone(), n.clone())),
+                    ValOrigin::Field(o, n, d) => {
+                        Some(LockId::Field(o.clone(), n.clone(), d.clone()))
+                    }
                     ValOrigin::Param(t, slot) => Some(LockId::Param(t.clone(), *slot)),
                     ValOrigin::ClassObj(c) => Some(LockId::ClassLock(c.clone())),
                     ValOrigin::Other | ValOrigin::CollectionCheck(..) | ValOrigin::ArithOfField(..) => {
@@ -3781,7 +4190,7 @@ fn substitute_lock(lock: &LockId, recv: Option<&ValOrigin>, _callee_owner: &str)
             }
         }
         LockId::ClassLock(c) => Some(LockId::ClassLock(c.clone())),
-        LockId::Field(o, n) => Some(LockId::Field(o.clone(), n.clone())),
+        LockId::Field(o, n, d) => Some(LockId::Field(o.clone(), n.clone(), d.clone())),
         LockId::Param(..) | LockId::Opaque(..) => None,
     }
 }
@@ -4010,10 +4419,14 @@ impl<'p, 'a> LockInterner<'p, 'a> {
             return id;
         }
         let canon = match lock {
-            LockId::Field(owner, name) => match self.prog.resolve_field_flags(owner, name) {
-                Some((decl, _)) if &decl != owner => LockId::Field(decl, name.clone()),
-                _ => lock.clone(),
-            },
+            LockId::Field(owner, name, desc) => {
+                match self.prog.resolve_field_flags(owner, name, desc) {
+                    Some((decl, _)) if &decl != owner => {
+                        LockId::Field(decl, name.clone(), desc.clone())
+                    }
+                    _ => lock.clone(),
+                }
+            }
             _ => lock.clone(),
         };
         let id = match self.ids.get(&canon) {
@@ -6100,15 +6513,19 @@ mod tests {
         assert_eq!(am.lock_acquires.len(), 2);
         assert_eq!(
             am.lock_acquires[0].lock,
-            LockId::Field("com/example/IndyTest".into(), "lockA".into())
+            LockId::Field("com/example/IndyTest".into(), "lockA".into(), "Ljava/lang/Object;".into())
         );
         assert_eq!(
             am.lock_acquires[1].lock,
-            LockId::Field("com/example/IndyTest".into(), "lockB".into())
+            LockId::Field("com/example/IndyTest".into(), "lockB".into(), "Ljava/lang/Object;".into())
         );
         assert_eq!(
             am.lock_acquires[1].held_before,
-            vec![LockId::Field("com/example/IndyTest".into(), "lockA".into())]
+            vec![LockId::Field(
+                "com/example/IndyTest".into(),
+                "lockA".into(),
+                "Ljava/lang/Object;".into()
+            )]
         );
 
         let findings = run_concurrency_detectors(&classes).unwrap();
@@ -6168,7 +6585,11 @@ mod tests {
         let cv = parse_class(&bytes).unwrap();
         let classes = [cv];
         let prog = ProgramIndex::build(&classes);
-        let expected = LockId::Field("com/example/Dup2Test".into(), "lockA".into());
+        let expected = LockId::Field(
+            "com/example/Dup2Test".into(),
+            "lockA".into(),
+            "Ljava/lang/Object;".into(),
+        );
 
         let m2 = classes[0].methods.iter().find(|m| m.name == "form2").unwrap();
         let am2 =
@@ -7242,5 +7663,458 @@ mod tests {
         let bytes4 = b4.build();
         let cv4 = parse_class(&bytes4).unwrap();
         assert!(run_concurrency_detectors(&[cv4]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn k_stat_08_conditional_trylock_holds_only_on_proven_success_branch() {
+        // Case 1: `if (lockA.tryLock()) { v = v + 1; lockA.unlock(); } else { v = v + 1; }`
+        // Protected arm must NOT fire RMW; failed arm MUST fire RMW (lock not held on fail arm).
+        let mut b1 = MiniClassBuilder::new("com/example/TryLockArms", "java/lang/Object");
+        b1.add_field(
+            0x0002 | ACC_FINAL,
+            "lockA",
+            "Ljava/util/concurrent/locks/Lock;",
+        );
+        b1.add_field(0x0002 | ACC_VOLATILE, "v", "I");
+        let f_lock = b1.fieldref(
+            "com/example/TryLockArms",
+            "lockA",
+            "Ljava/util/concurrent/locks/Lock;",
+        );
+        let f_v = b1.fieldref("com/example/TryLockArms", "v", "I");
+        let m_try_lock =
+            b1.iface_methodref("java/util/concurrent/locks/Lock", "tryLock", "()Z");
+        let m_unlock =
+            b1.iface_methodref("java/util/concurrent/locks/Lock", "unlock", "()V");
+
+        // onlyProtectedArm(): if (lockA.tryLock()) { v = v + 1; lockA.unlock(); } -> 0 findings!
+        // bci 0:  aload_0 (1)
+        // bci 1:  getfield lockA (3)
+        // bci 4:  invokeinterface tryLock (5)
+        // bci 9:  ifeq -> bci 28 (+19)
+        // bci 12: aload_0 (1)
+        // bci 13: dup (1)
+        // bci 14: getfield v (3)
+        // bci 17: iconst_1 (1)
+        // bci 18: iadd (1)
+        // bci 19: putfield v (3)
+        // bci 22: aload_0 (1)
+        // bci 23: getfield lockA (3)
+        // bci 26: invokeinterface unlock (5) ... wait: bci 26 + 5 = 31; so ifeq +22 -> bci 31!
+        let mut safe_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        safe_code.extend_from_slice(&u16_be(f_lock));
+        safe_code.push(OP_INVOKEINTERFACE);
+        safe_code.extend_from_slice(&u16_be(m_try_lock));
+        safe_code.extend_from_slice(&[1, 0, OP_IFEQ]);
+        safe_code.extend_from_slice(&22i16.to_be_bytes());
+        safe_code.extend_from_slice(&[OP_ALOAD_0, OP_DUP, OP_GETFIELD]);
+        safe_code.extend_from_slice(&u16_be(f_v));
+        safe_code.extend_from_slice(&[0x04, OP_IADD, OP_PUTFIELD]);
+        safe_code.extend_from_slice(&u16_be(f_v));
+        safe_code.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        safe_code.extend_from_slice(&u16_be(f_lock));
+        safe_code.push(OP_INVOKEINTERFACE);
+        safe_code.extend_from_slice(&u16_be(m_unlock));
+        safe_code.extend_from_slice(&[1, 0, OP_RETURN]);
+        b1.add_method(0x0001, "onlyProtectedArm", "()V".into(), 4, 1, safe_code, vec![]);
+
+        // failedArmRmw(): boolean ok = lockA.tryLock(); if (ok) { lockA.unlock(); } else { v = v + 1; }
+        // bci 0:  aload_0 (1)
+        // bci 1:  getfield lockA (3)
+        // bci 4:  invokeinterface tryLock (5)
+        // bci 9:  istore_1 (1)
+        // bci 10: iload_1 (1)
+        // bci 11: ifeq -> bci 25 (+14)
+        // bci 14: aload_0 (1)
+        // bci 15: getfield lockA (3)
+        // bci 18: invokeinterface unlock (5)
+        // bci 23: goto -> bci 36 (+13)? No, return at 24? Let's just use `return` at bci 23 (1 byte -> else at 24 -> +13 from 11)!
+        let mut fail_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        fail_code.extend_from_slice(&u16_be(f_lock));
+        fail_code.push(OP_INVOKEINTERFACE);
+        fail_code.extend_from_slice(&u16_be(m_try_lock));
+        fail_code.extend_from_slice(&[0x3C, 0x1B, OP_IFEQ]); // istore_1 (0x3C), iload_1 (0x1B), ifeq
+        fail_code.extend_from_slice(&13i16.to_be_bytes()); // 11 + 13 = 24
+        fail_code.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]); // bci 14..17
+        fail_code.extend_from_slice(&u16_be(f_lock));
+        fail_code.push(OP_INVOKEINTERFACE); // bci 18..23
+        fail_code.extend_from_slice(&u16_be(m_unlock));
+        fail_code.extend_from_slice(&[1, 0, OP_RETURN]); // bci 23
+        fail_code.extend_from_slice(&[OP_ALOAD_0, OP_DUP, OP_GETFIELD]); // bci 24
+        fail_code.extend_from_slice(&u16_be(f_v));
+        fail_code.extend_from_slice(&[0x04, OP_IADD, OP_PUTFIELD]);
+        fail_code.extend_from_slice(&u16_be(f_v));
+        fail_code.push(OP_RETURN);
+        b1.add_method(0x0001, "failedArmRmw", "()V".into(), 4, 2, fail_code, vec![]);
+
+        // uninspectedTryLockRmw(): lockA.tryLock(); pop; v = v + 1; -> tryLock uninspected => NOT definitely held => RMW fires!
+        let mut uninspected = vec![OP_ALOAD_0, OP_GETFIELD];
+        uninspected.extend_from_slice(&u16_be(f_lock));
+        uninspected.push(OP_INVOKEINTERFACE);
+        uninspected.extend_from_slice(&u16_be(m_try_lock));
+        uninspected.extend_from_slice(&[1, 0, OP_POP, OP_ALOAD_0, OP_DUP, OP_GETFIELD]);
+        uninspected.extend_from_slice(&u16_be(f_v));
+        uninspected.extend_from_slice(&[0x04, OP_IADD, OP_PUTFIELD]);
+        uninspected.extend_from_slice(&u16_be(f_v));
+        uninspected.push(OP_RETURN);
+        b1.add_method(
+            0x0001,
+            "uninspectedTryLockRmw",
+            "()V".into(),
+            4,
+            1,
+            uninspected,
+            vec![],
+        );
+
+        let bytes1 = b1.build();
+        let cv1 = parse_class(&bytes1).unwrap();
+        let findings1 = run_concurrency_detectors(&[cv1]).unwrap();
+        assert!(
+            !findings1.iter().any(|f| f.method_name == "onlyProtectedArm"),
+            "proven tryLock success branch must guard body: {findings1:#?}"
+        );
+        assert!(
+            findings1
+                .iter()
+                .any(|f| f.kind == ConcurrencyBugKind::NonAtomicVolatileRmw && f.method_name == "failedArmRmw"),
+            "failed tryLock branch must NOT treat lock as held: {findings1:#?}"
+        );
+        assert!(
+            findings1.iter().any(|f| {
+                f.kind == ConcurrencyBugKind::NonAtomicVolatileRmw
+                    && f.method_name == "uninspectedTryLockRmw"
+            }),
+            "uninspected tryLock result must NOT update definitely-held locks: {findings1:#?}"
+        );
+
+        // Case 2: LAOG behavior for uninspected vs failed vs proven tryLock (incl. timed tryLock & StampedLock.tryWriteLock)
+        let mut b2 = MiniClassBuilder::new("com/example/TryLockLaog", "java/lang/Object");
+        b2.add_field(
+            0x0002 | ACC_FINAL,
+            "lockA",
+            "Ljava/util/concurrent/locks/Lock;",
+        );
+        b2.add_field(
+            0x0002 | ACC_FINAL,
+            "lockB",
+            "Ljava/util/concurrent/locks/Lock;",
+        );
+        b2.add_field(
+            0x0002 | ACC_FINAL,
+            "sl",
+            "Ljava/util/concurrent/locks/StampedLock;",
+        );
+        b2.add_field(0x0002 | ACC_VOLATILE, "count", "I");
+        let f_la = b2.fieldref(
+            "com/example/TryLockLaog",
+            "lockA",
+            "Ljava/util/concurrent/locks/Lock;",
+        );
+        let f_lb = b2.fieldref(
+            "com/example/TryLockLaog",
+            "lockB",
+            "Ljava/util/concurrent/locks/Lock;",
+        );
+        let f_sl = b2.fieldref(
+            "com/example/TryLockLaog",
+            "sl",
+            "Ljava/util/concurrent/locks/StampedLock;",
+        );
+        let f_cnt = b2.fieldref("com/example/TryLockLaog", "count", "I");
+        let m_lock = b2.iface_methodref("java/util/concurrent/locks/Lock", "lock", "()V");
+        let m_unlock2 = b2.iface_methodref("java/util/concurrent/locks/Lock", "unlock", "()V");
+        let m_try_timed = b2.iface_methodref(
+            "java/util/concurrent/locks/Lock",
+            "tryLock",
+            "(JLjava/util/concurrent/TimeUnit;)Z",
+        );
+        let m_sl_try_write =
+            b2.methodref("java/util/concurrent/locks/StampedLock", "tryWriteLock", "()J");
+        let m_sl_unlock_write = b2.methodref(
+            "java/util/concurrent/locks/StampedLock",
+            "unlockWrite",
+            "(J)V",
+        );
+
+        // uninspectedStillMayHold():
+        //   lockA.tryLock(1L, null); pop; lockB.lock(); lockB.unlock();
+        //   -> uninspected tryLock keeps lockA in may_held_locks (`held_before` on lockB.lock()).
+        let mut uninsp_laog = vec![OP_ALOAD_0, OP_GETFIELD];
+        uninsp_laog.extend_from_slice(&u16_be(f_la));
+        uninsp_laog.extend_from_slice(&[0x0A, OP_ACONST_NULL, OP_INVOKEINTERFACE]); // LCONST_1 = 0x0A
+        uninsp_laog.extend_from_slice(&u16_be(m_try_timed));
+        uninsp_laog.extend_from_slice(&[4, 0, OP_POP, OP_ALOAD_0, OP_GETFIELD]);
+        uninsp_laog.extend_from_slice(&u16_be(f_lb));
+        uninsp_laog.push(OP_INVOKEINTERFACE);
+        uninsp_laog.extend_from_slice(&u16_be(m_lock));
+        uninsp_laog.extend_from_slice(&[1, 0, OP_ALOAD_0, OP_GETFIELD]);
+        uninsp_laog.extend_from_slice(&u16_be(f_lb));
+        uninsp_laog.push(OP_INVOKEINTERFACE);
+        uninsp_laog.extend_from_slice(&u16_be(m_unlock2));
+        uninsp_laog.extend_from_slice(&[1, 0, OP_RETURN]);
+        b2.add_method(
+            0x0001,
+            "uninspectedStillMayHold",
+            "()V".into(),
+            5,
+            1,
+            uninsp_laog,
+            vec![],
+        );
+
+        // timedFailedBranchNoEdge():
+        //   if (lockA.tryLock(1L, null)) { return; } lockB.lock(); lockB.unlock();
+        //   bci 0:  aload_0
+        //   bci 1:  getfield lockA
+        //   bci 4:  lconst_1
+        //   bci 5:  aconst_null
+        //   bci 6:  invokeinterface tryLock(J, TimeUnit)Z (5 bytes -> 11)
+        //   bci 11: ifeq -> bci 15 (+4)
+        //   bci 14: return
+        //   bci 15: aload_0; getfield lockB; lock(); aload_0; getfield lockB; unlock(); return;
+        let mut timed_fail = vec![OP_ALOAD_0, OP_GETFIELD];
+        timed_fail.extend_from_slice(&u16_be(f_la));
+        timed_fail.extend_from_slice(&[0x0A, OP_ACONST_NULL, OP_INVOKEINTERFACE]);
+        timed_fail.extend_from_slice(&u16_be(m_try_timed));
+        timed_fail.extend_from_slice(&[4, 0, OP_IFEQ]);
+        timed_fail.extend_from_slice(&4i16.to_be_bytes());
+        timed_fail.push(OP_RETURN);
+        timed_fail.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        timed_fail.extend_from_slice(&u16_be(f_lb));
+        timed_fail.push(OP_INVOKEINTERFACE);
+        timed_fail.extend_from_slice(&u16_be(m_lock));
+        timed_fail.extend_from_slice(&[1, 0, OP_ALOAD_0, OP_GETFIELD]);
+        timed_fail.extend_from_slice(&u16_be(f_lb));
+        timed_fail.push(OP_INVOKEINTERFACE);
+        timed_fail.extend_from_slice(&u16_be(m_unlock2));
+        timed_fail.extend_from_slice(&[1, 0, OP_RETURN]);
+        b2.add_method(
+            0x0001,
+            "timedFailedBranchNoEdge",
+            "()V".into(),
+            5,
+            1,
+            timed_fail,
+            vec![],
+        );
+
+        // stampedSuccessAndFail():
+        //   long s = sl.tryWriteLock();
+        //   if (s != 0L) { count = count + 1; sl.unlockWrite(s); }
+        //   else { count = count + 1; }
+        //
+        //   bci 0:  aload_0 (1)
+        //   bci 1:  getfield sl (3)
+        //   bci 4:  invokevirtual tryWriteLock (3)
+        //   bci 7:  lstore_1 (1) [0x40]
+        //   bci 8:  lload_1 (1)  [0x1F]
+        //   bci 9:  lconst_0 (1) [0x09]
+        //   bci 10: lcmp (1)
+        //   bci 11: ifeq -> fail (bci 30 -> +19)
+        //   bci 14: aload_0; dup; getfield count; iconst_1; iadd; putfield count (10 bytes -> 24)
+        //   bci 24: aload_0; getfield sl; lload_1; invokevirtual unlockWrite; return (9 bytes -> 33? let's count: aload_0=1, getfield=3, lload_1=1, invoke=3, return=1 -> 9 -> 33; so ifeq +22 -> bci 33!)
+        //   bci 33: aload_0; dup; getfield count; iconst_1; iadd; putfield count; return
+        let mut sl_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        sl_code.extend_from_slice(&u16_be(f_sl));
+        sl_code.push(OP_INVOKEVIRTUAL);
+        sl_code.extend_from_slice(&u16_be(m_sl_try_write));
+        sl_code.extend_from_slice(&[0x40, 0x1F, 0x09, OP_LCMP, OP_IFEQ]);
+        sl_code.extend_from_slice(&22i16.to_be_bytes());
+        sl_code.extend_from_slice(&[OP_ALOAD_0, OP_DUP, OP_GETFIELD]);
+        sl_code.extend_from_slice(&u16_be(f_cnt));
+        sl_code.extend_from_slice(&[0x04, OP_IADD, OP_PUTFIELD]);
+        sl_code.extend_from_slice(&u16_be(f_cnt));
+        sl_code.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+        sl_code.extend_from_slice(&u16_be(f_sl));
+        sl_code.extend_from_slice(&[0x1F, OP_INVOKEVIRTUAL]);
+        sl_code.extend_from_slice(&u16_be(m_sl_unlock_write));
+        sl_code.push(OP_RETURN);
+        let fail_rmw_bci = sl_code.len() as u32;
+        sl_code.extend_from_slice(&[OP_ALOAD_0, OP_DUP, OP_GETFIELD]);
+        sl_code.extend_from_slice(&u16_be(f_cnt));
+        sl_code.extend_from_slice(&[0x04, OP_IADD, OP_PUTFIELD]);
+        sl_code.extend_from_slice(&u16_be(f_cnt));
+        sl_code.push(OP_RETURN);
+        b2.add_method(
+            0x0001,
+            "stampedSuccessAndFail",
+            "()V".into(),
+            6,
+            3,
+            sl_code,
+            vec![],
+        );
+
+        let bytes2 = b2.build();
+        let cv2 = parse_class(&bytes2).unwrap();
+        let classes2 = [cv2];
+        let prog2 = ProgramIndex::build(&classes2);
+
+        let m_uninsp = classes2[0]
+            .methods
+            .iter()
+            .find(|m| m.name == "uninspectedStillMayHold")
+            .unwrap();
+        let am_uninsp = analyze_method_for_detectors(
+            &prog2,
+            &classes2[0],
+            m_uninsp,
+            m_uninsp.code.as_ref().unwrap(),
+        )
+        .unwrap();
+        let lock_b_acq = am_uninsp
+            .lock_acquires
+            .iter()
+            .find(|a| {
+                a.lock
+                    == LockId::Field(
+                        "com/example/TryLockLaog".into(),
+                        "lockB".into(),
+                        "Ljava/util/concurrent/locks/Lock;".into(),
+                    )
+            })
+            .expect("lockB acquire must be recorded");
+        assert!(
+            lock_b_acq.held_before.contains(&LockId::Field(
+                "com/example/TryLockLaog".into(),
+                "lockA".into(),
+                "Ljava/util/concurrent/locks/Lock;".into()
+            )),
+            "uninspected timed tryLock should remain in may_held_locks (held_before): {:?}",
+            lock_b_acq.held_before
+        );
+        // Meanwhile min_lock_depth at lockB.lock() must stay 0 because timed tryLock wasn't checked!
+        let lock_b_idx = am_uninsp.bci_to_idx[&lock_b_acq.bci];
+        assert_eq!(am_uninsp.min_lock_depth[lock_b_idx], 0);
+
+        let m_tf = classes2[0]
+            .methods
+            .iter()
+            .find(|m| m.name == "timedFailedBranchNoEdge")
+            .unwrap();
+        let am_tf = analyze_method_for_detectors(
+            &prog2,
+            &classes2[0],
+            m_tf,
+            m_tf.code.as_ref().unwrap(),
+        )
+        .unwrap();
+        let lb_fail_acq = am_tf
+            .lock_acquires
+            .iter()
+            .find(|a| {
+                a.lock
+                    == LockId::Field(
+                        "com/example/TryLockLaog".into(),
+                        "lockB".into(),
+                        "Ljava/util/concurrent/locks/Lock;".into(),
+                    )
+            })
+            .unwrap();
+        assert!(
+            lb_fail_acq.held_before.is_empty(),
+            "proven failed timed tryLock branch must clear lockA from may_held_locks: {:?}",
+            lb_fail_acq.held_before
+        );
+
+        let m_sl = classes2[0]
+            .methods
+            .iter()
+            .find(|m| m.name == "stampedSuccessAndFail")
+            .unwrap();
+        let am_sl = analyze_method_for_detectors(
+            &prog2,
+            &classes2[0],
+            m_sl,
+            m_sl.code.as_ref().unwrap(),
+        )
+        .unwrap();
+        // Inside success branch (`sl.unlockWrite`), min_lock_depth is 1; inside else branch (`fail_rmw_bci`), 0!
+        let fail_rmw_idx = am_sl.bci_to_idx[&fail_rmw_bci];
+        assert_eq!(am_sl.min_lock_depth[fail_rmw_idx], 0);
+        let findings2 = run_concurrency_detectors(&classes2).unwrap();
+        let sl_rmw = findings2
+            .iter()
+            .find(|f| {
+                f.kind == ConcurrencyBugKind::NonAtomicVolatileRmw
+                    && f.method_name == "stampedSuccessAndFail"
+            })
+            .expect("else branch after `if (s != 0L)` must detect unlocked RMW");
+        assert!(
+            sl_rmw.bci >= fail_rmw_bci,
+            "RMW finding must originate from the fail branch (got bci {}, expected >= {})",
+            sl_rmw.bci,
+            fail_rmw_bci
+        );
+    }
+
+    #[test]
+    fn k_stat_09_field_resolution_keys_by_owner_name_and_descriptor() {
+        // Classfile has TWO fields named `counter`:
+        //   - `volatile counter:I` -> unlocked `counter = counter + 1` MUST trigger NonAtomicVolatileRmw!
+        //   - non-volatile `counter:J` -> spin loop `while (counter == 0L) {}` MUST trigger MissingVolatileSpinLoop!
+        let mut b = MiniClassBuilder::new("com/example/DupFieldDesc", "java/lang/Object");
+        b.add_field(0x0002 | ACC_VOLATILE, "counter", "I");
+        b.add_field(0x0002, "counter", "J");
+        let f_cnt_i = b.fieldref("com/example/DupFieldDesc", "counter", "I");
+        let f_cnt_j = b.fieldref("com/example/DupFieldDesc", "counter", "J");
+
+        // spinLong(): while (this.counter /* :J */ == 0L) {}
+        // bci 0: aload_0
+        // bci 1: getfield counter:J
+        // bci 4: lconst_0
+        // bci 5: lcmp
+        // bci 6: ifeq -> bci 0 (-6)
+        // bci 9: return
+        let mut spin_code = vec![OP_ALOAD_0, OP_GETFIELD];
+        spin_code.extend_from_slice(&u16_be(f_cnt_j));
+        spin_code.extend_from_slice(&[0x09, OP_LCMP, OP_IFEQ]);
+        spin_code.extend_from_slice(&(-6i16).to_be_bytes());
+        spin_code.push(OP_RETURN);
+        b.add_method(0x0001, "spinLong", "()V".into(), 4, 1, spin_code, vec![]);
+
+        // bumpLong(): this.counter /* :J */ = 1L (so `is_field_written_outside_init` is true for `:J`)
+        let mut bump_j = vec![OP_ALOAD_0, 0x0A, OP_PUTFIELD];
+        bump_j.extend_from_slice(&u16_be(f_cnt_j));
+        bump_j.push(OP_RETURN);
+        b.add_method(0x0001, "bumpLong", "()V".into(), 3, 1, bump_j, vec![]);
+
+        // incVolatileInt(): this.counter /* :I */ = this.counter /* :I */ + 1;
+        let mut inc_i = vec![OP_ALOAD_0, OP_DUP, OP_GETFIELD];
+        inc_i.extend_from_slice(&u16_be(f_cnt_i));
+        inc_i.extend_from_slice(&[0x04, OP_IADD, OP_PUTFIELD]);
+        inc_i.extend_from_slice(&u16_be(f_cnt_i));
+        inc_i.push(OP_RETURN);
+        b.add_method(
+            0x0001,
+            "incVolatileInt",
+            "()V".into(),
+            3,
+            1,
+            inc_i,
+            vec![],
+        );
+
+        let bytes = b.build();
+        let cv = parse_class(&bytes).unwrap();
+        let findings = run_concurrency_detectors(&[cv]).unwrap();
+
+        assert!(
+            findings.iter().any(|f| {
+                f.kind == ConcurrencyBugKind::MissingVolatileSpinLoop
+                    && f.method_name == "spinLong"
+                    && f.field_or_lock == "com.example.DupFieldDesc.counter:J"
+            }),
+            "non-volatile counter:J must NOT be shadowed by volatile counter:I: {findings:#?}"
+        );
+        assert!(
+            findings.iter().any(|f| {
+                f.kind == ConcurrencyBugKind::NonAtomicVolatileRmw
+                    && f.method_name == "incVolatileInt"
+                    && f.field_or_lock == "com.example.DupFieldDesc.counter:I"
+            }),
+            "volatile counter:I must NOT be shadowed by non-volatile counter:J: {findings:#?}"
+        );
     }
 }

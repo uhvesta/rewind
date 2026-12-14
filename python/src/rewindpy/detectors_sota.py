@@ -1874,16 +1874,40 @@ def _is_peek_frame(frame: Any) -> bool:
     return False
 
 
+def _validate_wire_byte_list(raw: Any, *, field_name: str = "payloadBytes") -> bytes:
+    try:
+        from .capsule_v2 import validate_wire_byte_list
+
+        return validate_wire_byte_list(raw, field_name=field_name)
+    except ImportError:
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            return bytes(raw)
+        if not isinstance(raw, (list, tuple)):
+            raise ValueError(
+                f"{field_name} must be a list of byte integers in 0..255, got {type(raw).__name__}"
+            )
+        out = bytearray()
+        for elem in raw:
+            if isinstance(elem, bool) or not isinstance(elem, int):
+                raise ValueError(
+                    f"{field_name} elements must be integers in 0..255, got {type(elem).__name__}"
+                )
+            if elem < 0 or elem > 255:
+                raise ValueError(f"{field_name} byte out of range (0..255): {elem}")
+            out.append(elem)
+        return bytes(out)
+
+
 def _decode_wire_payload(item: dict[str, Any]) -> bytes:
     if item.get("payload_bytes") is not None:
         raw = item["payload_bytes"]
         if isinstance(raw, (bytes, bytearray, memoryview)):
             return bytes(raw)
-        if isinstance(raw, list):
-            return bytes(int(b) & 0xFF for b in raw)
         if isinstance(raw, str):
             return raw.encode("utf-8")
-        return bytes(raw)
+        return _validate_wire_byte_list(raw, field_name="payload_bytes")
+    if item.get("payloadBytes") is not None:
+        return _validate_wire_byte_list(item["payloadBytes"], field_name="payloadBytes")
     b64_val = item.get("payload_b64")
     if b64_val is None:
         b64_val = item.get("payloadB64")
@@ -1900,11 +1924,9 @@ def _decode_wire_payload(item: dict[str, Any]) -> bytes:
         raw = item["payload"]
         if isinstance(raw, (bytes, bytearray, memoryview)):
             return bytes(raw)
-        if isinstance(raw, list):
-            return bytes(int(b) & 0xFF for b in raw)
         if isinstance(raw, str):
             return raw.encode("utf-8")
-        return bytes(raw)
+        return _validate_wire_byte_list(raw, field_name="payload")
     return b""
 
 

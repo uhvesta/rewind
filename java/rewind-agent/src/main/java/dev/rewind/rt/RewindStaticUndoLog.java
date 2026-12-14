@@ -34,7 +34,7 @@ public final class RewindStaticUndoLog {
     private static final int ACCESS_STATIC = 0x0008;
     private static final int ACCESS_FINAL = 0x0010;
     private static final int ACCESS_TRANSIENT = 0x0080;
-    private static final int ACCESS_SYNTHETIC = 0x1000;
+    static final int ACCESS_SYNTHETIC = 0x1000;
 
     private static final Object LOG_LOCK = new Object();
     private static final ConcurrentHashMap<String, Integer> SLOT_BY_KEY = new ConcurrentHashMap<>();
@@ -412,6 +412,25 @@ public final class RewindStaticUndoLog {
             return null;
         }
         return stack.get(stack.size() - 1);
+    }
+
+    public static void onBeforeReflectivePutStatic(Field field) {
+        if (!ACTIVE || field == null || !Modifier.isStatic(field.getModifiers())) {
+            return;
+        }
+        Class<?> declaring = field.getDeclaringClass();
+        if (declaring == null) {
+            return;
+        }
+        String ownerInternal = declaring.getName().replace('.', '/');
+        if (RewindVarHandles.isStaticUndoSkippedOwner(ownerInternal)) {
+            return;
+        }
+        String fieldName = field.getName();
+        String descriptor = RewindVarHandles.fieldDescriptor(field.getType());
+        int access = field.getModifiers() | (field.isSynthetic() ? ACCESS_SYNTHETIC : 0);
+        int slotId = registerStaticField(ownerInternal, fieldName, descriptor, access, declaring.isEnum());
+        onBeforePutStatic(declaring, slotId);
     }
 
     public static void onBeforePutStatic(Class<?> ownerClass, int slotId) {

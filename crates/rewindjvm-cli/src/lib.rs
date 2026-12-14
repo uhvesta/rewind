@@ -40,6 +40,17 @@ impl From<CliJdkVendor> for JdkVendor {
     }
 }
 
+fn fold_clock_epoch_ms_into_inputs_hash(inputs_hash: String, clock_epoch_ms: Option<i64>) -> String {
+    let Some(epoch_ms) = clock_epoch_ms else {
+        return inputs_hash;
+    };
+    let mut material = Vec::with_capacity(inputs_hash.len() + 24);
+    material.extend_from_slice(inputs_hash.as_bytes());
+    material.extend_from_slice(b"\0clock_epoch_ms:");
+    material.extend_from_slice(&epoch_ms.to_le_bytes());
+    format!("sha256:{}", rewind_core::hash::sha256_hex(&material))
+}
+
 #[derive(Clone, Debug, Default, Args)]
 pub struct JvmCliExtra {
     #[arg(long, global = true, value_name = "CLASSPATH")]
@@ -337,19 +348,22 @@ impl CliBackend for JvmBackend {
         if perturbations.shuffle_classpath {
             warn_on_differing_classpath_duplicates(&env_info.classpath_entries);
         }
-        let inputs_hash = hash_jvm_inputs_with_config(
-            &env_info.agent_jar,
-            &env_info.classpath_entries,
-            &env_info.java_version,
-            &target,
-            args.max_steps,
-            timeout_virtual_ns,
-            &env_info.jvm_args,
-            DEFAULT_VIRTUAL_CPUS,
-            DEFAULT_TIMEZONE,
-            DEFAULT_LOCALE,
-            &perturbations,
-        )?;
+        let inputs_hash = fold_clock_epoch_ms_into_inputs_hash(
+            hash_jvm_inputs_with_config(
+                &env_info.agent_jar,
+                &env_info.classpath_entries,
+                &env_info.java_version,
+                &target,
+                args.max_steps,
+                timeout_virtual_ns,
+                &env_info.jvm_args,
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &perturbations,
+            )?,
+            perturbations.clock_epoch_ms,
+        );
 
         let target_kind = if self.extra.junit {
             "junit".to_string()
@@ -567,7 +581,8 @@ impl CliBackend for JvmBackend {
             effective_locale,
             &record.perturbations,
         )
-        .ok();
+        .ok()
+        .map(|h| fold_clock_epoch_ms_into_inputs_hash(h, record.perturbations.clock_epoch_ms));
 
         let adapter = JvmWorker {
             java_exe,

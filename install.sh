@@ -9,10 +9,19 @@ GRADLE_MAX_WORKERS="${REWIND_GRADLE_MAX_WORKERS:-2}"
 BINS="rewind rewindjvm rewindpy"
 INSTALL_PLUGINS=false
 TMP_DIR=""
+PY_ROOT=""
+PY_SRC=""
+PY_PKG_DEST=""
+PY_TOML_DEST=""
+PY_MARKER=""
 PY_STAGE=""
 PY_BACKUP=""
 PY_TOML_TMP=""
 PY_MARKER_TMP=""
+PY_TXN_ACTIVE=false
+PY_HAD_PKG=false
+PY_HAD_TOML=false
+PY_HAD_MARKER=false
 ENV_TMP=""
 BIN_TMP=""
 WARNINGS=0
@@ -75,7 +84,68 @@ warn() {
   WARNINGS=$((WARNINGS + 1))
 }
 
+rollback_python_transaction() {
+  if [[ "$PY_TXN_ACTIVE" != "true" ]]; then
+    return 0
+  fi
+  local rollback_ok=true
+
+  if [[ "$PY_HAD_PKG" == "true" ]]; then
+    if [[ -n "$PY_BACKUP" && -d "$PY_BACKUP/rewindpy" ]]; then
+      if [[ -e "$PY_PKG_DEST" && ! -L "$PY_PKG_DEST" && -d "$PY_PKG_DEST" && -n "$PY_SRC" && "$(canonical_path "$(dirname "$PY_PKG_DEST")")" == "$PY_SRC" ]]; then
+        rm -rf "$PY_PKG_DEST" 2>/dev/null || rollback_ok=false
+      fi
+      if [[ ! -e "$PY_PKG_DEST" ]]; then
+        mv "$PY_BACKUP/rewindpy" "$PY_PKG_DEST" 2>/dev/null || rollback_ok=false
+      else
+        rollback_ok=false
+      fi
+    else
+      rollback_ok=false
+    fi
+  else
+    if [[ -e "$PY_PKG_DEST" && ! -L "$PY_PKG_DEST" && -d "$PY_PKG_DEST" && -n "$PY_SRC" && "$(canonical_path "$(dirname "$PY_PKG_DEST")")" == "$PY_SRC" ]]; then
+      rm -rf "$PY_PKG_DEST" 2>/dev/null || rollback_ok=false
+    fi
+  fi
+
+  if [[ "$PY_HAD_TOML" == "true" ]]; then
+    if [[ -n "$PY_BACKUP" && -f "$PY_BACKUP/pyproject.toml" ]]; then
+      if [[ -f "$PY_TOML_DEST" && ! -L "$PY_TOML_DEST" ]] && cmp -s "$PY_BACKUP/pyproject.toml" "$PY_TOML_DEST" 2>/dev/null; then
+        :
+      else
+        mv -f "$PY_BACKUP/pyproject.toml" "$PY_TOML_DEST" 2>/dev/null || rollback_ok=false
+      fi
+    else
+      rollback_ok=false
+    fi
+  elif [[ -n "$PY_TOML_DEST" ]]; then
+    rm -f "$PY_TOML_DEST" 2>/dev/null || rollback_ok=false
+  fi
+
+  if [[ "$PY_HAD_MARKER" == "true" ]]; then
+    if [[ -n "$PY_BACKUP" && -f "$PY_BACKUP/.rewind-installed" ]]; then
+      if [[ -f "$PY_MARKER" && ! -L "$PY_MARKER" ]] && cmp -s "$PY_BACKUP/.rewind-installed" "$PY_MARKER" 2>/dev/null; then
+        :
+      else
+        mv -f "$PY_BACKUP/.rewind-installed" "$PY_MARKER" 2>/dev/null || rollback_ok=false
+      fi
+    else
+      rollback_ok=false
+    fi
+  elif [[ -n "$PY_MARKER" ]]; then
+    rm -f "$PY_MARKER" 2>/dev/null || rollback_ok=false
+  fi
+
+  if [[ "$rollback_ok" == "true" ]]; then
+    PY_TXN_ACTIVE=false
+  fi
+}
+
 cleanup() {
+  if [[ "$PY_TXN_ACTIVE" == "true" ]]; then
+    rollback_python_transaction
+  fi
   if [[ -n "$BIN_TMP" && -f "$BIN_TMP" ]]; then
     rm -f "$BIN_TMP"
   fi
@@ -91,13 +161,8 @@ cleanup() {
   if [[ -n "$PY_STAGE" && ! -L "$PY_STAGE" && -d "$PY_STAGE" ]]; then
     rm -rf "$PY_STAGE"
   fi
-  if [[ -n "$PY_BACKUP" && ! -L "$PY_BACKUP" && -d "$PY_BACKUP" ]]; then
-    if [[ -n "${REWIND_HOME:-}" && ! -e "$REWIND_HOME/python/src/rewindpy" && -d "$PY_BACKUP/rewindpy" ]]; then
-      mv "$PY_BACKUP/rewindpy" "$REWIND_HOME/python/src/rewindpy" 2>/dev/null || true
-    fi
-    if [[ ! -e "$PY_BACKUP/rewindpy" ]]; then
-      rm -rf "$PY_BACKUP"
-    fi
+  if [[ -n "$PY_BACKUP" && ! -L "$PY_BACKUP" && -d "$PY_BACKUP" && "$PY_TXN_ACTIVE" != "true" ]]; then
+    rm -rf "$PY_BACKUP"
   fi
   if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
     rm -rf "$TMP_DIR"
@@ -510,29 +575,54 @@ PY_MARKER_TMP="$(mktemp "$PY_ROOT/.rewind-installed.tmp.XXXXXX")"
 } > "$PY_MARKER_TMP"
 chmod 0644 "$PY_MARKER_TMP"
 
-if [[ -e "$PY_PKG_DEST" ]]; then
-  PY_BACKUP="$(mktemp -d "$PY_SRC/.rewindpy.backup.XXXXXX")"
-  mv "$PY_PKG_DEST" "$PY_BACKUP/rewindpy"
+PY_BACKUP="$(mktemp -d "$PY_ROOT/.python.backup.XXXXXX")"
+chmod 0755 "$PY_BACKUP"
+
+if [[ -e "$PY_TOML_DEST" ]]; then
+  PY_HAD_TOML=true
+  cp -p "$PY_TOML_DEST" "$PY_BACKUP/pyproject.toml"
 fi
-if ! mv "$PY_STAGE/rewindpy" "$PY_PKG_DEST"; then
-  if [[ -n "$PY_BACKUP" && -d "$PY_BACKUP/rewindpy" && ! -e "$PY_PKG_DEST" ]]; then
-    mv "$PY_BACKUP/rewindpy" "$PY_PKG_DEST" || true
+if [[ -e "$PY_MARKER" ]]; then
+  PY_HAD_MARKER=true
+  cp -p "$PY_MARKER" "$PY_BACKUP/.rewind-installed"
+fi
+
+PY_TXN_ACTIVE=true
+if [[ -e "$PY_PKG_DEST" ]]; then
+  if ! mv "$PY_PKG_DEST" "$PY_BACKUP/rewindpy"; then
+    PY_TXN_ACTIVE=false
+    echo "Error: failed to back up $PY_PKG_DEST before replacement" >&2
+    exit 1
   fi
+  PY_HAD_PKG=true
+fi
+
+if ! mv "$PY_STAGE/rewindpy" "$PY_PKG_DEST"; then
+  rollback_python_transaction
   echo "Error: failed to replace $PY_PKG_DEST from staging directory" >&2
   exit 1
 fi
+if ! mv -f "$PY_TOML_TMP" "$PY_TOML_DEST"; then
+  rollback_python_transaction
+  echo "Error: failed to replace $PY_TOML_DEST from staging file" >&2
+  exit 1
+fi
+PY_TOML_TMP=""
+if ! mv -f "$PY_MARKER_TMP" "$PY_MARKER"; then
+  rollback_python_transaction
+  echo "Error: failed to replace $PY_MARKER from staging file" >&2
+  exit 1
+fi
+PY_MARKER_TMP=""
+
+PY_TXN_ACTIVE=false
 rmdir "$PY_STAGE" 2>/dev/null || rm -rf "$PY_STAGE"
 PY_STAGE=""
-if [[ -n "$PY_BACKUP" ]]; then
-  if [[ ! -L "$PY_BACKUP" && -d "$PY_BACKUP" && "$(canonical_path "$(dirname "$PY_BACKUP")")" == "$PY_SRC" ]]; then
-    rm -rf "$PY_BACKUP"
-  fi
-  PY_BACKUP=""
+if [[ -n "$PY_BACKUP" && ! -L "$PY_BACKUP" && -d "$PY_BACKUP" && "$(canonical_path "$(dirname "$PY_BACKUP")")" == "$PY_ROOT" ]]; then
+  rm -rf "$PY_BACKUP"
 fi
-mv -f "$PY_TOML_TMP" "$PY_TOML_DEST"
-PY_TOML_TMP=""
-mv -f "$PY_MARKER_TMP" "$PY_MARKER"
-PY_MARKER_TMP=""
+PY_BACKUP=""
+verify_rewind_home_layout
 echo "Installed Python runtime to $PY_PKG_DEST"
 
 verify_install_subpath "$REWIND_HOME" "env.sh" false

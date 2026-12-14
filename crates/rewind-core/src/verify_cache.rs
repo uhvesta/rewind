@@ -1340,13 +1340,54 @@ where
             out_b.exit_code,
             excerpt(&out_b.stdout, &out_b.stderr)
         ));
+        let (verdict, verdict_reason, remediations, summary) =
+            if cache_entries_stored == 0 && !from_cache_observed {
+                let reason = format!(
+                    "build in dirB failed (exit code {}), and dirA stored 0 build-cache entries with no FROM-CACHE hit observed: failure cannot be attributed to cache relocation",
+                    out_b.exit_code
+                );
+                (
+                    CacheRelocationVerdict::Inconclusive,
+                    Some(reason.clone()),
+                    vec![
+                        "Inspect `failureDetail` to resolve the dirB build failure and ensure the build cache is enabled with cacheable tasks before re-running `rewind build verify cache`."
+                            .to_string(),
+                    ],
+                    format!("Build-cache relocatability INCONCLUSIVE: {reason}."),
+                )
+            } else if from_cache_observed {
+                let reason = format!(
+                    "the build restored from the relocated cache failed in dirB (exit code {})",
+                    out_b.exit_code
+                );
+                (
+                    CacheRelocationVerdict::NotRelocatable,
+                    Some(reason),
+                    Vec::new(),
+                    format!(
+                        "Build-cache restore failed in dirB (exit code {}).",
+                        out_b.exit_code
+                    ),
+                )
+            } else {
+                let reason = format!(
+                    "dirA stored {cache_entries_stored} build-cache entr(ies) but dirB at a different path got no FROM-CACHE hit and failed (exit code {})",
+                    out_b.exit_code
+                );
+                (
+                    CacheRelocationVerdict::NotRelocatable,
+                    Some(reason),
+                    Vec::new(),
+                    format!(
+                        "Build-cache restore failed in dirB (exit code {}).",
+                        out_b.exit_code
+                    ),
+                )
+            };
         return Ok(VerifyCacheReport {
             relocatable: false,
-            verdict: CacheRelocationVerdict::NotRelocatable,
-            verdict_reason: Some(format!(
-                "the build restored from the relocated cache failed in dirB (exit code {})",
-                out_b.exit_code
-            )),
+            verdict,
+            verdict_reason,
             cache_entries_stored,
             compared_outputs: 0,
             identical_outputs: 0,
@@ -1360,12 +1401,9 @@ where
             runs,
             diffs: Vec::new(),
             categories: Vec::new(),
-            remediations: Vec::new(),
+            remediations,
             failure_detail,
-            summary: format!(
-                "Build-cache restore failed in dirB (exit code {}).",
-                out_b.exit_code
-            ),
+            summary,
         });
     }
 
@@ -3053,5 +3091,120 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
         assert_eq!(report.verdict, CacheRelocationVerdict::Relocatable);
         assert!(report.from_cache_observed);
         assert_eq!(report.runs[1].from_cache_tasks, vec![":make output".to_string()]);
+    }
+
+    #[test]
+    fn k_stat_12_failed_dir_b_without_cache_evidence_is_inconclusive() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["jar".to_string()],
+            output_paths: Vec::new(),
+            gradle_args: Vec::new(),
+            max_diff_entries: 16,
+        };
+
+        // 1. dirB fails with 0 entries stored by dirA and 0 FROM-CACHE hits -> Inconclusive with failure_detail.
+        let mut call = 0usize;
+        let report_no_evidence = verify_build_cache_with_runner(&cfg, |_| {
+            call += 1;
+            if call == 2 {
+                Ok(GradleInvocationOutput {
+                    exit_code: 1,
+                    stdout: "> Task :jar FAILED\n".to_string(),
+                    stderr: "FAILURE: transient failure in dirB\n".to_string(),
+                })
+            } else {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        })
+        .unwrap();
+        assert!(!report_no_evidence.relocatable);
+        assert_eq!(report_no_evidence.verdict, CacheRelocationVerdict::Inconclusive);
+        assert_eq!(report_no_evidence.cache_entries_stored, 0);
+        assert!(!report_no_evidence.from_cache_observed);
+        assert!(report_no_evidence
+            .failure_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("exit code 1") && d.contains("transient failure in dirB")));
+        assert!(report_no_evidence.summary.contains("INCONCLUSIVE"));
+        assert!(!report_no_evidence.remediations.is_empty());
+
+        // 2. dirA stored cache and dirB observed FROM-CACHE before failing -> NotRelocatable.
+        let mut call_hit = 0usize;
+        let report_hit_fail = verify_build_cache_with_runner(&cfg, |inv| {
+            call_hit += 1;
+            match call_hit {
+                1 => {
+                    let cache_dir = extract_init_cache_dir(&inv.args);
+                    fs::write(cache_dir.join("entry-jar"), b"cached")?;
+                    Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :compileJava\n> Task :jar\nBUILD SUCCESSFUL\n".to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                2 => Ok(GradleInvocationOutput {
+                    exit_code: 1,
+                    stdout: "> Task :compileJava FROM-CACHE\n> Task :jar FAILED\n".to_string(),
+                    stderr: "FAILURE: restored artifact broke downstream task\n".to_string(),
+                }),
+                _ => Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :compileJava\n> Task :jar\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                }),
+            }
+        })
+        .unwrap();
+        assert!(!report_hit_fail.relocatable);
+        assert_eq!(report_hit_fail.verdict, CacheRelocationVerdict::NotRelocatable);
+        assert_eq!(report_hit_fail.cache_entries_stored, 1);
+        assert!(report_hit_fail.from_cache_observed);
+        assert!(report_hit_fail
+            .failure_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("restored artifact broke downstream task")));
+
+        // 3. dirA stored cache and dirB missed cache before failing -> NotRelocatable.
+        let mut call_miss = 0usize;
+        let report_miss_fail = verify_build_cache_with_runner(&cfg, |inv| {
+            call_miss += 1;
+            match call_miss {
+                1 => {
+                    let cache_dir = extract_init_cache_dir(&inv.args);
+                    fs::write(cache_dir.join("entry-jar"), b"cached")?;
+                    Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :jar\nBUILD SUCCESSFUL\n".to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                2 => Ok(GradleInvocationOutput {
+                    exit_code: 1,
+                    stdout: "> Task :jar FAILED\n".to_string(),
+                    stderr: "FAILURE: path-sensitive task failed\n".to_string(),
+                }),
+                _ => Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :jar\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                }),
+            }
+        })
+        .unwrap();
+        assert!(!report_miss_fail.relocatable);
+        assert_eq!(report_miss_fail.verdict, CacheRelocationVerdict::NotRelocatable);
+        assert_eq!(report_miss_fail.cache_entries_stored, 1);
+        assert!(!report_miss_fail.from_cache_observed);
+        assert!(report_miss_fail
+            .verdict_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("no FROM-CACHE hit")));
     }
 }

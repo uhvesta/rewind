@@ -1215,6 +1215,29 @@ fn has_max_workers_arg(gradle_args: &[String]) -> bool {
         .any(|a| a == "--max-workers" || a.starts_with("--max-workers="))
 }
 
+fn has_nested_gradle_project_marker(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_symlink() && ft.is_dir() && is_real_gradle_project_dir(&entry.path()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true when a `build/` directory itself looks like a Gradle included build or contains
+/// source code (`settings.gradle[.kts]`, `build.gradle[.kts]`, `src/`, or direct subprojects).
+fn is_protected_build_dir(build_dir: &Path) -> bool {
+    is_real_gradle_project_dir(build_dir)
+        || build_dir.join("src").exists()
+        || has_nested_gradle_project_marker(build_dir)
+}
+
 fn clean_gradle_build_dirs_inner(dir: &Path, is_root: bool, removed: &mut usize) -> Result<()> {
     let can_clean_build_here = is_root
         || dir.file_name() == Some(OsStr::new("buildSrc"))
@@ -1240,15 +1263,16 @@ fn clean_gradle_build_dirs_inner(dir: &Path, is_root: bool, removed: &mut usize)
         }
         let name = entry.file_name();
         if name == OsStr::new("build") {
-            if can_clean_build_here {
-                let path = entry.path();
+            let path = entry.path();
+            if can_clean_build_here && !is_protected_build_dir(&path) {
                 fs::remove_dir_all(&path)
                     .with_context(|| format!("failed to clean build dir '{}'", path.display()))?;
                 *removed += 1;
                 continue;
             }
-            // Non-Gradle directories named `build` are left untouched; descend only if needed.
-            clean_gradle_build_dirs_inner(&entry.path(), false, removed)?;
+            // Included builds, source-bearing `build/` dirs, and non-Gradle `build/` dirs are
+            // never deleted wholesale; descend cleanly to clean only safe nested `**/build` dirs.
+            clean_gradle_build_dirs_inner(&path, false, removed)?;
             continue;
         }
         if matches!(
@@ -3461,6 +3485,54 @@ exit 0
             assert!(external_build.0.is_file());
             assert!(external_build.1.is_file());
         }
+    }
+
+    #[test]
+    fn clean_all_gradle_build_dirs_refuses_included_build_or_source_bearing_build_dir() {
+        use tempfile::tempdir;
+
+        // 1. Root project whose `build/` is an included Gradle build (`build/build.gradle.kts`,
+        //    `build/settings.gradle.kts`, `build/src/...`) must NOT have `build/` removed wholesale,
+        //    while its own nested `build/build/outputs` IS safe to clean.
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj-included");
+        fs::create_dir_all(proj.join("build/src/main/kotlin")).unwrap();
+        fs::write(
+            proj.join("settings.gradle.kts"),
+            "rootProject.name = \"demo\"\nincludeBuild(\"build\")\n",
+        )
+        .unwrap();
+        fs::write(proj.join("build/settings.gradle.kts"), "rootProject.name = \"inc\"").unwrap();
+        fs::write(proj.join("build/build.gradle.kts"), "// included build logic").unwrap();
+        fs::write(
+            proj.join("build/src/main/kotlin/Helper.kt"),
+            "object Helper {}",
+        )
+        .unwrap();
+        fs::create_dir_all(proj.join("build/build/outputs")).unwrap();
+        fs::write(proj.join("build/build/outputs/stale.jar"), "stale").unwrap();
+
+        let removed = clean_all_gradle_build_dirs(&proj).unwrap();
+        assert_eq!(removed, 1);
+        assert!(proj.join("build/build.gradle.kts").is_file());
+        assert!(proj.join("build/settings.gradle.kts").is_file());
+        assert!(proj.join("build/src/main/kotlin/Helper.kt").is_file());
+        assert!(!proj.join("build/build").exists());
+
+        // 2. Root project whose `build/` contains only `src/` (even without build.gradle) must NOT
+        //    be deleted wholesale.
+        let proj_src_only = dir.path().join("proj-src-in-build");
+        fs::create_dir_all(proj_src_only.join("build/src/main/java")).unwrap();
+        fs::write(proj_src_only.join("build.gradle.kts"), "// root").unwrap();
+        fs::write(
+            proj_src_only.join("build/src/main/java/Keep.java"),
+            "class Keep {}",
+        )
+        .unwrap();
+
+        let removed_src = clean_all_gradle_build_dirs(&proj_src_only).unwrap();
+        assert_eq!(removed_src, 0);
+        assert!(proj_src_only.join("build/src/main/java/Keep.java").is_file());
     }
 
     #[cfg(unix)]

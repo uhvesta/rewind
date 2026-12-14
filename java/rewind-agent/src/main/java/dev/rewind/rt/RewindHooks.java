@@ -555,12 +555,16 @@ public final class RewindHooks {
         if (field == null) {
             return;
         }
+        boolean isStatic = Modifier.isStatic(field.getModifiers());
+        if (isStatic) {
+            RewindStaticUndoLog.onBeforeReflectivePutStatic(field);
+        }
         String owner = field.getDeclaringClass().getName().replace('.', '/');
         String name = field.getName();
         String descriptor = RewindVarHandles.fieldDescriptor(field.getType());
         invalidateField(owner, name);
         onFieldAccess(
-                target != null ? target : owner,
+                isStatic ? owner : (target != null ? target : owner),
                 owner,
                 name,
                 descriptor,
@@ -3513,8 +3517,7 @@ public final class RewindHooks {
     private static final class CfWaitHub {
         final WeakReference<CompletableFuture<?>> cfRef;
         final Object lock = new Object();
-        final Set<CfWaiterRegistration> waiters =
-                Collections.newSetFromMap(new IdentityHashMap<CfWaiterRegistration, Boolean>());
+        final Set<CfWaiterRegistration> waiters = new LinkedHashSet<>();
         boolean completed = false;
         boolean listenerAttached = false;
 
@@ -3559,8 +3562,60 @@ public final class RewindHooks {
             }
             removeCfWaitHub(targetCf, this);
             if (snapshot != null) {
+                if (snapshot.length == 1) {
+                    snapshot[0].wake();
+                    return;
+                }
+                RewindScheduler firstSched = null;
+                List<Thread> firstThreads = null;
+                List<RewindScheduler> extraScheds = null;
+                List<List<Thread>> extraThreads = null;
                 for (int i = 0; i < snapshot.length; i++) {
-                    snapshot[i].wake();
+                    CfWaiterRegistration reg = snapshot[i];
+                    if (!reg.active) {
+                        continue;
+                    }
+                    RewindScheduler s = reg.sched;
+                    Thread w = reg.waiter;
+                    CompletableFuture<?> regCf = reg.cf;
+                    if (!reg.active || s == null || w == null || regCf == null) {
+                        continue;
+                    }
+                    if (firstSched == null) {
+                        firstSched = s;
+                        firstThreads = new ArrayList<>(snapshot.length);
+                        firstThreads.add(w);
+                    } else if (firstSched == s) {
+                        firstThreads.add(w);
+                    } else {
+                        if (extraScheds == null) {
+                            extraScheds = new ArrayList<>(2);
+                            extraThreads = new ArrayList<>(2);
+                        }
+                        int idx = -1;
+                        for (int k = 0; k < extraScheds.size(); k++) {
+                            if (extraScheds.get(k) == s) {
+                                idx = k;
+                                break;
+                            }
+                        }
+                        if (idx < 0) {
+                            extraScheds.add(s);
+                            List<Thread> list = new ArrayList<>(2);
+                            list.add(w);
+                            extraThreads.add(list);
+                        } else {
+                            extraThreads.get(idx).add(w);
+                        }
+                    }
+                }
+                if (firstSched != null && firstThreads != null) {
+                    firstSched.wakeCfWaiters(firstThreads, targetCf);
+                }
+                if (extraScheds != null) {
+                    for (int k = 0; k < extraScheds.size(); k++) {
+                        extraScheds.get(k).wakeCfWaiters(extraThreads.get(k), targetCf);
+                    }
                 }
             }
         }
@@ -3722,7 +3777,7 @@ public final class RewindHooks {
         if (!done && !cf.isDone()) {
             throw new TimeoutException();
         }
-        return completedGet(cf);
+        return completedGet(cf, timeout, unit);
     }
 
     public static <T> T cfJoin(CompletableFuture<T> cf) {
@@ -3862,7 +3917,7 @@ public final class RewindHooks {
         if (!done && !future.isDone()) {
             throw new TimeoutException();
         }
-        return completedGet(future);
+        return completedGet(future, timeout, unit);
     }
 
     public static void onThreadBodyEnter() {

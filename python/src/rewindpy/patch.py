@@ -468,10 +468,19 @@ class RewindThread:
     def join(self, timeout: float | None = None) -> None:
         if not self._rewind_started:
             raise RuntimeError("cannot join thread before it is started")
-        sched = get_active_scheduler()
-        if sched is not None and self._managed is not None:
-            sched.join_thread(self._managed, timeout=timeout, loc=_caller_loc(sched))
-        elif self._orig_thread is not None:
+        mt = self._managed
+        if mt is not None:
+            sched = get_active_scheduler()
+            if (
+                sched is not None
+                and not sched._should_bypass_sync()
+                and mt.session_gen == getattr(sched, "_session_gen", mt.session_gen)
+            ):
+                sched.join_thread(mt, timeout=timeout, loc=_caller_loc(sched))
+            elif mt.state != "finished" and mt.os_done_event is not None:
+                mt.os_done_event.wait(timeout=timeout)
+            return
+        if self._orig_thread is not None:
             self._orig_thread.join(timeout=timeout)
 
 
@@ -544,12 +553,16 @@ def _patched_orig_Thread_join(self: Any, timeout: float | None = None) -> None:
     mt = getattr(self, "_rewind_managed", None)
     if mt is not None:
         sched = get_active_scheduler()
-        if sched is not None and not sched._should_bypass_sync():
+        if (
+            sched is not None
+            and not sched._should_bypass_sync()
+            and mt.session_gen == getattr(sched, "_session_gen", mt.session_gen)
+        ):
             if self is _orig.orig_current_thread() or mt.os_thread_ident == _orig.orig_get_ident():
                 raise RuntimeError("cannot join current thread")
             sched.join_thread(mt, timeout=timeout, loc=_caller_loc(sched))
             return
-        if mt.os_done_event is not None:
+        if mt.state != "finished" and mt.os_done_event is not None:
             mt.os_done_event.wait(timeout=timeout)
         return
     _orig.orig_Thread_join(self, timeout=timeout)
@@ -3111,13 +3124,6 @@ def _patched_Future_init(self: Any) -> None:
     self._rewind_id = sched.next_thread_hash_id() if sched is not None else id(self)
 
 
-def _patched_Future_hash(self: Any) -> int:
-    rid = getattr(self, "_rewind_id", None)
-    if rid is not None:
-        return rid
-    return _orig.orig_Future_hash(self)
-
-
 def _patched_AcquireFutures_init(self: Any, futures: Any) -> None:
     self.futures = sorted(futures, key=lambda f: getattr(f, "_rewind_id", id(f)))
 
@@ -3448,13 +3454,14 @@ def _patched_socket_accept(self: Any) -> Any:
         return _orig.orig_socket_accept(self)
 
     deadline_ns: int | None = None
-    if orig_timeout is not None:
+    if orig_timeout is not None and math.isfinite(orig_timeout):
         deadline_ns = sched.virtual_time_ns + max(1, math.ceil(orig_timeout * 1_000_000_000))
 
     loc = _caller_loc(sched)
+    poll_timeout = min(0.001, orig_timeout) if orig_timeout is not None else 0.001
     try:
-        self.settimeout(0.001)
         while True:
+            self.settimeout(poll_timeout)
             try:
                 return _orig.orig_socket_accept(self)
             except (TimeoutError, socket.timeout):
@@ -3467,9 +3474,18 @@ def _patched_socket_accept(self: Any) -> Any:
                     else:
                         self.settimeout(None)
                     return _orig.orig_socket_accept(self)
-                if deadline_ns is not None and sched.virtual_time_ns >= deadline_ns:
-                    raise TimeoutError("timed out")
-                sched.selector_yield(loc=loc, step_ns=1_000_000)
+                if deadline_ns is not None:
+                    remaining_ns = deadline_ns - sched.virtual_time_ns
+                    if remaining_ns <= 0:
+                        raise TimeoutError("timed out")
+                    step_ns = min(1_000_000, remaining_ns)
+                else:
+                    step_ns = 1_000_000
+                try:
+                    self.settimeout(orig_timeout)
+                except OSError:
+                    pass
+                sched.selector_yield(loc=loc, step_ns=step_ns)
     finally:
         try:
             self.settimeout(orig_timeout)
@@ -3492,8 +3508,8 @@ def _cooperative_socket_recv(self: Any, recv_fn: Callable[[], Any]) -> Any:
     loc = _caller_loc(sched)
     poll_timeout = min(0.001, orig_timeout) if orig_timeout is not None else 0.001
     try:
-        self.settimeout(poll_timeout)
         while True:
+            self.settimeout(poll_timeout)
             try:
                 return recv_fn()
             except (TimeoutError, socket.timeout):
@@ -3513,6 +3529,10 @@ def _cooperative_socket_recv(self: Any, recv_fn: Callable[[], Any]) -> Any:
                     step_ns = min(1_000_000, remaining_ns)
                 else:
                     step_ns = 1_000_000
+                try:
+                    self.settimeout(orig_timeout)
+                except OSError:
+                    pass
                 sched.selector_yield(loc=loc, step_ns=step_ns)
     finally:
         try:
@@ -3687,8 +3707,11 @@ def _cooperative_socket_send_impl(
         loc = _caller_loc(sched)
         offset = 0
         try:
-            self.settimeout(0.0)
+            needs_poll_timeout = True
             while offset < total:
+                if needs_poll_timeout:
+                    self.settimeout(0.0)
+                    needs_poll_timeout = False
                 chunk = view[offset:] if send_all else data
                 try:
                     sent = int(_ORIG_SOCKET_SEND(self, chunk, flags))
@@ -3724,7 +3747,12 @@ def _cooperative_socket_send_impl(
                     offset += sent
                     continue
 
+                try:
+                    self.settimeout(orig_timeout)
+                except OSError:
+                    pass
                 _cooperative_socket_send_wait_step(self, sched, loc, deadline_ns)
+                needs_poll_timeout = True
             return offset
         finally:
             try:
@@ -7613,7 +7641,6 @@ def install_patches(
     concurrent.futures.Future.set_result = _patched_Future_set_result  # type: ignore[method-assign]
     concurrent.futures.Future.set_exception = _patched_Future_set_exception  # type: ignore[method-assign]
     concurrent.futures._base.Future.__init__ = _patched_Future_init  # type: ignore[method-assign]
-    concurrent.futures._base.Future.__hash__ = _patched_Future_hash  # type: ignore[method-assign]
     concurrent.futures._base.Future._invoke_callbacks = _patched_Future_invoke_callbacks  # type: ignore[method-assign]
     concurrent.futures._base._AcquireFutures.__init__ = _patched_AcquireFutures_init  # type: ignore[method-assign]
     if _orig.orig_cf_yield_finished_futures is not None:
@@ -7883,7 +7910,6 @@ def uninstall_patches() -> None:
     concurrent.futures.Future.set_result = _orig.orig_Future_set_result  # type: ignore[method-assign]
     concurrent.futures.Future.set_exception = _orig.orig_Future_set_exception  # type: ignore[method-assign]
     concurrent.futures._base.Future.__init__ = _orig.orig_Future_init  # type: ignore[method-assign]
-    concurrent.futures._base.Future.__hash__ = _orig.orig_Future_hash  # type: ignore[method-assign]
     concurrent.futures._base.Future._invoke_callbacks = _orig.orig_Future_invoke_callbacks  # type: ignore[method-assign]
     concurrent.futures._base._AcquireFutures.__init__ = _orig.orig_AcquireFutures_init  # type: ignore[method-assign]
     if _orig.orig_cf_yield_finished_futures is not None:

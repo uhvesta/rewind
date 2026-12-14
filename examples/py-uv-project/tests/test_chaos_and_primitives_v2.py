@@ -1160,7 +1160,7 @@ def test_uninstall_patches_restores_all_v2_hooks() -> None:
         assert concurrent.futures.wait is not _orig.orig_cf_wait
         assert concurrent.futures._base.wait is not _orig.orig_cf_base_wait
         assert concurrent.futures._base.Future.__init__ is not _orig.orig_Future_init
-        assert concurrent.futures._base.Future.__hash__ is not _orig.orig_Future_hash
+        assert concurrent.futures._base.Future.__hash__ is _orig.orig_Future_hash
         assert concurrent.futures._base.Future._invoke_callbacks is not _orig.orig_Future_invoke_callbacks
         assert concurrent.futures._base._AcquireFutures.__init__ is not _orig.orig_AcquireFutures_init
         if _orig.orig_cf_yield_finished_futures is not None:

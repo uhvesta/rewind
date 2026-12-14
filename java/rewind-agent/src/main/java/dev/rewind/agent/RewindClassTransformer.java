@@ -4573,7 +4573,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
             if (isClinit) {
                 if (tryRewriteFilesystem(opcode, owner, name, descriptor)
-                        || tryRewriteExternalIo(opcode, owner, name, descriptor, isInterface)) {
+                        || tryRewriteExternalIo(opcode, owner, name, descriptor, isInterface)
+                        || tryEmitVarHandleStaticUndoInClinit(opcode, owner, name, descriptor, isInterface)) {
                     return;
                 }
                 super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
@@ -6125,6 +6126,49 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return false;
         }
 
+        private static boolean isVarHandleReadMethod(String name) {
+            return "get".equals(name)
+                    || "getVolatile".equals(name)
+                    || "getAcquire".equals(name)
+                    || "getOpaque".equals(name)
+                    || "getPlain".equals(name);
+        }
+
+        private boolean tryEmitVarHandleStaticUndoInClinit(
+                int opcode,
+                String owner,
+                String name,
+                String descriptor,
+                boolean isInterface
+        ) {
+            if (opcode != Opcodes.INVOKEVIRTUAL
+                    || !VARHANDLE_OWNER.equals(owner)
+                    || !VARHANDLE_METHODS.contains(name)
+                    || isVarHandleReadMethod(name)) {
+                return false;
+            }
+            if (enclosing.computeMaxsMode) {
+                throw new RequiresComputeFramesException();
+            }
+            Type[] argTypes = Type.getArgumentTypes(descriptor);
+            int[] args = new int[argTypes.length];
+            for (int i = args.length - 1; i >= 0; i--) {
+                args[i] = newLocal(argTypes[i]);
+                storeLocal(args[i]);
+            }
+            int handle = newLocal(Type.getObjectType(owner));
+            storeLocal(handle);
+            loadLocal(handle);
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "onBeforeWrite",
+                    "(Ljava/lang/Object;)V", false);
+            loadLocal(handle);
+            for (int arg : args) {
+                loadLocal(arg);
+            }
+            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+            return true;
+        }
+
         private boolean tryRewriteVarHandle(
                 int opcode,
                 String owner,
@@ -6154,6 +6198,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 return false;
             }
             if (isInit && !methodEntered) {
+                if (!isVarHandleReadMethod(name)) {
+                    super.visitLdcInsn(name);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "onBeforePreSuperWrite",
+                            "(Ljava/lang/String;)V", false);
+                }
                 super.visitLdcInsn(owner);
                 super.visitLdcInsn(name);
                 pushFileLine();
@@ -6188,7 +6237,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     && (!exchange || retType.equals(argTypes[coordinates])
                             || (isReference(retType) && isReference(argTypes[coordinates])))
                     && (!read || isSupportedVarHandleStaleType(retType));
-            if (!instrument && !weak) {
+            if (!instrument && !weak && read) {
                 super.visitLdcInsn(owner);
                 super.visitLdcInsn(name);
                 pushFileLine();
@@ -6204,6 +6253,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
             int handle = newLocal(Type.getObjectType(owner));
             storeLocal(handle);
+            if (!read) {
+                loadLocal(handle);
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, VARHANDLES, "onBeforeWrite",
+                        "(Ljava/lang/Object;)V", false);
+            }
             Label normal = new Label();
             Label done = new Label();
             if (instrument) {

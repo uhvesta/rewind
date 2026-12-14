@@ -14,8 +14,9 @@ use rewind_core::bisect_tasks::PreservedFileGuard;
 use rewind_core::fault_spec::parse_fault_spec_args;
 use rewind_core::prove::{
     prove_auto, prove_build_causation, prove_env_causation, prove_perturbation_causation,
-    prove_schedule_causation, verify_proof, verify_proof_with_template, CausalProof,
-    ProofReplayConfig, ProofVerdict, ProveBuildConfig, ProveConfig,
+    prove_schedule_causation, validate_stored_record_against_proof, verify_proof,
+    verify_proof_with_template, CausalProof, ProofReplayConfig, ProofVerdict, ProveBuildConfig,
+    ProveConfig, StoredRecordRole,
 };
 use rewind_core::runner::{
     wall_timeout_ms_from_env, RunMode, RunRequest, WorkerAdapter, WorkerCommand,
@@ -26,7 +27,9 @@ use rewind_core::schema::{
     OutcomeBreakdown, RunRecord, RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
     DEFAULT_VIRTUAL_CPUS,
 };
-use rewind_core::store::{resolve_store_dir, resolve_store_for_run, RunStore};
+use rewind_core::store::{
+    candidate_store_dirs, env_store_dir, resolve_store_dir, resolve_store_for_run, RunStore,
+};
 use rewindjvm_cli::{JvmBackend, JvmCliExtra};
 use rewindpy_cli::{PythonBackend, PythonCliExtra};
 use serde_json::Value;
@@ -301,46 +304,76 @@ fn apply_proof_replay_config(rec: &mut RunRecord, proof: &CausalProof) {
             }
         }
     }
-    if rec
-        .perturbations
-        .target_kind
+
+    // Embedded replayConfig is authoritative over any stale or colliding store record.
+    rec.runtime = rc.runtime;
+    if let Some(target) = proof
+        .replay_target
         .as_deref()
-        .is_none_or(|s| s.trim().is_empty())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!rc.target.trim().is_empty()).then_some(rc.target.as_str()))
+        .or_else(|| proof.target.as_deref().filter(|s| !s.trim().is_empty()))
     {
-        let kind = (!rc.target_kind.trim().is_empty())
-            .then(|| rc.target_kind.clone())
-            .or_else(|| {
-                rc.perturbations
-                    .target_kind
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
-            });
-        if kind.is_some() {
-            rec.perturbations.target_kind = kind;
-        }
+        rec.target = target.to_string();
     }
-    if rec
-        .perturbations
-        .preempt_on
-        .as_deref()
-        .is_none_or(|s| s.trim().is_empty())
+    rec.strategy = rc.strategy;
+    rec.seed = proof.seed.unwrap_or(rc.seed);
+    rec.depth = rc.depth;
+    if rc.max_steps > 0 {
+        rec.max_steps = rc.max_steps;
+    }
+    if rc.timeout_virtual_ns > 0 {
+        rec.timeout_virtual_ns = rc.timeout_virtual_ns;
+    }
+    if !rc.granularity.trim().is_empty() {
+        rec.granularity = rc.granularity.clone();
+    }
+    if rc.virtual_cpus > 0 {
+        rec.virtual_cpus = rc.virtual_cpus;
+    }
+    if !rc.timezone.trim().is_empty() {
+        rec.timezone = rc.timezone.clone();
+    }
+    if !rc.locale.trim().is_empty() {
+        rec.locale = rc.locale.clone();
+    }
+    rec.detect_external_io = rc.detect_external_io;
+    rec.fail_on_external_io = rc.fail_on_external_io;
+    rec.fault_inject = rc.fault_inject.clone();
+    if rec.inputs_hash.trim().is_empty() && !rc.inputs_hash.trim().is_empty() {
+        rec.inputs_hash = rc.inputs_hash.clone();
+    }
+    if rec.runtime_version.trim().is_empty() && !rc.runtime_version.trim().is_empty() {
+        rec.runtime_version = rc.runtime_version.clone();
+    }
+    let prev_target_kind = rec.perturbations.target_kind.clone();
+    let prev_preempt_on = rec.perturbations.preempt_on.clone();
+    rec.perturbations = rc.perturbations.clone();
+    if let Some(kind) = (!rc.target_kind.trim().is_empty())
+        .then(|| rc.target_kind.clone())
+        .or_else(|| {
+            rc.perturbations
+                .target_kind
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+        })
+        .or(prev_target_kind)
     {
-        let po = (!rc.preempt_on.trim().is_empty())
-            .then(|| rc.preempt_on.clone())
-            .or_else(|| {
-                rc.perturbations
-                    .preempt_on
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
-            });
-        if po.is_some() {
-            rec.perturbations.preempt_on = po;
-        }
+        rec.perturbations.target_kind = Some(kind);
     }
-    if rec.perturbations.clock_epoch_ms.is_none() && rc.perturbations.clock_epoch_ms.is_some() {
-        rec.perturbations.clock_epoch_ms = rc.perturbations.clock_epoch_ms;
+    if let Some(po) = (!rc.preempt_on.trim().is_empty())
+        .then(|| rc.preempt_on.clone())
+        .or_else(|| {
+            rc.perturbations
+                .preempt_on
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+        })
+        .or(prev_preempt_on)
+    {
+        rec.perturbations.preempt_on = Some(po);
     }
     if let Some(h) = rc
         .pct_horizon
@@ -376,39 +409,92 @@ impl WorkerAdapter for UnreconstructibleVerifyAdapter {
 }
 
 fn overlay_proof_replay_config_on_request(req: &mut RunRequest, rc: &ProofReplayConfig) {
-    if req.perturbations.clock_epoch_ms.is_none() && rc.perturbations.clock_epoch_ms.is_some() {
-        req.perturbations.clock_epoch_ms = rc.perturbations.clock_epoch_ms;
+    // Embedded replayConfig is authoritative over any colliding/stale store record.
+    req.runtime = rc.runtime;
+    if !rc.target.trim().is_empty() {
+        req.target = rc.target.clone();
     }
-    if req.pct_horizon.is_none() {
-        req.pct_horizon = rc.pct_horizon.or(rc.perturbations.calibration.pct_horizon);
+    req.strategy = rc.strategy;
+    req.seed = rc.seed;
+    req.depth = rc.depth;
+    if rc.max_steps > 0 {
+        req.max_steps = rc.max_steps;
     }
-    if req.conflict_sites.is_empty() && !rc.conflict_sites.is_empty() {
+    if rc.timeout_virtual_ns > 0 {
+        req.timeout_virtual_ns = rc.timeout_virtual_ns;
+    }
+    if !rc.granularity.trim().is_empty() {
+        req.granularity = rc.granularity.clone();
+    }
+    if rc.virtual_cpus > 0 {
+        req.virtual_cpus = rc.virtual_cpus;
+    }
+    if !rc.timezone.trim().is_empty() {
+        req.timezone = rc.timezone.clone();
+    }
+    if !rc.locale.trim().is_empty() {
+        req.locale = rc.locale.clone();
+    }
+    req.detect_external_io = rc.detect_external_io;
+    req.fail_on_external_io = rc.fail_on_external_io;
+    req.fault_inject = rc.fault_inject.clone();
+    req.perturbations = rc.perturbations.clone();
+    let target_kind = (!rc.target_kind.trim().is_empty())
+        .then(|| rc.target_kind.clone())
+        .or_else(|| {
+            rc.perturbations
+                .target_kind
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+        });
+    if let Some(kind) = target_kind {
+        req.target_kind = kind;
+    }
+    let preempt_on = (!rc.preempt_on.trim().is_empty())
+        .then(|| rc.preempt_on.clone())
+        .or_else(|| {
+            rc.perturbations
+                .preempt_on
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+        });
+    if let Some(po) = preempt_on {
+        req.preempt_on = po;
+    }
+    if let Some(h) = rc.pct_horizon.or(rc.perturbations.calibration.pct_horizon) {
+        req.pct_horizon = Some(h);
+    }
+    if !rc.conflict_sites.is_empty() {
         req.conflict_sites = rc.conflict_sites.clone();
     }
-    if req.first_concurrent_step.is_none() {
-        req.first_concurrent_step = rc
-            .first_concurrent_step
-            .or(rc.perturbations.calibration.first_concurrent_step);
+    if let Some(s) = rc
+        .first_concurrent_step
+        .or(rc.perturbations.calibration.first_concurrent_step)
+    {
+        req.first_concurrent_step = Some(s);
     }
-    if req.last_concurrent_step.is_none() {
-        req.last_concurrent_step = rc
-            .last_concurrent_step
-            .or(rc.perturbations.calibration.last_concurrent_step);
+    if let Some(s) = rc
+        .last_concurrent_step
+        .or(rc.perturbations.calibration.last_concurrent_step)
+    {
+        req.last_concurrent_step = Some(s);
     }
     if rc.port_isolation {
         req.port_isolation = true;
     }
-    if req.port_range_base.is_none() {
+    if rc.port_range_base.is_some() {
         req.port_range_base = rc.port_range_base;
     }
-    if req.port_range_size.is_none() {
+    if rc.port_range_size.is_some() {
         req.port_range_size = rc.port_range_size;
     }
     if rc.netns || strip_netns_command_wrapper(&rc.command).1 {
         req.netns = true;
         req.no_warm_pool = true;
     }
-    if rc.no_warm_pool {
+    if rc.no_warm_pool || rc.empty_home || rc.empty_path {
         req.no_warm_pool = true;
     }
     if let Some(wt) = rc.wall_timeout_ms {
@@ -421,6 +507,51 @@ fn overlay_proof_replay_config_on_request(req: &mut RunRequest, rc: &ProofReplay
             req.unmanaged_block_ms = ub;
         }
     }
+    if req.inputs_hash.trim().is_empty() && !rc.inputs_hash.trim().is_empty() {
+        req.inputs_hash = rc.inputs_hash.clone();
+    }
+    if req.runtime_version.trim().is_empty() && !rc.runtime_version.trim().is_empty() {
+        req.runtime_version = rc.runtime_version.clone();
+    }
+}
+
+fn resolve_validated_store_for_proof(
+    proof: &CausalProof,
+    store_override: Option<&Path>,
+) -> Option<(RunStore, RunRecord, PathBuf)> {
+    let dirs = if store_override.is_some() || env_store_dir().is_some() {
+        vec![resolve_store_dir(store_override)]
+    } else {
+        candidate_store_dirs(None)
+    };
+    let candidates = [
+        (proof.original_run_id.as_deref(), StoredRecordRole::Original),
+        (
+            proof.fail_twin.as_ref().map(|t| t.run_id.as_str()),
+            StoredRecordRole::FailTwin,
+        ),
+        (
+            proof.pass_twin.as_ref().map(|t| t.run_id.as_str()),
+            StoredRecordRole::PassTwin,
+        ),
+    ];
+    for (id_opt, role) in candidates {
+        let Some(id) = id_opt else {
+            continue;
+        };
+        for dir in &dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            let store = RunStore::new(dir.clone());
+            if let Ok((rec, run_dir)) = store.read_run_record(id) {
+                if validate_stored_record_against_proof(proof, &rec, role).is_ok() {
+                    return Some((store, rec, run_dir));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn build_prove_template_req_with_dir(
@@ -987,26 +1118,18 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
                 let (store, rec, run_dir, _) =
                     resolve_store_for_run(explicit_id, args.store.as_deref(), None)?;
                 Some((store, rec, Some(run_dir)))
+            } else if let Some((store, rec, run_dir)) =
+                resolve_validated_store_for_proof(&input_proof, args.store.as_deref())
+            {
+                Some((store, rec, Some(run_dir)))
             } else {
-                let candidate_match = [
-                    input_proof.original_run_id.as_deref(),
-                    input_proof.fail_twin.as_ref().map(|t| t.run_id.as_str()),
-                    input_proof.pass_twin.as_ref().map(|t| t.run_id.as_str()),
-                ]
-                .into_iter()
-                .flatten()
-                .find_map(|id| resolve_store_for_run(id, args.store.as_deref(), None).ok());
-                if let Some((store, rec, run_dir, _)) = candidate_match {
-                    Some((store, rec, Some(run_dir)))
-                } else {
-                    input_proof.synthesize_run_record().map(|synth_rec| {
-                        (
-                            RunStore::new(resolve_store_dir(args.store.as_deref())),
-                            synth_rec,
-                            None,
-                        )
-                    })
-                }
+                input_proof.synthesize_run_record().map(|synth_rec| {
+                    (
+                        RunStore::new(resolve_store_dir(args.store.as_deref())),
+                        synth_rec,
+                        None,
+                    )
+                })
             };
 
             if let Some((store, mut rec, run_dir_opt)) = resolved {
@@ -1026,6 +1149,9 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
                     (template_req.as_mut(), input_proof.replay_config.as_ref())
                 {
                     overlay_proof_replay_config_on_request(req, rc);
+                    if let Some(seed) = input_proof.seed {
+                        req.seed = seed;
+                    }
                 }
                 let res = verify_proof_with_template(
                     Some(&store),
@@ -2472,6 +2598,8 @@ fi
             wall_timeout_ms: None,
             unmanaged_block_ms: None,
             no_warm_pool: false,
+            empty_home: false,
+            empty_path: false,
             sufficiency_pass_twin: None,
             sufficiency_fail_twin: None,
         };
@@ -2911,6 +3039,8 @@ exit 0
             wall_timeout_ms: Some(45_000),
             unmanaged_block_ms: Some(3_500),
             no_warm_pool: true,
+            empty_home: false,
+            empty_path: false,
             sufficiency_pass_twin: None,
             sufficiency_fail_twin: None,
         });
@@ -3026,5 +3156,286 @@ exit 0
         let verified = CausalProof::read_proof_file(&out_path).unwrap();
         assert_eq!(verified.verdict, ProofVerdict::Inconclusive);
         assert_eq!(verified.cause_kind, "verification_policy_unreconstructible");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn k_rust_01_handle_prove_verify_ignores_colliding_store_record_with_wrong_target() {
+        use clap::Parser;
+        use rewind_core::events::serialize_events;
+        use rewind_core::prove::{
+            BranchPoint, BranchPointsFile, BRANCH_POINTS_SCHEMA_VERSION,
+        };
+        use rewind_core::schedule::{DecisionKind, Schedule, ScheduleStep};
+        use rewind_core::schema::{CanonicalEvent, EventKind, FailureInfo};
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: ProveArgs,
+        }
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let store_dir = proj.join("runs");
+        let store = RunStore::new(store_dir.clone());
+        let mock_py = proj.join("mock_python.sh");
+        let script = r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then
+  echo "Python 3.12.0"
+  exit 0
+fi
+if [ "${1:-}" = "-c" ]; then
+  echo "3.12.0"
+  echo "1"
+  exit 0
+fi
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+target=$(sed -n 's/.*"target": *"\([^"]*\)".*/\1/p' "$cfg")
+mode=$(sed -n 's/.*"mode": *"\([^"]*\)".*/\1/p' "$cfg")
+forced_step=$(sed -n 's/.*"forcedStep": *\([0-9]*\).*/\1/p' "$cfg")
+forced_tid=$(sed -n 's/.*"forcedTid": *\([0-9]*\).*/\1/p' "$cfg")
+parent_events=$(sed -n 's/.*"parentEventsPath": *"\([^"]*\)".*/\1/p' "$cfg")
+parent_sched=$(sed -n 's/.*"parentSchedulePath": *"\([^"]*\)".*/\1/p' "$cfg")
+write_bp() {
+  echo "{\"schemaVersion\":\"rewind-branch-points/v1\",\"totalBranchPoints\":1,\"truncated\":false,\"branchPoints\":[{\"step\":3,\"chosenTid\":$1,\"alternatives\":[$2],\"loc\":\"race.py:8\",\"op\":\"prep\"}]}" > "$run_dir/branch_points.json"
+}
+if [ "$target" != "${EXPECTED_TARGET:-}" ]; then
+  write_bp 1 0
+  echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000" > "$run_dir/schedule.bin"
+  echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":100}' > "$run_dir/.worker_result.json"
+  exit 0
+fi
+if [ "$mode" = "replay" ] && [ -n "$parent_events" ] && [ -f "$parent_events" ]; then
+  cp "$parent_events" "$run_dir/events.jsonl"
+  [ -n "$parent_sched" ] && [ -f "$parent_sched" ] && cp "$parent_sched" "$run_dir/schedule.bin"
+  if grep -q '"tid":"T1".*"step":3\|"step":3.*"tid":"T1"' "$run_dir/events.jsonl"; then
+    write_bp 1 0
+    echo '{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":4000}' > "$run_dir/.worker_result.json"
+    exit 0
+  fi
+  write_bp 0 1
+  echo '{"status":"fail","exitCode":1,"steps":4,"virtualTimeNs":4000,"failure":{"kind":"assertion","message":"race","step":4,"thread":"T1"}}' > "$run_dir/.worker_result.json"
+  exit 1
+fi
+if [ "$forced_step" = "3" ] && [ "$forced_tid" = "1" ]; then
+  write_bp 1 0
+  cat > "$run_dir/events.jsonl" <<'EOF'
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":1000,"tid":"T0","kind":"THREAD_CREATE","op":"thread.start","loc":"race.py:5","res":"T1","detail":""}
+{"step":2,"t":2000,"tid":"T0","kind":"STEP","op":"prep","loc":"race.py:8","res":"","detail":""}
+{"step":3,"t":3000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:21","res":"shared_x","detail":""}
+{"step":4,"t":4000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:12","res":"shared_x","detail":""}
+EOF
+  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000" > "$run_dir/schedule.bin"
+  echo '{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":4000}' > "$run_dir/.worker_result.json"
+  exit 0
+fi
+write_bp 0 1
+cat > "$run_dir/events.jsonl" <<'EOF'
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":1000,"tid":"T0","kind":"THREAD_CREATE","op":"thread.start","loc":"race.py:5","res":"T1","detail":""}
+{"step":2,"t":2000,"tid":"T0","kind":"STEP","op":"prep","loc":"race.py:8","res":"","detail":""}
+{"step":3,"t":3000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:12","res":"shared_x","detail":""}
+{"step":4,"t":4000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:21","res":"shared_x","detail":""}
+EOF
+printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000" > "$run_dir/schedule.bin"
+echo '{"status":"fail","exitCode":1,"steps":4,"virtualTimeNs":4000,"failure":{"kind":"assertion","message":"race","step":4,"thread":"T1"}}' > "$run_dir/.worker_result.json"
+exit 1
+"#;
+        let test_file = proj.join("race.py");
+        std::fs::write(&test_file, "def test_counter(): pass\n").unwrap();
+        let target = format!("{}::test_counter", test_file.display());
+        let wrapped_script = script.replacen(
+            "EXPECTED_TARGET:-",
+            &format!("EXPECTED_TARGET:-{target}"),
+            1,
+        );
+        std::fs::write(&mock_py, wrapped_script).unwrap();
+        let mut perms = std::fs::metadata(&mock_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_py, perms).unwrap();
+
+        let ev = |step: u64, tid: &str, kind: EventKind, op: &str, loc: &str, res: &str| CanonicalEvent {
+            step,
+            t: step * 1000,
+            tid: tid.to_string(),
+            kind,
+            op: op.to_string(),
+            loc: loc.to_string(),
+            res: res.to_string(),
+            detail: String::new(),
+        };
+        let events = vec![
+            ev(0, "T0", EventKind::RunStart, "start", "", ""),
+            ev(1, "T0", EventKind::ThreadCreate, "thread.start", "race.py:5", "T1"),
+            ev(2, "T0", EventKind::Step, "prep", "race.py:8", ""),
+            ev(3, "T0", EventKind::MemRead, "read", "race.py:12", "shared_x"),
+            ev(4, "T1", EventKind::MemWrite, "write", "race.py:21", "shared_x"),
+        ];
+        let sched = Schedule::new(
+            7,
+            vec![
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 1, kind: DecisionKind::Run, clock_advance_ns: None },
+            ],
+        );
+        let (_id, fail_dir) = store.allocate_run_dir("orig_k01").unwrap();
+        let ev_bytes = serialize_events(&events).unwrap();
+        std::fs::write(fail_dir.join("events.jsonl"), &ev_bytes).unwrap();
+        sched.write_to_file(&fail_dir.join("schedule.bin")).unwrap();
+        let rec = RunRecord {
+            format_version: 1,
+            run_id: "orig_k01".to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.12.0".to_string(),
+            target: target.clone(),
+            command: vec![mock_py.to_string_lossy().into_owned()],
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 7,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps: 4,
+            virtual_time_ns: 4000,
+            event_count: events.len() as u64,
+            event_hash: rewind_core::events::compute_event_hash(&ev_bytes),
+            failure: Some(FailureInfo {
+                kind: "assertion".to_string(),
+                message: "race".to_string(),
+                step: Some(4),
+                thread: Some("T1".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            started_at_utc: "2026-12-11T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        };
+        store.write_run_record(&fail_dir, &rec).unwrap();
+        let bp_file = BranchPointsFile {
+            total_branch_points: None,
+            truncated: None,
+            schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
+            points: vec![BranchPoint {
+                step: 3,
+                chosen_tid: 0,
+                alternatives: vec![1],
+                loc: "race.py:12".into(),
+                op: "read".into(),
+            }],
+        };
+        std::fs::write(
+            fail_dir.join("branch_points.json"),
+            serde_json::to_string_pretty(&bp_file).unwrap(),
+        )
+        .unwrap();
+
+        let proof_path = proj.join("proof.json");
+        let prove_args = Wrap::try_parse_from([
+            "prove",
+            "orig_k01",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--python",
+            mock_py.to_str().unwrap(),
+            "--out",
+            proof_path.to_str().unwrap(),
+            "--no-warm-pool",
+        ])
+        .unwrap()
+        .args;
+        assert_eq!(handle_prove(&prove_args).unwrap(), 0);
+        let proof = CausalProof::read_proof_file(&proof_path).unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::ProvenCausal);
+
+        // Build a DIFFERENT colliding store where EVERY proof ID exists as a PASSING check for an
+        // unrelated target (`other.py::test_always_pass`).
+        let other_file = proj.join("other.py");
+        std::fs::write(&other_file, "def test_always_pass(): pass\n").unwrap();
+        let other_target = format!("{}::test_always_pass", other_file.display());
+        let poison_store_dir = proj.join("poison_runs");
+        let poison_store = RunStore::new(poison_store_dir.clone());
+        let pass_ev = vec![ev(0, "T0", EventKind::RunStart, "start", "", "")];
+        let pass_ev_bytes = serialize_events(&pass_ev).unwrap();
+        let pass_sched = Schedule::new(0, Vec::new());
+        for id in [
+            Some("orig_k01"),
+            proof.pass_twin.as_ref().map(|t| t.run_id.as_str()),
+            proof.fail_twin.as_ref().map(|t| t.run_id.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let (_id, dir_p) = poison_store.allocate_run_dir(id).unwrap();
+            std::fs::write(dir_p.join("events.jsonl"), &pass_ev_bytes).unwrap();
+            pass_sched.write_to_file(&dir_p.join("schedule.bin")).unwrap();
+            let mut colliding = rec.clone();
+            colliding.run_id = id.to_string();
+            colliding.target = other_target.clone();
+            colliding.status = RunStatus::Pass;
+            colliding.exit_code = 0;
+            colliding.steps = 1;
+            colliding.failure = None;
+            poison_store.write_run_record(&dir_p, &colliding).unwrap();
+        }
+
+        let verified_path = proj.join("verified_colliding.json");
+        let verify_args = Wrap::try_parse_from([
+            "prove",
+            "--verify",
+            proof_path.to_str().unwrap(),
+            "--store",
+            poison_store_dir.to_str().unwrap(),
+            "--python",
+            mock_py.to_str().unwrap(),
+            "--out",
+            verified_path.to_str().unwrap(),
+        ])
+        .unwrap()
+        .args;
+        let rc = handle_prove(&verify_args).unwrap();
+        assert_eq!(rc, 1, "unchanged buggy target must NOT return exit 0 FIXED");
+        let verified = CausalProof::read_proof_file(&verified_path).unwrap();
+        assert_eq!(
+            verified.verdict,
+            ProofVerdict::ProvenCausal,
+            "colliding run in poison_runs must be rejected in favor of proof replayConfig: {verified:?}"
+        );
     }
 }

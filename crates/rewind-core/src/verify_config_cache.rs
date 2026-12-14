@@ -274,6 +274,14 @@ pub fn parse_config_cache_stdout(
     stdout: &str,
     stderr: &str,
 ) -> (ConfigCacheRunSummary, Vec<ConfigCacheFinding>) {
+    parse_config_cache_stdout_with_options(stdout, stderr, true)
+}
+
+fn parse_config_cache_stdout_with_options(
+    stdout: &str,
+    stderr: &str,
+    include_cache_miss_findings: bool,
+) -> (ConfigCacheRunSummary, Vec<ConfigCacheFinding>) {
     let mut summary = ConfigCacheRunSummary::default();
     let mut findings = Vec::new();
     let mut in_problems_section = false;
@@ -313,17 +321,19 @@ pub fn parse_config_cache_stdout(
 
         if let Some(reason) = extract_cache_miss_reason(line) {
             summary.cache_miss_reason = Some(reason.clone());
-            let (kind, input_name) = classify_cache_miss_reason(&reason);
-            let remediation = remediation_for_finding(kind, None, input_name.as_deref());
-            findings.push(ConfigCacheFinding {
-                kind,
-                location: None,
-                input_name,
-                message: line.to_string(),
-                remediation,
-                source: "stdout".to_string(),
-                culprit_frame: None,
-            });
+            if include_cache_miss_findings {
+                let (kind, input_name) = classify_cache_miss_reason(&reason);
+                let remediation = remediation_for_finding(kind, None, input_name.as_deref());
+                findings.push(ConfigCacheFinding {
+                    kind,
+                    location: None,
+                    input_name,
+                    message: line.to_string(),
+                    remediation,
+                    source: "stdout".to_string(),
+                    culprit_frame: None,
+                });
+            }
             continue;
         }
 
@@ -605,7 +615,7 @@ where
         args: cold_args.clone(),
     })?;
     let (mut cold_run, cold_findings) =
-        parse_config_cache_stdout(&cold_out.stdout, &cold_out.stderr);
+        parse_config_cache_stdout_with_options(&cold_out.stdout, &cold_out.stderr, false);
     cold_run.label = "cold".to_string();
     cold_run.args = cold_args;
     cold_run.exit_code = cold_out.exit_code;
@@ -616,7 +626,7 @@ where
             args: args.clone(),
         })?;
         let (mut parsed_warm, parsed_findings) =
-            parse_config_cache_stdout(&warm_out.stdout, &warm_out.stderr);
+            parse_config_cache_stdout_with_options(&warm_out.stdout, &warm_out.stderr, true);
         parsed_warm.label = label.to_string();
         parsed_warm.args = args.clone();
         parsed_warm.exit_code = warm_out.exit_code;
@@ -837,6 +847,11 @@ where
     if rerun_changed_cache_key {
         summary = format!(
             "{summary} Note: --rerun-tasks changed the configuration cache key, so reuse was proven with an extra store/reuse pair without it."
+        );
+    }
+    if let Some(ref miss) = cold_run.cache_miss_reason {
+        summary = format!(
+            "{summary} Note: cold run invalidated a prior configuration cache entry ({miss})."
         );
     }
 
@@ -2682,5 +2697,100 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.message.contains("1 configuration cache problem(s)")));
+    }
+
+    #[test]
+    fn k_stat_07_cold_run_invalidation_is_informational_when_warm_run_reuses_cache() {
+        let dir = make_project_dir();
+        let cfg = VerifyConfigCacheConfig {
+            project_dir: dir.path().to_path_buf(),
+            clear_cache_before_cold_run: false,
+            ..Default::default()
+        };
+
+        // 1. Legitimate cold-run invalidation (e.g. build.gradle edited before --no-clear-cache run)
+        //    with clean store + warm reuse must PASS while retaining cold-run miss info.
+        let report = two_run_report(
+            &cfg,
+            "Calculating task graph as configuration cache cannot be reused because file 'build.gradle' has changed.\n\
+             > Task :compileJava\n\
+             1 actionable task: 1 executed\n\
+             Configuration cache entry stored.",
+            "Reusing configuration cache.\n\
+             > Task :compileJava UP-TO-DATE\n\
+             Configuration cache entry reused.",
+        );
+        assert!(report.passed, "expected pass when warm run reuses newly stored cache: {report:?}");
+        assert_eq!(report.proof_mode, ConfigCacheProofMode::StoreThenReuse);
+        assert_eq!(
+            report.cold_run.cache_miss_reason.as_deref(),
+            Some("file 'build.gradle' has changed")
+        );
+        assert_eq!(report.warm_run.cache_miss_reason, None);
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        assert!(report.undeclared_inputs.is_empty());
+        assert!(report.remediations.is_empty());
+        assert!(report.summary.contains("PASSED"), "{}", report.summary);
+        assert!(
+            report.summary.contains("file 'build.gradle' has changed"),
+            "{}",
+            report.summary
+        );
+
+        // 2. Cold-run invalidation alongside an actual cold-run CC problem still fails on the problem.
+        let mut call = 0usize;
+        let cold_problem_report = verify_config_cache_with(&cfg, |_| {
+            call += 1;
+            Ok(GradleInvocationOutput {
+                exit_code: 1,
+                stdout: "Calculating task graph as configuration cache cannot be reused because file 'build.gradle' has changed.\n\
+                         1 problem was found storing the configuration cache.\n\
+                         - Task `:app:badTask` of type `BadTask`: invocation of 'Task.project' at execution time is unsupported.\n\
+                         Configuration cache entry discarded with 1 problem."
+                    .to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(call, 1);
+        assert!(!cold_problem_report.passed);
+        assert_eq!(
+            cold_problem_report.cold_run.cache_miss_reason.as_deref(),
+            Some("file 'build.gradle' has changed")
+        );
+        assert_eq!(cold_problem_report.findings.len(), 1);
+        assert_eq!(
+            cold_problem_report.findings[0].kind,
+            ConfigCacheFindingKind::TaskProjectAccess
+        );
+
+        // 3. Invalidation between cold and warm runs still fails and attributes the warm-run miss.
+        let warm_miss_report = two_run_report(
+            &cfg,
+            "Calculating task graph as configuration cache cannot be reused because file 'build.gradle' has changed.\n\
+             > Task :build\n\
+             1 actionable task: 1 executed\n\
+             Configuration cache entry stored.",
+            "Calculating task graph as configuration cache cannot be reused because environment variable 'BUILD_STAMP' has changed.\n\
+             Configuration cache entry stored.",
+        );
+        assert!(!warm_miss_report.passed);
+        assert_eq!(
+            warm_miss_report.cold_run.cache_miss_reason.as_deref(),
+            Some("file 'build.gradle' has changed")
+        );
+        assert_eq!(
+            warm_miss_report.warm_run.cache_miss_reason.as_deref(),
+            Some("environment variable 'BUILD_STAMP' has changed")
+        );
+        assert_eq!(warm_miss_report.findings.len(), 1);
+        assert_eq!(
+            warm_miss_report.findings[0].kind,
+            ConfigCacheFindingKind::UndeclaredEnvVar
+        );
+        assert_eq!(
+            warm_miss_report.undeclared_inputs,
+            vec!["BUILD_STAMP".to_string()]
+        );
     }
 }

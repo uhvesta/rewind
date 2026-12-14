@@ -307,12 +307,12 @@ impl ProbeOutcome {
         let mut failed_tests = BTreeSet::new();
         for r in &self.test_results {
             if r.failed {
-                failed_tests.insert(r.test_id.as_str());
+                failed_tests.insert(r.test_id.clone());
             } else {
                 passed_tests.insert(r.test_id.clone());
             }
         }
-        for failed in failed_tests {
+        for failed in &failed_tests {
             passed_tests.remove(failed);
         }
         RunEvidence {
@@ -322,6 +322,7 @@ impl ProbeOutcome {
             module,
             inputs_hash: None,
             passed_tests,
+            failed_tests,
         }
     }
 }
@@ -1192,16 +1193,79 @@ impl Hunt<'_> {
             );
             return false;
         }
+        let targets_only_method =
+            |spec: &ProbeSpec| !spec.targets.is_empty() && spec.targets.iter().all(|t| t == test_id);
+        let method_failed = |o: &ProbeOutcome| o.failed_tests().iter().any(|t| t == test_id);
+        let method_only_passed = |o: &ProbeOutcome| {
+            o.test_results.iter().any(|r| r.test_id == test_id && !r.failed) && !method_failed(o)
+        };
+        if test_id.contains('#') {
+            if method_only_passed(fail_out) {
+                self.mark_unconfirmed(
+                    test_id,
+                    arm,
+                    fail_spec,
+                    fail_out,
+                    None,
+                    format!("failing run ({}) recorded {test_id} passing", fail_spec.variant),
+                    category,
+                    None,
+                );
+                return false;
+            }
+            if (!targets_only_method(fail_spec) || !fail_out.test_results.is_empty())
+                && !method_failed(fail_out)
+            {
+                self.mark_unconfirmed(
+                    test_id,
+                    arm,
+                    fail_spec,
+                    fail_out,
+                    None,
+                    format!(
+                        "failing run ({}) did not record {test_id} failing",
+                        fail_spec.variant
+                    ),
+                    category,
+                    None,
+                );
+                return false;
+            }
+        }
         let replay = self.verify_one(fail_spec);
         let timeout_mismatch = replay.failure_kind.as_deref() == Some("timeout")
             && fail_out.failure_kind.as_deref() != Some("timeout");
+        if test_id.contains('#')
+            && !targets_only_method(fail_spec)
+            && replay.is_failure()
+            && !replay.is_step_cost_budget_timeout(fail_spec)
+            && !timeout_mismatch
+            && replay.event_hash == fail_out.event_hash
+            && replay.test_results.is_empty()
+        {
+            self.mark_unconfirmed(
+                test_id,
+                arm,
+                fail_spec,
+                fail_out,
+                Some(&replay),
+                format!(
+                    "class-level replay ({}) did not record per-method failure for {test_id}",
+                    fail_spec.variant
+                ),
+                category,
+                None,
+            );
+            return false;
+        }
         let test_failed_again = |o: &ProbeOutcome| {
             o.is_failure()
                 && !o.is_step_cost_budget_timeout(fail_spec)
                 && !timeout_mismatch
-                && (o.test_results.is_empty()
-                    || !test_id.contains('#')
-                    || o.failed_tests().iter().any(|t| t == test_id))
+                && (!test_id.contains('#')
+                    || (!method_only_passed(o)
+                        && ((targets_only_method(fail_spec) && o.test_results.is_empty())
+                            || method_failed(o))))
         };
         if !test_failed_again(&replay) || replay.event_hash != fail_out.event_hash {
             let (why, disposition) =
@@ -1235,15 +1299,25 @@ impl Hunt<'_> {
             return false;
         }
         if test_id.contains('#') {
-            let pass_targets_method = pass_spec.targets.iter().any(|t| t == test_id);
-            let method_passed = pass_out
-                .test_results
-                .iter()
-                .any(|r| r.test_id == test_id && !r.failed)
-                && !pass_out
-                    .test_results
-                    .iter()
-                    .any(|r| r.test_id == test_id && r.failed);
+            let pass_targets_method = targets_only_method(pass_spec);
+            let method_contradicted = method_failed(pass_out);
+            let method_passed = method_only_passed(pass_out);
+            if method_contradicted {
+                self.mark_unconfirmed(
+                    test_id,
+                    arm,
+                    fail_spec,
+                    fail_out,
+                    Some(pass_out),
+                    format!(
+                        "no passing counterfactual: run ({}) recorded {test_id} failing",
+                        pass_spec.variant
+                    ),
+                    category,
+                    None,
+                );
+                return false;
+            }
             if !pass_targets_method && !method_passed {
                 self.mark_unconfirmed(
                     test_id,
@@ -3969,5 +4043,154 @@ mod tests {
             r_order.unconfirmed
         );
         assert_eq!(verdict_of(&r_order), HuntVerdict::Inconclusive);
+    }
+
+    #[test]
+    fn k_stat_06_preserves_failed_tests_and_rejects_unattributed_or_sibling_class_failures() {
+        // 1. ProbeOutcome::evidence preserves `failed_tests` while keeping `passed_tests` disjoint.
+        let outcome = ProbeOutcome {
+            run_id: "r1".to_string(),
+            outcome: OutcomeClass::TargetFailure,
+            event_hash: "sha256:r1".to_string(),
+            target: "p.Suite".to_string(),
+            failure_kind: Some("assertion".to_string()),
+            failure_message: Some("AssertionError".to_string()),
+            failure_location: None,
+            location_is_framework: true,
+            test_results: vec![
+                TestResult {
+                    test_id: "p.Suite#healthy".to_string(),
+                    failed: false,
+                },
+                TestResult {
+                    test_id: "p.Suite#broken".to_string(),
+                    failed: true,
+                },
+            ],
+            cost_ms: 10.0,
+        };
+        let ev = outcome.evidence(Some("mod-a".to_string()));
+        assert_eq!(ev.failed_tests, BTreeSet::from(["p.Suite#broken".to_string()]));
+        assert_eq!(ev.passed_tests, BTreeSet::from(["p.Suite#healthy".to_string()]));
+
+        // 2. If `p.Suite` fails in class-level fallback for `p.Suite#healthy` while `p.Suite#broken`
+        //    actually failed, OR if replay returns empty test_results on class-level fail_spec,
+        //    hunt must reject and never quarantine `p.Suite#healthy`.
+        struct ClassFailExec {
+            run_seq: usize,
+            empty_replay_results: bool,
+        }
+        impl ProbeExecutor for ClassFailExec {
+            fn run_batch(&mut self, specs: &[ProbeSpec]) -> Vec<ProbeOutcome> {
+                specs
+                    .iter()
+                    .map(|spec| {
+                        self.run_seq += 1;
+                        let run_id = format!("run{:04}", self.run_seq);
+                        if spec.perturbations.collection_shuffle && spec.targets == vec!["p.Suite"] {
+                            // First call is probe fail; second call is replay.
+                            let test_results = if self.empty_replay_results && self.run_seq > 2 {
+                                Vec::new()
+                            } else {
+                                vec![
+                                    TestResult {
+                                        test_id: "p.Suite#healthy".to_string(),
+                                        failed: false,
+                                    },
+                                    TestResult {
+                                        test_id: "p.Suite#broken".to_string(),
+                                        failed: true,
+                                    },
+                                ]
+                            };
+                            ProbeOutcome {
+                                run_id,
+                                outcome: OutcomeClass::TargetFailure,
+                                event_hash: "sha256:cls-fail".to_string(),
+                                target: spec.target_string(),
+                                failure_kind: Some("assertion".to_string()),
+                                failure_message: Some("AssertionError".to_string()),
+                                failure_location: None,
+                                location_is_framework: true,
+                                test_results,
+                                cost_ms: 10.0,
+                            }
+                        } else if spec.targets == vec!["p.Suite#broken"]
+                            && spec.perturbations.collection_shuffle
+                        {
+                            // Make method-level attribution fail on broken too? No, make broken PASS alone
+                            // so hunt uses class-level fallback, AND replay returns empty if configured!
+                            ProbeOutcome {
+                                run_id,
+                                outcome: OutcomeClass::TargetPass,
+                                event_hash: "sha256:broken-alone-pass".to_string(),
+                                target: spec.target_string(),
+                                failure_kind: None,
+                                failure_message: None,
+                                failure_location: None,
+                                location_is_framework: false,
+                                test_results: vec![TestResult {
+                                    test_id: "p.Suite#broken".to_string(),
+                                    failed: false,
+                                }],
+                                cost_ms: 10.0,
+                            }
+                        } else {
+                            ProbeOutcome {
+                                run_id,
+                                outcome: OutcomeClass::TargetPass,
+                                event_hash: "sha256:cls-pass".to_string(),
+                                target: spec.target_string(),
+                                failure_kind: None,
+                                failure_message: None,
+                                failure_location: None,
+                                location_is_framework: false,
+                                test_results: vec![
+                                    TestResult {
+                                        test_id: "p.Suite#healthy".to_string(),
+                                        failed: false,
+                                    },
+                                    TestResult {
+                                        test_id: "p.Suite#broken".to_string(),
+                                        failed: false,
+                                    },
+                                ],
+                                cost_ms: 10.0,
+                            }
+                        }
+                    })
+                    .collect()
+            }
+            fn elapsed_ms(&self) -> u64 {
+                0
+            }
+        }
+
+        let classes = vec![class("p.Suite", &["healthy", "broken"], rng_risk())];
+        let mut exec = ClassFailExec {
+            run_seq: 0,
+            empty_replay_results: true,
+        };
+        let r = run_hunt(
+            &classes,
+            &HuntConfig {
+                seeds_per_probe: 1,
+                ..cfg_with(&[ProbeArm::NonDexShuffle])
+            },
+            &mut exec,
+        );
+        assert!(r.candidates.is_empty(), "{:?}", r.candidates);
+        assert!(
+            r.unconfirmed.iter().any(|u| u.test_id == "p.Suite#broken"
+                && u.replay_disposition.is_none()
+                && u.reason.contains("did not record per-method failure")),
+            "{:?}",
+            r.unconfirmed
+        );
+        assert_eq!(verdict_of(&r), HuntVerdict::Inconclusive);
+        // Verify recorded evidence also keeps `failed_tests` populated and excludes `healthy`.
+        for ev_item in r.evidence.values() {
+            assert!(!ev_item.failed_tests.contains("p.Suite#healthy"));
+        }
     }
 }

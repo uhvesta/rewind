@@ -51,7 +51,8 @@ pub struct ExistingRunContext {
 }
 
 pub use rewind_core::runner::{
-    load_recorded_launch_policy, strip_netns_command_wrapper, RecordedLaunchPolicy,
+    load_recorded_launch_policy, maybe_wrap_launch_policy_adapter, strip_netns_command_wrapper,
+    RecordedLaunchPolicy,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -1578,6 +1579,7 @@ pub fn execute_replay_with_backend(
         None => parent.timeout_virtual_ns,
     };
     let wall_timeout_ms = resolve_wall_timeout_ms(args.wall_timeout.as_deref())?;
+    let adapter = maybe_wrap_launch_policy_adapter(existing.adapter, &policy);
 
     let req = RunRequest {
         runtime: parent.runtime,
@@ -1650,7 +1652,7 @@ pub fn execute_replay_with_backend(
         no_warm_pool: policy.no_warm_pool,
     };
 
-    let rec = execute_single_run(store, existing.adapter.as_ref(), &req)?;
+    let rec = execute_single_run(store, adapter.as_ref(), &req)?;
 
     let identical = replay_is_identical(&rec, parent);
 
@@ -1853,6 +1855,7 @@ pub fn execute_fork_with_backend(
         None => parent.timeout_virtual_ns,
     };
     let wall_timeout_ms = resolve_wall_timeout_ms(args.wall_timeout.as_deref())?;
+    let adapter = maybe_wrap_launch_policy_adapter(existing.adapter, &policy);
 
     let req = RunRequest {
         runtime: parent.runtime,
@@ -1926,7 +1929,7 @@ pub fn execute_fork_with_backend(
         no_warm_pool: policy.no_warm_pool,
     };
 
-    let rec = execute_single_run(store, existing.adapter.as_ref(), &req)?;
+    let rec = execute_single_run(store, adapter.as_ref(), &req)?;
 
     Ok(ForkOutcome {
         parent_run_id: parent.run_id.clone(),
@@ -2066,7 +2069,8 @@ pub fn execute_fork_sweep_with_backend(
         no_warm_pool: args.no_warm_pool || policy.no_warm_pool,
     };
 
-    let result = execute_fork_sweep(store, existing.adapter.as_ref(), parent, &parent_dir, &cfg)?;
+    let adapter = maybe_wrap_launch_policy_adapter(existing.adapter, &policy);
+    let result = execute_fork_sweep(store, adapter.as_ref(), parent, &parent_dir, &cfg)?;
     Ok(ForkSweepOutcome {
         result,
         store_dir: store.root().to_path_buf(),
@@ -7288,5 +7292,255 @@ EOF
         .unwrap()
         .to_string();
         assert!(err.contains("total steps (0)"), "{err}");
+    }
+
+    #[test]
+    fn replay_fork_and_fork_sweep_reconstruct_empty_home_and_empty_path_launch_policy() {
+        use clap::Parser;
+        use rewind_core::runner::{WorkerCommand, LAUNCH_POLICY_FILENAME};
+        use rewind_core::sweep_env::{execute_sweep_env, EnvFactorKind};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Parser)]
+        struct WrapForkSweep {
+            #[command(flatten)]
+            args: ForkSweepArgs,
+        }
+
+        struct PolicyCheckingAdapter {
+            seen_modes: Arc<Mutex<Vec<(String, String, String)>>>,
+        }
+
+        impl WorkerAdapter for PolicyCheckingAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let mode_str = format!("{:?}", req.mode);
+                let seen = Arc::clone(&self.seen_modes);
+                let _ = &seen;
+                let script = format!(
+                    r#"
+run_dir="$1"
+mode="$2"
+printf '%s\n' "$mode|HOME=${{HOME-UNSET}}|PATH=${{PATH-UNSET}}" >> "$1/seen_env.txt"
+echo '{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}' > "$run_dir/events.jsonl"
+echo '{{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"work","loc":"App.java:10","res":"","detail":""}}' >> "$run_dir/events.jsonl"
+if [ "${{HOME-UNSET}}" = "" ]; then
+  echo '{{"status":"fail","exitCode":1,"steps":2,"virtualTimeNs":10,"failure":{{"kind":"assertion","message":"empty HOME failed","step":2,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+  exit 1
+fi
+echo '{{"status":"pass","exitCode":0,"steps":2,"virtualTimeNs":10,"failure":null}}' > "$run_dir/.worker_result.json"
+exit 0
+"#
+                );
+                self.seen_modes.lock().unwrap().push((
+                    mode_str.clone(),
+                    String::new(),
+                    String::new(),
+                ));
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script,
+                        "sh".to_string(),
+                        run_dir.display().to_string(),
+                        mode_str,
+                    ],
+                    env: vec![
+                        ("HOME".to_string(), "/tmp/real_home".to_string()),
+                        ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                    ],
+                    cwd: None,
+                })
+            }
+        }
+
+        struct PolicyTestBackend {
+            seen_modes: Arc<Mutex<Vec<(String, String, String)>>>,
+        }
+
+        impl CliBackend for PolicyTestBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindjvm"
+            }
+            fn resolve_for_check(&self, _: &CheckArgs, _: u64) -> Result<ResolvedRunContext> {
+                unreachable!()
+            }
+            fn resolve_for_existing(
+                &self,
+                _: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                Ok((
+                    Box::new(PolicyCheckingAdapter {
+                        seen_modes: Arc::clone(&self.seen_modes),
+                    }),
+                    "junit".to_string(),
+                    "sync".to_string(),
+                ))
+            }
+        }
+
+        let dir = TempDir::new();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let req = RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: "AppTest#testEnv".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 2,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:test".to_string(),
+            runtime_version: "21".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "junit".to_string(),
+            preempt_on: "sync".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: 10_000,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
+        };
+        let sweep = execute_sweep_env(
+            &store,
+            &PolicyCheckingAdapter {
+                seen_modes: Arc::clone(&seen),
+            },
+            &req,
+            None,
+            true,
+        )
+        .unwrap();
+        let flip = sweep
+            .flipping_factors
+            .iter()
+            .find(|f| f.factor == EnvFactorKind::EmptyHome)
+            .unwrap();
+        let (orig_rec, orig_dir) = store.read_run_record(&flip.run_id).unwrap();
+        rewind_core::schedule::Schedule::new(
+            0,
+            vec![
+                rewind_core::schedule::ScheduleStep {
+                    thread_id: 0,
+                    kind: rewind_core::schedule::DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+                rewind_core::schedule::ScheduleStep {
+                    thread_id: 0,
+                    kind: rewind_core::schedule::DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+            ],
+        )
+        .write_to_file(&orig_dir.join("schedule.bin"))
+        .unwrap();
+        assert!(orig_dir.join(LAUNCH_POLICY_FILENAME).is_file());
+        // Even if .worker_config.json is missing, persisted launch_policy.json reconstructs empty_home.
+        let _ = std::fs::remove_file(orig_dir.join(".worker_config.json"));
+        let loaded = load_recorded_launch_policy(&orig_rec, Some(&orig_dir));
+        assert!(loaded.empty_home);
+
+        let backend = PolicyTestBackend {
+            seen_modes: Arc::clone(&seen),
+        };
+        let replay_args = ReplayArgs {
+            run_id: orig_rec.run_id.clone(),
+            max_steps: None,
+            timeout_virtual: None,
+            wall_timeout: None,
+            granularity: None,
+            debug: false,
+            store: Some(store.root().to_path_buf()),
+            json: false,
+        };
+        let replay_out =
+            execute_replay_with_backend(&replay_args, &backend, &store, &orig_rec, orig_dir.clone())
+                .unwrap();
+        assert_eq!(replay_out.run.status, RunStatus::Fail);
+        let replay_env = std::fs::read_to_string(
+            store.root().join(&replay_out.run.run_id).join("seen_env.txt"),
+        )
+        .unwrap();
+        assert!(replay_env.contains("HOME=|"), "replay_env={replay_env}");
+
+        let fork_args = ForkArgs {
+            run_id: orig_rec.run_id.clone(),
+            step_pos: Some(0),
+            from_flag: None,
+            seed: Some(5),
+            strategy: None,
+            depth: None,
+            max_steps: None,
+            timeout_virtual: None,
+            wall_timeout: None,
+            granularity: None,
+            debug: false,
+            snapshot: SnapshotCliArgs::default(),
+            store: Some(store.root().to_path_buf()),
+            json: false,
+        };
+        let fork_out =
+            execute_fork_with_backend(&fork_args, &backend, &store, &orig_rec, orig_dir.clone(), 0)
+                .unwrap();
+        assert_eq!(fork_out.run.status, RunStatus::Fail);
+        let fork_env =
+            std::fs::read_to_string(store.root().join(&fork_out.run.run_id).join("seen_env.txt"))
+                .unwrap();
+        assert!(fork_env.contains("HOME=|"), "fork_env={fork_env}");
+
+        let fork_sweep_args = WrapForkSweep::try_parse_from([
+            "fork-sweep",
+            &orig_rec.run_id,
+            "--from",
+            "0",
+            "--to",
+            "0",
+            "--seeds",
+            "1",
+            "--keep-going",
+        ])
+        .unwrap()
+        .args;
+        let sweep_out = execute_fork_sweep_with_backend(
+            &fork_sweep_args,
+            &backend,
+            &store,
+            &orig_rec,
+            orig_dir,
+        )
+        .unwrap();
+        assert_eq!(sweep_out.result.failed_runs.len(), 1);
+        let child_id = &sweep_out.result.failed_runs[0].run_id;
+        let child_policy = load_recorded_launch_policy(
+            &sweep_out.result.failed_runs[0],
+            Some(&store.root().join(child_id)),
+        );
+        assert!(child_policy.empty_home);
     }
 }

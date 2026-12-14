@@ -2026,6 +2026,7 @@ pub const TRACE_RING_MAX_SHM_BYTES: usize = 64 * 1024 * 1024;
 pub const TRACE_FLAG_MORE: u8 = 0x01;
 pub const TRACE_FLAG_TRUNCATED: u8 = 0x02;
 pub const TRACE_FLAG_COMMITTED: u8 = 0x04;
+pub const TRACE_FLAG_IN_PROGRESS: u8 = 0x08;
 pub const TRACE_OP_CONT: u8 = 7;
 pub const TRACE_HDR_FLAG_INCOMPLETE: u32 = 0x01;
 pub const TRACE_HDR_FLAG_SINK_ERROR: u32 = 0x02;
@@ -2257,14 +2258,14 @@ impl TraceRingReader {
                     if let Some(entry) = pending.get_mut(&(pid, event_id)) {
                         entry.path_bytes.extend_from_slice(chunk);
                         entry.truncated |= is_truncated;
-                    } else if header.slot_count == 0 {
+                    } else if header.slot_count == 0 || header.head <= header.slot_count as u64 {
                         header.flags |= TRACE_HDR_FLAG_INCOMPLETE;
                     }
                 } else if let Some(mut entry) = pending.remove(&(pid, event_id)) {
                     entry.path_bytes.extend_from_slice(chunk);
                     entry.truncated |= is_truncated;
                     events.push(entry.finalize());
-                } else if header.slot_count == 0 {
+                } else if header.slot_count == 0 || header.head <= header.slot_count as u64 {
                     header.flags |= TRACE_HDR_FLAG_INCOMPLETE;
                 }
                 continue;
@@ -2537,11 +2538,52 @@ impl TraceRingReader {
         drop(shm_file);
 
         let (decoded_header, events) = Self::decode_bytes(&buf)?;
+        if decoded_header.slot_count != header.slot_count {
+            bail!(
+                "SHM trace ring '{normalized}' slot_count changed concurrently ({} -> {})",
+                header.slot_count,
+                decoded_header.slot_count
+            );
+        }
         if decoded_header.has_sink_error() || decoded_header.is_incomplete() {
             bail!(
                 "SHM trace ring '{normalized}' marked incomplete/sink_error (flags=0x{:x})",
                 decoded_header.flags
             );
+        }
+        if decoded_header.dropped > 0 {
+            bail!(
+                "SHM trace ring '{normalized}' dropped {} event(s)",
+                decoded_header.dropped
+            );
+        }
+        if decoded_header.head > decoded_header.slot_count as u64 {
+            bail!(
+                "SHM trace ring '{normalized}' wrapped around (head={} > slot_count={})",
+                decoded_header.head,
+                decoded_header.slot_count
+            );
+        }
+        if decoded_header.written != decoded_header.head {
+            bail!(
+                "SHM trace ring '{normalized}' has incomplete slot reservations (written={}, head={})",
+                decoded_header.written,
+                decoded_header.head
+            );
+        }
+        for idx in 0..(decoded_header.head as usize) {
+            let off = TRACE_RING_HEADER_SIZE + idx * TRACE_RING_SLOT_SIZE;
+            let slot = &buf[off..off + TRACE_RING_SLOT_SIZE];
+            let opcode_raw = slot[0];
+            let slot_flags = slot[1];
+            if (slot_flags & TRACE_FLAG_IN_PROGRESS) != 0
+                || (slot_flags & TRACE_FLAG_COMMITTED) == 0
+                || opcode_raw == 0
+            {
+                bail!(
+                    "SHM trace ring '{normalized}' has incomplete slot reservation at index {idx} (opcode={opcode_raw}, flags=0x{slot_flags:x})"
+                );
+            }
         }
         Ok(events)
     }
@@ -2553,62 +2595,133 @@ impl TraceRingReader {
     }
 }
 
-/// Find sorted, deduplicated project-relative read accesses outside `allowlisted_real_paths`.
-pub fn find_undeclared_traced_reads(
+fn lexically_pop_path(path: &mut PathBuf) {
+    if matches!(path.components().next_back(), Some(Component::Normal(_))) {
+        path.pop();
+    }
+}
+
+fn resolve_existing_or_lexical_path(path: &Path) -> PathBuf {
+    if let Ok(real) = fs::canonicalize(path) {
+        return real;
+    }
+
+    let abs_storage;
+    let effective_path = if path.is_absolute() {
+        path
+    } else if let Ok(cwd) = std::env::current_dir() {
+        abs_storage = cwd.join(path);
+        abs_storage.as_path()
+    } else {
+        path
+    };
+
+    let mut base = PathBuf::new();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    for comp in effective_path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                base.push(p.as_os_str());
+                tail.clear();
+            }
+            Component::RootDir => {
+                base.push(Component::RootDir.as_os_str());
+                tail.clear();
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !tail.is_empty() {
+                    tail.pop();
+                } else {
+                    let parent = base.join("..");
+                    if let Ok(canon_parent) = fs::canonicalize(&parent) {
+                        base = canon_parent;
+                    } else {
+                        lexically_pop_path(&mut base);
+                    }
+                }
+            }
+            Component::Normal(part) => {
+                if tail.is_empty() {
+                    let next = base.join(part);
+                    if let Ok(canon_next) = fs::canonicalize(&next) {
+                        base = canon_next;
+                    } else {
+                        tail.push(part.to_os_string());
+                    }
+                } else {
+                    tail.push(part.to_os_string());
+                }
+            }
+        }
+    }
+
+    for part in tail {
+        base.push(part);
+    }
+    base
+}
+
+/// Result of verifying traced read accesses against a project allowlist.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TracedReadAnalysis {
+    pub undeclared_reads: Vec<String>,
+    pub truncated_reads: Vec<String>,
+    pub incomplete: bool,
+}
+
+/// Analyze traced read events against `canonical_project` and `allowlisted_real_paths`,
+/// normalizing traversal/symlink paths and flagging truncated (`ev.truncated`) read events.
+pub fn analyze_traced_reads(
     events: &[TraceEvent],
     canonical_project: &Path,
     allowlisted_real_paths: &BTreeSet<PathBuf>,
-) -> Vec<String> {
-    let project_aliases = macos_seatbelt_path_aliases(canonical_project);
-    let mut allow_aliases = Vec::new();
+) -> TracedReadAnalysis {
+    let norm_project = resolve_existing_or_lexical_path(canonical_project);
+    let project_aliases = macos_seatbelt_path_aliases(&norm_project);
+
+    let mut allow_aliases: Vec<(PathBuf, bool)> = Vec::new();
     for allowed in allowlisted_real_paths {
-        allow_aliases.extend(macos_seatbelt_path_aliases(allowed));
+        let norm_allowed = if allowed.is_relative() {
+            resolve_existing_or_lexical_path(&norm_project.join(allowed))
+        } else {
+            resolve_existing_or_lexical_path(allowed)
+        };
+        let is_file = norm_allowed.is_file();
+        for alias in macos_seatbelt_path_aliases(&norm_allowed) {
+            allow_aliases.push((alias, is_file));
+        }
     }
 
     let mut undeclared = BTreeSet::new();
+    let mut truncated_reads = BTreeSet::new();
     for ev in events {
         if !ev.opcode.is_read_access() || ev.path.is_empty() {
+            continue;
+        }
+        if ev.truncated {
+            truncated_reads.insert(ev.path.clone());
             continue;
         }
         if ev.path.starts_with("<unresolved-dirfd:") || ev.path.starts_with("<unresolved-cwd>/") {
             continue;
         }
+
         let raw_path = Path::new(&ev.path);
-        let rel_path: Option<PathBuf> = if raw_path.is_relative() {
-            if raw_path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                None
-            } else {
-                Some(raw_path.to_path_buf())
-            }
+        let abs_input = if raw_path.is_relative() {
+            norm_project.join(raw_path)
         } else {
+            raw_path.to_path_buf()
+        };
+        let resolved_abs = resolve_existing_or_lexical_path(&abs_input);
+        let candidate_aliases = macos_seatbelt_path_aliases(&resolved_abs);
+
+        let rel_path = candidate_aliases.iter().find_map(|cand| {
             project_aliases
                 .iter()
-                .find_map(|proj_alias| {
-                    raw_path
-                        .strip_prefix(proj_alias)
-                        .ok()
-                        .map(Path::to_path_buf)
-                })
-                .or_else(|| {
-                    macos_seatbelt_path_aliases(raw_path)
-                        .into_iter()
-                        .find_map(|cand| {
-                            project_aliases.iter().find_map(|proj_alias| {
-                                cand.strip_prefix(proj_alias).ok().map(Path::to_path_buf)
-                            })
-                        })
-                })
-                .or_else(|| {
-                    fs::canonicalize(raw_path).ok().and_then(|real| {
-                        project_aliases.iter().find_map(|proj_alias| {
-                            real.strip_prefix(proj_alias).ok().map(Path::to_path_buf)
-                        })
-                    })
-                })
-        };
+                .find_map(|proj_alias| cand.strip_prefix(proj_alias).ok().map(Path::to_path_buf))
+        });
 
         let Some(rel) = rel_path else {
             continue;
@@ -2625,19 +2738,51 @@ pub fn find_undeclared_traced_reads(
             continue;
         }
 
-        let abs_candidate = canonical_project.join(&rel);
-        let candidate_aliases = macos_seatbelt_path_aliases(&abs_candidate);
         let is_allowlisted = candidate_aliases.iter().any(|cand| {
-            allow_aliases
-                .iter()
-                .any(|allowed| cand == allowed || cand.starts_with(allowed))
+            allow_aliases.iter().any(|(allowed, is_file)| {
+                if *is_file {
+                    cand == allowed
+                } else {
+                    cand == allowed || cand.starts_with(allowed)
+                }
+            })
         });
         if !is_allowlisted {
             undeclared.insert(rel_norm);
         }
     }
 
-    undeclared.into_iter().collect()
+    let truncated_reads: Vec<String> = truncated_reads.into_iter().collect();
+    let incomplete = !truncated_reads.is_empty();
+    TracedReadAnalysis {
+        undeclared_reads: undeclared.into_iter().collect(),
+        truncated_reads,
+        incomplete,
+    }
+}
+
+/// Find sorted, deduplicated project-relative read accesses outside `allowlisted_real_paths`.
+/// Errors if any read access event was truncated (`ev.truncated == true`) as verification evidence
+/// is incomplete.
+pub fn find_undeclared_traced_reads(
+    events: &[TraceEvent],
+    canonical_project: &Path,
+    allowlisted_real_paths: &BTreeSet<PathBuf>,
+) -> Result<Vec<String>> {
+    let analysis = analyze_traced_reads(events, canonical_project, allowlisted_real_paths);
+    if analysis.incomplete {
+        bail!(
+            "incomplete traced-read verification evidence: {} truncated read event(s) (first: '{}'); undeclared reads observed: {:?}",
+            analysis.truncated_reads.len(),
+            analysis
+                .truncated_reads
+                .first()
+                .map(String::as_str)
+                .unwrap_or(""),
+            analysis.undeclared_reads
+        );
+    }
+    Ok(analysis.undeclared_reads)
 }
 
 /// Configure `DYLD_INSERT_LIBRARIES` / `LD_PRELOAD` and trace output env vars on a `Command`.
@@ -3771,7 +3916,7 @@ mod tests {
 
         let project = Path::new("/proj");
         let allowlisted = BTreeSet::from([PathBuf::from("/proj/src/main/resources/declared.txt")]);
-        let undeclared = find_undeclared_traced_reads(&events, project, &allowlisted);
+        let undeclared = find_undeclared_traced_reads(&events, project, &allowlisted).unwrap();
         let expected_rel_long = long_path.strip_prefix("/proj/").unwrap().to_string();
         assert_eq!(
             undeclared,
@@ -3825,7 +3970,7 @@ mod tests {
         assert!(events[1].opcode.is_write_access());
 
         let project = Path::new("/proj");
-        let undeclared = find_undeclared_traced_reads(&events, project, &BTreeSet::new());
+        let undeclared = find_undeclared_traced_reads(&events, project, &BTreeSet::new()).unwrap();
         assert_eq!(undeclared, vec!["src/rw.dat".to_string()]);
 
         let dir = tempfile::tempdir().unwrap();
@@ -4671,7 +4816,8 @@ mod tests {
         let (hdr_c, events_c) = TraceRingReader::decode_bytes(&cwd_tag).unwrap();
         assert!(!hdr_c.is_incomplete());
         assert_eq!(events_c[0].path, "<unresolved-cwd>/secret.txt");
-        let undeclared = find_undeclared_traced_reads(&events_c, Path::new("/proj"), &BTreeSet::new());
+        let undeclared =
+            find_undeclared_traced_reads(&events_c, Path::new("/proj"), &BTreeSet::new()).unwrap();
         assert_eq!(undeclared, vec!["src/real_read.txt".to_string()]);
     }
 
@@ -4788,5 +4934,233 @@ mod tests {
         let events = TraceRingReader::read_shm(&name_ok).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].path, "/proj/shm_ok.txt");
+
+        // 6. K-GBN-06: SHM ring with dropped > 0 must be rejected.
+        let mut ring_dropped = ring_ok.clone();
+        ring_dropped[0..64].copy_from_slice(&build_trace_header(64, 0, 1, 3, 1));
+        let (name_drop, _g6) = create_shm("drop", ring_dropped.len(), &ring_dropped);
+        let err6 = TraceRingReader::read_shm(&name_drop).unwrap_err();
+        assert!(err6.to_string().contains("dropped"), "{err6}");
+
+        // 7. K-GBN-06: SHM ring with head > slot_count wraparound must be rejected by read_shm()
+        //    (while low-level decode_bytes keeps rolling-window support).
+        let mut ring_wrap = vec![0u8; TRACE_RING_HEADER_SIZE + 64 * TRACE_RING_SLOT_SIZE];
+        ring_wrap[0..64].copy_from_slice(&build_trace_header(64, 0, 65, 0, 65));
+        for idx in 0..64usize {
+            let off = TRACE_RING_HEADER_SIZE + idx * TRACE_RING_SLOT_SIZE;
+            ring_wrap[off..off + TRACE_RING_SLOT_SIZE].copy_from_slice(&build_trace_slot(
+                TraceOpcode::Open as u8,
+                TRACE_FLAG_COMMITTED,
+                12,
+                idx as u64,
+                b"/proj/w.txt",
+            ));
+        }
+        let (wrap_hdr, wrap_events) = TraceRingReader::decode_bytes(&ring_wrap).unwrap();
+        assert_eq!(wrap_hdr.head, 65);
+        assert_eq!(wrap_events.len(), 64);
+        let (name_wrap, _g7) = create_shm("wrap", ring_wrap.len(), &ring_wrap);
+        let err7 = TraceRingReader::read_shm(&name_wrap).unwrap_err();
+        assert!(err7.to_string().contains("wrapped around"), "{err7}");
+
+        // 8. K-GBN-06: SHM ring with incomplete slot reservation (IN_PROGRESS / uncommitted / written < head) must be rejected.
+        let mut ring_inprog = vec![0u8; TRACE_RING_HEADER_SIZE + 64 * TRACE_RING_SLOT_SIZE];
+        ring_inprog[0..64].copy_from_slice(&build_trace_header(64, 0, 1, 0, 1));
+        ring_inprog[64..128].copy_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_IN_PROGRESS,
+            12,
+            0,
+            b"/proj/inflight.txt",
+        ));
+        let (name_inprog, _g8) = create_shm("prog", ring_inprog.len(), &ring_inprog);
+        let err8 = TraceRingReader::read_shm(&name_inprog).unwrap_err();
+        assert!(err8.to_string().contains("incomplete slot reservation"), "{err8}");
+
+        let mut ring_written_mismatch = ring_ok.clone();
+        ring_written_mismatch[0..64].copy_from_slice(&build_trace_header(64, 0, 1, 0, 0));
+        let (name_wm, _g9) = create_shm("wm", ring_written_mismatch.len(), &ring_written_mismatch);
+        let err9 = TraceRingReader::read_shm(&name_wm).unwrap_err();
+        assert!(err9.to_string().contains("incomplete slot reservations"), "{err9}");
+    }
+
+    #[test]
+    fn traced_read_verification_rejects_incomplete_header_traversal_bypass_and_truncated_reads() {
+        // 1. K-GBN-04: TRACE_HDR_FLAG_INCOMPLETE alone (without SINK_ERROR) is rejected by read_file and siblings.
+        let dir = tempfile::tempdir().unwrap();
+        let trace_base = dir.path().join("trace.rwtr");
+        let mut inc_file = Vec::new();
+        inc_file.extend_from_slice(&build_trace_header(
+            0,
+            TRACE_HDR_FLAG_INCOMPLETE,
+            1,
+            0,
+            1,
+        ));
+        inc_file.extend_from_slice(&build_trace_slot(
+            TraceOpcode::Open as u8,
+            TRACE_FLAG_COMMITTED,
+            44,
+            1,
+            b"/proj/before_close.txt",
+        ));
+        let sibling_path = dir.path().join("trace.rwtr.44");
+        fs::write(&sibling_path, &inc_file).unwrap();
+        let err_single = TraceRingReader::read_file(&sibling_path).unwrap_err();
+        assert!(err_single.to_string().contains("incomplete"), "{err_single}");
+        let err_sib = TraceRingReader::read_file_and_pid_siblings(&trace_base).unwrap_err();
+        assert!(err_sib.to_string().contains("incomplete"), "{err_sib}");
+
+        // 2. K-GBN-05: Lexical and canonical '..' path traversal cannot bypass project/build/allowlist checks.
+        let fake_proj = Path::new("/proj");
+        let fake_allow = BTreeSet::from([PathBuf::from("/proj/declared")]);
+        let traversal_events = vec![
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 1,
+                path: "/proj/build/../secret_from_build.txt".to_string(),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Fopen,
+                pid: 1,
+                event_id: 2,
+                path: "/proj/declared/../secret_from_declared.txt".to_string(),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Stat,
+                pid: 1,
+                event_id: 3,
+                path: "build/../rel_secret.txt".to_string(),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 4,
+                path: "/proj/declared/sub/../allowed.txt".to_string(),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 5,
+                path: "/proj/../outside_secret.txt".to_string(),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 1,
+                event_id: 6,
+                path: "/proj/build/real_build_artifact.class".to_string(),
+                truncated: false,
+            },
+        ];
+        let undeclared_fake =
+            find_undeclared_traced_reads(&traversal_events, fake_proj, &fake_allow).unwrap();
+        assert_eq!(
+            undeclared_fake,
+            vec![
+                "rel_secret.txt".to_string(),
+                "secret_from_build.txt".to_string(),
+                "secret_from_declared.txt".to_string(),
+            ]
+        );
+
+        // Real-filesystem canonicalization + nearest-ancestor fallback test (handles macOS /var -> /private/var & symlinks).
+        let real_tmp = tempfile::tempdir().unwrap();
+        let real_proj = real_tmp.path().join("project");
+        fs::create_dir_all(real_proj.join("declared_dir")).unwrap();
+        fs::create_dir_all(real_proj.join("build")).unwrap();
+        fs::write(real_proj.join("declared_dir/ok.txt"), "ok").unwrap();
+        fs::write(real_proj.join("secret.txt"), "secret").unwrap();
+        let real_allow = BTreeSet::from([real_proj.join("declared_dir")]);
+        let real_events = vec![
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 2,
+                event_id: 1,
+                path: real_proj
+                    .join("declared_dir/../secret.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Stat,
+                pid: 2,
+                event_id: 2,
+                path: real_proj
+                    .join("build/missing_dir/../../secret_nonexistent.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+                truncated: false,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 2,
+                event_id: 3,
+                path: real_proj
+                    .join("declared_dir/ok.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+                truncated: false,
+            },
+        ];
+        let undeclared_real =
+            find_undeclared_traced_reads(&real_events, &real_proj, &real_allow).unwrap();
+        assert_eq!(
+            undeclared_real,
+            vec![
+                "secret.txt".to_string(),
+                "secret_nonexistent.txt".to_string(),
+            ]
+        );
+
+        // 3. K-GBN-08: Truncated read events must be treated as incomplete verification evidence,
+        //    while truncated write events do not invalidate read verification.
+        let truncated_write_only = vec![TraceEvent {
+            opcode: TraceOpcode::OpenWrite,
+            pid: 3,
+            event_id: 1,
+            path: "/proj/very_long_output_path".to_string(),
+            truncated: true,
+        }];
+        let ok_after_write =
+            find_undeclared_traced_reads(&truncated_write_only, fake_proj, &fake_allow).unwrap();
+        assert!(ok_after_write.is_empty());
+
+        let truncated_read_events = vec![
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 3,
+                event_id: 2,
+                path: format!("/proj/declared/{}", "x".repeat(1000)),
+                truncated: true,
+            },
+            TraceEvent {
+                opcode: TraceOpcode::Open,
+                pid: 3,
+                event_id: 3,
+                path: "/proj/normal_undeclared.txt".to_string(),
+                truncated: false,
+            },
+        ];
+        let analysis = analyze_traced_reads(&truncated_read_events, fake_proj, &fake_allow);
+        assert!(analysis.incomplete);
+        assert_eq!(analysis.truncated_reads.len(), 1);
+        assert_eq!(
+            analysis.undeclared_reads,
+            vec!["normal_undeclared.txt".to_string()]
+        );
+        let err_trunc =
+            find_undeclared_traced_reads(&truncated_read_events, fake_proj, &fake_allow)
+                .unwrap_err();
+        assert!(
+            err_trunc.to_string().contains("truncated read event"),
+            "{err_trunc}"
+        );
     }
 }

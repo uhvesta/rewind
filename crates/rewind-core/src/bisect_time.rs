@@ -3,13 +3,14 @@
 use crate::evidence::FailureFingerprint;
 use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
 use crate::schema::{
-    classify_outcome, ClockEpoch, OutcomeBreakdown, OutcomeClass, RunRecord, RunStatus,
+    classify_outcome, ClockEpoch, OutcomeBreakdown, OutcomeClass, RunRecord, RunStatus, RuntimeKind,
 };
 use crate::sleep_sweep::EnvOverlayAdapter;
 use crate::store::RunStore;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Millisecond threshold separating plain integer Unix seconds from Unix milliseconds.
 const PLAIN_MILLIS_THRESHOLD: i64 = 100_000_000_000;
@@ -116,6 +117,10 @@ impl Default for BisectTimeConfig {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Result of probing a single [`ClockEpoch`] preset.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,6 +131,8 @@ pub struct PresetProbeResult {
     pub run_id: String,
     pub status: RunStatus,
     pub passed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pruned: bool,
 }
 
 /// Outcome verdict of a virtual-clock bisection run.
@@ -197,15 +204,27 @@ fn probe_at_epoch(
     execute_single_run(store, &overlay, &req)
 }
 
-fn cleanup_run(store: &RunStore, run_id: &str) {
-    let _ = store.delete_run(run_id);
+fn defer_cleanup(deferred_cleanup: &mut Vec<String>, run_id: &str) {
+    if !run_id.is_empty() && !deferred_cleanup.iter().any(|id| id == run_id) {
+        deferred_cleanup.push(run_id.to_string());
+    }
+}
+
+fn flush_deferred_cleanup(store: &RunStore, deferred_cleanup: &[String]) -> HashSet<String> {
+    let mut deleted = HashSet::new();
+    for run_id in deferred_cleanup {
+        if store.delete_run(run_id).is_ok() {
+            deleted.insert(run_id.clone());
+        }
+    }
+    deleted
 }
 
 /// Execute a probe and classify its outcome via [`classify_outcome`]. If the outcome is not a
 /// valid target run (`HarnessError`, `InstrumentationAbort`, `EnvironmentFailure`,
 /// `TargetNotReached`, or `StepBudgetExhausted`), retry once before accepting the invalid result.
 fn probe_with_retry<F>(
-    store: &RunStore,
+    deferred_cleanup: &mut Vec<String>,
     outcome_breakdown: &mut OutcomeBreakdown,
     probes_executed: &mut usize,
     mut run_probe: F,
@@ -226,9 +245,9 @@ where
     *probes_executed += 1;
     let retry_class = classify_outcome(&retry_rec);
     outcome_breakdown.add_outcome(retry_class);
-    cleanup_run(store, &first_id);
+    defer_cleanup(deferred_cleanup, &first_id);
     if !retry_class.is_valid_run() {
-        cleanup_run(store, &retry_rec.run_id);
+        defer_cleanup(deferred_cleanup, &retry_rec.run_id);
     }
     Ok((retry_rec, retry_class))
 }
@@ -248,6 +267,32 @@ pub fn execute_bisect_time(
     adapter: &dyn WorkerAdapter,
     template_req: &RunRequest,
     cfg: &BisectTimeConfig,
+) -> Result<BisectTimeReport> {
+    let mut deferred_cleanup = Vec::new();
+    let result = execute_bisect_time_inner(
+        store,
+        adapter,
+        template_req,
+        cfg,
+        &mut deferred_cleanup,
+    );
+    let deleted = flush_deferred_cleanup(store, &deferred_cleanup);
+    let mut report = result?;
+    for preset in &mut report.preset_results {
+        if !preset.run_id.is_empty() && deleted.contains(&preset.run_id) {
+            preset.run_id.clear();
+            preset.pruned = true;
+        }
+    }
+    Ok(report)
+}
+
+fn execute_bisect_time_inner(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    template_req: &RunRequest,
+    cfg: &BisectTimeConfig,
+    deferred_cleanup: &mut Vec<String>,
 ) -> Result<BisectTimeReport> {
     if cfg.from_epoch_ms > cfg.to_epoch_ms {
         bail!(
@@ -278,14 +323,14 @@ pub fn execute_bisect_time(
         for preset in presets {
             let epoch_ms = clock_epoch_preset_ms(preset);
             let (rec, class) = probe_with_retry(
-                store,
+                deferred_cleanup,
                 &mut outcome_breakdown,
                 &mut probes_executed,
                 || probe_at_epoch(store, adapter, template_req, epoch_ms, Some(preset)),
             )?;
             let passed = class == OutcomeClass::TargetPass;
             if passed {
-                cleanup_run(store, &rec.run_id);
+                defer_cleanup(deferred_cleanup, &rec.run_id);
             } else if class == OutcomeClass::TargetFailure {
                 if first_failing_preset.is_none() {
                     first_failing_preset = Some((preset, epoch_ms, rec.run_id.clone()));
@@ -300,12 +345,13 @@ pub fn execute_bisect_time(
                 run_id: rec.run_id,
                 status: rec.status,
                 passed,
+                pruned: false,
             });
         }
     }
 
     let (from_rec, from_class) = probe_with_retry(
-        store,
+        deferred_cleanup,
         &mut outcome_breakdown,
         &mut probes_executed,
         || probe_at_epoch(store, adapter, template_req, cfg.from_epoch_ms, None),
@@ -340,7 +386,7 @@ pub fn execute_bisect_time(
     if cfg.from_epoch_ms == cfg.to_epoch_ms {
         let passed = from_class == OutcomeClass::TargetPass;
         if passed {
-            cleanup_run(store, &from_rec.run_id);
+            defer_cleanup(deferred_cleanup, &from_rec.run_id);
             if first_failing_preset.is_some() || first_invalid_preset.is_some() {
                 let reason = match (&first_failing_preset, &first_invalid_preset) {
                     (Some((preset, ms, _)), Some((inv_preset, inv_ms, inv_cls))) => format!(
@@ -425,7 +471,7 @@ pub fn execute_bisect_time(
     }
 
     let (to_rec, to_class) = probe_with_retry(
-        store,
+        deferred_cleanup,
         &mut outcome_breakdown,
         &mut probes_executed,
         || probe_at_epoch(store, adapter, template_req, cfg.to_epoch_ms, None),
@@ -435,7 +481,7 @@ pub fn execute_bisect_time(
     if !to_class.is_valid_run() {
         let from_pass = from_class == OutcomeClass::TargetPass;
         let first_fail_run_id = if from_pass {
-            cleanup_run(store, &from_rec.run_id);
+            defer_cleanup(deferred_cleanup, &from_rec.run_id);
             None
         } else {
             Some(from_rec.run_id)
@@ -466,8 +512,8 @@ pub fn execute_bisect_time(
 
     if from_class == to_class {
         if from_class == OutcomeClass::TargetPass {
-            cleanup_run(store, &from_rec.run_id);
-            cleanup_run(store, &to_rec.run_id);
+            defer_cleanup(deferred_cleanup, &from_rec.run_id);
+            defer_cleanup(deferred_cleanup, &to_rec.run_id);
             if first_failing_preset.is_some() || first_invalid_preset.is_some() {
                 let reason = match (&first_failing_preset, &first_invalid_preset) {
                     (Some((preset, ms, _)), Some((inv_preset, inv_ms, inv_cls))) => format!(
@@ -533,7 +579,7 @@ pub fn execute_bisect_time(
         } else {
             let from_fp = FailureFingerprint::of(&from_rec);
             let same_sig = matches_failure_signature(from_fp.as_ref(), &to_rec);
-            cleanup_run(store, &to_rec.run_id);
+            defer_cleanup(deferred_cleanup, &to_rec.run_id);
             return Ok(BisectTimeReport {
                 from_epoch_ms: cfg.from_epoch_ms,
                 to_epoch_ms: cfg.to_epoch_ms,
@@ -564,7 +610,7 @@ pub fn execute_bisect_time(
     let mut hi = cfg.to_epoch_ms;
 
     if from_class == OutcomeClass::TargetPass && to_class == OutcomeClass::TargetFailure {
-        cleanup_run(store, &from_rec.run_id);
+        defer_cleanup(deferred_cleanup, &from_rec.run_id);
         let ref_fp = FailureFingerprint::of(&to_rec);
         let mut fail_run_id = to_rec.run_id;
 
@@ -574,23 +620,23 @@ pub fn execute_bisect_time(
                 break;
             }
             let (mid_rec, mid_class) = probe_with_retry(
-                store,
+                deferred_cleanup,
                 &mut outcome_breakdown,
                 &mut probes_executed,
                 || probe_at_epoch(store, adapter, template_req, mid, None),
             )?;
             if mid_class == OutcomeClass::TargetPass {
-                cleanup_run(store, &mid_rec.run_id);
+                defer_cleanup(deferred_cleanup, &mid_rec.run_id);
                 lo = mid;
             } else if mid_class == OutcomeClass::TargetFailure
                 && matches_failure_signature(ref_fp.as_ref(), &mid_rec)
             {
-                cleanup_run(store, &fail_run_id);
+                defer_cleanup(deferred_cleanup, &fail_run_id);
                 fail_run_id = mid_rec.run_id;
                 hi = mid;
             } else {
                 if mid_class == OutcomeClass::TargetFailure {
-                    cleanup_run(store, &mid_rec.run_id);
+                    defer_cleanup(deferred_cleanup, &mid_rec.run_id);
                 }
                 let reason = if mid_class == OutcomeClass::TargetFailure {
                     format!(
@@ -644,7 +690,7 @@ pub fn execute_bisect_time(
     }
 
     // Reverse transition: `from` fails and `to` passes.
-    cleanup_run(store, &to_rec.run_id);
+    defer_cleanup(deferred_cleanup, &to_rec.run_id);
     let ref_fp = FailureFingerprint::of(&from_rec);
     let mut fail_run_id = from_rec.run_id;
     while (hi as i128 - lo as i128) > tol as i128 {
@@ -653,23 +699,23 @@ pub fn execute_bisect_time(
             break;
         }
         let (mid_rec, mid_class) = probe_with_retry(
-            store,
+            deferred_cleanup,
             &mut outcome_breakdown,
             &mut probes_executed,
             || probe_at_epoch(store, adapter, template_req, mid, None),
         )?;
         if mid_class == OutcomeClass::TargetPass {
-            cleanup_run(store, &mid_rec.run_id);
+            defer_cleanup(deferred_cleanup, &mid_rec.run_id);
             hi = mid;
         } else if mid_class == OutcomeClass::TargetFailure
             && matches_failure_signature(ref_fp.as_ref(), &mid_rec)
         {
-            cleanup_run(store, &fail_run_id);
+            defer_cleanup(deferred_cleanup, &fail_run_id);
             fail_run_id = mid_rec.run_id;
             lo = mid;
         } else {
             if mid_class == OutcomeClass::TargetFailure {
-                cleanup_run(store, &mid_rec.run_id);
+                defer_cleanup(deferred_cleanup, &mid_rec.run_id);
             }
             let reason = if mid_class == OutcomeClass::TargetFailure {
                 format!(
@@ -789,6 +835,31 @@ pub fn execute_queue_delay_bisect(
     template_req: &RunRequest,
     cfg: &QueueDelayBisectConfig,
 ) -> Result<QueueDelayBisectReport> {
+    if template_req.runtime != RuntimeKind::Jvm {
+        bail!(
+            "queue-delay bisection (--queue-delay / --sweep-queue-delay) is only supported for the JVM runtime (got {}); Python queue-delay injection is not supported",
+            template_req.runtime
+        );
+    }
+    let mut deferred_cleanup = Vec::new();
+    let result = execute_queue_delay_bisect_inner(
+        store,
+        adapter,
+        template_req,
+        cfg,
+        &mut deferred_cleanup,
+    );
+    let _ = flush_deferred_cleanup(store, &deferred_cleanup);
+    result
+}
+
+fn execute_queue_delay_bisect_inner(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    template_req: &RunRequest,
+    cfg: &QueueDelayBisectConfig,
+    deferred_cleanup: &mut Vec<String>,
+) -> Result<QueueDelayBisectReport> {
     if cfg.min_delay_ms > cfg.max_delay_ms {
         bail!(
             "queue-delay bisect invalid range: min ({}) > max ({})",
@@ -802,7 +873,7 @@ pub fn execute_queue_delay_bisect(
     let mut outcome_breakdown = OutcomeBreakdown::default();
 
     let (min_rec, min_class) = probe_with_retry(
-        store,
+        deferred_cleanup,
         &mut outcome_breakdown,
         &mut probes_executed,
         || probe_at_queue_delay(store, adapter, template_req, cfg.min_delay_ms),
@@ -833,7 +904,7 @@ pub fn execute_queue_delay_bisect(
     if cfg.min_delay_ms == cfg.max_delay_ms {
         let passed = min_class == OutcomeClass::TargetPass;
         let (verdict, first_fail_run_id) = if passed {
-            cleanup_run(store, &min_rec.run_id);
+            defer_cleanup(deferred_cleanup, &min_rec.run_id);
             (BisectVerdict::AllPassed, None)
         } else {
             (BisectVerdict::AllFailed, Some(min_rec.run_id))
@@ -856,7 +927,7 @@ pub fn execute_queue_delay_bisect(
     }
 
     let (max_rec, max_class) = probe_with_retry(
-        store,
+        deferred_cleanup,
         &mut outcome_breakdown,
         &mut probes_executed,
         || probe_at_queue_delay(store, adapter, template_req, cfg.max_delay_ms),
@@ -866,7 +937,7 @@ pub fn execute_queue_delay_bisect(
     if !max_class.is_valid_run() {
         let min_pass = min_class == OutcomeClass::TargetPass;
         let first_fail_run_id = if min_pass {
-            cleanup_run(store, &min_rec.run_id);
+            defer_cleanup(deferred_cleanup, &min_rec.run_id);
             None
         } else {
             Some(min_rec.run_id)
@@ -893,8 +964,8 @@ pub fn execute_queue_delay_bisect(
 
     if min_class == max_class {
         if min_class == OutcomeClass::TargetPass {
-            cleanup_run(store, &min_rec.run_id);
-            cleanup_run(store, &max_rec.run_id);
+            defer_cleanup(deferred_cleanup, &min_rec.run_id);
+            defer_cleanup(deferred_cleanup, &max_rec.run_id);
             return Ok(QueueDelayBisectReport {
                 min_delay_ms: cfg.min_delay_ms,
                 max_delay_ms: cfg.max_delay_ms,
@@ -913,7 +984,7 @@ pub fn execute_queue_delay_bisect(
         } else {
             let min_fp = FailureFingerprint::of(&min_rec);
             let same_sig = matches_failure_signature(min_fp.as_ref(), &max_rec);
-            cleanup_run(store, &max_rec.run_id);
+            defer_cleanup(deferred_cleanup, &max_rec.run_id);
             return Ok(QueueDelayBisectReport {
                 min_delay_ms: cfg.min_delay_ms,
                 max_delay_ms: cfg.max_delay_ms,
@@ -942,7 +1013,7 @@ pub fn execute_queue_delay_bisect(
     let mut hi = cfg.max_delay_ms;
 
     if min_class == OutcomeClass::TargetPass && max_class == OutcomeClass::TargetFailure {
-        cleanup_run(store, &min_rec.run_id);
+        defer_cleanup(deferred_cleanup, &min_rec.run_id);
         let ref_fp = FailureFingerprint::of(&max_rec);
         let mut fail_run_id = max_rec.run_id;
 
@@ -952,23 +1023,23 @@ pub fn execute_queue_delay_bisect(
                 break;
             }
             let (mid_rec, mid_class) = probe_with_retry(
-                store,
+                deferred_cleanup,
                 &mut outcome_breakdown,
                 &mut probes_executed,
                 || probe_at_queue_delay(store, adapter, template_req, mid),
             )?;
             if mid_class == OutcomeClass::TargetPass {
-                cleanup_run(store, &mid_rec.run_id);
+                defer_cleanup(deferred_cleanup, &mid_rec.run_id);
                 lo = mid;
             } else if mid_class == OutcomeClass::TargetFailure
                 && matches_failure_signature(ref_fp.as_ref(), &mid_rec)
             {
-                cleanup_run(store, &fail_run_id);
+                defer_cleanup(deferred_cleanup, &fail_run_id);
                 fail_run_id = mid_rec.run_id;
                 hi = mid;
             } else {
                 if mid_class == OutcomeClass::TargetFailure {
-                    cleanup_run(store, &mid_rec.run_id);
+                    defer_cleanup(deferred_cleanup, &mid_rec.run_id);
                 }
                 let reason = if mid_class == OutcomeClass::TargetFailure {
                     format!(
@@ -1024,24 +1095,24 @@ pub fn execute_queue_delay_bisect(
             break;
         }
         let (mid_rec, mid_class) = probe_with_retry(
-            store,
+            deferred_cleanup,
             &mut outcome_breakdown,
             &mut probes_executed,
             || probe_at_queue_delay(store, adapter, template_req, mid),
         )?;
         if mid_class == OutcomeClass::TargetPass {
-            cleanup_run(store, &pass_run_id);
+            defer_cleanup(deferred_cleanup, &pass_run_id);
             pass_run_id = mid_rec.run_id;
             hi = mid;
         } else if mid_class == OutcomeClass::TargetFailure
             && matches_failure_signature(ref_fp.as_ref(), &mid_rec)
         {
-            cleanup_run(store, &fail_run_id);
+            defer_cleanup(deferred_cleanup, &fail_run_id);
             fail_run_id = mid_rec.run_id;
             lo = mid;
         } else {
             if mid_class == OutcomeClass::TargetFailure {
-                cleanup_run(store, &mid_rec.run_id);
+                defer_cleanup(deferred_cleanup, &mid_rec.run_id);
             }
             let reason = if mid_class == OutcomeClass::TargetFailure {
                 format!(
@@ -1186,6 +1257,16 @@ fi
         }
     }
 
+    fn jvm_req() -> RunRequest {
+        let mut req = base_req();
+        req.runtime = RuntimeKind::Jvm;
+        req.target = "com.example.AsyncTest#testRace".to_string();
+        req.runtime_version = "21".to_string();
+        req.target_kind = "junit".to_string();
+        req.preempt_on = "sync".to_string();
+        req
+    }
+
     #[test]
     fn parse_and_format_epoch_millis_variants() {
         assert_eq!(
@@ -1315,7 +1396,7 @@ fi
             max_delay_ms: 1000,
             tolerance_ms: 1,
         };
-        let report = execute_queue_delay_bisect(&store, &adapter, &base_req(), &cfg).unwrap();
+        let report = execute_queue_delay_bisect(&store, &adapter, &jvm_req(), &cfg).unwrap();
         assert!(report.transition_found);
         assert_eq!(report.min_status, RunStatus::Pass);
         assert_eq!(report.max_status, RunStatus::Fail);
@@ -1343,7 +1424,7 @@ fi
             max_delay_ms: 1000,
             tolerance_ms: 1,
         };
-        let report = execute_queue_delay_bisect(&store, &adapter, &base_req(), &cfg).unwrap();
+        let report = execute_queue_delay_bisect(&store, &adapter, &jvm_req(), &cfg).unwrap();
         assert!(report.transition_found);
         assert_eq!(report.min_status, RunStatus::Fail);
         assert_eq!(report.max_status, RunStatus::Pass);
@@ -1529,7 +1610,7 @@ fi
             &NonTargetProbeMockAdapter {
                 mode: "delay_mid_instrumentation_abort",
             },
-            &base_req(),
+            &jvm_req(),
             &cfg,
         )
         .unwrap();
@@ -1594,7 +1675,7 @@ fi
             &TransientMidAdapter {
                 mid_calls: AtomicUsize::new(0),
             },
-            &base_req(),
+            &jvm_req(),
             &QueueDelayBisectConfig {
                 min_delay_ms: 0,
                 max_delay_ms: 10,
@@ -1742,7 +1823,7 @@ esac
             execute_queue_delay_bisect(
                 &store,
                 &QueueDelayOutcomeAdapter { mode },
-                &base_req(),
+                &jvm_req(),
                 &cfg,
             )
             .unwrap()
@@ -1962,7 +2043,7 @@ fi
         let delay_report = execute_queue_delay_bisect(
             &store2,
             &LineShiftAdapter,
-            &base_req(),
+            &jvm_req(),
             &QueueDelayBisectConfig {
                 min_delay_ms: 0,
                 max_delay_ms: 100,
@@ -2013,5 +2094,126 @@ fi
         let (preset_rec, _) = store.read_run_record(&preset.run_id).unwrap();
         assert_eq!(preset_rec.perturbations.clock_epoch, Some(ClockEpoch::Y2038));
         assert_eq!(preset_rec.perturbations.clock_epoch_ms, None);
+    }
+
+    #[test]
+    fn queue_delay_bisect_rejects_python_runtime_before_launching_probes() {
+        struct PanicAdapter;
+        impl WorkerAdapter for PanicAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                panic!("adapter must not be invoked when runtime does not support queue-delay");
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let py_req = base_req();
+        assert_eq!(py_req.runtime, RuntimeKind::Python);
+        let cfg = QueueDelayBisectConfig {
+            min_delay_ms: 0,
+            max_delay_ms: 100,
+            tolerance_ms: 1,
+        };
+        let err = execute_queue_delay_bisect(&store, &PanicAdapter, &py_req, &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("JVM runtime") && err.contains("python"),
+            "unexpected error: {err}"
+        );
+        assert!(store.list_runs(None, None, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bisect_time_defers_passing_probe_cleanup_and_marks_pruned_presets() {
+        use std::sync::Mutex;
+
+        struct RecordingTimeAdapter {
+            store_root: std::path::PathBuf,
+            dirs_seen_per_probe: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl WorkerAdapter for RecordingTimeAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let mut current_dirs: Vec<String> = std::fs::read_dir(&self.store_root)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                current_dirs.sort();
+                self.dirs_seen_per_probe.lock().unwrap().push(current_dirs);
+
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+epoch_ms="${REWIND_CLOCK_EPOCH_MS:-0}"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}' > "$run_dir/events.jsonl"
+if [ "$epoch_ms" -ge 1800000000000 ] && [ "$epoch_ms" -lt 2000000000000 ]; then
+  echo '{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"window fail","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}' > "$run_dir/.worker_result.json"
+  exit 1
+fi
+echo '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}' > "$run_dir/.worker_result.json"
+exit 0
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let adapter = RecordingTimeAdapter {
+            store_root: dir.path().to_path_buf(),
+            dirs_seen_per_probe: Mutex::new(Vec::new()),
+        };
+        let cfg = BisectTimeConfig {
+            from_epoch_ms: 1_750_000_000_000,
+            to_epoch_ms: 1_850_000_000_000,
+            tolerance_ms: 10_000_000_000,
+            probe_presets: true,
+            presets: vec![ClockEpoch::LeapDay, ClockEpoch::Y2038],
+        };
+        let report = execute_bisect_time(&store, &adapter, &base_req(), &cfg).unwrap();
+        assert_eq!(report.verdict, BisectVerdict::TransitionFound);
+
+        // No probe deletion happened mid-operation: directories only grew monotonically.
+        let snapshots = adapter.dirs_seen_per_probe.lock().unwrap().clone();
+        assert!(snapshots.len() >= 4);
+        for pair in snapshots.windows(2) {
+            let prev: HashSet<&String> = pair[0].iter().collect();
+            let curr: HashSet<&String> = pair[1].iter().collect();
+            assert!(
+                prev.is_subset(&curr) && curr.len() == prev.len() + 1,
+                "mid-operation run deleted prematurely: prev={prev:?} curr={curr:?}"
+            );
+        }
+
+        // Passing presets were deleted post-operation and explicitly marked pruned with cleared run_id.
+        assert_eq!(report.preset_results.len(), 2);
+        for preset in &report.preset_results {
+            assert!(preset.passed);
+            assert!(preset.pruned, "passing preset should be marked pruned");
+            assert!(preset.run_id.is_empty(), "pruned preset must clear run_id");
+        }
+
+        // Only the final failing run remains retained on disk.
+        let retained = store.list_runs(None, None, 0).unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(Some(&retained[0].run_id), report.first_fail_run_id.as_ref());
     }
 }

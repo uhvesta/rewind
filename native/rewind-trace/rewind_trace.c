@@ -82,6 +82,13 @@ typedef int (*rewind_real_openat_t)(int, const char *, int, ...);
 typedef FILE *(*rewind_real_fopen_t)(const char *, const char *);
 typedef int (*rewind_real_stat_t)(const char *, struct stat *);
 typedef int (*rewind_real_lstat_t)(const char *, struct stat *);
+#if defined(__GLIBC__) && (!defined(_FILE_OFFSET_BITS) || _FILE_OFFSET_BITS != 64)
+typedef int (*rewind_real_open64_t)(const char *, int, ...);
+typedef int (*rewind_real_openat64_t)(int, const char *, int, ...);
+typedef FILE *(*rewind_real_fopen64_t)(const char *, const char *);
+typedef int (*rewind_real_stat64_t)(const char *, struct stat64 *);
+typedef int (*rewind_real_lstat64_t)(const char *, struct stat64 *);
+#endif
 typedef int (*rewind_real_execve_t)(const char *, char *const[], char *const[]);
 typedef int (*rewind_real_posix_spawn_t)(pid_t *, const char *,
                                          const posix_spawn_file_actions_t *,
@@ -114,6 +121,13 @@ REWIND_DEFINE_RESOLVER(rewind_real_openat_t, openat, "openat")
 REWIND_DEFINE_RESOLVER(rewind_real_fopen_t, fopen, "fopen")
 REWIND_DEFINE_RESOLVER(rewind_real_stat_t, stat, "stat")
 REWIND_DEFINE_RESOLVER(rewind_real_lstat_t, lstat, "lstat")
+#if defined(__GLIBC__) && (!defined(_FILE_OFFSET_BITS) || _FILE_OFFSET_BITS != 64)
+REWIND_DEFINE_RESOLVER(rewind_real_open64_t, open64, "open64")
+REWIND_DEFINE_RESOLVER(rewind_real_openat64_t, openat64, "openat64")
+REWIND_DEFINE_RESOLVER(rewind_real_fopen64_t, fopen64, "fopen64")
+REWIND_DEFINE_RESOLVER(rewind_real_stat64_t, stat64, "stat64")
+REWIND_DEFINE_RESOLVER(rewind_real_lstat64_t, lstat64, "lstat64")
+#endif
 REWIND_DEFINE_RESOLVER(rewind_real_execve_t, execve, "execve")
 REWIND_DEFINE_RESOLVER(rewind_real_posix_spawn_t, posix_spawn, "posix_spawn")
 REWIND_DEFINE_RESOLVER(rewind_real_rename_t, rename, "rename")
@@ -679,6 +693,27 @@ static bool rewind_pwrite_exact(int fd, const void *buf, size_t len, off_t offse
     return true;
 }
 
+static void rewind_patch_file_header_flags_locked(uint32_t add_flags) {
+    if (g_trace_file_path[0] == '\0') {
+        return;
+    }
+    int prev_in_hook = t_in_hook;
+    t_in_hook = 1;
+    int hfd = rewind_raw_open(g_trace_file_path, O_RDWR | O_CLOEXEC, 0);
+    if (hfd >= 0) {
+        RewindTraceRingHeader hdr;
+        if (rewind_pread_exact(hfd, &hdr, sizeof(hdr), 0) &&
+            memcmp(hdr.magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN) == 0) {
+            uint32_t new_flags = hdr.flags | add_flags;
+            (void)rewind_pwrite_exact(
+                hfd, &new_flags, sizeof(new_flags),
+                (off_t)offsetof(RewindTraceRingHeader, flags));
+        }
+        (void)rewind_raw_close(hfd);
+    }
+    t_in_hook = prev_in_hook;
+}
+
 static void rewind_mark_file_sink_error_locked(void) {
     atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
     int fd = atomic_exchange_explicit(&g_trace_fd, -1, memory_order_acq_rel);
@@ -690,21 +725,30 @@ static void rewind_mark_file_sink_error_locked(void) {
         rewind_raw_close(fd);
     }
 
-    if (g_trace_file_path[0] != '\0') {
-        int hfd = rewind_raw_open(g_trace_file_path, O_RDWR | O_CLOEXEC, 0);
-        if (hfd >= 0) {
-            RewindTraceRingHeader hdr;
-            if (rewind_pread_exact(hfd, &hdr, sizeof(hdr), 0) &&
-                memcmp(hdr.magic, REWIND_TRACE_MAGIC, REWIND_TRACE_MAGIC_LEN) == 0) {
-                uint32_t new_flags = hdr.flags | REWIND_TRACE_HDR_FLAG_INCOMPLETE |
-                                     REWIND_TRACE_HDR_FLAG_SINK_ERROR;
-                (void)rewind_pwrite_exact(
-                    hfd, &new_flags, sizeof(new_flags),
-                    (off_t)offsetof(RewindTraceRingHeader, flags));
-            }
-            rewind_raw_close(hfd);
-        }
+    rewind_patch_file_header_flags_locked(
+        REWIND_TRACE_HDR_FLAG_INCOMPLETE | REWIND_TRACE_HDR_FLAG_SINK_ERROR);
+}
+
+static void rewind_mark_file_sink_incomplete_locked(void) {
+    atomic_store_explicit(&g_trace_sink_error, true, memory_order_release);
+    rewind_patch_file_header_flags_locked(REWIND_TRACE_HDR_FLAG_INCOMPLETE);
+}
+
+static void rewind_handle_trace_fd_invalidation_locked(int invalidated_fd,
+                                                       int rc,
+                                                       bool leaves_fd_intact) {
+    if (invalidated_fd < 0) {
+        return;
     }
+    int saved_errno = errno;
+    if (rc >= 0) {
+        rewind_mark_file_sink_incomplete_locked();
+    } else if (leaves_fd_intact && fcntl(invalidated_fd, F_GETFD) >= 0) {
+        rewind_maybe_restore_trace_fd(invalidated_fd, true);
+    } else {
+        rewind_mark_file_sink_incomplete_locked();
+    }
+    errno = saved_errno;
 }
 
 static bool rewind_init_file(void) {
@@ -921,9 +965,12 @@ static void rewind_trace_emit_resolved(uint8_t opcode, const char *path) {
         len = REWIND_TRACE_MAX_PATH_LEN;
     }
 
-    uint64_t dedup_hash = rewind_fnv1a_path(opcode, path, len);
-    if (rewind_dedup_contains(dedup_hash)) {
-        return;
+    uint64_t dedup_hash = 0u;
+    if (!truncated) {
+        dedup_hash = rewind_fnv1a_path(opcode, path, len);
+        if (rewind_dedup_contains(dedup_hash)) {
+            return;
+        }
     }
 
     size_t n_slots = (len + REWIND_TRACE_SLOT_PATH_CAP - 1u) / REWIND_TRACE_SLOT_PATH_CAP;
@@ -961,7 +1008,9 @@ static void rewind_trace_emit_resolved(uint8_t opcode, const char *path) {
 
         atomic_fetch_add_explicit(&hdr->written, (uint64_t)n_slots,
                                   memory_order_relaxed);
-        rewind_dedup_insert(dedup_hash);
+        if (!truncated) {
+            rewind_dedup_insert(dedup_hash);
+        }
     } else {
         bool write_ok = false;
         int old_cancel_state = PTHREAD_CANCEL_ENABLE;
@@ -1015,7 +1064,7 @@ static void rewind_trace_emit_resolved(uint8_t opcode, const char *path) {
             int unused_state = 0;
             pthread_setcancelstate(old_cancel_state, &unused_state);
         }
-        if (write_ok) {
+        if (write_ok && !truncated) {
             rewind_dedup_insert(dedup_hash);
         }
     }
@@ -1345,8 +1394,9 @@ static int rewind_close(int fd) {
     int rc = -1;
     rewind_lock_trace_fd();
     pthread_cleanup_push(rewind_cleanup_unlock_trace_fd, NULL);
-    (void)rewind_invalidate_trace_fd_if_matches(fd);
+    int invalidated_fd = rewind_invalidate_trace_fd_if_matches(fd);
     rc = close(fd);
+    rewind_handle_trace_fd_invalidation_locked(invalidated_fd, rc, true);
     pthread_cleanup_pop(1);
     return rc;
 }
@@ -1360,10 +1410,10 @@ static int rewind_dup2(int oldfd, int newfd) {
         invalidated_fd = rewind_invalidate_trace_fd_if_matches(newfd);
     }
     rc = dup2(oldfd, newfd);
-    if (rc < 0 && invalidated_fd >= 0) {
+    if (invalidated_fd >= 0) {
         int saved_errno = errno;
-        rewind_maybe_restore_trace_fd(
-            invalidated_fd, rewind_dup_error_leaves_fd_intact(saved_errno));
+        bool intact = rc < 0 && rewind_dup_error_leaves_fd_intact(saved_errno);
+        rewind_handle_trace_fd_invalidation_locked(invalidated_fd, rc, intact);
         errno = saved_errno;
     }
     pthread_cleanup_pop(1);
@@ -1483,6 +1533,92 @@ int lstat(const char *path, struct stat *buf) {
     return real_fn(path, buf);
 }
 
+#if defined(__GLIBC__) && (!defined(_FILE_OFFSET_BITS) || _FILE_OFFSET_BITS != 64)
+__attribute__((visibility("default")))
+int open64(const char *path, int oflag, ...) {
+    mode_t mode = 0;
+    bool needs_mode = rewind_open_needs_mode(oflag);
+    if (needs_mode) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+
+    rewind_real_open64_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_open64,
+                             rewind_trace_emit(rewind_open_opcode(oflag), path));
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (needs_mode) {
+        return real_fn(path, oflag, mode);
+    }
+    return real_fn(path, oflag, 0);
+}
+
+__attribute__((visibility("default")))
+int openat64(int dirfd, const char *path, int oflag, ...) {
+    mode_t mode = 0;
+    bool needs_mode = rewind_open_needs_mode(oflag);
+    if (needs_mode) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+
+    rewind_real_openat64_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_openat64,
+                             rewind_trace_emit_at(rewind_open_opcode(oflag), dirfd, path));
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (needs_mode) {
+        return real_fn(dirfd, path, oflag, mode);
+    }
+    return real_fn(dirfd, path, oflag, 0);
+}
+
+__attribute__((visibility("default")))
+FILE *fopen64(const char *path, const char *mode) {
+    rewind_real_fopen64_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_fopen64,
+                             rewind_trace_emit(rewind_fopen_opcode(mode), path));
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return NULL;
+    }
+    return real_fn(path, mode);
+}
+
+__attribute__((visibility("default")))
+int stat64(const char *path, struct stat64 *buf) {
+    rewind_real_stat64_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_stat64,
+                             rewind_trace_emit(REWIND_TRACE_OP_STAT, path));
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return real_fn(path, buf);
+}
+
+__attribute__((visibility("default")))
+int lstat64(const char *path, struct stat64 *buf) {
+    rewind_real_lstat64_t real_fn;
+    REWIND_RESOLVE_AND_TRACE(real_fn, resolve_real_lstat64,
+                             rewind_trace_emit(REWIND_TRACE_OP_STAT, path));
+    if (real_fn == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return real_fn(path, buf);
+}
+#endif
+
 __attribute__((visibility("default")))
 int execve(const char *path, char *const argv[], char *const envp[]) {
     rewind_real_execve_t real_fn;
@@ -1549,8 +1685,9 @@ int close(int fd) {
     int rc = -1;
     rewind_lock_trace_fd();
     pthread_cleanup_push(rewind_cleanup_unlock_trace_fd, NULL);
-    (void)rewind_invalidate_trace_fd_if_matches(fd);
+    int invalidated_fd = rewind_invalidate_trace_fd_if_matches(fd);
     rc = real_fn(fd);
+    rewind_handle_trace_fd_invalidation_locked(invalidated_fd, rc, true);
     pthread_cleanup_pop(1);
     return rc;
 }
@@ -1570,10 +1707,10 @@ int dup2(int oldfd, int newfd) {
         invalidated_fd = rewind_invalidate_trace_fd_if_matches(newfd);
     }
     rc = real_fn(oldfd, newfd);
-    if (rc < 0 && invalidated_fd >= 0) {
+    if (invalidated_fd >= 0) {
         int saved_errno = errno;
-        rewind_maybe_restore_trace_fd(
-            invalidated_fd, rewind_dup_error_leaves_fd_intact(saved_errno));
+        bool intact = rc < 0 && rewind_dup_error_leaves_fd_intact(saved_errno);
+        rewind_handle_trace_fd_invalidation_locked(invalidated_fd, rc, intact);
         errno = saved_errno;
     }
     pthread_cleanup_pop(1);
@@ -1595,10 +1732,10 @@ int dup3(int oldfd, int newfd, int flags) {
         invalidated_fd = rewind_invalidate_trace_fd_if_matches(newfd);
     }
     rc = real_fn(oldfd, newfd, flags);
-    if (rc < 0 && invalidated_fd >= 0) {
+    if (invalidated_fd >= 0) {
         int saved_errno = errno;
-        rewind_maybe_restore_trace_fd(
-            invalidated_fd, rewind_dup_error_leaves_fd_intact(saved_errno));
+        bool intact = rc < 0 && rewind_dup_error_leaves_fd_intact(saved_errno);
+        rewind_handle_trace_fd_invalidation_locked(invalidated_fd, rc, intact);
         errno = saved_errno;
     }
     pthread_cleanup_pop(1);
@@ -1618,10 +1755,10 @@ int close_range(unsigned int first, unsigned int last, int flags) {
     pthread_cleanup_push(rewind_cleanup_unlock_trace_fd, NULL);
     int invalidated_fd = rewind_invalidate_trace_fd_if_in_range(first, last, flags);
     rc = real_fn(first, last, flags);
-    if (rc < 0 && invalidated_fd >= 0) {
+    if (invalidated_fd >= 0) {
         int saved_errno = errno;
-        rewind_maybe_restore_trace_fd(
-            invalidated_fd, rewind_close_range_error_leaves_fd_intact(saved_errno));
+        bool intact = rc < 0 && rewind_close_range_error_leaves_fd_intact(saved_errno);
+        rewind_handle_trace_fd_invalidation_locked(invalidated_fd, rc, intact);
         errno = saved_errno;
     }
     pthread_cleanup_pop(1);

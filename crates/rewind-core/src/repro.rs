@@ -1171,6 +1171,21 @@ fn victim_failure<'a>(
         })
 }
 
+fn failure_matches_expected_signature(
+    f: &UninstrumentedTestFailure,
+    run: &UninstrumentedRunResult,
+    sig: Option<&ExpectedSignature>,
+) -> bool {
+    let Some(sig) = sig.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let mut matched = matches_expected_signature_text(sig, &uninstrumented_failure_text(f));
+    if !matched && f.stack_excerpt.trim().is_empty() && run.failed_tests.len() == 1 {
+        matched = matches_expected_signature_text(sig, &format!("{}\n{}", run.stdout, run.stderr));
+    }
+    matched
+}
+
 /// Classify the victim's outcome in one uninstrumented launch from the structured evidence only:
 /// the process exit status alone never makes a failure.
 pub fn classify_victim_outcome(
@@ -1188,16 +1203,7 @@ pub fn classify_victim_outcome(
         return VictimOutcome::Unknown;
     }
     if let Some(f) = victim_failure(run, victim) {
-        let Some(sig) = sig.filter(|s| !s.is_empty()) else {
-            return VictimOutcome::FailedMatching;
-        };
-        let mut matched = matches_expected_signature_text(sig, &uninstrumented_failure_text(f));
-        if !matched && f.stack_excerpt.trim().is_empty() && run.failed_tests.len() == 1 {
-            // Only one failure in the launch: the runner's printed stack trace is this failure's.
-            matched =
-                matches_expected_signature_text(sig, &format!("{}\n{}", run.stdout, run.stderr));
-        }
-        return if matched {
+        return if failure_matches_expected_signature(f, run, sig) {
             VictimOutcome::FailedMatching
         } else {
             VictimOutcome::FailedUnmatched
@@ -1207,6 +1213,102 @@ pub fn classify_victim_outcome(
         return VictimOutcome::Passed;
     }
     VictimOutcome::NotEntered
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum VictimIsolationScope {
+    Concrete {
+        oracle_victim: String,
+        isolated_order: Vec<String>,
+    },
+    WholeClass {
+        oracle_victim: String,
+        isolated_order: Vec<String>,
+    },
+    Ambiguous {
+        failing_ids: Vec<String>,
+    },
+    Missing,
+}
+
+fn resolve_victim_isolation(
+    victim: &str,
+    test_order: &[String],
+    runs: &[UninstrumentedRunResult],
+    sig: Option<&ExpectedSignature>,
+) -> VictimIsolationScope {
+    let matching_entries: Vec<String> = test_order
+        .iter()
+        .filter(|t| test_id_matches_victim(t, victim))
+        .cloned()
+        .collect();
+    if matching_entries.is_empty() {
+        return VictimIsolationScope::Missing;
+    }
+    if matching_entries.len() == 1 {
+        return VictimIsolationScope::Concrete {
+            oracle_victim: victim.to_string(),
+            isolated_order: matching_entries,
+        };
+    }
+
+    let mut concrete_in_order: BTreeSet<String> = BTreeSet::new();
+    let mut concrete_unmatched_order: BTreeSet<String> = BTreeSet::new();
+    for run in runs {
+        if run.timed_out || run.launch_error.is_some() || run.runner_started != Some(true) {
+            continue;
+        }
+        for f in &run.failed_tests {
+            if !test_id_matches_victim(&f.test_id, victim) {
+                continue;
+            }
+            if !failure_matches_expected_signature(f, run, sig) {
+                continue;
+            }
+            let norm = normalize_test_id(&f.test_id);
+            if norm.contains('#') {
+                if let Some(entry) = matching_entries
+                    .iter()
+                    .find(|e| normalize_test_id(e) == norm)
+                {
+                    concrete_in_order.insert(entry.clone());
+                } else {
+                    concrete_unmatched_order.insert(norm.to_string());
+                }
+            }
+        }
+    }
+
+    if concrete_in_order.len() + concrete_unmatched_order.len() > 1 {
+        let mut all_ids: Vec<String> = concrete_in_order
+            .into_iter()
+            .chain(concrete_unmatched_order)
+            .collect();
+        all_ids.sort();
+        all_ids.dedup();
+        return VictimIsolationScope::Ambiguous {
+            failing_ids: all_ids,
+        };
+    }
+
+    if concrete_in_order.len() == 1 && concrete_unmatched_order.is_empty() {
+        let entry = concrete_in_order.into_iter().next().unwrap();
+        return VictimIsolationScope::Concrete {
+            oracle_victim: entry.clone(),
+            isolated_order: vec![entry],
+        };
+    }
+
+    if !concrete_unmatched_order.is_empty() {
+        return VictimIsolationScope::Ambiguous {
+            failing_ids: concrete_unmatched_order.into_iter().collect(),
+        };
+    }
+
+    VictimIsolationScope::WholeClass {
+        oracle_victim: victim.to_string(),
+        isolated_order: matching_entries,
+    }
 }
 
 /// Fill the structured evidence fields of `result` from what the uninstrumented `RewindRunner`
@@ -1385,10 +1487,11 @@ fn stderr_tail(stderr: &str) -> String {
     }
 }
 
-fn shuffled_order(order: &[String], victim_entry: &str, seed: u64) -> Vec<String> {
+fn shuffled_order(order: &[String], isolated_entries: &[String], seed: u64) -> Vec<String> {
+    let iso_set: BTreeSet<&str> = isolated_entries.iter().map(String::as_str).collect();
     let mut preds: Vec<String> = order
         .iter()
-        .filter(|t| t.as_str() != victim_entry)
+        .filter(|t| !iso_set.contains(t.as_str()))
         .cloned()
         .collect();
     let mut rng = crate::prng::SplitMix64::new(seed);
@@ -1396,20 +1499,29 @@ fn shuffled_order(order: &[String], victim_entry: &str, seed: u64) -> Vec<String
         let j = (rng.next_u64() % (i as u64 + 1)) as usize;
         preds.swap(i, j);
     }
-    preds.push(victim_entry.to_string());
+    preds.extend(isolated_entries.iter().cloned());
     preds
 }
 
 struct OrderProber<'a> {
     executor: &'a dyn ReproExecutor,
     plan: &'a ReproLaunchPlan,
+    oracle_victim: String,
     sig: Option<&'a ExpectedSignature>,
     runs: Vec<OrderProbeRun>,
+    results: Vec<UninstrumentedRunResult>,
     launched: usize,
 }
 
 impl OrderProber<'_> {
-    fn record(&mut self, order: Vec<String>, run_id: String, purpose: &str, o: VictimOutcome) {
+    fn record(
+        &mut self,
+        order: Vec<String>,
+        run_id: String,
+        purpose: &str,
+        o: VictimOutcome,
+        raw: UninstrumentedRunResult,
+    ) {
         self.runs.push(OrderProbeRun {
             order,
             run_id,
@@ -1417,17 +1529,27 @@ impl OrderProber<'_> {
             victim_outcome: o,
             victim_entered: o.victim_entered(),
         });
+        self.results.push(raw);
     }
 
     fn launch(&mut self, order: Vec<String>, purpose: &str) -> Result<VictimOutcome> {
         let mut p = self.plan.clone();
         p.test_order = order.clone();
         let r = self.executor.run_uninstrumented(&p)?;
-        let o = classify_victim_outcome(&r, &self.plan.target, self.sig);
+        let o = classify_victim_outcome(&r, &self.oracle_victim, self.sig);
         self.launched += 1;
         let id = format!("order-{}", self.launched);
-        self.record(order, id, purpose, o);
+        self.record(order, id, purpose, o, r);
         Ok(o)
+    }
+
+    fn reclassify_all(&mut self, new_oracle_victim: &str) {
+        self.oracle_victim = new_oracle_victim.to_string();
+        for (probe_run, raw) in self.runs.iter_mut().zip(self.results.iter()) {
+            let o = classify_victim_outcome(raw, &self.oracle_victim, self.sig);
+            probe_run.victim_outcome = o;
+            probe_run.victim_entered = o.victim_entered();
+        }
     }
 
     fn count(&self, order: &[String], isolated: bool, o: VictimOutcome) -> usize {
@@ -1457,33 +1579,63 @@ fn measure_order_dependence(
     let victim = plan.target.as_str();
     let recorded = plan.test_order.clone();
     let mut res = OrderProbeResult::default();
-    let Some(victim_entry) = recorded
-        .iter()
-        .find(|t| test_id_matches_victim(t, victim))
-        .cloned()
-    else {
-        res.detail = "Recorded fork order does not contain the victim; no order to probe.".into();
-        return Ok(res);
+    let initial_scope = resolve_victim_isolation(victim, &recorded, recorded_runs, sig);
+    let (mut oracle_victim, mut iso_order) = match initial_scope {
+        VictimIsolationScope::Missing => {
+            res.detail = "Recorded fork order does not contain the victim; no order to probe.".into();
+            return Ok(res);
+        }
+        VictimIsolationScope::Ambiguous { failing_ids } => {
+            res.detail = format!(
+                "Class-level victim {victim} failed across multiple methods ({}); refusing single-method isolation.",
+                failing_ids.join(", ")
+            );
+            return Ok(res);
+        }
+        VictimIsolationScope::Concrete {
+            oracle_victim,
+            isolated_order,
+        }
+        | VictimIsolationScope::WholeClass {
+            oracle_victim,
+            isolated_order,
+        } => (oracle_victim, isolated_order),
     };
-    if recorded.len() <= 1 {
+
+    let iso_set: BTreeSet<&str> = iso_order.iter().map(String::as_str).collect();
+    if !recorded.iter().any(|t| !iso_set.contains(t.as_str())) {
         res.detail = "Recorded fork order has no test before the victim; no order to probe.".into();
         return Ok(res);
     }
+
     let mut prober = OrderProber {
         executor,
         plan,
+        oracle_victim: oracle_victim.clone(),
         sig,
         runs: Vec::new(),
+        results: Vec::new(),
         launched: 0,
     };
     for (i, r) in recorded_runs.iter().enumerate() {
-        let o = classify_victim_outcome(r, victim, sig);
-        prober.record(recorded.clone(), format!("uninstrumented-{}", i + 1), "recorded", o);
+        let o = classify_victim_outcome(r, &oracle_victim, sig);
+        prober.record(
+            recorded.clone(),
+            format!("uninstrumented-{}", i + 1),
+            "recorded",
+            o,
+            r.clone(),
+        );
     }
-    let iso_order = vec![victim_entry.clone()];
     for (i, r) in prior_isolated.iter().enumerate() {
-        let o = classify_victim_outcome(r, victim, sig);
-        prober.record(iso_order.clone(), format!("isolated-{}", i + 1), "isolated", o);
+        let o = classify_victim_outcome(r, &oracle_victim, sig);
+        prober.record(
+            iso_order.clone(),
+            format!("isolated-{}", i + 1),
+            "isolated",
+            o,
+            r.clone(),
+        );
     }
 
     let mut failing_order = (prober.count(&recorded, false, VictimOutcome::FailedMatching) > 0)
@@ -1492,7 +1644,7 @@ fn measure_order_dependence(
     if failing_order.is_none() {
         let mut tried: BTreeSet<Vec<String>> = BTreeSet::from([recorded.clone()]);
         for seed in 1..=order_seeds {
-            let o = shuffled_order(&recorded, &victim_entry, seed);
+            let o = shuffled_order(&recorded, &iso_order, seed);
             if !tried.insert(o.clone()) {
                 continue;
             }
@@ -1500,6 +1652,44 @@ fn measure_order_dependence(
             if prober.launch(o.clone(), "shuffled")? == VictimOutcome::FailedMatching {
                 failing_order = Some(o);
                 break;
+            }
+        }
+        if failing_order.is_some() {
+            // Re-resolve isolation scope using non-isolated failure evidence (in case Stage 2
+            // had 0 failures and a shuffled order first revealed the failing concrete method).
+            let non_iso_results: Vec<UninstrumentedRunResult> = prober
+                .runs
+                .iter()
+                .zip(prober.results.iter())
+                .filter(|(meta, _)| meta.purpose != "isolated")
+                .map(|(_, raw)| raw.clone())
+                .collect();
+            match resolve_victim_isolation(victim, &recorded, &non_iso_results, sig) {
+                VictimIsolationScope::Ambiguous { failing_ids } => {
+                    res.detail = format!(
+                        "Class-level victim {victim} failed across multiple methods ({}); refusing single-method isolation.",
+                        failing_ids.join(", ")
+                    );
+                    res.runs = prober.runs;
+                    return Ok(res);
+                }
+                VictimIsolationScope::Concrete {
+                    oracle_victim: concrete_oracle,
+                    isolated_order: concrete_iso,
+                } if concrete_oracle != oracle_victim || concrete_iso != iso_order => {
+                    oracle_victim = concrete_oracle;
+                    iso_order = concrete_iso;
+                    prober.reclassify_all(&oracle_victim);
+                    // Discard any prior_isolated entries targeting the broader set cleanly if mismatched.
+                    prober.runs.retain(|r| r.purpose != "isolated" || r.order == iso_order);
+                    while prober.results.len() > prober.runs.len() {
+                        prober.results.pop();
+                    }
+                    failing_order = (prober.count(&recorded, false, VictimOutcome::FailedMatching) > 0)
+                        .then(|| recorded.clone())
+                        .or(failing_order);
+                }
+                _ => {}
             }
         }
     }
@@ -1561,7 +1751,7 @@ fn measure_order_dependence(
         && iso_fail == 0
         && fisher_p < ORDER_FISHER_ALPHA;
     let measured = format!(
-        "victim {victim} failed with the capsule failure in {order_fail}/{order_total} run(s) of order [{}] and passed alone {iso_pass}/{iso_runs} (Fisher exact one-sided p={fisher_p:.4})",
+        "victim {oracle_victim} failed with the capsule failure in {order_fail}/{order_total} run(s) of order [{}] and passed alone {iso_pass}/{iso_runs} (Fisher exact one-sided p={fisher_p:.4})",
         fo.join(", ")
     );
 
@@ -1571,7 +1761,12 @@ fn measure_order_dependence(
         return Ok(res);
     }
 
-    let preds: Vec<String> = fo.iter().filter(|t| **t != victim_entry).cloned().collect();
+    let iso_set: BTreeSet<&str> = iso_order.iter().map(String::as_str).collect();
+    let preds: Vec<String> = fo
+        .iter()
+        .filter(|t| !iso_set.contains(t.as_str()))
+        .cloned()
+        .collect();
     let mut polluter_note = "polluter: none (unconfirmed)".to_string();
     if preds.len() == 1 {
         // The failing order is exactly [P, V] and [V] alone passes.
@@ -1582,12 +1777,13 @@ fn measure_order_dependence(
         );
     } else {
         for p in preds.iter().rev().take(MAX_POLLUTER_PAIR_PROBES) {
-            let pair = vec![p.clone(), victim_entry.clone()];
+            let mut pair = vec![p.clone()];
+            pair.extend(iso_order.iter().cloned());
             if prober.launch(pair, "pair")? != VictimOutcome::FailedMatching {
                 continue;
             }
             let mut others: Vec<String> = preds.iter().filter(|t| *t != p).cloned().collect();
-            others.push(victim_entry.clone());
+            others.extend(iso_order.iter().cloned());
             if prober.launch(others, "complement")? == VictimOutcome::Passed {
                 res.polluter = Some(p.clone());
                 polluter_note = format!(
@@ -2738,18 +2934,23 @@ pub fn execute_repro_with_local_env(
     let all_matching_consistent =
         matching == reruns && (sig.is_some() || victim_fingerprints.len() <= 1);
     if all_matching_consistent {
-        let victim_entry = plan
-            .test_order
-            .iter()
-            .find(|t| test_id_matches_victim(t, &victim))
-            .cloned();
-        if let (true, Some(entry)) = (plan.test_order.len() > 1, victim_entry) {
-            let mut isolated = plan.clone();
-            isolated.test_order = vec![entry];
-            let iso = executor.run_uninstrumented(&isolated)?;
-            victim_passed_alone =
-                classify_victim_outcome(&iso, &victim, sig) == VictimOutcome::Passed;
-            prior_isolated.push(iso);
+        match resolve_victim_isolation(&victim, &plan.test_order, &uninstrumented_runs, sig) {
+            VictimIsolationScope::Concrete {
+                oracle_victim,
+                isolated_order,
+            }
+            | VictimIsolationScope::WholeClass {
+                oracle_victim,
+                isolated_order,
+            } if plan.test_order.len() > isolated_order.len() => {
+                let mut isolated = plan.clone();
+                isolated.test_order = isolated_order;
+                let iso = executor.run_uninstrumented(&isolated)?;
+                victim_passed_alone =
+                    classify_victim_outcome(&iso, &oracle_victim, sig) == VictimOutcome::Passed;
+                prior_isolated.push(iso);
+            }
+            _ => {}
         }
     }
     let all_uninstrumented_failed = all_matching_consistent && !victim_passed_alone;
@@ -5095,5 +5296,278 @@ mod tests {
         assert_eq!(probe_iso_fail.shuffled_failures, 5);
         assert_eq!(probe_iso_fail.isolated_passes, 2);
         assert_eq!(probe_iso_fail.isolated_failures, 1);
+    }
+
+    #[test]
+    fn class_level_victim_isolates_concrete_failing_method_not_first_passing_method() {
+        let dir = tempdir().unwrap();
+        let (mut cap, cap_path) = sample_capsule(dir.path());
+        // Class-level failure (`target = "com.example.ExampleTest"`) where the class contains
+        // both `alwaysPass` (listed first!) and `alwaysFail` (deterministic failure).
+        cap.test_runs = vec![
+            CapsuleTestRun {
+                task_path: ":test".to_string(),
+                class_name: Some("com.example.AlphaTest".to_string()),
+                method_name: "ok".to_string(),
+                outcome: "PASSED".to_string(),
+                duration_ms: 1,
+                fork: Some("Gradle Test Executor 0".to_string()),
+                order: 0,
+                ..Default::default()
+            },
+            CapsuleTestRun {
+                task_path: ":test".to_string(),
+                class_name: Some("com.example.ExampleTest".to_string()),
+                method_name: "alwaysPass".to_string(),
+                outcome: "PASSED".to_string(),
+                duration_ms: 1,
+                fork: Some("Gradle Test Executor 0".to_string()),
+                order: 1,
+                ..Default::default()
+            },
+            CapsuleTestRun {
+                task_path: ":test".to_string(),
+                class_name: Some("com.example.ExampleTest".to_string()),
+                method_name: "alwaysFail".to_string(),
+                outcome: "FAILED".to_string(),
+                duration_ms: 2,
+                failure_message: Some("always fails deterministically".to_string()),
+                failure_stack: vec!["at com.example.ExampleTest.alwaysFail(ExampleTest.java:42)".to_string()],
+                exception_chain: vec![CapsuleExceptionEntry {
+                    r#type: Some("java.lang.AssertionError".to_string()),
+                    message: Some("always fails deterministically".to_string()),
+                }],
+                fork: Some("Gradle Test Executor 0".to_string()),
+                order: 2,
+                ..Default::default()
+            },
+        ];
+        cap.failures = vec![CapsuleFailure {
+            task_path: ":test".to_string(),
+            kind: "test_failure".to_string(),
+            summary: Some("java.lang.AssertionError: always fails deterministically".to_string()),
+            class_name: Some("com.example.ExampleTest".to_string()),
+            method_name: None,
+            fork: Some("Gradle Test Executor 0".to_string()),
+            exception_chain: Vec::new(),
+        }];
+        let mut plan = build_launch_plan(&cap, &cap_path).unwrap();
+        plan.target = "com.example.ExampleTest".to_string();
+        assert_eq!(
+            plan.test_order,
+            vec![
+                "com.example.AlphaTest#ok",
+                "com.example.ExampleTest#alwaysPass",
+                "com.example.ExampleTest#alwaysFail",
+            ]
+        );
+
+        let recorded_orders = std::rc::Rc::new(RefCell::new(Vec::<Vec<String>>::new()));
+        let orders_ref = recorded_orders.clone();
+        let det_exec = ScriptedExecutor::new(move |order| {
+            orders_ref.borrow_mut().push(order.to_vec());
+            let mut r = victim_pass_run(order);
+            if order
+                .iter()
+                .any(|t| t == "com.example.ExampleTest#alwaysFail")
+            {
+                r.passed = false;
+                r.exit_code = Some(1);
+                r.passed_tests
+                    .retain(|t| t != "com.example.ExampleTest#alwaysFail");
+                r.failed_tests.push(UninstrumentedTestFailure {
+                    test_id: "com.example.ExampleTest#alwaysFail".to_string(),
+                    failure_class: Some("java.lang.AssertionError".to_string()),
+                    message: Some("always fails deterministically".to_string()),
+                    stack_excerpt:
+                        "java.lang.AssertionError: always fails deterministically\n\tat com.example.ExampleTest.alwaysFail(ExampleTest.java:42)"
+                            .to_string(),
+                });
+            }
+            r
+        });
+
+        let sig = ExpectedSignature::from_exprs(&["always fails deterministically".to_string()]);
+        let stage2_runs = vec![
+            det_exec.run_uninstrumented(&plan).unwrap(),
+            det_exec.run_uninstrumented(&plan).unwrap(),
+            det_exec.run_uninstrumented(&plan).unwrap(),
+        ];
+
+        // 1) Isolation scope MUST pick `ExampleTest#alwaysFail`, NEVER `ExampleTest#alwaysPass`!
+        let probe = measure_order_dependence(
+            &det_exec,
+            &plan,
+            Some(&sig),
+            &stage2_runs,
+            &[],
+            3,
+        )
+        .unwrap();
+        assert!(
+            !probe.order_dependent,
+            "deterministic failing method must NEVER produce FlakeProven(Order): {probe:?}"
+        );
+        assert!(probe.isolated_failures >= 1);
+        assert_eq!(probe.isolated_passes, 0);
+        for run in probe.runs.iter().filter(|r| r.purpose == "isolated") {
+            assert_eq!(
+                run.order,
+                vec!["com.example.ExampleTest#alwaysFail".to_string()],
+                "isolation must run the failing method, not alwaysPass"
+            );
+        }
+
+        // 2) Multiple distinct concrete failing methods (`alwaysFail` + `secondFail`) must be rejected
+        //    as ambiguous rather than falsely isolating one method.
+        let mut plan_ambig = plan.clone();
+        plan_ambig
+            .test_order
+            .push("com.example.ExampleTest#secondFail".to_string());
+        let mut ambig_run = victim_pass_run(&plan_ambig.test_order);
+        ambig_run.passed = false;
+        ambig_run.exit_code = Some(1);
+        ambig_run.failed_tests = vec![
+            UninstrumentedTestFailure {
+                test_id: "com.example.ExampleTest#alwaysFail".to_string(),
+                failure_class: Some("java.lang.AssertionError".to_string()),
+                message: Some("always fails deterministically".to_string()),
+                stack_excerpt: String::new(),
+            },
+            UninstrumentedTestFailure {
+                test_id: "com.example.ExampleTest#secondFail".to_string(),
+                failure_class: Some("java.lang.AssertionError".to_string()),
+                message: Some("always fails deterministically".to_string()),
+                stack_excerpt: String::new(),
+            },
+        ];
+        let ambig_probe = measure_order_dependence(
+            &det_exec,
+            &plan_ambig,
+            Some(&sig),
+            &[ambig_run],
+            &[],
+            3,
+        )
+        .unwrap();
+        assert!(!ambig_probe.order_dependent);
+        assert!(
+            ambig_probe.detail.contains("multiple methods"),
+            "{}",
+            ambig_probe.detail
+        );
+
+        // 3) End-to-end `execute_repro_with_local_env` with a class-level victim (`target = ExampleTest`,
+        //    `test_order = [AlphaTest#ok, ExampleTest#alwaysPass, ExampleTest#alwaysFail]`):
+        //    Stage 2 + Stage 3 MUST isolate `ExampleTest#alwaysFail`, NEVER `ExampleTest#alwaysPass`,
+        //    and MUST NOT prove false `FlakeProven(Order)`.
+        let (mut e2e_cap, e2e_cap_path) = sample_capsule(dir.path());
+        e2e_cap.test_runs = vec![
+            CapsuleTestRun {
+                task_path: ":test".to_string(),
+                class_name: Some("com.example.AlphaTest".to_string()),
+                method_name: "ok".to_string(),
+                outcome: "PASSED".to_string(),
+                duration_ms: 1,
+                fork: Some("Gradle Test Executor 0".to_string()),
+                order: 0,
+                ..Default::default()
+            },
+            CapsuleTestRun {
+                task_path: ":test".to_string(),
+                class_name: Some("com.example.ExampleTest".to_string()),
+                method_name: "alwaysPass".to_string(),
+                outcome: "PASSED".to_string(),
+                duration_ms: 1,
+                fork: Some("Gradle Test Executor 0".to_string()),
+                order: 1,
+                ..Default::default()
+            },
+            CapsuleTestRun {
+                task_path: ":test".to_string(),
+                class_name: Some("com.example.ExampleTest".to_string()),
+                method_name: "alwaysFail".to_string(),
+                outcome: "PASSED".to_string(),
+                duration_ms: 2,
+                fork: Some("Gradle Test Executor 0".to_string()),
+                order: 2,
+                ..Default::default()
+            },
+        ];
+        e2e_cap.failures = vec![CapsuleFailure {
+            task_path: ":test".to_string(),
+            kind: "test_failure".to_string(),
+            summary: Some("java.lang.AssertionError: always fails deterministically".to_string()),
+            class_name: Some("com.example.ExampleTest".to_string()),
+            method_name: None,
+            fork: Some("Gradle Test Executor 0".to_string()),
+            exception_chain: vec![CapsuleExceptionEntry {
+                r#type: Some("java.lang.AssertionError".to_string()),
+                message: Some("always fails deterministically".to_string()),
+            }],
+        }];
+        let e2e_plan = build_launch_plan(&e2e_cap, &e2e_cap_path).unwrap();
+        assert_eq!(e2e_plan.target, "com.example.ExampleTest");
+        let e2e_cfg = repro_cfg(dir.path(), e2e_cap_path);
+        let mut e2e_det_proof = sample_proof(ProofVerdict::ProvenDeterministic, None);
+        e2e_det_proof.pivot = None;
+        e2e_det_proof.flipped_order = None;
+        e2e_det_proof.signature_matched = Some(true);
+        let mut e2e_exec = ScriptedExecutor::new(move |order| {
+            let mut r = victim_pass_run(order);
+            if order
+                .iter()
+                .any(|t| t == "com.example.ExampleTest#alwaysFail")
+            {
+                r.passed = false;
+                r.exit_code = Some(1);
+                r.passed_tests
+                    .retain(|t| t != "com.example.ExampleTest#alwaysFail");
+                r.failed_tests.push(UninstrumentedTestFailure {
+                    test_id: "com.example.ExampleTest#alwaysFail".to_string(),
+                    failure_class: Some("java.lang.AssertionError".to_string()),
+                    message: Some("always fails deterministically".to_string()),
+                    stack_excerpt:
+                        "java.lang.AssertionError: always fails deterministically".to_string(),
+                });
+            }
+            r
+        });
+        e2e_exec.guided = GuidedCheckOutcome {
+            total_schedules: 5,
+            passed: 0,
+            failed: 5,
+            failing_run_ids: vec!["det-fail".to_string()],
+            outcome_breakdown: OutcomeBreakdown {
+                target_failure: 5,
+                ..Default::default()
+            },
+            incidental_failing_run_ids: Vec::new(),
+        };
+        e2e_exec.records.insert(
+            "det-fail".to_string(),
+            guided_fail_record(
+                "det-fail",
+                "java.lang.AssertionError: always fails deterministically",
+            ),
+        );
+        e2e_exec.proof = Some(e2e_det_proof);
+        let e2e_report = execute_repro_with_local_env(
+            &e2e_cap,
+            &e2e_cfg,
+            &matching_local_env(),
+            true,
+            &e2e_exec,
+        )
+        .unwrap();
+        assert_eq!(e2e_report.verdict, ReproVerdict::DeterministicFailure);
+        let op = e2e_report.order_probe.as_ref().unwrap();
+        assert!(!op.order_dependent);
+        for run in op.runs.iter().filter(|r| r.purpose == "isolated") {
+            assert_eq!(
+                run.order,
+                vec!["com.example.ExampleTest#alwaysFail".to_string()]
+            );
+        }
     }
 }

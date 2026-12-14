@@ -47,21 +47,44 @@ public final class RewindVarHandles {
         final int kind;
         /** Owner internal name for field handles, null for array element handles. */
         final String owner;
+        final String fieldName;
         final String fieldId;
         final String descriptor;
         /** Interned owner name: the target the plain static-field hooks use ({@code ldc owner}). */
         final Object staticTarget;
+        final WeakReference<Class<?>> declaringClassRef;
+        final int fieldAccess;
+        final boolean ownerIsEnum;
+        final boolean resolvedDeclaring;
 
         Location(int kind, String owner, String fieldName) {
-            this(kind, owner, fieldName, "");
+            this(kind, owner, fieldName, "", null, 0, false, false);
         }
 
         Location(int kind, String owner, String fieldName, String descriptor) {
+            this(kind, owner, fieldName, descriptor, null, 0, false, false);
+        }
+
+        Location(
+                int kind,
+                String owner,
+                String fieldName,
+                String descriptor,
+                Class<?> declaringClass,
+                int fieldAccess,
+                boolean ownerIsEnum,
+                boolean resolvedDeclaring
+        ) {
             this.kind = kind;
             this.owner = owner;
+            this.fieldName = fieldName;
             this.fieldId = owner != null ? owner + "#" + fieldName : null;
             this.descriptor = descriptor != null ? descriptor : "";
             this.staticTarget = kind == KIND_STATIC_FIELD && owner != null ? owner.intern() : null;
+            this.declaringClassRef = declaringClass != null ? new WeakReference<Class<?>>(declaringClass) : null;
+            this.fieldAccess = fieldAccess;
+            this.ownerIsEnum = ownerIsEnum;
+            this.resolvedDeclaring = resolvedDeclaring;
         }
 
         /**
@@ -146,8 +169,25 @@ public final class RewindVarHandles {
         if (vh == null || recv == null || name == null) {
             return;
         }
-        put(vh, new Location(isStatic ? KIND_STATIC_FIELD : KIND_INSTANCE_FIELD,
-                recv.getName().replace('.', '/'), name, fieldDescriptor(fieldType)));
+        String descriptor = fieldDescriptor(fieldType);
+        Field declared = RewindScheduler.findDeclaringField(recv, name, descriptor);
+        Class<?> declaringClass = declared != null ? declared.getDeclaringClass() : recv;
+        if (descriptor.isEmpty() && declared != null) {
+            descriptor = fieldDescriptor(declared.getType());
+        }
+        String owner = declaringClass.getName().replace('.', '/');
+        int fieldAccess = declared != null
+                ? (declared.getModifiers() | (declared.isSynthetic() ? RewindStaticUndoLog.ACCESS_SYNTHETIC : 0))
+                : 0;
+        put(vh, new Location(
+                isStatic ? KIND_STATIC_FIELD : KIND_INSTANCE_FIELD,
+                owner,
+                name,
+                descriptor,
+                declaringClass,
+                fieldAccess,
+                declaringClass.isEnum(),
+                declared != null));
     }
 
     /** After {@code Lookup.unreflectVarHandle}. */
@@ -156,10 +196,17 @@ public final class RewindVarHandles {
             return;
         }
         boolean isStatic = Modifier.isStatic(field.getModifiers());
-        put(vh, new Location(isStatic ? KIND_STATIC_FIELD : KIND_INSTANCE_FIELD,
-                field.getDeclaringClass().getName().replace('.', '/'),
+        Class<?> declaringClass = field.getDeclaringClass();
+        int fieldAccess = field.getModifiers() | (field.isSynthetic() ? RewindStaticUndoLog.ACCESS_SYNTHETIC : 0);
+        put(vh, new Location(
+                isStatic ? KIND_STATIC_FIELD : KIND_INSTANCE_FIELD,
+                declaringClass.getName().replace('.', '/'),
                 field.getName(),
-                fieldDescriptor(field.getType())));
+                fieldDescriptor(field.getType()),
+                declaringClass,
+                fieldAccess,
+                declaringClass.isEnum(),
+                true));
     }
 
     /** After {@code MethodHandles.arrayElementVarHandle}. */
@@ -304,6 +351,59 @@ public final class RewindVarHandles {
     // ---------------------------------------------------------------------------------------------------------
     // Hooks of the rewritten VarHandle access (only reached when tracking() was true at the call site)
     // ---------------------------------------------------------------------------------------------------------
+
+    /**
+     * Captures the original binding in {@link RewindStaticUndoLog} (or marks the shared loader for retirement)
+     * before a mutating VarHandle operation executes, regardless of stale-read or race-detection settings.
+     */
+    public static void onBeforeWrite(Object vh) {
+        if (!RewindStaticUndoLog.ACTIVE || vh == null) {
+            return;
+        }
+        onBeforeWriteStaticUndo(vh);
+    }
+
+    public static void onBeforePreSuperWrite(String opName) {
+        if (!RewindStaticUndoLog.ACTIVE) {
+            return;
+        }
+        RewindStaticUndoLog.requireRetire("varhandle_pre_super_write:" + (opName != null ? opName : "unknown"));
+    }
+
+    static boolean isStaticUndoSkippedOwner(String ownerInternal) {
+        return ownerInternal.startsWith("java/")
+                || ownerInternal.startsWith("javax/")
+                || ownerInternal.startsWith("jdk/")
+                || ownerInternal.startsWith("sun/")
+                || ownerInternal.startsWith("com/sun/")
+                || ownerInternal.startsWith("org/jacoco/")
+                || ownerInternal.startsWith("dev/rewind/");
+    }
+
+    private static void onBeforeWriteStaticUndo(Object vh) {
+        Location loc = lookup(vh);
+        if (loc == null) {
+            if (RewindVarHandleSupport.coordinateCount(vh) <= 0) {
+                RewindStaticUndoLog.requireRetire("varhandle_unknown_static_write:" + describe(vh));
+            }
+            return;
+        }
+        if (loc.kind != KIND_STATIC_FIELD) {
+            return;
+        }
+        String owner = loc.owner;
+        if (owner == null || owner.isEmpty() || isStaticUndoSkippedOwner(owner)) {
+            return;
+        }
+        if (!loc.resolvedDeclaring || loc.descriptor.isEmpty()) {
+            RewindStaticUndoLog.requireRetire("varhandle_static_unresolved:" + owner + "." + loc.fieldName);
+            return;
+        }
+        Class<?> declaring = loc.declaringClassRef != null ? loc.declaringClassRef.get() : null;
+        int slotId = RewindStaticUndoLog.registerStaticField(
+                owner, loc.fieldName, loc.descriptor, loc.fieldAccess, loc.ownerIsEnum);
+        RewindStaticUndoLog.onBeforePutStatic(declaring, slotId);
+    }
 
     /** Runtime guard of the target-aware VarHandle path: stale reads, race detection, or CTA (A1:BC-12). */
     public static boolean tracking() {

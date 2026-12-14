@@ -45,6 +45,18 @@ final class RewindVarHandleSupport {
         }
     }
 
+    /** Number of coordinates of the VarHandle, or -1 if unknown / unavailable. */
+    static int coordinateCount(Object vh) {
+        if (!(vh instanceof VarHandle)) {
+            return -1;
+        }
+        try {
+            return ((VarHandle) vh).coordinateTypes().size();
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
     /**
      * Whether the weak CAS {@code name} with {@code args} (coordinates, expected, new; boxed) at a call site of type
      * {@code descriptor} would complete without throwing: access mode supported, call-site type accepted (exact

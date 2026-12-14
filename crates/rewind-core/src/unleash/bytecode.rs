@@ -97,6 +97,8 @@ struct ClassFacts {
     static_read_keys: BTreeSet<String>,
     file_written_paths: BTreeSet<String>,
     file_read_paths: BTreeSet<String>,
+    mutation_unknown: bool,
+    mutation_unknown_note: Option<String>,
     refs: BTreeSet<String>,
     super_class: Option<String>,
 }
@@ -1026,6 +1028,865 @@ fn resolve_static_field<'a>(
     (owner, None)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ArrayVal {
+    /// Known project static-array fields this value may alias.
+    static_keys: BTreeSet<String>,
+    /// True if this value may originate from an unescaped local array allocation.
+    may_be_local_fresh: bool,
+    /// Allocation site bitmask used to propagate aliasing if a fresh array escapes.
+    fresh_ids: u64,
+    /// True if this value may originate from an unknown/parameter/instance/returned array.
+    may_be_unknown: bool,
+    is_cat2: bool,
+}
+
+impl ArrayVal {
+    fn scalar(is_cat2: bool) -> Self {
+        Self {
+            is_cat2,
+            ..Self::default()
+        }
+    }
+
+    fn static_field(key: String) -> Self {
+        let mut static_keys = BTreeSet::new();
+        static_keys.insert(key);
+        Self {
+            static_keys,
+            ..Self::default()
+        }
+    }
+
+    fn fresh(bit: u64) -> Self {
+        Self {
+            may_be_local_fresh: true,
+            fresh_ids: bit,
+            ..Self::default()
+        }
+    }
+
+    fn unknown(is_cat2: bool) -> Self {
+        Self {
+            may_be_unknown: true,
+            is_cat2,
+            ..Self::default()
+        }
+    }
+
+    fn join(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for k in &other.static_keys {
+            if self.static_keys.insert(k.clone()) {
+                changed = true;
+            }
+        }
+        if other.may_be_local_fresh && !self.may_be_local_fresh {
+            self.may_be_local_fresh = true;
+            changed = true;
+        }
+        let merged_ids = self.fresh_ids | other.fresh_ids;
+        if merged_ids != self.fresh_ids {
+            self.fresh_ids = merged_ids;
+            changed = true;
+        }
+        if other.may_be_unknown && !self.may_be_unknown {
+            self.may_be_unknown = true;
+            changed = true;
+        }
+        changed
+    }
+
+    fn mark_escaped(&mut self, fresh_mask: u64, escaped_to_static: &BTreeSet<String>) {
+        if (self.fresh_ids & fresh_mask) == 0 {
+            return;
+        }
+        if escaped_to_static.is_empty() {
+            self.may_be_unknown = true;
+        } else {
+            self.static_keys.extend(escaped_to_static.iter().cloned());
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ArrayFrameState {
+    stack: Vec<ArrayVal>,
+    locals: Vec<ArrayVal>,
+}
+
+impl ArrayFrameState {
+    fn join(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        let min_stack = self.stack.len().min(other.stack.len());
+        if self.stack.len() > min_stack {
+            let drop_prefix = self.stack.len() - min_stack;
+            self.stack.drain(..drop_prefix);
+            changed = true;
+        }
+        for i in 0..min_stack {
+            let s_idx = self.stack.len() - 1 - i;
+            let o_idx = other.stack.len() - 1 - i;
+            if self.stack[s_idx].join(&other.stack[o_idx]) {
+                changed = true;
+            }
+        }
+        if other.locals.len() > self.locals.len() {
+            let old_len = self.locals.len();
+            self.locals
+                .extend(other.locals[old_len..].iter().cloned());
+            changed = true;
+        }
+        for (slot, o_val) in self.locals.iter_mut().zip(other.locals.iter()) {
+            if slot.join(o_val) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn escape_fresh(&mut self, fresh_mask: u64, escaped_to_static: &BTreeSet<String>) {
+        if fresh_mask == 0 {
+            return;
+        }
+        for v in &mut self.stack {
+            v.mark_escaped(fresh_mask, escaped_to_static);
+        }
+        for v in &mut self.locals {
+            v.mark_escaped(fresh_mask, escaped_to_static);
+        }
+    }
+}
+
+fn pop_arr_or_unknown(stack: &mut Vec<ArrayVal>) -> ArrayVal {
+    stack.pop().unwrap_or_else(|| ArrayVal::unknown(false))
+}
+
+fn ins_local_slot(ins: &Instruction) -> Option<usize> {
+    match ins.operand {
+        Operand::Local(ix) => Some(usize::from(ix)),
+        Operand::UByte(ix) => Some(usize::from(ix)),
+        _ => None,
+    }
+}
+
+fn is_readonly_array_call(owner: &str, name: &str) -> bool {
+    (owner == "java/util/Arrays"
+        && matches!(
+            name,
+            "equals"
+                | "deepEquals"
+                | "hashCode"
+                | "deepHashCode"
+                | "toString"
+                | "deepToString"
+                | "copyOf"
+                | "copyOfRange"
+                | "binarySearch"
+                | "mismatch"
+                | "compare"
+                | "compareUnsigned"
+                | "stream"
+        ))
+        || (owner == "java/nio/file/Path" && name == "of")
+        || (owner == "java/nio/file/Paths" && name == "get")
+        || (owner == "java/lang/String" && matches!(name, "format" | "valueOf"))
+}
+
+fn may_hold_array_type(desc: &str) -> bool {
+    desc.starts_with('[')
+        || matches!(
+            desc,
+            "Ljava/lang/Object;" | "Ljava/lang/Cloneable;" | "Ljava/io/Serializable;"
+        )
+}
+
+fn analyze_array_mutations_in_method(
+    cv: &ClassView<'_>,
+    method: &crate::classfile::parser::MethodView<'_>,
+    code: &CodeView<'_>,
+    instrs: &[Instruction],
+    index_fields: &BTreeMap<(String, String, String), FieldFacts>,
+    super_of: &BTreeMap<String, Option<String>>,
+    interfaces_of: &BTreeMap<String, Vec<String>>,
+    is_project: &dyn Fn(&str) -> bool,
+    facts: &mut ClassFacts,
+) {
+    if instrs.is_empty() {
+        return;
+    }
+    let in_clinit = method.name == "<clinit>";
+    let has_array_store_or_copy = instrs.iter().any(|ins| {
+        matches!(ins.opcode, 0x4f..=0x56)
+            || (matches!(ins.opcode, 0xb8 | 0xb9)
+                && matches!(
+                    ins.operand,
+                    Operand::CpIndex(_) | Operand::InvokeInterface { .. }
+                ))
+    });
+    if !has_array_store_or_copy {
+        return;
+    }
+
+    let mut bci_to_idx = BTreeMap::new();
+    for (idx, ins) in instrs.iter().enumerate() {
+        bci_to_idx.insert(ins.bci, idx);
+    }
+
+    let mut cfg_succs = vec![Vec::new(); instrs.len()];
+    let mut exc_succs = vec![Vec::new(); instrs.len()];
+    for (idx, ins) in instrs.iter().enumerate() {
+        let falls_through = !matches!(
+            ins.opcode,
+            0xa7 | 0xc8 | 0xa8 | 0xc9 | 0xa9 | 0xaa | 0xab | 0xac..=0xb1 | 0xbf
+        );
+        if falls_through && idx + 1 < instrs.len() {
+            cfg_succs[idx].push(idx + 1);
+        }
+        match &ins.operand {
+            Operand::Branch(off) => {
+                if let Ok(target) = u32::try_from(i64::from(ins.bci) + i64::from(*off)) {
+                    if let Some(&t_idx) = bci_to_idx.get(&target) {
+                        cfg_succs[idx].push(t_idx);
+                    }
+                }
+            }
+            Operand::TableSwitch {
+                default_offset,
+                offsets,
+                ..
+            } => {
+                if let Ok(t) = u32::try_from(i64::from(ins.bci) + i64::from(*default_offset)) {
+                    if let Some(&t_idx) = bci_to_idx.get(&t) {
+                        cfg_succs[idx].push(t_idx);
+                    }
+                }
+                for off in offsets {
+                    if let Ok(t) = u32::try_from(i64::from(ins.bci) + i64::from(*off)) {
+                        if let Some(&t_idx) = bci_to_idx.get(&t) {
+                            cfg_succs[idx].push(t_idx);
+                        }
+                    }
+                }
+            }
+            Operand::LookupSwitch {
+                default_offset,
+                pairs,
+            } => {
+                if let Ok(t) = u32::try_from(i64::from(ins.bci) + i64::from(*default_offset)) {
+                    if let Some(&t_idx) = bci_to_idx.get(&t) {
+                        cfg_succs[idx].push(t_idx);
+                    }
+                }
+                for (_, off) in pairs {
+                    if let Ok(t) = u32::try_from(i64::from(ins.bci) + i64::from(*off)) {
+                        if let Some(&t_idx) = bci_to_idx.get(&t) {
+                            cfg_succs[idx].push(t_idx);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        for h in &code.exception_table {
+            if u32::from(h.start_pc) <= ins.bci && ins.bci < u32::from(h.end_pc) {
+                if let Some(&h_idx) = bci_to_idx.get(&u32::from(h.handler_pc)) {
+                    exc_succs[idx].push(h_idx);
+                }
+            }
+        }
+    }
+
+    let mut init_locals = vec![ArrayVal::scalar(false); usize::from(code.max_locals).max(8)];
+    let is_static_method = (method.access_flags & ACC_STATIC) != 0;
+    let mut param_slot = usize::from(!is_static_method);
+    for pty in parse_descriptor_param_types(&method.descriptor) {
+        let is_cat2 = pty == "J" || pty == "D";
+        if param_slot >= init_locals.len() && param_slot < 4096 {
+            init_locals.resize(param_slot + 1, ArrayVal::scalar(false));
+        }
+        if param_slot < init_locals.len() && may_hold_array_type(pty) {
+            init_locals[param_slot] = ArrayVal::unknown(is_cat2);
+        } else if param_slot < init_locals.len() {
+            init_locals[param_slot] = ArrayVal::scalar(is_cat2);
+        }
+        param_slot += if is_cat2 { 2 } else { 1 };
+    }
+    let init_state = ArrayFrameState {
+        stack: Vec::new(),
+        locals: init_locals,
+    };
+
+    let mut in_states: Vec<Option<ArrayFrameState>> = vec![None; instrs.len()];
+    let mut visits = vec![0usize; instrs.len()];
+    let mut worklist = VecDeque::new();
+    in_states[0] = Some(init_state.clone());
+    worklist.push_back(0usize);
+
+    let mut astore_obs: BTreeMap<usize, ArrayVal> = BTreeMap::new();
+    let mut alloc_bits: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut next_bit_idx = 0usize;
+    let mut alloc_bit_for = |idx: usize| -> u64 {
+        *alloc_bits.entry(idx).or_insert_with(|| {
+            let bit = 1u64 << (next_bit_idx % 64);
+            next_bit_idx += 1;
+            bit
+        })
+    };
+
+    let mut next_unvisited_scan = 0usize;
+    loop {
+        if worklist.is_empty() {
+            while next_unvisited_scan < instrs.len() {
+                if in_states[next_unvisited_scan].is_none() {
+                    let is_handler = code
+                        .exception_table
+                        .iter()
+                        .any(|h| u32::from(h.handler_pc) == instrs[next_unvisited_scan].bci);
+                    if is_handler {
+                        let mut catch_seed = init_state.clone();
+                        catch_seed.stack.push(ArrayVal::scalar(false));
+                        in_states[next_unvisited_scan] = Some(catch_seed);
+                        worklist.push_back(next_unvisited_scan);
+                        next_unvisited_scan += 1;
+                        break;
+                    }
+                }
+                next_unvisited_scan += 1;
+            }
+            if worklist.is_empty() {
+                break;
+            }
+        }
+
+        let Some(idx) = worklist.pop_front() else {
+            break;
+        };
+        if visits[idx] >= 32 {
+            facts.mutation_unknown = true;
+            facts.mutation_unknown_note.get_or_insert_with(|| {
+                format!(
+                    "array-origin dataflow exceeded visit cap in {}.{}{}",
+                    dotted(&cv.this_class),
+                    method.name,
+                    method.descriptor
+                )
+            });
+            break;
+        }
+        visits[idx] += 1;
+
+        let Some(mut state) = in_states[idx].clone() else {
+            continue;
+        };
+        if !exc_succs[idx].is_empty() {
+            let ex_state = ArrayFrameState {
+                stack: vec![ArrayVal::scalar(false)],
+                locals: state.locals.clone(),
+            };
+            for &h_idx in &exc_succs[idx] {
+                let changed = match &mut in_states[h_idx] {
+                    Some(existing) => existing.join(&ex_state),
+                    slot @ None => {
+                        *slot = Some(ex_state.clone());
+                        true
+                    }
+                };
+                if changed {
+                    worklist.push_back(h_idx);
+                }
+            }
+        }
+
+        let ins = &instrs[idx];
+        let cp_idx = match ins.operand {
+            Operand::CpIndex(ix) => Some(ix),
+            Operand::InvokeInterface { cp_index, .. } => Some(cp_index),
+            _ => None,
+        };
+
+        match ins.opcode {
+            0x00 | 0x84 | 0xa7 | 0xa8 | 0xa9 | 0xc0 | 0xc8 | 0xc9 => {}
+            0x01..=0x11 => {
+                let is_cat2 = matches!(ins.opcode, 0x09 | 0x0a | 0x0e | 0x0f);
+                state.stack.push(ArrayVal::scalar(is_cat2));
+            }
+            0x12 | 0x13 => state.stack.push(ArrayVal::scalar(false)),
+            0x14 => state.stack.push(ArrayVal::scalar(true)),
+            0x15 | 0x17 | 0x1a..=0x1d | 0x22..=0x25 => state.stack.push(ArrayVal::scalar(false)),
+            0x16 | 0x18 | 0x1e..=0x21 | 0x26..=0x29 => state.stack.push(ArrayVal::scalar(true)),
+            0x19 => {
+                let slot = ins_local_slot(ins).unwrap_or(0);
+                let val = state
+                    .locals
+                    .get(slot)
+                    .cloned()
+                    .unwrap_or_else(|| ArrayVal::unknown(false));
+                state.stack.push(val);
+            }
+            0x2a..=0x2d => {
+                let slot = usize::from(ins.opcode - 0x2a);
+                let val = state
+                    .locals
+                    .get(slot)
+                    .cloned()
+                    .unwrap_or_else(|| ArrayVal::unknown(false));
+                state.stack.push(val);
+            }
+            0x32 => {
+                // aaload preserves multi-dimensional array origins (e.g. `State.matrix[0][0] = 1`).
+                let _index = pop_arr_or_unknown(&mut state.stack);
+                let arr = pop_arr_or_unknown(&mut state.stack);
+                state.stack.push(ArrayVal {
+                    static_keys: arr.static_keys,
+                    may_be_local_fresh: arr.may_be_local_fresh,
+                    fresh_ids: arr.fresh_ids,
+                    may_be_unknown: arr.may_be_unknown,
+                    is_cat2: false,
+                });
+            }
+            0x2e..=0x31 | 0x33..=0x35 => {
+                let _ = pop_arr_or_unknown(&mut state.stack);
+                let _ = pop_arr_or_unknown(&mut state.stack);
+                state
+                    .stack
+                    .push(ArrayVal::scalar(matches!(ins.opcode, 0x2f | 0x31)));
+            }
+            0x36..=0x39 | 0x3b..=0x4a => {
+                let _ = pop_arr_or_unknown(&mut state.stack);
+            }
+            0x3a | 0x4b..=0x4e => {
+                let slot = if ins.opcode == 0x3a {
+                    ins_local_slot(ins).unwrap_or(0)
+                } else {
+                    usize::from(ins.opcode - 0x4b)
+                };
+                let val = pop_arr_or_unknown(&mut state.stack);
+                if slot >= state.locals.len() && slot < 4096 {
+                    state.locals.resize(slot + 1, ArrayVal::scalar(false));
+                }
+                if slot < state.locals.len() {
+                    state.locals[slot] = val;
+                }
+            }
+            0x4f..=0x56 => {
+                let val = pop_arr_or_unknown(&mut state.stack);
+                let _idx = pop_arr_or_unknown(&mut state.stack);
+                let arr = pop_arr_or_unknown(&mut state.stack);
+                astore_obs
+                    .entry(idx)
+                    .and_modify(|existing| {
+                        existing.join(&arr);
+                    })
+                    .or_insert_with(|| arr.clone());
+                if ins.opcode == 0x53 && val.fresh_ids != 0 && (!arr.static_keys.is_empty() || arr.may_be_unknown) {
+                    let target_static = if arr.may_be_unknown {
+                        BTreeSet::new()
+                    } else {
+                        arr.static_keys
+                    };
+                    state.escape_fresh(val.fresh_ids, &target_static);
+                }
+            }
+            0x57 => {
+                let _ = pop_arr_or_unknown(&mut state.stack);
+            }
+            0x58 => {
+                let v1 = pop_arr_or_unknown(&mut state.stack);
+                if !v1.is_cat2 {
+                    let _ = pop_arr_or_unknown(&mut state.stack);
+                }
+            }
+            0x59 => {
+                if let Some(top) = state.stack.last().cloned() {
+                    state.stack.push(top);
+                }
+            }
+            0x5a => {
+                if state.stack.len() >= 2 {
+                    let v1 = state.stack.pop().unwrap();
+                    let v2 = state.stack.pop().unwrap();
+                    state.stack.push(v1.clone());
+                    state.stack.push(v2);
+                    state.stack.push(v1);
+                }
+            }
+            0x5b => {
+                if let (Some(v1), Some(v2)) = (state.stack.pop(), state.stack.pop()) {
+                    if v2.is_cat2 {
+                        state.stack.push(v1.clone());
+                        state.stack.push(v2);
+                        state.stack.push(v1);
+                    } else if let Some(v3) = state.stack.pop() {
+                        state.stack.push(v1.clone());
+                        state.stack.push(v3);
+                        state.stack.push(v2);
+                        state.stack.push(v1);
+                    } else {
+                        state.stack.push(v2);
+                        state.stack.push(v1);
+                    }
+                }
+            }
+            0x5c => {
+                if let Some(v1) = state.stack.pop() {
+                    if v1.is_cat2 {
+                        state.stack.push(v1.clone());
+                        state.stack.push(v1);
+                    } else if let Some(v2) = state.stack.pop() {
+                        state.stack.push(v2.clone());
+                        state.stack.push(v1.clone());
+                        state.stack.push(v2);
+                        state.stack.push(v1);
+                    } else {
+                        state.stack.push(v1.clone());
+                        state.stack.push(v1);
+                    }
+                }
+            }
+            0x5d => {
+                if let (Some(v1), Some(v2)) = (state.stack.pop(), state.stack.pop()) {
+                    if v1.is_cat2 {
+                        state.stack.push(v1.clone());
+                        state.stack.push(v2);
+                        state.stack.push(v1);
+                    } else if let Some(v3) = state.stack.pop() {
+                        state.stack.push(v2.clone());
+                        state.stack.push(v1.clone());
+                        state.stack.push(v3);
+                        state.stack.push(v2);
+                        state.stack.push(v1);
+                    }
+                }
+            }
+            0x5e => {
+                if let Some(v1) = state.stack.pop() {
+                    if let Some(v2) = state.stack.pop() {
+                        if v1.is_cat2 && v2.is_cat2 {
+                            state.stack.push(v1.clone());
+                            state.stack.push(v2);
+                            state.stack.push(v1);
+                        } else if v1.is_cat2 && !v2.is_cat2 {
+                            if let Some(v3) = state.stack.pop() {
+                                state.stack.push(v1.clone());
+                                state.stack.push(v3);
+                                state.stack.push(v2);
+                                state.stack.push(v1);
+                            } else {
+                                state.stack.push(v2);
+                                state.stack.push(v1);
+                            }
+                        } else if !v1.is_cat2 && !v2.is_cat2 {
+                            if let Some(v3) = state.stack.pop() {
+                                if v3.is_cat2 {
+                                    state.stack.push(v2.clone());
+                                    state.stack.push(v1.clone());
+                                    state.stack.push(v3);
+                                    state.stack.push(v2);
+                                    state.stack.push(v1);
+                                } else if let Some(v4) = state.stack.pop() {
+                                    state.stack.push(v2.clone());
+                                    state.stack.push(v1.clone());
+                                    state.stack.push(v4);
+                                    state.stack.push(v3);
+                                    state.stack.push(v2);
+                                    state.stack.push(v1);
+                                } else {
+                                    state.stack.push(v3);
+                                    state.stack.push(v2);
+                                    state.stack.push(v1);
+                                }
+                            } else {
+                                state.stack.push(v2);
+                                state.stack.push(v1);
+                            }
+                        } else {
+                            state.stack.push(v2);
+                            state.stack.push(v1);
+                        }
+                    } else {
+                        state.stack.push(v1);
+                    }
+                }
+            }
+            0x5f => {
+                let n = state.stack.len();
+                if n >= 2 {
+                    state.stack.swap(n - 1, n - 2);
+                }
+            }
+            0x74..=0x77 | 0x85..=0x93 => {
+                let _ = pop_arr_or_unknown(&mut state.stack);
+                let is_cat2 = matches!(ins.opcode, 0x75 | 0x77 | 0x85 | 0x87 | 0x8a | 0x8c | 0x8d | 0x8f);
+                state.stack.push(ArrayVal::scalar(is_cat2));
+            }
+            0x60..=0x73 | 0x78..=0x83 | 0x94..=0x98 => {
+                let _ = pop_arr_or_unknown(&mut state.stack);
+                let _ = pop_arr_or_unknown(&mut state.stack);
+                let is_cat2 = matches!(
+                    ins.opcode,
+                    0x61 | 0x63
+                        | 0x65
+                        | 0x67
+                        | 0x69
+                        | 0x6b
+                        | 0x6d
+                        | 0x6f
+                        | 0x71
+                        | 0x73
+                        | 0x79
+                        | 0x7b
+                        | 0x7d
+                        | 0x7f
+                        | 0x81
+                        | 0x83
+                );
+                state.stack.push(ArrayVal::scalar(is_cat2));
+            }
+            0x99..=0x9e | 0xc2 | 0xc3 | 0xc6 | 0xc7 | 0xaa | 0xab | 0xac..=0xb0 | 0xbf => {
+                let _ = pop_arr_or_unknown(&mut state.stack);
+            }
+            0x9f..=0xa6 => {
+                let _ = pop_arr_or_unknown(&mut state.stack);
+                let _ = pop_arr_or_unknown(&mut state.stack);
+            }
+            0xb1 => {}
+            0xb2 => {
+                if let Some(mr) = cp_idx.and_then(|ix| cv.cp.member_ref(ix).ok()) {
+                    let desc = &*mr.descriptor;
+                    if may_hold_array_type(desc) {
+                        if is_project(&*mr.owner) {
+                            let (decl_owner, _) = resolve_static_field(
+                                &mr.owner,
+                                &mr.name,
+                                desc,
+                                super_of,
+                                interfaces_of,
+                                index_fields,
+                            );
+                            let key = format!("{}.{}", dotted(decl_owner), mr.name);
+                            state.stack.push(ArrayVal::static_field(key));
+                        } else {
+                            state.stack.push(ArrayVal::unknown(false));
+                        }
+                    } else {
+                        state
+                            .stack
+                            .push(ArrayVal::scalar(matches!(desc, "J" | "D")));
+                    }
+                } else {
+                    state.stack.push(ArrayVal::unknown(false));
+                }
+            }
+            0xb3 => {
+                let val = pop_arr_or_unknown(&mut state.stack);
+                if val.fresh_ids != 0 {
+                    let mut static_set = BTreeSet::new();
+                    if let Some(mr) = cp_idx.and_then(|ix| cv.cp.member_ref(ix).ok()) {
+                        if !in_clinit && is_project(&*mr.owner) {
+                            let (decl_owner, _) = resolve_static_field(
+                                &mr.owner,
+                                &mr.name,
+                                &mr.descriptor,
+                                super_of,
+                                interfaces_of,
+                                index_fields,
+                            );
+                            static_set.insert(format!("{}.{}", dotted(decl_owner), mr.name));
+                        }
+                    }
+                    state.escape_fresh(val.fresh_ids, &static_set);
+                }
+            }
+            0xb4 => {
+                let _obj = pop_arr_or_unknown(&mut state.stack);
+                if let Some(mr) = cp_idx.and_then(|ix| cv.cp.member_ref(ix).ok()) {
+                    let desc = &*mr.descriptor;
+                    if may_hold_array_type(desc) {
+                        state.stack.push(ArrayVal::unknown(false));
+                    } else {
+                        state
+                            .stack
+                            .push(ArrayVal::scalar(matches!(desc, "J" | "D")));
+                    }
+                } else {
+                    state.stack.push(ArrayVal::unknown(false));
+                }
+            }
+            0xb5 => {
+                let val = pop_arr_or_unknown(&mut state.stack);
+                let _obj = pop_arr_or_unknown(&mut state.stack);
+                if val.fresh_ids != 0 {
+                    state.escape_fresh(val.fresh_ids, &BTreeSet::new());
+                }
+            }
+            0xb6..=0xb9 => {
+                let Some(mr) = cp_idx.and_then(|ix| cv.cp.member_ref(ix).ok()) else {
+                    state.stack.clear();
+                    for &next_idx in &cfg_succs[idx] {
+                        let changed = match &mut in_states[next_idx] {
+                            Some(existing) => existing.join(&state),
+                            slot @ None => {
+                                *slot = Some(state.clone());
+                                true
+                            }
+                        };
+                        if changed {
+                            worklist.push_back(next_idx);
+                        }
+                    }
+                    continue;
+                };
+                let param_count = descriptor_param_count(&mr.descriptor);
+                let mut args = vec![ArrayVal::default(); param_count];
+                for slot in args.iter_mut().rev() {
+                    *slot = pop_arr_or_unknown(&mut state.stack);
+                }
+                let recv = if ins.opcode == 0xb8 {
+                    None
+                } else {
+                    Some(pop_arr_or_unknown(&mut state.stack))
+                };
+                let owner = mr.owner.as_ref();
+                let name = mr.name.as_ref();
+                if owner == "java/lang/System" && name == "arraycopy" {
+                    if let Some(dst) = args.get(2) {
+                        astore_obs
+                            .entry(idx)
+                            .and_modify(|existing| {
+                                existing.join(dst);
+                            })
+                            .or_insert_with(|| dst.clone());
+                    }
+                } else if (owner == "java/util/Arrays"
+                    && matches!(
+                        name,
+                        "fill"
+                            | "sort"
+                            | "parallelSort"
+                            | "parallelPrefix"
+                            | "setAll"
+                            | "parallelSetAll"
+                    ))
+                    || (owner == "java/lang/reflect/Array" && name.starts_with("set"))
+                {
+                    if let Some(arr) = args.first() {
+                        astore_obs
+                            .entry(idx)
+                            .and_modify(|existing| {
+                                existing.join(arr);
+                            })
+                            .or_insert_with(|| arr.clone());
+                    }
+                }
+                if !is_readonly_array_call(owner, name) {
+                    let mut escape_mask = recv.as_ref().map_or(0, |r| r.fresh_ids);
+                    for a in &args {
+                        escape_mask |= a.fresh_ids;
+                    }
+                    state.escape_fresh(escape_mask, &BTreeSet::new());
+                }
+                let ret = descriptor_return_type(&mr.descriptor);
+                if ret != "V" {
+                    if may_hold_array_type(ret) {
+                        state.stack.push(ArrayVal::unknown(false));
+                    } else {
+                        state
+                            .stack
+                            .push(ArrayVal::scalar(matches!(ret, "J" | "D")));
+                    }
+                }
+            }
+            0xba => {
+                if let Operand::InvokeDynamic { cp_index } = ins.operand {
+                    if let Ok(indy) = cv.cp.invoke_dynamic(cp_index) {
+                        let mut escape_mask = 0u64;
+                        for _ in 0..descriptor_param_count(&indy.descriptor) {
+                            escape_mask |= pop_arr_or_unknown(&mut state.stack).fresh_ids;
+                        }
+                        state.escape_fresh(escape_mask, &BTreeSet::new());
+                        let ret = descriptor_return_type(&indy.descriptor);
+                        if ret != "V" {
+                            if may_hold_array_type(ret) {
+                                state.stack.push(ArrayVal::unknown(false));
+                            } else {
+                                state
+                                    .stack
+                                    .push(ArrayVal::scalar(matches!(ret, "J" | "D")));
+                            }
+                        }
+                    }
+                }
+            }
+            0xbb => state.stack.push(ArrayVal::scalar(false)),
+            0xbc | 0xbd => {
+                let _ = pop_arr_or_unknown(&mut state.stack);
+                let bit = alloc_bit_for(idx);
+                state.stack.push(ArrayVal::fresh(bit));
+            }
+            0xbe | 0xc1 => {
+                let _ = pop_arr_or_unknown(&mut state.stack);
+                state.stack.push(ArrayVal::scalar(false));
+            }
+            0xc5 => {
+                let dims = match ins.operand {
+                    Operand::MultiANewArray { dimensions, .. } => usize::from(dimensions),
+                    _ => 1,
+                };
+                for _ in 0..dims {
+                    let _ = pop_arr_or_unknown(&mut state.stack);
+                }
+                let bit = alloc_bit_for(idx);
+                state.stack.push(ArrayVal::fresh(bit));
+            }
+            _ => {}
+        }
+
+        for &next_idx in &cfg_succs[idx] {
+            let changed = match &mut in_states[next_idx] {
+                Some(existing) => existing.join(&state),
+                slot @ None => {
+                    *slot = Some(state.clone());
+                    true
+                }
+            };
+            if changed {
+                worklist.push_back(next_idx);
+            }
+        }
+    }
+
+    if !in_clinit {
+        for arr in astore_obs.into_values() {
+            if !arr.static_keys.is_empty() {
+                facts.risk.static_writes += 1;
+                facts.static_written_keys.extend(arr.static_keys);
+            } else if arr.may_be_unknown || !arr.may_be_local_fresh {
+                facts.mutation_unknown = true;
+                facts.mutation_unknown_note.get_or_insert_with(|| {
+                    format!(
+                        "uncertain array mutation in {}.{}{}",
+                        dotted(&cv.this_class),
+                        method.name,
+                        method.descriptor
+                    )
+                });
+            }
+            if arr.may_be_unknown && !facts.mutation_unknown {
+                facts.mutation_unknown = true;
+                facts.mutation_unknown_note.get_or_insert_with(|| {
+                    format!(
+                        "uncertain array mutation in {}.{}{}",
+                        dotted(&cv.this_class),
+                        method.name,
+                        method.descriptor
+                    )
+                });
+            }
+        }
+    }
+}
+
 fn compute_facts(
     cv: &ClassView<'_>,
     index_fields: &BTreeMap<(String, String, String), FieldFacts>,
@@ -1065,6 +1926,17 @@ fn compute_facts(
             continue;
         };
         analyze_file_paths_in_method(cv, code, &instrs, &mut facts);
+        analyze_array_mutations_in_method(
+            cv,
+            m,
+            code,
+            &instrs,
+            index_fields,
+            super_of,
+            interfaces_of,
+            is_project,
+            &mut facts,
+        );
         let in_clinit = m.name == "<clinit>";
         let mut pending_static_collection: Option<(String, usize)> = None;
         for (i, ins) in instrs.iter().enumerate() {
@@ -1435,6 +2307,12 @@ impl ClassFactsTable {
             let Some(f) = self.facts.get(&name) else {
                 continue;
             };
+            if f.mutation_unknown {
+                unknown = true;
+                if let Some(reason) = &f.mutation_unknown_note {
+                    note.get_or_insert_with(|| reason.clone());
+                }
+            }
             add_risk(&mut profile.risk, &f.risk);
             profile
                 .static_written_keys
@@ -1492,6 +2370,7 @@ impl ClassFactsTable {
                 break;
             }
         }
+        profile.risk_unknown = unknown;
         (profile, unknown, note)
     }
 }
@@ -2639,6 +3518,178 @@ mod tests {
             e.writer_test == "fx.SubWriterTest"
                 && e.reader_test == "fx.BaseReaderTest"
                 && e.resource_key == "fx.BaseState.state"
+        }));
+    }
+
+    #[test]
+    fn k_stat_10_tracks_static_array_writes_and_marks_uncertain_array_mutations_unknown() {
+        fn add_helper_method(
+            b: &mut ClassBuilder,
+            access: u16,
+            name: &str,
+            desc: &str,
+            code: Vec<u8>,
+        ) {
+            b.add_method_full(
+                access,
+                name,
+                desc,
+                6,
+                4,
+                Some(code),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+
+        // State holds static arrays (1D, 2D, static final) and an opaque getter.
+        let mut state_cls = ClassBuilder::new("fx/ArrState");
+        state_cls.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "VALUES", "[I");
+        state_cls.add_field(ACC_PUBLIC | ACC_STATIC, "matrix", "[[I");
+        add_helper_method(
+            &mut state_cls,
+            ACC_PUBLIC | ACC_STATIC,
+            "getExternal",
+            "()[I",
+            vec![0x01, 0xb0], // aconst_null; areturn
+        );
+        // <clinit> writing VALUES[0] = 7 must NOT count as a test mutation.
+        let f_cl_vals = state_cls.add_fieldref("fx/ArrState", "VALUES", "[I");
+        let mut clinit_code = vec![0x05, 0xbc, 10]; // iconst_2; newarray int
+        clinit_code.push(0x59); // dup
+        clinit_code.extend_from_slice(&op_u16(0xb3, f_cl_vals)); // putstatic VALUES
+        clinit_code.extend_from_slice(&[0x03, 0x10, 7, 0x4f, 0xb1]); // iconst_0; bipush 7; iastore; return
+        add_helper_method(&mut state_cls, ACC_STATIC, "<clinit>", "()V", clinit_code);
+
+        // 1. Direct static array mutation: ArrState.VALUES[0] = 1;
+        let mut direct_writer = ClassBuilder::new("fx/ArrDirectWriterTest");
+        let f_dw = direct_writer.add_fieldref("fx/ArrState", "VALUES", "[I");
+        let mut dw_code = Vec::new();
+        dw_code.extend_from_slice(&op_u16(0xb2, f_dw)); // getstatic VALUES
+        dw_code.extend_from_slice(&[0x03, 0x04, 0x4f, 0xb1]); // iconst_0; iconst_1; iastore; return
+        add_annotated_test_method(
+            &mut direct_writer,
+            "mutatesDirect",
+            "Lorg/junit/jupiter/api/Test;",
+            dw_code,
+        );
+
+        // 2. Local variable alias + ternary/branch index + 2D matrix:
+        //    int[] a = ArrState.VALUES; a[1] = 2; ArrState.matrix[0][0] = 3;
+        let mut alias_writer = ClassBuilder::new("fx/ArrAliasWriterTest");
+        let f_aw_vals = alias_writer.add_fieldref("fx/ArrState", "VALUES", "[I");
+        let f_aw_mat = alias_writer.add_fieldref("fx/ArrState", "matrix", "[[I");
+        let mut aw_code = Vec::new();
+        aw_code.extend_from_slice(&op_u16(0xb2, f_aw_vals));
+        aw_code.extend_from_slice(&[0x4c, 0x2b, 0x04, 0x05, 0x4f]); // astore_1; aload_1; iconst_1; iconst_2; iastore
+        aw_code.extend_from_slice(&op_u16(0xb2, f_aw_mat));
+        aw_code.extend_from_slice(&[0x03, 0x32, 0x03, 0x06, 0x4f, 0xb1]); // iconst_0; aaload; iconst_0; iconst_3; iastore; return
+        add_annotated_test_method(
+            &mut alias_writer,
+            "mutatesAliasAndMatrix",
+            "Lorg/junit/jupiter/api/Test;",
+            aw_code,
+        );
+
+        // 3. Reader test reading ArrState.VALUES[0] (must NOT be pruned because DirectWriter mutates VALUES).
+        let mut arr_reader = ClassBuilder::new("fx/ArrReaderTest");
+        let f_ar = arr_reader.add_fieldref("fx/ArrState", "VALUES", "[I");
+        let mut ar_code = Vec::new();
+        ar_code.extend_from_slice(&op_u16(0xb2, f_ar));
+        ar_code.extend_from_slice(&[0x03, 0x2e, 0x57, 0xb1]); // iconst_0; iaload; pop; return
+        add_annotated_test_method(
+            &mut arr_reader,
+            "readsArray",
+            "Lorg/junit/jupiter/api/Test;",
+            ar_code,
+        );
+
+        // 4. Uncertain array mutation via method parameter / getter return:
+        //    ArrState.getExternal()[0] = 1; -> risk_unknown = true -> never pruned!
+        let mut uncertain_test = ClassBuilder::new("fx/ArrUncertainMutationTest");
+        let m_ext = uncertain_test.add_methodref("fx/ArrState", "getExternal", "()[I");
+        let mut u_code = Vec::new();
+        u_code.extend_from_slice(&op_u16(0xb8, m_ext));
+        u_code.extend_from_slice(&[0x03, 0x04, 0x4f, 0xb1]); // iconst_0; iconst_1; iastore; return
+        add_annotated_test_method(
+            &mut uncertain_test,
+            "mutatesUncertain",
+            "Lorg/junit/jupiter/api/Test;",
+            u_code,
+        );
+
+        // 5. Pure local array creation + store + varargs String[] AASTORE:
+        //    int[] local = new int[2]; local[0] = 1; String[] strs = new String[1]; strs[0] = "ok";
+        //    Must stay pure and BE pruned!
+        let mut local_pure = ClassBuilder::new("fx/ArrLocalPureTest");
+        let c_str = local_pure.add_class("java/lang/String");
+        let l_ok = local_pure.add_string("ok");
+        let mut lp_code = Vec::new();
+        lp_code.extend_from_slice(&[0x05, 0xbc, 10, 0x4c, 0x2b, 0x03, 0x04, 0x4f]); // int[2] -> local[0]=1
+        lp_code.push(0x04); // iconst_1
+        lp_code.extend_from_slice(&op_u16(0xbd, c_str)); // anewarray String
+        lp_code.extend_from_slice(&[0x59, 0x03, 0x12, l_ok as u8, 0x53, 0x57, 0xb1]); // dup; iconst_0; ldc "ok"; aastore; pop; return
+        add_annotated_test_method(
+            &mut local_pure,
+            "pureLocalArrays",
+            "Lorg/junit/jupiter/api/Test;",
+            lp_code,
+        );
+
+        let mut idx = ClassIndex::default();
+        idx.insert_bytes("", state_cls.build());
+        idx.insert_bytes("", direct_writer.build());
+        idx.insert_bytes("", alias_writer.build());
+        idx.insert_bytes("", arr_reader.build());
+        idx.insert_bytes("", uncertain_test.build());
+        idx.insert_bytes("", local_pure.build());
+
+        let table = ClassFactsTable::build(&idx);
+        let names: BTreeSet<String> = idx.class_names().cloned().collect();
+        let classes = enumerate_test_classes(&table, &names, "m");
+        let by_name: BTreeMap<&str, &TestClassInfo> =
+            classes.iter().map(|c| (c.class_name.as_str(), c)).collect();
+
+        let dw = by_name["fx.ArrDirectWriterTest"];
+        assert!(!dw.risk_unknown);
+        assert!(dw.profile.risk.static_writes >= 1, "{:?}", dw.profile.risk);
+        assert!(dw.profile.static_written_keys.contains("fx.ArrState.VALUES"));
+
+        let aw = by_name["fx.ArrAliasWriterTest"];
+        assert!(!aw.risk_unknown);
+        assert!(aw.profile.risk.static_writes >= 2, "{:?}", aw.profile.risk);
+        assert!(aw.profile.static_written_keys.contains("fx.ArrState.VALUES"));
+        assert!(aw.profile.static_written_keys.contains("fx.ArrState.matrix"));
+
+        let um = by_name["fx.ArrUncertainMutationTest"];
+        assert!(um.risk_unknown);
+        assert!(um.profile.risk_unknown);
+
+        let lp = by_name["fx.ArrLocalPureTest"];
+        assert!(!lp.risk_unknown);
+        assert_eq!(lp.profile.risk.static_writes, 0);
+        assert!(lp.profile.static_written_keys.is_empty());
+
+        let profiles: Vec<TestRiskProfile> = classes.iter().map(|c| c.profile.clone()).collect();
+        let prune = prune_pure_tests(&profiles);
+        assert_eq!(
+            prune.pruned_pure_tests,
+            vec!["fx.ArrLocalPureTest".to_string()],
+            "only pure local-array test should be pruned; got {prune:?}"
+        );
+        assert!(prune
+            .retained_for_order_pollution
+            .contains(&"fx.ArrDirectWriterTest".to_string()));
+        assert!(prune
+            .retained_for_order_pollution
+            .contains(&"fx.ArrReaderTest".to_string()));
+        assert!(prune.pollution_edges.iter().any(|e| {
+            e.writer_test == "fx.ArrDirectWriterTest"
+                && e.reader_test == "fx.ArrReaderTest"
+                && e.resource_key == "fx.ArrState.VALUES"
         }));
     }
 }

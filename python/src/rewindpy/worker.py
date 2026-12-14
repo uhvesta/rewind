@@ -32,6 +32,7 @@ from .protocol import (
 from .runtime import (
     RewindSession,
     RewindUnsupportedPythonError,
+    _UnconsumedTargetReturn,
     classify_unconsumed_target_return,
     ensure_supported_python,
     mark_active_target_not_reached,
@@ -217,34 +218,146 @@ def _is_unsupported_coroutine_call_failure(
 
 
 _UNSUPPORTED_UNITTEST_PREFIX = "Synchronous unittest.TestCase method"
+_UNCONSUMED_PYTEST_RETURN_PREFIX = "Unconsumed pytest test return"
+_STDLIB_TESTCASE_CALL_SETUP = unittest.TestCase._callSetUp
 _STDLIB_TESTCASE_CALL_METHOD = unittest.TestCase._callTestMethod
+_STDLIB_TESTCASE_CALL_TEARDOWN = unittest.TestCase._callTearDown
+_STDLIB_TESTCASE_CALL_CLEANUP = unittest.TestCase._callCleanup
+_STDLIB_ISOLATED_CALL_SETUP = unittest.IsolatedAsyncioTestCase._callSetUp
+_STDLIB_ISOLATED_CALL_METHOD = unittest.IsolatedAsyncioTestCase._callTestMethod
+_STDLIB_ISOLATED_CALL_TEARDOWN = unittest.IsolatedAsyncioTestCase._callTearDown
+_STDLIB_ISOLATED_CALL_CLEANUP = unittest.IsolatedAsyncioTestCase._callCleanup
 _UNITTEST_GUARD_LOCK = _orig.orig_Lock()
 _UNITTEST_GUARD_DEPTH = 0
+_ORIG_TESTCASE_CALL_SETUP: Any = None
 _ORIG_TESTCASE_CALL_METHOD: Any = None
+_ORIG_TESTCASE_CALL_TEARDOWN: Any = None
+_ORIG_TESTCASE_CALL_CLEANUP: Any = None
+_ORIG_ISOLATED_CALL_SETUP: Any = None
+_ORIG_ISOLATED_CALL_METHOD: Any = None
+_ORIG_ISOLATED_CALL_TEARDOWN: Any = None
+_ORIG_ISOLATED_CALL_CLEANUP: Any = None
 _UNITTEST_GUARD_SINK: contextvars.ContextVar[list[tuple[str, str]] | None] = (
     contextvars.ContextVar("_UNITTEST_GUARD_SINK", default=None)
 )
+_UNITTEST_GUARD_TRACKER: contextvars.ContextVar[_UnittestExecutionTracker | None] = (
+    contextvars.ContextVar("_UNITTEST_GUARD_TRACKER", default=None)
+)
+
+
+class _PytestHarnessFailureError(RuntimeError):
+    """Harness failure surfaced to RewindScheduler as failure.kind == 'harness_error'."""
+
+    _rewind_failure_kind = "harness_error"
+
+
+class _UnconsumedPytestReturnError(_PytestHarnessFailureError):
+    """Raised when a pytest test is a generator/asyncgen or returns an unconsumed value."""
 
 
 class _UnsupportedUnittestMethodError(RuntimeError):
     """Raised when synchronous unittest.TestCase._callTestMethod gets coroutine/generator/asyncgen."""
 
 
+class _UnittestExecutionTracker:
+    """Tracks per-TestCase phase transitions across setup, _callTestMethod, and tearDown/cleanups."""
+
+    def __init__(self) -> None:
+        self._phases: dict[int, str] = {}
+        self._setup_ok: set[int] = set()
+        self._entered: set[int] = set()
+        self._marked_on_entry: set[int] = set()
+        self._rejected_returns: set[int] = set()
+        self._exc_phases: dict[int, tuple[str, BaseException]] = {}
+
+    def reset_for_setup(self, test_self: Any) -> None:
+        obj_id = id(test_self)
+        self._phases[obj_id] = "setup"
+        self._setup_ok.discard(obj_id)
+        self._entered.discard(obj_id)
+        self._marked_on_entry.discard(obj_id)
+        self._rejected_returns.discard(obj_id)
+
+    def mark_setup_finished(self, test_self: Any) -> None:
+        self._setup_ok.add(id(test_self))
+
+    def mark_entered_method(self, test_self: Any, *, marked_reached: bool = True) -> None:
+        obj_id = id(test_self)
+        self._phases[obj_id] = "body"
+        self._entered.add(obj_id)
+        if marked_reached:
+            self._marked_on_entry.add(obj_id)
+
+    def rollback_rejected_return(self, test_self: Any) -> None:
+        obj_id = id(test_self)
+        self._rejected_returns.add(obj_id)
+        self._entered.discard(obj_id)
+        self._marked_on_entry.discard(obj_id)
+
+    def mark_teardown(self, test_self: Any) -> None:
+        if self.has_body_executed(test_self):
+            self._phases[id(test_self)] = "teardown"
+
+    def record_exception_phase(self, exc: BaseException, phase: str) -> None:
+        # Keep the innermost phase (e.g. body before outer teardown/cleanup wrappers unwind).
+        self._exc_phases.setdefault(id(exc), (phase, exc))
+
+    def did_mark_reached_on_entry(self, test_self: Any) -> bool:
+        return id(test_self) in self._marked_on_entry
+
+    def has_body_executed(self, test_self: Any) -> bool:
+        obj_id = id(test_self)
+        if obj_id in self._rejected_returns:
+            return False
+        if obj_id in self._entered:
+            return True
+        cls = type(test_self)
+        call_method_fn = getattr(cls, "_callTestMethod", None)
+        if (
+            obj_id in self._setup_ok
+            and call_method_fn is not None
+            and call_method_fn is not _guarded_call_test_method
+            and call_method_fn is not _guarded_isolated_call_test_method
+        ):
+            return True
+        return False
+
+    def phase_for(self, test_self: Any) -> str:
+        return self._phases.get(id(test_self), "setup")
+
+    def phase_of_exception(self, test_self: Any, exc: BaseException | None) -> str:
+        if exc is not None:
+            rec = self._exc_phases.get(id(exc))
+            if rec is not None and rec[1] is exc:
+                return rec[0]
+        if not self.has_body_executed(test_self):
+            return "setup"
+        if self.phase_for(test_self) == "teardown":
+            return "teardown"
+        return "body"
+
+
 def _unwrap_callable_target(fn: Any) -> Any:
+    """Resolve bound methods and functools.partial without unwrapping synchronous @functools.wraps adapters."""
     target = getattr(fn, "__func__", fn)
     while isinstance(target, functools.partial):
         target = target.func
-    try:
-        target = inspect.unwrap(target)
-    except Exception:
-        pass
-    while isinstance(target, functools.partial):
-        target = target.func
+        target = getattr(target, "__func__", target)
     return target
 
 
 def _is_unsupported_sync_unittest_callable(method: Any) -> str | None:
     target = _unwrap_callable_target(method)
+    if (
+        not inspect.isroutine(target)
+        and not inspect.isfunction(target)
+        and not inspect.ismethod(target)
+        and not inspect.isclass(target)
+        and callable(target)
+    ):
+        call_attr = getattr(type(target), "__call__", None)
+        if call_attr is not None:
+            target = _unwrap_callable_target(call_attr)
     if inspect.iscoroutinefunction(target):
         return "coroutine function"
     if inspect.isasyncgenfunction(target):
@@ -280,6 +393,38 @@ def _record_guarded_unittest_rejection(test_id: str, msg: str) -> None:
         sink.append((test_id, msg))
 
 
+def _guarded_call_setup(test_self: unittest.TestCase) -> Any:
+    tracker = _UNITTEST_GUARD_TRACKER.get()
+    if tracker is not None:
+        tracker.reset_for_setup(test_self)
+    orig_fn = _ORIG_TESTCASE_CALL_SETUP or _STDLIB_TESTCASE_CALL_SETUP
+    try:
+        res = orig_fn(test_self)
+    except BaseException as exc:
+        if tracker is not None:
+            tracker.record_exception_phase(exc, "setup")
+        raise
+    if tracker is not None:
+        tracker.mark_setup_finished(test_self)
+    return res
+
+
+def _guarded_isolated_call_setup(test_self: unittest.IsolatedAsyncioTestCase) -> Any:
+    tracker = _UNITTEST_GUARD_TRACKER.get()
+    if tracker is not None:
+        tracker.reset_for_setup(test_self)
+    orig_fn = _ORIG_ISOLATED_CALL_SETUP or _STDLIB_ISOLATED_CALL_SETUP
+    try:
+        res = orig_fn(test_self)
+    except BaseException as exc:
+        if tracker is not None:
+            tracker.record_exception_phase(exc, "setup")
+        raise
+    if tracker is not None:
+        tracker.mark_setup_finished(test_self)
+    return res
+
+
 def _guarded_call_test_method(test_self: unittest.TestCase, method: Any) -> Any:
     test_id = test_self.id() if hasattr(test_self, "id") else repr(test_self)
     callable_kind = _is_unsupported_sync_unittest_callable(method)
@@ -291,13 +436,24 @@ def _guarded_call_test_method(test_self: unittest.TestCase, method: Any) -> Any:
         )
         _record_guarded_unittest_rejection(test_id, msg)
         raise _UnsupportedUnittestMethodError(msg)
+    tracker = _UNITTEST_GUARD_TRACKER.get()
+    if tracker is not None:
+        tracker.mark_entered_method(test_self, marked_reached=True)
+    mark_active_target_reached(test_id)
     orig_fn = _ORIG_TESTCASE_CALL_METHOD
-    if orig_fn is None or orig_fn is _STDLIB_TESTCASE_CALL_METHOD:
-        ret = method()
-    else:
-        ret = orig_fn(test_self, method)
+    try:
+        if orig_fn is None or orig_fn is _STDLIB_TESTCASE_CALL_METHOD:
+            ret = method()
+        else:
+            ret = orig_fn(test_self, method)
+    except BaseException as exc:
+        if tracker is not None:
+            tracker.record_exception_phase(exc, "body")
+        raise
     ret_kind = _is_unsupported_sync_unittest_return(ret)
     if ret_kind is not None:
+        if tracker is not None:
+            tracker.rollback_rejected_return(test_self)
         msg = (
             f"{_UNSUPPORTED_UNITTEST_PREFIX} {test_id} returned an unconsumed {ret_kind} "
             f"that unittest.TestCase._callTestMethod discards; use "
@@ -308,30 +464,151 @@ def _guarded_call_test_method(test_self: unittest.TestCase, method: Any) -> Any:
     return ret
 
 
+def _guarded_isolated_call_test_method(
+    test_self: unittest.IsolatedAsyncioTestCase, method: Any
+) -> Any:
+    test_id = test_self.id() if hasattr(test_self, "id") else repr(test_self)
+    tracker = _UNITTEST_GUARD_TRACKER.get()
+    if tracker is not None:
+        tracker.mark_entered_method(test_self, marked_reached=True)
+    mark_active_target_reached(test_id)
+    orig_fn = _ORIG_ISOLATED_CALL_METHOD or _STDLIB_ISOLATED_CALL_METHOD
+    try:
+        return orig_fn(test_self, method)
+    except BaseException as exc:
+        if tracker is not None:
+            tracker.record_exception_phase(exc, "body")
+        raise
+
+
+def _guarded_call_teardown(test_self: unittest.TestCase) -> Any:
+    tracker = _UNITTEST_GUARD_TRACKER.get()
+    if tracker is not None:
+        tracker.mark_teardown(test_self)
+    orig_fn = _ORIG_TESTCASE_CALL_TEARDOWN or _STDLIB_TESTCASE_CALL_TEARDOWN
+    try:
+        return orig_fn(test_self)
+    except BaseException as exc:
+        if tracker is not None:
+            tracker.record_exception_phase(exc, "teardown")
+        raise
+
+
+def _guarded_isolated_call_teardown(test_self: unittest.IsolatedAsyncioTestCase) -> Any:
+    tracker = _UNITTEST_GUARD_TRACKER.get()
+    if tracker is not None:
+        tracker.mark_teardown(test_self)
+    orig_fn = _ORIG_ISOLATED_CALL_TEARDOWN or _STDLIB_ISOLATED_CALL_TEARDOWN
+    try:
+        return orig_fn(test_self)
+    except BaseException as exc:
+        if tracker is not None:
+            tracker.record_exception_phase(exc, "teardown")
+        raise
+
+
+def _guarded_call_cleanup(
+    test_self: unittest.TestCase, function: Any, *args: Any, **kwargs: Any
+) -> Any:
+    tracker = _UNITTEST_GUARD_TRACKER.get()
+    phase = "teardown"
+    if tracker is not None:
+        if tracker.has_body_executed(test_self):
+            tracker.mark_teardown(test_self)
+            phase = "teardown"
+        else:
+            phase = "setup"
+    orig_fn = _ORIG_TESTCASE_CALL_CLEANUP or _STDLIB_TESTCASE_CALL_CLEANUP
+    try:
+        return orig_fn(test_self, function, *args, **kwargs)
+    except BaseException as exc:
+        if tracker is not None:
+            tracker.record_exception_phase(exc, phase)
+        raise
+
+
+def _guarded_isolated_call_cleanup(
+    test_self: unittest.IsolatedAsyncioTestCase, function: Any, *args: Any, **kwargs: Any
+) -> Any:
+    tracker = _UNITTEST_GUARD_TRACKER.get()
+    phase = "teardown"
+    if tracker is not None:
+        if tracker.has_body_executed(test_self):
+            tracker.mark_teardown(test_self)
+            phase = "teardown"
+        else:
+            phase = "setup"
+    orig_fn = _ORIG_ISOLATED_CALL_CLEANUP or _STDLIB_ISOLATED_CALL_CLEANUP
+    try:
+        return orig_fn(test_self, function, *args, **kwargs)
+    except BaseException as exc:
+        if tracker is not None:
+            tracker.record_exception_phase(exc, phase)
+        raise
+
+
 @contextlib.contextmanager
 def _guard_sync_unittest_methods(
     sink: list[tuple[str, str]] | None = None,
-) -> Iterator[None]:
-    """Reject async/generator/asyncgen test methods only on ordinary sync unittest.TestCase."""
-    global _UNITTEST_GUARD_DEPTH, _ORIG_TESTCASE_CALL_METHOD
+    tracker: _UnittestExecutionTracker | None = None,
+) -> Iterator[_UnittestExecutionTracker]:
+    """Guard unittest setup/method/teardown phases and reject unawaited sync TestCase methods."""
+    global _UNITTEST_GUARD_DEPTH
+    global _ORIG_TESTCASE_CALL_SETUP, _ORIG_TESTCASE_CALL_METHOD
+    global _ORIG_TESTCASE_CALL_TEARDOWN, _ORIG_TESTCASE_CALL_CLEANUP
+    global _ORIG_ISOLATED_CALL_SETUP, _ORIG_ISOLATED_CALL_METHOD
+    global _ORIG_ISOLATED_CALL_TEARDOWN, _ORIG_ISOLATED_CALL_CLEANUP
+    eff_tracker = tracker if tracker is not None else _UnittestExecutionTracker()
     sink_token = _UNITTEST_GUARD_SINK.set(sink) if sink is not None else None
+    tracker_token = _UNITTEST_GUARD_TRACKER.set(eff_tracker)
     with _UNITTEST_GUARD_LOCK:
         if _UNITTEST_GUARD_DEPTH == 0:
+            _ORIG_TESTCASE_CALL_SETUP = unittest.TestCase._callSetUp
             _ORIG_TESTCASE_CALL_METHOD = unittest.TestCase._callTestMethod
+            _ORIG_TESTCASE_CALL_TEARDOWN = unittest.TestCase._callTearDown
+            _ORIG_TESTCASE_CALL_CLEANUP = unittest.TestCase._callCleanup
+            _ORIG_ISOLATED_CALL_SETUP = unittest.IsolatedAsyncioTestCase._callSetUp
+            _ORIG_ISOLATED_CALL_METHOD = unittest.IsolatedAsyncioTestCase._callTestMethod
+            _ORIG_ISOLATED_CALL_TEARDOWN = unittest.IsolatedAsyncioTestCase._callTearDown
+            _ORIG_ISOLATED_CALL_CLEANUP = unittest.IsolatedAsyncioTestCase._callCleanup
+            unittest.TestCase._callSetUp = _guarded_call_setup  # type: ignore[method-assign]
             unittest.TestCase._callTestMethod = _guarded_call_test_method  # type: ignore[method-assign]
+            unittest.TestCase._callTearDown = _guarded_call_teardown  # type: ignore[method-assign]
+            unittest.TestCase._callCleanup = _guarded_call_cleanup  # type: ignore[method-assign]
+            unittest.IsolatedAsyncioTestCase._callSetUp = _guarded_isolated_call_setup  # type: ignore[method-assign]
+            unittest.IsolatedAsyncioTestCase._callTestMethod = _guarded_isolated_call_test_method  # type: ignore[method-assign]
+            unittest.IsolatedAsyncioTestCase._callTearDown = _guarded_isolated_call_teardown  # type: ignore[method-assign]
+            unittest.IsolatedAsyncioTestCase._callCleanup = _guarded_isolated_call_cleanup  # type: ignore[method-assign]
         _UNITTEST_GUARD_DEPTH += 1
     try:
-        yield
+        yield eff_tracker
     finally:
         try:
             with _UNITTEST_GUARD_LOCK:
                 _UNITTEST_GUARD_DEPTH -= 1
                 if _UNITTEST_GUARD_DEPTH == 0:
+                    unittest.TestCase._callSetUp = _ORIG_TESTCASE_CALL_SETUP  # type: ignore[method-assign]
                     unittest.TestCase._callTestMethod = _ORIG_TESTCASE_CALL_METHOD  # type: ignore[method-assign]
+                    unittest.TestCase._callTearDown = _ORIG_TESTCASE_CALL_TEARDOWN  # type: ignore[method-assign]
+                    unittest.TestCase._callCleanup = _ORIG_TESTCASE_CALL_CLEANUP  # type: ignore[method-assign]
+                    unittest.IsolatedAsyncioTestCase._callSetUp = _ORIG_ISOLATED_CALL_SETUP  # type: ignore[method-assign]
+                    unittest.IsolatedAsyncioTestCase._callTestMethod = _ORIG_ISOLATED_CALL_METHOD  # type: ignore[method-assign]
+                    unittest.IsolatedAsyncioTestCase._callTearDown = _ORIG_ISOLATED_CALL_TEARDOWN  # type: ignore[method-assign]
+                    unittest.IsolatedAsyncioTestCase._callCleanup = _ORIG_ISOLATED_CALL_CLEANUP  # type: ignore[method-assign]
+                    _ORIG_TESTCASE_CALL_SETUP = None
                     _ORIG_TESTCASE_CALL_METHOD = None
+                    _ORIG_TESTCASE_CALL_TEARDOWN = None
+                    _ORIG_TESTCASE_CALL_CLEANUP = None
+                    _ORIG_ISOLATED_CALL_SETUP = None
+                    _ORIG_ISOLATED_CALL_METHOD = None
+                    _ORIG_ISOLATED_CALL_TEARDOWN = None
+                    _ORIG_ISOLATED_CALL_CLEANUP = None
         finally:
-            if sink_token is not None:
-                _UNITTEST_GUARD_SINK.reset(sink_token)
+            try:
+                _UNITTEST_GUARD_TRACKER.reset(tracker_token)
+            finally:
+                if sink_token is not None:
+                    _UNITTEST_GUARD_SINK.reset(sink_token)
 
 
 def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -> None:
@@ -346,10 +623,13 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
     from .scheduler import get_active_scheduler
 
     class _TargetReachedPlugin:
-        def __init__(self, fallback: str) -> None:
+        def __init__(self, fallback: str, tracker: _UnittestExecutionTracker) -> None:
             self.fallback_name = fallback
+            self._tracker = tracker
             self.first_failure: str | None = None
+            self.has_assertion_failure: bool = False
             self.executed = 0
+            self._executed_nodeids: list[str] = []
             self.skipped = 0
             self.first_skip: str | None = None
             self.unsupported_coro = 0
@@ -357,6 +637,11 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             self._unsupported_coro_reports: set[int] = set()
             self.unsupported_unittest_errors: list[str] = []
             self._unsupported_unittest_reports: set[int] = set()
+            self.unconsumed_return_errors: list[str] = []
+            self._unconsumed_return_reports: set[int] = set()
+            self._unconsumed_return_nodeids: set[str] = set()
+            self._setup_error_reports: set[int] = set()
+            self._setup_error_nodeids: set[str] = set()
             self._guard_rejected: list[tuple[str, str]] = []
             self._seen_guard_rejected: int = 0
             self.selected: int | None = None
@@ -396,9 +681,96 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             if begin is not None:
                 begin(getattr(item, "nodeid", None) or self.fallback_name)
 
-        def pytest_runtest_logreport(self, report: Any) -> None:
-            if id(report) in self._unsupported_unittest_reports:
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_pyfunc_call(self, pyfuncitem: Any) -> Any:
+            orig_obj = getattr(pyfuncitem, "obj", None)
+            if orig_obj is None:
+                yield
                 return
+            nodeid = getattr(pyfuncitem, "nodeid", None) or self.fallback_name
+            target = _unwrap_callable_target(orig_obj)
+            if inspect.isasyncgenfunction(target) or inspect.isgeneratorfunction(target):
+                kind = "async_generator" if inspect.isasyncgenfunction(target) else "generator"
+
+                def _reject_gen(*_args: Any, **_kwargs: Any) -> Any:
+                    raise _UnconsumedPytestReturnError(
+                        f"{_UNCONSUMED_PYTEST_RETURN_PREFIX} {nodeid} is an unconsumed {kind} function"
+                    )
+
+                pyfuncitem.obj = _reject_gen
+                try:
+                    yield
+                finally:
+                    pyfuncitem.obj = orig_obj
+                return
+
+            if inspect.iscoroutinefunction(target) or getattr(target, "_is_coroutine", False):
+                yield
+                return
+
+            def _checked_sync_call(*args: Any, **kwargs: Any) -> Any:
+                ret = orig_obj(*args, **kwargs)
+                if ret is not None:
+                    unconsumed = classify_unconsumed_target_return(ret, allow_coroutine=False)
+                    if inspect.iscoroutine(ret) or inspect.isgenerator(ret):
+                        try:
+                            ret.close()
+                        except Exception:
+                            pass
+                    kind_desc = (
+                        f"an unconsumed {unconsumed}"
+                        if unconsumed is not None
+                        else f"non-None value ({type(ret).__name__})"
+                    )
+                    raise _UnconsumedPytestReturnError(
+                        f"{_UNCONSUMED_PYTEST_RETURN_PREFIX} {nodeid} returned {kind_desc}; "
+                        "expected None"
+                    )
+                return None
+
+            try:
+                functools.update_wrapper(_checked_sync_call, orig_obj)
+            except Exception:
+                pass
+            pyfuncitem.obj = _checked_sync_call
+            try:
+                yield
+            finally:
+                pyfuncitem.obj = orig_obj
+
+        def pytest_warning_recorded(
+            self,
+            warning_message: Any,
+            when: str,
+            nodeid: str,
+            location: Any,
+        ) -> None:
+            cat = getattr(warning_message, "category", None)
+            msg_obj = getattr(warning_message, "message", None)
+            warn_cls = getattr(pytest, "PytestReturnNotNoneWarning", None)
+            coro_warn_cls = getattr(pytest, "PytestUnhandledCoroutineWarning", None)
+            if coro_warn_cls is not None and (
+                isinstance(msg_obj, coro_warn_cls)
+                or (isinstance(cat, type) and issubclass(cat, coro_warn_cls))
+            ):
+                return
+            if warn_cls is not None and (
+                isinstance(msg_obj, warn_cls)
+                or (isinstance(cat, type) and issubclass(cat, warn_cls))
+            ):
+                eff_nodeid = nodeid or self.fallback_name
+                if eff_nodeid not in self._unconsumed_return_nodeids:
+                    self._unconsumed_return_nodeids.add(eff_nodeid)
+                    self.unconsumed_return_errors.append(f"{eff_nodeid}: {msg_obj}")
+
+        def pytest_runtest_logreport(self, report: Any) -> None:
+            if (
+                id(report) in self._unsupported_unittest_reports
+                or id(report) in self._unconsumed_return_reports
+                or id(report) in self._setup_error_reports
+            ):
+                return
+            nodeid = getattr(report, "nodeid", None) or self.fallback_name
             wasxfail_msg = str(getattr(report, "wasxfail", "") or "")
             longrepr_msg = str(
                 getattr(report, "longreprtext", "") or getattr(report, "longrepr", "") or ""
@@ -408,9 +780,30 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                 or _UNSUPPORTED_UNITTEST_PREFIX in longrepr_msg
             ):
                 self._unsupported_unittest_reports.add(id(report))
-                nodeid = getattr(report, "nodeid", None) or self.fallback_name
                 detail = wasxfail_msg or longrepr_msg.strip().splitlines()[-1]
                 self.unsupported_unittest_errors.append(f"{nodeid}: {detail}")
+                return
+            if report.when in ("setup", "call") and (
+                nodeid in self._unconsumed_return_nodeids
+                or "yield tests were removed" in wasxfail_msg
+                or "yield tests were removed" in longrepr_msg
+                or (
+                    report.when == "call"
+                    and (
+                        _UNCONSUMED_PYTEST_RETURN_PREFIX in wasxfail_msg
+                        or _UNCONSUMED_PYTEST_RETURN_PREFIX in longrepr_msg
+                        or "PytestReturnNotNoneWarning" in wasxfail_msg
+                        or "PytestReturnNotNoneWarning" in longrepr_msg
+                    )
+                )
+            ):
+                self._unconsumed_return_reports.add(id(report))
+                if nodeid not in self._unconsumed_return_nodeids:
+                    self._unconsumed_return_nodeids.add(nodeid)
+                    detail = wasxfail_msg or longrepr_msg.strip().splitlines()[-1]
+                    self.unconsumed_return_errors.append(f"{nodeid}: {detail}")
+                return
+            if report.when == "call" and nodeid in self._setup_error_nodeids:
                 return
             if report.when == "call" and getattr(report, "failed", False):
                 if id(report) in self._unsupported_coro_reports:
@@ -419,13 +812,13 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                 if direct_msg is not None:
                     self.unsupported_coro += 1
                     if self.first_unsupported_coro is None:
-                        nodeid = getattr(report, "nodeid", None) or self.fallback_name
                         self.first_unsupported_coro = f"{nodeid}: {direct_msg}"
                     return
             if report.when == "call" and (report.passed or report.failed or hasattr(report, "wasxfail")):
                 # The call phase ran the body to an outcome (xfail/xpass also executed it).
                 self.executed += 1
-                mark_active_target_reached(getattr(report, "nodeid", None) or self.fallback_name)
+                self._executed_nodeids.append(nodeid)
+                mark_active_target_reached(nodeid)
             elif report.skipped and report.when in ("setup", "call"):
                 self.skipped += 1
                 if self.first_skip is None:
@@ -446,6 +839,37 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
             longrepr_msg = str(
                 getattr(rep, "longreprtext", "") or getattr(rep, "longrepr", "") or ""
             )
+            nodeid = getattr(item, "nodeid", None) or self.fallback_name
+            warn_cls = getattr(pytest, "PytestReturnNotNoneWarning", None)
+            coro_warn_cls = getattr(pytest, "PytestUnhandledCoroutineWarning", None)
+            is_warn_exc = bool(
+                warn_cls is not None
+                and isinstance(exc_val, warn_cls)
+                and not (coro_warn_cls is not None and isinstance(exc_val, coro_warn_cls))
+            )
+            if getattr(rep, "when", None) in ("setup", "call") and (
+                "yield tests were removed" in wasxfail_msg
+                or "yield tests were removed" in longrepr_msg
+                or (
+                    getattr(rep, "when", None) == "call"
+                    and (
+                        isinstance(exc_val, _UnconsumedPytestReturnError)
+                        or is_warn_exc
+                        or _UNCONSUMED_PYTEST_RETURN_PREFIX in wasxfail_msg
+                        or _UNCONSUMED_PYTEST_RETURN_PREFIX in longrepr_msg
+                        or "PytestReturnNotNoneWarning" in wasxfail_msg
+                        or "PytestReturnNotNoneWarning" in longrepr_msg
+                    )
+                )
+            ):
+                self._unconsumed_return_reports.add(id(rep))
+                self._unconsumed_return_nodeids.add(nodeid)
+                if isinstance(exc_val, _UnconsumedPytestReturnError) or is_warn_exc:
+                    detail = str(exc_val)
+                else:
+                    detail = wasxfail_msg or longrepr_msg.strip().splitlines()[-1]
+                self.unconsumed_return_errors.append(f"{nodeid}: {detail}")
+                return
             if getattr(rep, "when", None) == "call" and (
                 len(self._guard_rejected) > self._seen_guard_rejected
                 or isinstance(exc_val, _UnsupportedUnittestMethodError)
@@ -453,7 +877,6 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                 or _UNSUPPORTED_UNITTEST_PREFIX in longrepr_msg
             ):
                 self._unsupported_unittest_reports.add(id(rep))
-                nodeid = getattr(item, "nodeid", None) or self.fallback_name
                 if len(self._guard_rejected) > self._seen_guard_rejected:
                     new_msgs = self._guard_rejected[self._seen_guard_rejected :]
                     self._seen_guard_rejected = len(self._guard_rejected)
@@ -467,7 +890,6 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                 self.unsupported_unittest_errors.append(f"{nodeid}: {detail}")
                 return
             if getattr(rep, "failed", False):
-                nodeid = getattr(item, "nodeid", None) or self.fallback_name
                 if getattr(rep, "when", None) == "call":
                     coro_diag = _is_unsupported_coroutine_call_failure(
                         pytest_mod=pytest,
@@ -481,6 +903,28 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                         if self.first_unsupported_coro is None:
                             self.first_unsupported_coro = f"{nodeid}: {coro_diag}"
                         return
+                testcase = getattr(item, "instance", None)
+                is_unittest_item = isinstance(testcase, unittest.TestCase)
+                is_setup_or_teardown = getattr(rep, "when", None) in ("setup", "teardown")
+                is_body_assertion = False
+                if is_unittest_item:
+                    body_ran = self._tracker.has_body_executed(testcase)
+                    exc_phase = self._tracker.phase_of_exception(testcase, exc_val)
+                    if not body_ran or exc_phase == "setup":
+                        self._setup_error_reports.add(id(rep))
+                        self._setup_error_nodeids.add(nodeid)
+                    elif exc_phase == "body" and (
+                        isinstance(exc_val, (AssertionError, pytest.fail.Exception))
+                        or (exc_val is None and getattr(rep, "when", None) == "call")
+                    ):
+                        is_body_assertion = True
+                elif not is_setup_or_teardown:
+                    if isinstance(exc_val, (AssertionError, pytest.fail.Exception)) or (
+                        exc_val is None and getattr(rep, "when", None) == "call"
+                    ):
+                        is_body_assertion = True
+                if is_body_assertion:
+                    self.has_assertion_failure = True
                 if self.first_failure is None:
                     if excinfo is not None:
                         typename = getattr(excinfo, "typename", None) or type(excinfo.value).__name__
@@ -505,10 +949,11 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
     if not any(arg == "--tb" or arg.startswith("--tb=") for arg in pytest_args):
         base_args.append("--tb=short")
 
-    plugin = _TargetReachedPlugin(fallback_name)
+    tracker = _UnittestExecutionTracker()
+    plugin = _TargetReachedPlugin(fallback_name, tracker)
     saved_streams = _save_std_streams()
     try:
-        with _guard_sync_unittest_methods(sink=plugin._guard_rejected):
+        with _guard_sync_unittest_methods(sink=plugin._guard_rejected, tracker=tracker):
             rc = pytest.main(
                 [*base_args, *pytest_args],
                 plugins=[plugin],
@@ -517,8 +962,17 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
         _restore_std_streams(saved_streams)
     if plugin.aborted:
         return  # the scheduler's latched abort is the run's one result
+    effective_executed = sum(
+        1 for nid in plugin._executed_nodeids if nid not in plugin._unconsumed_return_nodeids
+    )
+    if plugin.unconsumed_return_errors:
+        if effective_executed == 0:
+            mark_active_target_not_reached(
+                f"{fallback_name} (not run: {plugin.unconsumed_return_errors[0]})"
+            )
+        raise _PytestHarnessFailureError("\n".join(plugin.unconsumed_return_errors))
     if plugin.unsupported_unittest_errors:
-        if plugin.executed == 0:
+        if effective_executed == 0:
             mark_active_target_not_reached(
                 f"{fallback_name} (not run: {plugin.unsupported_unittest_errors[0]})"
             )
@@ -528,18 +982,23 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
         rc != 0
         and plugin.unsupported_coro > 0
         and plugin.first_failure is None
-        and plugin.executed == 0
+        and effective_executed == 0
     )
     if rc not in (0, 5) and not not_found and not unsupported_coro_only:
+        if effective_executed == 0:
+            reason = plugin.first_failure or f"pytest exited with code {rc} before reaching target"
+            mark_active_target_not_reached(f"{fallback_name} (not run: {reason})")
         if plugin.first_failure:
-            raise AssertionError(f"{plugin.first_failure} (pytest exited with code {rc})")
+            exc_cls = AssertionError if plugin.has_assertion_failure else RuntimeError
+            raise exc_cls(f"{plugin.first_failure} (pytest exited with code {rc})")
         if plugin.unsupported_coro > 0:
             raise RuntimeError(
                 f"pytest could not execute async def test(s) without an async plugin: "
                 f"{plugin.first_unsupported_coro} (pytest exited with code {rc})"
             )
-        raise AssertionError(f"pytest exited with code {rc}")
-    if plugin.executed:
+        exc_cls = AssertionError if plugin.has_assertion_failure else RuntimeError
+        raise exc_cls(f"pytest exited with code {rc}")
+    if effective_executed:
         return
     if not_found:
         why = f"no tests collected ({plugin.not_found})"
@@ -662,6 +1121,10 @@ class _TargetTrackingTestResult(unittest.TextTestResult):
         self.executed: int = 0
         self._executed_test_ids: set[int] = set()
         self.unsupported_errors: list[tuple[Any, str]] = []
+        self.setup_errors: list[tuple[Any, str]] = []
+        self.teardown_errors: list[tuple[Any, str]] = []
+        self.body_errors: list[tuple[Any, str]] = []
+        self.body_failures: list[tuple[Any, str]] = []
 
     @staticmethod
     def _is_unsupported_err(err: Any) -> bool:
@@ -676,15 +1139,37 @@ class _TargetTrackingTestResult(unittest.TextTestResult):
         if isinstance(test, unittest.TestCase) and id(test) not in self._executed_test_ids:
             self._executed_test_ids.add(id(test))
             self.executed += 1
-            mark_active_target_reached(test.id())
+            tracker = _UNITTEST_GUARD_TRACKER.get()
+            if tracker is None or not tracker.did_mark_reached_on_entry(test):
+                mark_active_target_reached(test.id())
+
+    def _classify_err_phase(self, test: Any, err: Any, *, default_phase: str = "body") -> tuple[bool, str]:
+        if not isinstance(test, unittest.TestCase):
+            return False, "setup"
+        tracker = _UNITTEST_GUARD_TRACKER.get()
+        if tracker is None:
+            return True, default_phase
+        exc_val = err[1] if isinstance(err, tuple) and len(err) >= 2 and isinstance(err[1], BaseException) else None
+        body_ran = tracker.has_body_executed(test)
+        phase = tracker.phase_of_exception(test, exc_val)
+        return body_ran, phase
 
     def addSuccess(self, test: unittest.TestCase) -> None:
         self._record_executed(test)
         super().addSuccess(test)
 
     def addFailure(self, test: unittest.TestCase, err: Any) -> None:
-        self._record_executed(test)
+        body_ran, phase = self._classify_err_phase(test, err, default_phase="body")
         super().addFailure(test, err)
+        tb_text = self.failures[-1][1] if self.failures else ""
+        if not body_ran or phase == "setup":
+            self.setup_errors.append((test, tb_text))
+            return
+        self._record_executed(test)
+        if phase == "teardown":
+            self.teardown_errors.append((test, tb_text))
+        else:
+            self.body_failures.append((test, tb_text))
 
     def addError(self, test: Any, err: Any) -> None:
         if self._is_unsupported_err(err):
@@ -692,8 +1177,17 @@ class _TargetTrackingTestResult(unittest.TextTestResult):
             self.unsupported_errors.append((test, msg))
             super().addError(test, err)
             return
-        self._record_executed(test)
+        body_ran, phase = self._classify_err_phase(test, err, default_phase="setup")
         super().addError(test, err)
+        tb_text = self.errors[-1][1] if self.errors else ""
+        if not body_ran or phase == "setup":
+            self.setup_errors.append((test, tb_text))
+            return
+        self._record_executed(test)
+        if phase == "teardown":
+            self.teardown_errors.append((test, tb_text))
+        else:
+            self.body_errors.append((test, tb_text))
 
     def addExpectedFailure(self, test: unittest.TestCase, err: Any) -> None:
         if self._is_unsupported_err(err):
@@ -701,7 +1195,9 @@ class _TargetTrackingTestResult(unittest.TextTestResult):
             self.unsupported_errors.append((test, msg))
             super().addExpectedFailure(test, err)
             return
-        self._record_executed(test)
+        body_ran, phase = self._classify_err_phase(test, err, default_phase="body")
+        if body_ran and phase != "setup":
+            self._record_executed(test)
         super().addExpectedFailure(test, err)
 
     def addUnexpectedSuccess(self, test: unittest.TestCase) -> None:
@@ -709,8 +1205,24 @@ class _TargetTrackingTestResult(unittest.TextTestResult):
         super().addUnexpectedSuccess(test)
 
     def addSubTest(self, test: unittest.TestCase, subtest: Any, err: Any) -> None:
-        self._record_executed(test)
+        tracker = _UNITTEST_GUARD_TRACKER.get()
+        body_ran = True if tracker is None else tracker.has_body_executed(test)
+        if body_ran:
+            self._record_executed(test)
         super().addSubTest(test, subtest, err)
+        if err is not None:
+            tb_text = self._exc_info_to_string(err, test)
+            if not body_ran:
+                self.setup_errors.append((subtest, tb_text))
+            elif (
+                isinstance(err, tuple)
+                and len(err) >= 1
+                and isinstance(err[0], type)
+                and issubclass(err[0], test.failureException)
+            ):
+                self.body_failures.append((subtest, tb_text))
+            else:
+                self.body_errors.append((subtest, tb_text))
 
 
 def _finalize_unittest_result(result: _TargetTrackingTestResult | None, target: str) -> None:
@@ -728,10 +1240,19 @@ def _finalize_unittest_result(result: _TargetTrackingTestResult | None, target: 
             f"unsupported async/generator unittest method(s) for {target}:\n{details}"
         )
     if not result.wasSuccessful():
+        if result.executed == 0:
+            reason = "setUp failed before reaching target"
+            if result.setup_errors:
+                first_tb = str(result.setup_errors[0][1]).strip().splitlines()
+                tail = first_tb[-1] if first_tb else "setUp error"
+                reason = f"setUp error: {tail}"
+            mark_active_target_not_reached(f"{target} (not run: {reason})")
         parts = [f"{test}: {tb}" for test, tb in result.failures + result.errors]
         parts.extend(f"{test}: unexpected success" for test in result.unexpectedSuccesses)
         details = "\n".join(parts)
-        raise AssertionError(f"unittest failed for {target}\n{details}")
+        has_body_assertion = bool(result.body_failures or result.unexpectedSuccesses)
+        exc_cls = AssertionError if has_body_assertion else RuntimeError
+        raise exc_cls(f"unittest failed for {target}\n{details}")
     if result.executed > 0:
         return
     if result.skipped:
@@ -1028,7 +1549,7 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
                                 mark_active_target_reached(target)
                             try:
                                 ret = fn()
-                                unconsumed = classify_unconsumed_target_return(ret)
+                                unconsumed = classify_unconsumed_target_return(ret, allow_coroutine=True)
                                 if unconsumed is not None:
                                     mark_active_target_not_reached(
                                         f"{target} (not run: un-consumed {unconsumed})"
@@ -1072,11 +1593,17 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
                                         import asyncio
 
                                         ret = asyncio.run(ret)
-                                    unconsumed = classify_unconsumed_target_return(ret)
+                                    unconsumed = classify_unconsumed_target_return(ret, allow_coroutine=False)
                                     if unconsumed is not None:
+                                        if inspect.iscoroutine(ret) or inspect.isgenerator(ret):
+                                            try:
+                                                ret.close()
+                                            except Exception:
+                                                pass
                                         mark_active_target_not_reached(
                                             f"{target} (not run: un-consumed {unconsumed})"
                                         )
+                                        return _UnconsumedTargetReturn(unconsumed)
                                     return ret
                                 except Exception:
                                     _log_target_failure(target)

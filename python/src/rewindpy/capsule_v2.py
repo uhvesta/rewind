@@ -120,6 +120,26 @@ class WireFrame:
     peek: bool = False
 
 
+def validate_wire_byte_list(raw: Any, *, field_name: str = "payloadBytes") -> bytes:
+    """Validate and decode a byte sequence (bytes-like or list of ints in 0..255)."""
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return bytes(raw)
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(
+            f"{field_name} must be a list of byte integers in 0..255, got {type(raw).__name__}"
+        )
+    out = bytearray()
+    for elem in raw:
+        if isinstance(elem, bool) or not isinstance(elem, int):
+            raise ValueError(
+                f"{field_name} elements must be integers in 0..255, got {type(elem).__name__}"
+            )
+        if elem < 0 or elem > 255:
+            raise ValueError(f"{field_name} byte out of range (0..255): {elem}")
+        out.append(elem)
+    return bytes(out)
+
+
 @dataclass
 class EnvFileTable:
     env_vars: dict[str, str] = field(default_factory=dict)
@@ -931,7 +951,10 @@ class CapsuleV2:
                 protocol=WireProtocol[str(f["protocol"]).upper()],
                 direction=WireDirection[str(f["direction"]).upper()],
                 seq=int(f["seq"]),
-                payload_bytes=bytes(int(b) for b in f.get("payloadBytes", [])),
+                payload_bytes=validate_wire_byte_list(
+                    f["payloadBytes"] if "payloadBytes" in f else [],
+                    field_name="payloadBytes",
+                ),
                 peek=bool(f.get("peek", False)),
             )
             for f in data.get("wireFrames", [])
@@ -1205,6 +1228,7 @@ class CapsuleV2Recorder:
         if sync_ring_capacity < 0 or clock_rng_capacity < 0 or wire_frame_capacity < 0:
             raise ValueError("ring capacities must be non-negative")
         self._lock = _orig.orig_Lock()
+        self._freeze_cond = _orig.RawCondition(self._lock)
         self._output_path: Path | None = Path(output_path) if output_path is not None else None
         self._master_entropy_seed: int = int(master_entropy_seed) & _MASK64
         self._sync_ring: collections.deque[SyncRingEntry] = collections.deque(
@@ -1228,6 +1252,8 @@ class CapsuleV2Recorder:
         self._current_target_id: str = ""
         self._frozen: bool = False
         self._frozen_capsule: CapsuleV2 | None = None
+        self._freezing_tid: int | None = None
+        self._freeze_epoch: int = 0
         self._session_failed_paths: set[str] = set()
         self._rootpath: str | None = None
 
@@ -1264,6 +1290,9 @@ class CapsuleV2Recorder:
         self._wire_seq = 0
         self._frozen = False
         self._frozen_capsule = None
+        self._freezing_tid = None
+        self._freeze_epoch += 1
+        self._freeze_cond.notify_all()
 
     def begin_test(
         self,
@@ -1408,6 +1437,67 @@ class CapsuleV2Recorder:
                 self._workspace_files_seen.add(normalized)
                 self._workspace_files_read.append(normalized)
 
+    def _snapshot_entropy_header_locked(self) -> EntropyHeader:
+        eh = self._entropy_header
+        return EntropyHeader(
+            master_entropy_seed=eh.master_entropy_seed,
+            salt32l=eh.salt32l,
+            python_hash_seed=eh.python_hash_seed,
+            virtual_clock_epoch_ns=eh.virtual_clock_epoch_ns,
+            timezone=eh.timezone,
+            locale=eh.locale,
+        )
+
+    @staticmethod
+    def _assemble_capsule_from_snapshot(
+        *,
+        sync_ring: list[SyncRingEntry],
+        clock_rng_entries: list[ClockRngEntry],
+        wire_frames: list[WireFrame],
+        env_vars: dict[str, str],
+        sys_props: dict[str, str],
+        workspace_files_read: list[str],
+        worker_prefix_tests: list[str],
+        entropy_snapshot: EntropyHeader,
+        rootpath: str | None,
+        target_id: str,
+        exception_class: str,
+        message: str,
+        stack_frames: list[str] | None,
+        frozen_before_teardown: bool,
+        sampled_threads: list[SampledThread],
+    ) -> CapsuleV2:
+        env_file_table = EnvFileTable(
+            env_vars=env_vars,
+            sys_props=sys_props,
+            workspace_files_read=workspace_files_read,
+            worker_prefix_tests=worker_prefix_tests,
+        )
+        env_file_table.deduplicate_files()
+
+        raw_frames = [str(frame) for frame in (stack_frames or [])]
+        norm_frames = (
+            [_relativize_frame(frame, rootpath) for frame in raw_frames]
+            if rootpath
+            else raw_frames
+        )
+        failure_anchor = FailureAnchor(
+            target_id=str(target_id),
+            exception_class=str(exception_class),
+            message=str(message),
+            stack_frames=norm_frames,
+            frozen_before_teardown=bool(frozen_before_teardown),
+            sampled_threads=sampled_threads,
+        )
+        return CapsuleV2(
+            sync_ring=sync_ring,
+            entropy_header=entropy_snapshot,
+            clock_rng_entries=clock_rng_entries,
+            wire_frames=wire_frames,
+            env_file_table=env_file_table,
+            failure_anchor=failure_anchor,
+        )
+
     def freeze_on_failure(
         self,
         *,
@@ -1418,58 +1508,95 @@ class CapsuleV2Recorder:
         frozen_before_teardown: bool = True,
         sample_threads: bool = True,
     ) -> CapsuleV2:
+        cur_tid = _orig.orig_get_ident()
         with self._lock:
+            while self._frozen and self._frozen_capsule is None:
+                if self._freezing_tid == cur_tid:
+                    # Re-entrant freeze from inside _sample_live_threads() (e.g. Thread.is_alive hook).
+                    return self._assemble_capsule_from_snapshot(
+                        sync_ring=list(self._sync_ring),
+                        clock_rng_entries=list(self._clock_rng_entries),
+                        wire_frames=list(self._wire_frames),
+                        env_vars=dict(self._env_vars),
+                        sys_props=dict(self._sys_props),
+                        workspace_files_read=list(self._workspace_files_read),
+                        worker_prefix_tests=list(self._worker_prefix_tests),
+                        entropy_snapshot=self._snapshot_entropy_header_locked(),
+                        rootpath=self._rootpath,
+                        target_id=target_id,
+                        exception_class=exception_class,
+                        message=message,
+                        stack_frames=stack_frames,
+                        frozen_before_teardown=frozen_before_teardown,
+                        sampled_threads=[],
+                    )
+                self._freeze_cond.wait()
+
             if self._frozen and self._frozen_capsule is not None:
                 return self._frozen_capsule
 
+            # Freeze and copy recorder-owned state under lock before sampling live threads.
+            self._frozen = True
+            self._freezing_tid = cur_tid
+            freeze_epoch = self._freeze_epoch
+            sync_ring = list(self._sync_ring)
+            clock_rng_entries = list(self._clock_rng_entries)
+            wire_frames = list(self._wire_frames)
+            env_vars = dict(self._env_vars)
+            sys_props = dict(self._sys_props)
+            workspace_files_read = list(self._workspace_files_read)
+            worker_prefix_tests = list(self._worker_prefix_tests)
+            entropy_snapshot = self._snapshot_entropy_header_locked()
+            rootpath = self._rootpath
+
+        capsule: CapsuleV2 | None = None
+        result_capsule: CapsuleV2 | None = None
+        try:
             sampled_threads = _sample_live_threads() if sample_threads else []
-            env_file_table = EnvFileTable(
-                env_vars=dict(self._env_vars),
-                sys_props=dict(self._sys_props),
-                workspace_files_read=list(self._workspace_files_read),
-                worker_prefix_tests=list(self._worker_prefix_tests),
-            )
-            env_file_table.deduplicate_files()
-
-            eh = self._entropy_header
-            entropy_snapshot = EntropyHeader(
-                master_entropy_seed=eh.master_entropy_seed,
-                salt32l=eh.salt32l,
-                python_hash_seed=eh.python_hash_seed,
-                virtual_clock_epoch_ns=eh.virtual_clock_epoch_ns,
-                timezone=eh.timezone,
-                locale=eh.locale,
-            )
-
-            raw_frames = [str(frame) for frame in (stack_frames or [])]
-            norm_frames = (
-                [_relativize_frame(frame, self._rootpath) for frame in raw_frames]
-                if self._rootpath
-                else raw_frames
-            )
-            failure_anchor = FailureAnchor(
-                target_id=str(target_id),
-                exception_class=str(exception_class),
-                message=str(message),
-                stack_frames=norm_frames,
-                frozen_before_teardown=bool(frozen_before_teardown),
+            capsule = self._assemble_capsule_from_snapshot(
+                sync_ring=sync_ring,
+                clock_rng_entries=clock_rng_entries,
+                wire_frames=wire_frames,
+                env_vars=env_vars,
+                sys_props=sys_props,
+                workspace_files_read=workspace_files_read,
+                worker_prefix_tests=worker_prefix_tests,
+                entropy_snapshot=entropy_snapshot,
+                rootpath=rootpath,
+                target_id=target_id,
+                exception_class=exception_class,
+                message=message,
+                stack_frames=stack_frames,
+                frozen_before_teardown=frozen_before_teardown,
                 sampled_threads=sampled_threads,
             )
-
-            capsule = CapsuleV2(
-                sync_ring=list(self._sync_ring),
-                entropy_header=entropy_snapshot,
-                clock_rng_entries=list(self._clock_rng_entries),
-                wire_frames=list(self._wire_frames),
-                env_file_table=env_file_table,
-                failure_anchor=failure_anchor,
-            )
-            self._frozen = True
-            self._frozen_capsule = capsule
-            return capsule
+        finally:
+            with self._lock:
+                if capsule is not None:
+                    if self._frozen and self._freeze_epoch == freeze_epoch:
+                        if self._frozen_capsule is None:
+                            self._frozen_capsule = capsule
+                        result_capsule = self._frozen_capsule
+                    else:
+                        result_capsule = capsule
+                elif self._freeze_epoch == freeze_epoch and self._frozen_capsule is None:
+                    self._frozen = False
+                if self._freezing_tid == cur_tid:
+                    self._freezing_tid = None
+                    self._freeze_cond.notify_all()
+        assert result_capsule is not None
+        return result_capsule
 
     def flush_frozen(self, output_path: str | Path | None = None) -> Path | None:
+        cur_tid = _orig.orig_get_ident()
         with self._lock:
+            while (
+                self._frozen
+                and self._frozen_capsule is None
+                and self._freezing_tid is not None
+                and self._freezing_tid != cur_tid
+            ):
+                self._freeze_cond.wait()
             if not self._frozen or self._frozen_capsule is None:
                 return None
             dest = Path(output_path) if output_path is not None else self._output_path
@@ -1555,4 +1682,5 @@ __all__ = [
     "get_active_capsule_recorder",
     "set_active_capsule_recorder",
     "unescape_surrogate_str",
+    "validate_wire_byte_list",
 ]

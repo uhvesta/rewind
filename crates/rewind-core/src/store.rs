@@ -2,9 +2,11 @@ use crate::events::read_and_validate_events;
 use crate::schema::{CanonicalEvent, RunRecord, RunStatus, RuntimeKind, StrategyKind};
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_STORE_DIR: &str = ".rewind-rt/runs";
 
@@ -178,11 +180,29 @@ pub fn list_runs_across_stores(
 #[derive(Clone, Debug)]
 pub struct RunStore {
     root: PathBuf,
+    retired_ids: Arc<Mutex<HashSet<String>>>,
 }
 
 impl RunStore {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            retired_ids: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    fn is_retired(&self, id: &str) -> bool {
+        self.retired_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+
+    fn retire_id(&self, id: &str) {
+        self.retired_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string());
     }
 
     pub fn root(&self) -> &Path {
@@ -234,20 +254,26 @@ impl RunStore {
         Self::validate_id(base_id)?;
         self.ensure_root()?;
 
-        let candidate = self.root.join(base_id);
-        match fs::create_dir(&candidate) {
-            Ok(()) => return Ok((base_id.to_string(), candidate)),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("failed to create run directory {}", candidate.display())
-                });
+        if !self.is_retired(base_id) {
+            let candidate = self.root.join(base_id);
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Ok((base_id.to_string(), candidate)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to create run directory {}", candidate.display())
+                    });
+                }
             }
         }
 
         let mut suffix = 2u64;
         loop {
             let id = format!("{base_id}-{suffix}");
+            if self.is_retired(&id) {
+                suffix += 1;
+                continue;
+            }
             let dir = self.root.join(&id);
             match fs::create_dir(&dir) {
                 Ok(()) => return Ok((id, dir)),
@@ -390,6 +416,7 @@ impl RunStore {
             fs::remove_dir_all(&dir)
                 .with_context(|| format!("failed to remove run directory {}", dir.display()))?;
         }
+        self.retire_id(run_id);
         Ok(())
     }
 
@@ -731,5 +758,30 @@ mod tests {
         assert!(msg.contains("-Pdb.password=[REDACTED]"), "{msg}");
         assert!(msg.contains("--token [REDACTED]"), "{msg}");
         assert!(msg.contains("Authorization: [REDACTED]"), "{msg}");
+    }
+
+    #[test]
+    fn deleted_run_ids_are_not_reused_within_store() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_owned());
+        let cloned = store.clone();
+
+        let (id1, p1) = store.allocate_run_dir("probe1234").unwrap();
+        assert_eq!(id1, "probe1234");
+        store
+            .write_run_record(&p1, &dummy_record(&id1, RunStatus::Pass))
+            .unwrap();
+        store.delete_run(&id1).unwrap();
+
+        let (id2, p2) = cloned.allocate_run_dir("probe1234").unwrap();
+        assert_ne!(id2, id1);
+        assert_eq!(id2, "probe1234-2");
+        cloned
+            .write_run_record(&p2, &dummy_record(&id2, RunStatus::Fail))
+            .unwrap();
+        cloned.delete_run(&id2).unwrap();
+
+        let (id3, _) = store.allocate_run_dir("probe1234").unwrap();
+        assert_eq!(id3, "probe1234-3");
     }
 }
