@@ -336,10 +336,25 @@ fn is_python_config_filename(path: &Path) -> bool {
         .is_some_and(|n| matches!(n, "pytest.ini" | ".pytest.ini" | "setup.cfg" | "tox.ini"))
 }
 
+/// Returns `true` for Python source files (`.py`) and compiled native extension libraries
+/// (`.so`, `.pyd`, `.dylib`, `.dll`) loaded directly from project, workspace, or `PYTHONPATH`
+/// directories.
+pub fn is_python_source_or_native_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            ext == "py"
+                || ext.eq_ignore_ascii_case("so")
+                || ext.eq_ignore_ascii_case("pyd")
+                || ext.eq_ignore_ascii_case("dylib")
+                || ext.eq_ignore_ascii_case("dll")
+        })
+}
+
 fn should_collect_file(path: &Path, filter: TreeWalkFilter) -> bool {
     match filter {
         TreeWalkFilter::PythonProject => {
-            path.extension().and_then(|s| s.to_str()) == Some("py")
+            is_python_source_or_native_extension(path)
                 || is_python_config_filename(path)
                 || path
                     .file_name()
@@ -347,7 +362,7 @@ fn should_collect_file(path: &Path, filter: TreeWalkFilter) -> bool {
                     .is_some_and(|n| n == "pyproject.toml")
         }
         TreeWalkFilter::PythonExtraRoot => {
-            path.extension().and_then(|s| s.to_str()) == Some("py")
+            is_python_source_or_native_extension(path)
                 || is_python_config_filename(path)
                 || path
                     .file_name()
@@ -1469,6 +1484,7 @@ pub fn hash_jvm_inputs_with_config(
 
     let mut jvm_argfile_entries: Vec<(usize, String, JvmExternalFileHashState)> = Vec::new();
     let mut jvm_javaagent_entries: Vec<(usize, String, JvmExternalFileHashState)> = Vec::new();
+    let mut jvm_class_summary_entries: Vec<(usize, String, JvmExternalFileHashState)> = Vec::new();
     for (idx, arg) in jvm_args.iter().enumerate() {
         if let Some(argfile_path) = crate::runner::non_rewind_argfile_path(arg) {
             let path_str = argfile_path.to_string_lossy().into_owned();
@@ -1493,6 +1509,24 @@ pub fn hash_jvm_inputs_with_config(
                 &mut uncacheable,
             );
             jvm_javaagent_entries.push((idx, path_str, state));
+        } else if arg.starts_with("-Drewind.classSummaryFile=") {
+            let Some(summary_path) = crate::runner::class_summary_file_path(arg) else {
+                uncacheable = true;
+                jvm_class_summary_entries.push((
+                    idx,
+                    String::new(),
+                    JvmExternalFileHashState::Missing,
+                ));
+                continue;
+            };
+            let path_str = summary_path.to_string_lossy().into_owned();
+            let state = inspect_external_file(
+                summary_path,
+                format!("jvmarg:{idx}:classSummaryFile:{path_str}"),
+                &mut symlink_entries,
+                &mut uncacheable,
+            );
+            jvm_class_summary_entries.push((idx, path_str, state));
         }
     }
 
@@ -1521,6 +1555,7 @@ pub fn hash_jvm_inputs_with_config(
     for (tag, entries) in [
         (&b"jvmarg_argfile\0"[..], jvm_argfile_entries),
         (&b"jvmarg_javaagent\0"[..], jvm_javaagent_entries),
+        (&b"jvmarg_class_summary\0"[..], jvm_class_summary_entries),
     ] {
         for (idx, path_str, state) in entries {
             hasher.update(tag);
@@ -3858,5 +3893,148 @@ mod tests {
             let d_broken = hash_python_venv_site_packages_digest(Some(&venv), Some(&proj), &[]);
             assert!(d_broken.uncacheable);
         }
+    }
+
+    #[test]
+    fn t_rust_01_hash_jvm_inputs_hashes_class_summary_file_and_marks_missing_uncacheable() {
+        let dir = tempdir().unwrap();
+        let agent = dir.path().join("agent.jar");
+        let classes = dir.path().join("classes");
+        fs::create_dir_all(&classes).unwrap();
+        fs::write(&agent, b"PK\x03\x04agent").unwrap();
+        fs::write(classes.join("App.class"), b"\xCA\xFE\xBA\xBE").unwrap();
+
+        let summary_file = dir.path().join("summaries.bin");
+        fs::write(&summary_file, b"SUMMARY-v1").unwrap();
+
+        let hash_with = |args: &[String]| {
+            hash_jvm_inputs_with_config(
+                &agent,
+                std::slice::from_ref(&classes),
+                "21.0.5",
+                "App#test",
+                1000,
+                30_000,
+                args,
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+            )
+            .unwrap()
+        };
+
+        let arg = vec![format!("-Drewind.classSummaryFile={}", summary_file.display())];
+        let h1 = hash_with(&arg);
+        assert!(!is_uncacheable_inputs_hash(&h1));
+
+        // Mutating classSummaryFile bytes must invalidate inputs_hash even with identical path.
+        fs::write(&summary_file, b"SUMMARY-v2").unwrap();
+        let h2 = hash_with(&arg);
+        assert!(!is_uncacheable_inputs_hash(&h2));
+        assert_ne!(h1, h2);
+
+        // Missing, directory, or empty value marks uncacheable.
+        assert!(is_uncacheable_inputs_hash(&hash_with(&[format!(
+            "-Drewind.classSummaryFile={}",
+            dir.path().join("missing-summary.bin").display()
+        )])));
+        assert!(is_uncacheable_inputs_hash(&hash_with(&[format!(
+            "-Drewind.classSummaryFile={}",
+            classes.display()
+        )])));
+        assert!(is_uncacheable_inputs_hash(&hash_with(&[
+            "-Drewind.classSummaryFile=".to_string()
+        ])));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let link_summary = dir.path().join("linked-summary.bin");
+            symlink(&summary_file, &link_summary).unwrap();
+            let link_args = vec![format!("-Drewind.classSummaryFile={}", link_summary.display())];
+            let hl1 = hash_with(&link_args);
+            assert!(!is_uncacheable_inputs_hash(&hl1));
+            fs::write(&summary_file, b"SUMMARY-v3").unwrap();
+            let hl2 = hash_with(&link_args);
+            assert_ne!(hl1, hl2);
+
+            let broken = dir.path().join("broken-summary.bin");
+            symlink(dir.path().join("nope.bin"), &broken).unwrap();
+            assert!(is_uncacheable_inputs_hash(&hash_with(&[format!(
+                "-Drewind.classSummaryFile={}",
+                broken.display()
+            )])));
+
+            let locked = dir.path().join("locked-summary.bin");
+            fs::write(&locked, b"SUMMARY-LOCKED").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&locked).is_err() {
+                assert!(is_uncacheable_inputs_hash(&hash_with(&[format!(
+                    "-Drewind.classSummaryFile={}",
+                    locked.display()
+                )])));
+            }
+            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    #[test]
+    fn t_rust_02_hash_python_inputs_tracks_native_extensions_in_project_and_workspace() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("app");
+        let ws_ext = dir.path().join("native_ws");
+        let target_ext = dir.path().join("ext_suite");
+        fs::create_dir_all(proj.join("pkg")).unwrap();
+        fs::create_dir_all(ws_ext.join("c_mod")).unwrap();
+        fs::create_dir_all(&target_ext).unwrap();
+
+        fs::write(proj.join("pkg/__init__.py"), "VAL = 1\n").unwrap();
+        fs::write(proj.join("pkg/_fast.so"), b"SO-v1").unwrap();
+        fs::write(proj.join("pkg/_win.pyd"), b"PYD-v1").unwrap();
+        fs::write(ws_ext.join("c_mod/_mac.dylib"), b"DYLIB-v1").unwrap();
+        fs::write(ws_ext.join("c_mod/_win.dll"), b"DLL-v1").unwrap();
+        fs::write(target_ext.join("test_ext.py"), "def test_ext(): pass\n").unwrap();
+        fs::write(target_ext.join("_target.so"), b"TARGET-SO-v1").unwrap();
+
+        let hash_now = || {
+            hash_python_inputs_with_workspace(
+                &proj,
+                std::slice::from_ref(&ws_ext),
+                "3.12.0",
+                target_ext.to_str().unwrap(),
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &PerturbationConfig::default(),
+            )
+            .unwrap()
+        };
+
+        let h0 = hash_now();
+        assert!(!is_uncacheable_inputs_hash(&h0));
+
+        fs::write(proj.join("pkg/_fast.so"), b"SO-v2").unwrap();
+        let h1 = hash_now();
+        assert_ne!(h0, h1, "rebuilding .so in project_root must change inputs_hash");
+
+        fs::write(proj.join("pkg/_win.pyd"), b"PYD-v2").unwrap();
+        let h2 = hash_now();
+        assert_ne!(h1, h2, "rebuilding .pyd in project_root must change inputs_hash");
+
+        fs::write(ws_ext.join("c_mod/_mac.dylib"), b"DYLIB-v2").unwrap();
+        let h3 = hash_now();
+        assert_ne!(h2, h3, "rebuilding .dylib in workspace extra_root must change inputs_hash");
+
+        fs::write(ws_ext.join("c_mod/_win.dll"), b"DLL-v2").unwrap();
+        let h4 = hash_now();
+        assert_ne!(h3, h4, "rebuilding .dll in workspace extra_root must change inputs_hash");
+
+        fs::write(target_ext.join("_target.so"), b"TARGET-SO-v2").unwrap();
+        let h5 = hash_now();
+        assert_ne!(h4, h5, "rebuilding .so in external target dir must change inputs_hash");
     }
 }

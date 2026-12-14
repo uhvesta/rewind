@@ -242,11 +242,17 @@ def _load_module_from_path(file_path: Path, project_root: Path | None = None) ->
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not load module spec from {file_path}")
     module = importlib.util.module_from_spec(spec)
+    had_prev = mod_name in sys.modules
+    prev_mod = sys.modules.get(mod_name)
     sys.modules[mod_name] = module
     try:
         spec.loader.exec_module(module)
-    except Exception:
-        sys.modules.pop(mod_name, None)
+    except BaseException:
+        if sys.modules.get(mod_name) is module:
+            if had_prev:
+                sys.modules[mod_name] = prev_mod
+            else:
+                sys.modules.pop(mod_name, None)
         raise
     return module
 
@@ -1219,12 +1225,11 @@ def _guarded_handle_module_teardown(
     except KeyError:
         return None
 
-    suppress_hooks = id(module) in _SUPPRESSED_UNITTEST_MODULE_HOOKS.get()
+    if id(module) in _SUPPRESSED_UNITTEST_MODULE_HOOKS.get():
+        return None
     unittest.suite._call_if_exists(result, "_setupStdout")
     try:
-        tear_down_module = (
-            None if suppress_hooks else getattr(module, "tearDownModule", None)
-        )
+        tear_down_module = getattr(module, "tearDownModule", None)
         if tear_down_module is not None:
             try:
                 _call_validated_suite_lifecycle(
@@ -1458,7 +1463,11 @@ def _extract_stream_error_detail(stream_lines: Iterable[str]) -> str | None:
             for tok in ("ModuleNotFoundError:", "ImportError:", "SyntaxError:")
         ):
             best_err = cand
-        elif cand.startswith(("ImportError while", "ERROR:", "ERROR ")) or "ERROR:" in cand:
+        elif (
+            cand.startswith(("ImportError while", "ERROR:", "ERROR "))
+            or "ERROR:" in cand
+            or "caught unexpected SystemExit" in cand
+        ):
             if best_generic is None:
                 best_generic = cand
     return best_err or best_generic
@@ -2321,7 +2330,7 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
                 f"pytest could not execute async def test(s) without an async plugin: "
                 f"{plugin.first_unsupported_coro} (pytest exited with code {rc})"
             )
-        if rc == 2:
+        if rc in (2, 3):
             raise _PytestHarnessFailureError(
                 f"Pytest collection/interruption error for {fallback_name} (pytest exited with code {rc})"
             )
@@ -2669,6 +2678,13 @@ def _run_unittest_cli(unittest_args: list[str], project_root: Path, target: str)
                 )
         except SystemExit as exc:
             code = exc.code
+            if not captured_results:
+                mark_active_target_not_reached(
+                    f"{target} (not run: unittest raised SystemExit({code!r}) during discovery)"
+                )
+                raise _PytestHarnessFailureError(
+                    f"Target {target!r} raised SystemExit({code!r}) during discovery"
+                ) from exc
             if code not in (None, 0):
                 raise RuntimeError(f"unittest exited with code {code} for {target}") from exc
             _finalize_unittest_result(captured_results[-1] if captured_results else None, target)
@@ -2706,23 +2722,28 @@ def _run_unittest_target(
     name, *selectors = _split_nodeid(target)
     path = project_root / name
     loaded_module: Any = None
-    if path.is_dir():
-        suite = loader.discover(str(path))
-    elif path.is_file():
-        loaded_module = (
-            preloaded_module
-            if preloaded_module is not None
-            else _load_module_from_path(path, project_root)
-        )
-        suite = (
-            loader.loadTestsFromName(".".join(selectors), loaded_module)
-            if selectors
-            else loader.loadTestsFromModule(loaded_module)
-        )
-    else:
-        suite = loader.loadTestsFromName(".".join([name, *selectors]))
-        if apply_module_hooks:
-            loaded_module = sys.modules.get(name)
+    try:
+        if path.is_dir():
+            suite = loader.discover(str(path))
+        elif path.is_file():
+            loaded_module = (
+                preloaded_module
+                if preloaded_module is not None
+                else _load_module_from_path(path, project_root)
+            )
+            suite = (
+                loader.loadTestsFromName(".".join(selectors), loaded_module)
+                if selectors
+                else loader.loadTestsFromModule(loaded_module)
+            )
+        else:
+            suite = loader.loadTestsFromName(".".join([name, *selectors]))
+            if apply_module_hooks:
+                loaded_module = sys.modules.get(name)
+    except SystemExit as exc:
+        msg = f"Target {target!r} raised SystemExit({exc.code!r}) during import"
+        mark_active_target_not_reached(f"{target} (not run: {msg})")
+        raise _PytestHarnessFailureError(msg) from exc
     if loader.errors:
         raise RuntimeError("\n".join(loader.errors))
     if not suite.countTestCases():
@@ -3073,6 +3094,21 @@ def _call_module_lifecycle_hook(mod: Any, attr_name: str | None) -> None:
     _call_lifecycle_hook(mod, attr_name, mod)
 
 
+def _call_module_cleanups() -> None:
+    """Execute registered unittest module cleanups with lifecycle validation."""
+    case_do = getattr(unittest.case, "doModuleCleanups", None)
+    mod_do = getattr(unittest, "doModuleCleanups", None)
+    if case_do is None and mod_do is None:
+        return
+    if case_do is not None and case_do is not _STDLIB_CASE_DO_MODULE_CLEANUPS:
+        case_do()
+        return
+    if mod_do is not None and mod_do is not _STDLIB_CASE_DO_MODULE_CLEANUPS:
+        mod_do()
+        return
+    _guarded_do_module_cleanups()
+
+
 def _run_in_module_and_class_scope(
     mod: Any,
     fn: Callable[[], Any],
@@ -3080,7 +3116,19 @@ def _run_in_module_and_class_scope(
     cls: Any = None,
 ) -> Any:
     setup_attr, teardown_attr = _resolve_module_lifecycle_attrs(mod)
-    _call_module_lifecycle_hook(mod, setup_attr)
+    try:
+        _call_module_lifecycle_hook(mod, setup_attr)
+    except BaseException as setup_exc:
+        try:
+            _call_module_cleanups()
+        except BaseException as cleanup_exc:
+            if isinstance(setup_exc, _PytestHarnessFailureError) and not isinstance(
+                cleanup_exc, _PytestHarnessFailureError
+            ):
+                raise setup_exc
+            raise
+        raise
+    body_exc: BaseException | None = None
     try:
         with _suppress_unittest_module_hooks(mod):
             if cls is not None:
@@ -3090,8 +3138,30 @@ def _run_in_module_and_class_scope(
                 finally:
                     _call_lifecycle_hook(cls, "teardown_class", cls)
             return fn()
+    except BaseException as exc:
+        body_exc = exc
+        raise
     finally:
-        _call_module_lifecycle_hook(mod, teardown_attr)
+        active_exc = body_exc
+        try:
+            try:
+                _call_module_lifecycle_hook(mod, teardown_attr)
+            except BaseException as exc:
+                if isinstance(active_exc, _PytestHarnessFailureError) and not isinstance(
+                    exc, _PytestHarnessFailureError
+                ):
+                    raise active_exc
+                active_exc = exc
+                raise
+        finally:
+            try:
+                _call_module_cleanups()
+            except BaseException as cleanup_exc:
+                if isinstance(active_exc, _PytestHarnessFailureError) and not isinstance(
+                    cleanup_exc, _PytestHarnessFailureError
+                ):
+                    raise active_exc
+                raise
 
 
 def _collect_without_pytest_class_methods(
@@ -3283,6 +3353,14 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
                     )
         except ImportError:
             pass
+        except SystemExit as exc:
+            return (
+                _make_harness_error_callable(
+                    target,
+                    f"Target {target!r} raised SystemExit({exc.code!r}) during import",
+                ),
+                include_paths,
+            )
     elif len(parts) == 1 and file_path.is_file():
         try:
             mod = _load_module_from_path(file_path, project_root)
@@ -3388,6 +3466,14 @@ def _without_pytest(target: str, project_root: Path) -> tuple[Callable[[], Any],
                 return run_module_items, include_paths
         except (ImportError, TypeError):
             pass
+        except SystemExit as exc:
+            return (
+                _make_harness_error_callable(
+                    target,
+                    f"Target {target!r} raised SystemExit({exc.code!r}) during import",
+                ),
+                include_paths,
+            )
 
     return lambda: _run_unittest_target(
         target, project_root, apply_module_hooks=True
@@ -3405,6 +3491,8 @@ def _build_error_result(
     target_name: str | None = None,
 ) -> WorkerResult:
     """Build an error WorkerResult and optionally write .worker_result.json."""
+    valid_completion = False if (status != "pass" or target_reached is False) else None
+    assertion_entry = False if (status == "harness_error" or target_reached is False) else None
     res = WorkerResult(
         status=status,
         exit_code=1,
@@ -3415,6 +3503,9 @@ def _build_error_result(
         failure=FailureInfo(kind=failure_kind, message=message),
         target_reached=target_reached,
         target_name=target_name,
+        valid_completion=valid_completion,
+        target_entry=target_reached,
+        assertion_entry=assertion_entry,
     )
     if write_result:
         write_worker_result(run_dir / ".worker_result.json", res)
@@ -3691,11 +3782,16 @@ def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> Wo
 
     try:
         target_fn, include_paths = _build_target_callable(cfg, project_root)
-    except Exception as exc:
-        sys.stderr.write(f"rewindpy.worker: failed to load target {cfg.target!r}: {exc}\n")
+    except (Exception, SystemExit) as exc:
+        detail = (
+            f"target raised SystemExit({exc.code!r}) during loading"
+            if isinstance(exc, SystemExit)
+            else str(exc)
+        )
+        sys.stderr.write(f"rewindpy.worker: failed to load target {cfg.target!r}: {detail}\n")
         return _write_harness_error(
             cfg.run_dir,
-            f"Target load error: {exc}",
+            f"Target load error: {detail}",
             write_result=write_result,
             target_reached=False,
             target_name=cfg.target,
@@ -3771,7 +3867,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     set_active_process_watchdog(pw)
     try:
-        result = execute_worker_config(cfg, write_result=True)
+        try:
+            result = execute_worker_config(cfg, write_result=True)
+        except SystemExit as exc:
+            msg = f"Target load error: target raised SystemExit({exc.code!r})"
+            sys.stderr.write(f"rewindpy.worker: {msg}\n")
+            result = _write_harness_error(
+                cfg.run_dir,
+                msg,
+                write_result=True,
+                target_reached=False,
+                target_name=cfg.target,
+            )
     finally:
         try:
             terminate_tracked_child_processes()

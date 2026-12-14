@@ -230,7 +230,8 @@ public final class RewindJava9Hooks {
         try {
             MethodType origType = mh.type();
             int n = origType.parameterCount();
-            MethodHandle mhBoxed = mh.asSpreader(Object[].class, n)
+            MethodHandle mhBoxed = mh.asFixedArity()
+                    .asSpreader(Object[].class, n)
                     .asType(MethodType.methodType(Object.class, Object[].class));
             MethodHandle dispatcher = MethodHandles.insertArguments(
                     DISPATCH_WRAPPED_VH,

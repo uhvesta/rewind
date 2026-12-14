@@ -493,7 +493,7 @@ public final class RewindVarHandles {
                         reportDegraded(vh, "unsupported_coordinates", sourceFile, line);
                         return new Resolved(null, null, "", false);
                     }
-                    return new Resolved(c0, "[" + index + "]", "", true);
+                    return new Resolved(c0, arrayElementFieldId(index.intValue()), "", true);
                 }
                 case KIND_BYTE_ARRAY_VIEW: {
                     Integer offset = arrayIndex(c1);
@@ -566,6 +566,11 @@ public final class RewindVarHandles {
         }
         return new Resolved(
                 backing.root, "view#" + effectiveOffset, loc.descriptor, loc.staleEligible(), loc.byteOrder);
+    }
+
+    /** Canonical FieldKey fieldId for array element {@code index} (shared with plain array stores). */
+    static String arrayElementFieldId(int index) {
+        return "[" + index + "]";
     }
 
     /** An int index coordinate as the access converts it ({@code asType} widening of byte/short/char). */

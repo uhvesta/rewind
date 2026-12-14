@@ -1011,6 +1011,8 @@ struct BlockState {
     stack: Vec<AbsVal>,
     locals: BTreeMap<u16, AbsVal>,
     held_locks: Vec<LockId>,
+    /// Must-held locks paired with guaranteed hold multiplicity (`>= 1`).
+    must_held_locks: Vec<(LockId, u16)>,
     /// May-held locks paired with reentrant hold multiplicity (`>= 1`).
     may_held_locks: Vec<(LockId, u16)>,
     /// Conditional lock acquisitions not yet resolved by a success/fail branch check:
@@ -1039,12 +1041,37 @@ fn pop_may_lock(may_held: &mut Vec<(LockId, u16)>, lock: &LockId) {
     }
 }
 
+fn push_must_lock(must_held: &mut Vec<(LockId, u16)>, lock: &LockId) {
+    if let Some((_, count)) = must_held.iter_mut().find(|(l, _)| l == lock) {
+        *count = (*count).saturating_add(1);
+    } else if must_held.len() < MAX_MAY_HELD_LOCKS {
+        must_held.push((lock.clone(), 1));
+    }
+}
+
+fn pop_must_lock(must_held: &mut Vec<(LockId, u16)>, lock: &LockId) -> bool {
+    if let Some(pos) = must_held.iter().rposition(|(l, _)| l == lock) {
+        if must_held[pos].1 > 1 {
+            must_held[pos].1 -= 1;
+        } else {
+            must_held.remove(pos);
+        }
+        true
+    } else {
+        false
+    }
+}
+
 fn may_held_contains(may_held: &[(LockId, u16)], lock: &LockId) -> bool {
     may_held.iter().any(|(l, c)| l == lock && *c > 0)
 }
 
 fn may_held_ids(may_held: &[(LockId, u16)]) -> Vec<LockId> {
     may_held.iter().map(|(l, _)| l.clone()).collect()
+}
+
+fn must_held_ids(must_held: &[(LockId, u16)]) -> Vec<LockId> {
+    must_held.iter().map(|(l, _)| l.clone()).collect()
 }
 
 fn eval_single_try_lock_branch(op: u8, v: &AbsVal) -> (BranchLockAction, BranchLockAction) {
@@ -1163,6 +1190,7 @@ fn apply_branch_lock_action(st: &mut BlockState, action: &BranchLockAction) {
             {
                 st.speculative_try_locks.remove(lock);
                 st.held_locks.push(lock.clone());
+                push_must_lock(&mut st.must_held_locks, lock);
                 if was_may_held {
                     push_may_lock(&mut st.may_held_locks, lock);
                 }
@@ -1270,6 +1298,24 @@ impl BlockState {
         if common_len < self.held_locks.len() {
             self.held_locks.truncate(common_len);
             changed = true;
+        }
+
+        // Must-lock merge: intersection across incoming paths, taking min hold count so
+        // only locks definitely held on every incoming path remain in `must_held_locks`.
+        let mut idx = 0;
+        while idx < self.must_held_locks.len() {
+            let lock = &self.must_held_locks[idx].0;
+            if let Some((_, other_count)) = other.must_held_locks.iter().find(|(l, _)| l == lock)
+            {
+                if *other_count < self.must_held_locks[idx].1 {
+                    self.must_held_locks[idx].1 = *other_count;
+                    changed = true;
+                }
+                idx += 1;
+            } else {
+                self.must_held_locks.remove(idx);
+                changed = true;
+            }
         }
 
         // May-lock merge: union across incoming paths (capped), taking max hold count so
@@ -1478,6 +1524,7 @@ struct CallEvent {
     opcode: u8,
     receiver_origin: Option<ValOrigin>,
     held_locks: Vec<LockId>,
+    must_held_locks: Vec<LockId>,
 }
 
 #[derive(Clone, Debug)]
@@ -1486,6 +1533,7 @@ struct LockAcquireEvent {
     line: Option<u16>,
     lock: LockId,
     held_before: Vec<LockId>,
+    must_held_before: Vec<LockId>,
 }
 
 struct DomTree {
@@ -1867,17 +1915,19 @@ fn analyze_method_for_detectors<'a>(
     let mut operand_origins = vec![Vec::new(); insns.len()];
     let mut receiver_producers: HashMap<usize, BTreeSet<u32>> = HashMap::new();
     let mut call_args: HashMap<usize, Vec<(ValOrigin, BTreeSet<u32>)>> = HashMap::new();
-    let mut lock_acquires = Vec::new();
-    let mut calls = Vec::new();
-    let mut recorded_acquires: HashSet<(u32, LockId, Vec<LockId>)> = HashSet::new();
+    let mut lock_acquires: Vec<LockAcquireEvent> = Vec::new();
+    let mut calls: Vec<CallEvent> = Vec::new();
+    let mut recorded_acquires: HashMap<(u32, LockId, Vec<LockId>), usize> = HashMap::new();
 
     if !blocks.is_empty() {
         let mut block_in: Vec<Option<BlockState>> = vec![None; blocks.len()];
-        let init_may_locks = init_locks.iter().map(|l| (l.clone(), 1)).collect();
+        let init_may_locks: Vec<(LockId, u16)> =
+            init_locks.iter().map(|l| (l.clone(), 1)).collect();
         block_in[0] = Some(BlockState {
             stack: Vec::new(),
             locals: init_locals,
             held_locks: init_locks,
+            must_held_locks: init_may_locks.clone(),
             may_held_locks: init_may_locks,
             speculative_try_locks: BTreeMap::new(),
         });
@@ -2382,35 +2432,52 @@ fn analyze_method_for_detectors<'a>(
                         let mut ret_try_lock: Option<TryLockOrigin> = None;
                         if let Some((owner, name, desc)) = &target {
                             let may_held_before = may_held_ids(&st.may_held_locks);
-                            calls.push(CallEvent {
-                                bci,
-                                line: code.line_for_bci(bci),
-                                owner: owner.clone(),
-                                name: name.clone(),
-                                descriptor: desc.clone(),
-                                opcode: op,
-                                receiver_origin: recv_origin.clone(),
-                                held_locks: may_held_before.clone(),
-                            });
+                            let must_held_before = must_held_ids(&st.must_held_locks);
+                            if let Some(existing_call) = calls.iter_mut().rev().find(|c| {
+                                c.bci == bci
+                                    && c.receiver_origin == recv_origin
+                                    && c.held_locks == may_held_before
+                            }) {
+                                existing_call
+                                    .must_held_locks
+                                    .retain(|l| must_held_before.contains(l));
+                            } else {
+                                calls.push(CallEvent {
+                                    bci,
+                                    line: code.line_for_bci(bci),
+                                    owner: owner.clone(),
+                                    name: name.clone(),
+                                    descriptor: desc.clone(),
+                                    opcode: op,
+                                    receiver_origin: recv_origin.clone(),
+                                    held_locks: may_held_before.clone(),
+                                    must_held_locks: must_held_before.clone(),
+                                });
+                            }
 
                             if prog.is_lock_acquire(owner, name) {
                                 let lock = recv_origin
                                     .as_ref()
                                     .map(|o| origin_to_lock(o, bci))
                                     .unwrap_or(LockId::Opaque(bci));
-                                if !is_non_blocking_try_lock(owner, name, desc)
-                                    && recorded_acquires.insert((
-                                        bci,
-                                        lock.clone(),
-                                        may_held_before.clone(),
-                                    ))
-                                {
-                                    lock_acquires.push(LockAcquireEvent {
-                                        bci,
-                                        line: code.line_for_bci(bci),
-                                        lock: lock.clone(),
-                                        held_before: may_held_before,
-                                    });
+                                if !is_non_blocking_try_lock(owner, name, desc) {
+                                    let acq_key =
+                                        (bci, lock.clone(), may_held_before.clone());
+                                    if let Some(&acq_idx) = recorded_acquires.get(&acq_key) {
+                                        lock_acquires[acq_idx]
+                                            .must_held_before
+                                            .retain(|l| must_held_before.contains(l));
+                                    } else {
+                                        let acq_idx = lock_acquires.len();
+                                        recorded_acquires.insert(acq_key, acq_idx);
+                                        lock_acquires.push(LockAcquireEvent {
+                                            bci,
+                                            line: code.line_for_bci(bci),
+                                            lock: lock.clone(),
+                                            held_before: may_held_before,
+                                            must_held_before,
+                                        });
+                                    }
                                 }
                                 if prog.is_conditional_lock_acquire(owner, name, desc) {
                                     let was_may_held = may_held_contains(&st.may_held_locks, &lock);
@@ -2433,6 +2500,7 @@ fn analyze_method_for_detectors<'a>(
                                 } else {
                                     st.speculative_try_locks.remove(&lock);
                                     st.held_locks.push(lock.clone());
+                                    push_must_lock(&mut st.must_held_locks, &lock);
                                     push_may_lock(&mut st.may_held_locks, &lock);
                                 }
                             } else if prog.is_lock_release(owner, name) {
@@ -2451,6 +2519,7 @@ fn analyze_method_for_detectors<'a>(
                                 {
                                     let _ = st.held_locks.pop();
                                 }
+                                pop_must_lock(&mut st.must_held_locks, &lock);
                                 pop_may_lock(&mut st.may_held_locks, &lock);
                             }
                         }
@@ -2506,20 +2575,26 @@ fn analyze_method_for_detectors<'a>(
                             })
                             .unwrap_or(LockId::Opaque(bci));
                         let may_held_before = may_held_ids(&st.may_held_locks);
-                        if recorded_acquires.insert((
-                            bci,
-                            lock.clone(),
-                            may_held_before.clone(),
-                        )) {
+                        let must_held_before = must_held_ids(&st.must_held_locks);
+                        let acq_key = (bci, lock.clone(), may_held_before.clone());
+                        if let Some(&acq_idx) = recorded_acquires.get(&acq_key) {
+                            lock_acquires[acq_idx]
+                                .must_held_before
+                                .retain(|l| must_held_before.contains(l));
+                        } else {
+                            let acq_idx = lock_acquires.len();
+                            recorded_acquires.insert(acq_key, acq_idx);
                             lock_acquires.push(LockAcquireEvent {
                                 bci,
                                 line: code.line_for_bci(bci),
                                 lock: lock.clone(),
                                 held_before: may_held_before,
+                                must_held_before,
                             });
                         }
                         st.speculative_try_locks.remove(&lock);
                         st.held_locks.push(lock.clone());
+                        push_must_lock(&mut st.must_held_locks, &lock);
                         push_may_lock(&mut st.may_held_locks, &lock);
                     }
                     OP_MONITOREXIT => {
@@ -2532,6 +2607,7 @@ fn analyze_method_for_detectors<'a>(
                             })
                             .unwrap_or(LockId::Opaque(bci));
                         st.speculative_try_locks.remove(&lock);
+                        let mut popped_lock = lock.clone();
                         if let Some(pos) = st.held_locks.iter().rposition(|l| l == &lock) {
                             st.held_locks.remove(pos);
                         } else if matches!(lock, LockId::Opaque(_))
@@ -2540,7 +2616,24 @@ fn analyze_method_for_detectors<'a>(
                                 .last()
                                 .is_some_and(|l| matches!(l, LockId::Opaque(_)))
                         {
-                            let _ = st.held_locks.pop();
+                            if let Some(popped) = st.held_locks.pop() {
+                                popped_lock = popped;
+                            }
+                        }
+                        if !pop_must_lock(&mut st.must_held_locks, &popped_lock)
+                            && matches!(lock, LockId::Opaque(_))
+                        {
+                            if let Some(pos) = st
+                                .must_held_locks
+                                .iter()
+                                .rposition(|(l, _)| matches!(l, LockId::Opaque(_)))
+                            {
+                                if st.must_held_locks[pos].1 > 1 {
+                                    st.must_held_locks[pos].1 -= 1;
+                                } else {
+                                    st.must_held_locks.remove(pos);
+                                }
+                            }
                         }
                         pop_may_lock(&mut st.may_held_locks, &lock);
                     }
@@ -2603,6 +2696,7 @@ fn analyze_method_for_detectors<'a>(
                     stack: vec![AbsVal::new(handler_bci, ValOrigin::Other, false)],
                     locals: st.locals.clone(),
                     held_locks: st.held_locks.clone(),
+                    must_held_locks: st.must_held_locks.clone(),
                     may_held_locks: st.may_held_locks.clone(),
                     speculative_try_locks: st.speculative_try_locks.clone(),
                 };
@@ -4839,11 +4933,18 @@ fn detect_laog_cycles(
                     continue;
                 };
                 let inner_id = interner.intern(&acq.lock);
-                let held_ids: Vec<u32> = acq.held_before.iter().map(|l| interner.intern(l)).collect();
-                if held_ids.contains(&inner_id) {
+                let must_held_ids: Vec<u32> = acq
+                    .must_held_before
+                    .iter()
+                    .map(|l| interner.intern(l))
+                    .collect();
+                if must_held_ids.contains(&inner_id) {
                     continue;
                 }
                 for outer in &acq.held_before {
+                    if interner.intern(outer) == inner_id {
+                        continue;
+                    }
                     if let Some(self_ty) = is_symmetric_self_type(outer, &acq.lock) {
                         let has_tie_lock = acq.held_before.iter().any(|h| {
                             h != outer
@@ -4875,6 +4976,11 @@ fn detect_laog_cycles(
                     continue;
                 }
                 let outer_ids: Vec<u32> = call.held_locks.iter().map(|l| interner.intern(l)).collect();
+                let must_outer_ids: Vec<u32> = call
+                    .must_held_locks
+                    .iter()
+                    .map(|l| interner.intern(l))
+                    .collect();
                 for &t in targets {
                     for &raw in &trans[t] {
                         let inner_id = if matches!(interner.get(raw), LockId::This(_)) {
@@ -4885,7 +4991,7 @@ fn detect_laog_cycles(
                         } else {
                             raw
                         };
-                        if outer_ids.contains(&inner_id) {
+                        if must_outer_ids.contains(&inner_id) {
                             continue;
                         }
                         let inner = interner.get(inner_id);
@@ -4923,12 +5029,20 @@ fn detect_laog_cycles(
             }
             let inner_id = interner.intern(&acq.lock);
             let held_ids: Vec<u32> = acq.held_before.iter().map(|l| interner.intern(l)).collect();
-            // Re-entrant acquisition of a monitor already held orders nothing.
-            if held_ids.contains(&inner_id) {
+            let must_held_ids: Vec<u32> = acq
+                .must_held_before
+                .iter()
+                .map(|l| interner.intern(l))
+                .collect();
+            // Re-entrant acquisition of a monitor already definitely held orders nothing.
+            if must_held_ids.contains(&inner_id) {
                 continue;
             }
             let site_idx_opt = am.bci_to_idx.get(&acq.bci).copied();
             for (outer, &outer_id) in acq.held_before.iter().zip(&held_ids) {
+                if outer_id == inner_id {
+                    continue;
+                }
                 if let Some(self_ty) = is_symmetric_self_type(outer, &acq.lock) {
                     let controlled = site_idx_opt.is_some_and(|site_idx| {
                         let has_tie_lock = acq.held_before.iter().any(|h| {
@@ -4998,6 +5112,11 @@ fn detect_laog_cycles(
             }
             let site_idx_opt = am.bci_to_idx.get(&call.bci).copied();
             let outer_ids: Vec<u32> = call.held_locks.iter().map(|l| interner.intern(l)).collect();
+            let must_outer_ids: Vec<u32> = call
+                .must_held_locks
+                .iter()
+                .map(|l| interner.intern(l))
+                .collect();
             for &t in targets {
                 let callee_name = s(&methods[t].method.name);
                 let callee_cls = s(&methods[t].cv.this_class);
@@ -5011,8 +5130,9 @@ fn detect_laog_cycles(
                         raw
                     };
                     // Re-entrant acquisition (e.g. okhttp `newStream` holding `writer` calls
-                    // `shutdown()`, which takes `writer` again) adds no ordering.
-                    if outer_ids.contains(&inner_id) {
+                    // `shutdown()`, which takes `writer` again) adds no ordering when already
+                    // definitely held.
+                    if must_outer_ids.contains(&inner_id) {
                         continue;
                     }
                     let inner = interner.get(inner_id);
@@ -8749,6 +8869,162 @@ mod tests {
                 .iter()
                 .any(|f| f.kind == ConcurrencyBugKind::LockAcquisitionOrderCycle),
             "reentrant outer lockA -> lockB vs reverseOrderBA must report LockAcquisitionOrderCycle: {findings:#?}"
+        );
+    }
+
+    #[test]
+    fn t_stat_01_may_held_inner_lock_does_not_suppress_outer_to_inner_edges() {
+        let lock_desc = "Ljava/util/concurrent/locks/Lock;";
+        let emit_lock_call = |code: &mut Vec<u8>, field_ref: u16, method_ref: u16| {
+            code.extend_from_slice(&[OP_ALOAD_0, OP_GETFIELD]);
+            code.extend_from_slice(&u16_be(field_ref));
+            code.push(OP_INVOKEINTERFACE);
+            code.extend_from_slice(&u16_be(method_ref));
+            code.extend_from_slice(&[1, 0]);
+        };
+
+        // 1. Intra-method after uninspected tryLock():
+        //    lockA.lock(); lockB.tryLock(); pop; lockB.lock(); lockB.unlock(); lockA.unlock();
+        //    vs reverseOrderBA(): lockB.lock(); lockA.lock(); lockA.unlock(); lockB.unlock();
+        let mut b1 = MiniClassBuilder::new("com/example/MayHeldIntra", "java/lang/Object");
+        b1.add_field(0x0002 | ACC_FINAL, "lockA", lock_desc);
+        b1.add_field(0x0002 | ACC_FINAL, "lockB", lock_desc);
+        let f_la1 = b1.fieldref("com/example/MayHeldIntra", "lockA", lock_desc);
+        let f_lb1 = b1.fieldref("com/example/MayHeldIntra", "lockB", lock_desc);
+        let m_lock1 = b1.iface_methodref("java/util/concurrent/locks/Lock", "lock", "()V");
+        let m_try1 = b1.iface_methodref("java/util/concurrent/locks/Lock", "tryLock", "()Z");
+        let m_unlock1 = b1.iface_methodref("java/util/concurrent/locks/Lock", "unlock", "()V");
+
+        let mut c_intra = Vec::new();
+        emit_lock_call(&mut c_intra, f_la1, m_lock1);
+        emit_lock_call(&mut c_intra, f_lb1, m_try1);
+        c_intra.push(OP_POP);
+        emit_lock_call(&mut c_intra, f_lb1, m_lock1);
+        emit_lock_call(&mut c_intra, f_lb1, m_unlock1);
+        emit_lock_call(&mut c_intra, f_la1, m_unlock1);
+        c_intra.push(OP_RETURN);
+        b1.add_method(0x0001, "tryBThenAcquireAB", "()V".into(), 4, 1, c_intra, vec![]);
+
+        let mut c_rev1 = Vec::new();
+        emit_lock_call(&mut c_rev1, f_lb1, m_lock1);
+        emit_lock_call(&mut c_rev1, f_la1, m_lock1);
+        emit_lock_call(&mut c_rev1, f_la1, m_unlock1);
+        emit_lock_call(&mut c_rev1, f_lb1, m_unlock1);
+        c_rev1.push(OP_RETURN);
+        b1.add_method(0x0001, "reverseOrderBA", "()V".into(), 4, 1, c_rev1, vec![]);
+
+        let bytes1 = b1.build();
+        let cv1 = parse_class(&bytes1).unwrap();
+        let classes1 = [cv1];
+        let prog1 = ProgramIndex::build(&classes1);
+        let lock_a1 = LockId::Field("com/example/MayHeldIntra".into(), "lockA".into(), lock_desc.into());
+        let lock_b1 = LockId::Field("com/example/MayHeldIntra".into(), "lockB".into(), lock_desc.into());
+        let m_intra = classes1[0].methods.iter().find(|m| m.name == "tryBThenAcquireAB").unwrap();
+        let am_intra =
+            analyze_method_for_detectors(&prog1, &classes1[0], m_intra, m_intra.code.as_ref().unwrap())
+                .unwrap();
+        let lb_acq1 = am_intra
+            .lock_acquires
+            .iter()
+            .find(|a| a.lock == lock_b1)
+            .unwrap();
+        assert!(lb_acq1.held_before.contains(&lock_a1));
+        assert!(lb_acq1.held_before.contains(&lock_b1));
+        assert_eq!(lb_acq1.must_held_before, vec![lock_a1.clone()]);
+
+        let findings1 = run_concurrency_detectors(&classes1).unwrap();
+        assert!(
+            findings1
+                .iter()
+                .any(|f| f.kind == ConcurrencyBugKind::LockAcquisitionOrderCycle),
+            "may-held lockB after tryLock must NOT suppress A -> B cycle: {findings1:#?}"
+        );
+
+        // 2. Branched conditional lock + interprocedural call:
+        //    if (flag) { lockB.lock(); }
+        //    // merge: may_held = [lockB], must_held = []
+        //    lockA.lock(); helperLocksB(); lockA.unlock();
+        //    Wait: `if (flag) lockB.lock();` creates B -> A at `lockA.lock()` AND A -> B at `helperLocksB()`,
+        //    forming a self-contained cycle ONLY if `helperLocksB()` is not suppressed by may-held lockB!
+        let mut b2 = MiniClassBuilder::new("com/example/MayHeldInterproc", "java/lang/Object");
+        b2.add_field(0x0002 | ACC_FINAL, "lockA", lock_desc);
+        b2.add_field(0x0002 | ACC_FINAL, "lockB", lock_desc);
+        let f_la2 = b2.fieldref("com/example/MayHeldInterproc", "lockA", lock_desc);
+        let f_lb2 = b2.fieldref("com/example/MayHeldInterproc", "lockB", lock_desc);
+        let m_lock2 = b2.iface_methodref("java/util/concurrent/locks/Lock", "lock", "()V");
+        let m_unlock2 = b2.iface_methodref("java/util/concurrent/locks/Lock", "unlock", "()V");
+        let m_helper = b2.methodref("com/example/MayHeldInterproc", "helperLocksB", "()V");
+
+        let mut c_helper = Vec::new();
+        emit_lock_call(&mut c_helper, f_lb2, m_lock2);
+        emit_lock_call(&mut c_helper, f_lb2, m_unlock2);
+        c_helper.push(OP_RETURN);
+        b2.add_method(0x0002, "helperLocksB", "()V".into(), 3, 1, c_helper, vec![]);
+
+        // bci 0: iload_1 (0x1b)
+        // bci 1: ifeq +12 -> bci 13 (skip lockB.lock())
+        // bci 4: aload_0; getfield lockB; invokeinterface lock (9 bytes -> bci 13)
+        // bci 13: lockA.lock(); this.helperLocksB(); lockA.unlock(); return
+        let mut c_branch = vec![0x1b, OP_IFEQ];
+        c_branch.extend_from_slice(&12i16.to_be_bytes());
+        emit_lock_call(&mut c_branch, f_lb2, m_lock2);
+        emit_lock_call(&mut c_branch, f_la2, m_lock2);
+        c_branch.push(OP_ALOAD_0);
+        c_branch.push(OP_INVOKEVIRTUAL);
+        c_branch.extend_from_slice(&u16_be(m_helper));
+        emit_lock_call(&mut c_branch, f_la2, m_unlock2);
+        c_branch.push(OP_RETURN);
+        b2.add_method(0x0001, "branchThenCallHelper", "(Z)V".into(), 4, 2, c_branch, vec![]);
+
+        let bytes2 = b2.build();
+        let cv2 = parse_class(&bytes2).unwrap();
+        let findings2 = run_concurrency_detectors(&[cv2]).unwrap();
+        assert!(
+            findings2
+                .iter()
+                .any(|f| f.kind == ConcurrencyBugKind::LockAcquisitionOrderCycle),
+            "interprocedural call to helperLocksB with may-held lockB must emit A -> B and detect cycle: {findings2:#?}"
+        );
+
+        // 3. Negative case: when lockB IS definitely held (must_held_locks), reentrant lockB.lock() and
+        //    helperLocksB() MUST still be suppressed (no spurious B <-> A self/reentrant cycle).
+        let mut b3 = MiniClassBuilder::new("com/example/MustHeldReentrant", "java/lang/Object");
+        b3.add_field(0x0002 | ACC_FINAL, "lockA", lock_desc);
+        b3.add_field(0x0002 | ACC_FINAL, "lockB", lock_desc);
+        let f_la3 = b3.fieldref("com/example/MustHeldReentrant", "lockA", lock_desc);
+        let f_lb3 = b3.fieldref("com/example/MustHeldReentrant", "lockB", lock_desc);
+        let m_lock3 = b3.iface_methodref("java/util/concurrent/locks/Lock", "lock", "()V");
+        let m_unlock3 = b3.iface_methodref("java/util/concurrent/locks/Lock", "unlock", "()V");
+        let m_helper3 = b3.methodref("com/example/MustHeldReentrant", "helperLocksB", "()V");
+
+        let mut c_helper3 = Vec::new();
+        emit_lock_call(&mut c_helper3, f_lb3, m_lock3);
+        emit_lock_call(&mut c_helper3, f_lb3, m_unlock3);
+        c_helper3.push(OP_RETURN);
+        b3.add_method(0x0002, "helperLocksB", "()V".into(), 3, 1, c_helper3, vec![]);
+
+        // lockB.lock(); lockA.lock(); lockB.lock(); lockB.unlock(); helperLocksB(); lockA.unlock(); lockB.unlock();
+        let mut c_reent = Vec::new();
+        emit_lock_call(&mut c_reent, f_lb3, m_lock3);
+        emit_lock_call(&mut c_reent, f_la3, m_lock3);
+        emit_lock_call(&mut c_reent, f_lb3, m_lock3);
+        emit_lock_call(&mut c_reent, f_lb3, m_unlock3);
+        c_reent.push(OP_ALOAD_0);
+        c_reent.push(OP_INVOKEVIRTUAL);
+        c_reent.extend_from_slice(&u16_be(m_helper3));
+        emit_lock_call(&mut c_reent, f_la3, m_unlock3);
+        emit_lock_call(&mut c_reent, f_lb3, m_unlock3);
+        c_reent.push(OP_RETURN);
+        b3.add_method(0x0001, "reentrantMustHeld", "()V".into(), 4, 1, c_reent, vec![]);
+
+        let bytes3 = b3.build();
+        let cv3 = parse_class(&bytes3).unwrap();
+        let findings3 = run_concurrency_detectors(&[cv3]).unwrap();
+        assert!(
+            !findings3
+                .iter()
+                .any(|f| f.kind == ConcurrencyBugKind::LockAcquisitionOrderCycle),
+            "definitely-held inner lockB must remain suppressed as reentrant: {findings3:#?}"
         );
     }
 }

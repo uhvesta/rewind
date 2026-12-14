@@ -5131,9 +5131,19 @@ public final class RewindScheduler {
             }
             // A2:JMM-01/02: record after the last yield, and only for an index the JVM will actually access
             // (an out-of-range index throws ArrayIndexOutOfBoundsException instead of touching memory).
-            if (!isInTurboPrefixLocked() && config.detectRaces && nextThreadId > 1
-                    && index >= 0 && arrayRef.getClass().isArray()
-                    && index < java.lang.reflect.Array.getLength(arrayRef)) {
+            boolean validElement = index >= 0 && arrayRef.getClass().isArray()
+                    && index < java.lang.reflect.Array.getLength(arrayRef);
+            if (isWrite && validElement
+                    && (config.staleReads || config.detectRaces || config.detectCheckThenAct)
+                    && !volatileHb.isEmpty()) {
+                expungeStaleVolatileHbLocked();
+                HbClocks clocks = volatileHb.get(new FieldKey(
+                        arrayRef, RewindVarHandles.arrayElementFieldId(index), "", null));
+                if (clocks != null) {
+                    clocks.releaseClock = null;
+                }
+            }
+            if (!isInTurboPrefixLocked() && config.detectRaces && nextThreadId > 1 && validElement) {
                 recordFieldAccessLocked(me, arrayRef, "array", Integer.toString(index), isWrite, loc);
             }
         } finally {

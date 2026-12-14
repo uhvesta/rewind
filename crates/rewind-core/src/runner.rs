@@ -1373,6 +1373,68 @@ pub fn javaagent_jar_path(arg: &str) -> Option<&Path> {
     Some(Path::new(jar_str))
 }
 
+/// Returns `Some(path)` when `arg` is a `-Drewind.classSummaryFile=<path>` option with a
+/// non-empty path.
+pub fn class_summary_file_path(arg: &str) -> Option<&Path> {
+    let raw = arg.strip_prefix("-Drewind.classSummaryFile=")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(Path::new(trimmed))
+    }
+}
+
+fn feed_external_file_fingerprint(
+    feed: &mut impl FnMut(&str),
+    tag: &str,
+    raw_path: Option<&Path>,
+    resolve_against_cwd: &impl Fn(&Path) -> PathBuf,
+    uncacheable: &mut bool,
+) {
+    let Some(raw) = raw_path else {
+        *uncacheable = true;
+        feed(&format!("{tag}-missing"));
+        return;
+    };
+    let resolved = resolve_against_cwd(raw);
+    match fs::symlink_metadata(&resolved) {
+        Ok(lmeta) => {
+            if lmeta.file_type().is_symlink() {
+                let target_str = fs::read_link(&resolved)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|e| format!("<unreadable:{e}>"));
+                feed(&format!("{tag}-symlink"));
+                feed(&target_str);
+            }
+            match fs::metadata(&resolved) {
+                Ok(m) if m.is_file() => match crate::hash::hash_file_sha256(&resolved) {
+                    Ok(digest) => {
+                        feed(&format!("{tag}-sha256"));
+                        feed(&hex::encode(digest));
+                    }
+                    Err(_) => {
+                        *uncacheable = true;
+                        feed(&format!("{tag}-unreadable"));
+                    }
+                },
+                Ok(_) => {
+                    *uncacheable = true;
+                    feed(&format!("{tag}-nonfile"));
+                }
+                Err(_) => {
+                    *uncacheable = true;
+                    feed(&format!("{tag}-missing"));
+                }
+            }
+        }
+        Err(_) => {
+            *uncacheable = true;
+            feed(&format!("{tag}-missing"));
+        }
+    }
+}
+
 /// Returns `Some(path)` when `arg` is a user `@argfile` token (starts with `@`, has a
 /// non-empty path, and does not parse as an internally generated Rewind classpath
 /// `@...rewind-*.args` file).
@@ -1440,6 +1502,7 @@ pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String
         }
     }
     let mut uncacheable = false;
+    let mut has_class_summary_arg = false;
     feed(&expanded_args.len().to_string());
     for (a, user_argfile) in &expanded_args {
         feed(a);
@@ -1456,47 +1519,22 @@ pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String
             }
         }
         if a.starts_with("-javaagent:") {
-            if let Some(raw_jar) = javaagent_jar_path(a) {
-                let resolved_jar = resolve_against_cwd(raw_jar);
-                match fs::symlink_metadata(&resolved_jar) {
-                    Ok(lmeta) => {
-                        if lmeta.file_type().is_symlink() {
-                            let target_str = fs::read_link(&resolved_jar)
-                                .map(|p| p.to_string_lossy().into_owned())
-                                .unwrap_or_else(|e| format!("<unreadable:{e}>"));
-                            feed("javaagent-symlink");
-                            feed(&target_str);
-                        }
-                        match fs::metadata(&resolved_jar) {
-                            Ok(m) if m.is_file() => match crate::hash::hash_file_sha256(&resolved_jar) {
-                                Ok(digest) => {
-                                    feed("javaagent-sha256");
-                                    feed(&hex::encode(digest));
-                                }
-                                Err(_) => {
-                                    uncacheable = true;
-                                    feed("javaagent-unreadable");
-                                }
-                            },
-                            Ok(_) => {
-                                uncacheable = true;
-                                feed("javaagent-nonfile");
-                            }
-                            Err(_) => {
-                                uncacheable = true;
-                                feed("javaagent-missing");
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        uncacheable = true;
-                        feed("javaagent-missing");
-                    }
-                }
-            } else {
-                uncacheable = true;
-                feed("javaagent-missing");
-            }
+            feed_external_file_fingerprint(
+                &mut feed,
+                "javaagent",
+                javaagent_jar_path(a),
+                &resolve_against_cwd,
+                &mut uncacheable,
+            );
+        } else if a.starts_with("-Drewind.classSummaryFile=") {
+            has_class_summary_arg = true;
+            feed_external_file_fingerprint(
+                &mut feed,
+                "class-summary",
+                class_summary_file_path(a),
+                &resolve_against_cwd,
+                &mut uncacheable,
+            );
         }
     }
     // Later duplicates win, as with `Command::env`.
@@ -1506,9 +1544,23 @@ pub fn worker_command_fingerprint(cmd: &WorkerCommand, extra: &[&str]) -> String
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     feed(&env.len().to_string());
-    for (k, v) in env {
+    for (k, v) in &env {
         feed(k);
         feed(v);
+    }
+    if !has_class_summary_arg {
+        if let Some(&val) = env.get("REWIND_CLASS_SUMMARY_FILE") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                feed_external_file_fingerprint(
+                    &mut feed,
+                    "class-summary",
+                    Some(Path::new(trimmed)),
+                    &resolve_against_cwd,
+                    &mut uncacheable,
+                );
+            }
+        }
     }
     feed(&cmd.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
     feed(&extra.len().to_string());
@@ -11333,6 +11385,78 @@ printf '%s\n' '{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failur
                 assert!(crate::hash::is_uncacheable_inputs_hash(&fp_unreadable));
             }
             let _ = fs::set_permissions(&jar, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    #[test]
+    fn t_rust_01_worker_command_fingerprint_hashes_class_summary_file_and_marks_missing_uncacheable() {
+        assert_eq!(class_summary_file_path("-Xmx256m"), None);
+        assert_eq!(class_summary_file_path("-Drewind.classSummaryFile="), None);
+        assert_eq!(class_summary_file_path("-Drewind.classSummaryFile=   "), None);
+        assert_eq!(
+            class_summary_file_path("-Drewind.classSummaryFile=summaries/app.bin"),
+            Some(Path::new("summaries/app.bin"))
+        );
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("sub");
+        let summary = work_dir.join("summaries/app.bin");
+        fs::create_dir_all(summary.parent().unwrap()).unwrap();
+        fs::write(&summary, b"SUMMARY-V1").unwrap();
+
+        let cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec![
+                "-Drewind.classSummaryFile=summaries/app.bin".to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ],
+            env: Vec::new(),
+            cwd: Some(work_dir.clone()),
+        };
+
+        let fp1 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&fp1));
+
+        fs::write(&summary, b"SUMMARY-V2").unwrap();
+        let fp2 = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&fp2));
+        assert_ne!(
+            fp1, fp2,
+            "mutating relative -Drewind.classSummaryFile resolved against cmd.cwd must change fingerprint"
+        );
+
+        // Also covers REWIND_CLASS_SUMMARY_FILE via cmd.env when no -D property is present.
+        let env_cmd = WorkerCommand {
+            program: "/usr/bin/java".to_string(),
+            args: vec!["dev.rewind.agent.RewindRunner".to_string()],
+            env: vec![(
+                "REWIND_CLASS_SUMMARY_FILE".to_string(),
+                "summaries/app.bin".to_string(),
+            )],
+            cwd: Some(work_dir.clone()),
+        };
+        let env_fp1 = worker_command_fingerprint(&env_cmd, &["jvm"]);
+        assert!(!crate::hash::is_uncacheable_inputs_hash(&env_fp1));
+        fs::write(&summary, b"SUMMARY-V3").unwrap();
+        let env_fp2 = worker_command_fingerprint(&env_cmd, &["jvm"]);
+        assert_ne!(env_fp1, env_fp2);
+
+        fs::remove_file(&summary).unwrap();
+        let fp_missing = worker_command_fingerprint(&cmd, &["jvm"]);
+        assert!(crate::hash::is_uncacheable_inputs_hash(&fp_missing));
+        let env_fp_missing = worker_command_fingerprint(&env_cmd, &["jvm"]);
+        assert!(crate::hash::is_uncacheable_inputs_hash(&env_fp_missing));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&summary, b"SUMMARY-LOCKED").unwrap();
+            fs::set_permissions(&summary, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&summary).is_err() {
+                let fp_unreadable = worker_command_fingerprint(&cmd, &["jvm"]);
+                assert!(crate::hash::is_uncacheable_inputs_hash(&fp_unreadable));
+            }
+            let _ = fs::set_permissions(&summary, fs::Permissions::from_mode(0o644));
         }
     }
 }

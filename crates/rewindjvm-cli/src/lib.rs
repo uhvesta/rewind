@@ -211,6 +211,25 @@ fn append_wave2b_jvm_args(
     merge_package_scope_arg(jvm_args, "-Drewind.exclude=", &extra.exclude_packages);
 }
 
+fn append_env_class_summary_file_arg(jvm_args: &mut Vec<String>, env_override: Option<&str>) {
+    if jvm_args
+        .iter()
+        .any(|a| a.starts_with("-Drewind.classSummaryFile="))
+    {
+        return;
+    }
+    let val = match env_override {
+        Some(v) => Some(v.to_string()),
+        None => std::env::var("REWIND_CLASS_SUMMARY_FILE").ok(),
+    };
+    if let Some(raw) = val {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            jvm_args.push(format!("-Drewind.classSummaryFile={trimmed}"));
+        }
+    }
+}
+
 pub struct JvmBackend {
     pub extra: JvmCliExtra,
 }
@@ -464,6 +483,13 @@ impl JvmBackend {
             target_bci_wire.as_deref(),
             jdk_major,
         );
+        let env_summary_override = env_info
+            .environment
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "REWIND_CLASS_SUMMARY_FILE")
+            .map(|(_, v)| v.as_str());
+        append_env_class_summary_file_arg(&mut env_info.jvm_args, env_summary_override);
         if !env_info.work_dir.as_os_str().is_empty() {
             for arg in &mut env_info.jvm_args {
                 *arg = agent::resolve_jvm_input_token_against_base(arg, &env_info.work_dir);
@@ -741,6 +767,12 @@ impl JvmBackend {
             })
             .or_else(|| worker::parse_java_major_version(&record.runtime_version));
         append_wave2b_jvm_args(&mut jvm_args, &self.extra, None, jdk_major);
+        append_env_class_summary_file_arg(
+            &mut jvm_args,
+            meta.environment
+                .get("REWIND_CLASS_SUMMARY_FILE")
+                .map(String::as_str),
+        );
         let work_dir = effective_work_dir;
         if !work_dir.as_os_str().is_empty() {
             for arg in &mut jvm_args {
@@ -2881,5 +2913,187 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as f:
             .unwrap();
         assert!(is_uncacheable_inputs_hash(missing.inputs_hash.as_deref().unwrap()));
         assert!(is_uncacheable_inputs_hash(&resolved.adapter.launch_fingerprint(&req)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t_rust_01_hashes_and_launches_relative_class_summary_file_from_cli_and_env() {
+        use crate::agent::tests::{
+            write_executable_java_stub, write_fake_file, EnvVarGuard, TestTempDir,
+        };
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+        use rewind_cli_common::commands::detect_inputs_drift;
+        use rewind_core::runner::RunMode;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env = EnvVarGuard::acquire(&[
+            "JAVA_HOME",
+            "REWIND_SKIP_GRADLE_PROBE",
+            "REWIND_CLASS_SUMMARY_FILE",
+        ]);
+        _env.remove("REWIND_SKIP_GRADLE_PROBE");
+        _env.remove("REWIND_CLASS_SUMMARY_FILE");
+
+        let root = TestTempDir::new("t-rust-01-class-summary");
+        let root_canon = std::fs::canonicalize(root.path()).unwrap();
+        let sub_dir = root_canon.join("subproject");
+        let jdk_dir = root_canon.join("jdk");
+        let java_exe = jdk_dir.join("bin/java");
+        write_executable_java_stub(&java_exe, "21.0.5");
+        _env.set("JAVA_HOME", &jdk_dir);
+
+        let agent_jar = root_canon.join("agent.jar");
+        write_fake_file(&agent_jar, b"PK\x03\x04agent");
+        let decoy_summary = root_canon.join("summaries/app.bin");
+        let real_summary = sub_dir.join("summaries/app.bin");
+        write_fake_file(&decoy_summary, b"decoy-v1");
+        write_fake_file(&real_summary, b"real-v1");
+        write_fake_file(
+            &sub_dir.join("build/classes/java/test/SubTest.class"),
+            b"\xCA\xFE\xBA\xBE",
+        );
+
+        let gradlew = root_canon.join("gradlew");
+        std::fs::write(
+            &gradlew,
+            format!(
+                "#!/bin/sh\n\
+                 echo 'REWIND_TEST_TASK_PATH=:subproject:test'\n\
+                 echo 'REWIND_TEST_PROJECT_DIR={sub}'\n\
+                 echo 'REWIND_TEST_WORKING_DIR={sub}'\n\
+                 echo 'REWIND_TEST_CLASSES_DIRS=build/classes/java/test'\n\
+                 echo 'REWIND_TEST_CLASSPATH=build/classes/java/test'\n\
+                 echo 'REWIND_TEST_JVM_ARGS_JSON=[]'\n\
+                 echo 'REWIND_TEST_SYSPROPS_JSON={{}}'\n",
+                sub = sub_dir.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. `--class-summary-file summaries/app.bin` resolves relative to probe work_dir (`sub_dir`).
+        let cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--no-cache",
+            "--agent-jar",
+            agent_jar.to_str().unwrap(),
+            "--gradle-task",
+            ":subproject:test",
+            "--class-summary-file",
+            "summaries/app.bin",
+            "--",
+            "SubTest#m",
+        ])
+        .unwrap();
+        let CliCommand::Check(check_args) = cli.command else {
+            unreachable!();
+        };
+        let resolved = (JvmBackend { extra: cli.extra })
+            .resolve_for_check_in(&check_args, 1_000_000, &root_canon)
+            .unwrap();
+        assert!(!is_uncacheable_inputs_hash(&resolved.inputs_hash));
+
+        let mut req = dummy_run_request("SubTest#m");
+        req.mode = RunMode::Check;
+        let cmd = resolved
+            .adapter
+            .build_command(&req, &root_canon, &root_canon.join(".worker_config.json"))
+            .unwrap();
+        let expected_flag = format!("-Drewind.classSummaryFile={}", real_summary.display());
+        assert!(cmd.args.contains(&expected_flag), "{:?}", cmd.args);
+        let fp1 = resolved.adapter.launch_fingerprint(&req);
+        assert!(!is_uncacheable_inputs_hash(&fp1));
+
+        let mut rec = dummy_run_record(&java_exe, &agent_jar);
+        rec.runtime_version = resolved.runtime_version.clone();
+        rec.target = resolved.target.clone();
+        rec.max_steps = check_args.max_steps;
+        rec.timeout_virtual_ns = 1_000_000;
+        rec.timezone = resolved.timezone.clone();
+        rec.locale = resolved.locale.clone();
+        rec.inputs_hash = resolved.inputs_hash.clone();
+        rec.command = std::iter::once(cmd.program.clone())
+            .chain(cmd.args.clone())
+            .collect();
+
+        let plain = JvmBackend {
+            extra: JvmCliExtra::default(),
+        };
+
+        // Mutating the decoy summary file under CLI CWD must NOT affect hashes.
+        write_fake_file(&decoy_summary, b"decoy-v2");
+        let unchanged = plain
+            .resolve_for_existing_detailed_in(&rec, &root_canon)
+            .unwrap();
+        assert_eq!(
+            unchanged.inputs_hash.as_deref(),
+            Some(resolved.inputs_hash.as_str())
+        );
+        assert_eq!(resolved.adapter.launch_fingerprint(&req), fp1);
+
+        // Mutating the real summary file invalidates both inputs_hash and launch_fingerprint.
+        write_fake_file(&real_summary, b"real-v2");
+        let mutated = plain
+            .resolve_for_existing_detailed_in(&rec, &root_canon)
+            .unwrap();
+        assert_ne!(
+            mutated.inputs_hash.as_deref(),
+            Some(resolved.inputs_hash.as_str())
+        );
+        assert!(
+            detect_inputs_drift(&resolved.inputs_hash, mutated.inputs_hash.as_deref().unwrap())
+                .is_some()
+        );
+        assert_ne!(resolved.adapter.launch_fingerprint(&req), fp1);
+
+        // Removing the real summary file marks both inputs_hash and launch_fingerprint uncacheable.
+        std::fs::remove_file(&real_summary).unwrap();
+        let missing = plain
+            .resolve_for_existing_detailed_in(&rec, &root_canon)
+            .unwrap();
+        assert!(is_uncacheable_inputs_hash(missing.inputs_hash.as_deref().unwrap()));
+        assert!(is_uncacheable_inputs_hash(&resolved.adapter.launch_fingerprint(&req)));
+
+        // 2. Same behavior when supplied via `REWIND_CLASS_SUMMARY_FILE` env var without CLI flag.
+        write_fake_file(&real_summary, b"env-v1");
+        _env.set(
+            "REWIND_CLASS_SUMMARY_FILE",
+            std::path::Path::new("summaries/app.bin"),
+        );
+        let env_cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--no-cache",
+            "--agent-jar",
+            agent_jar.to_str().unwrap(),
+            "--gradle-task",
+            ":subproject:test",
+            "--",
+            "SubTest#m",
+        ])
+        .unwrap();
+        let CliCommand::Check(env_check_args) = env_cli.command else {
+            unreachable!();
+        };
+        let env_resolved = (JvmBackend { extra: env_cli.extra })
+            .resolve_for_check_in(&env_check_args, 1_000_000, &root_canon)
+            .unwrap();
+        assert!(!is_uncacheable_inputs_hash(&env_resolved.inputs_hash));
+        let env_fp1 = env_resolved.adapter.launch_fingerprint(&req);
+        assert!(!is_uncacheable_inputs_hash(&env_fp1));
+        write_fake_file(&real_summary, b"env-v2");
+        let env_resolved2 = (JvmBackend {
+            extra: JvmCliExtra {
+                agent_jar: Some(agent_jar.clone()),
+                gradle_task: Some(":subproject:test".to_string()),
+                ..Default::default()
+            },
+        })
+        .resolve_for_check_in(&env_check_args, 1_000_000, &root_canon)
+        .unwrap();
+        assert_ne!(env_resolved.inputs_hash, env_resolved2.inputs_hash);
+        assert_ne!(env_fp1, env_resolved.adapter.launch_fingerprint(&req));
     }
 }

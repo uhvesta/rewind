@@ -379,10 +379,11 @@ const COLLECTION_MUTATORS: &[&str] = &[
     "setElementAt",
     "setSize",
     "setProperty",
+    // Iterator / ListIterator mutators (`remove`, `set`, `add` already listed above)
 ];
 
 fn is_collection_descriptor(desc: &str) -> bool {
-    desc.starts_with("Ljava/util/") || desc.starts_with('[')
+    desc.starts_with("Ljava/util/") || desc == "Ljava/lang/Iterable;" || desc.starts_with('[')
 }
 
 /// Classifies one invoke / `new` / field reference into [`RiskVector`] counters.
@@ -1967,7 +1968,10 @@ fn analyze_array_mutations_in_method(
                 }
                 let ret = descriptor_return_type(&mr.descriptor);
                 if ret != "V" {
-                    let view_keys = if owner.starts_with("java/util/") && ins.opcode != 0xb8 {
+                    let view_keys = if ins.opcode != 0xb8
+                        && (owner.starts_with("java/util/")
+                            || (owner == "java/lang/Iterable" && name == "iterator"))
+                    {
                         if matches!(
                             name,
                             "subList"
@@ -1983,6 +1987,9 @@ fn analyze_array_mutations_in_method(
                                 | "descendingSet"
                                 | "descendingMap"
                                 | "reversed"
+                                | "iterator"
+                                | "listIterator"
+                                | "descendingIterator"
                         ) {
                             recv.as_ref()
                                 .map(|r| r.collection_keys.clone())
@@ -4385,5 +4392,226 @@ mod tests {
             "Clock/InstantSource tests must not be pruned as pure: {:?}",
             prune
         );
+    }
+
+    #[test]
+    fn t_stat_02_iterator_mutators_propagate_collection_provenance() {
+        let mut holder = ClassBuilder::new("fx/T2State");
+        holder.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "SHARED", "Ljava/util/List;");
+        holder.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "DEQUE", "Ljava/util/Deque;");
+        holder.add_field(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "MAP", "Ljava/util/Map;");
+        holder.add_field(
+            ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+            "ITERABLE",
+            "Ljava/lang/Iterable;",
+        );
+
+        // 1. State.SHARED.iterator().remove()
+        let mut t_iter_rm = ClassBuilder::new("fx/T2IterRemoveTest");
+        let f_shared = t_iter_rm.add_fieldref("fx/T2State", "SHARED", "Ljava/util/List;");
+        let m_list_iter =
+            t_iter_rm.add_interface_methodref("java/util/List", "iterator", "()Ljava/util/Iterator;");
+        let m_iter_rm =
+            t_iter_rm.add_interface_methodref("java/util/Iterator", "remove", "()V");
+        let mut c1 = Vec::new();
+        c1.extend_from_slice(&op_u16(0xb2, f_shared));
+        c1.extend_from_slice(&op_u16(0xb9, m_list_iter));
+        c1.extend_from_slice(&[1, 0]);
+        c1.extend_from_slice(&op_u16(0xb9, m_iter_rm));
+        c1.extend_from_slice(&[1, 0, 0xb1]);
+        add_annotated_test_method(
+            &mut t_iter_rm,
+            "mutatesViaIteratorRemove",
+            "Lorg/junit/jupiter/api/Test;",
+            c1,
+        );
+
+        // 2. State.SHARED.listIterator(0).set("x") and State.SHARED.listIterator().add("y")
+        let mut t_list_iter = ClassBuilder::new("fx/T2ListIterSetAddTest");
+        let f_li_shared = t_list_iter.add_fieldref("fx/T2State", "SHARED", "Ljava/util/List;");
+        let m_li0 = t_list_iter.add_interface_methodref(
+            "java/util/List",
+            "listIterator",
+            "()Ljava/util/ListIterator;",
+        );
+        let m_li_idx = t_list_iter.add_interface_methodref(
+            "java/util/List",
+            "listIterator",
+            "(I)Ljava/util/ListIterator;",
+        );
+        let m_li_set = t_list_iter.add_interface_methodref(
+            "java/util/ListIterator",
+            "set",
+            "(Ljava/lang/Object;)V",
+        );
+        let m_li_add = t_list_iter.add_interface_methodref(
+            "java/util/ListIterator",
+            "add",
+            "(Ljava/lang/Object;)V",
+        );
+        let s_x = t_list_iter.add_string("x");
+        let mut c2 = Vec::new();
+        c2.extend_from_slice(&op_u16(0xb2, f_li_shared));
+        c2.push(0x03); // iconst_0
+        c2.extend_from_slice(&op_u16(0xb9, m_li_idx));
+        c2.extend_from_slice(&[2, 0]);
+        c2.extend_from_slice(&[0x12, s_x as u8]);
+        c2.extend_from_slice(&op_u16(0xb9, m_li_set));
+        c2.extend_from_slice(&[2, 0]);
+        c2.extend_from_slice(&op_u16(0xb2, f_li_shared));
+        c2.extend_from_slice(&op_u16(0xb9, m_li0));
+        c2.extend_from_slice(&[1, 0]);
+        c2.extend_from_slice(&[0x12, s_x as u8]);
+        c2.extend_from_slice(&op_u16(0xb9, m_li_add));
+        c2.extend_from_slice(&[2, 0, 0xb1]);
+        add_annotated_test_method(
+            &mut t_list_iter,
+            "mutatesViaListIteratorSetAndAdd",
+            "Lorg/junit/jupiter/api/Test;",
+            c2,
+        );
+
+        // 3. State.DEQUE.descendingIterator().remove(), State.MAP.keySet().iterator().remove(),
+        //    and State.ITERABLE.iterator().remove()
+        let mut t_chained = ClassBuilder::new("fx/T2DescAndChainedIterTest");
+        let f_dq = t_chained.add_fieldref("fx/T2State", "DEQUE", "Ljava/util/Deque;");
+        let f_map = t_chained.add_fieldref("fx/T2State", "MAP", "Ljava/util/Map;");
+        let f_itbl = t_chained.add_fieldref("fx/T2State", "ITERABLE", "Ljava/lang/Iterable;");
+        let m_desc_iter = t_chained.add_interface_methodref(
+            "java/util/Deque",
+            "descendingIterator",
+            "()Ljava/util/Iterator;",
+        );
+        let m_key_set =
+            t_chained.add_interface_methodref("java/util/Map", "keySet", "()Ljava/util/Set;");
+        let m_set_iter =
+            t_chained.add_interface_methodref("java/util/Set", "iterator", "()Ljava/util/Iterator;");
+        let m_itbl_iter = t_chained.add_interface_methodref(
+            "java/lang/Iterable",
+            "iterator",
+            "()Ljava/util/Iterator;",
+        );
+        let m_rm = t_chained.add_interface_methodref("java/util/Iterator", "remove", "()V");
+        let mut c3 = Vec::new();
+        c3.extend_from_slice(&op_u16(0xb2, f_dq));
+        c3.extend_from_slice(&op_u16(0xb9, m_desc_iter));
+        c3.extend_from_slice(&[1, 0]);
+        c3.extend_from_slice(&op_u16(0xb9, m_rm));
+        c3.extend_from_slice(&[1, 0]);
+        c3.extend_from_slice(&op_u16(0xb2, f_map));
+        c3.extend_from_slice(&op_u16(0xb9, m_key_set));
+        c3.extend_from_slice(&[1, 0]);
+        c3.extend_from_slice(&op_u16(0xb9, m_set_iter));
+        c3.extend_from_slice(&[1, 0]);
+        c3.extend_from_slice(&op_u16(0xb9, m_rm));
+        c3.extend_from_slice(&[1, 0]);
+        c3.extend_from_slice(&op_u16(0xb2, f_itbl));
+        c3.extend_from_slice(&op_u16(0xb9, m_itbl_iter));
+        c3.extend_from_slice(&[1, 0]);
+        c3.extend_from_slice(&op_u16(0xb9, m_rm));
+        c3.extend_from_slice(&[1, 0, 0xb1]);
+        add_annotated_test_method(
+            &mut t_chained,
+            "mutatesViaDescAndChainedIterators",
+            "Lorg/junit/jupiter/api/Test;",
+            c3,
+        );
+
+        // 4. Reader of State.SHARED (must get a pollution edge from T2IterRemoveTest!)
+        let mut t_reader = ClassBuilder::new("fx/T2SharedReaderTest");
+        let f_r = t_reader.add_fieldref("fx/T2State", "SHARED", "Ljava/util/List;");
+        let c_r = vec![
+            op_u16(0xb2, f_r)[0],
+            op_u16(0xb2, f_r)[1],
+            op_u16(0xb2, f_r)[2],
+            0x57, // pop
+            0xb1, // return
+        ];
+        add_annotated_test_method(
+            &mut t_reader,
+            "readsShared",
+            "Lorg/junit/jupiter/api/Test;",
+            c_r,
+        );
+
+        // 5. Pure local list mutated via iterator: new ArrayList().iterator().remove() -> MUST stay pure!
+        let mut t_local = ClassBuilder::new("fx/T2LocalIterPureTest");
+        let c_al = t_local.add_class("java/util/ArrayList");
+        let m_al_init = t_local.add_methodref("java/util/ArrayList", "<init>", "()V");
+        let m_al_iter =
+            t_local.add_methodref("java/util/ArrayList", "iterator", "()Ljava/util/Iterator;");
+        let m_l_rm = t_local.add_interface_methodref("java/util/Iterator", "remove", "()V");
+        let mut c5 = Vec::new();
+        c5.extend_from_slice(&op_u16(0xbb, c_al));
+        c5.push(0x59);
+        c5.extend_from_slice(&op_u16(0xb7, m_al_init));
+        c5.extend_from_slice(&op_u16(0xb6, m_al_iter));
+        c5.extend_from_slice(&op_u16(0xb9, m_l_rm));
+        c5.extend_from_slice(&[1, 0, 0xb1]);
+        add_annotated_test_method(
+            &mut t_local,
+            "mutatesLocalIteratorOnly",
+            "Lorg/junit/jupiter/api/Test;",
+            c5,
+        );
+
+        let mut idx = ClassIndex::default();
+        idx.insert_bytes("", holder.build());
+        idx.insert_bytes("", t_iter_rm.build());
+        idx.insert_bytes("", t_list_iter.build());
+        idx.insert_bytes("", t_chained.build());
+        idx.insert_bytes("", t_reader.build());
+        idx.insert_bytes("", t_local.build());
+
+        let table = ClassFactsTable::build(&idx);
+        let names: BTreeSet<String> = idx.class_names().cloned().collect();
+        let classes = enumerate_test_classes(&table, &names, "m");
+        let by_name: BTreeMap<&str, &TestClassInfo> =
+            classes.iter().map(|c| (c.class_name.as_str(), c)).collect();
+
+        let tw_rm = by_name["fx.T2IterRemoveTest"];
+        assert!(tw_rm.profile.risk.static_writes >= 1);
+        assert!(tw_rm
+            .profile
+            .static_written_keys
+            .contains("fx.T2State.SHARED"));
+
+        let tw_li = by_name["fx.T2ListIterSetAddTest"];
+        assert!(tw_li.profile.risk.static_writes >= 2);
+        assert!(tw_li
+            .profile
+            .static_written_keys
+            .contains("fx.T2State.SHARED"));
+
+        let tw_ch = by_name["fx.T2DescAndChainedIterTest"];
+        for k in [
+            "fx.T2State.DEQUE",
+            "fx.T2State.MAP",
+            "fx.T2State.ITERABLE",
+        ] {
+            assert!(
+                tw_ch.profile.static_written_keys.contains(k),
+                "expected {k} in static_written_keys: {:?}",
+                tw_ch.profile.static_written_keys
+            );
+        }
+
+        let tl = by_name["fx.T2LocalIterPureTest"];
+        assert_eq!(tl.profile.risk.static_writes, 0);
+        assert!(tl.profile.static_written_keys.is_empty());
+        assert!(!tl.risk_unknown);
+
+        let profiles: Vec<TestRiskProfile> = classes.iter().map(|c| c.profile.clone()).collect();
+        let prune = prune_pure_tests(&profiles);
+        assert_eq!(
+            prune.pruned_pure_tests,
+            vec!["fx.T2LocalIterPureTest".to_string()],
+            "only local iterator test should be pruned: {prune:?}"
+        );
+        assert!(prune.pollution_edges.iter().any(|e| {
+            e.writer_test == "fx.T2IterRemoveTest"
+                && e.reader_test == "fx.T2SharedReaderTest"
+                && e.resource_key == "fx.T2State.SHARED"
+        }));
     }
 }

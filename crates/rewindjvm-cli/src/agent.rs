@@ -432,9 +432,9 @@ pub(crate) fn resolve_jvm_argfile_token_against_base(arg: &str, base_dir: &Path)
     }
 }
 
-/// Resolve relative `@argfile` and `-javaagent:<jar>[=opts]` JVM argument tokens against
-/// `base_dir` so downstream hashing and worker launch inspect the exact same files regardless of
-/// CLI working directory.
+/// Resolve relative `@argfile`, `-javaagent:<jar>[=opts]`, and
+/// `-Drewind.classSummaryFile=<path>` JVM argument tokens against `base_dir` so downstream
+/// hashing and worker launch inspect the exact same files regardless of CLI working directory.
 pub(crate) fn resolve_jvm_input_token_against_base(arg: &str, base_dir: &Path) -> String {
     if arg.starts_with('@') {
         return resolve_jvm_argfile_token_against_base(arg, base_dir);
@@ -452,6 +452,18 @@ pub(crate) fn resolve_jvm_input_token_against_base(arg: &str, base_dir: &Path) -
                     Some(opts) => format!("-javaagent:{}={opts}", abs.display()),
                     None => format!("-javaagent:{}", abs.display()),
                 };
+            }
+        }
+    }
+    if let Some(raw_path) = arg.strip_prefix("-Drewind.classSummaryFile=") {
+        let trimmed = raw_path.trim();
+        if !trimmed.is_empty() {
+            let summary_path = Path::new(trimmed);
+            if summary_path.is_relative() {
+                return format!(
+                    "-Drewind.classSummaryFile={}",
+                    lexical_absolutize_against(base_dir, summary_path).display()
+                );
             }
         }
     }
@@ -985,7 +997,10 @@ pub(crate) fn resolve_launch(
     for (k, v) in &meta.system_properties {
         let prefix = format!("-D{k}=");
         if !meta.jvm_args.iter().any(|a| a.starts_with(&prefix)) {
-            meta.jvm_args.push(format!("{prefix}{v}"));
+            meta.jvm_args.push(resolve_jvm_input_token_against_base(
+                &format!("{prefix}{v}"),
+                &effective_work_dir,
+            ));
         }
     }
     if let Some(task) = selected.filter(|_| origin == "gradle-probe") {
@@ -2536,6 +2551,30 @@ echo 'REWIND_TEST_JAVA_EXE=/jdk/bin/java'
         assert_eq!(
             resolve_jvm_input_token_against_base("-javaagent:=opt", &sub),
             "-javaagent:=opt"
+        );
+    }
+
+    #[test]
+    fn t_rust_01_resolve_jvm_input_token_resolves_relative_class_summary_file() {
+        let dir = TestTempDir::new("t-rust-01-class-summary-token");
+        let sub = dir.path().join("subproject");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        assert_eq!(
+            resolve_jvm_input_token_against_base("-Drewind.classSummaryFile=summaries/app.bin", &sub),
+            format!(
+                "-Drewind.classSummaryFile={}",
+                sub.join("summaries/app.bin").display()
+            )
+        );
+        let abs = format!(
+            "-Drewind.classSummaryFile={}",
+            dir.path().join("abs.bin").display()
+        );
+        assert_eq!(resolve_jvm_input_token_against_base(&abs, &sub), abs);
+        assert_eq!(
+            resolve_jvm_input_token_against_base("-Drewind.classSummaryFile=", &sub),
+            "-Drewind.classSummaryFile="
         );
     }
 }

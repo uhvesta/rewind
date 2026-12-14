@@ -2683,6 +2683,138 @@ fn downgrade_snapshot_report_unconfirmed(
     report
 }
 
+fn confirm_full_clean_order<F>(
+    order: &[String],
+    full_clean_orders: &mut HashMap<Vec<String>, TaskOrderEval>,
+    runs_executed: &mut usize,
+    max_runs: usize,
+    stats: &mut BuildSnapshotStats,
+    eval: &mut F,
+) -> Result<Option<TaskOrderEval>>
+where
+    F: FnMut(&[String], bool) -> Result<TaskOrderEval>,
+{
+    if let Some(ev) = full_clean_orders.get(order) {
+        return Ok(Some(ev.clone()));
+    }
+    if *runs_executed >= max_runs {
+        return Ok(None);
+    }
+    *runs_executed += 1;
+    stats.full_runs += 1;
+    let ev = eval(order, true)?;
+    full_clean_orders.insert(order.to_vec(), ev.clone());
+    Ok(Some(ev))
+}
+
+fn confirm_both_orders_failed_clean<F>(
+    mut report: BisectTasksReport,
+    full_clean_orders: &mut HashMap<Vec<String>, TaskOrderEval>,
+    max_runs: usize,
+    mut stats: BuildSnapshotStats,
+    eval: &mut F,
+) -> Result<BisectTasksReport>
+where
+    F: FnMut(&[String], bool) -> Result<TaskOrderEval>,
+{
+    let pass_baseline = report.passing_order.clone();
+    let fail_baseline = report.failing_order.clone();
+
+    let Some(confirm_pass) = confirm_full_clean_order(
+        &pass_baseline,
+        full_clean_orders,
+        &mut report.runs_executed,
+        max_runs,
+        &mut stats,
+        eval,
+    )?
+    else {
+        report.truncated_by_budget = true;
+        return Ok(downgrade_snapshot_report_unconfirmed(
+            report,
+            stats,
+            "inconclusive",
+            format!(
+                "Evaluation budget ({max_runs}) exhausted before full-order clean confirmation of both baselines."
+            ),
+            None,
+        ));
+    };
+    if confirm_pass.passed {
+        return Ok(downgrade_snapshot_report_unconfirmed(
+            report,
+            stats,
+            "inconclusive",
+            format!(
+                "Full-order clean confirmation of baseline order [{}] passed instead of reproducing the prefix-only failure.",
+                pass_baseline.join(", ")
+            ),
+            None,
+        ));
+    }
+
+    let Some(confirm_fail) = confirm_full_clean_order(
+        &fail_baseline,
+        full_clean_orders,
+        &mut report.runs_executed,
+        max_runs,
+        &mut stats,
+        eval,
+    )?
+    else {
+        report.truncated_by_budget = true;
+        return Ok(downgrade_snapshot_report_unconfirmed(
+            report,
+            stats,
+            "inconclusive",
+            format!(
+                "Evaluation budget ({max_runs}) exhausted before full-order clean confirmation of both baselines."
+            ),
+            non_empty_string(&confirm_pass.excerpt),
+        ));
+    };
+    if confirm_fail.passed {
+        return Ok(downgrade_snapshot_report_unconfirmed(
+            report,
+            stats,
+            "inconclusive",
+            format!(
+                "Full-order clean confirmation of baseline order [{}] passed instead of reproducing the prefix-only failure.",
+                fail_baseline.join(", ")
+            ),
+            None,
+        ));
+    }
+
+    let pass_id = normalize_build_failure_identity(&confirm_pass.excerpt);
+    let fail_id = normalize_build_failure_identity(&confirm_fail.excerpt);
+    let clean_excerpt =
+        non_empty_string(&confirm_pass.excerpt).or_else(|| non_empty_string(&confirm_fail.excerpt));
+    match (pass_id, fail_id) {
+        (Some(na), Some(nb)) if na == nb => {
+            if let Some(ex) = clean_excerpt {
+                report.failure_excerpt = Some(ex);
+            }
+            report.snapshot_stats = Some(stats);
+            Ok(report)
+        }
+        (Some(_), Some(_)) => Ok(downgrade_snapshot_report_unconfirmed(
+            report,
+            stats,
+            "different_failures",
+            "Full-order clean confirmation of both baseline orders failed with different failure identities; cannot conclude a task-order-independent build failure.".to_string(),
+            clean_excerpt,
+        )),
+        _ => Ok(downgrade_snapshot_report_unconfirmed(
+            report,
+            stats,
+            "inconclusive",
+            "Full-order clean confirmation of both baseline orders failed without establishing substantive failure identity (empty or Gradle boilerplate-only output); cannot conclude a deterministic build failure.".to_string(),
+            clean_excerpt,
+        )),
+    }
+}
+
 fn run_bisect_tasks_with_cache<F>(
     project_dir: &Path,
     passing_order: &[String],
@@ -2727,6 +2859,15 @@ where
     )?;
 
     let mut report = outcome.report;
+    if report.status == "both_orders_failed" {
+        return confirm_both_orders_failed_clean(
+            report,
+            &mut full_clean_orders,
+            max_runs,
+            stats,
+            &mut eval,
+        );
+    }
     if report.status != "found_critical_pair" {
         report.snapshot_stats = Some(stats);
         return Ok(report);
@@ -2743,19 +2884,18 @@ where
     let pass_witness = report.critical_pass_order.clone();
     let fail_witness = report.critical_fail_order.clone();
 
-    let confirm_pass = if let Some(ev) = full_clean_orders.get(&pass_witness) {
-        ev.clone()
-    } else {
-        if report.runs_executed >= max_runs {
-            return Ok(downgrade_snapshot_report_budget_exhausted(
-                report, stats, max_runs,
-            ));
-        }
-        report.runs_executed += 1;
-        stats.full_runs += 1;
-        let ev = eval(&pass_witness, true)?;
-        full_clean_orders.insert(pass_witness.clone(), ev.clone());
-        ev
+    let Some(confirm_pass) = confirm_full_clean_order(
+        &pass_witness,
+        &mut full_clean_orders,
+        &mut report.runs_executed,
+        max_runs,
+        &mut stats,
+        &mut eval,
+    )?
+    else {
+        return Ok(downgrade_snapshot_report_budget_exhausted(
+            report, stats, max_runs,
+        ));
     };
 
     if !confirm_pass.passed {
@@ -2771,19 +2911,18 @@ where
         ));
     }
 
-    let confirm_fail = if let Some(ev) = full_clean_orders.get(&fail_witness) {
-        ev.clone()
-    } else {
-        if report.runs_executed >= max_runs {
-            return Ok(downgrade_snapshot_report_budget_exhausted(
-                report, stats, max_runs,
-            ));
-        }
-        report.runs_executed += 1;
-        stats.full_runs += 1;
-        let ev = eval(&fail_witness, true)?;
-        full_clean_orders.insert(fail_witness.clone(), ev.clone());
-        ev
+    let Some(confirm_fail) = confirm_full_clean_order(
+        &fail_witness,
+        &mut full_clean_orders,
+        &mut report.runs_executed,
+        max_runs,
+        &mut stats,
+        &mut eval,
+    )?
+    else {
+        return Ok(downgrade_snapshot_report_budget_exhausted(
+            report, stats, max_runs,
+        ));
     };
 
     match discovery_outcome {
@@ -6322,5 +6461,166 @@ exit 0
             "{}",
             report.diagnosis
         );
+    }
+
+    #[test]
+    fn t_rust_03_snapshot_bisection_requires_full_order_clean_confirmation_for_both_orders_failed() {
+        use std::cell::RefCell;
+
+        let proj = tempfile::tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle.kts"), "rootProject.name = \"demo\"\n").unwrap();
+        fs::write(proj.path().join("build.gradle.kts"), "").unwrap();
+        fs::create_dir_all(proj.path().join("build")).unwrap();
+
+        let passing = s(&[":p1", ":gen", ":use"]);
+        let failing = s(&[":p1", ":use", ":gen"]);
+        let make_cfg = |max_runs: usize| BisectTasksConfig {
+            project_dir: proj.path().display().to_string(),
+            tasks: passing.clone(),
+            passing_order: Some(passing.clone()),
+            failing_order: Some(failing.clone()),
+            max_runs,
+            snapshot: crate::snapshot::SnapshotRunConfig {
+                mode: crate::snapshot::SnapshotMode::Turbo,
+                threshold_steps: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. Prefix `[":p1"]` fails for both orders, while clean full orders BOTH pass -> must NOT
+        //    return `both_orders_failed`; must run full clean confirmation and return `inconclusive`.
+        let calls_false_prefix: RefCell<Vec<(Vec<String>, bool)>> = RefCell::new(Vec::new());
+        let false_prefix_rep = run_bisect_tasks_with_eval_and_snapshots(
+            proj.path(),
+            &passing,
+            &failing,
+            &make_cfg(10),
+            |tasks, clean| {
+                calls_false_prefix.borrow_mut().push((tasks.to_vec(), clean));
+                let is_prefix_only = tasks.len() < 3;
+                Ok(TaskOrderEval {
+                    passed: !is_prefix_only,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if is_prefix_only {
+                        "Execution failed for task ':p1': prefix-only missing downstream tasks"
+                            .to_string()
+                    } else {
+                        String::new()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(false_prefix_rep.status, "inconclusive");
+        assert!(!false_prefix_rep.truncated_by_budget);
+        assert_eq!(false_prefix_rep.runs_executed, 3);
+        assert!(
+            calls_false_prefix
+                .borrow()
+                .iter()
+                .any(|(t, clean)| *clean && t == &passing),
+            "must execute full clean confirmation for passing baseline: {:?}",
+            calls_false_prefix.borrow()
+        );
+
+        // 2. Genuine failure in both complete orders (and prefix), with insufficient budget for
+        //    confirming both baselines cleanly (`max_runs = 2` or `max_runs = 3`) -> charges budget
+        //    and returns `inconclusive` with `truncated_by_budget = true`.
+        for tight_budget in [2usize, 3] {
+            let calls_tight: RefCell<Vec<(Vec<String>, bool)>> = RefCell::new(Vec::new());
+            let tight_rep = run_bisect_tasks_with_eval_and_snapshots(
+                proj.path(),
+                &passing,
+                &failing,
+                &make_cfg(tight_budget),
+                |tasks, clean| {
+                    calls_tight.borrow_mut().push((tasks.to_vec(), clean));
+                    Ok(TaskOrderEval {
+                        passed: false,
+                        output_hashes: BTreeMap::new(),
+                        excerpt: "Execution failed for task ':p1': deterministic compile error"
+                            .to_string(),
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                tight_rep.status, "inconclusive",
+                "budget={tight_budget} must not certify both_orders_failed without confirming both full orders"
+            );
+            assert!(tight_rep.truncated_by_budget);
+            assert_eq!(tight_rep.runs_executed, tight_budget);
+            assert_eq!(calls_tight.borrow().len(), tight_budget);
+        }
+
+        // 3. With ample budget (`max_runs = 10`) and genuine matching failure on BOTH clean full
+        //    orders -> confirms both baselines cleanly and returns `both_orders_failed`.
+        let calls_confirmed: RefCell<Vec<(Vec<String>, bool)>> = RefCell::new(Vec::new());
+        let confirmed_rep = run_bisect_tasks_with_eval_and_snapshots(
+            proj.path(),
+            &passing,
+            &failing,
+            &make_cfg(10),
+            |tasks, clean| {
+                calls_confirmed.borrow_mut().push((tasks.to_vec(), clean));
+                Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if tasks.len() < 3 {
+                        "Execution failed for task ':p1': prefix error".to_string()
+                    } else {
+                        "Execution failed for task ':compileJava': real full failure".to_string()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(confirmed_rep.status, "both_orders_failed");
+        assert!(!confirmed_rep.truncated_by_budget);
+        assert_eq!(confirmed_rep.runs_executed, 4);
+        assert_eq!(
+            confirmed_rep.failure_excerpt.as_deref(),
+            Some("Execution failed for task ':compileJava': real full failure")
+        );
+        let recorded = calls_confirmed.into_inner();
+        assert!(
+            recorded
+                .iter()
+                .any(|(t, clean)| *clean && t == &passing),
+            "must execute full clean confirmation for passing baseline: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(t, clean)| *clean && t == &failing),
+            "must execute full clean confirmation for failing baseline: {recorded:?}"
+        );
+
+        // 4. Prefix failed identically, but full clean orders fail with DIFFERENT errors ->
+        //    must downgrade to `different_failures`.
+        let diff_rep = run_bisect_tasks_with_eval_and_snapshots(
+            proj.path(),
+            &passing,
+            &failing,
+            &make_cfg(10),
+            |tasks, _clean| {
+                let excerpt = if tasks.len() < 3 {
+                    "Execution failed for task ':p1': same prefix failure"
+                } else if tasks == passing.as_slice() {
+                    "Execution failed for task ':gen': error A"
+                } else {
+                    "Execution failed for task ':use': error B"
+                };
+                Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: excerpt.to_string(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(diff_rep.status, "different_failures");
+        assert_eq!(diff_rep.runs_executed, 4);
     }
 }

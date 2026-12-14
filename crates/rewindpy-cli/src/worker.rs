@@ -841,7 +841,7 @@ fn collect_pythonpath_tree(
                         *uncacheable = true;
                     }
                 } else if meta.is_file() {
-                    if path.extension().is_some_and(|x| x == "py") {
+                    if rewind_core::hash::is_python_source_or_native_extension(&path) {
                         symlinks.push((rel.clone(), format!("file:{target}")));
                         files.push((rel, path));
                     }
@@ -865,7 +865,7 @@ fn collect_pythonpath_tree(
             if pushed {
                 ancestors.pop();
             }
-        } else if ft.is_file() && path.extension().is_some_and(|x| x == "py") {
+        } else if ft.is_file() && rewind_core::hash::is_python_source_or_native_extension(&path) {
             files.push((rel, path));
         }
     }
@@ -933,7 +933,7 @@ fn rewindpy_sources_digest(worker: &PythonWorker) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rewind_core::schema::{
         PerturbationConfig, RuntimeKind, StrategyKind, DEFAULT_WALL_TIMEOUT_MS,
@@ -941,7 +941,7 @@ mod tests {
     use std::fs;
     use std::sync::Mutex;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     struct EnvVarGuard {
         saved: Vec<(&'static str, Option<String>)>,
@@ -1981,6 +1981,66 @@ mod tests {
             symlink(ws.path.join("missing.py"), sp.join("broken.py")).unwrap();
             let fp_broken = worker.launch_fingerprint(&req);
             assert!(rewind_core::hash::is_uncacheable_inputs_hash(&fp_broken));
+        }
+    }
+
+    #[test]
+    fn t_rust_02_pythonpath_native_extensions_invalidate_launch_fingerprint() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["PYTHONPATH"]);
+        env::remove_var("PYTHONPATH");
+
+        let ws = TempDirGuard::new("pp_native_ext_fp");
+        let app = ws.path.join("app");
+        let ext_dir = ws.path.join("native_lib");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(ext_dir.join("pkg")).unwrap();
+
+        let so_file = ext_dir.join("pkg/_mod.so");
+        let dylib_file = ext_dir.join("pkg/libhelper.dylib");
+        let pyd_file = ext_dir.join("pkg/_win.pyd");
+        let dll_file = ext_dir.join("pkg/helper.dll");
+        fs::write(&so_file, b"SO-v1").unwrap();
+        fs::write(&dylib_file, b"DYLIB-v1").unwrap();
+        fs::write(&pyd_file, b"PYD-v1").unwrap();
+        fs::write(&dll_file, b"DLL-v1").unwrap();
+
+        let mut worker = sample_worker(vec![app.clone(), ext_dir.clone()]);
+        worker.project_root = app;
+        let req = sample_req();
+
+        let fp0 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp0));
+
+        fs::write(&so_file, b"SO-v2").unwrap();
+        let fp1 = worker.launch_fingerprint(&req);
+        assert_ne!(fp0, fp1, "rebuilding .so in PYTHONPATH dir must invalidate launch_fingerprint");
+
+        fs::write(&dylib_file, b"DYLIB-v2").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2, "rebuilding .dylib in PYTHONPATH dir must invalidate launch_fingerprint");
+
+        fs::write(&pyd_file, b"PYD-v2").unwrap();
+        let fp3 = worker.launch_fingerprint(&req);
+        assert_ne!(fp2, fp3, "rebuilding .pyd in PYTHONPATH dir must invalidate launch_fingerprint");
+
+        fs::write(&dll_file, b"DLL-v2").unwrap();
+        let fp4 = worker.launch_fingerprint(&req);
+        assert_ne!(fp3, fp4, "rebuilding .dll in PYTHONPATH dir must invalidate launch_fingerprint");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_so = ws.path.join("real_ext.so");
+            fs::write(&real_so, b"LINK-SO-v1").unwrap();
+            symlink(&real_so, ext_dir.join("pkg/_linked.so")).unwrap();
+            let fp_link1 = worker.launch_fingerprint(&req);
+            fs::write(&real_so, b"LINK-SO-v2").unwrap();
+            let fp_link2 = worker.launch_fingerprint(&req);
+            assert_ne!(
+                fp_link1, fp_link2,
+                "mutating symlinked .so target inside PYTHONPATH dir must invalidate launch_fingerprint"
+            );
         }
     }
 }

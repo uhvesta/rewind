@@ -3299,4 +3299,138 @@ mod tests {
             "same-order nondeterministic build output must return exit code 2"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn t_rust_03_handle_bisect_tasks_snapshot_prefix_failure_exits_2_unless_both_full_orders_confirmed() {
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+
+        #[derive(Parser)]
+        struct Bt {
+            #[command(flatten)]
+            args: BisectTasksArgs,
+        }
+
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle"), "rootProject.name = 'demo'\n").unwrap();
+        let gradlew = proj.path().join("gradlew");
+        // Prefix-only invocation (`:p1` alone) fails with a deterministic message, while
+        // complete 3-task orders pass cleanly.
+        fs::write(
+            &gradlew,
+            r#"#!/bin/sh
+order=""
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrder=*) order="${arg#-Prewind.taskOrder=}" ;;
+  esac
+done
+mkdir -p build/reports/rewind
+printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
+if [ "$order" = ":p1" ]; then
+  echo "Execution failed for task ':p1': prefix-only failure" >&2
+  exit 1
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&gradlew, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dir = proj.path().to_string_lossy().into_owned();
+        let prefix_only = Bt::try_parse_from([
+            "bisect-tasks",
+            "--dir",
+            &dir,
+            "--passing-order",
+            ":p1,:gen,:use",
+            "--failing-order",
+            ":p1,:use,:gen",
+            "--snapshot-mode",
+            "turbo",
+            "--snapshot-threshold-steps",
+            "1",
+            "--gradle-arg",
+            "--no-configuration-cache",
+            "--max-runs",
+            "10",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(
+            handle_bisect_tasks(&prefix_only.args).unwrap(),
+            2,
+            "prefix-only failure when full clean orders pass must exit 2 (inconclusive), not 1 (both_orders_failed)"
+        );
+
+        // When both full clean orders also fail identically, tight budget (max_runs=2) exits 2
+        // (inconclusive), while ample budget (max_runs=10) confirms both and exits 1.
+        fs::write(
+            &gradlew,
+            r#"#!/bin/sh
+order=""
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrder=*) order="${arg#-Prewind.taskOrder=}" ;;
+  esac
+done
+mkdir -p build/reports/rewind
+printf '%s\n' "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
+echo "Execution failed for task ':compileJava'" >&2
+exit 1
+"#,
+        )
+        .unwrap();
+
+        let tight = Bt::try_parse_from([
+            "bisect-tasks",
+            "--dir",
+            &dir,
+            "--passing-order",
+            ":p1,:gen,:use",
+            "--failing-order",
+            ":p1,:use,:gen",
+            "--snapshot-mode",
+            "turbo",
+            "--snapshot-threshold-steps",
+            "1",
+            "--gradle-arg",
+            "--no-configuration-cache",
+            "--max-runs",
+            "2",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(
+            handle_bisect_tasks(&tight.args).unwrap(),
+            2,
+            "budget exhaustion before confirming both clean baselines must exit 2"
+        );
+
+        let ample = Bt::try_parse_from([
+            "bisect-tasks",
+            "--dir",
+            &dir,
+            "--passing-order",
+            ":p1,:gen,:use",
+            "--failing-order",
+            ":p1,:use,:gen",
+            "--snapshot-mode",
+            "turbo",
+            "--snapshot-threshold-steps",
+            "1",
+            "--gradle-arg",
+            "--no-configuration-cache",
+            "--max-runs",
+            "10",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(
+            handle_bisect_tasks(&ample.args).unwrap(),
+            1,
+            "confirmed failure on both complete clean orders must exit 1 (both_orders_failed)"
+        );
+    }
 }

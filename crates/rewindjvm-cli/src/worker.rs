@@ -518,17 +518,35 @@ fn is_env_truthy(key: &str) -> bool {
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
 }
 
-fn append_env_forwarded_agent_props(args: &mut Vec<String>, jvm_args: &[String]) {
+fn append_env_forwarded_agent_props(
+    args: &mut Vec<String>,
+    jvm_args: &[String],
+    environment: &[(String, String)],
+    work_dir: &Path,
+) {
     for (env_key, prop_prefix) in [
         ("REWIND_CLASS_SUMMARY_FILE", "-Drewind.classSummaryFile="),
         ("REWIND_TARGET_BCI_SET", "-Drewind.targetBciSet="),
         ("REWIND_JAR_CACHE_DIR", "-Drewind.jarCacheDir="),
     ] {
         if !jvm_args.iter().any(|a| a.starts_with(prop_prefix)) {
-            if let Ok(val) = env::var(env_key) {
+            let val = environment
+                .iter()
+                .rev()
+                .find(|(k, _)| k == env_key)
+                .map(|(_, v)| v.clone())
+                .or_else(|| env::var(env_key).ok());
+            if let Some(val) = val {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
-                    args.push(format!("{prop_prefix}{trimmed}"));
+                    let tok = format!("{prop_prefix}{trimmed}");
+                    if env_key == "REWIND_CLASS_SUMMARY_FILE" && !work_dir.as_os_str().is_empty() {
+                        args.push(crate::agent::resolve_jvm_input_token_against_base(
+                            &tok, work_dir,
+                        ));
+                    } else {
+                        args.push(tok);
+                    }
                 }
             }
         }
@@ -677,7 +695,12 @@ impl JvmWorker {
             };
             args.push(format!("-Drewind.granularity={gran}"));
         }
-        append_env_forwarded_agent_props(&mut args, &self.jvm_args);
+        append_env_forwarded_agent_props(
+            &mut args,
+            &self.jvm_args,
+            &self.environment,
+            &self.work_dir,
+        );
         if !has_user_tiered_flag(&self.jvm_args) {
             args.push("-XX:TieredStopAtLevel=1".to_string());
         }
@@ -1922,5 +1945,61 @@ mod tests {
         std::fs::remove_file(&extra_agent).unwrap();
         let fp_missing = worker.launch_fingerprint(&req);
         assert!(rewind_core::hash::is_uncacheable_inputs_hash(&fp_missing));
+    }
+
+    #[test]
+    fn t_rust_01_jvm_worker_resolves_class_summary_file_from_arg_and_env_and_tracks_contents() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["REWIND_CLASS_SUMMARY_FILE"]);
+        env::remove_var("REWIND_CLASS_SUMMARY_FILE");
+
+        let dir = crate::agent::tests::TestTempDir::new("worker-class-summary");
+        let work_dir = dir.path().join("subproject");
+        let agent_jar = dir.path().join("rewind-agent-all.jar");
+        let summary_file = work_dir.join("summaries/app.bin");
+        std::fs::create_dir_all(summary_file.parent().unwrap()).unwrap();
+        std::fs::write(&agent_jar, b"PK\x03\x04rewind-agent").unwrap();
+        std::fs::write(&summary_file, b"SUMMARY-v1").unwrap();
+
+        let mut worker = sample_worker(vec!["-Drewind.classSummaryFile=summaries/app.bin"]);
+        worker.agent_jar = agent_jar.clone();
+        worker.work_dir = work_dir.clone();
+
+        let req = sample_req();
+        let cmd = worker
+            .build_command(&req, dir.path(), &dir.path().join(".worker_config.json"))
+            .unwrap();
+        let expected_token = format!("-Drewind.classSummaryFile={}", summary_file.display());
+        assert!(cmd.args.contains(&expected_token), "{:?}", cmd.args);
+
+        let fp1 = worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&fp1));
+
+        std::fs::write(&summary_file, b"SUMMARY-v2").unwrap();
+        let fp2 = worker.launch_fingerprint(&req);
+        assert_ne!(fp1, fp2);
+
+        // Relative REWIND_CLASS_SUMMARY_FILE env var also resolves against work_dir and tracks contents.
+        env::set_var("REWIND_CLASS_SUMMARY_FILE", "summaries/app.bin");
+        let mut env_worker = sample_worker(vec![]);
+        env_worker.agent_jar = agent_jar;
+        env_worker.work_dir = work_dir;
+        let env_cmd = env_worker
+            .build_command(&req, dir.path(), &dir.path().join(".worker_config.json"))
+            .unwrap();
+        assert!(env_cmd.args.contains(&expected_token), "{:?}", env_cmd.args);
+        let env_fp1 = env_worker.launch_fingerprint(&req);
+        assert!(!rewind_core::hash::is_uncacheable_inputs_hash(&env_fp1));
+        std::fs::write(&summary_file, b"SUMMARY-v3").unwrap();
+        let env_fp2 = env_worker.launch_fingerprint(&req);
+        assert_ne!(env_fp1, env_fp2);
+
+        std::fs::remove_file(&summary_file).unwrap();
+        assert!(rewind_core::hash::is_uncacheable_inputs_hash(
+            &worker.launch_fingerprint(&req)
+        ));
+        assert!(rewind_core::hash::is_uncacheable_inputs_hash(
+            &env_worker.launch_fingerprint(&req)
+        ));
     }
 }

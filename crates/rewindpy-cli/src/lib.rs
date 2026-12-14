@@ -1712,18 +1712,33 @@ mod tests {
         use rewind_core::store::RunStore;
         use std::os::unix::fs::PermissionsExt;
 
+        let _env_lock = crate::worker::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_no_cache = std::env::var_os("REWIND_NO_CACHE");
+        let prev_pythonpath = std::env::var_os("PYTHONPATH");
         std::env::remove_var("REWIND_NO_CACHE");
-        struct RestoreNoCache(Option<std::ffi::OsString>);
-        impl Drop for RestoreNoCache {
+        std::env::remove_var("PYTHONPATH");
+        struct RestoreEnv {
+            no_cache: Option<std::ffi::OsString>,
+            pythonpath: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
             fn drop(&mut self) {
-                match &self.0 {
+                match &self.no_cache {
                     Some(v) => std::env::set_var("REWIND_NO_CACHE", v),
                     None => std::env::remove_var("REWIND_NO_CACHE"),
                 }
+                match &self.pythonpath {
+                    Some(v) => std::env::set_var("PYTHONPATH", v),
+                    None => std::env::remove_var("PYTHONPATH"),
+                }
             }
         }
-        let _no_cache_guard = RestoreNoCache(prev_no_cache);
+        let _env_guard = RestoreEnv {
+            no_cache: prev_no_cache,
+            pythonpath: prev_pythonpath,
+        };
 
         let base = std::env::temp_dir().join(format!(
             "rewindpy_s_rust_01_cache_test_{}_{}",

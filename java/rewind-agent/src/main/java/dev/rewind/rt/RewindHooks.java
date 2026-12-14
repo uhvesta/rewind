@@ -856,7 +856,8 @@ public final class RewindHooks {
         try {
             MethodType origType = mh.type();
             int n = origType.parameterCount();
-            MethodHandle mhBoxed = mh.asSpreader(Object[].class, n)
+            MethodHandle mhBoxed = mh.asFixedArity()
+                    .asSpreader(Object[].class, n)
                     .asType(MethodType.methodType(Object.class, Object[].class));
             MethodHandle dispatcher = boundDispatcher.bindTo(mhBoxed);
             MethodHandle wrapped = dispatcher.asCollector(Object[].class, n).asType(origType);
@@ -6393,6 +6394,19 @@ public final class RewindHooks {
                 && m.getParameterCount() == 2;
     }
 
+    private static boolean canUnwrapMetaInvoke(Object target, Object[] args) {
+        return target instanceof Method
+                && args != null
+                && args.length == 2
+                && (args[1] == null || args[1] instanceof Object[]);
+    }
+
+    private static void retireOnMetaInvokeDepthLimit() {
+        if (RewindStaticUndoLog.ACTIVE) {
+            RewindStaticUndoLog.requireRetire("reflective_method_invoke_depth_limit");
+        }
+    }
+
     public static boolean onMethodInvokeBefore(
             Method method, Object target, Object[] args, String sourceFile, int line) {
         if (method == null) {
@@ -6403,16 +6417,20 @@ public final class RewindHooks {
             return false;
         }
         int depth = 0;
-        while (isMetaMethodInvoke(method) && depth++ < MAX_METHOD_INVOKE_UNWRAP) {
-            if (!(target instanceof Method) || args == null || args.length != 2) {
-                return false;
-            }
-            if (args[1] != null && !(args[1] instanceof Object[])) {
+        while (isMetaMethodInvoke(method) && depth < MAX_METHOD_INVOKE_UNWRAP) {
+            if (!canUnwrapMetaInvoke(target, args)) {
                 return false;
             }
             method = (Method) target;
             target = args[0];
             args = (Object[]) args[1];
+            depth++;
+        }
+        if (isMetaMethodInvoke(method)) {
+            if (canUnwrapMetaInvoke(target, args)) {
+                retireOnMetaInvokeDepthLimit();
+            }
+            return false;
         }
         if (method.getDeclaringClass() == Field.class
                 && isFieldReflectiveSetMethod(method)
@@ -6436,20 +6454,23 @@ public final class RewindHooks {
                 && decl != Method.class
                 && decl != MethodHandles.Lookup.class
                 && decl != MethodHandles.class
-                && !ByteBuffer.class.isAssignableFrom(decl)) {
+                && !ByteBuffer.class.isAssignableFrom(decl)
+                && !RewindVarHandleSupport.isVarHandleClass(decl)) {
             return result;
         }
         int depth = 0;
-        while (isMetaMethodInvoke(method) && depth++ < MAX_METHOD_INVOKE_UNWRAP) {
-            if (!(target instanceof Method) || args == null || args.length != 2) {
-                return result;
-            }
-            if (args[1] != null && !(args[1] instanceof Object[])) {
+        while (isMetaMethodInvoke(method) && depth < MAX_METHOD_INVOKE_UNWRAP) {
+            if (!canUnwrapMetaInvoke(target, args)) {
                 return result;
             }
             method = (Method) target;
             target = args[0];
             args = (Object[]) args[1];
+            depth++;
+        }
+        if (isMetaMethodInvoke(method)) {
+            retireOnMetaInvokeDepthLimit();
+            return result;
         }
         decl = method.getDeclaringClass();
         String name = method.getName();
@@ -6545,6 +6566,26 @@ public final class RewindHooks {
                     && args[0] instanceof Class<?> && args[1] instanceof ByteOrder) {
                 return RewindVarHandleSupport.afterByteBufferViewVarHandle(
                         (Class<?>) args[0], (ByteOrder) args[1], result);
+            }
+            if (("varHandleInvoker".equals(name) || "varHandleExactInvoker".equals(name))
+                    && args.length == 2
+                    && args[1] instanceof MethodType
+                    && result instanceof MethodHandle) {
+                return RewindVarHandleSupport.afterVarHandleInvoker(
+                        args[0], (MethodType) args[1], "varHandleExactInvoker".equals(name), (MethodHandle) result);
+            }
+        }
+        if (RewindVarHandleSupport.isVarHandleClass(decl) && target != null) {
+            if ("toMethodHandle".equals(name)
+                    && args != null && args.length == 1
+                    && result instanceof MethodHandle) {
+                return RewindVarHandleSupport.afterVarHandleToMethodHandle(
+                        target, args[0], (MethodHandle) result);
+            }
+            if (("withInvokeExactBehavior".equals(name) || "withInvokeBehavior".equals(name))
+                    && method.getParameterCount() == 0
+                    && (args == null || args.length == 0)) {
+                return RewindVarHandleSupport.afterVarHandleBehavior(target, result);
             }
         }
         if (ByteBuffer.class.isAssignableFrom(decl)

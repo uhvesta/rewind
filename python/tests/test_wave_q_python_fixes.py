@@ -936,7 +936,7 @@ def test_pt():
         ("qpy03_pure_camel.py::test_fn", "qpy03_pure_camel", ["setUpModule", "test_fn", "tearDownModule"]),
         ("qpy03_pure_camel.py::TestCls", "qpy03_pure_camel", ["setUpModule", "test_m", "tearDownModule"]),
         ("qpy03_pure_camel.py::TestCls::test_m", "qpy03_pure_camel", ["setUpModule", "test_m", "tearDownModule"]),
-        ("qpy03_mixed_camel.py", "qpy03_mixed_camel", ["setUpModule", "test_pt", "test_ut", "module_cleanup", "tearDownModule"]),
+        ("qpy03_mixed_camel.py", "qpy03_mixed_camel", ["setUpModule", "test_pt", "test_ut", "tearDownModule", "module_cleanup"]),
         ("qpy03_precedence.py", "qpy03_precedence", ["camel_setup", "test_pt", "test_ut", "camel_teardown"]),
         ("qpy03_precedence.py::UtCase", "qpy03_precedence", ["camel_setup", "test_ut", "camel_teardown"]),
         ("qpy03_precedence.py::UtCase::test_ut", "qpy03_precedence", ["camel_setup", "test_ut", "camel_teardown"]),

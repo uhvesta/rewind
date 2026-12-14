@@ -1,7 +1,9 @@
 //! Build-cache relocatability verifier.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,7 +12,8 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::artifact_diff::{
-    diff_artifacts, remediation_for_category, ArtifactDiffKind, ArtifactDiffReport, DiffCategory,
+    diff_artifacts, remediation_for_category, ArtifactDiffKind, ArtifactDiffReport,
+    ArtifactEntryDiff, DiffCategory, EntryDiffKind,
 };
 
 /// Invocation parameters passed to a Gradle runner (real `gradlew` or mock in tests).
@@ -768,22 +771,405 @@ pub fn relativize_output_paths(project_dir: &Path, output_paths: &[String]) -> R
         .collect()
 }
 
-fn resolve_strictly_inside_clone(
-    clone_dir: &Path,
+const MAX_SYMLINK_HOPS: usize = 40;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SymlinkProblem {
+    Escaping(String),
+    Dangling(String),
+    Cyclic(String),
+    Unsupported(String),
+}
+
+impl SymlinkProblem {
+    fn description(&self) -> &str {
+        match self {
+            SymlinkProblem::Escaping(msg)
+            | SymlinkProblem::Dangling(msg)
+            | SymlinkProblem::Cyclic(msg)
+            | SymlinkProblem::Unsupported(msg) => msg,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum WorkspaceOutput {
+    Missing,
+    RegularFile(PathBuf),
+    Directory(PathBuf),
+    ContainedFileSymlink {
+        logical_target: PathBuf,
+        resolved_file: PathBuf,
+    },
+    UnverifiedSymlink {
+        logical_target: Option<PathBuf>,
+        problem: SymlinkProblem,
+    },
+    UnsupportedEntry {
+        reason: String,
+    },
+}
+
+fn resolve_prefix_to_workspace_root(
+    abs_target: &Path,
     canon_clone: &Path,
-    rel: &str,
-) -> Result<PathBuf> {
+) -> Option<Vec<OsString>> {
+    let mut cur = PathBuf::new();
+    let mut comps = abs_target.components().peekable();
+    while let Some(comp) = comps.next() {
+        match comp {
+            Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                if matches!(comps.peek(), Some(Component::RootDir)) {
+                    continue;
+                }
+            }
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+            }
+        }
+        if cur.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(canon_cur) = fs::canonicalize(&cur) else {
+            return None;
+        };
+        if canon_cur == canon_clone {
+            return Some(comps.map(|c| c.as_os_str().to_os_string()).collect());
+        }
+        if !canon_clone.starts_with(&canon_cur) {
+            return None;
+        }
+        cur = canon_cur;
+    }
+    None
+}
+
+fn push_relative_components_front(pending: &mut VecDeque<OsString>, path: &Path) {
+    for comp in path.components().rev() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => pending.push_front(OsString::from("..")),
+            Component::Normal(seg) => pending.push_front(seg.to_os_string()),
+            Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+}
+
+enum ContainedSymlinkResolution {
+    RegularFile(PathBuf),
+    Directory(PathBuf),
+    Problem(SymlinkProblem),
+}
+
+fn resolve_contained_symlink(
+    link_path: &Path,
+    canon_clone: &Path,
+    logical_target: &Path,
+) -> ContainedSymlinkResolution {
+    let mut pending: VecDeque<OsString> = VecDeque::new();
+    let mut cur = if logical_target.is_absolute() {
+        let Some(rest) = resolve_prefix_to_workspace_root(logical_target, canon_clone) else {
+            return ContainedSymlinkResolution::Problem(SymlinkProblem::Escaping(format!(
+                "symlink target '{}' resolves outside workspace '{}'",
+                logical_target.display(),
+                canon_clone.display()
+            )));
+        };
+        pending.extend(rest);
+        canon_clone.to_path_buf()
+    } else {
+        let Some(parent) = link_path.parent() else {
+            return ContainedSymlinkResolution::Problem(SymlinkProblem::Unsupported(format!(
+                "symlink '{}' has no parent directory",
+                link_path.display()
+            )));
+        };
+        push_relative_components_front(&mut pending, logical_target);
+        parent.to_path_buf()
+    };
+
+    let mut hops = 0usize;
+    let mut seen_leaf_links = BTreeSet::new();
+    seen_leaf_links.insert(link_path.to_path_buf());
+
+    while let Some(comp) = pending.pop_front() {
+        if comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            if cur == canon_clone {
+                return ContainedSymlinkResolution::Problem(SymlinkProblem::Escaping(format!(
+                    "symlink target '{}' escapes workspace '{}'",
+                    logical_target.display(),
+                    canon_clone.display()
+                )));
+            }
+            cur.pop();
+            continue;
+        }
+        let next = cur.join(&comp);
+        match fs::symlink_metadata(&next) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return ContainedSymlinkResolution::Problem(SymlinkProblem::Dangling(format!(
+                    "dangling symlink target '{}' (missing '{}')",
+                    logical_target.display(),
+                    next.display()
+                )));
+            }
+            Err(e) => {
+                return ContainedSymlinkResolution::Problem(SymlinkProblem::Unsupported(format!(
+                    "cannot inspect symlink target '{}': {e}",
+                    next.display()
+                )));
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS
+                        || (pending.is_empty() && !seen_leaf_links.insert(next.clone()))
+                    {
+                        return ContainedSymlinkResolution::Problem(SymlinkProblem::Cyclic(
+                            format!(
+                                "cyclic symlink chain via '{}' -> '{}'",
+                                link_path.display(),
+                                logical_target.display()
+                            ),
+                        ));
+                    }
+                    let next_target = match fs::read_link(&next) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            return ContainedSymlinkResolution::Problem(
+                                SymlinkProblem::Unsupported(format!(
+                                    "failed to read symlink '{}': {e}",
+                                    next.display()
+                                )),
+                            );
+                        }
+                    };
+                    if next_target.is_absolute() {
+                        let Some(rest) =
+                            resolve_prefix_to_workspace_root(&next_target, canon_clone)
+                        else {
+                            return ContainedSymlinkResolution::Problem(SymlinkProblem::Escaping(
+                                format!(
+                                    "symlink target '{}' resolves outside workspace '{}'",
+                                    next_target.display(),
+                                    canon_clone.display()
+                                ),
+                            ));
+                        };
+                        cur = canon_clone.to_path_buf();
+                        for c in rest.into_iter().rev() {
+                            pending.push_front(c);
+                        }
+                    } else {
+                        push_relative_components_front(&mut pending, &next_target);
+                    }
+                } else if !pending.is_empty() {
+                    if meta.is_dir() {
+                        cur = next;
+                    } else {
+                        return ContainedSymlinkResolution::Problem(SymlinkProblem::Dangling(
+                            format!(
+                                "symlink target '{}' traverses non-directory '{}'",
+                                logical_target.display(),
+                                next.display()
+                            ),
+                        ));
+                    }
+                } else if meta.file_type().is_file() {
+                    if !next.starts_with(canon_clone) || next == canon_clone {
+                        return ContainedSymlinkResolution::Problem(SymlinkProblem::Escaping(
+                            format!(
+                                "symlink target '{}' resolves outside workspace '{}'",
+                                logical_target.display(),
+                                canon_clone.display()
+                            ),
+                        ));
+                    }
+                    return ContainedSymlinkResolution::RegularFile(next);
+                } else if meta.file_type().is_dir() {
+                    return ContainedSymlinkResolution::Directory(next);
+                } else {
+                    return ContainedSymlinkResolution::Problem(SymlinkProblem::Unsupported(
+                        format!(
+                            "symlink target '{}' resolves to unsupported non-regular file '{}'",
+                            logical_target.display(),
+                            next.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    ContainedSymlinkResolution::Directory(cur)
+}
+
+fn inspect_workspace_output(canon_clone: &Path, rel: &str) -> Result<WorkspaceOutput> {
     let slash_rel = rel.trim().replace('\\', "/");
     let clean = validate_normal_rel_path(rel, Path::new(&slash_rel))?;
-    let canon_target = canonicalize_with_nonexistent_tail(&canon_clone.join(&clean))?;
-    if !canon_target.starts_with(canon_clone) || canon_target == canon_clone {
-        bail!(
-            "output path '{}' resolves outside workspace '{}'",
-            rel,
-            clone_dir.display()
-        );
+    let comps: Vec<OsString> = clean
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    if comps.is_empty() {
+        bail!("output path '{}' must not be empty", rel);
     }
-    Ok(clone_dir.join(&clean))
+
+    let mut cur_dir = canon_clone.to_path_buf();
+    for (idx, comp) in comps.iter().enumerate() {
+        let is_last = idx + 1 == comps.len();
+        let candidate = cur_dir.join(comp);
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(WorkspaceOutput::Missing),
+            Err(e) => {
+                return Ok(WorkspaceOutput::UnsupportedEntry {
+                    reason: format!("cannot inspect output '{}': {e}", candidate.display()),
+                });
+            }
+            Ok(meta) => {
+                if !is_last {
+                    if meta.file_type().is_symlink() {
+                        let logical_target = match fs::read_link(&candidate) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                return Ok(WorkspaceOutput::UnverifiedSymlink {
+                                    logical_target: None,
+                                    problem: SymlinkProblem::Unsupported(format!(
+                                        "failed to read symlink '{}': {e}",
+                                        candidate.display()
+                                    )),
+                                });
+                            }
+                        };
+                        match resolve_contained_symlink(&candidate, canon_clone, &logical_target) {
+                            ContainedSymlinkResolution::Directory(dir) => cur_dir = dir,
+                            ContainedSymlinkResolution::RegularFile(_) => {
+                                return Ok(WorkspaceOutput::Missing);
+                            }
+                            ContainedSymlinkResolution::Problem(problem) => {
+                                return Ok(WorkspaceOutput::UnverifiedSymlink {
+                                    logical_target: Some(logical_target),
+                                    problem,
+                                });
+                            }
+                        }
+                    } else if meta.is_dir() {
+                        cur_dir = candidate;
+                    } else {
+                        return Ok(WorkspaceOutput::Missing);
+                    }
+                } else if meta.file_type().is_symlink() {
+                    let logical_target = match fs::read_link(&candidate) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            return Ok(WorkspaceOutput::UnverifiedSymlink {
+                                logical_target: None,
+                                problem: SymlinkProblem::Unsupported(format!(
+                                    "failed to read symlink '{}': {e}",
+                                    candidate.display()
+                                )),
+                            });
+                        }
+                    };
+                    return Ok(
+                        match resolve_contained_symlink(&candidate, canon_clone, &logical_target) {
+                            ContainedSymlinkResolution::RegularFile(resolved_file) => {
+                                WorkspaceOutput::ContainedFileSymlink {
+                                    logical_target,
+                                    resolved_file,
+                                }
+                            }
+                            ContainedSymlinkResolution::Directory(dir) => {
+                                WorkspaceOutput::UnverifiedSymlink {
+                                    logical_target: Some(logical_target),
+                                    problem: SymlinkProblem::Unsupported(format!(
+                                        "symlink '{}' resolves to directory '{}' rather than a regular file",
+                                        rel,
+                                        dir.display()
+                                    )),
+                                }
+                            }
+                            ContainedSymlinkResolution::Problem(problem) => {
+                                WorkspaceOutput::UnverifiedSymlink {
+                                    logical_target: Some(logical_target),
+                                    problem,
+                                }
+                            }
+                        },
+                    );
+                } else if meta.file_type().is_file() {
+                    return Ok(WorkspaceOutput::RegularFile(candidate));
+                } else if meta.file_type().is_dir() {
+                    return Ok(WorkspaceOutput::Directory(candidate));
+                } else {
+                    return Ok(WorkspaceOutput::UnsupportedEntry {
+                        reason: format!(
+                            "output '{}' has unsupported non-regular file type",
+                            rel
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(WorkspaceOutput::Missing)
+}
+
+fn is_build_dir_symlink_rel_path(rel: &Path) -> bool {
+    let comps: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if comps.last().map(String::as_str) != Some("build") {
+        return false;
+    }
+    !comps.iter().any(|c| {
+        c == "src" || c == "buildSrc" || c == ".git" || c == ".gradle" || c.starts_with(".rewind")
+    })
+}
+
+fn is_uncompared_status(status: &str) -> bool {
+    matches!(
+        status,
+        "missing_in_both" | "inconclusive_symlink" | "unsupported_entry"
+    )
+}
+
+fn symlink_target_embeds_root(target: &str, roots: &[&Path]) -> Vec<String> {
+    let mut hits = Vec::new();
+    for &root in roots {
+        let mut candidates = vec![root.to_string_lossy().into_owned()];
+        if let Ok(canon) = fs::canonicalize(root) {
+            let canon_str = canon.to_string_lossy().into_owned();
+            if !candidates.contains(&canon_str) {
+                candidates.push(canon_str);
+            }
+        }
+        for root_str in candidates {
+            if !root_str.is_empty() && target.contains(&root_str) {
+                let hit = format!("symlink_target: {target}");
+                if !hits.contains(&hit) {
+                    hits.push(hit);
+                }
+            }
+        }
+    }
+    hits
 }
 
 fn is_build_output_rel_path(rel: &Path) -> bool {
@@ -823,13 +1209,19 @@ fn scan_build_outputs(root: &Path, out: &mut BTreeSet<String>) -> Result<()> {
     }
     for entry in walkdir::WalkDir::new(root).follow_links(false) {
         let entry = entry.with_context(|| format!("failed to walk '{}'", root.display()))?;
-        if !entry.file_type().is_file() {
+        let ft = entry.file_type();
+        if ft.is_dir() {
             continue;
         }
         let Ok(rel) = entry.path().strip_prefix(root) else {
             continue;
         };
-        if is_build_output_rel_path(rel) {
+        let include = if ft.is_symlink() {
+            is_build_output_rel_path(rel) || is_build_dir_symlink_rel_path(rel)
+        } else {
+            is_build_output_rel_path(rel)
+        };
+        if include {
             out.insert(normalize_rel_path(&rel.to_string_lossy()));
         }
     }
@@ -872,7 +1264,7 @@ impl OutputComparisonSummary {
         let different = self
             .diffs
             .iter()
-            .filter(|d| !d.identical && d.status != "missing_in_both");
+            .filter(|d| !d.identical && !is_uncompared_status(&d.status));
         let timestamps = different
             .clone()
             .filter(|d| {
@@ -928,10 +1320,196 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
     let mut all_identical = true;
 
     for rel in rel_paths {
-        let path_a = resolve_strictly_inside_clone(dir_a, &canon_a, &rel)?;
-        let path_b = resolve_strictly_inside_clone(dir_b, &canon_b, &rel)?;
-        match (path_a.exists(), path_b.exists()) {
-            (true, true) => {
+        let out_a = inspect_workspace_output(&canon_a, &rel)?;
+        let out_b = inspect_workspace_output(&canon_b, &rel)?;
+
+        let collect_file_evidence = |path_a: &Path, path_b: &Path| -> Vec<String> {
+            let mut evidence = Vec::new();
+            for root in std::iter::once(dir_a).chain(extra_roots_a.iter().copied()) {
+                for item in workspace_root_evidence(path_a, root) {
+                    if evidence.len() < 6 && !evidence.contains(&item) {
+                        evidence.push(item);
+                    }
+                }
+            }
+            for root in std::iter::once(dir_b).chain(extra_roots_b.iter().copied()) {
+                for item in workspace_root_evidence(path_b, root) {
+                    if evidence.len() < 6 && !evidence.contains(&item) {
+                        evidence.push(item);
+                    }
+                }
+            }
+            evidence
+        };
+
+        let attach_embedded_path_evidence =
+            |evidence: &[String],
+             categories: &mut Vec<DiffCategory>,
+             report: &mut ArtifactDiffReport,
+             summary: &mut String,
+             category_set: &mut BTreeSet<DiffCategory>,
+             prefix: &str| {
+                if evidence.is_empty() {
+                    return;
+                }
+                category_set.insert(DiffCategory::EmbeddedAbsolutePath);
+                if !categories.contains(&DiffCategory::EmbeddedAbsolutePath) {
+                    categories.push(DiffCategory::EmbeddedAbsolutePath);
+                }
+                if !report
+                    .categories
+                    .contains(&DiffCategory::EmbeddedAbsolutePath)
+                {
+                    report.categories.push(DiffCategory::EmbeddedAbsolutePath);
+                }
+                let path_rem =
+                    remediation_for_category(DiffCategory::EmbeddedAbsolutePath).to_string();
+                if !report.remediations.contains(&path_rem) {
+                    report.remediations.push(path_rem);
+                }
+                summary.push_str(&format!("; {prefix}: {}", evidence.join("; ")));
+            };
+
+        let ensure_content_diff_category =
+            |categories: &mut Vec<DiffCategory>,
+             report: &mut ArtifactDiffReport,
+             category_set: &mut BTreeSet<DiffCategory>| {
+                category_set.insert(DiffCategory::ContentDiff);
+                if !categories.contains(&DiffCategory::ContentDiff) {
+                    categories.push(DiffCategory::ContentDiff);
+                }
+                if !report.categories.contains(&DiffCategory::ContentDiff) {
+                    report.categories.push(DiffCategory::ContentDiff);
+                }
+                let rem = remediation_for_category(DiffCategory::ContentDiff).to_string();
+                if !report.remediations.contains(&rem) {
+                    report.remediations.push(rem);
+                }
+            };
+
+        match (out_a, out_b) {
+            (
+                WorkspaceOutput::UnverifiedSymlink {
+                    logical_target: lt_a,
+                    problem: prob_a,
+                },
+                _,
+            ) => {
+                all_identical = false;
+                let target_note = lt_a
+                    .as_ref()
+                    .map(|t| format!(" (target '{}')", t.display()))
+                    .unwrap_or_default();
+                diffs.push(OutputArtifactDiff {
+                    relative_path: rel.clone(),
+                    identical: false,
+                    status: "inconclusive_symlink".to_string(),
+                    report: None,
+                    categories: Vec::new(),
+                    summary: format!(
+                        "symlink output '{rel}'{target_note} in first workspace cannot be safely verified: {}",
+                        prob_a.description()
+                    ),
+                });
+            }
+            (
+                _,
+                WorkspaceOutput::UnverifiedSymlink {
+                    logical_target: lt_b,
+                    problem: prob_b,
+                },
+            ) => {
+                all_identical = false;
+                let target_note = lt_b
+                    .as_ref()
+                    .map(|t| format!(" (target '{}')", t.display()))
+                    .unwrap_or_default();
+                diffs.push(OutputArtifactDiff {
+                    relative_path: rel.clone(),
+                    identical: false,
+                    status: "inconclusive_symlink".to_string(),
+                    report: None,
+                    categories: Vec::new(),
+                    summary: format!(
+                        "symlink output '{rel}'{target_note} in second workspace cannot be safely verified: {}",
+                        prob_b.description()
+                    ),
+                });
+            }
+            (WorkspaceOutput::UnsupportedEntry { reason }, _) => {
+                all_identical = false;
+                diffs.push(OutputArtifactDiff {
+                    relative_path: rel.clone(),
+                    identical: false,
+                    status: "unsupported_entry".to_string(),
+                    report: None,
+                    categories: Vec::new(),
+                    summary: format!("first workspace: {reason}"),
+                });
+            }
+            (_, WorkspaceOutput::UnsupportedEntry { reason }) => {
+                all_identical = false;
+                diffs.push(OutputArtifactDiff {
+                    relative_path: rel.clone(),
+                    identical: false,
+                    status: "unsupported_entry".to_string(),
+                    report: None,
+                    categories: Vec::new(),
+                    summary: format!("second workspace: {reason}"),
+                });
+            }
+            (WorkspaceOutput::Missing, WorkspaceOutput::Missing) => {
+                all_identical = false;
+                diffs.push(OutputArtifactDiff {
+                    relative_path: rel.clone(),
+                    identical: false,
+                    status: "missing_in_both".to_string(),
+                    report: None,
+                    categories: Vec::new(),
+                    summary: format!("expected output '{rel}' was not produced in either workspace"),
+                });
+            }
+            (
+                WorkspaceOutput::RegularFile(_)
+                | WorkspaceOutput::Directory(_)
+                | WorkspaceOutput::ContainedFileSymlink { .. },
+                WorkspaceOutput::Missing,
+            ) => {
+                all_identical = false;
+                diffs.push(OutputArtifactDiff {
+                    relative_path: rel.clone(),
+                    identical: false,
+                    status: "missing_in_second".to_string(),
+                    report: None,
+                    categories: Vec::new(),
+                    summary: format!(
+                        "output '{rel}' produced in first workspace but missing in second"
+                    ),
+                });
+            }
+            (
+                WorkspaceOutput::Missing,
+                WorkspaceOutput::RegularFile(_)
+                | WorkspaceOutput::Directory(_)
+                | WorkspaceOutput::ContainedFileSymlink { .. },
+            ) => {
+                all_identical = false;
+                diffs.push(OutputArtifactDiff {
+                    relative_path: rel.clone(),
+                    identical: false,
+                    status: "missing_in_first".to_string(),
+                    report: None,
+                    categories: Vec::new(),
+                    summary: format!(
+                        "output '{rel}' missing in first workspace but produced in second"
+                    ),
+                });
+            }
+            (
+                WorkspaceOutput::RegularFile(path_a),
+                WorkspaceOutput::RegularFile(path_b),
+            )
+            | (WorkspaceOutput::Directory(path_a), WorkspaceOutput::Directory(path_b)) => {
                 let mut report = diff_artifacts(&path_a, &path_b, max_entries)?;
                 let identical =
                     report.bytes_identical || report.kind == ArtifactDiffKind::Identical;
@@ -945,46 +1523,15 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
                 let status = report.kind.to_string();
                 let mut summary = report.summary.clone();
                 if !identical {
-                    // Each side's own workspace root (and any extra roots like dirA for cached
-                    // outputs restored in dirB) embedded in its output (manifests unwrapped,
-                    // archives decompressed) is path dependence even when the byte diff hides it.
-                    let mut evidence = Vec::new();
-                    for root in std::iter::once(dir_a).chain(extra_roots_a.iter().copied()) {
-                        for item in workspace_root_evidence(&path_a, root) {
-                            if evidence.len() < 6 && !evidence.contains(&item) {
-                                evidence.push(item);
-                            }
-                        }
-                    }
-                    for root in std::iter::once(dir_b).chain(extra_roots_b.iter().copied()) {
-                        for item in workspace_root_evidence(&path_b, root) {
-                            if evidence.len() < 6 && !evidence.contains(&item) {
-                                evidence.push(item);
-                            }
-                        }
-                    }
-                    if !evidence.is_empty() {
-                        category_set.insert(DiffCategory::EmbeddedAbsolutePath);
-                        if !categories.contains(&DiffCategory::EmbeddedAbsolutePath) {
-                            categories.push(DiffCategory::EmbeddedAbsolutePath);
-                        }
-                        if !report
-                            .categories
-                            .contains(&DiffCategory::EmbeddedAbsolutePath)
-                        {
-                            report.categories.push(DiffCategory::EmbeddedAbsolutePath);
-                        }
-                        let path_rem =
-                            remediation_for_category(DiffCategory::EmbeddedAbsolutePath)
-                                .to_string();
-                        if !report.remediations.contains(&path_rem) {
-                            report.remediations.push(path_rem);
-                        }
-                        summary.push_str(&format!(
-                            "; embeds its workspace path: {}",
-                            evidence.join("; ")
-                        ));
-                    }
+                    let evidence = collect_file_evidence(&path_a, &path_b);
+                    attach_embedded_path_evidence(
+                        &evidence,
+                        &mut categories,
+                        &mut report,
+                        &mut summary,
+                        &mut category_set,
+                        "embeds its workspace path",
+                    );
                 }
                 diffs.push(OutputArtifactDiff {
                     relative_path: rel,
@@ -995,37 +1542,246 @@ pub(crate) fn compare_build_outputs_with_extra_roots(
                     summary,
                 });
             }
-            (true, false) => {
-                all_identical = false;
+            (
+                WorkspaceOutput::ContainedFileSymlink {
+                    logical_target: lt_a,
+                    resolved_file: rf_a,
+                },
+                WorkspaceOutput::ContainedFileSymlink {
+                    logical_target: lt_b,
+                    resolved_file: rf_b,
+                },
+            ) => {
+                let mut report = diff_artifacts(&rf_a, &rf_b, max_entries)?;
+                let target_identical =
+                    report.bytes_identical || report.kind == ArtifactDiffKind::Identical;
+                let logical_identical = lt_a == lt_b;
+                let identical = logical_identical && target_identical;
+                if !identical {
+                    all_identical = false;
+                }
+                for cat in &report.categories {
+                    category_set.insert(*cat);
+                }
+                let mut categories = report.categories.clone();
+
+                let lt_a_str = lt_a.to_string_lossy().into_owned();
+                let lt_b_str = lt_b.to_string_lossy().into_owned();
+
+                if !logical_identical {
+                    report.bytes_identical = false;
+                    report.kind = ArtifactDiffKind::ContentDiff;
+                    report.artifact_type = "symlink".to_string();
+                    report.content_changed = report.content_changed.max(1);
+                    report.total_diffs = report.total_diffs.max(1);
+                    if report.entry_diffs.is_empty() {
+                        report.entry_diffs.push(ArtifactEntryDiff {
+                            path: rel.clone(),
+                            kind: EntryDiffKind::ContentChanged,
+                            detail: format!(
+                                "symlink target differs: '{lt_a_str}' vs '{lt_b_str}'"
+                            ),
+                            sha256_a: Some(report.sha256_a.clone()),
+                            sha256_b: Some(report.sha256_b.clone()),
+                            timestamp_a: None,
+                            timestamp_b: None,
+                            index_a: None,
+                            index_b: None,
+                            category: Some(DiffCategory::ContentDiff),
+                            categories: vec![DiffCategory::ContentDiff],
+                            text_diffs: vec![
+                                format!("-{lt_a_str}"),
+                                format!("+{lt_b_str}"),
+                            ],
+                            remediation: Some(
+                                remediation_for_category(DiffCategory::ContentDiff).to_string(),
+                            ),
+                            writer_task: None,
+                        });
+                    }
+                    ensure_content_diff_category(&mut categories, &mut report, &mut category_set);
+                }
+
+                let status = report.kind.to_string();
+                let mut summary = if logical_identical {
+                    report.summary.clone()
+                } else {
+                    format!(
+                        "symlink target differs ('{lt_a_str}' vs '{lt_b_str}'); {}",
+                        report.summary
+                    )
+                };
+
+                if !identical {
+                    let roots_a: Vec<&Path> =
+                        std::iter::once(dir_a).chain(extra_roots_a.iter().copied()).collect();
+                    let roots_b: Vec<&Path> =
+                        std::iter::once(dir_b).chain(extra_roots_b.iter().copied()).collect();
+                    let mut sym_evidence = symlink_target_embeds_root(&lt_a_str, &roots_a);
+                    for item in symlink_target_embeds_root(&lt_b_str, &roots_b) {
+                        if !sym_evidence.contains(&item) {
+                            sym_evidence.push(item);
+                        }
+                    }
+                    attach_embedded_path_evidence(
+                        &sym_evidence,
+                        &mut categories,
+                        &mut report,
+                        &mut summary,
+                        &mut category_set,
+                        "symlink target embeds its workspace path",
+                    );
+                    if !target_identical {
+                        let file_evidence = collect_file_evidence(&rf_a, &rf_b);
+                        attach_embedded_path_evidence(
+                            &file_evidence,
+                            &mut categories,
+                            &mut report,
+                            &mut summary,
+                            &mut category_set,
+                            "embeds its workspace path",
+                        );
+                    }
+                }
+
                 diffs.push(OutputArtifactDiff {
-                    relative_path: rel.clone(),
-                    identical: false,
-                    status: "missing_in_second".to_string(),
-                    report: None,
-                    categories: Vec::new(),
-                    summary: format!("output '{rel}' produced in first workspace but missing in second"),
+                    relative_path: rel,
+                    identical,
+                    status,
+                    report: Some(report),
+                    categories,
+                    summary,
                 });
             }
-            (false, true) => {
+            (
+                WorkspaceOutput::ContainedFileSymlink {
+                    logical_target,
+                    resolved_file: rf_a,
+                },
+                WorkspaceOutput::RegularFile(rf_b),
+            ) => {
                 all_identical = false;
+                let mut report = diff_artifacts(&rf_a, &rf_b, max_entries)?;
+                let target_identical =
+                    report.bytes_identical || report.kind == ArtifactDiffKind::Identical;
+                for cat in &report.categories {
+                    category_set.insert(*cat);
+                }
+                let mut categories = report.categories.clone();
+                report.bytes_identical = false;
+                report.kind = ArtifactDiffKind::ContentDiff;
+                report.artifact_type = "symlink_vs_file".to_string();
+                report.content_changed = report.content_changed.max(1);
+                report.total_diffs = report.total_diffs.max(1);
+                ensure_content_diff_category(&mut categories, &mut report, &mut category_set);
+
+                let lt_str = logical_target.to_string_lossy().into_owned();
+                let mut summary = format!(
+                    "file type differs (first is symlink -> '{lt_str}', second is regular file); {}",
+                    report.summary
+                );
+                let roots_a: Vec<&Path> =
+                    std::iter::once(dir_a).chain(extra_roots_a.iter().copied()).collect();
+                let sym_evidence = symlink_target_embeds_root(&lt_str, &roots_a);
+                attach_embedded_path_evidence(
+                    &sym_evidence,
+                    &mut categories,
+                    &mut report,
+                    &mut summary,
+                    &mut category_set,
+                    "symlink target embeds its workspace path",
+                );
+                if !target_identical {
+                    let file_evidence = collect_file_evidence(&rf_a, &rf_b);
+                    attach_embedded_path_evidence(
+                        &file_evidence,
+                        &mut categories,
+                        &mut report,
+                        &mut summary,
+                        &mut category_set,
+                        "embeds its workspace path",
+                    );
+                }
+                let status = report.kind.to_string();
                 diffs.push(OutputArtifactDiff {
-                    relative_path: rel.clone(),
+                    relative_path: rel,
                     identical: false,
-                    status: "missing_in_first".to_string(),
-                    report: None,
-                    categories: Vec::new(),
-                    summary: format!("output '{rel}' missing in first workspace but produced in second"),
+                    status,
+                    report: Some(report),
+                    categories,
+                    summary,
                 });
             }
-            (false, false) => {
+            (
+                WorkspaceOutput::RegularFile(rf_a),
+                WorkspaceOutput::ContainedFileSymlink {
+                    logical_target,
+                    resolved_file: rf_b,
+                },
+            ) => {
+                all_identical = false;
+                let mut report = diff_artifacts(&rf_a, &rf_b, max_entries)?;
+                let target_identical =
+                    report.bytes_identical || report.kind == ArtifactDiffKind::Identical;
+                for cat in &report.categories {
+                    category_set.insert(*cat);
+                }
+                let mut categories = report.categories.clone();
+                report.bytes_identical = false;
+                report.kind = ArtifactDiffKind::ContentDiff;
+                report.artifact_type = "file_vs_symlink".to_string();
+                report.content_changed = report.content_changed.max(1);
+                report.total_diffs = report.total_diffs.max(1);
+                ensure_content_diff_category(&mut categories, &mut report, &mut category_set);
+
+                let lt_str = logical_target.to_string_lossy().into_owned();
+                let mut summary = format!(
+                    "file type differs (first is regular file, second is symlink -> '{lt_str}'); {}",
+                    report.summary
+                );
+                let roots_b: Vec<&Path> =
+                    std::iter::once(dir_b).chain(extra_roots_b.iter().copied()).collect();
+                let sym_evidence = symlink_target_embeds_root(&lt_str, &roots_b);
+                attach_embedded_path_evidence(
+                    &sym_evidence,
+                    &mut categories,
+                    &mut report,
+                    &mut summary,
+                    &mut category_set,
+                    "symlink target embeds its workspace path",
+                );
+                if !target_identical {
+                    let file_evidence = collect_file_evidence(&rf_a, &rf_b);
+                    attach_embedded_path_evidence(
+                        &file_evidence,
+                        &mut categories,
+                        &mut report,
+                        &mut summary,
+                        &mut category_set,
+                        "embeds its workspace path",
+                    );
+                }
+                let status = report.kind.to_string();
+                diffs.push(OutputArtifactDiff {
+                    relative_path: rel,
+                    identical: false,
+                    status,
+                    report: Some(report),
+                    categories,
+                    summary,
+                });
+            }
+            (WorkspaceOutput::Directory(_), _) | (_, WorkspaceOutput::Directory(_)) => {
                 all_identical = false;
                 diffs.push(OutputArtifactDiff {
                     relative_path: rel.clone(),
                     identical: false,
-                    status: "missing_in_both".to_string(),
+                    status: "type_mismatch".to_string(),
                     report: None,
-                    categories: Vec::new(),
-                    summary: format!("expected output '{rel}' was not produced in either workspace"),
+                    categories: vec![DiffCategory::ContentDiff],
+                    summary: format!(
+                        "output '{rel}' type differs (directory in one workspace, file in the other)"
+                    ),
                 });
             }
         }
@@ -1514,7 +2270,7 @@ where
     let compared_outputs = cmp
         .diffs
         .iter()
-        .filter(|d| d.status != "missing_in_both")
+        .filter(|d| !is_uncompared_status(&d.status))
         .count();
     let identical_outputs = cmp.diffs.iter().filter(|d| d.identical).count();
     let differing: Vec<OutputArtifactDiff> =
@@ -1525,12 +2281,18 @@ where
             .is_some_and(|r| r.kind == ArtifactDiffKind::TimestampOnly)
     };
     let is_missing_in_both = |d: &OutputArtifactDiff| d.status == "missing_in_both";
+    let is_unverified_symlink = |d: &OutputArtifactDiff| {
+        matches!(
+            d.status.as_str(),
+            "inconclusive_symlink" | "unsupported_entry"
+        )
+    };
     // Outputs absent on one side, or embedding a workspace path, are relocation failures.
-    // Outputs missing in both workspaces indicate an unproduced --output-path (inconclusive).
+    // Outputs missing in both workspaces or unverified symlinks indicate inconclusive verification.
     let relocation_breaking: Vec<&str> = differing
         .iter()
         .filter(|d| {
-            !is_missing_in_both(d)
+            !is_uncompared_status(&d.status)
                 && (d.report.is_none()
                     || d.categories.contains(&DiffCategory::EmbeddedAbsolutePath))
         })
@@ -1539,6 +2301,11 @@ where
     let missing_in_both_outputs: Vec<&str> = differing
         .iter()
         .filter(|d| is_missing_in_both(d))
+        .map(|d| d.relative_path.as_str())
+        .collect();
+    let unverified_symlink_outputs: Vec<&str> = differing
+        .iter()
+        .filter(|d| is_unverified_symlink(d))
         .map(|d| d.relative_path.as_str())
         .collect();
     let non_reproducible_outputs: Vec<String> = differing
@@ -1677,6 +2444,16 @@ where
         let reason = format!(
             "explicit --output-path output(s) were not produced in either dirB or dirB_clean: {}",
             missing_in_both_outputs.join(", ")
+        );
+        (
+            CacheRelocationVerdict::Inconclusive,
+            Some(reason.clone()),
+            format!("Build-cache relocatability INCONCLUSIVE: {reason} ({checked})."),
+        )
+    } else if !unverified_symlink_outputs.is_empty() {
+        let reason = format!(
+            "build output(s) include escaping, dangling, cyclic, or unsupported symlink/entry target(s) that cannot be safely verified: {}",
+            unverified_symlink_outputs.join(", ")
         );
         (
             CacheRelocationVerdict::Inconclusive,
@@ -3536,5 +4313,169 @@ warning: :fakeTask FROM-CACHE inside diagnostic\n\
         assert!(benign.contains(&"--parallel".to_string()), "{benign:?}");
         assert!(benign.contains(&"--project-cache-dir".to_string()), "{benign:?}");
         assert!(benign.contains(&"/tmp/cache".to_string()), "{benign:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t_stat_03_auto_discovery_inspects_symlinks_and_flags_unsafe_links_inconclusive() {
+        use std::os::unix::fs::symlink;
+
+        // 1. Differing logical symlink targets under build/ alongside identical regular output:
+        //    must NOT return Relocatable (caught as NotReproducible).
+        let report_diff_targets = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            write_out(dir, "build/libs/regular.txt", b"same\n")?;
+            write_out(dir, "dist/v1.txt", b"payload\n")?;
+            write_out(dir, "dist/v2.txt", b"payload\n")?;
+            let link = dir.join("build/libs/current.txt");
+            let target = if run == 2 {
+                "../../dist/v2.txt"
+            } else {
+                "../../dist/v1.txt"
+            };
+            symlink(target, link)?;
+            Ok(())
+        });
+        assert!(!report_diff_targets.relocatable);
+        assert_eq!(
+            report_diff_targets.verdict,
+            CacheRelocationVerdict::NotReproducible
+        );
+        assert_eq!(report_diff_targets.compared_outputs, 2);
+        assert_eq!(report_diff_targets.identical_outputs, 1);
+        assert!(report_diff_targets
+            .diffs
+            .iter()
+            .any(|d| d.relative_path == "build/libs/current.txt"
+                && d.summary.contains("symlink target differs")));
+
+        // 2. Contained symlinks whose logical targets embed each workspace root -> NotRelocatable.
+        let report_abs_sym = run_mock_verify_cache(Vec::new(), true, true, |_, dir| {
+            write_out(dir, "dist/real.txt", b"payload\n")?;
+            fs::create_dir_all(dir.join("build/libs"))?;
+            symlink(dir.join("dist/real.txt"), dir.join("build/libs/abs.txt"))?;
+            Ok(())
+        });
+        assert!(!report_abs_sym.relocatable);
+        assert_eq!(
+            report_abs_sym.verdict,
+            CacheRelocationVerdict::NotRelocatable
+        );
+        assert!(report_abs_sym.embedded_absolute_path);
+
+        // 3. Matching relative symlink target pointing to a contained file outside build/ whose
+        //    contents differ -> inspected target catches NotReproducible.
+        let report_target_content_diff =
+            run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+                let bytes: &[u8] = if run == 2 { b"clean\n" } else { b"cached\n" };
+                write_out(dir, "dist/real.txt", bytes)?;
+                fs::create_dir_all(dir.join("build/libs"))?;
+                symlink("../../dist/real.txt", dir.join("build/libs/link.txt"))?;
+                Ok(())
+            });
+        assert!(!report_target_content_diff.relocatable);
+        assert_eq!(
+            report_target_content_diff.verdict,
+            CacheRelocationVerdict::NotReproducible
+        );
+        assert_eq!(
+            report_target_content_diff.non_reproducible_outputs,
+            vec!["build/libs/link.txt".to_string()]
+        );
+
+        // 4. Matching contained symlink target + identical target content -> Relocatable.
+        let report_identical_sym = run_mock_verify_cache(Vec::new(), true, true, |_, dir| {
+            write_out(dir, "dist/real.txt", b"identical\n")?;
+            fs::create_dir_all(dir.join("build/libs"))?;
+            symlink("../../dist/real.txt", dir.join("build/libs/link.txt"))?;
+            Ok(())
+        });
+        assert!(report_identical_sym.relocatable);
+        assert_eq!(
+            report_identical_sym.verdict,
+            CacheRelocationVerdict::Relocatable
+        );
+        assert_eq!(report_identical_sym.compared_outputs, 1);
+        assert_eq!(report_identical_sym.identical_outputs, 1);
+
+        // 5. Symlink in one workspace vs regular file with identical bytes in the other -> NOT Relocatable.
+        let report_sym_vs_file = run_mock_verify_cache(Vec::new(), true, true, |run, dir| {
+            if run == 2 {
+                write_out(dir, "dist/real.txt", b"identical\n")?;
+                fs::create_dir_all(dir.join("build/libs"))?;
+                symlink("../../dist/real.txt", dir.join("build/libs/out.txt"))?;
+            } else {
+                write_out(dir, "build/libs/out.txt", b"identical\n")?;
+            }
+            Ok(())
+        });
+        assert!(!report_sym_vs_file.relocatable);
+        assert_eq!(
+            report_sym_vs_file.verdict,
+            CacheRelocationVerdict::NotReproducible
+        );
+
+        // 6. Escaping symlink alongside regular identical output -> Inconclusive (never reads outside).
+        let outside = tempfile::tempdir().unwrap();
+        let outside_secret = outside.path().join("secret.txt");
+        fs::write(&outside_secret, b"secret-data\n").unwrap();
+        let report_escaping = run_mock_verify_cache(Vec::new(), true, true, |_, dir| {
+            write_out(dir, "build/libs/regular.txt", b"same\n")?;
+            symlink(&outside_secret, dir.join("build/libs/escape.txt"))?;
+            Ok(())
+        });
+        assert!(!report_escaping.relocatable);
+        assert_eq!(report_escaping.verdict, CacheRelocationVerdict::Inconclusive);
+        assert_eq!(report_escaping.compared_outputs, 1);
+        assert!(report_escaping
+            .diffs
+            .iter()
+            .any(|d| d.relative_path == "build/libs/escape.txt"
+                && d.status == "inconclusive_symlink"));
+
+        // 7. Dangling symlink alongside regular identical output -> Inconclusive.
+        let report_dangling = run_mock_verify_cache(Vec::new(), true, true, |_, dir| {
+            write_out(dir, "build/libs/regular.txt", b"same\n")?;
+            symlink("missing-target.jar", dir.join("build/libs/dangling.jar"))?;
+            Ok(())
+        });
+        assert!(!report_dangling.relocatable);
+        assert_eq!(report_dangling.verdict, CacheRelocationVerdict::Inconclusive);
+        assert!(report_dangling
+            .diffs
+            .iter()
+            .any(|d| d.relative_path == "build/libs/dangling.jar"
+                && d.status == "inconclusive_symlink"));
+
+        // 8. Cyclic symlink alongside regular identical output -> Inconclusive.
+        let report_cyclic = run_mock_verify_cache(Vec::new(), true, true, |_, dir| {
+            write_out(dir, "build/libs/regular.txt", b"same\n")?;
+            symlink("b.txt", dir.join("build/libs/a.txt"))?;
+            symlink("a.txt", dir.join("build/libs/b.txt"))?;
+            Ok(())
+        });
+        assert!(!report_cyclic.relocatable);
+        assert_eq!(report_cyclic.verdict, CacheRelocationVerdict::Inconclusive);
+        assert!(report_cyclic
+            .diffs
+            .iter()
+            .any(|d| d.status == "inconclusive_symlink" && d.summary.contains("cyclic")));
+
+        // 9. Unsupported symlink target (directory) alongside regular identical output -> Inconclusive.
+        let report_dir_symlink = run_mock_verify_cache(Vec::new(), true, true, |_, dir| {
+            write_out(dir, "build/libs/regular.txt", b"same\n")?;
+            fs::create_dir_all(dir.join("dist/dir"))?;
+            symlink("../../dist/dir", dir.join("build/libs/dirlink"))?;
+            Ok(())
+        });
+        assert!(!report_dir_symlink.relocatable);
+        assert_eq!(
+            report_dir_symlink.verdict,
+            CacheRelocationVerdict::Inconclusive
+        );
+        assert!(report_dir_symlink
+            .diffs
+            .iter()
+            .any(|d| d.relative_path == "build/libs/dirlink"
+                && d.status == "inconclusive_symlink"));
     }
 }

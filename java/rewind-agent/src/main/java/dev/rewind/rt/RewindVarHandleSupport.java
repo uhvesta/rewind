@@ -134,6 +134,24 @@ final class RewindVarHandleSupport {
         return vh;
     }
 
+    static boolean isVarHandleClass(Class<?> cls) {
+        return false;
+    }
+
+    static MethodHandle afterVarHandleToMethodHandle(
+            Object vh, Object accessMode, MethodHandle mh) {
+        return mh;
+    }
+
+    static Object afterVarHandleBehavior(Object source, Object derived) {
+        return derived;
+    }
+
+    static MethodHandle afterVarHandleInvoker(
+            Object accessMode, MethodType type, boolean exact, MethodHandle mh) {
+        return mh;
+    }
+
     static long byteBufferAlignedOffset(ByteBuffer source, int pos, int unitSize) {
         return -1L;
     }

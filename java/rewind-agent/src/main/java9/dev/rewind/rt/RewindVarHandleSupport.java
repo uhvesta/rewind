@@ -359,6 +359,37 @@ final class RewindVarHandleSupport {
         return vh;
     }
 
+    static boolean isVarHandleClass(Class<?> cls) {
+        return cls != null && VarHandle.class.isAssignableFrom(cls);
+    }
+
+    static MethodHandle afterVarHandleToMethodHandle(
+            Object vh, Object accessMode, MethodHandle mh) {
+        if (!(vh instanceof VarHandle) || !(accessMode instanceof VarHandle.AccessMode) || mh == null) {
+            return mh;
+        }
+        VarHandle varHandle = (VarHandle) vh;
+        VarHandle.AccessMode mode = (VarHandle.AccessMode) accessMode;
+        RewindVarHandles.onToMethodHandle(varHandle, mode);
+        return RewindJava9Hooks.wrapToMethodHandle(mh, varHandle, mode);
+    }
+
+    static Object afterVarHandleBehavior(Object source, Object derived) {
+        if (source instanceof VarHandle && derived instanceof VarHandle) {
+            RewindVarHandles.registerDerivedHandle(source, derived);
+        }
+        return derived;
+    }
+
+    static MethodHandle afterVarHandleInvoker(
+            Object accessMode, MethodType type, boolean exact, MethodHandle mh) {
+        if (!(accessMode instanceof VarHandle.AccessMode) || type == null || mh == null) {
+            return mh;
+        }
+        return RewindJava9Hooks.wrapVarHandleInvokerHandle(
+                mh, (VarHandle.AccessMode) accessMode, type, exact);
+    }
+
     static long byteBufferAlignedOffset(ByteBuffer source, int pos, int unitSize) {
         if (source == null || pos < 0 || unitSize <= 0) {
             return -1L;

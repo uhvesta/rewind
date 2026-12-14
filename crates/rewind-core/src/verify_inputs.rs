@@ -1194,13 +1194,13 @@ fn build_seatbelt_profile(
     profile
 }
 
-fn bwrap_command(
+fn build_bwrap_args(
     project: &Path,
     work: &Path,
     gradle_home: &Path,
     inputs: &BTreeSet<PathBuf>,
-) -> Command {
-    let mut cmd = Command::new("bwrap");
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
     let overlaps_project = |candidate: &Path| -> bool {
         project.starts_with(candidate) || candidate.starts_with(project)
     };
@@ -1209,7 +1209,9 @@ fn bwrap_command(
     for sys_dir in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/opt"] {
         let p = Path::new(sys_dir);
         if p.exists() && !overlaps_project(p) {
-            cmd.arg("--ro-bind").arg(p).arg(p);
+            args.push("--ro-bind".into());
+            args.push(p.as_os_str().to_os_string());
+            args.push(p.as_os_str().to_os_string());
             mounted_ro_roots.push(p.to_path_buf());
             if let Ok(canon) = fs::canonicalize(p) {
                 if canon.as_path() != p
@@ -1217,7 +1219,9 @@ fn bwrap_command(
                     && !overlaps_project(&canon)
                     && !mounted_ro_roots.iter().any(|m| canon.starts_with(m))
                 {
-                    cmd.arg("--ro-bind").arg(&canon).arg(&canon);
+                    args.push("--ro-bind".into());
+                    args.push(canon.as_os_str().to_os_string());
+                    args.push(canon.as_os_str().to_os_string());
                     mounted_ro_roots.push(canon);
                 }
             }
@@ -1228,7 +1232,9 @@ fn bwrap_command(
         let p = PathBuf::from(java_home);
         if p.exists() && !overlaps_project(&p) {
             if !mounted_ro_roots.iter().any(|m| p.starts_with(m)) {
-                cmd.arg("--ro-bind").arg(&p).arg(&p);
+                args.push("--ro-bind".into());
+                args.push(p.as_os_str().to_os_string());
+                args.push(p.as_os_str().to_os_string());
                 mounted_ro_roots.push(p.clone());
             }
             if let Ok(canon) = fs::canonicalize(&p) {
@@ -1237,7 +1243,9 @@ fn bwrap_command(
                     && !overlaps_project(&canon)
                     && !mounted_ro_roots.iter().any(|m| canon.starts_with(m))
                 {
-                    cmd.arg("--ro-bind").arg(&canon).arg(&canon);
+                    args.push("--ro-bind".into());
+                    args.push(canon.as_os_str().to_os_string());
+                    args.push(canon.as_os_str().to_os_string());
                     mounted_ro_roots.push(canon);
                 }
             }
@@ -1249,18 +1257,23 @@ fn bwrap_command(
         && !overlaps_project(&toolchains_root)
         && !mounted_ro_roots.iter().any(|m| toolchains_root.starts_with(m))
     {
-        cmd.arg("--ro-bind")
-            .arg(&toolchains_root)
-            .arg(&toolchains_root);
+        args.push("--ro-bind".into());
+        args.push(toolchains_root.as_os_str().to_os_string());
+        args.push(toolchains_root.as_os_str().to_os_string());
         mounted_ro_roots.push(toolchains_root);
     }
 
-    cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
+    for tok in ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"] {
+        args.push(tok.into());
+    }
     // Mask the checkout after mounting /tmp, including checkouts under /tmp.
-    cmd.arg("--tmpfs").arg(project);
+    args.push("--tmpfs".into());
+    args.push(project.as_os_str().to_os_string());
     // The writable sandbox contains all root and subproject build directories.
     for dir in [work, gradle_home] {
-        cmd.arg("--bind").arg(dir).arg(dir);
+        args.push("--bind".into());
+        args.push(dir.as_os_str().to_os_string());
+        args.push(dir.as_os_str().to_os_string());
     }
     for path in inputs {
         if !(path.is_file() || path.is_dir()) {
@@ -1272,9 +1285,216 @@ fn bwrap_command(
         if mounted_ro_roots.iter().any(|m| path.starts_with(m)) {
             continue;
         }
-        cmd.arg("--ro-bind").arg(path).arg(path);
+        args.push("--ro-bind".into());
+        args.push(path.as_os_str().to_os_string());
+        args.push(path.as_os_str().to_os_string());
     }
+    args
+}
+
+fn bwrap_command(
+    project: &Path,
+    work: &Path,
+    gradle_home: &Path,
+    inputs: &BTreeSet<PathBuf>,
+) -> Command {
+    let mut cmd = Command::new("bwrap");
+    cmd.args(build_bwrap_args(project, work, gradle_home, inputs));
     cmd
+}
+
+const VM_ALLOWLIST_UNAVAILABLE_MARKER: &str = "REWIND_VM_ALLOWLIST_UNAVAILABLE:";
+
+const VM_GUEST_ALLOWLIST_SH: &str = r#"count="$1"
+shift
+sb=$(mktemp -d /tmp/rewind-vm-allowlist.XXXXXX) || {
+  echo "REWIND_VM_ALLOWLIST_UNAVAILABLE: failed to create guest sandbox directory" >&2
+  exit 125
+}
+cleanup() { rm -rf "$sb"; }
+trap cleanup INT TERM HUP
+i=0
+while [ "$i" -lt "$count" ]; do
+  rel="$1"
+  shift
+  i=$((i + 1))
+  src="/workspace/$rel"
+  if [ -e "$src" ] && [ ! -e "$sb/$rel" ]; then
+    dst="$sb/$rel"
+    mkdir -p "$(dirname "$dst")" || { cleanup; exit 125; }
+    if [ -L "$src" ]; then
+      cp -aL "$src" "$dst" || { cleanup; exit 125; }
+    else
+      cp -a "$src" "$dst" || { cleanup; exit 125; }
+    fi
+  fi
+done
+if command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /workspace true >/dev/null 2>&1; then
+  if [ -n "${GRADLE_USER_HOME:-}" ]; then
+    gdir="$GRADLE_USER_HOME"
+  elif [ -n "${HOME:-}" ]; then
+    gdir="$HOME/.gradle"
+  else
+    gdir="$sb/.gradle-home"
+  fi
+  case "$gdir" in
+    /workspace|/workspace/*|"") gdir="$sb/.gradle-home" ;;
+  esac
+  if ! mkdir -p "$gdir" 2>/dev/null; then
+    gdir="$sb/.gradle-home"
+    mkdir -p "$gdir" || { cleanup; exit 125; }
+  fi
+  GRADLE_USER_HOME="$gdir" bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind "$gdir" "$gdir" --tmpfs /workspace --bind "$sb" /workspace --chdir /workspace "$@"
+  rc=$?
+elif command -v unshare >/dev/null 2>&1 && unshare -rm mount -t tmpfs tmpfs /tmp >/dev/null 2>&1; then
+  unshare -rm sh -c 'mount -t tmpfs tmpfs /workspace && mount --bind "$1" /workspace && cd /workspace && shift && exec "$@"' _ "$sb" "$@"
+  rc=$?
+else
+  echo "REWIND_VM_ALLOWLIST_UNAVAILABLE: guest VM lacks bwrap or unshare -rm for enforced filesystem allowlist isolation" >&2
+  rc=125
+fi
+cleanup
+exit "$rc""#;
+
+fn is_macos_host_os(host_os: &str) -> bool {
+    matches!(
+        host_os.trim().to_ascii_lowercase().as_str(),
+        "macos" | "darwin" | "mac"
+    )
+}
+
+fn resolve_vm_bwrap_gradle_home(
+    sandbox_dir: &Path,
+    canonical_project: &Path,
+) -> Result<(PathBuf, bool)> {
+    let candidate = std::env::var_os("GRADLE_USER_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".gradle")));
+
+    if let Some(raw_home) = candidate {
+        let joined = sandbox_dir.join(raw_home);
+        let overlaps_project =
+            joined.starts_with(canonical_project) || canonical_project.starts_with(&joined);
+        if !overlaps_project && fs::create_dir_all(&joined).is_ok() {
+            let canon = fs::canonicalize(&joined).unwrap_or(joined);
+            if !canon.starts_with(canonical_project) {
+                return Ok((canon, false));
+            }
+        }
+    }
+
+    let fallback = sandbox_dir.join(".gradle-home");
+    fs::create_dir_all(&fallback).with_context(|| {
+        format!(
+            "failed to create fallback GRADLE_USER_HOME '{}'",
+            fallback.display()
+        )
+    })?;
+    Ok((fs::canonicalize(&fallback).unwrap_or(fallback), true))
+}
+
+fn wrap_command_spec_with_bwrap(
+    spec: &SnapshotCommandSpec,
+    canonical_project: &Path,
+    sandbox_dir: &Path,
+    allowlisted_real_paths: &BTreeSet<PathBuf>,
+) -> Result<SnapshotCommandSpec> {
+    let (gradle_home, custom_home) =
+        resolve_vm_bwrap_gradle_home(sandbox_dir, canonical_project)?;
+    let canonical_sandbox =
+        fs::canonicalize(sandbox_dir).unwrap_or_else(|_| sandbox_dir.to_path_buf());
+    let mut args: Vec<String> = build_bwrap_args(
+        canonical_project,
+        &canonical_sandbox,
+        &gradle_home,
+        allowlisted_real_paths,
+    )
+    .into_iter()
+    .map(|a| a.to_string_lossy().into_owned())
+    .collect();
+    args.push("--chdir".to_string());
+    args.push(canonical_sandbox.display().to_string());
+    args.push(spec.program.clone());
+    args.extend(spec.args.iter().cloned());
+
+    let mut env = spec.env.clone();
+    if custom_home && !env.iter().any(|(k, _)| k == "GRADLE_USER_HOME") {
+        env.push((
+            "GRADLE_USER_HOME".to_string(),
+            gradle_home.display().to_string(),
+        ));
+    }
+
+    Ok(SnapshotCommandSpec {
+        program: "bwrap".to_string(),
+        args,
+        env,
+        cwd: spec.cwd.clone().or_else(|| Some(sandbox_dir.to_path_buf())),
+    })
+}
+
+fn find_vm_guest_command_start(args: &[String]) -> Result<usize> {
+    let search_from = args
+        .iter()
+        .position(|a| a == "--")
+        .map(|i| i + 1)
+        .unwrap_or_else(|| 4.min(args.len()));
+    let env_idx = args
+        .iter()
+        .enumerate()
+        .skip(search_from)
+        .find(|(_, a)| a.as_str() == "env")
+        .map(|(i, _)| i)
+        .ok_or_else(|| {
+            anyhow::anyhow!("unexpected VM bridge command layout: missing 'env' wrapper")
+        })?;
+    let mut idx = env_idx + 1;
+    while idx < args.len() && args[idx].contains('=') {
+        idx += 1;
+    }
+    if idx >= args.len() {
+        bail!("unexpected VM bridge command layout: missing guest command after env");
+    }
+    Ok(idx)
+}
+
+fn single_quote_sh_arg(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn wrap_vm_guest_command_with_allowlist(
+    spec: &SnapshotCommandSpec,
+    allowed_rel_paths: &[String],
+) -> Result<SnapshotCommandSpec> {
+    let split_idx = find_vm_guest_command_start(&spec.args)?;
+    let quote_for_remote_sh = spec.program == "colima";
+    let mut wrapped_args = Vec::with_capacity(spec.args.len() + allowed_rel_paths.len() + 5);
+    wrapped_args.extend(spec.args[..split_idx].iter().cloned());
+    wrapped_args.push("sh".to_string());
+    wrapped_args.push("-c".to_string());
+    wrapped_args.push(if quote_for_remote_sh {
+        single_quote_sh_arg(VM_GUEST_ALLOWLIST_SH)
+    } else {
+        VM_GUEST_ALLOWLIST_SH.to_string()
+    });
+    wrapped_args.push("_".to_string());
+    wrapped_args.push(allowed_rel_paths.len().to_string());
+    for rel in allowed_rel_paths {
+        wrapped_args.push(if quote_for_remote_sh {
+            single_quote_sh_arg(rel)
+        } else {
+            rel.clone()
+        });
+    }
+    wrapped_args.extend(spec.args[split_idx..].iter().cloned());
+
+    Ok(SnapshotCommandSpec {
+        program: spec.program.clone(),
+        args: wrapped_args,
+        env: spec.env.clone(),
+        cwd: spec.cwd.clone(),
+    })
 }
 
 fn run_sandboxed_gradlew(
@@ -1400,6 +1620,7 @@ fn normalize_missing_candidate(
     canonical_sandbox: &Path,
     project_dir: &Path,
     canonical_project: &Path,
+    extra_sandbox_prefix: Option<&Path>,
 ) -> Option<String> {
     let cleaned = strip_path_delimiters(raw_token).trim();
     if cleaned.is_empty() {
@@ -1410,10 +1631,16 @@ fn normalize_missing_candidate(
     let canon_sandbox_str = canonical_sandbox.to_string_lossy();
     let proj_str = project_dir.to_string_lossy();
     let canon_proj_str = canonical_project.to_string_lossy();
+    let extra_str = extra_sandbox_prefix.map(|p| p.to_string_lossy());
 
     let stripped = if let Some(rest) = cleaned.strip_prefix(canon_sandbox_str.as_ref()) {
         rest
     } else if let Some(rest) = cleaned.strip_prefix(sandbox_str.as_ref()) {
+        rest
+    } else if let Some(rest) = extra_str
+        .as_deref()
+        .and_then(|prefix| cleaned.strip_prefix(prefix))
+    {
         rest
     } else if let Some(rest) = cleaned.strip_prefix(canon_proj_str.as_ref()) {
         rest
@@ -1437,6 +1664,7 @@ fn extract_missing_file_candidates(
     canonical_sandbox: &Path,
     project_dir: &Path,
     canonical_project: &Path,
+    extra_sandbox_prefix: Option<&Path>,
 ) -> Vec<String> {
     let mut found = BTreeSet::new();
     let combined = format!("{stdout}\n{stderr}");
@@ -1453,6 +1681,7 @@ fn extract_missing_file_candidates(
         "ENOENT",
     ];
 
+    let extra_str = extra_sandbox_prefix.map(|p| p.to_string_lossy());
     for line in combined.lines() {
         // 1. Extract explicit quoted substrings on lines mentioning missing/read errors.
         let line_mentions_missing = markers.iter().any(|m| line.contains(m))
@@ -1474,6 +1703,7 @@ fn extract_missing_file_candidates(
                         canonical_sandbox,
                         project_dir,
                         canonical_project,
+                        extra_sandbox_prefix,
                     ) {
                         if rel.contains('/') || rel.contains('.') {
                             found.insert(rel);
@@ -1490,7 +1720,10 @@ fn extract_missing_file_candidates(
             let touches_workspace = trimmed.contains(sandbox_dir.to_string_lossy().as_ref())
                 || trimmed.contains(canonical_sandbox.to_string_lossy().as_ref())
                 || trimmed.contains(project_dir.to_string_lossy().as_ref())
-                || trimmed.contains(canonical_project.to_string_lossy().as_ref());
+                || trimmed.contains(canonical_project.to_string_lossy().as_ref())
+                || extra_str
+                    .as_deref()
+                    .is_some_and(|prefix| trimmed.contains(prefix));
             let looks_like_rel_path =
                 line_mentions_missing && (trimmed.contains('/') || trimmed.contains('\\'));
             if touches_workspace || looks_like_rel_path {
@@ -1500,6 +1733,7 @@ fn extract_missing_file_candidates(
                     canonical_sandbox,
                     project_dir,
                     canonical_project,
+                    extra_sandbox_prefix,
                 ) {
                     if !rel.is_empty() && rel != "." && rel != ".." {
                         found.insert(rel);
@@ -1516,11 +1750,13 @@ fn task_short_name(task: &str) -> &str {
     task.rsplit(':').next().unwrap_or(task)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn map_missing_inputs(
     project_dir: &Path,
     canonical_project: &Path,
     sandbox_dir: &Path,
     canonical_sandbox: &Path,
+    extra_sandbox_prefix: Option<&Path>,
     task: &str,
     stdout: &str,
     stderr: &str,
@@ -1532,6 +1768,7 @@ fn map_missing_inputs(
         canonical_sandbox,
         project_dir,
         canonical_project,
+        extra_sandbox_prefix,
     );
     let task_name = task_short_name(task);
 
@@ -1711,11 +1948,13 @@ fn build_verify_inputs_report(
     let missing_inputs = if out.exit_code == 0 {
         Vec::new()
     } else {
+        let vm_workspace = cfg.use_vm.then(|| Path::new(DEFAULT_VM_WORKSPACE));
         map_missing_inputs(
             &cfg.project_dir,
             canonical_project,
             sandbox_dir,
             canonical_sandbox,
+            vm_workspace,
             &cfg.task,
             &out.stdout,
             &out.stderr,
@@ -1895,6 +2134,57 @@ fn append_common_verify_gradle_args(
     args.extend(extra_gradle_args.iter().cloned());
 }
 
+struct StagedVerifySandbox {
+    _guard: TempDirGuard,
+    sandbox_dir: PathBuf,
+    canonical_sandbox: PathBuf,
+    symlinked_scaffolding: BTreeSet<String>,
+    symlinked_inputs: BTreeSet<String>,
+    allowlisted_real_paths: BTreeSet<PathBuf>,
+}
+
+fn stage_verify_inputs_sandbox(
+    cfg: &VerifyInputsConfig,
+    canonical_project: &Path,
+    manifest_ctx: &TaskManifestContext,
+) -> Result<StagedVerifySandbox> {
+    let guard = TempDirGuard::new("verify-inputs")?;
+    let sandbox_dir = guard.path().to_path_buf();
+    let canonical_sandbox =
+        fs::canonicalize(&sandbox_dir).unwrap_or_else(|_| sandbox_dir.clone());
+
+    let mut symlinked_scaffolding = BTreeSet::new();
+    let mut symlinked_inputs = BTreeSet::new();
+    let mut allowlisted_real_paths = BTreeSet::new();
+
+    populate_scaffolding_copies(
+        canonical_project,
+        &sandbox_dir,
+        &mut symlinked_scaffolding,
+        &mut allowlisted_real_paths,
+    )?;
+    populate_declared_input_copies(
+        &cfg.project_dir,
+        canonical_project,
+        &sandbox_dir,
+        &canonical_sandbox,
+        &manifest_ctx.declared_inputs,
+        &manifest_ctx.upstream_output_files,
+        &cfg.extra_allowed_paths,
+        &mut symlinked_inputs,
+        &mut allowlisted_real_paths,
+    )?;
+
+    Ok(StagedVerifySandbox {
+        _guard: guard,
+        sandbox_dir,
+        canonical_sandbox,
+        symlinked_scaffolding,
+        symlinked_inputs,
+        allowlisted_real_paths,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_task_inputs_vm_with<F>(
     cfg: &VerifyInputsConfig,
@@ -1931,65 +2221,180 @@ where
         &cfg.task,
         cfg.fingerprints_path.as_deref(),
     )?;
-    let mut staged_inputs = manifest_ctx.declared_inputs.clone();
-    for out in &manifest_ctx.upstream_output_files {
-        if !staged_inputs.contains(out) {
-            staged_inputs.push(out.clone());
-        }
-    }
-    for raw in &staged_inputs {
-        let _ = to_project_relative(&cfg.project_dir, &canonical_project, raw)?;
-    }
 
-    if cfg.use_vm && !cfg.vm_offline {
-        let mut gradle_args = vec!["--no-build-cache".to_string()];
-        append_common_verify_gradle_args(
-            &mut gradle_args,
-            &manifest_ctx.upstream_tasks,
-            &cfg.gradle_args,
-        );
-        let plan = build_vm_verify_inputs_plan_for_host(
-            &canonical_project,
-            &cfg.task,
-            &staged_inputs,
-            &gradle_args,
-            cfg.criu_vm.as_deref(),
-            prober,
-            toolchains_root,
-            host_os,
-            host_arch,
-        )?;
-        let out = spec_runner(&plan.command)?;
-        let vm_sandbox = Path::new(DEFAULT_VM_WORKSPACE);
-        let mode_used = if plan.vm_runtime.is_some() {
-            SandboxMode::Bwrap
-        } else {
-            resolve_sandbox_mode(cfg.sandbox_mode).unwrap_or(SandboxMode::Symlink)
+    let finish_vm_report =
+        |sandbox: StagedVerifySandbox, out: GradleInvocationOutput, note: &str| {
+            build_verify_inputs_report(
+                cfg,
+                &canonical_project,
+                &sandbox.sandbox_dir,
+                &sandbox.canonical_sandbox,
+                SandboxMode::Bwrap,
+                &manifest_ctx.manifest_path,
+                manifest_ctx.declared_inputs.clone(),
+                sandbox.symlinked_inputs.into_iter().collect(),
+                sandbox.symlinked_scaffolding.into_iter().collect(),
+                out,
+                Some(note.to_string()),
+            )
         };
-        return Ok(build_verify_inputs_report(
-            cfg,
-            &canonical_project,
-            vm_sandbox,
-            &canonical_project,
-            mode_used,
-            &manifest_ctx.manifest_path,
-            manifest_ctx.declared_inputs,
-            staged_inputs,
-            Vec::new(),
-            out,
-            Some("Executed inside VM allowlist isolation (scaffold + declared inputs read-only, build/ read-write).".to_string()),
-        ));
-    }
 
-    if cfg.use_vm && cfg.vm_offline {
+    if cfg.use_vm {
+        if !is_macos_host_os(host_os) {
+            if cfg.sandbox_mode == SandboxMode::SandboxExec {
+                bail!("SandboxMode::SandboxExec is only supported on macOS");
+            }
+            if !prober.probe_tool("bwrap").available {
+                bail!(
+                    "VM task input verification (`--vm`) on '{}' requires `bwrap` (bubblewrap) for enforced filesystem allowlist isolation, which is unavailable; install `bwrap` or run without `--vm`",
+                    host_os
+                );
+            }
+
+            let sandbox = stage_verify_inputs_sandbox(cfg, &canonical_project, &manifest_ctx)?;
+            if !cfg.vm_offline {
+                let mut args = vec![
+                    cfg.task.clone(),
+                    "--no-daemon".to_string(),
+                    "--max-workers=2".to_string(),
+                    "--no-build-cache".to_string(),
+                ];
+                append_common_verify_gradle_args(
+                    &mut args,
+                    &manifest_ctx.upstream_tasks,
+                    &cfg.gradle_args,
+                );
+                let inner_cmd = SnapshotCommandSpec {
+                    program: sandbox
+                        .canonical_sandbox
+                        .join("gradlew")
+                        .display()
+                        .to_string(),
+                    args,
+                    env: Vec::new(),
+                    cwd: Some(sandbox.canonical_sandbox.clone()),
+                };
+                let bwrap_cmd = wrap_command_spec_with_bwrap(
+                    &inner_cmd,
+                    &canonical_project,
+                    &sandbox.canonical_sandbox,
+                    &sandbox.allowlisted_real_paths,
+                )?;
+                let out = spec_runner(&bwrap_cmd)?;
+                return Ok(finish_vm_report(
+                    sandbox,
+                    out,
+                    "Executed inside bwrap allowlist isolation (staged scaffold + declared inputs, checkout masked with tmpfs).",
+                ));
+            }
+
+            let mut offline_args = vec![cfg.task.clone(), "--no-build-cache".to_string()];
+            append_common_verify_gradle_args(
+                &mut offline_args,
+                &manifest_ctx.upstream_tasks,
+                &cfg.gradle_args,
+            );
+            let (mut warmup, mut offline) = build_vm_offline_plan_for_host(
+                &sandbox.canonical_sandbox,
+                "gradlew",
+                &offline_args,
+                true,
+                cfg.criu_vm.as_deref(),
+                prober,
+                toolchains_root,
+                host_os,
+                host_arch,
+            )?;
+            warmup.command = wrap_command_spec_with_bwrap(
+                &warmup.command,
+                &canonical_project,
+                &sandbox.canonical_sandbox,
+                &sandbox.allowlisted_real_paths,
+            )?;
+            offline.command = wrap_command_spec_with_bwrap(
+                &offline.command,
+                &canonical_project,
+                &sandbox.canonical_sandbox,
+                &sandbox.allowlisted_real_paths,
+            )?;
+            let out = execute_offline_build_with(&warmup, &offline, |phase| {
+                spec_runner(&phase.command)
+            })?;
+            return Ok(finish_vm_report(
+                sandbox,
+                out,
+                "Executed inside bwrap allowlist/network-isolated offline namespace (staged workspace + warmup + unshare -rn --offline).",
+            ));
+        }
+
+        // macOS Linux-VM verification path: stage allowlisted copies on host AND
+        // enforce a guest-side allowlist inside `/workspace`.
+        let sandbox = stage_verify_inputs_sandbox(cfg, &canonical_project, &manifest_ctx)?;
+        let mut staged_inputs = manifest_ctx.declared_inputs.clone();
+        for out in &manifest_ctx.upstream_output_files {
+            if !staged_inputs.contains(out) {
+                staged_inputs.push(out.clone());
+            }
+        }
+        for rel in &sandbox.symlinked_inputs {
+            if !staged_inputs.contains(rel) {
+                staged_inputs.push(rel.clone());
+            }
+        }
+        let allowed_vm_rel_paths: Vec<String> = sandbox
+            .symlinked_scaffolding
+            .iter()
+            .chain(sandbox.symlinked_inputs.iter())
+            .cloned()
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .collect();
+
+        if !cfg.vm_offline {
+            let mut gradle_args = vec!["--no-build-cache".to_string()];
+            append_common_verify_gradle_args(
+                &mut gradle_args,
+                &manifest_ctx.upstream_tasks,
+                &cfg.gradle_args,
+            );
+            let plan = build_vm_verify_inputs_plan_for_host(
+                &sandbox.sandbox_dir,
+                &cfg.task,
+                &staged_inputs,
+                &gradle_args,
+                cfg.criu_vm.as_deref(),
+                prober,
+                toolchains_root,
+                host_os,
+                host_arch,
+            )?;
+            if plan.vm_runtime.is_none() {
+                bail!("VM task input verification requires an active Linux VM runtime on macOS");
+            }
+            let wrapped_cmd =
+                wrap_vm_guest_command_with_allowlist(&plan.command, &allowed_vm_rel_paths)?;
+            let out = spec_runner(&wrapped_cmd)?;
+            if out.stderr.contains(VM_ALLOWLIST_UNAVAILABLE_MARKER) {
+                bail!(
+                    "VM filesystem allowlist isolation unavailable inside guest: {}",
+                    tail_excerpt(&out.stderr)
+                );
+            }
+            return Ok(finish_vm_report(
+                sandbox,
+                out,
+                "Executed inside VM allowlist isolation (staged scaffold + declared inputs, undeclared workspace masked).",
+            ));
+        }
+
         let mut offline_args = vec![cfg.task.clone(), "--no-build-cache".to_string()];
         append_common_verify_gradle_args(
             &mut offline_args,
             &manifest_ctx.upstream_tasks,
             &cfg.gradle_args,
         );
-        let (warmup, offline) = build_vm_offline_plan_for_host(
-            &canonical_project,
+        let (mut warmup, mut offline) = build_vm_offline_plan_for_host(
+            &sandbox.sandbox_dir,
             "gradlew",
             &offline_args,
             true,
@@ -1999,34 +2404,40 @@ where
             host_os,
             host_arch,
         )?;
+        warmup.command =
+            wrap_vm_guest_command_with_allowlist(&warmup.command, &allowed_vm_rel_paths)?;
+        offline.command =
+            wrap_vm_guest_command_with_allowlist(&offline.command, &allowed_vm_rel_paths)?;
         let out = execute_offline_build_with(&warmup, &offline, |phase| {
             spec_runner(&phase.command)
         })?;
-        let vm_sandbox = Path::new(DEFAULT_VM_WORKSPACE);
-        return Ok(build_verify_inputs_report(
-            cfg,
-            &canonical_project,
-            vm_sandbox,
-            &canonical_project,
-            SandboxMode::Bwrap,
-            &manifest_ctx.manifest_path,
-            manifest_ctx.declared_inputs,
-            staged_inputs,
-            Vec::new(),
+        if out.stderr.contains(VM_ALLOWLIST_UNAVAILABLE_MARKER) {
+            bail!(
+                "VM filesystem allowlist isolation unavailable inside guest: {}",
+                tail_excerpt(&out.stderr)
+            );
+        }
+        return Ok(finish_vm_report(
+            sandbox,
             out,
-            Some("Executed inside VM allowlist/network-isolated offline namespace (warmup + unshare -rn --offline).".to_string()),
+            "Executed inside VM allowlist/network-isolated offline namespace (staged workspace + warmup + unshare -rn --offline).",
         ));
     }
 
     // cfg.vm_offline == true && cfg.use_vm == false
     let mode_used = resolve_sandbox_mode(cfg.sandbox_mode)?;
-    verify_task_inputs_inner(cfg, mode_used, |inv, _| {
+    verify_task_inputs_inner(cfg, mode_used, |inv, allowlisted_real_paths| {
         let mut offline_args = inv.args.clone();
         if !offline_args.iter().any(|a| a == "--no-build-cache") {
             offline_args.push("--no-build-cache".to_string());
         }
-        let (warmup, offline) = build_vm_offline_plan_for_host(
-            &inv.work_dir,
+        let work_dir = if mode_used == SandboxMode::Bwrap && !is_macos_host_os(host_os) {
+            fs::canonicalize(&inv.work_dir).unwrap_or_else(|_| inv.work_dir.clone())
+        } else {
+            inv.work_dir.clone()
+        };
+        let (mut warmup, mut offline) = build_vm_offline_plan_for_host(
+            &work_dir,
             "gradlew",
             &offline_args,
             false,
@@ -2036,6 +2447,20 @@ where
             host_os,
             host_arch,
         )?;
+        if mode_used == SandboxMode::Bwrap && !is_macos_host_os(host_os) {
+            warmup.command = wrap_command_spec_with_bwrap(
+                &warmup.command,
+                &canonical_project,
+                &work_dir,
+                allowlisted_real_paths,
+            )?;
+            offline.command = wrap_command_spec_with_bwrap(
+                &offline.command,
+                &canonical_project,
+                &work_dir,
+                allowlisted_real_paths,
+            )?;
+        }
         execute_offline_build_with(&warmup, &offline, |phase| spec_runner(&phase.command))
     })
     .map(|mut report| {
@@ -2116,32 +2541,7 @@ where
         cfg.fingerprints_path.as_deref(),
     )?;
 
-    let sandbox_temp = TempDirGuard::new("verify-inputs")?;
-    let sandbox_dir = sandbox_temp.path().to_path_buf();
-    let canonical_sandbox =
-        fs::canonicalize(&sandbox_dir).unwrap_or_else(|_| sandbox_dir.clone());
-
-    let mut symlinked_scaffolding = BTreeSet::new();
-    let mut symlinked_inputs = BTreeSet::new();
-    let mut allowlisted_real_paths = BTreeSet::new();
-
-    populate_scaffolding_copies(
-        &canonical_project,
-        &sandbox_dir,
-        &mut symlinked_scaffolding,
-        &mut allowlisted_real_paths,
-    )?;
-    populate_declared_input_copies(
-        &cfg.project_dir,
-        &canonical_project,
-        &sandbox_dir,
-        &canonical_sandbox,
-        &manifest_ctx.declared_inputs,
-        &manifest_ctx.upstream_output_files,
-        &cfg.extra_allowed_paths,
-        &mut symlinked_inputs,
-        &mut allowlisted_real_paths,
-    )?;
+    let sandbox = stage_verify_inputs_sandbox(cfg, &canonical_project, &manifest_ctx)?;
 
     let mut args = vec![
         cfg.task.clone(),
@@ -2153,22 +2553,22 @@ where
 
     let out = exec(
         &GradleInvocation {
-            work_dir: sandbox_dir.clone(),
+            work_dir: sandbox.sandbox_dir.clone(),
             args,
         },
-        &allowlisted_real_paths,
+        &sandbox.allowlisted_real_paths,
     )?;
 
     Ok(build_verify_inputs_report(
         cfg,
         &canonical_project,
-        &sandbox_dir,
-        &canonical_sandbox,
+        &sandbox.sandbox_dir,
+        &sandbox.canonical_sandbox,
         mode_used,
         &manifest_ctx.manifest_path,
         manifest_ctx.declared_inputs,
-        symlinked_inputs.into_iter().collect(),
-        symlinked_scaffolding.into_iter().collect(),
+        sandbox.symlinked_inputs.into_iter().collect(),
+        sandbox.symlinked_scaffolding.into_iter().collect(),
         out,
         None,
     ))
@@ -3789,14 +4189,291 @@ mod tests {
             "unexpected offline error: {off_err}"
         );
 
-        // 5. On Linux with empty prober (bwrap absent), use_vm = true falls back to gradlew and maps missing inputs.
-        let report = verify_task_inputs_vm_with(
+        // 5. On Linux with empty prober (bwrap absent), both --vm and --vm --vm-offline fail explicitly
+        // instead of falling back to un-isolated gradlew in the raw checkout.
+        let linux_vm_err = verify_task_inputs_vm_with(
             &use_vm_cfg,
             &EmptyProber,
             tc_root.path(),
             "linux",
             JdkArch::X64,
+            |_| unreachable!(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            linux_vm_err.contains("bwrap"),
+            "unexpected missing bwrap error for --vm: {linux_vm_err}"
+        );
+
+        let linux_vm_offline_cfg = VerifyInputsConfig {
+            use_vm: true,
+            vm_offline: true,
+            ..use_vm_cfg.clone()
+        };
+        let linux_vm_off_err = verify_task_inputs_vm_with(
+            &linux_vm_offline_cfg,
+            &EmptyProber,
+            tc_root.path(),
+            "linux",
+            JdkArch::X64,
+            |_| unreachable!(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            linux_vm_off_err.contains("bwrap"),
+            "unexpected missing bwrap error for --vm --vm-offline: {linux_vm_off_err}"
+        );
+    }
+
+    #[test]
+    fn t_gbn_01_linux_vm_and_vm_offline_require_bwrap_and_stage_allowlist() {
+        use crate::snapshot::{CapabilityProber, ToolProbeStatus};
+
+        struct BwrapProber;
+        impl CapabilityProber for BwrapProber {
+            fn probe_tool(&self, tool: &str) -> ToolProbeStatus {
+                ToolProbeStatus {
+                    name: tool.to_string(),
+                    available: tool == "bwrap",
+                    version: None,
+                    path: (tool == "bwrap").then(|| "/usr/bin/bwrap".to_string()),
+                    license: None,
+                    note: None,
+                }
+            }
+
+            fn list_lima_instances(&self) -> Vec<String> {
+                Vec::new()
+            }
+
+            fn probe_cow_fs(&self, _path: &Path) -> bool {
+                false
+            }
+        }
+
+        let proj = tempfile::tempdir().unwrap();
+        write_test_project(proj.path());
+        fs::write(proj.path().join("src/main/resources/extra.txt"), "extra\n").unwrap();
+        let canonical_proj = fs::canonicalize(proj.path()).unwrap();
+        let tc_root = tempfile::tempdir().unwrap();
+
+        // 1. Linux --vm runs under bwrap against staged sandbox (not raw checkout),
+        // staging declared + extra_allowed_paths while omitting undeclared.txt.
+        let vm_cfg = VerifyInputsConfig {
+            project_dir: proj.path().to_path_buf(),
+            task: ":processCustom".to_string(),
+            use_vm: true,
+            extra_allowed_paths: vec![PathBuf::from("src/main/resources/extra.txt")],
+            ..Default::default()
+        };
+        let pass_report = verify_task_inputs_vm_with(
+            &vm_cfg,
+            &BwrapProber,
+            tc_root.path(),
+            "linux",
+            JdkArch::X64,
             |cmd| {
+                assert_eq!(cmd.program, "bwrap");
+                let cwd = cmd.cwd.as_ref().expect("bwrap cwd must be set");
+                assert_ne!(cwd, &canonical_proj);
+                assert!(cwd.join("src/main/resources/declared.txt").is_file());
+                assert!(cwd.join("src/main/resources/extra.txt").is_file());
+                assert!(!cwd.join("src/main/resources/undeclared.txt").exists());
+                let canon_proj_str = canonical_proj.to_str().unwrap();
+                assert!(cmd
+                    .args
+                    .windows(2)
+                    .any(|w| w == ["--tmpfs", canon_proj_str]));
+                let canon_cwd = fs::canonicalize(cwd).unwrap();
+                let canon_cwd_str = canon_cwd.to_str().unwrap();
+                assert!(cmd
+                    .args
+                    .windows(3)
+                    .any(|w| w == ["--bind", canon_cwd_str, canon_cwd_str]));
+                assert!(cmd.args.contains(&":processCustom".to_string()));
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "> Task :processCustom\nBUILD SUCCESSFUL\n".to_string(),
+                    stderr: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(pass_report.passed);
+        assert_eq!(pass_report.sandbox_mode_used, SandboxMode::Bwrap);
+        assert!(pass_report
+            .symlinked_inputs
+            .contains(&"src/main/resources/declared.txt".to_string()));
+        assert!(pass_report
+            .symlinked_inputs
+            .contains(&"src/main/resources/extra.txt".to_string()));
+        assert!(pass_report.vm_isolation_note.is_some());
+
+        // Missing undeclared file reported from masked checkout path maps cleanly.
+        let fail_report = verify_task_inputs_vm_with(
+            &vm_cfg,
+            &BwrapProber,
+            tc_root.path(),
+            "linux",
+            JdkArch::X64,
+            |_| {
+                Ok(GradleInvocationOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "NoSuchFileException: {}/src/main/resources/undeclared.txt",
+                        canonical_proj.display()
+                    ),
+                })
+            },
+        )
+        .unwrap();
+        assert!(!fail_report.passed);
+        assert_eq!(fail_report.missing_inputs.len(), 1);
+        assert_eq!(
+            fail_report.missing_inputs[0].missing_path,
+            "src/main/resources/undeclared.txt"
+        );
+
+        // 2. Linux --vm --vm-offline wraps BOTH warmup and offline_isolated under bwrap
+        // against the staged allowlist sandbox rather than the raw project directory.
+        let vm_offline_cfg = VerifyInputsConfig {
+            vm_offline: true,
+            ..vm_cfg
+        };
+        let mut seen_phases = Vec::new();
+        let offline_report = verify_task_inputs_vm_with(
+            &vm_offline_cfg,
+            &BwrapProber,
+            tc_root.path(),
+            "linux",
+            JdkArch::X64,
+            |cmd| {
+                assert_eq!(cmd.program, "bwrap");
+                let cwd = cmd.cwd.as_ref().expect("bwrap cwd must be set");
+                assert_ne!(cwd, &canonical_proj);
+                assert!(cwd.join("src/main/resources/declared.txt").is_file());
+                assert!(!cwd.join("src/main/resources/undeclared.txt").exists());
+                let canon_proj_str = canonical_proj.to_str().unwrap();
+                assert!(cmd
+                    .args
+                    .windows(2)
+                    .any(|w| w == ["--tmpfs", canon_proj_str]));
+
+                if cmd.args.contains(&"--dry-run".to_string()) {
+                    seen_phases.push("warmup");
+                    Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "warmed".to_string(),
+                        stderr: String::new(),
+                    })
+                } else {
+                    seen_phases.push("offline_isolated");
+                    assert!(cmd.args.contains(&"unshare".to_string()));
+                    assert!(cmd.args.contains(&"-rn".to_string()));
+                    assert!(cmd.args.contains(&"--offline".to_string()));
+                    Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :processCustom\nBUILD SUCCESSFUL\n".to_string(),
+                        stderr: String::new(),
+                    })
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(seen_phases, vec!["warmup", "offline_isolated"]);
+        assert!(offline_report.passed);
+        assert_eq!(offline_report.sandbox_mode_used, SandboxMode::Bwrap);
+        assert!(offline_report.vm_isolation_note.is_some());
+    }
+
+    #[test]
+    fn t_gbn_01_macos_vm_and_vm_offline_stage_allowlist_and_wrap_guest_isolation() {
+        use crate::jdk_toolchain::{
+            JdkManifest, JdkOs, JdkSpec, JdkVendor, JDK_MANIFEST_FILENAME,
+        };
+        use crate::snapshot::{CapabilityProber, ToolProbeStatus};
+
+        struct LimaProber;
+        impl CapabilityProber for LimaProber {
+            fn probe_tool(&self, tool: &str) -> ToolProbeStatus {
+                ToolProbeStatus {
+                    name: tool.to_string(),
+                    available: tool == "limactl",
+                    version: None,
+                    path: (tool == "limactl").then(|| "/opt/homebrew/bin/limactl".to_string()),
+                    license: None,
+                    note: None,
+                }
+            }
+
+            fn list_lima_instances(&self) -> Vec<String> {
+                vec!["rewind-criu".to_string()]
+            }
+
+            fn probe_cow_fs(&self, _path: &Path) -> bool {
+                false
+            }
+        }
+
+        let proj = tempfile::tempdir().unwrap();
+        write_test_project(proj.path());
+        let canonical_proj = fs::canonicalize(proj.path()).unwrap();
+
+        let tc_root = tempfile::tempdir().unwrap();
+        let spec = JdkSpec::new(JdkVendor::ZuluCrac, 21, JdkOs::Linux, JdkArch::Arm64);
+        let cache_dir = tc_root.path().join(spec.cache_key());
+        fs::create_dir_all(cache_dir.join("bin")).unwrap();
+        fs::write(cache_dir.join("bin/java"), "#!/bin/sh\necho mock\n").unwrap();
+        let jdk_manifest = JdkManifest {
+            vendor: spec.vendor,
+            version: spec.version,
+            os: spec.os,
+            arch: spec.arch,
+            sha256: "0".repeat(64),
+            source_url: "https://example.invalid/jdk.tar.gz".to_string(),
+            fetched_at_utc: "2026-01-01T00:00:00Z".to_string(),
+        };
+        fs::write(
+            cache_dir.join(JDK_MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&jdk_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let vm_cfg = VerifyInputsConfig {
+            project_dir: proj.path().to_path_buf(),
+            task: ":processCustom".to_string(),
+            use_vm: true,
+            ..Default::default()
+        };
+
+        // 1. macOS --vm stages sandbox_dir (not raw checkout) and wraps guest command
+        // with allowlist isolation listing declared/scaffolding paths only.
+        let fail_report = verify_task_inputs_vm_with(
+            &vm_cfg,
+            &LimaProber,
+            tc_root.path(),
+            "macos",
+            JdkArch::Arm64,
+            |cmd| {
+                assert_eq!(cmd.program, "limactl");
+                let cwd = cmd.cwd.as_ref().expect("limactl cwd must be set");
+                assert_ne!(cwd, &canonical_proj);
+                assert!(cwd.join("src/main/resources/declared.txt").is_file());
+                assert!(!cwd.join("src/main/resources/undeclared.txt").exists());
+                assert!(cmd.args.contains(&"sh".to_string()));
+                assert!(cmd
+                    .args
+                    .iter()
+                    .any(|a| a.contains("REWIND_VM_ALLOWLIST_UNAVAILABLE")));
+                assert!(cmd
+                    .args
+                    .contains(&"src/main/resources/declared.txt".to_string()));
+                assert!(!cmd
+                    .args
+                    .contains(&"src/main/resources/undeclared.txt".to_string()));
                 assert!(cmd.args.contains(&":processCustom".to_string()));
                 Ok(GradleInvocationOutput {
                     exit_code: 1,
@@ -3807,13 +4484,84 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!report.passed);
-        assert!(report.vm_isolation_note.is_some());
-        assert_eq!(report.missing_inputs.len(), 1);
+        assert!(!fail_report.passed);
+        assert_eq!(fail_report.missing_inputs.len(), 1);
         assert_eq!(
-            report.missing_inputs[0].missing_path,
+            fail_report.missing_inputs[0].missing_path,
             "src/main/resources/undeclared.txt"
         );
+
+        // If guest reports allowlist isolation unavailable, fail explicitly instead of claiming isolation.
+        let guest_unavail_err = verify_task_inputs_vm_with(
+            &vm_cfg,
+            &LimaProber,
+            tc_root.path(),
+            "macos",
+            JdkArch::Arm64,
+            |_| {
+                Ok(GradleInvocationOutput {
+                    exit_code: 125,
+                    stdout: String::new(),
+                    stderr: "REWIND_VM_ALLOWLIST_UNAVAILABLE: guest VM lacks bwrap or unshare -rm"
+                        .to_string(),
+                })
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            guest_unavail_err.contains("allowlist isolation unavailable"),
+            "unexpected guest isolation error: {guest_unavail_err}"
+        );
+
+        // 2. macOS --vm --vm-offline stages allowlist sandbox and wraps BOTH warmup and offline phases.
+        let vm_offline_cfg = VerifyInputsConfig {
+            vm_offline: true,
+            ..vm_cfg
+        };
+        let mut phases = Vec::new();
+        let offline_report = verify_task_inputs_vm_with(
+            &vm_offline_cfg,
+            &LimaProber,
+            tc_root.path(),
+            "macos",
+            JdkArch::Arm64,
+            |cmd| {
+                assert_eq!(cmd.program, "limactl");
+                let cwd = cmd.cwd.as_ref().expect("limactl cwd must be set");
+                assert_ne!(cwd, &canonical_proj);
+                assert!(cwd.join("src/main/resources/declared.txt").is_file());
+                assert!(!cwd.join("src/main/resources/undeclared.txt").exists());
+                assert!(cmd
+                    .args
+                    .contains(&"src/main/resources/declared.txt".to_string()));
+                assert!(!cmd
+                    .args
+                    .contains(&"src/main/resources/undeclared.txt".to_string()));
+                if cmd.args.contains(&"--dry-run".to_string()) {
+                    phases.push("warmup");
+                    Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "warmed".to_string(),
+                        stderr: String::new(),
+                    })
+                } else {
+                    phases.push("offline_isolated");
+                    assert!(cmd.args.contains(&"unshare".to_string()));
+                    assert!(cmd.args.contains(&"-rn".to_string()));
+                    assert!(cmd.args.contains(&"--offline".to_string()));
+                    Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :processCustom\nBUILD SUCCESSFUL\n".to_string(),
+                        stderr: String::new(),
+                    })
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(phases, vec!["warmup", "offline_isolated"]);
+        assert!(offline_report.passed);
+        assert!(offline_report.vm_isolation_note.is_some());
     }
 
     #[test]
